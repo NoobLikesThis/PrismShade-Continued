@@ -1,0 +1,10 @@
+#pragma once
+
+namespace prismshade::windows {
+
+inline constexpr wchar_t OverlayExecutable[] = L"@PRISMSHADE_WINDOWS_OVERLAY_NAME@";
+inline constexpr bool NvidiaFilenameExperiment = @nvidia_filename_experiment@;
+inline constexpr wchar_t ControllerWindowClass[] = L"PrismShadeController";
+inline constexpr wchar_t RendererWindowClass[] = L"PrismShadeShaderOverlay";
+
+}

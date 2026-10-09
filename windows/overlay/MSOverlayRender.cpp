@@ -1,0 +1,290 @@
+#include "MSOverlayRender.h"
+
+#include <d3dcompiler.h>
+#include <cstdlib>
+#include <cmath>
+#include <dxgi1_4.h>
+
+namespace prismshade::windows {
+
+static DXGI_FORMAT color_format(TextureFormat format)
+{
+   switch (format) {
+      case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      default: return DXGI_FORMAT_UNKNOWN;
+   }
+}
+
+bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
+{
+   Pointer<IDXGIFactory1> factory;
+   if (!succeeded(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+   Pointer<IDXGIAdapter1> selected;
+   if (adapter != 0) {
+      for (UINT index = 0; ; ++index) {
+         Pointer<IDXGIAdapter1> candidate;
+         if (factory->EnumAdapters1(index, candidate.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) break;
+         if (!candidate) return false;
+         DXGI_ADAPTER_DESC1 description{};
+         if (!succeeded(candidate->GetDesc1(&description))) continue;
+         std::uint64_t luid = 0;
+         std::memcpy(&luid, &description.AdapterLuid, sizeof(luid));
+         if (luid == adapter) { selected = candidate; break; }
+      }
+      if (!selected) {
+         Pointer<IDXGIFactory4> factory4;
+         LUID luid{};
+         std::memcpy(&luid, &adapter, sizeof(luid));
+         if (!succeeded(factory.As(&factory4))
+            || !succeeded(factory4->EnumAdapterByLuid(luid, IID_PPV_ARGS(selected.GetAddressOf())))) return false;
+      }
+   }
+   const auto driver = selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+   if (!succeeded(D3D11CreateDevice(selected.Get(), driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+      nullptr, 0, D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf()))) return false;
+   Pointer<IDXGIFactory2> factory2;
+   if (!succeeded(factory.As(&factory2))) return false;
+   DXGI_SWAP_CHAIN_DESC1 description{};
+   description.Width = width_;
+   description.Height = height_;
+   description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   description.SampleDesc.Count = 1;
+   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   description.BufferCount = 2;
+   description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+   description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+   // ReShade needs the HWND to register its settings-menu input handler.
+   if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
+      nullptr, swap_.GetAddressOf()))) return false;
+   factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+   const char *source = R"(
+Texture2D<float4> scene : register(t0);
+Texture2D<float> rawDepth : register(t1);
+SamplerState linearSampler : register(s0);
+struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+V vs(uint index : SV_VertexID) {
+   V output;
+   output.uv = float2((index << 1) & 2, index & 2);
+   output.position = float4(output.uv * float2(2, -2) + float2(-1, 1), 0, 1);
+   return output;
+}
+struct P { float4 color : SV_Target; float depth : SV_Depth; };
+P ps(V input) {
+   P output;
+   output.color = float4(scene.Sample(linearSampler, input.uv).rgb, 1);
+   output.depth = rawDepth.Sample(linearSampler, input.uv);
+   return output;
+})";
+   Pointer<ID3DBlob> vertexCode;
+   Pointer<ID3DBlob> pixelCode;
+   Pointer<ID3DBlob> errors;
+   if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
+      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
+   if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))) return false;
+   D3D11_SAMPLER_DESC sampler{};
+   sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+   sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+   sampler.MaxLOD = D3D11_FLOAT32_MAX;
+   if (!succeeded(device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()))) return false;
+   D3D11_DEPTH_STENCIL_DESC depth{};
+   depth.DepthEnable = TRUE;
+   depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+   depth.DepthFunc = D3D11_COMPARISON_ALWAYS;
+   if (!succeeded(device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()))) return false;
+   return resize(width_, height_);
+}
+
+bool OverlayRender::resize(UINT width, UINT height)
+{
+   if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
+   if (output_ && width == width_ && height == height_) return true;
+   context_->OMSetRenderTargets(0, nullptr, nullptr);
+   output_.Reset();
+   outputDepthView_.Reset();
+   outputDepth_.Reset();
+   controlDepthReadback_.Reset();
+   if (!succeeded(swap_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return false;
+   Pointer<ID3D11Texture2D> backbuffer;
+   if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
+      || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
+   D3D11_TEXTURE2D_DESC descriptor{};
+   descriptor.Width = width;
+   descriptor.Height = height;
+   descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+   descriptor.Format = DXGI_FORMAT_D32_FLOAT;
+   descriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()))
+      || !succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), nullptr, outputDepthView_.GetAddressOf()))) return false;
+   width_ = width;
+   height_ = height;
+   return true;
+}
+
+bool OverlayRender::import_color(const ColorFrame &color)
+{
+   const Frame &frame = color.frame;
+   if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) return false;
+   const bool changed = sharedHandle_ != frame.colorHandle || generation_ != frame.generation || session_ != frame.session;
+   if (changed) {
+      shared_.Reset();
+      ownership_.Reset();
+      colorView_.Reset();
+      color_.Reset();
+      const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
+      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(shared_.GetAddressOf())))) return false;
+      D3D11_TEXTURE2D_DESC descriptor{};
+      shared_->GetDesc(&descriptor);
+      const bool matches = descriptor.Width == frame.colorWidth && descriptor.Height == frame.colorHeight
+         && descriptor.Format == color_format(frame.colorFormat) && descriptor.SampleDesc.Count == 1
+         && descriptor.ArraySize == 1 && descriptor.MipLevels == 1
+         && (descriptor.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
+      if (!matches || !succeeded(shared_.As(&ownership_))) return false;
+      descriptor.MiscFlags = 0;
+      descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, color_.GetAddressOf()))
+         || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
+      sharedHandle_ = frame.colorHandle;
+      generation_ = frame.generation;
+      session_ = frame.session;
+      copiedIndex_ = 0;
+      controlReadback_.Reset();
+   }
+   if (copiedIndex_ == frame.index) return true;
+   lastResult_ = ownership_->AcquireSync(frame.acquireKey, 0);
+   if (lastResult_ != S_OK) return false;
+   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
+   context_->PSSetShaderResources(0, 2, empty);
+   context_->CopyResource(color_.Get(), shared_.Get());
+   context_->Flush();
+   if (!succeeded(ownership_->ReleaseSync(frame.releaseKey))) return false;
+   copiedIndex_ = frame.index;
+   return true;
+}
+
+bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<float> &pixels)
+{
+   if (header.reason != DepthReason::Candidate || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;
+   if (!color_) return false;
+   D3D11_TEXTURE2D_DESC colorDesc{};
+   color_->GetDesc(&colorDesc);
+   if (!scene_dimensions_match(header.width, header.height, colorDesc.Width, colorDesc.Height)) return false;
+   D3D11_TEXTURE2D_DESC descriptor{};
+   if (depth_) depth_->GetDesc(&descriptor);
+   if (!depth_ || descriptor.Width != header.width || descriptor.Height != header.height) {
+      depthView_.Reset();
+      depth_.Reset();
+      descriptor = {};
+      descriptor.Width = header.width;
+      descriptor.Height = header.height;
+      descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+      descriptor.Format = DXGI_FORMAT_R32_FLOAT;
+      descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, depth_.GetAddressOf()))
+         || !succeeded(device_->CreateShaderResourceView(depth_.Get(), nullptr, depthView_.GetAddressOf()))) return false;
+   }
+   ID3D11ShaderResourceView *empty = nullptr;
+   context_->PSSetShaderResources(1, 1, &empty);
+   context_->UpdateSubresource(depth_.Get(), 0, nullptr, pixels.data(), header.width * sizeof(float), 0);
+   return true;
+}
+
+bool OverlayRender::preview()
+{
+   D3D11_TEXTURE2D_DESC descriptor{};
+   descriptor.Width = 640;
+   descriptor.Height = 360;
+   descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+   descriptor.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   std::vector<std::uint32_t> colors(640U * 360U);
+   std::vector<float> depths(colors.size());
+   for (std::size_t i = 0; i < colors.size(); ++i) {
+      const bool left = i % 640 < 320;
+      colors[i] = left ? 0xffaa6633U : 0xff3366aaU;
+      depths[i] = left ? 0.2F : 0.8F;
+   }
+   D3D11_SUBRESOURCE_DATA data{colors.data(), 640U * 4U, 0};
+   if (!succeeded(device_->CreateTexture2D(&descriptor, &data, color_.GetAddressOf()))
+      || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
+   DepthHeader header{};
+   header.reason = DepthReason::Candidate;
+   header.width = 640;
+   header.height = 360;
+   header.samples = 1;
+   return upload_depth(header, depths);
+}
+
+bool OverlayRender::draw(bool depthReady)
+{
+   if (!colorView_ || !output_) return false;
+   const float clear[] = {0, 0, 0, 0};
+   context_->ClearRenderTargetView(output_.Get(), clear);
+   context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+   ID3D11RenderTargetView *output = output_.Get();
+   context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);
+   context_->OMSetDepthStencilState(depthState_.Get(), 0);
+   const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width_), static_cast<float>(height_), 0, 1};
+   context_->RSSetViewports(1, &viewport);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(pixel_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), depthReady ? depthView_.Get() : nullptr};
+   context_->PSSetShaderResources(0, 2, resources);
+   ID3D11SamplerState *sampler = sampler_.Get();
+   context_->PSSetSamplers(0, 1, &sampler);
+   context_->Draw(3, 0);
+   lastResult_ = swap_->Present(1, 0);
+   return SUCCEEDED(lastResult_);
+}
+
+bool OverlayRender::check_color()
+{
+   if (!color_) return false;
+   if (!controlReadback_) {
+      D3D11_TEXTURE2D_DESC descriptor{};
+      color_->GetDesc(&descriptor);
+      if (descriptor.Width != 640 || descriptor.Height != 360) return false;
+      descriptor.BindFlags = descriptor.MiscFlags = 0;
+      descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      descriptor.Usage = D3D11_USAGE_STAGING;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, controlReadback_.GetAddressOf()))) return false;
+   }
+   context_->CopyResource(controlReadback_.Get(), color_.Get());
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (!succeeded(context_->Map(controlReadback_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   const auto *row = static_cast<const unsigned char *>(mapped.pData) + 180U * mapped.RowPitch;
+   const int left = row[160U * 4U];
+   const int right = row[480U * 4U];
+   context_->Unmap(controlReadback_.Get(), 0);
+   return std::abs(left - 51) <= 2 && std::abs(right - 204) <= 2;
+}
+
+bool OverlayRender::check_depth()
+{
+   if (!controlDepthReadback_) {
+      D3D11_TEXTURE2D_DESC descriptor{};
+      outputDepth_->GetDesc(&descriptor);
+      descriptor.Format = DXGI_FORMAT_R32_TYPELESS;
+      descriptor.BindFlags = 0;
+      descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      descriptor.Usage = D3D11_USAGE_STAGING;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, controlDepthReadback_.GetAddressOf()))) return false;
+   }
+   context_->CopyResource(controlDepthReadback_.Get(), outputDepth_.Get());
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (!succeeded(context_->Map(controlDepthReadback_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   const auto *row = static_cast<const unsigned char *>(mapped.pData) + static_cast<std::size_t>(height_ / 2) * mapped.RowPitch;
+   float left = 0;
+   float right = 0;
+   std::memcpy(&left, row + (width_ / 4) * sizeof(float), sizeof(float));
+   std::memcpy(&right, row + (width_ * 3 / 4) * sizeof(float), sizeof(float));
+   context_->Unmap(controlDepthReadback_.Get(), 0);
+   return std::abs(left - 0.2F) < 0.005F && std::abs(right - 0.8F) < 0.005F;
+}
+
+}

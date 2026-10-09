@@ -1,0 +1,127 @@
+# PrismShade Windows
+
+Status: persistent console and manual ReShade-host test kit implemented and x64
+cross-compiled. Windows, ReShade, NVIDIA and Roblox execution await tester evidence.
+
+Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
+readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
+folder. The renderer requests game focus once, follows its client area and passes clicks
+through. Reopening activates an existing renderer; closing it preserves capture for restart.
+Closing Roblox returns the console to waiting. Full human-readable setup and failure
+instructions are in [TESTING.md](TESTING.md).
+
+The controller preserves its tray's Configure ReShade, active logs, quit and disable
+startup actions. Initial ordinary launch registers current-account login startup for the
+console/capture watcher; it does not launch the overlay. `injector.exe --uninstall` removes
+startup and stops the watcher. No-argument overlay launch is the actual renderer; the
+colored setup preview is explicitly `overlay.exe --setup`.
+Move the kit before initial setup; its registered path and ReShade install are folder-based.
+Runtime delivery uses the same standard LoadLibrary path, with no alternative on failure.
+
+## NVIDIA filename experiment
+
+The devs confirmed that the tester renamed the earlier preview, explaining NVIDIA's
+Euro Truck Simulator 2 label. `./tools/msdev windows package --nvidia` builds a separate
+`out/PrismShade-Windows-NVIDIA-Test-x64.zip` with `eurotrucks2.exe`. Its injector, tray
+setup action, prerequisite check and packaged instructions use the same configured name.
+This variant can run without ReShade installed; ReShade remains an optional FX path.
+No filename change is made to Roblox, and there is one shared overlay/render implementation.
+
+On Windows, `./tools/msdev.ps1 windows package -Nvidia` builds and verifies the same variant.
+Keep the variant in its own folder and run only one PrismShade watcher. Initial explicit
+launch registers that folder's injector for login startup. NVIDIA profile recognition,
+effect output, depth availability and interaction with foreground/click-through modes
+remain live tester gates. A recognized game label does not establish these behaviors.
+
+## Architecture
+
+`PrismShadeRuntime.dll` observes immediate-context D3D11 draws and Present. It publishes
+the actual presented color through a single-sample RGBA8/BGRA8 keyed-mutex texture and a
+small local metadata pipe. The consumer chooses the advertised adapter, checks the real
+texture descriptor, copies into its own texture and returns ownership. No desktop capture
+or overlay feedback loop is used. The original game Present remains the terminal call.
+
+Raw single-sample depth still arrives through the bounded diagnostic pixel pipe at at
+most 10 Hz. The overlay uploads current candidate samples and writes an independent D32
+attachment while drawing the received color. ReShade installs into the overlay process
+and can observe that attachment through its Generic Depth support. Depth direction,
+projection, scene ownership and ReShade depth selection still require visual controls.
+No projection or camera values are synthesized.
+
+The overlay uses an HWND-backed D3D11 swapchain so ReShade can register its settings-menu
+input handler. Layered/transparent/no-activate window styles preserve game input. It follows
+the game client bounds, hides on focus loss/minimize and hides when color or depth is
+unavailable or stale. Ctrl+Home temporarily toggles editing input; Home opens ReShade.
+Its output is after the game's UI; macOS before-UI parity is not claimed.
+
+[ADR 0035](../docs/adr/0035-windows-capture-and-manual-overlay-have-separate-lifecycles.md)
+records the persistent console and manual renderer workflow. This is a platform host for installed ReShade, not an
+independent FX translator or a new React launcher. The existing React/Tauri architecture,
+macOS renderer, shared parameter ABI and quality-profile model remain intact.
+
+## Build and verify
+
+On Windows 10/11 x64, install Git, Python 3.9+ with `python` on PATH, CMake 3.28+ and Visual
+Studio 2022 C++/Windows SDK. From the full repository root in PowerShell:
+
+```powershell
+./tools/msdev.ps1 windows verify
+./tools/msdev.ps1 windows package
+```
+
+The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs nineteen CTest entries: eight portable and eleven native controls,
+then repository consistency.
+The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
+Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
+`Testing/Temporary/LastTest.log` in that build directory. MSVC and PowerShell execution
+have not been verified on the macOS host.
+
+On macOS with CMake, Python and Git:
+
+```bash
+./tools/msdev windows verify
+MS_PROFILE=strict ./tools/msdev verify
+```
+
+With the MinGW-w64 x64 toolchain installed:
+
+```bash
+./tools/msdev windows cross-build
+./tools/msdev windows package
+```
+
+Cross-builds compile the native controls but do not execute Windows binaries on macOS.
+The package is `out/PrismShade-Windows-ReShade-Test-x64.zip`, with a checksum beside it.
+The expanded kit is `out/windows-reshade-test/`. Packaging validates AMD64 PE32+ headers,
+per-file hashes and archive integrity. ReShade itself and shader packs are installed
+separately; none are downloaded silently or included in the kit.
+
+## Subsystems
+
+| Path | Responsibility | Current state |
+| --- | --- | --- |
+| `controller/` | Capture watcher, session control pipe and current-account startup | Cross-compiled; Windows control pending |
+| [loaders/](loaders/README.md) | PID/creation-time-specific standard runtime delivery | Cross-compiled; real-client loading pending |
+| [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
+| [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
+| [overlay/](overlay/README.md) | ReShade host, click-through window and setup preview | Cross-compiled; ReShade/presentation pending |
+| `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
+
+## Shared-code audit
+
+| Existing component | Windows reuse assessment |
+| --- | --- |
+| `engine/params/MSParams.h` and parameter name/index tables | Preserve the append-only ABI and stable names. Do not claim store portability without a Windows build. |
+| Pure `.cpp` INI, preset, LUT parsing and color math | Candidates for shared libraries; no extraction or refactor in this increment. |
+| `engine/config/MSConfig.mm`, `engine/lut/MSLut.mm` | Foundation, dispatch, locking and Metal dependencies need platform adapters. Not reusable as-is. |
+| `engine/reshade/MSFXCompiler.cpp` and `third_party/reshadefx/` | The vendored code generator is SPIR-V. HLSL code generation is not currently vendored or validated. Preserve upstream semantics when adding a backend. |
+| `launcher/src/` | React/TypeScript UI can remain shared. |
+| `launcher/src-tauri/` | Cargo currently includes AppKit, WebKit and Core Audio unconditionally; loader scripts and paths are macOS-specific. A Windows launcher needs platform separation. |
+
+Partner repositories were inspected as references. No partner source is imported into the
+implementation. Partnership alone does not establish the written redistribution permission
+their repository licenses require; record that permission before any source reuse.
+
+For a reported Roblox quit, use the capture-free `observe-roblox.cmd` baseline after
+quitting the existing injector. Follow the isolation steps in [TESTING.md](TESTING.md);
+setup-stage and target exit logs narrow the failure without assuming its cause.

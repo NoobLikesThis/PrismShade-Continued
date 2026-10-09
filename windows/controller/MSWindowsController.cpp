@@ -1,0 +1,681 @@
+#include "../platform/MSWin32.h"
+#include "../loaders/MSWindowsLoader.h"
+#include "../loaders/MSLoaderPreflight.h"
+#include "../overlay/MSOverlayWindow.h"
+#include "MSWindowsHost.h"
+#include "MSControlPipe.h"
+#include "../platform/MSProcessLog.h"
+#include "../platform/MSConsoleMirror.h"
+
+#include <shellapi.h>
+#include <tlhelp32.h>
+#include <filesystem>
+#include <map>
+#include <thread>
+#include <vector>
+#include <mutex>
+#include <exception>
+#include <atomic>
+
+using namespace prismshade::windows;
+
+static Handle stopped;
+static Handle finished;
+static Handle controlStopped;
+static HWND statusWindow = nullptr;
+static std::atomic<DWORD> consoleEvent{MAXDWORD};
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+static std::filesystem::path directory;
+static std::filesystem::path logDirectory;
+static ControlState controlState;
+static std::mutex controlLock;
+static NOTIFYICONDATAW tray{};
+static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+
+static bool startup(bool enable)
+{
+   HKEY key = nullptr;
+   const LSTATUS opened = RegCreateKeyExW(HKEY_CURRENT_USER, RunKey, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &key, nullptr);
+   if (opened != ERROR_SUCCESS) { std::fprintf(stderr, "ERROR startup registry open status=%ld\n", opened); return false; }
+   const std::wstring command = L"\"" + (directory / L"injector.exe").wstring() + L"\" --watch";
+   if (enable && command.size() > 260) { std::fputs("ERROR startup command exceeds the 260-character limit\n", stderr); RegCloseKey(key); return false; }
+   const LSTATUS result = enable ? RegSetValueExW(key, L"PrismShadeWindows", 0, REG_SZ,
+      reinterpret_cast<const BYTE *>(command.c_str()), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)))
+      : RegDeleteValueW(key, L"PrismShadeWindows");
+   RegCloseKey(key);
+   const bool success = result == ERROR_SUCCESS || (!enable && result == ERROR_FILE_NOT_FOUND);
+   if (!success) std::fprintf(stderr, "ERROR startup registry write/delete status=%ld\n", result);
+   return success;
+}
+
+static void defaults()
+{
+   const auto preset = directory / L"PrismShadePreset.ini";
+   if (!std::filesystem::exists(preset)) {
+      FILE *file = open_file(preset.c_str(), L"w");
+      if (file) {
+         std::fputs("Techniques=\nTechniqueSorting=\n", file);
+         std::fclose(file);
+      }
+   }
+   const auto config = directory / L"ReShade.ini";
+   if (std::filesystem::exists(config)) return;
+   FILE *file = open_file(config.c_str(), L"w");
+   if (!file) return;
+   std::fputs("[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\nPresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", file);
+   std::fclose(file);
+}
+
+static void notice(const wchar_t *message)
+{
+   if (!statusWindow) return;
+   NOTIFYICONDATAW notification = tray;
+   notification.uFlags = NIF_INFO;
+   notification.dwInfoFlags = NIIF_INFO;
+   wcsncpy_s(notification.szInfoTitle, L"PrismShade", _TRUNCATE);
+   wcsncpy_s(notification.szInfo, message, _TRUNCATE);
+   Shell_NotifyIconW(NIM_MODIFY, &notification);
+}
+
+static bool run_entry(DWORD pid, std::uint64_t creation, bool start, DWORD *resultCode = nullptr)
+{
+   std::wstring executable = (directory / L"injector.exe").wstring();
+   std::wstring action = start ? L"start" : L"stop";
+   std::wstring number = std::to_wstring(pid);
+   std::wstring runtime = (directory / L"PrismShadeRuntime.dll").wstring();
+   wchar_t *arguments[] = {executable.data(), action.data(), number.data(), runtime.data()};
+   const int result = runtime_command(4, arguments, creation);
+   if (resultCode) *resultCode = static_cast<DWORD>(result);
+   return result == 0;
+}
+
+struct Session {
+   DWORD pid = 0;
+   std::uint64_t creation = 0;
+   Handle target;
+   Handle reservation;
+   Handle job;
+   Handle overlay;
+   bool attempted = false;
+   bool started = false;
+   DWORD failure = 0;
+};
+
+struct RendererProcess {
+   ProcessIdentity target{};
+   ProcessIdentity identity{};
+   Handle process;
+};
+
+static std::map<DWORD, RendererProcess> registeredRenderers;
+
+static void collect_renderers()
+{
+   for (auto iterator = registeredRenderers.begin(); iterator != registeredRenderers.end();) {
+      auto &renderer = iterator->second;
+      if (WaitForSingleObject(renderer.process.get(), 0) != WAIT_OBJECT_0) { ++iterator; continue; }
+      DWORD code = 0;
+      const BOOL observed = GetExitCodeProcess(renderer.process.get(), &code);
+      bool captureReady = false;
+      for (const auto &entry : controlState.sessions()) {
+         if (entry.message.target == renderer.target && entry.message.stage != ControlStage::Failed
+            && WaitForSingleObject(stopped.get(), 0) == WAIT_TIMEOUT && matching_process(renderer.target)) captureReady = true;
+      }
+      std::printf("OVERLAY exited renderer=%u target=%u exit-observed=%u exit-code=%lu capture-ready=%u\n",
+         renderer.identity.pid, renderer.target.pid, observed ? 1U : 0U, code, captureReady ? 1U : 0U);
+      controlState.detach(renderer.target, renderer.identity);
+      if (captureReady) std::printf("STATUS Open %s target=%u\n", utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
+      iterator = registeredRenderers.erase(iterator);
+   }
+}
+
+static bool identify(Session &session, DWORD pid)
+{
+   session.pid = pid;
+   session.target.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+   if (!session.target) { session.failure = GetLastError(); return false; }
+   if (!same_account(session.target.get())) { session.failure = ERROR_ACCESS_DENIED; return false; }
+   FILETIME created{}, exited{}, kernel{}, user{};
+   if (!GetProcessTimes(session.target.get(), &created, &exited, &kernel, &user)) { session.failure = GetLastError(); return false; }
+   std::memcpy(&session.creation, &created, sizeof(session.creation));
+   return true;
+}
+
+static bool prepare(Session &session)
+{
+   session.attempted = true;
+   std::printf("STATUS Preparing capture target=%lu creation=%llu\n", session.pid,
+      static_cast<unsigned long long>(session.creation));
+   const std::wstring reservation = L"Local\\PrismShadeTarget-" + std::to_wstring(session.pid)
+      + L"-" + std::to_wstring(session.creation);
+   session.reservation.reset(CreateMutexW(nullptr, FALSE, reservation.c_str()));
+   const DWORD reservationError = GetLastError();
+   if (!session.reservation || reservationError == ERROR_ALREADY_EXISTS) { session.failure = reservationError; return false; }
+   if (!run_entry(session.pid, session.creation, true, &session.failure)) {
+      notice(L"Runtime loading failed. See the active injector log for the observed error.");
+      return false;
+   }
+   session.started = true;
+   std::printf("CAPTURE ready target=%lu\n", session.pid);
+   return true;
+}
+
+static bool begin(Session &session, bool control)
+{
+   if (!prepare(session)) return false;
+   session.job.reset(CreateJobObjectW(nullptr, nullptr));
+   JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+   if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+   const auto overlay = directory / OverlayExecutable;
+   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
+   STARTUPINFOW startupInfo{};
+   startupInfo.cb = sizeof(startupInfo);
+   PROCESS_INFORMATION process{};
+   if (!CreateProcessW(overlay.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+      nullptr, directory.c_str(), &startupInfo, &process)) {
+      std::fprintf(stderr, "Overlay launch failed: Windows error %lu target=%lu\n", GetLastError(), session.pid);
+      return false;
+   }
+   session.overlay.reset(process.hProcess);
+   Handle thread(process.hThread);
+   if (!AssignProcessToJobObject(session.job.get(), session.overlay.get())) {
+      TerminateProcess(session.overlay.get(), 1);
+      return false;
+   }
+   if (ResumeThread(thread.get()) == static_cast<DWORD>(-1)) return false;
+   std::printf("OVERLAY started pid=%lu target=%lu\n", process.dwProcessId, session.pid);
+   std::fflush(stdout);
+   return true;
+}
+
+static BOOL CALLBACK close_window(HWND window, LPARAM pid)
+{
+   DWORD process = 0;
+   GetWindowThreadProcessId(window, &process);
+   if (process == static_cast<DWORD>(pid)) PostMessageW(window, WM_CLOSE, 0, 0);
+   return TRUE;
+}
+
+static void finish(Session &session)
+{
+   if (session.overlay && WaitForSingleObject(session.overlay.get(), 0) != WAIT_OBJECT_0) {
+      EnumWindows(close_window, static_cast<LPARAM>(GetProcessId(session.overlay.get())));
+      if (WaitForSingleObject(session.overlay.get(), 3000) != WAIT_OBJECT_0) TerminateProcess(session.overlay.get(), 1);
+   }
+   session.overlay.reset();
+   session.job.reset();
+   if (session.started && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0)
+      if (!run_entry(session.pid, session.creation, false))
+         std::fprintf(stderr, "ERROR capture stop failed target=%lu; see loader output\n", session.pid);
+   session.started = false;
+
+}
+
+static void close_registered(ProcessIdentity renderer)
+{
+   Handle process(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, renderer.pid));
+   if (!process || !(process_identity(process.get()) == renderer)) return;
+   EnumWindows(close_window, static_cast<LPARAM>(renderer.pid));
+}
+
+static void serve_control(HANDLE pipe)
+{
+   while (WaitForSingleObject(controlStopped.get(), 0) != WAIT_OBJECT_0) {
+      if (!pipe_connect(pipe, controlStopped.get(), 500)) continue;
+      ControlMessage request{};
+      if (control_request(pipe, request, directory / OverlayExecutable, controlStopped.get())) {
+         ControlMessage response{};
+         bool changed = request.operation != ControlOperation::Report;
+         {
+            std::lock_guard<std::mutex> guard(controlLock);
+            collect_renderers();
+            for (const auto &entry : controlState.sessions()) {
+               if (entry.message.renderer.pid != 0 && !matching_process(entry.message.renderer)) {
+                  std::printf("STATUS Open %s target=%u; previous renderer exited\n",
+                     utf8_path(OverlayExecutable).c_str(), entry.message.target.pid);
+                  controlState.detach(entry.message.target, entry.message.renderer);
+               }
+               if (entry.message.target == request.target)
+                  changed = changed || entry.message.stage != request.stage || entry.message.error != request.error;
+            }
+            if (request.operation == ControlOperation::Discover) response = controlState.discover();
+            else if (request.operation == ControlOperation::Register || request.operation == ControlOperation::Activate)
+               response = controlState.register_renderer(request);
+            else response = controlState.report(request);
+            const bool ownRegistration = (request.operation == ControlOperation::Register || request.operation == ControlOperation::Activate)
+               && response.renderer == request.renderer && response.stage == ControlStage::Connecting;
+            if (ownRegistration && registeredRenderers.find(request.renderer.pid) == registeredRenderers.end()) {
+               RendererProcess renderer;
+               renderer.target = request.target;
+               renderer.identity = request.renderer;
+               renderer.process.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, renderer.identity.pid));
+               if (renderer.process && process_identity(renderer.process.get()) == renderer.identity)
+                  registeredRenderers.emplace(renderer.identity.pid, std::move(renderer));
+               else {
+                  controlState.detach(request.target, request.renderer);
+                  response.stage = ControlStage::Failed;
+                  response.error = ControlIdentityError;
+               }
+            }
+            response.operation = request.operation;
+         }
+         if (changed && request.operation != ControlOperation::Discover) {
+            std::printf("STATUS %s target=%u renderer=%u code=%u\n", control_stage_name(response.stage),
+               response.target.pid, response.renderer.pid, response.error);
+         }
+         if (control_reply(pipe, response, controlStopped.get())) {
+            unsigned char acknowledged = 0;
+            pipe_transfer(pipe, &acknowledged, 1, false, controlStopped.get(), 250);
+         }
+      } else std::fprintf(stderr, "CONTROL rejected request error=%lu\n", GetLastError());
+      DisconnectNamedPipe(pipe);
+   }
+}
+
+static bool client_library_beside_executable(DWORD pid)
+{
+   Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+   if (!process) return false;
+   wchar_t path[MAX_PATH * 2]{};
+   DWORD size = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+   if (!QueryFullProcessImageNameW(process.get(), 0, path, &size)) return false;
+   std::error_code error;
+   return std::filesystem::exists(std::filesystem::path(path).parent_path() / L"RobloxPlayerBeta.dll", error);
+}
+
+static std::vector<DWORD> roblox_processes()
+{
+   std::vector<DWORD> result;
+   Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (!snapshot || !Process32FirstW(snapshot.get(), &entry)) return result;
+   do {
+      const bool renamedName = renamed_client_name(entry.szExeFile);
+      const bool libraryBeside = renamedName && client_library_beside_executable(entry.th32ProcessID);
+      if (roblox_client_process(entry.szExeFile, libraryBeside)) result.push_back(entry.th32ProcessID);
+   } while (Process32NextW(snapshot.get(), &entry));
+   return result;
+}
+
+static void watch(DWORD fixture = 0, bool observeOnly = false)
+{
+   std::map<DWORD, Session> sessions;
+   std::map<DWORD, DWORD> inspectionFailures;
+   DWORD lastForeground = 0;
+   std::uint64_t focusSequence = 0;
+   ControlStage selection = ControlStage::Waiting;
+   std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
+      : "MODE Capture enabled: one loading attempt per Roblox session.");
+   std::puts("STATUS Waiting for Roblox");
+   try {
+   while (WaitForSingleObject(stopped.get(), 500) != WAIT_OBJECT_0) {
+      DWORD foreground = 0;
+      GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+      if (foreground != lastForeground) { ++focusSequence; lastForeground = foreground; }
+      {
+         std::lock_guard<std::mutex> guard(controlLock);
+         collect_renderers();
+      }
+      for (auto iterator = sessions.begin(); iterator != sessions.end();) {
+         auto &session = iterator->second;
+         if (WaitForSingleObject(session.target.get(), 0) == WAIT_OBJECT_0) {
+            const ProcessIdentity target{session.pid, session.creation};
+            DWORD code = 0;
+            const BOOL observed = GetExitCodeProcess(session.target.get(), &code);
+            ControlStage stage = ControlStage::Waiting;
+            {
+               std::lock_guard<std::mutex> guard(controlLock);
+               for (const auto &entry : controlState.sessions())
+                  if (entry.message.target == target) stage = entry.message.stage;
+            }
+            std::printf("TARGET exited pid=%lu creation=%llu exit-observed=%u exit-code=%lu (0x%08lx) capture-attempted=%u capture-started=%u stage=%s\n",
+               session.pid, static_cast<unsigned long long>(session.creation), observed ? 1U : 0U, code, code,
+               session.attempted ? 1U : 0U, session.started ? 1U : 0U, control_stage_name(stage));
+            {
+               std::lock_guard<std::mutex> guard(controlLock);
+               for (const auto &entry : controlState.sessions())
+                  if (entry.message.target == target) close_registered(entry.message.renderer);
+               controlState.remove(target);
+            }
+            finish(session);
+            iterator = sessions.erase(iterator);
+            if (sessions.empty()) std::puts("STATUS Waiting for Roblox");
+         } else {
+            ++iterator;
+         }
+      }
+      for (DWORD pid : fixture != 0 ? std::vector<DWORD>{fixture} : roblox_processes()) {
+         auto found = sessions.find(pid);
+         if (found == sessions.end()) {
+            Session session;
+            if (!identify(session, pid)) {
+               const auto previous = inspectionFailures.find(pid);
+               if (previous == inspectionFailures.end() || previous->second != session.failure)
+                  std::fprintf(stderr, "STATUS Failed: target inspection/account check target=%lu code=%lu\n", pid, session.failure);
+               if (inspectionFailures.size() >= 64) inspectionFailures.erase(inspectionFailures.begin());
+               inspectionFailures[pid] = session.failure;
+               continue;
+            }
+            if (sessions.size() >= 16) {
+               std::fprintf(stderr, "STATUS Failed: session limit of 16 reached target=%lu\n", pid);
+               continue;
+            }
+            inspectionFailures.erase(pid);
+            std::printf("TARGET selected pid=%lu creation=%llu mode=%s\n", pid,
+               static_cast<unsigned long long>(session.creation), observeOnly ? "observe" : "capture");
+            found = sessions.emplace(pid, std::move(session)).first;
+            if (observeOnly && fixture != 0) {
+               const auto name = L"Local\\PrismShadeObserved-" + std::to_wstring(pid);
+               Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
+               if (event) SetEvent(event.get());
+            }
+         }
+         if (observeOnly) continue;
+         auto &session = found->second;
+         const ProcessIdentity target{session.pid, session.creation};
+         RECT bounds{};
+         const bool visible = target_client_bounds(process_window(pid), bounds);
+         if (!session.attempted && visible) {
+            const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
+               && std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
+            const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
+               || std::filesystem::exists(directory / L"d3d11.dll");
+            if (!requiredFiles || !effectsReady) continue;
+            {
+               std::lock_guard<std::mutex> guard(controlLock);
+               if (!controlState.prepare(target)) { session.attempted = true; continue; }
+               controlState.observe(target, visible, foreground == pid ? focusSequence : 0);
+            }
+            const bool prepared = prepare(session);
+            const DWORD error = session.failure;
+            {
+               std::lock_guard<std::mutex> guard(controlLock);
+               if (prepared) controlState.ready(target);
+               else controlState.fail(target, error);
+            }
+            if (prepared) {
+               std::printf("STATUS Open %s target=%lu\n", utf8_path(OverlayExecutable).c_str(), pid);
+               if (fixture != 0) {
+                  const auto name = L"Local\\PrismShadePrepared-" + std::to_wstring(pid);
+                  Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
+                  if (event) SetEvent(event.get());
+               }
+            }
+            else { std::fprintf(stderr, "STATUS Failed: runtime loading target=%lu loader-status=%lu; see loader output above\n", pid, error); finish(session); }
+         }
+         {
+            std::lock_guard<std::mutex> guard(controlLock);
+            controlState.observe(target, visible, foreground == pid ? focusSequence : 0);
+            for (const auto &entry : controlState.sessions()) {
+               const auto &message = entry.message;
+               if (message.target == target && message.renderer.pid != 0 && !matching_process(message.renderer)) {
+                  const auto renderer = message.renderer;
+                  Handle exited(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, renderer.pid));
+                  DWORD exitCode = 0;
+                  const bool observedExit = exited && process_identity(exited.get()) == renderer && GetExitCodeProcess(exited.get(), &exitCode);
+                  std::printf("OVERLAY exited renderer=%u target=%lu exit-observed=%u exit-code=%lu; capture stays ready\n",
+                     renderer.pid, pid, observedExit ? 1U : 0U, exitCode);
+                  controlState.detach(target, renderer);
+                  std::printf("STATUS Open %s target=%lu\n", utf8_path(OverlayExecutable).c_str(), pid);
+                  break;
+               }
+            }
+         }
+      }
+      {
+         std::lock_guard<std::mutex> guard(controlLock);
+         const auto stage = controlState.discover().stage;
+         if (stage == ControlStage::Ambiguous && selection != stage) std::puts("STATUS Focus the intended Roblox window, then open the overlay.");
+         selection = stage;
+      }
+   }
+   } catch (const std::exception &error) { std::fprintf(stderr, "ERROR watcher exception: %s\n", error.what()); }
+   catch (...) { std::fputs("ERROR watcher unknown exception\n", stderr); }
+   {
+      std::lock_guard<std::mutex> guard(controlLock);
+      controlState.shutdown();
+      for (const auto &entry : controlState.sessions()) close_registered(entry.message.renderer);
+   }
+   std::puts("STATUS Stopping capture and overlays");
+   for (auto &entry : sessions) {
+      try { finish(entry.second); }
+      catch (const std::exception &error) { std::fprintf(stderr, "ERROR shutdown exception: %s\n", error.what()); }
+      catch (...) { std::fputs("ERROR shutdown unknown exception\n", stderr); }
+   }
+   std::puts("STOP capture cleanup completed");
+}
+
+static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM key, LPARAM data)
+{
+   if (message == WM_APP + 1 && LOWORD(data) == WM_RBUTTONUP) {
+      HMENU menu = CreatePopupMenu();
+      AppendMenuW(menu, MF_STRING, 1, L"Configure ReShade");
+      AppendMenuW(menu, MF_STRING, 2, L"Open logs");
+      AppendMenuW(menu, MF_STRING, 3, L"Disable automatic startup and quit");
+      AppendMenuW(menu, MF_STRING, 4, L"Quit");
+      POINT point{};
+      GetCursorPos(&point);
+      SetForegroundWindow(window);
+      TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+      DestroyMenu(menu);
+      return 0;
+   }
+   if (message == WM_COMMAND) {
+      const auto command = LOWORD(key);
+      if (command == 1) ShellExecuteW(nullptr, L"open", (directory / OverlayExecutable).c_str(), L"--setup", directory.c_str(), SW_SHOW);
+      if (command == 2) ShellExecuteW(nullptr, L"open", logDirectory.c_str(), nullptr, nullptr, SW_SHOW);
+      if (command == 3) startup(false);
+      if (command == 3 || command == 4) PostMessageW(window, WM_CLOSE, 0, 0);
+      return 0;
+   }
+   if (message == WM_CLOSE) { SetEvent(stopped.get()); PostQuitMessage(0); return 0; }
+   if (message == WM_QUERYENDSESSION) { SetEvent(stopped.get()); return TRUE; }
+   if (message == WM_ENDSESSION && key != 0) { SetEvent(stopped.get()); PostQuitMessage(0); return 0; }
+   return DefWindowProcW(window, message, key, data);
+}
+
+static BOOL WINAPI console_control(DWORD event)
+{
+   const bool stop = event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT || event == CTRL_CLOSE_EVENT
+      || event == CTRL_LOGOFF_EVENT || event == CTRL_SHUTDOWN_EVENT;
+   if (!stop || !stopped) return FALSE;
+   consoleEvent.store(event);
+   SetEvent(stopped.get());
+   if (statusWindow) PostMessageW(statusWindow, WM_CLOSE, 0, 0);
+   if (event == CTRL_CLOSE_EVENT && finished) WaitForSingleObject(finished.get(), 4500);
+   return TRUE;
+}
+
+static bool redirect_output(const std::filesystem::path &file)
+{
+#ifdef _MSC_VER
+   FILE *opened = nullptr;
+   if (_wfreopen_s(&opened, file.c_str(), L"a", stdout) != 0) return false;
+   if (_wfreopen_s(&opened, file.c_str(), L"a", stderr) != 0) return false;
+#else
+   if (!_wfreopen(file.c_str(), L"a", stdout) || !_wfreopen(file.c_str(), L"a", stderr)) return false;
+#endif
+   setvbuf(stdout, nullptr, _IONBF, 0);
+   setvbuf(stderr, nullptr, _IONBF, 0);
+   return true;
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
+{
+   wchar_t executable[32768]{};
+   GetModuleFileNameW(nullptr, executable, 32768);
+   directory = std::filesystem::path(executable).parent_path();
+   SetCurrentDirectoryW(directory.c_str());
+   ProcessLog processLog(directory, L"injector");
+   if (!processLog.file()) {
+      MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
+      return 1;
+   }
+   try {
+   logDirectory = processLog.directory();
+   if (!GetConsoleWindow()) AllocConsole();
+   if (!redirect_output(processLog.path())) {
+      std::fputs("ERROR cannot redirect controller output into process log\n", processLog.file());
+      MessageBoxW(nullptr, L"Injector log redirection failed. See its current process log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      return 1;
+   }
+   ConsoleMirror mirror(processLog.path());
+   if (!mirror.active()) {
+      std::fputs("ERROR live console mirror could not start\n", processLog.file());
+      MessageBoxW(nullptr, L"Live console could not start. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      return 1;
+   }
+   std::printf("LOGS %s\nKeep this console open.\n", utf8_path(logDirectory).c_str());
+   int count = 0;
+   wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
+   if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
+   const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
+   const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
+   const bool observation = (count == 2 || count == 3) && wcscmp(arguments[1], L"--observe") == 0;
+   const bool attach = (count == 3 || count == 4) && wcscmp(arguments[1], L"--attach") == 0;
+   const bool preparation = count == 3 && wcscmp(arguments[1], L"--prepare") == 0;
+   const bool control = attach && count == 4 && wcscmp(arguments[3], L"--control") == 0;
+   const bool direct = count == 4 && (wcscmp(arguments[1], L"start") == 0 || wcscmp(arguments[1], L"stop") == 0);
+   if (direct) {
+      const int result = runtime_command(count, arguments);
+      LocalFree(arguments);
+      return result;
+   }
+   if (uninstall) {
+      const bool removed = startup(false);
+      Handle event(OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\PrismShadeControllerStop"));
+      if (event) SetEvent(event.get());
+      LocalFree(arguments);
+      return removed ? 0 : 1;
+   }
+   if (count != 1 && !watchMode && !observation && !attach && !preparation) { std::fputs("ERROR invalid launch arguments\n", stderr); LocalFree(arguments); return 2; }
+   DWORD pid = 0;
+   if (attach || preparation || (observation && count == 3)) {
+      wchar_t *end = nullptr;
+      const auto number = wcstoull(arguments[2], &end, 10);
+      if (*end != L'\0' || number == 0 || number > MAXDWORD || (count == 4 && !control)) { LocalFree(arguments); return 2; }
+      pid = static_cast<DWORD>(number);
+   }
+   const bool install = count == 1;
+   LocalFree(arguments);
+   if (!observation) defaults();
+   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable) || !std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
+   if (!observation && incompleteKit) {
+      std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
+      MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      return 1;
+   }
+   const bool requiresReShade = !observation && !attach && !preparation && !NvidiaFilenameExperiment;
+   if (requiresReShade && !std::filesystem::exists(directory / L"dxgi.dll") && !std::filesystem::exists(directory / L"d3d11.dll")) {
+      const std::wstring message = L"Install ReShade for " + std::wstring(OverlayExecutable)
+         + L" and select DirectX 10/11/12, then run injector.exe. Your settings will be reused automatically.";
+      std::fputs("STATUS Failed: ReShade DLL missing. Install ReShade using DirectX 10/11/12; capture waits until it is present.\n", stderr);
+      if (install) MessageBoxW(nullptr, message.c_str(), L"PrismShade setup", MB_OK | MB_ICONINFORMATION);
+   }
+   if (attach) {
+      Session session;
+      if (!identify(session, pid) || !begin(session, control)) { finish(session); return 1; }
+      const DWORD timeout = control ? 25000 : INFINITE;
+      const DWORD waited = WaitForSingleObject(session.overlay.get(), timeout);
+      DWORD result = 1;
+      if (waited == WAIT_OBJECT_0) GetExitCodeProcess(session.overlay.get(), &result);
+      finish(session);
+      return static_cast<int>(result);
+   }
+   Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\PrismShadeWindowsController"));
+   if (!singleton) { std::fprintf(stderr, "ERROR singleton creation error=%lu\n", GetLastError()); return 1; }
+   if (GetLastError() == ERROR_ALREADY_EXISTS) {
+      const HWND existing = FindWindowW(ControllerWindowClass, nullptr);
+      const HWND console = existing ? static_cast<HWND>(GetPropW(existing, L"PrismShadeConsole")) : nullptr;
+      if (console) { ShowWindow(console, SW_RESTORE); SetForegroundWindow(console); }
+      if (observation) {
+         std::fputs("ERROR observation did not start: quit the existing injector first. Its capture mode is unchanged.\n", stderr);
+         MessageBoxW(nullptr, L"Observation did not start. Quit the existing injector from its tray menu first, then run observe-roblox.cmd again.", L"PrismShade", MB_OK | MB_ICONERROR);
+         return 1;
+      }
+      std::puts("Controller already running; use its console and matching kit.");
+      return 0;
+   }
+   if (install && !startup(true)) std::fputs("STATUS Login startup registration failed; watcher continues. See registry status above.\n", stderr);
+   stopped.reset(CreateEventW(nullptr, TRUE, FALSE, L"Local\\PrismShadeControllerStop"));
+   if (!stopped) return 1;
+   ResetEvent(stopped.get());
+   finished.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+   controlStopped.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+   Handle pipe = create_control_pipe();
+   if (!finished || !controlStopped || !pipe) {
+      std::fprintf(stderr, "ERROR control initialization error=%lu\n", GetLastError());
+      MessageBoxW(nullptr, L"Control channel could not start. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+      return 1;
+   }
+   WNDCLASSW windowClass{};
+   windowClass.lpfnWndProc = status_proc;
+   windowClass.hInstance = instance;
+   windowClass.lpszClassName = ControllerWindowClass;
+   RegisterClassW(&windowClass);
+   statusWindow = CreateWindowW(windowClass.lpszClassName, L"PrismShade", WS_OVERLAPPED,
+      0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+   if (!statusWindow) return 1;
+   SetPropW(statusWindow, L"PrismShadeConsole", GetConsoleWindow());
+   if (!SetConsoleCtrlHandler(console_control, TRUE)) {
+      std::fprintf(stderr, "ERROR console control registration error=%lu\n", GetLastError());
+      DestroyWindow(statusWindow);
+      return 1;
+   }
+   DWORD consolePid = 0;
+   const HWND consoleWindow = GetConsoleWindow();
+   if (consoleWindow) GetWindowThreadProcessId(consoleWindow, &consolePid);
+   std::printf("WINDOW status=%p class=%ls console=%p console-owner=%lu\n",
+      static_cast<void *>(statusWindow), ControllerWindowClass, static_cast<void *>(consoleWindow), consolePid);
+   tray.cbSize = sizeof(tray);
+   tray.hWnd = statusWindow;
+   tray.uID = 1;
+   tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+   tray.uCallbackMessage = WM_APP + 1;
+   tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+   wcsncpy_s(tray.szTip, L"PrismShade: watching for Roblox", _TRUNCATE);
+   Shell_NotifyIconW(NIM_ADD, &tray);
+   if (install) notice(L"Keep the injector console open. Start Roblox, then open the overlay executable.");
+   std::thread server;
+   std::thread worker;
+   try {
+   server = std::thread([&pipe] {
+      try { serve_control(pipe.get()); }
+      catch (const std::exception &error) { std::fprintf(stderr, "ERROR control worker exception: %s\n", error.what()); SetEvent(stopped.get()); }
+      catch (...) { std::fputs("ERROR control worker unknown exception\n", stderr); SetEvent(stopped.get()); }
+   });
+   worker = std::thread([pid, preparation, observation] {
+      watch(preparation || observation ? pid : 0, observation);
+      PostMessageW(statusWindow, WM_CLOSE, 0, 0);
+   });
+   } catch (const std::exception &error) {
+      std::fprintf(stderr, "ERROR worker startup exception: %s\n", error.what());
+      SetEvent(stopped.get()); SetEvent(controlStopped.get());
+      if (server.joinable()) server.join();
+      SetEvent(finished.get());
+      return 1;
+   }
+   MSG message{};
+   while (GetMessageW(&message, nullptr, 0, 0) > 0) { TranslateMessage(&message); DispatchMessageW(&message); }
+   const DWORD stopEvent = consoleEvent.load();
+   if (stopEvent == MAXDWORD) std::puts("STOP message loop ended; no console-control event observed");
+   else std::printf("STOP message loop ended console-control-event=%lu\n", stopEvent);
+   SetEvent(stopped.get());
+   worker.join();
+   SetEvent(controlStopped.get());
+   server.join();
+   Shell_NotifyIconW(NIM_DELETE, &tray);
+   DestroyWindow(statusWindow);
+   const DWORD finalConsoleEvent = consoleEvent.load();
+   if (finalConsoleEvent != MAXDWORD) std::printf("STOP cleanup console-control-event=%lu\n", finalConsoleEvent);
+   std::puts("STOP controller cleanup completed; returning exit-code=0");
+   SetEvent(finished.get());
+   SetConsoleCtrlHandler(console_control, FALSE);
+   return 0;
+   } catch (const std::exception &error) { std::fprintf(processLog.file(), "ERROR controller exception: %s\n", error.what()); }
+   catch (...) { std::fputs("ERROR controller unknown exception\n", processLog.file()); }
+   MessageBoxW(nullptr, L"Injector startup failed. Send the devs the current injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
+   return 1;
+}
