@@ -121,7 +121,7 @@ when needed. Input behavior requires Windows confirmation.
 | Open overlay.exe | Open that executable from the same kit. |
 | Connecting / Waiting for fresh color | Wait for capture. If it persists, send the logs. |
 | Bypass: depth unavailable or stale | The overlay stays hidden; send the logs from a 3D scene. |
-| Hidden: game inactive or minimized | Return to Roblox or restore its window. |
+| Hidden: game inactive or minimized | Return to Roblox or restore its window. A window the person cannot see, such as Windows 11's prelaunched search host, never counts as leaving the game; the overlay log names any foreground it ignores. |
 | Focus request denied | Click Roblox once. |
 | Focus the intended Roblox window | Focus the desired game, then reopen the overlay. |
 | Rendering | Fresh color and depth were presented and the overlay was shown. |

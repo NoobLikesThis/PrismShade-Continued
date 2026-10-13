@@ -65,6 +65,18 @@ bool target_frame_bounds(HWND target, RECT &bounds)
    return GetWindowRect(target, &bounds) != FALSE && bounds.right > bounds.left && bounds.bottom > bounds.top;
 }
 
+bool window_shown_to_user(HWND window)
+{
+   if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
+   int cloaked = 0;
+   const HRESULT asked = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+   const bool hidden_by_composition = SUCCEEDED(asked) && cloaked != 0;
+   if (hidden_by_composition) return false;
+   RECT bounds{};
+   const bool measured = GetWindowRect(window, &bounds) != FALSE;
+   return measured && bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
 bool configure_overlay_window(HWND window)
 {
    if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return false;

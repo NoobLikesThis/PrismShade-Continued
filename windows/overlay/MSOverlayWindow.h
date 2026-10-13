@@ -14,6 +14,12 @@ bool target_client_bounds(HWND target, RECT &bounds);
 // The window's visible frame, which is what window capture delivers: DWM's
 // extended frame bounds, or the window rectangle where DWM does not answer.
 bool target_frame_bounds(HWND target, RECT &bounds);
+
+// Whether a window is one the person can actually see. Windows 11 keeps
+// SearchHost.exe and other UWP hosts prelaunched as cloaked CoreWindows that
+// take the foreground for a moment without ever appearing; an overlay that
+// treats one as another app hides itself mid-game.
+bool window_shown_to_user(HWND window);
 bool configure_overlay_window(HWND window);
 bool set_overlay_editing(HWND window, bool editing);
 bool align_overlay_window(HWND window, const RECT &bounds, bool show);

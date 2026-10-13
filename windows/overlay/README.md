@@ -38,6 +38,11 @@ Both current color and depth are required before showing the overlay on the hook
 capture needs current color only. Ctrl+Home temporarily
 permits editing input, and toggles back to game input. Home opens ReShade while editing.
 Hiding restores click-through; the editing shortcut is ignored while the game is inactive.
+A foreground window that is cloaked, hidden or without area is not a window the person
+switched to: Windows 11 keeps `SearchHost.exe` and other UWP hosts prelaunched as cloaked
+CoreWindows that take the foreground without appearing. `window_shown_to_user` reports
+that, the render loop and the shortcut both read it, and the overlay log names the
+foreground it ignores.
 Resize hides the overlay until a new frame has been drawn, preventing a blank resize surface.
 The native preview is a graphics control, not a replacement React launcher UI.
 

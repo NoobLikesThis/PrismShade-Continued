@@ -16,8 +16,12 @@ Roblox sessions now capture the client's window from outside its process, with n
 That path ran against the official client the same evening: `CAPTURE started` with the
 cursor excluded and the border declined, a 1920x1080 frame with the 1920x1057 client area
 cut out, the overlay at the client bounds, and the controller at Rendering. The overlay
-also hid and showed repeatedly as the foreground changed; the log now records who held the
-foreground and keeps the overlay up through focus changes shorter than 300 ms.
+also hid and showed repeatedly as the foreground changed. The log named the cause on the
+next run: `SearchHost.exe`, the Windows 11 search host, which stays prelaunched as a cloaked
+`Windows.UI.Core.CoreWindow` and takes the foreground without ever appearing, twice while
+the menu was open for editing. The overlay now ignores a foreground window that is cloaked,
+hidden or without area, in the render loop and in the Ctrl+Home shortcut, and keeps the
+overlay up through focus changes shorter than 300 ms.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same

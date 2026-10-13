@@ -273,7 +273,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == 1) {
       const HWND foreground = GetForegroundWindow();
-      const bool active = foreground == targetWindow || (editing && foreground == window);
+      const bool ownsForeground = foreground == targetWindow || (editing && foreground == window);
+      // As in the render loop: a foreground window the person cannot see does
+      // not mean they left the game, so the shortcut still applies.
+      const bool active = ownsForeground || !window_shown_to_user(foreground);
       if (!targetWindow || !IsWindowVisible(window) || !active) return 0;
       if (!set_overlay_editing(window, !editing)) return 0;
       editing = !editing;
@@ -408,6 +411,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // notification or a window that takes the foreground for a moment.
    constexpr ULONGLONG inactiveGraceMilliseconds = 300;
    ULONGLONG inactiveSince = 0;
+   DWORD loggedCloakedPid = 0;
    while (!done) {
       MSG message{};
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -542,7 +546,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const HWND foregroundWindow = GetForegroundWindow();
          DWORD foreground = 0;
          GetWindowThreadProcessId(foregroundWindow, &foreground);
-         const bool focused = foreground == targetPid || (editing && foreground == GetCurrentProcessId());
+         const bool ownsForeground = foreground == targetPid || (editing && foreground == GetCurrentProcessId());
+         // A foreground window the person cannot see is not an app they
+         // switched to, so the overlay keeps the state it had.
+         const bool unseenForeground = !ownsForeground && !window_shown_to_user(foregroundWindow);
+         if (unseenForeground && foreground != loggedCloakedPid) {
+            loggedCloakedPid = foreground;
+            std::fprintf(log, "FOREGROUND t=%llums ignored: not shown to the person\n",
+               static_cast<unsigned long long>(now - started));
+            log_foreground(log, foregroundWindow, foreground, now - started);
+            std::fflush(log);
+         }
+         const bool focused = ownsForeground || unseenForeground;
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;

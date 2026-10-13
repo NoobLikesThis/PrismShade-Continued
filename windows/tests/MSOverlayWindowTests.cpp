@@ -61,13 +61,24 @@ int main()
    require((GetWindowLongPtrW(overlay, GWL_EXSTYLE) & inputStyles) == inputStyles,
       "Leaving editing mode intercepts game input");
 
+   require(window_shown_to_user(target), "A shown window reads as hidden from the person");
+   require(!window_shown_to_user(nullptr), "No window reads as shown");
+   const HWND empty = CreateWindowW(windowClass.lpszClassName, L"PrismShade synthetic empty",
+      WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
+   require(empty != nullptr, "Synthetic empty window unavailable");
+   ShowWindow(empty, SW_SHOWNOACTIVATE);
+   require(!window_shown_to_user(empty), "A window with no area reads as shown");
+   DestroyWindow(empty);
+
    ShowWindow(target, SW_MINIMIZE);
+   require(!window_shown_to_user(target), "A minimized window reads as shown");
    RECT bounds{};
    require(!target_client_bounds(target, bounds), "Minimized target exposes drawable bounds");
    ShowWindow(target, SW_RESTORE);
    require(target_client_bounds(target, bounds), "Restored target cannot be followed");
    ShowWindow(target, SW_HIDE);
    require(!target_client_bounds(target, bounds), "Hidden target exposes drawable bounds");
+   require(!window_shown_to_user(target), "A hidden window reads as shown");
    DestroyWindow(overlay);
    DestroyWindow(target);
    std::cout << "Overlay client bounds, borderless styles and input restoration controls passed\n";
