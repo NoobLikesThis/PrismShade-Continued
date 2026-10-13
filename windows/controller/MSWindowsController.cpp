@@ -490,13 +490,20 @@ static BOOL WINAPI console_control(DWORD event)
 
 static bool redirect_output(const std::filesystem::path &file)
 {
+   // The process log is already open for writing in this process and the console
+   // mirror reads it live, so the reopen has to share the file. _wfreopen_s opens
+   // in secure mode and fails against that existing write handle; _wfreopen shares,
+   // which is the only reason the deprecation warning is suppressed here.
 #ifdef _MSC_VER
-   FILE *opened = nullptr;
-   if (_wfreopen_s(&opened, file.c_str(), L"a", stdout) != 0) return false;
-   if (_wfreopen_s(&opened, file.c_str(), L"a", stderr) != 0) return false;
-#else
-   if (!_wfreopen(file.c_str(), L"a", stdout) || !_wfreopen(file.c_str(), L"a", stderr)) return false;
+#pragma warning(push)
+#pragma warning(disable : 4996)
 #endif
+   const bool stdoutRedirected = _wfreopen(file.c_str(), L"a", stdout) != nullptr;
+   const bool stderrRedirected = stdoutRedirected && _wfreopen(file.c_str(), L"a", stderr) != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+   if (!stderrRedirected) return false;
    setvbuf(stdout, nullptr, _IONBF, 0);
    setvbuf(stderr, nullptr, _IONBF, 0);
    return true;
