@@ -16,6 +16,11 @@ SPEC.loader.exec_module(packaging)
 
 
 class WindowsKitNames(unittest.TestCase):
+   def setUp(self):
+      # The fixtures live under out/ so a failed run leaves nothing outside the
+      # build products directory, and a fresh checkout has no out/ yet.
+      (ROOT / "out").mkdir(exist_ok=True)
+
    def fixture(self, root, overlay):
       build = root / "build"
       build.mkdir()

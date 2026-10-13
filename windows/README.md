@@ -21,7 +21,7 @@ Runtime delivery uses the same standard LoadLibrary path, with no alternative on
 ## NVIDIA filename experiment
 
 The devs confirmed that the tester renamed the earlier preview, explaining NVIDIA's
-Euro Truck Simulator 2 label. `./tools/msdev windows package --nvidia` builds a separate
+Euro Truck Simulator 2 label. `./tools/msdev.ps1 windows package -Nvidia` builds a separate
 `out/PrismShade-Windows-NVIDIA-Test-x64.zip` with `eurotrucks2.exe`. Its injector, tray
 setup action, prerequisite check and packaged instructions use the same configured name.
 This variant can run without ReShade installed; ReShade remains an optional FX path.
@@ -62,7 +62,7 @@ macOS renderer, shared parameter ABI and quality-profile model remain intact.
 ## Build and verify
 
 On Windows 10/11 x64, install Git, Python 3.9+ with `python` on PATH, CMake 3.28+ and Visual
-Studio 2022 C++/Windows SDK. From the full repository root in PowerShell:
+Studio 2022 C++/Windows SDK. From the repository root in PowerShell:
 
 ```powershell
 ./tools/msdev.ps1 windows verify
@@ -70,24 +70,30 @@ Studio 2022 C++/Windows SDK. From the full repository root in PowerShell:
 ```
 
 The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs nineteen CTest entries: eight portable and eleven native controls,
-then repository consistency.
+then repository consistency through `tools/verify_repository.py`.
 The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
 Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
 `Testing/Temporary/LastTest.log` in that build directory. MSVC and PowerShell execution
 have not been verified on the macOS host.
 
-On macOS with CMake, Python and Git:
+On macOS or Linux with CMake, Python and Git, the portable checks run without a Windows
+toolchain:
 
 ```bash
-./tools/msdev windows verify
-MS_PROFILE=strict ./tools/msdev verify
+python3 tools/verify_repository.py
+cmake -S windows -B out/host -DBUILD_TESTING=ON
+cmake --build out/host --parallel
+ctest --test-dir out/host --output-on-failure
 ```
 
-With the MinGW-w64 x64 toolchain installed:
+With the MinGW-w64 x64 toolchain installed, the native targets cross-compile through
+`windows/cmake/mingw-x64.cmake`:
 
 ```bash
-./tools/msdev windows cross-build
-./tools/msdev windows package
+cmake -S windows -B out/windows-x64-cross -DBUILD_TESTING=ON \
+   -DCMAKE_TOOLCHAIN_FILE=windows/cmake/mingw-x64.cmake
+cmake --build out/windows-x64-cross --parallel
+python3 tools/package_windows.py --build out/windows-x64-cross/artifacts
 ```
 
 Cross-builds compile the native controls but do not execute Windows binaries on macOS.
