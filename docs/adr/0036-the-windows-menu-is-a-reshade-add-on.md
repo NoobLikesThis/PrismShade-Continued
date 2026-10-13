@@ -1,7 +1,8 @@
 # ADR 0036: The Windows menu is a ReShade add-on
 
-Status: accepted for implementation; loading inside an installed ReShade and the look in
-game are unverified
+Status: accepted for implementation; loaded by ReShade 6.8.0 with full add-on support on
+Windows 11 on 2026-10-13 (`Registered add-on "PrismShade"` against API version 20, clean
+unregister on exit); the menu's look and behavior in the ReShade window are unverified
 
 Date: 2026-10-13
 

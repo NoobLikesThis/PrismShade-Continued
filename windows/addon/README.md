@@ -19,5 +19,13 @@ only. It needs the ReShade build with full add-on support: ReShade's regular bui
 load `.addon` files and says so in `ReShade.log`. Edits save to the current preset a second
 after the last change, or at once with the Save button.
 
+ReShade 6.8.0.2155 with full add-on support, installed for the kit's `overlay.exe` on
+Windows 11 with an NVIDIA RTX 5060, loaded the add-on on 2026-10-13: `ReShade.log` recorded
+`Loading add-on from '...\PrismShade.addon'`, `Registered add-on "PrismShade" v0.0.0.0 using
+ReShade API version 20`, the add-on's own `PrismShade menu registered` line, and
+`Unregistered add-on "PrismShade"` at exit. The `v0.0.0.0` is ReShade reading a version
+resource the add-on does not carry. The tab's drawing, effect toggles, settings and preset
+saving inside ReShade's window still await the tester's screenshot and log.
+
 Out of scope here: the overlay process's own settings (hotkeys, frame pacing, depth views),
 which need a bridge between the add-on and `overlay.exe`.

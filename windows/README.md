@@ -2,7 +2,9 @@
 
 Status: persistent console and manual ReShade-host test kit implemented, x64
 cross-compiled and, since 2026-10-12, built and verified with MSVC on Windows 11 against
-its own synthetic host. ReShade, NVIDIA and Roblox execution await tester evidence.
+its own synthetic host. ReShade 6.8.0 loaded `PrismShade.addon` into the kit's `overlay.exe`
+on 2026-10-13; the menu's behavior in its window, NVIDIA and Roblox execution await tester
+evidence.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
@@ -145,7 +147,7 @@ in the kit.
 | [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
 | [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
 | [overlay/](overlay/README.md) | ReShade host, click-through window and setup preview | Cross-compiled; ReShade/presentation pending |
-| [addon/](addon/README.md) | `PrismShade.addon`: the menu inside ReShade's overlay | Model unit tests pass; loading inside ReShade pending |
+| [addon/](addon/README.md) | `PrismShade.addon`: the menu inside ReShade's overlay | Loaded by ReShade 6.8.0 on Windows 11; the tab's behavior pending |
 | `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
 
 ## Shared-code audit
