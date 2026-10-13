@@ -43,7 +43,11 @@ HDR's three sliders, the switches card, and Settings with the look, controls, ke
 folders cards, in Segoe UI after `ReShade.ini named no font; set Segoe UI 15` in
 `ReShade.log`. The first look showed the overlay key as a bare backtick glyph and the GitHub
 link drawn dim; the key is now named and the link is a button. Preset saving, the Simple
-view tab's way back from ReShade's window, and the look in game remain to check.
+view tab's way back from ReShade's window, and the look in game remain to check. The menu
+then drew over a live Roblox session on the capture path, with the preset, its effects and
+their settings; ReShade's Add-ons page read `PrismShade 0.2.0.0` from the new version
+resource, Home carried the no-depth notice, and switching Effects off and on through the
+menu changed the game's image.
 
 When the overlay captures the game's window there is no scene depth
 ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)), and

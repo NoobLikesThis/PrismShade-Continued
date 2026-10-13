@@ -1,11 +1,13 @@
 # ADR 0038: Windows color comes from window capture
 
-Status: accepted by the owner on 2026-10-13; implemented the same day in `overlay.exe` and
-`injector.exe`, with the window capture control as its positive control, and run against
-the official client the same evening: the overlay captured the maximized Roblox window at
-1920x1080, cut its 1920x1057 client area out, and the controller reported Rendering
+Status: accepted, implemented and verified over the official client on 2026-10-13
 
 Date: 2026-10-13
+
+The overlay captured the maximized Roblox window at 1920x1080, cut its 1920x1057 client
+area out, drew the PrismShade menu over the game, and switching Effects off and on changed
+the live image between the game's raw look and the color effect's. Ambient occlusion,
+reflections and depth of field changed nothing, as this decision says they cannot.
 
 ## Context
 

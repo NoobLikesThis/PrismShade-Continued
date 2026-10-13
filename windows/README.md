@@ -1,10 +1,14 @@
 # PrismShade Windows
 
-Status: persistent console and manual ReShade-host test kit implemented, x64
-cross-compiled and, since 2026-10-12, built and verified with MSVC on Windows 11 against
-its own synthetic host. ReShade 6.8.0 loaded `PrismShade.addon` into the kit's `overlay.exe`
-on 2026-10-13; the menu's behavior in its window, NVIDIA and Roblox execution await tester
-evidence. On 2026-10-13 a capture attempt against the stock client (the official
+Status: working over Roblox since 2026-10-13. `overlay.exe` captures the Roblox window from
+outside its process, the installed ReShade runs effects on those frames, `PrismShade.addon`
+draws the menu over the game, and switching Effects off and on visibly changed the image in
+a live session. Nothing is loaded into Roblox. Depth effects cannot work on this path and
+the menu says so. NVIDIA filter recognition is still untested.
+
+The kit is x64 cross-compiled and, since 2026-10-12, built and verified with MSVC on
+Windows 11 against its own synthetic host. ReShade 6.8.0 loaded `PrismShade.addon` into the
+kit's `overlay.exe` on 2026-10-13. On 2026-10-13 a capture attempt against the stock client (the official
 `RobloxPlayerBeta.exe`, PID 98596, started without a bootstrapper) ended as the 2026-10-08
 tester run did: the remote
 library thread finished with `0xC000071C` (`STATUS_INVALID_THREAD`), no runtime module was
@@ -30,7 +34,10 @@ notice, ReShade's Add-ons page read `PrismShade 0.2.0.0`, and the image was the 
 ambient occlusion, reflections and depth of field switched on and off. That session also
 lost its open menu five times, when another window took the foreground while the overlay
 was taking input; the overlay now remembers that choice and restores it when it shows
-again.
+again, which the tester confirmed. The last gap closed the same evening: with one color
+effect on, switching Effects off and on changed the live Roblox image between its raw,
+cool, desaturated look and a warm, saturated one, so the captured frames do reach ReShade
+and its output does reach the screen.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
