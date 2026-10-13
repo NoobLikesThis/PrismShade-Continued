@@ -15,7 +15,8 @@ through a keyed-mutex texture and raw depth through a pipe to `overlay.exe`
 control of that path passes against the kit's synthetic host.
 
 Against the stock client it does not get in. On 2026-10-08 (tester, macOS playbook) and
-again on 2026-10-13 (`RobloxPlayerBeta.exe` PID 98596, this kit) the remote library thread
+again on 2026-10-13 (the official `RobloxPlayerBeta.exe`, PID 98596, started without a
+bootstrapper, this kit) the remote library thread
 ended with `0xC000071C`, `STATUS_INVALID_THREAD`, before `LoadLibraryW` ran: `LoadLibraryW`
 returns a module handle, never a status, and no module was observed afterwards. The module
 snapshots needed no retries, so the race retried since 2026-10-13 was not the cause. Roblox

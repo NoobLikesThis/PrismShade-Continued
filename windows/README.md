@@ -4,8 +4,9 @@ Status: persistent console and manual ReShade-host test kit implemented, x64
 cross-compiled and, since 2026-10-12, built and verified with MSVC on Windows 11 against
 its own synthetic host. ReShade 6.8.0 loaded `PrismShade.addon` into the kit's `overlay.exe`
 on 2026-10-13; the menu's behavior in its window, NVIDIA and Roblox execution await tester
-evidence. On 2026-10-13 a capture attempt against the stock client
-(`RobloxPlayerBeta.exe`, PID 98596) ended as the 2026-10-08 tester run did: the remote
+evidence. On 2026-10-13 a capture attempt against the stock client (the official
+`RobloxPlayerBeta.exe`, PID 98596, started without a bootstrapper) ended as the 2026-10-08
+tester run did: the remote
 library thread finished with `0xC000071C` (`STATUS_INVALID_THREAD`), no runtime module was
 observed afterwards, every module snapshot needed zero retries, and Roblox stayed open.
 Roblox's process rejects remote-thread delivery; the hook-based capture path does not reach
