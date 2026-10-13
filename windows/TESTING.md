@@ -69,9 +69,19 @@ if the baseline needs to continue after signing out or restarting Windows.
 
 Extract the **entire kit** into a permanent writable folder before setup.
 
-Install ReShade for `overlay.exe` using the official [ReShade installer](https://reshade.me/).
-Choose **DirectX 10/11/12**, then select the shader packs you want. The standard kit requires
+Install ReShade for `overlay.exe` using the official [ReShade installer](https://reshade.me/),
+the download named **with full add-on support**: the regular build does not load add-ons, and
+the PrismShade menu is one. Choose **DirectX 10/11/12**, then select the shader packs you
+want. The standard kit requires
 this installation. Shader packs and ReShade itself are not bundled.
+
+`PrismShade.addon` from this kit already sits beside the ReShade DLL the installer places next
+to `overlay.exe`, so ReShade loads it on the next start. Press **Home** in the colored preview
+and the **PrismShade** tab appears beside ReShade's Home: the preset, every effect with its
+switch and settings, and **Add an effect**. `ReShade.log` beside `overlay.exe` is the control:
+`Loading add-on from '...PrismShade.addon'` and `PrismShade menu registered` mean it loaded;
+`Skipped loading add-on ... limited add-on functionality` means the regular ReShade build is
+installed. The menu's own settings (accent, size) are in `PrismShade.ini` beside it.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
 **Configure ReShade**. Press **Home** in the colored preview, choose effects and save your
@@ -234,9 +244,10 @@ With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: nineteen CTest entries and repository consistency pass, as they did on
-2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s). Eight portable entries
-cover loader preflight, frame/depth/color packets, manual launch, session lifecycle, coverage and packaging.
+Expected: twenty CTest entries and repository consistency pass; nineteen did on
+2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model entry was added.
+Nine portable entries cover loader preflight, frame/depth/color packets, manual launch,
+session lifecycle, the menu model, coverage and packaging.
 Eleven native entries cover process logging fallback, saved fixture failure diagnostics,
 targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic
 GPU paths, plus capture preparation, ordinary delivery and restricted-policy loader controls. The shutdown regression checks unrelated owned windows, another process's matching

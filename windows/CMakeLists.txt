@@ -33,6 +33,15 @@ endfunction()
 
 prismshade_windows_warnings(prismshade_windows_transport)
 
+# The menu's ReShade-free parts: which effects are listed, which widget a
+# uniform draws with, and the window preferences. Portable, so the unit tests
+# run wherever the repository builds.
+add_library(prismshade_menu_model STATIC addon/MSMenuModel.cpp addon/MSMenuPrefs.cpp)
+target_include_directories(prismshade_menu_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/addon")
+target_compile_features(prismshade_menu_model PUBLIC cxx_std_17)
+set_target_properties(prismshade_menu_model PROPERTIES CXX_EXTENSIONS OFF)
+prismshade_windows_warnings(prismshade_menu_model)
+
 if(WIN32)
    enable_language(C)
    add_compile_definitions(UNICODE _UNICODE)
@@ -109,6 +118,25 @@ if(WIN32)
    if(MINGW)
       target_link_options(PrismShadeRuntime PRIVATE -static)
    endif()
+   # The PrismShade menu, loaded by the ReShade the tester installs into the
+   # overlay process. It compiles against the vendored ReShade add-on API and
+   # ImGui headers only; every implementation comes from that ReShade at run
+   # time. The vendored headers are system includes so first-party strict
+   # warnings do not apply to upstream code.
+   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSReShadeWidgets.cpp)
+   set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
+   target_include_directories(PrismShadeAddon SYSTEM PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui-docking")
+   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model)
+   target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
+   prismshade_windows_warnings(PrismShadeAddon)
+   if(MSVC)
+      target_compile_options(PrismShadeAddon PRIVATE /external:anglebrackets /external:W0)
+   endif()
+   if(MINGW)
+      target_link_options(PrismShadeAddon PRIVATE -static)
+   endif()
    if(BUILD_TESTING)
       add_executable(prismshade_fixture_shutdown_tests tests/MSFixtureShutdownTests.cpp)
       target_include_directories(prismshade_fixture_shutdown_tests PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -150,7 +178,7 @@ if(WIN32)
          PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
-      PrismShadeLoaderControl PrismShadeLoaderReject)
+      PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
       foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
          set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${configuration} "${CMAKE_BINARY_DIR}/artifacts")
@@ -193,6 +221,13 @@ if(BUILD_TESTING)
    target_compile_features(prismshade_control_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_control_tests)
    add_test(NAME prismshade_control COMMAND prismshade_control_tests)
+   add_executable(prismshade_menu_model_tests tests/MSMenuModelTests.cpp)
+   target_link_libraries(prismshade_menu_model_tests PRIVATE prismshade_menu_model)
+   prismshade_windows_warnings(prismshade_menu_model_tests)
+   if(MINGW)
+      target_link_options(prismshade_menu_model_tests PRIVATE -static)
+   endif()
+   add_test(NAME prismshade_menu_model COMMAND prismshade_menu_model_tests)
    add_test(NAME prismshade_windows_source_coverage
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_repository_coverage.py")
    add_test(NAME prismshade_windows_package

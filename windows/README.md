@@ -49,6 +49,13 @@ and can observe that attachment through its Generic Depth support. Depth directi
 projection, scene ownership and ReShade depth selection still require visual controls.
 No projection or camera values are synthesized.
 
+The PrismShade menu is a ReShade add-on, `PrismShade.addon`, loaded by the installed ReShade
+beside `overlay.exe`: the macOS simple view (preset picker, one switch per effect, each
+effect's settings, a searchable list to add more) as a tab in ReShade's own overlay, driving
+techniques, uniforms and presets through ReShade's add-on API
+([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)). It needs the ReShade
+build with full add-on support.
+
 The overlay uses an HWND-backed D3D11 swapchain so ReShade can register its settings-menu
 input handler. Layered/transparent/no-activate window styles preserve game input. It follows
 the game client bounds, hides on focus loss/minimize and hides when color or depth is
@@ -70,7 +77,7 @@ Studio 2022 C++/Windows SDK. From the repository root in PowerShell:
 ./tools/msdev.ps1 windows package
 ```
 
-The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs nineteen CTest entries: eight portable and eleven native controls,
+The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs twenty CTest entries: nine portable and eleven native controls,
 then repository consistency through `tools/verify_repository.py`.
 The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
 Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
@@ -123,6 +130,7 @@ separately; none are downloaded silently or included in the kit.
 | [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
 | [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
 | [overlay/](overlay/README.md) | ReShade host, click-through window and setup preview | Cross-compiled; ReShade/presentation pending |
+| [addon/](addon/README.md) | `PrismShade.addon`: the menu inside ReShade's overlay | Model unit tests pass; loading inside ReShade pending |
 | `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
 
 ## Shared-code audit

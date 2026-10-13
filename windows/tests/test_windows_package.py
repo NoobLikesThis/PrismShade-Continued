@@ -32,7 +32,7 @@ class WindowsKitNames(unittest.TestCase):
       struct.pack_into("<H", data, 88, 0x20B)
       for name in ("injector.exe", overlay, "PrismShadeRuntime.dll", "prismshade-injector.exe",
          "prismshade-depth.exe", "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll",
-         "PrismShadeLoaderReject.dll"):
+         "PrismShadeLoaderReject.dll", "PrismShade.addon"):
          (build / name).write_bytes(data)
       (build / "windows-kit.json").write_text(json.dumps({"overlay_executable": overlay}))
       (root / "windows").mkdir()
@@ -44,6 +44,10 @@ class WindowsKitNames(unittest.TestCase):
       (root / "LICENSE").write_text("Test license\n")
       (root / "third_party/minhook").mkdir(parents=True)
       (root / "third_party/minhook/LICENSE.txt").write_text("Test dependency license\n")
+      (root / "third_party/reshade-api").mkdir(parents=True)
+      (root / "third_party/reshade-api/LICENSE.md").write_text("Test API license\n")
+      (root / "third_party/imgui-docking").mkdir(parents=True)
+      (root / "third_party/imgui-docking/LICENSE.txt").write_text("Test header license\n")
       return build
 
    def test_renamed_build_packages_matching_executable_and_instructions(self):
@@ -61,6 +65,9 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("test-loader.cmd", names)
             self.assertIn("PrismShadeLoaderControl.dll", names)
             self.assertIn("PrismShadeLoaderReject.dll", names)
+            self.assertIn("PrismShade.addon", names)
+            self.assertIn("ReShade-API-LICENSE.md", names)
+            self.assertIn("ImGui-LICENSE.txt", names)
             prefix = "PrismShade-Windows-NVIDIA-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
             self.assertIn("`eurotrucks2.exe`", readme)
@@ -80,6 +87,8 @@ class WindowsKitNames(unittest.TestCase):
             self.assertFalse(manifest["requires_reshade"])
             self.assertIn("Open eurotrucks2.exe manually", manifest["startup"])
             self.assertEqual(manifest["build"], "2026-10-09-bootstrap-clients")
+            self.assertIn("PrismShade.addon", manifest["sha256"])
+            self.assertIn("full add-on support", manifest["menu_addon"])
             for name, digest in manifest["sha256"].items():
                self.assertEqual(hashlib.sha256(package.read(prefix + name)).hexdigest(), digest)
 

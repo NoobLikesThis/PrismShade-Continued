@@ -16,6 +16,7 @@ WINDOWS_ENTRYPOINT = "tools/msdev.ps1"
 ACTIVE_DOCUMENTS = {
    "windows/README.md",
    "windows/TESTING.md",
+   "windows/addon/README.md",
    "windows/bridge/README.md",
    "windows/loaders/README.md",
    "windows/overlay/README.md",
