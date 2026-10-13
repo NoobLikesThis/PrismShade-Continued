@@ -96,7 +96,13 @@ toolchain. The synthetic host is not Roblox: focus requests were denied there, w
 controller reports as expected. On 2026-10-13 the loader control failed once in three runs
 of the same binaries: the module snapshot of the synthetic host returned `ERROR_BAD_LENGTH`
 (24) while the graphics driver was still loading after device creation. The loader now
-retries that snapshot as Windows documents, and the `LOAD` lines count the retries.
+retries that snapshot as Windows documents, and the `LOAD` lines count the retries. The
+first Windows package followed on the same day: 20 of 20 CTest entries, repository
+consistency, then `PrismShade-Windows-ReShade-Test-x64.zip` with its checksum; every lookup
+in that run reported zero retries, so the retry itself has not yet been observed absorbing
+the race. The first package step on Windows had failed before that on a root `LICENSE` the
+packager copies and the repository did not carry; the file is now tracked and the
+repository check requires every path the packager copies.
 
 On macOS or Linux with CMake, Python and Git, the portable checks run without a Windows
 toolchain:
