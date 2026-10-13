@@ -76,7 +76,7 @@ if(WIN32)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)
-   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp)
+   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -183,6 +183,10 @@ if(WIN32)
       add_test(NAME prismshade_windows_restricted_loader_control COMMAND prismshade-depth-host --restricted-loader-self-test)
       set_tests_properties(prismshade_windows_loader_control prismshade_windows_restricted_loader_control
          PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+      # The overlay captures its own window through Windows.Graphics.Capture
+      # and must read the preview pattern back from the frames (ADR 0038).
+      add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
+      set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon)

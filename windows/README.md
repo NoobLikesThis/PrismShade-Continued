@@ -10,8 +10,10 @@ tester run did: the remote
 library thread finished with `0xC000071C` (`STATUS_INVALID_THREAD`), no runtime module was
 observed afterwards, every module snapshot needed zero retries, and Roblox stayed open.
 Roblox's process rejects remote-thread delivery; the hook-based capture path does not reach
-it, and no alternative loader is added
-([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md), proposed).
+it, and no alternative loader is added. The owner accepted
+[ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md) the same day:
+Roblox sessions now capture the client's window from outside its process, with no depth;
+the first run of that path against Roblox is pending.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
@@ -45,11 +47,20 @@ remain live tester gates. A recognized game label does not establish these behav
 
 ## Architecture
 
-`PrismShadeRuntime.dll` observes immediate-context D3D11 draws and Present. It publishes
-the actual presented color through a single-sample RGBA8/BGRA8 keyed-mutex texture and a
-small local metadata pipe. The consumer chooses the advertised adapter, checks the real
-texture descriptor, copies into its own texture and returns ownership. No desktop capture
-or overlay feedback loop is used. The original game Present remains the terminal call.
+For Roblox, `overlay.exe` takes the client's frame through Windows.Graphics.Capture of the
+Roblox window, from outside its process, into the D3D11 texture ReShade observes, and
+presents it in its own window ([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)).
+Window capture delivers the window's composed surface, so the overlay covering it is not in
+the frames and nothing is loaded into Roblox. There is no depth on this path. The controller
+marks such a session with the window-capture flag on the control pipe.
+
+The hook path stays for a client that accepts loading (`injector.exe --hook-capture`) and
+for the synthetic controls. `PrismShadeRuntime.dll` observes immediate-context D3D11 draws
+and Present. It publishes the actual presented color through a single-sample RGBA8/BGRA8
+keyed-mutex texture and a small local metadata pipe. The consumer chooses the advertised
+adapter, checks the real texture descriptor, copies into its own texture and returns
+ownership. No desktop capture or overlay feedback loop is used. The original game Present
+remains the terminal call.
 
 Raw single-sample depth still arrives through the bounded diagnostic pixel pipe at at
 most 10 Hz. The overlay uploads current candidate samples and writes an independent D32
@@ -90,7 +101,7 @@ Studio 2022 C++/Windows SDK. From the repository root in PowerShell:
 ./tools/msdev.ps1 windows package
 ```
 
-The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs twenty CTest entries: nine portable and eleven native controls,
+The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs twenty-one CTest entries: nine portable and twelve native controls,
 then repository consistency through `tools/verify_repository.py`.
 The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
 Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
@@ -157,7 +168,7 @@ in the kit.
 | [loaders/](loaders/README.md) | PID/creation-time-specific standard runtime delivery | Cross-compiled; real-client loading pending |
 | [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
 | [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
-| [overlay/](overlay/README.md) | ReShade host, click-through window and setup preview | Cross-compiled; ReShade/presentation pending |
+| [overlay/](overlay/README.md) | ReShade host, window capture, click-through window and setup preview | ReShade loaded in the preview; window capture of Roblox pending |
 | [addon/](addon/README.md) | `PrismShade.addon`: the simple view window and ReShade's window as the advanced view | Loaded by ReShade 6.8.0 on Windows 11; the first tab drove effects; the simple window pending |
 | `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
 

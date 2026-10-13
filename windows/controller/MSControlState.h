@@ -19,6 +19,10 @@ enum class ControlStage : std::uint32_t {
 };
 inline constexpr std::uint32_t ControlActivate = 1;
 inline constexpr std::uint32_t ControlShutdown = 2;
+// The session captures the target's window from outside its process and
+// carries no depth (ADR 0038); without it the session is the hook path.
+inline constexpr std::uint32_t ControlWindowCapture = 4;
+inline constexpr std::uint32_t ControlKnownFlags = ControlActivate | ControlShutdown | ControlWindowCapture;
 inline constexpr std::uint32_t ControlIdentityError = 1168;
 
 struct ControlMessage {
@@ -66,7 +70,7 @@ inline bool decode_control(const ControlPacket &packet, ControlMessage &message)
    const auto operation = get(8, 4);
    const auto stage = get(12, 4);
    const auto flags = get(20, 4);
-   if (operation < 1 || operation > 4 || stage > static_cast<std::uint32_t>(ControlStage::FocusDenied) || flags > 3) return false;
+   if (operation < 1 || operation > 4 || stage > static_cast<std::uint32_t>(ControlStage::FocusDenied) || flags > ControlKnownFlags) return false;
    message = {static_cast<ControlOperation>(operation), static_cast<ControlStage>(stage),
       static_cast<std::uint32_t>(get(16, 4)), static_cast<std::uint32_t>(flags),
       {static_cast<std::uint32_t>(get(24, 4)), get(32, 8)},
@@ -109,7 +113,12 @@ public:
       sessions_.push_back(session);
       return true;
    }
-   void ready(ProcessIdentity target) { if (auto *session = find(target)) session->message.stage = ControlStage::Ready; }
+   void ready(ProcessIdentity target, bool windowCapture = false) {
+      if (auto *session = find(target)) {
+         session->message.stage = ControlStage::Ready;
+         if (windowCapture) session->message.flags |= ControlWindowCapture;
+      }
+   }
    void fail(ProcessIdentity target, std::uint32_t error) {
       if (auto *session = find(target)) { session->message.stage = ControlStage::Failed; session->message.error = error; }
    }
@@ -157,7 +166,7 @@ public:
       if (auto *session = find(target); session && session->message.renderer == renderer) {
          session->message.renderer = {};
          session->message.stage = stopping_ ? ControlStage::Stopping : ControlStage::Ready;
-         session->message.flags = 0;
+         session->message.flags &= ControlWindowCapture;
          session->message.error = 0;
       }
    }

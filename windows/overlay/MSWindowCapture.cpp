@@ -1,0 +1,404 @@
+#include "MSWindowCapture.h"
+
+#include <algorithm>
+#include <cstring>
+#include <cwchar>
+#include <inspectable.h>
+#include <roapi.h>
+#include <winstring.h>
+
+// The capture types are WinRT ABI interfaces. The shipping MSVC build takes
+// Microsoft's declarations from the Windows SDK, so the vtables and IIDs are
+// theirs. MinGW's SDK stops at IGraphicsCaptureSession, so the cross-compile
+// check carries the same declarations here; it compiles the class and never
+// ships.
+#ifdef _MSC_VER
+#pragma warning(push, 3)
+#include <windows.graphics.capture.h>
+#include <windows.graphics.capture.interop.h>
+#include <windows.graphics.directx.direct3d11.interop.h>
+#pragma warning(pop)
+#endif
+
+namespace prismshade::windows {
+
+namespace {
+
+#ifdef _MSC_VER
+
+namespace abi = ABI::Windows::Graphics::Capture;
+using ABI::Windows::Foundation::IClosable;
+using ABI::Windows::Graphics::SizeInt32;
+using ABI::Windows::Graphics::DirectX::DirectXPixelFormat;
+using ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized;
+using ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
+using ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
+using Windows::Graphics::DirectX::Direct3D11::IDirect3DDxgiInterfaceAccess;
+using ItemInterop = IGraphicsCaptureItemInterop;
+
+template <typename Interface>
+const IID &iid_of()
+{
+   return __uuidof(Interface);
+}
+
+#else
+
+struct SizeInt32 {
+   INT32 Width;
+   INT32 Height;
+};
+
+struct EventRegistrationToken {
+   INT64 value;
+};
+
+enum DirectXPixelFormat : int {
+   DirectXPixelFormat_B8G8R8A8UIntNormalized = 87,
+};
+
+struct IDirect3DDevice : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE Trim() = 0;
+};
+
+struct IDirect3DSurface : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_Description(void *description) = 0;
+};
+
+struct IClosable : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE Close() = 0;
+};
+
+namespace abi {
+
+struct IGraphicsCaptureItem : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_DisplayName(HSTRING *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE get_Size(SizeInt32 *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE add_Closed(void *handler, EventRegistrationToken *token) = 0;
+   virtual HRESULT STDMETHODCALLTYPE remove_Closed(EventRegistrationToken token) = 0;
+};
+
+struct IGraphicsCaptureSession : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE StartCapture() = 0;
+};
+
+struct IGraphicsCaptureSession2 : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_IsCursorCaptureEnabled(unsigned char *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE put_IsCursorCaptureEnabled(unsigned char value) = 0;
+};
+
+struct IGraphicsCaptureSession3 : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_IsBorderRequired(unsigned char *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE put_IsBorderRequired(unsigned char value) = 0;
+};
+
+struct IGraphicsCaptureSessionStatics : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE IsSupported(unsigned char *value) = 0;
+};
+
+struct IDirect3D11CaptureFrame : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_Surface(IDirect3DSurface **value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE get_SystemRelativeTime(INT64 *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE get_ContentSize(SizeInt32 *value) = 0;
+};
+
+struct IDirect3D11CaptureFramePool : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE Recreate(IDirect3DDevice *device, DirectXPixelFormat format, INT32 buffers, SizeInt32 size) = 0;
+   virtual HRESULT STDMETHODCALLTYPE TryGetNextFrame(IDirect3D11CaptureFrame **frame) = 0;
+   virtual HRESULT STDMETHODCALLTYPE add_FrameArrived(void *handler, EventRegistrationToken *token) = 0;
+   virtual HRESULT STDMETHODCALLTYPE remove_FrameArrived(EventRegistrationToken token) = 0;
+   virtual HRESULT STDMETHODCALLTYPE CreateCaptureSession(IGraphicsCaptureItem *item, IGraphicsCaptureSession **session) = 0;
+   virtual HRESULT STDMETHODCALLTYPE get_DispatcherQueue(void **queue) = 0;
+};
+
+struct IDirect3D11CaptureFramePoolStatics2 : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE CreateFreeThreaded(IDirect3DDevice *device, DirectXPixelFormat format, INT32 buffers,
+                                                       SizeInt32 size, IDirect3D11CaptureFramePool **pool) = 0;
+};
+
+}
+
+struct ItemInterop : IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE CreateForWindow(HWND window, REFIID iid, void **item) = 0;
+   virtual HRESULT STDMETHODCALLTYPE CreateForMonitor(HMONITOR monitor, REFIID iid, void **item) = 0;
+};
+
+struct IDirect3DDxgiInterfaceAccess : IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE GetInterface(REFIID iid, void **object) = 0;
+};
+
+// Only the interfaces the class asks for by IID; the rest come typed out of
+// factory and pool methods.
+template <typename Interface>
+const IID &iid_of();
+
+#define PRISMSHADE_IID(Interface, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
+   template <> \
+   const IID &iid_of<Interface>() \
+   { \
+      static const IID iid = {l, w1, w2, {b1, b2, b3, b4, b5, b6, b7, b8}}; \
+      return iid; \
+   }
+
+PRISMSHADE_IID(abi::IGraphicsCaptureItem, 0x79C3F95B, 0x31F7, 0x4EC2, 0xA4, 0x64, 0x63, 0x2E, 0xF5, 0xD3, 0x07, 0x60)
+PRISMSHADE_IID(abi::IGraphicsCaptureSession2, 0x2C39AE40, 0x7D2E, 0x5044, 0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E)
+PRISMSHADE_IID(abi::IGraphicsCaptureSession3, 0xF2CDD966, 0x22AE, 0x5EA1, 0x95, 0x96, 0x3A, 0x28, 0x93, 0x44, 0xC3, 0xBE)
+PRISMSHADE_IID(abi::IGraphicsCaptureSessionStatics, 0x2224A540, 0x5974, 0x49AA, 0xB2, 0x32, 0x08, 0x82, 0x53, 0x6F, 0x4C, 0xB5)
+PRISMSHADE_IID(abi::IDirect3D11CaptureFramePoolStatics2, 0x589B103F, 0x6BBC, 0x5DF5, 0xA9, 0x91, 0x02, 0xE2, 0x8B, 0x3B, 0x66, 0xD5)
+PRISMSHADE_IID(ItemInterop, 0x3628E81B, 0x3CAC, 0x4C60, 0xB7, 0xF4, 0x23, 0xCE, 0x0E, 0x0C, 0x33, 0x56)
+PRISMSHADE_IID(IDirect3DDevice, 0xA37624AB, 0x8D5F, 0x4650, 0x9D, 0x3E, 0x9E, 0xAE, 0x3D, 0x9B, 0xC6, 0x70)
+PRISMSHADE_IID(IDirect3DDxgiInterfaceAccess, 0xA9B3D012, 0x3DF2, 0x4EE3, 0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1)
+PRISMSHADE_IID(IClosable, 0x30D5A829, 0x7FA4, 0x4026, 0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E)
+
+#undef PRISMSHADE_IID
+
+#endif
+
+template <class Type>
+using Pointer = Microsoft::WRL::ComPtr<Type>;
+
+constexpr INT32 kPoolBuffers = 2;
+constexpr const wchar_t *kItemClass = L"Windows.Graphics.Capture.GraphicsCaptureItem";
+constexpr const wchar_t *kPoolClass = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+constexpr const wchar_t *kSessionClass = L"Windows.Graphics.Capture.GraphicsCaptureSession";
+
+// The WinRT entry points, bound at run time so an older Windows without them
+// reports a missing export rather than a missing DLL at load.
+struct Runtime {
+   HRESULT(WINAPI *initialize)(RO_INIT_TYPE) = nullptr;
+   HRESULT(WINAPI *activation_factory)(HSTRING, REFIID, void **) = nullptr;
+   HRESULT(WINAPI *string_reference)(PCWSTR, UINT32, HSTRING_HEADER *, HSTRING *) = nullptr;
+   HRESULT(WINAPI *device_from_dxgi)(IDXGIDevice *, IInspectable **) = nullptr;
+
+   bool complete() const
+   {
+      return initialize && activation_factory && string_reference && device_from_dxgi;
+   }
+};
+
+const Runtime &runtime()
+{
+   static const Runtime loaded = [] {
+      Runtime result;
+      const HMODULE combase = LoadLibraryW(L"combase.dll");
+      const HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
+      if (combase) {
+         result.initialize = function_address<decltype(result.initialize)>(combase, "RoInitialize");
+         result.activation_factory = function_address<decltype(result.activation_factory)>(combase, "RoGetActivationFactory");
+         result.string_reference = function_address<decltype(result.string_reference)>(combase, "WindowsCreateStringReference");
+      }
+      if (d3d11) {
+         result.device_from_dxgi = function_address<decltype(result.device_from_dxgi)>(d3d11, "CreateDirect3D11DeviceFromDXGIDevice");
+      }
+      return result;
+   }();
+   return loaded;
+}
+
+HRESULT initialize_runtime()
+{
+   const Runtime &entry = runtime();
+   if (!entry.complete()) return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+   const HRESULT result = entry.initialize(RO_INIT_MULTITHREADED);
+   // The thread may already hold an apartment of the other kind; activation
+   // still works in it.
+   const bool usable = SUCCEEDED(result) || result == RPC_E_CHANGED_MODE;
+   return usable ? S_OK : result;
+}
+
+template <typename Interface>
+HRESULT activation_factory(const wchar_t *className, Pointer<Interface> &factory)
+{
+   const Runtime &entry = runtime();
+   HSTRING_HEADER header{};
+   HSTRING name = nullptr;
+   const HRESULT named = entry.string_reference(className, static_cast<UINT32>(std::wcslen(className)), &header, &name);
+   if (FAILED(named)) return named;
+   return entry.activation_factory(name, iid_of<Interface>(), reinterpret_cast<void **>(factory.ReleaseAndGetAddressOf()));
+}
+
+void close(IInspectable *object)
+{
+   if (!object) return;
+   Pointer<IClosable> closable;
+   if (SUCCEEDED(object->QueryInterface(iid_of<IClosable>(), reinterpret_cast<void **>(closable.GetAddressOf())))) closable->Close();
+}
+
+}
+
+struct WindowCapture::State {
+   HWND window = nullptr;
+   HRESULT lastResult = S_OK;
+   bool cursorExcluded = false;
+   bool borderRemoved = false;
+   unsigned long long frames = 0;
+   SizeInt32 poolSize{};
+   Pointer<IDirect3DDevice> device;
+   Pointer<abi::IGraphicsCaptureItem> item;
+   Pointer<abi::IDirect3D11CaptureFramePool> pool;
+   Pointer<abi::IGraphicsCaptureSession> session;
+   Pointer<abi::IDirect3D11CaptureFrame> frame;
+};
+
+WindowCapture::WindowCapture() : state_(std::make_unique<State>()) {}
+
+WindowCapture::~WindowCapture()
+{
+   stop();
+}
+
+bool WindowCapture::supported(HRESULT &result)
+{
+   result = initialize_runtime();
+   if (FAILED(result)) return false;
+   Pointer<abi::IGraphicsCaptureSessionStatics> statics;
+   result = activation_factory(kSessionClass, statics);
+   if (FAILED(result)) return false;
+   unsigned char value = 0;
+   result = statics->IsSupported(&value);
+   return SUCCEEDED(result) && value != 0;
+}
+
+bool WindowCapture::start(HWND window, ID3D11Device *device)
+{
+   stop();
+   State &state = *state_;
+   state.window = window;
+   auto fail = [&state](HRESULT result) {
+      state.lastResult = result;
+      return false;
+   };
+   if (!window || !device) return fail(E_INVALIDARG);
+   const HRESULT initialized = initialize_runtime();
+   if (FAILED(initialized)) return fail(initialized);
+
+   Pointer<ItemInterop> interop;
+   HRESULT result = activation_factory(kItemClass, interop);
+   if (FAILED(result)) return fail(result);
+   result = interop->CreateForWindow(window, iid_of<abi::IGraphicsCaptureItem>(), reinterpret_cast<void **>(state.item.GetAddressOf()));
+   if (FAILED(result)) return fail(result);
+   result = state.item->get_Size(&state.poolSize);
+   if (FAILED(result)) return fail(result);
+   if (state.poolSize.Width <= 0 || state.poolSize.Height <= 0) return fail(HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE));
+
+   Pointer<IDXGIDevice> dxgiDevice;
+   result = device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf()));
+   if (FAILED(result)) return fail(result);
+   Pointer<IInspectable> inspectableDevice;
+   result = runtime().device_from_dxgi(dxgiDevice.Get(), inspectableDevice.GetAddressOf());
+   if (FAILED(result)) return fail(result);
+   result = inspectableDevice->QueryInterface(iid_of<IDirect3DDevice>(), reinterpret_cast<void **>(state.device.GetAddressOf()));
+   if (FAILED(result)) return fail(result);
+
+   Pointer<abi::IDirect3D11CaptureFramePoolStatics2> poolStatics;
+   result = activation_factory(kPoolClass, poolStatics);
+   if (FAILED(result)) return fail(result);
+   result = poolStatics->CreateFreeThreaded(state.device.Get(), DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers,
+      state.poolSize, state.pool.GetAddressOf());
+   if (FAILED(result)) return fail(result);
+   result = state.pool->CreateCaptureSession(state.item.Get(), state.session.GetAddressOf());
+   if (FAILED(result)) return fail(result);
+
+   // The cursor is drawn by Windows over the overlay already, and the capture
+   // border would frame the game; both requests are refused by older Windows
+   // and recorded rather than required.
+   Pointer<abi::IGraphicsCaptureSession2> session2;
+   if (SUCCEEDED(state.session->QueryInterface(iid_of<abi::IGraphicsCaptureSession2>(), reinterpret_cast<void **>(session2.GetAddressOf()))))
+      state.cursorExcluded = SUCCEEDED(session2->put_IsCursorCaptureEnabled(0));
+   Pointer<abi::IGraphicsCaptureSession3> session3;
+   if (SUCCEEDED(state.session->QueryInterface(iid_of<abi::IGraphicsCaptureSession3>(), reinterpret_cast<void **>(session3.GetAddressOf()))))
+      state.borderRemoved = SUCCEEDED(session3->put_IsBorderRequired(0));
+
+   result = state.session->StartCapture();
+   if (FAILED(result)) return fail(result);
+   state.lastResult = S_OK;
+   return true;
+}
+
+void WindowCapture::stop()
+{
+   State &state = *state_;
+   state.frame.Reset();
+   close(state.session.Get());
+   state.session.Reset();
+   close(state.pool.Get());
+   state.pool.Reset();
+   state.item.Reset();
+   state.device.Reset();
+   state.window = nullptr;
+   state.poolSize = {};
+   state.cursorExcluded = false;
+   state.borderRemoved = false;
+}
+
+bool WindowCapture::active() const
+{
+   return state_->session != nullptr;
+}
+
+HWND WindowCapture::window() const
+{
+   return state_->window;
+}
+
+bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, UINT &height)
+{
+   State &state = *state_;
+   if (!state.pool) return false;
+   state.frame.Reset();
+   HRESULT result = state.pool->TryGetNextFrame(state.frame.GetAddressOf());
+   if (FAILED(result)) { state.lastResult = result; return false; }
+   if (!state.frame) return false;
+
+   SizeInt32 content{};
+   result = state.frame->get_ContentSize(&content);
+   if (FAILED(result)) { state.lastResult = result; return false; }
+   Pointer<IDirect3DSurface> surface;
+   result = state.frame->get_Surface(surface.GetAddressOf());
+   if (FAILED(result)) { state.lastResult = result; return false; }
+   Pointer<IDirect3DDxgiInterfaceAccess> access;
+   result = surface->QueryInterface(iid_of<IDirect3DDxgiInterfaceAccess>(), reinterpret_cast<void **>(access.GetAddressOf()));
+   if (FAILED(result)) { state.lastResult = result; return false; }
+   result = access->GetInterface(IID_PPV_ARGS(texture.ReleaseAndGetAddressOf()));
+   if (FAILED(result)) { state.lastResult = result; return false; }
+
+   D3D11_TEXTURE2D_DESC descriptor{};
+   texture->GetDesc(&descriptor);
+   const bool contentValid = content.Width > 0 && content.Height > 0;
+   if (!contentValid) return false;
+   width = std::min(static_cast<UINT>(content.Width), descriptor.Width);
+   height = std::min(static_cast<UINT>(content.Height), descriptor.Height);
+   ++state.frames;
+
+   // The pool is sized to the window; a resized window delivers its new
+   // content size in a frame of the old size until the pool follows it.
+   const bool sizeChanged = content.Width != state.poolSize.Width || content.Height != state.poolSize.Height;
+   if (sizeChanged) {
+      result = state.pool->Recreate(state.device.Get(), DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, content);
+      if (SUCCEEDED(result)) state.poolSize = content;
+      else state.lastResult = result;
+   }
+   return true;
+}
+
+HRESULT WindowCapture::last_result() const
+{
+   return state_->lastResult;
+}
+
+bool WindowCapture::cursor_excluded() const
+{
+   return state_->cursorExcluded;
+}
+
+bool WindowCapture::border_removed() const
+{
+   return state_->borderRemoved;
+}
+
+unsigned long long WindowCapture::frames() const
+{
+   return state_->frames;
+}
+
+}

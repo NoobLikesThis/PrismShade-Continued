@@ -16,11 +16,17 @@ public:
    bool initialize(HWND window, std::uint64_t adapter);
    bool resize(UINT width, UINT height);
    bool import_color(const ColorFrame &frame);
+   // A captured window frame (ADR 0038): the region of `frame` at `left`,
+   // `top` becomes the scene color. There is no depth on this path.
+   bool import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height);
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    bool preview();
    bool draw(bool depthReady);
    bool check_color();
    bool check_depth();
+   // The scene color at one pixel, for the capture control: BGRA bytes.
+   bool read_color(UINT x, UINT y, unsigned char *bgra);
+   ID3D11Device *device() const { return device_.Get(); }
    HRESULT last_result() const { return lastResult_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
 

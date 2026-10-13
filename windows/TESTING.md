@@ -21,6 +21,16 @@ reject the first focus request: if the console reports that, click Roblox once. 
 not repeatedly steal focus. The game image and enabled effects fill the overlay; window
 transparency does not fade the rendered effects.
 
+The game image comes from Windows window capture of the Roblox window, from outside its
+process: nothing is loaded into Roblox, which rejected loading on 2026-10-08 and 2026-10-13
+([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)). The console says
+**MODE Window capture**. Effects that read depth (MXAO, depth of field, god rays,
+DisplayDepth) draw nothing useful on this path; color effects work. Windows 10 before
+version 1903 has no window capture and the overlay says so. Older Windows draws a thin
+border around a captured window; the overlay asks for none and logs whether that was
+granted. `injector.exe --hook-capture` keeps the earlier loader path for a client that
+accepts it.
+
 ## Bootstrappers and renamed clients
 
 Bloxstrap and Froststrap start the client as `RobloxPlayerBeta.exe` (their sources show no
@@ -106,7 +116,8 @@ when needed. Input behavior requires Windows confirmation.
 | Status | What to do |
 | --- | --- |
 | Waiting for Roblox | Open Roblox and enter a scene. |
-| Preparing capture | Wait for the loading result. |
+| Preparing window capture | The window is reserved for capture; Open overlay.exe follows at once. |
+| Preparing capture | Hook path only: wait for the loading result. |
 | Open overlay.exe | Open that executable from the same kit. |
 | Connecting / Waiting for fresh color | Wait for capture. If it persists, send the logs. |
 | Bypass: depth unavailable or stale | The overlay stays hidden; send the logs from a 3D scene. |
@@ -251,13 +262,16 @@ With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: twenty CTest entries and repository consistency pass; nineteen did on
-2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model entry was added.
+Expected: twenty-one CTest entries and repository consistency pass; nineteen did on
+2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model and window capture
+entries were added.
 Nine portable entries cover loader preflight, frame/depth/color packets, manual launch,
 session lifecycle, the menu model, coverage and packaging.
-Eleven native entries cover process logging fallback, saved fixture failure diagnostics,
+Twelve native entries cover process logging fallback, saved fixture failure diagnostics,
 targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic
-GPU paths, plus capture preparation, ordinary delivery and restricted-policy loader controls. The shutdown regression checks unrelated owned windows, another process's matching
+GPU paths, capture preparation, ordinary delivery and restricted-policy loader controls, and
+the window capture control, in which the overlay captures its own preview window through
+Windows.Graphics.Capture and reads the pattern back from the frames. The shutdown regression checks unrelated owned windows, another process's matching
 status window, missing windows and exited processes. Cross-builds compile these native controls
 but cannot execute them on macOS. Return
 `out/windows-x64/verification.txt` and `out/windows-x64/Testing/Temporary/LastTest.log`.

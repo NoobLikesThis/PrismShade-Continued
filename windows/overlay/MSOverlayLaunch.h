@@ -6,7 +6,7 @@
 
 namespace prismshade::windows {
 
-enum class OverlayMode { Manual, ManualCheck, Setup, Attach, Check, Invalid };
+enum class OverlayMode { Manual, ManualCheck, Setup, Attach, Check, CaptureCheck, Invalid };
 
 struct OverlayLaunch {
    OverlayMode mode = OverlayMode::Invalid;
@@ -18,6 +18,7 @@ inline OverlayLaunch overlay_launch(int count, const wchar_t *const *arguments)
    if (count == 1) return {OverlayMode::Manual, 0};
    if (count == 2 && std::wstring_view(arguments[1]) == L"--setup") return {OverlayMode::Setup, 0};
    if (count == 2 && std::wstring_view(arguments[1]) == L"--manual-check") return {OverlayMode::ManualCheck, 0};
+   if (count == 2 && std::wstring_view(arguments[1]) == L"--capture-check") return {OverlayMode::CaptureCheck, 0};
    if (count != 3) return {};
 
    const std::wstring_view action(arguments[1]);

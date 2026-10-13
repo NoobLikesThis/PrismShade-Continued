@@ -165,6 +165,67 @@ bool OverlayRender::import_color(const ColorFrame &color)
    return true;
 }
 
+bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
+{
+   if (!frame || width == 0 || height == 0) return false;
+   D3D11_TEXTURE2D_DESC source{};
+   frame->GetDesc(&source);
+   const bool inside = left < source.Width && top < source.Height && width <= source.Width - left && height <= source.Height - top;
+   if (!inside) return false;
+   D3D11_TEXTURE2D_DESC descriptor{};
+   if (color_) color_->GetDesc(&descriptor);
+   const bool matches = color_ && descriptor.Width == width && descriptor.Height == height && descriptor.Format == source.Format;
+   if (!matches) {
+      colorView_.Reset();
+      color_.Reset();
+      shared_.Reset();
+      ownership_.Reset();
+      descriptor = {};
+      descriptor.Width = width;
+      descriptor.Height = height;
+      descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+      descriptor.Format = source.Format;
+      descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, color_.GetAddressOf()))
+         || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
+      sharedHandle_ = 0;
+      copiedIndex_ = 0;
+      controlReadback_.Reset();
+   }
+   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
+   context_->PSSetShaderResources(0, 2, empty);
+   const D3D11_BOX region{left, top, 0, left + width, top + height, 1};
+   context_->CopySubresourceRegion(color_.Get(), 0, 0, 0, 0, frame, 0, &region);
+   ++copiedIndex_;
+   lastResult_ = S_OK;
+   return true;
+}
+
+bool OverlayRender::read_color(UINT x, UINT y, unsigned char *bgra)
+{
+   if (!color_ || !bgra) return false;
+   D3D11_TEXTURE2D_DESC descriptor{};
+   color_->GetDesc(&descriptor);
+   if (x >= descriptor.Width || y >= descriptor.Height) return false;
+   Pointer<ID3D11Texture2D> readback;
+   descriptor.BindFlags = descriptor.MiscFlags = 0;
+   descriptor.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   descriptor.Usage = D3D11_USAGE_STAGING;
+   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, readback.GetAddressOf()))) return false;
+   context_->CopyResource(readback.Get(), color_.Get());
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (!succeeded(context_->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   const auto *pixel = static_cast<const unsigned char *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch
+      + static_cast<std::size_t>(x) * 4U;
+   const bool rgbaOrder = descriptor.Format == DXGI_FORMAT_R8G8B8A8_UNORM;
+   bgra[0] = rgbaOrder ? pixel[2] : pixel[0];
+   bgra[1] = pixel[1];
+   bgra[2] = rgbaOrder ? pixel[0] : pixel[2];
+   bgra[3] = pixel[3];
+   context_->Unmap(readback.Get(), 0);
+   return true;
+}
+
 bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<float> &pixels)
 {
    if (header.reason != DepthReason::Candidate || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;

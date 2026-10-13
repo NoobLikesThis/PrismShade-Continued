@@ -1,7 +1,8 @@
 # ADR 0038: Windows color comes from window capture
 
-Status: proposed; awaiting the owner's decision, since it reverses the Windows README's
-rule against desktop capture and gives up depth on Windows
+Status: accepted by the owner on 2026-10-13; implemented the same day in `overlay.exe` and
+`injector.exe`, with the window capture control as its positive control; capture of the
+Roblox window itself awaits the tester's run
 
 Date: 2026-10-13
 
@@ -31,7 +32,7 @@ Xbox Game Bar's window capture. The Windows README rules out desktop capture bec
 overlay that captures the screen captures itself; window capture of the Roblox window
 alone has no such loop.
 
-## Decision (proposed)
+## Decision
 
 - `overlay.exe` takes the Roblox client's frame through Windows.Graphics.Capture of that
   window, into the D3D11 texture ReShade already observes, and presents it in the window

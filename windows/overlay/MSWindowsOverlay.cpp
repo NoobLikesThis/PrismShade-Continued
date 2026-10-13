@@ -2,6 +2,7 @@
 #include "MSOverlayFeed.h"
 #include "MSOverlayLaunch.h"
 #include "MSOverlayWindow.h"
+#include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
 #include "MSWindowsHost.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <filesystem>
 #include <memory>
+#include <algorithm>
 #include <atomic>
 #include <exception>
 
@@ -166,6 +168,90 @@ static void request_focus(FILE *log, OverlayControl &control)
    if (!focused) control.report(ControlStage::FocusDenied);
 }
 
+// The part of a captured frame that is the target's client area: the client
+// bounds relative to the visible frame the capture delivers, clamped to it.
+struct CaptureRegion { UINT left = 0; UINT top = 0; UINT width = 0; UINT height = 0; };
+
+static bool capture_region(HWND target, UINT frameWidth, UINT frameHeight, CaptureRegion &region)
+{
+   RECT client{};
+   RECT frame{};
+   if (!target_client_bounds(target, client) || !target_frame_bounds(target, frame)) return false;
+   const LONG offsetX = client.left - frame.left;
+   const LONG offsetY = client.top - frame.top;
+   if (offsetX < 0 || offsetY < 0) return false;
+   region.left = static_cast<UINT>(offsetX);
+   region.top = static_cast<UINT>(offsetY);
+   if (region.left >= frameWidth || region.top >= frameHeight) return false;
+   region.width = std::min(static_cast<UINT>(client.right - client.left), frameWidth - region.left);
+   region.height = std::min(static_cast<UINT>(client.bottom - client.top), frameHeight - region.top);
+   return region.width > 0 && region.height > 0;
+}
+
+static bool near_byte(unsigned char observed, unsigned char expected)
+{
+   return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
+}
+
+// The window capture control: the preview pattern is drawn into this
+// process's own window, captured back through Windows.Graphics.Capture, and
+// the two halves must read as the pattern's colors. It never targets Roblox.
+static bool run_capture_check(HWND window, OverlayRender &renderer, FILE *log)
+{
+   HRESULT support = S_OK;
+   const bool supported = WindowCapture::supported(support);
+   std::fprintf(log, "CAPTURE check supported=%u HRESULT=0x%08lx\n", supported ? 1U : 0U, static_cast<unsigned long>(support));
+   if (!supported) return false;
+   WindowCapture capture;
+   const ULONGLONG deadline = GetTickCount64() + 15000;
+   ULONGLONG shownSince = 0;
+   bool passed = false;
+   while (!passed && GetTickCount64() < deadline) {
+      MSG message{};
+      while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+         if (message.message == WM_QUIT) return false;
+         TranslateMessage(&message);
+         DispatchMessageW(&message);
+      }
+      RECT client{};
+      GetClientRect(window, &client);
+      if (client.right > 0 && client.bottom > 0) renderer.resize(static_cast<UINT>(client.right), static_cast<UINT>(client.bottom));
+      if (!renderer.draw(true)) {
+         std::fprintf(log, "CAPTURE check draw HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer.last_result()));
+         return false;
+      }
+      if (shownSince == 0) shownSince = GetTickCount64();
+      // The composition needs a few presented frames before a capture holds the pattern.
+      if (GetTickCount64() - shownSince < 500) continue;
+      if (!capture.active()) {
+         if (!capture.start(window, renderer.device())) {
+            std::fprintf(log, "CAPTURE check start HRESULT=0x%08lx\n", static_cast<unsigned long>(capture.last_result()));
+            return false;
+         }
+         std::fprintf(log, "CAPTURE check started cursor-excluded=%u border-removed=%u\n",
+            capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U);
+      }
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> frame;
+      UINT frameWidth = 0;
+      UINT frameHeight = 0;
+      if (!capture.next_frame(frame, frameWidth, frameHeight)) continue;
+      CaptureRegion region;
+      if (!capture_region(window, frameWidth, frameHeight, region)) continue;
+      if (!renderer.import_capture(frame.Get(), region.left, region.top, region.width, region.height)) continue;
+      unsigned char left[4]{};
+      unsigned char right[4]{};
+      if (!renderer.read_color(region.width / 4, region.height / 2, left) || !renderer.read_color(region.width * 3 / 4, region.height / 2, right)) continue;
+      // The pattern is blue (0x33, 0x66, 0xaa) on the left and orange (0xaa, 0x66, 0x33) on the right.
+      passed = near_byte(left[0], 0xaa) && near_byte(left[1], 0x66) && near_byte(left[2], 0x33)
+         && near_byte(right[0], 0x33) && near_byte(right[1], 0x66) && near_byte(right[2], 0xaa);
+      std::fprintf(log, "CAPTURE check frame=%ux%u region=%u,%u,%ux%u left=%02x%02x%02x right=%02x%02x%02x passed=%u frames=%llu\n",
+         frameWidth, frameHeight, region.left, region.top, region.width, region.height, left[2], left[1], left[0],
+         right[2], right[1], right[0], passed ? 1U : 0U, capture.frames());
+      std::fflush(log);
+   }
+   return passed;
+}
+
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARAM data)
 {
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
@@ -209,10 +295,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    LocalFree(arguments);
    if (launch.mode == OverlayMode::Invalid) { std::fputs("ERROR invalid launch arguments\n", log); return 2; }
    const bool check = launch.mode == OverlayMode::Check || launch.mode == OverlayMode::ManualCheck;
-   const bool preview = launch.mode == OverlayMode::Setup;
+   const bool captureCheck = launch.mode == OverlayMode::CaptureCheck;
+   const bool preview = launch.mode == OverlayMode::Setup || captureCheck;
    const bool manual = launch.mode == OverlayMode::Manual || launch.mode == OverlayMode::ManualCheck;
    targetPid = launch.pid;
-   std::fprintf(log, "START mode=%s target=%lu\n", preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
+   std::fprintf(log, "START mode=%s target=%lu\n", captureCheck ? "capture-check" : preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
@@ -223,7 +310,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const DWORD extended = preview ? 0 : OverlayExtendedStyle;
    const DWORD style = preview ? WS_OVERLAPPEDWINDOW : OverlayWindowStyle;
    HWND window = CreateWindowExW(extended, windowClass.lpszClassName,
-      preview ? L"PrismShade ReShade setup preview - Home opens ReShade" : L"PrismShade overlay",
+      captureCheck ? L"PrismShade window capture control" : preview ? L"PrismShade ReShade setup preview - Home opens ReShade" : L"PrismShade overlay",
       style, 100, 100, 960, 600, nullptr, nullptr, instance, nullptr);
    if (!window) { std::fprintf(log, "ERROR CreateWindowEx error=%lu\n", GetLastError()); return 1; }
    ControlMessage session{};
@@ -250,6 +337,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (manual) request_focus(log, control);
    }
+   // The controller says which path the session uses: the hook runtime's
+   // keyed-mutex color and depth pipes, or window capture with no depth
+   // (ADR 0038).
+   const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   if (windowCapture) {
+      HRESULT support = S_OK;
+      const bool supported = WindowCapture::supported(support);
+      std::fprintf(log, "CAPTURE mode=window target=%lu supported=%u HRESULT=0x%08lx\n", targetPid, supported ? 1U : 0U,
+         static_cast<unsigned long>(support));
+      if (!supported) {
+         control.report(ControlStage::Failed, static_cast<DWORD>(support));
+         MessageBoxW(nullptr, L"This Windows does not offer window capture (Windows 10 version 1903 or later is needed). See the overlay log.",
+            L"PrismShade capture unavailable", MB_OK | MB_ICONERROR);
+         DestroyWindow(window);
+         return 1;
+      }
+   }
    if (!preview) {
       if (!configure_overlay_window(window)) {
          if (log) std::fputs("ERROR transparent window configuration failed\n", log);
@@ -260,7 +364,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fputs("INPUT Ctrl+Home unavailable: shortcut already registered\n", log);
    }
    OverlayFeed feed(targetPid);
-   if (!preview && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
+   const bool feedWanted = !preview && !windowCapture;
+   if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
+   WindowCapture capture;
+   HRESULT loggedCaptureResult = S_OK;
+   CaptureRegion loggedRegion;
    std::unique_ptr<OverlayRender> renderer;
    ColorFrame color{};
    DepthHeader depth{};
@@ -294,30 +402,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          break;
       }
       if (manual && control.activation()) request_focus(log, control);
-      if (!preview && (feed.color_error() != loggedColorError || feed.depth_error() != loggedDepthError)) {
+      if (feedWanted && (feed.color_error() != loggedColorError || feed.depth_error() != loggedDepthError)) {
          loggedColorError = feed.color_error(); loggedDepthError = feed.depth_error();
          std::fprintf(log, "PIPE color-error=%lu depth-error=%lu (0=connected)\n", loggedColorError, loggedDepthError);
       }
       if (feed.failure() != 0) { std::fprintf(log, "ERROR feed worker failure code=%lu\n", feed.failure()); control.report(ControlStage::Failed, feed.failure()); fatal = true; break; }
       if (check && GetTickCount64() > deadline) break;
-      const bool hasColor = preview || feed.color(color);
-      if (renderer && !preview && hasColor && renderingAdapter != color.frame.adapter) {
+      const bool hasColor = preview || (feedWanted && feed.color(color));
+      if (renderer && feedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
          renderer.reset();
          copiedTime = 0;
          depthReady = false;
       }
-      if (!renderer && hasColor) {
+      if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
-         if (!renderer->initialize(window, preview ? 0 : color.frame.adapter) || (preview && !renderer->preview())) {
+         const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
+         if (!renderer->initialize(window, adapter) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
             break;
          }
-         renderingAdapter = preview ? 0 : color.frame.adapter;
+         renderingAdapter = adapter;
          if (log) { std::fputs("START backend=d3d11 click-through=default\n", log); std::fflush(log); }
          if (preview) ShowWindow(window, SW_SHOW);
+         if (captureCheck) {
+            passed = run_capture_check(window, *renderer, log);
+            break;
+         }
       }
       if (!renderer) {
          if (!windowState && log) {
@@ -330,7 +443,43 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          continue;
       }
       const auto previousIndex = renderer->copied_index();
-      if (!preview && hasColor) {
+      if (windowCapture) {
+         const HWND liveTarget = process_window(targetPid);
+         const bool targetChanged = capture.active() && capture.window() != liveTarget;
+         if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
+         const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
+         if (startable) {
+            if (capture.start(liveTarget, renderer->device())) {
+               std::fprintf(log, "CAPTURE started window=%p cursor-excluded=%u border-removed=%u\n", static_cast<void *>(liveTarget),
+                  capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U);
+               loggedCaptureResult = S_OK;
+            } else if (capture.last_result() != loggedCaptureResult) {
+               loggedCaptureResult = capture.last_result();
+               std::fprintf(log, "CAPTURE start failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedCaptureResult));
+            }
+         }
+         Microsoft::WRL::ComPtr<ID3D11Texture2D> frame;
+         UINT frameWidth = 0;
+         UINT frameHeight = 0;
+         if (capture.active() && capture.next_frame(frame, frameWidth, frameHeight)) {
+            CaptureRegion region;
+            const bool regionKnown = capture_region(liveTarget, frameWidth, frameHeight, region);
+            if (regionKnown && renderer->import_capture(frame.Get(), region.left, region.top, region.width, region.height)) {
+               copiedTime = GetTickCount64();
+               const bool regionChanged = region.left != loggedRegion.left || region.top != loggedRegion.top
+                  || region.width != loggedRegion.width || region.height != loggedRegion.height;
+               if (regionChanged) {
+                  std::fprintf(log, "CAPTURE frame=%ux%u client=%u,%u,%ux%u\n", frameWidth, frameHeight, region.left, region.top, region.width, region.height);
+                  std::fflush(log);
+                  loggedRegion = region;
+               }
+            }
+         } else if (capture.active() && capture.last_result() != S_OK && capture.last_result() != loggedCaptureResult) {
+            loggedCaptureResult = capture.last_result();
+            std::fprintf(log, "CAPTURE frame failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedCaptureResult));
+         }
+      }
+      if (feedWanted && hasColor) {
          const bool imported = renderer->import_color(color);
          if (!imported && renderer->last_result() != loggedImportResult) {
             loggedImportResult = renderer->last_result();
@@ -341,7 +490,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (check && !colorControl) colorControl = renderer->check_color();
          }
       }
-      if (!preview && feed.depth(depth, pixels)) {
+      if (feedWanted && feed.depth(depth, pixels)) {
          if (check && depth.reason == DepthReason::Candidate && depth.width == 640 && depth.height == 360) {
             depthControl = std::fabs(pixels[180U * 640U + 160U] - 0.2F) < 0.005F
                && std::fabs(pixels[180U * 640U + 480U] - 0.8F) < 0.005F;
@@ -357,8 +506,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }
       }
       const ULONGLONG now = GetTickCount64();
-      const bool currentColor = preview || (hasColor && now >= copiedTime && now - copiedTime <= 1000);
-      const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
+      const bool capturedColor = windowCapture && copiedTime != 0 && now >= copiedTime && now - copiedTime <= 1000;
+      const bool currentColor = preview || capturedColor || (feedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
+      // Window capture carries no depth by design, so the frame is complete without it.
+      const bool currentDepth = preview || windowCapture || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
       RECT targetBounds{};
       bool showGame = false;
@@ -408,7 +559,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             showGame = !check;
          }
       }
-      if (currentColor && !renderer->draw(currentDepth)) {
+      if (currentColor && !renderer->draw(currentDepth && !windowCapture)) {
          std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
          control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
       }
@@ -422,10 +573,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!currentColor) Sleep(10);
    }
    UnregisterHotKey(window, 1);
+   capture.stop();
    feed.stop();
    std::fprintf(log, "STOP control=%s fatal=%u\n", passed ? "passed" : "not-passed-or-interactive", fatal ? 1U : 0U);
    if (IsWindow(window)) DestroyWindow(window);
-   return check ? (passed ? 0 : 1) : fatal ? 1 : 0;
+   return check || captureCheck ? (passed ? 0 : 1) : fatal ? 1 : 0;
    } catch (const std::exception &error) { std::fprintf(log, "ERROR overlay exception: %s\n", error.what()); }
    catch (...) { std::fputs("ERROR overlay unknown exception\n", log); }
    MessageBoxW(nullptr, L"Overlay startup or rendering failed. Send the devs the current overlay log.", L"PrismShade", MB_OK | MB_ICONERROR);

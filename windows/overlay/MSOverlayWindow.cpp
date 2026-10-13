@@ -55,6 +55,16 @@ bool target_client_bounds(HWND target, RECT &bounds)
    return bounds.right > bounds.left && bounds.bottom > bounds.top;
 }
 
+bool target_frame_bounds(HWND target, RECT &bounds)
+{
+   bounds = {};
+   if (!target || !IsWindow(target)) return false;
+   const HRESULT asked = DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds));
+   const bool answered = SUCCEEDED(asked) && bounds.right > bounds.left && bounds.bottom > bounds.top;
+   if (answered) return true;
+   return GetWindowRect(target, &bounds) != FALSE && bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
 bool configure_overlay_window(HWND window)
 {
    if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return false;
