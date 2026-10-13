@@ -13,6 +13,8 @@ MAC_IMPLEMENTATION_PREFIXES = ("engine/", "ui/")
 WINDOWS_PREFIX = "windows/"
 WINDOWS_TEST_PREFIX = "windows/tests/"
 WINDOWS_ENTRYPOINT = "tools/msdev.ps1"
+WINDOWS_PACKAGER = "tools/package_windows.py"
+PACKAGER_OUTPUT_DIRECTORY = "out"
 ACTIVE_DOCUMENTS = {
    "windows/README.md",
    "windows/TESTING.md",
@@ -231,6 +233,28 @@ def verify_entrypoint_references(root: Path, files: list[str]) -> list[str]:
    return errors
 
 
+def verify_packager_sources(root: Path) -> list[str]:
+   """Every repository path the packager copies into the kit exists. The
+   packager's unit test runs against a fixture tree it writes itself, so a
+   missing source file is only ever noticed by the real package step without
+   this check."""
+   packager_path = root / WINDOWS_PACKAGER
+
+   if not packager_path.exists():
+      return [f"{WINDOWS_PACKAGER}: Windows packager is missing"]
+
+   packager = packager_path.read_text(encoding="utf-8")
+   errors: list[str] = []
+
+   for referenced in sorted(set(re.findall(r'root / "([^"]+)"', packager))):
+      is_generated_output = referenced == PACKAGER_OUTPUT_DIRECTORY
+
+      if not is_generated_output and not (root / referenced).exists():
+         errors.append(f"{WINDOWS_PACKAGER}: copies missing repository path {referenced}")
+
+   return errors
+
+
 def verify_archive_banners(root: Path, files: list[str]) -> list[str]:
    errors: list[str] = []
 
@@ -343,6 +367,7 @@ def main() -> int:
    errors.extend(verify_active_documents(root))
    errors.extend(verify_decision_records(root, files))
    errors.extend(verify_entrypoint_references(root, files))
+   errors.extend(verify_packager_sources(root))
    errors.extend(verify_archive_banners(root, files))
    errors.extend(verify_text_endings(root, files))
    errors.extend(verify_script_modes(root, files))

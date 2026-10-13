@@ -118,8 +118,10 @@ python3 tools/package_windows.py --build out/windows-x64-cross/artifacts
 Cross-builds compile the native controls but do not execute Windows binaries on macOS.
 The package is `out/PrismShade-Windows-ReShade-Test-x64.zip`, with a checksum beside it.
 The expanded kit is `out/windows-reshade-test/`. Packaging validates AMD64 PE32+ headers,
-per-file hashes and archive integrity. ReShade itself and shader packs are installed
-separately; none are downloaded silently or included in the kit.
+per-file hashes and archive integrity, and ships the project `LICENSE` (GPL-3.0, the same
+text as the macOS repository) beside the MinHook, ReShade API and ImGui licenses. ReShade
+itself and shader packs are installed separately; none are downloaded silently or included
+in the kit.
 
 ## Subsystems
 
