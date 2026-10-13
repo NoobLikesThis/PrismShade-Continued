@@ -132,7 +132,10 @@ if(WIN32)
    target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
    prismshade_windows_warnings(PrismShadeAddon)
    if(MSVC)
-      target_compile_options(PrismShadeAddon PRIVATE /external:anglebrackets /external:W0)
+      # C4702 is raised during code generation, which /external:W0 does not
+      # cover: reshade_overlay.hpp's variadic wrappers place va_end after
+      # return, and the vendored header is not edited.
+      target_compile_options(PrismShadeAddon PRIVATE /external:anglebrackets /external:W0 /wd4702)
    endif()
    if(MINGW)
       target_link_options(PrismShadeAddon PRIVATE -static)
