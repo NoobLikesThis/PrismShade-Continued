@@ -359,6 +359,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // keyed-mutex color and depth pipes, or window capture with no depth
    // (ADR 0038).
    const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   // ReShade loads its add-ons when the graphics device is created, below, so
+   // the PrismShade menu reads this at its initialization and can say that
+   // effects which read depth have none.
+   if (windowCapture && !SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", L"none"))
+      std::fprintf(log, "CAPTURE depth notice unavailable error=%lu\n", GetLastError());
    if (windowCapture) {
       HRESULT support = S_OK;
       const bool supported = WindowCapture::supported(support);

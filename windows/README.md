@@ -21,7 +21,11 @@ next run: `SearchHost.exe`, the Windows 11 search host, which stays prelaunched 
 `Windows.UI.Core.CoreWindow` and takes the foreground without ever appearing, twice while
 the menu was open for editing. The overlay now ignores a foreground window that is cloaked,
 hidden or without area, in the render loop and in the Ctrl+Home shortcut, and keeps the
-overlay up through focus changes shorter than 300 ms.
+overlay up through focus changes shorter than 300 ms. The same evening the overlay drew
+the PrismShade menu over a live Roblox session, with the preset, its effects and their
+settings, and held `ready` for 103 s before the first real application switch. Effects that
+read depth were switched on in that session and draw nothing, so the overlay now tells the
+add-on there is no depth and Home says so.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same

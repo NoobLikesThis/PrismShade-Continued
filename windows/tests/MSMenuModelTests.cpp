@@ -290,6 +290,17 @@ static void test_engine_status()
    require(engine_status(none).detail == "No effects on", "loaded with nothing on says so");
 }
 
+static void test_depth_source()
+{
+   require(depth_source("none") == DepthSource::none, "the overlay's none reads as no depth");
+   require(depth_source(nullptr) == DepthSource::unknown, "no variable leaves depth unknown");
+   require(depth_source("") == DepthSource::unknown, "an empty variable leaves depth unknown");
+   require(depth_source("hook") == DepthSource::unknown, "another path leaves depth unknown");
+   require(depth_source("NONE") == DepthSource::unknown, "the value is matched exactly");
+   require(!depth_notice(DepthSource::none).empty(), "no depth is explained");
+   require(depth_notice(DepthSource::unknown).empty(), "unknown depth says nothing");
+}
+
 int main()
 {
    test_effect_list();
@@ -302,6 +313,7 @@ int main()
    test_reshade_strings();
    test_key_chords();
    test_engine_status();
+   test_depth_source();
    std::cout << "menu model: ok\n";
    return 0;
 }

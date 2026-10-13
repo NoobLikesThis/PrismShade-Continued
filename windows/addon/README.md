@@ -44,6 +44,14 @@ folders cards, in Segoe UI after `ReShade.ini named no font; set Segoe UI 15` in
 link drawn dim; the key is now named and the link is a button. Preset saving, the Simple
 view tab's way back from ReShade's window, and the look in game remain to check.
 
+When the overlay captures the game's window there is no scene depth
+([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)), and
+`overlay.exe` says so by setting `PRISMSHADE_DEPTH=none` before ReShade starts; Home then
+carries one line explaining that depth readers draw nothing. The notice is not per effect:
+ReShade exposes a texture's annotations to add-ons but not its semantic, so the add-on
+cannot see which effects read depth without matching texture names, which no contract
+guarantees.
+
 Performance mode and ReShade's key bindings are shown from ReShade's configuration and
 changed in the advanced view: ReShade reads them when it starts and on its own Reload, which
 no add-on call runs. Effects over UI has no Windows counterpart, since the overlay draws

@@ -224,4 +224,20 @@ struct EngineStatus {
 
 EngineStatus engine_status(const EngineSummary &summary);
 
+// What the overlay process tells the add-on about the scene depth, through
+// the PRISMSHADE_DEPTH variable it sets before ReShade starts. "none" is the
+// window capture path, where depth exists only inside the game's process;
+// anything else, including no variable at all, leaves it unknown and the
+// menu says nothing.
+enum class DepthSource {
+   unknown,
+   none,
+};
+
+DepthSource depth_source(const char *value);
+
+// The one line Home shows when there is no depth. Empty when there is, or
+// when the overlay said nothing.
+std::string depth_notice(DepthSource source);
+
 }

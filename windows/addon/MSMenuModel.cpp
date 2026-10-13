@@ -424,4 +424,26 @@ EngineStatus engine_status(const EngineSummary &summary)
    return status;
 }
 
+DepthSource depth_source(const char *value)
+{
+   if (value == nullptr) {
+      return DepthSource::unknown;
+   }
+
+   std::string_view text(value);
+
+   return text == "none" ? DepthSource::none : DepthSource::unknown;
+}
+
+std::string depth_notice(DepthSource source)
+{
+   if (source != DepthSource::none) {
+      return "";
+   }
+
+   return "No depth here: the game's depth buffer exists only inside its own process, and PrismShade captures the "
+      "game's window from outside it. Effects that read depth, such as ambient occlusion, reflections and depth of "
+      "field, draw nothing however they are set. Color effects work.";
+}
+
 }

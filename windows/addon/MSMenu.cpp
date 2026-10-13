@@ -37,6 +37,7 @@ constexpr double kPresetSaveDelaySeconds = 1.0;
 constexpr std::size_t kMaxComponents = 16;
 constexpr const char *kPrefsFileName = "PrismShade.ini";
 constexpr const char *kLogsFolderName = "logs";
+constexpr const char *kDepthVariable = "PRISMSHADE_DEPTH";
 constexpr const char *kBuild = "2026-10-13-simple-view";
 constexpr const wchar_t *kWebsite = L"https://github.com/prism-shader/Windows-prism-shade";
 
@@ -87,6 +88,7 @@ struct MenuState {
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
    Page page = Page::home;
+   DepthSource depth = DepthSource::unknown;
    // The simple window is showing.
    bool simple_open = false;
    // ReShade's own window is showing, as far as its open events and this
@@ -876,6 +878,17 @@ float switches_height()
    return rows + ImGui::GetStyle().ItemSpacing.y + padding + 2.0f;
 }
 
+// The overlay process sets this before ReShade starts, so it is read once at
+// initialization rather than every frame.
+std::string environment_value(const char *name)
+{
+   char value[64]{};
+   const DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
+   const bool read = length != 0 && length < sizeof(value);
+
+   return read ? std::string(value, length) : std::string();
+}
+
 void switches_card(effect_runtime *runtime)
 {
    if (shell_card_begin("##switches", ImVec2(-FLT_MIN, switches_height()))) {
@@ -900,8 +913,30 @@ void switches_card(effect_runtime *runtime)
    shell_card_end();
 }
 
+// What the overlay process cannot offer on this path, said once rather than
+// per effect: the add-on cannot see which effects read depth, since ReShade
+// exposes a texture's annotations to add-ons but not its semantic.
+void depth_card()
+{
+   std::string notice = depth_notice(state().depth);
+
+   if (notice.empty()) {
+      return;
+   }
+
+   if (shell_card_begin("##depth", ImVec2(-FLT_MIN, 0.0f))) {
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("%s", notice.c_str());
+      ImGui::PopTextWrapPos();
+   }
+
+   shell_card_end();
+   ImGui::Spacing();
+}
+
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
+   depth_card();
    preset_row(runtime);
    search_row(runtime, frame);
    ImGui::Spacing();
@@ -1321,6 +1356,8 @@ void save_prefs_if_changed()
 void initialize(const fs::path &addon_directory)
 {
    MenuState &menu = state();
+   std::string depth = environment_value(kDepthVariable);
+   menu.depth = depth_source(depth.empty() ? nullptr : depth.c_str());
    menu.addon_directory = addon_directory;
    menu.prefs_file = addon_directory / kPrefsFileName;
    load_prefs(menu.prefs_file, menu.prefs);

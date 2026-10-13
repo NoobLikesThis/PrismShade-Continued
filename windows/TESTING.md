@@ -26,7 +26,8 @@ process: nothing is loaded into Roblox, which rejected loading on 2026-10-08 and
 ([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)). The console says
 **MODE Window capture**. Effects that read depth (MXAO, depth of field, god rays,
 DisplayDepth) draw nothing useful on this path; color effects work. Windows 10 before
-version 1903 has no window capture and the overlay says so. Older Windows draws a thin
+version 1903 has no window capture and the overlay says so. The PrismShade menu's Home
+carries a line saying depth readers draw nothing whenever the overlay reports no depth. Older Windows draws a thin
 border around a captured window; the overlay asks for none and logs whether that was
 granted. `injector.exe --hook-capture` keeps the earlier loader path for a client that
 accepts it.
