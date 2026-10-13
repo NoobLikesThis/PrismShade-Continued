@@ -115,7 +115,8 @@ Roblox overlay. The explicit preview command is `overlay.exe --setup`.
 
 The injector preserves existing INI files, presets, shader folders and ReShade DLLs.
 During play, **Ctrl+Home** enables overlay input; **Home** opens ReShade's menu. **Ctrl+Home**
-again returns clicks to Roblox. Switching apps restores click-through. To close only the
+again returns clicks to Roblox. Switching apps hides the overlay and restores click-through;
+the menu you left open returns with the overlay when Roblox is in front again. To close only the
 visible overlay, enable its input with Ctrl+Home and press Alt+F4, then reopen its executable
 when needed. Input behavior requires Windows confirmation.
 

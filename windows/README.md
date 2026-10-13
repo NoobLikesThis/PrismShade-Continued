@@ -25,7 +25,12 @@ overlay up through focus changes shorter than 300 ms. The same evening the overl
 the PrismShade menu over a live Roblox session, with the preset, its effects and their
 settings, and held `ready` for 103 s before the first real application switch. Effects that
 read depth were switched on in that session and draw nothing, so the overlay now tells the
-add-on there is no depth and Home says so.
+add-on there is no depth and Home says so. A later session confirmed both: Home carried the
+notice, ReShade's Add-ons page read `PrismShade 0.2.0.0`, and the image was the same with
+ambient occlusion, reflections and depth of field switched on and off. That session also
+lost its open menu five times, when another window took the foreground while the overlay
+was taking input; the overlay now remembers that choice and restores it when it shows
+again.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same

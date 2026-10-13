@@ -18,7 +18,12 @@
 
 using namespace prismshade::windows;
 
+// Whether the window currently takes input, and whether the person asked for
+// it. They differ while the overlay is hidden: the window must go back to
+// click-through so it never eats input it cannot show, and the menu comes
+// back when the overlay does.
 static bool editing = false;
+static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
 
@@ -280,6 +285,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
       if (!targetWindow || !IsWindowVisible(window) || !active) return 0;
       if (!set_overlay_editing(window, !editing)) return 0;
       editing = !editing;
+      editingWanted = editing;
       SetForegroundWindow(editing ? window : targetWindow);
       return 0;
    }
@@ -586,6 +592,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          loggedBounds = targetBounds;
          if (!frameReady || !targetReady || (!active && !check)) {
             ShowWindow(window, SW_HIDE);
+            // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
@@ -601,6 +608,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!renderer->resize(width, height)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
+            }
+            // The menu the person left open comes back with the overlay. The
+            // styles change only; focus stays where Windows put it.
+            const bool restoreEditing = editingWanted && !editing && !check;
+            if (restoreEditing && set_overlay_editing(window, true)) {
+               editing = true;
+               std::fprintf(log, "INPUT t=%llums editing restored with the overlay\n",
+                  static_cast<unsigned long long>(now - started));
+               std::fflush(log);
             }
             showGame = !check;
          }

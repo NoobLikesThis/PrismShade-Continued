@@ -37,7 +37,9 @@ activation. It tracks game client bounds and hides for focus loss, minimize or s
 Both current color and depth are required before showing the overlay on the hook path; window
 capture needs current color only. Ctrl+Home temporarily
 permits editing input, and toggles back to game input. Home opens ReShade while editing.
-Hiding restores click-through; the editing shortcut is ignored while the game is inactive.
+Hiding restores click-through, so a hidden window never takes input it cannot show, but the
+person's choice outlives it: a menu left open comes back when the overlay does, without
+taking focus. The editing shortcut is ignored while the game is inactive.
 A foreground window that is cloaked, hidden or without area is not a window the person
 switched to: Windows 11 keeps `SearchHost.exe` and other UWP hosts prelaunched as cloaked
 CoreWindows that take the foreground without appearing. `window_shown_to_user` reports
