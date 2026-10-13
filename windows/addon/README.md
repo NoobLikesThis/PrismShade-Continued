@@ -35,8 +35,14 @@ accent and size. That first look showed every name one character short (`Deban`,
 both effects without settings: ReShade's string getters report the characters copied,
 without the terminator, not the documented length with it, so the derived effect file name
 matched no uniforms. `read_reshade_string` follows the real contract and its unit test uses
-a getter with the same copy semantics. Preset saving and the look in game remain to check.
-
+a getter with the same copy semantics. Later the same day the simple view drew as its own
+window on the overlay key: the rail with the logo, Home, Settings and About, the status chip
+(`Engine on`, `1 effect on`), the preset row, search and Add effect, the effects card with
+HDR's three sliders, the switches card, and Settings with the look, controls, keys and
+folders cards, in Segoe UI after `ReShade.ini named no font; set Segoe UI 15` in
+`ReShade.log`. The first look showed the overlay key as a bare backtick glyph and the GitHub
+link drawn dim; the key is now named and the link is a button. Preset saving, the Simple
+view tab's way back from ReShade's window, and the look in game remain to check.
 Performance mode and ReShade's key bindings are shown from ReShade's configuration and
 changed in the advanced view: ReShade reads them when it starts and on its own Reload, which
 no add-on call runs. Effects over UI has no Windows counterpart, since the overlay draws

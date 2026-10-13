@@ -52,6 +52,7 @@ bool config_names(const char *section, const char *key)
 // ReShade reads its configuration when the effect runtime starts, after the
 // add-on loaded, so a value set here applies to this run. Each is set only
 // when the configuration names none, so a value the tester chose stays.
+// ReShade prefixes the add-on's log lines with its name.
 void apply_reshade_defaults()
 {
    // ReShade draws its English interface with ImGui's bitmap font, which
@@ -66,7 +67,7 @@ void apply_reshade_defaults()
          reshade::set_config_value(nullptr, "STYLE", "FontSize", kFontSize);
       }
 
-      reshade::log::message(reshade::log::level::info, "[PrismShade] ReShade.ini named no font; set Segoe UI 15.");
+      reshade::log::message(reshade::log::level::info, "ReShade.ini named no font; set Segoe UI 15.");
    }
 
    // Until its tutorial has run, ReShade keeps a banner on screen that names
@@ -74,7 +75,7 @@ void apply_reshade_defaults()
    // view instead.
    if (!config_names("OVERLAY", "TutorialProgress")) {
       reshade::set_config_value(nullptr, "OVERLAY", "TutorialProgress", kTutorialDone);
-      reshade::log::message(reshade::log::level::info, "[PrismShade] Marked ReShade's tutorial as done; the overlay key opens the simple view.");
+      reshade::log::message(reshade::log::level::info, "Marked ReShade's tutorial as done; the overlay key opens the simple view.");
    }
 }
 

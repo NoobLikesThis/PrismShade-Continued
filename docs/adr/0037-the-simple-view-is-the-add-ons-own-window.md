@@ -1,7 +1,8 @@
 # ADR 0037: The simple view is the add-on's own window
 
-Status: accepted for implementation; the window's drawing, the key takeover and the way back
-from ReShade's window are unverified on Windows
+Status: accepted; drawn by ReShade 6.8.0 on Windows 11 on 2026-10-13 (rail, pages, cards,
+switches, look card and Segoe UI, with an effect toggled and edited from it); the way back
+from ReShade's window and the look in game are unverified
 
 Date: 2026-10-13
 

@@ -38,7 +38,7 @@ constexpr std::size_t kMaxComponents = 16;
 constexpr const char *kPrefsFileName = "PrismShade.ini";
 constexpr const char *kLogsFolderName = "logs";
 constexpr const char *kBuild = "2026-10-13-simple-view";
-constexpr const char *kWebsite = "https://github.com/prism-shader/Windows-prism-shade";
+constexpr const wchar_t *kWebsite = L"https://github.com/prism-shader/Windows-prism-shade";
 
 enum class Page {
    home,
@@ -927,6 +927,11 @@ void open_folder(const fs::path &folder)
    ShellExecuteW(nullptr, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+void open_url(const wchar_t *url)
+{
+   ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 std::string config_key_label(effect_runtime *runtime, const char *key, const char *fallback)
 {
    std::string stored = read_reshade_string([&](char *buffer, std::size_t *size) {
@@ -1055,7 +1060,11 @@ void draw_about()
       ImGui::TextUnformatted("Built on ReShade by Patrick Mours (BSD-3-Clause), Dear ImGui by Omar Cornut (MIT) and MinHook "
                              "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
       ImGui::Spacing();
-      ImGui::TextLinkOpenURL("Windows-prism-shade on GitHub", kWebsite);
+
+      if (ImGui::Button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
+         open_url(kWebsite);
+      }
+
       ImGui::Spacing();
       ImGui::TextDisabled("Window settings: %s", menu.prefs_file.u8string().c_str());
       ImGui::PopTextWrapPos();

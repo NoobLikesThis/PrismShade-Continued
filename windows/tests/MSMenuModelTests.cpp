@@ -252,7 +252,7 @@ static void test_key_chords()
    require(key_chord_label(chord) == "Home", "Home is named");
    require(parse_key_chord(std::string("192\0" "1\0" "0\0" "1\0", 10), chord) && chord.key == 192 && chord.ctrl && !chord.shift && chord.alt,
       "the NUL-separated form the add-on API hands over parses");
-   require(key_chord_label(chord) == "Ctrl+Alt+`", "modifiers lead the key name");
+   require(key_chord_label(chord) == "Ctrl+Alt+` (backtick)", "modifiers lead the key name, and the backtick is named");
    require(parse_key_chord("120", chord) && chord.key == 120 && key_chord_label(chord) == "F9", "a lone code is a key");
    require(!parse_key_chord("", chord), "an empty value is not a key");
    require(!parse_key_chord("0,0,0,0", chord), "an unset key is not a key");
