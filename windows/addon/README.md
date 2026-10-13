@@ -43,6 +43,7 @@ folders cards, in Segoe UI after `ReShade.ini named no font; set Segoe UI 15` in
 `ReShade.log`. The first look showed the overlay key as a bare backtick glyph and the GitHub
 link drawn dim; the key is now named and the link is a button. Preset saving, the Simple
 view tab's way back from ReShade's window, and the look in game remain to check.
+
 Performance mode and ReShade's key bindings are shown from ReShade's configuration and
 changed in the advanced view: ReShade reads them when it starts and on its own Reload, which
 no add-on call runs. Effects over UI has no Windows counterpart, since the overlay draws
