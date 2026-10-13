@@ -41,11 +41,9 @@ public:
          std::filesystem::create_directories(candidate, error);
          if (error) continue;
          const auto file = candidate / (std::wstring(role) + L"-" + stamp);
-#ifdef _MSC_VER
-         _wfsopen_s(&file_, file.c_str(), L"a", _SH_DENYNO);
-#else
+         // _wfsopen on every toolchain: the log is read live by the tester while
+         // this process appends to it, and _wfopen_s cannot open a file for sharing.
          file_ = _wfsopen(file.c_str(), L"a", _SH_DENYNO);
-#endif
          if (file_) { path_ = file; setvbuf(file_, nullptr, _IONBF, 0); break; }
       }
       if (file_) std::fprintf(file_, "BUILD 2026-10-09-bootstrap-clients process=%lu\n", GetCurrentProcessId());
