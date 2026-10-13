@@ -1,8 +1,9 @@
 # ADR 0038: Windows color comes from window capture
 
 Status: accepted by the owner on 2026-10-13; implemented the same day in `overlay.exe` and
-`injector.exe`, with the window capture control as its positive control; capture of the
-Roblox window itself awaits the tester's run
+`injector.exe`, with the window capture control as its positive control, and run against
+the official client the same evening: the overlay captured the maximized Roblox window at
+1920x1080, cut its 1920x1057 client area out, and the controller reported Rendering
 
 Date: 2026-10-13
 

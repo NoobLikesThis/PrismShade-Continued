@@ -252,6 +252,21 @@ static bool run_capture_check(HWND window, OverlayRender &renderer, FILE *log)
    return passed;
 }
 
+// Who holds the foreground when the game does not: the window class and the
+// image name of its process, for the log.
+static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULONGLONG elapsed)
+{
+   wchar_t className[64]{};
+   GetClassNameW(foreground, className, 64);
+   wchar_t image[MAX_PATH * 2]{};
+   DWORD size = static_cast<DWORD>(sizeof(image) / sizeof(image[0]));
+   Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, foregroundPid));
+   const bool named = process && QueryFullProcessImageNameW(process.get(), 0, image, &size);
+   const std::filesystem::path imagePath = named ? std::filesystem::path(image).filename() : std::filesystem::path(L"unknown");
+   std::fprintf(log, "FOREGROUND t=%llums pid=%lu class=%ls image=%ls\n", static_cast<unsigned long long>(elapsed),
+      foregroundPid, className, imagePath.c_str());
+}
+
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARAM data)
 {
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
@@ -387,7 +402,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
    RECT loggedBounds{};
-   const ULONGLONG deadline = GetTickCount64() + 18000;
+   const ULONGLONG started = GetTickCount64();
+   const ULONGLONG deadline = started + 18000;
+   // A focus change shorter than this keeps the overlay up: a tooltip, a
+   // notification or a window that takes the foreground for a moment.
+   constexpr ULONGLONG inactiveGraceMilliseconds = 300;
+   ULONGLONG inactiveSince = 0;
    while (!done) {
       MSG message{};
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -519,9 +539,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
       } else {
          targetWindow = process_window(targetPid);
+         const HWND foregroundWindow = GetForegroundWindow();
          DWORD foreground = 0;
-         GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-         const bool active = foreground == targetPid || (editing && foreground == GetCurrentProcessId());
+         GetWindowThreadProcessId(foregroundWindow, &foreground);
+         const bool focused = foreground == targetPid || (editing && foreground == GetCurrentProcessId());
+         if (focused) inactiveSince = 0;
+         else if (inactiveSince == 0) inactiveSince = now;
+         const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && currentDepth;
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          const char *state = !currentColor ? "color-unavailable-or-stale"
@@ -531,9 +555,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool stateChanged = !windowState || std::strcmp(state, windowState) != 0;
          const bool boundsChangedForLog = !EqualRect(&targetBounds, &loggedBounds);
          if (log && (stateChanged || boundsChangedForLog)) {
-            std::fprintf(log, "WINDOW state=%s input=%s bounds=%ld,%ld,%ld,%ld\n", state,
-               editing ? "editing" : "click-through", targetBounds.left, targetBounds.top,
-               targetBounds.right, targetBounds.bottom);
+            std::fprintf(log, "WINDOW t=%llums state=%s input=%s bounds=%ld,%ld,%ld,%ld\n",
+               static_cast<unsigned long long>(now - started), state, editing ? "editing" : "click-through",
+               targetBounds.left, targetBounds.top, targetBounds.right, targetBounds.bottom);
+            const bool becameInactive = stateChanged && std::strcmp(state, "game-inactive") == 0;
+            if (becameInactive) log_foreground(log, foregroundWindow, foreground, now - started);
             std::fflush(log);
          }
          windowState = state;

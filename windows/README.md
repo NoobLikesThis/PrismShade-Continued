@@ -12,8 +12,12 @@ observed afterwards, every module snapshot needed zero retries, and Roblox staye
 Roblox's process rejects remote-thread delivery; the hook-based capture path does not reach
 it, and no alternative loader is added. The owner accepted
 [ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md) the same day:
-Roblox sessions now capture the client's window from outside its process, with no depth;
-the first run of that path against Roblox is pending.
+Roblox sessions now capture the client's window from outside its process, with no depth.
+That path ran against the official client the same evening: `CAPTURE started` with the
+cursor excluded and the border declined, a 1920x1080 frame with the 1920x1057 client area
+cut out, the overlay at the client bounds, and the controller at Rendering. The overlay
+also hid and showed repeatedly as the foreground changed; the log now records who held the
+foreground and keeps the overlay up through focus changes shorter than 300 ms.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
