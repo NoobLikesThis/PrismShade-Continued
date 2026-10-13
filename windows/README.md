@@ -52,11 +52,15 @@ projection, scene ownership and ReShade depth selection still require visual con
 No projection or camera values are synthesized.
 
 The PrismShade menu is a ReShade add-on, `PrismShade.addon`, loaded by the installed ReShade
-beside `overlay.exe`: the macOS simple view (preset picker, one switch per effect, each
-effect's settings, a searchable list to add more) as a tab in ReShade's own overlay, driving
-techniques, uniforms and presets through ReShade's add-on API
-([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)). It needs the ReShade
-build with full add-on support.
+beside `overlay.exe` ([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)).
+It draws the macOS simple view as its own window on the overlay key: a sidebar with Home,
+Settings, About and the engine's status, and beside it the preset picker, one switch per
+effect, each effect's settings, a search and a list to add more, in the macOS theme with its
+accent swatches, tones and opacity. ReShade's own window is the advanced view, reached from
+the sidebar and left through its Simple view tab
+([ADR 0037](../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md)). Techniques,
+uniforms, presets and ReShade's configuration go through ReShade's add-on API. It needs the
+ReShade build with full add-on support.
 
 The overlay uses an HWND-backed D3D11 swapchain so ReShade can register its settings-menu
 input handler. Layered/transparent/no-activate window styles preserve game input. It follows
@@ -147,7 +151,7 @@ in the kit.
 | [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
 | [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
 | [overlay/](overlay/README.md) | ReShade host, click-through window and setup preview | Cross-compiled; ReShade/presentation pending |
-| [addon/](addon/README.md) | `PrismShade.addon`: the menu inside ReShade's overlay | Loaded by ReShade 6.8.0 on Windows 11; the tab's behavior pending |
+| [addon/](addon/README.md) | `PrismShade.addon`: the simple view window and ReShade's window as the advanced view | Loaded by ReShade 6.8.0 on Windows 11; the first tab drove effects; the simple window pending |
 | `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
 
 ## Shared-code audit

@@ -200,4 +200,28 @@ std::string key_name(unsigned key);
 // "Ctrl+Shift+Home" for the chord, modifiers first.
 std::string key_chord_label(const KeyChord &chord);
 
+// The light in the sidebar's status chip.
+enum class EngineLight {
+   on,
+   loading,
+   off,
+};
+
+// What ReShade is doing, as far as the add-on can tell: whether it has
+// techniques to list yet, whether effects are switched on, and how many are.
+struct EngineSummary {
+   std::size_t technique_count = 0;
+   std::size_t enabled_count = 0;
+   bool effects_enabled = true;
+};
+
+struct EngineStatus {
+   EngineLight light = EngineLight::off;
+   std::string label;
+   std::string detail;
+   std::string tooltip;
+};
+
+EngineStatus engine_status(const EngineSummary &summary);
+
 }

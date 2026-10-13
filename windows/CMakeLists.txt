@@ -123,12 +123,13 @@ if(WIN32)
    # ImGui headers only; every implementation comes from that ReShade at run
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
-   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSReShadeWidgets.cpp)
+   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
+      addon/MSReShadeWidgets.cpp)
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
    target_include_directories(PrismShadeAddon SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui-docking")
-   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model)
+   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model shell32)
    target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
    prismshade_windows_warnings(PrismShadeAddon)
    if(MSVC)

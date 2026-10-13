@@ -77,12 +77,18 @@ want. The standard kit requires
 this installation. Shader packs and ReShade itself are not bundled.
 
 `PrismShade.addon` from this kit already sits beside the ReShade DLL the installer places next
-to `overlay.exe`, so ReShade loads it on the next start. Press **Home** in the colored preview
-and the **PrismShade** tab appears beside ReShade's Home: the preset, every effect with its
-switch and settings, and **Add an effect**. `ReShade.log` beside `overlay.exe` is the control:
-`Loading add-on from '...PrismShade.addon'` and `PrismShade menu registered` mean it loaded;
-`Skipped loading add-on ... limited add-on functionality` means the regular ReShade build is
-installed. The menu's own settings (accent, size) are in `PrismShade.ini` beside it.
+to `overlay.exe`, so ReShade loads it on the next start. Press **Home** (ReShade's overlay key;
+change it on ReShade's Settings page) in the colored preview and PrismShade's **simple view**
+opens: a sidebar with Home, Settings and About and the engine's status, and beside it the
+preset, every effect with its switch and settings, a search, and **Add effect**. Escape or the
+key closes it. **Advanced view** at the foot of the sidebar opens ReShade's own window instead,
+and from then on the key opens that; its **Simple view** tab comes back. `ReShade.log` beside
+`overlay.exe` is the control: `Loading add-on from '...PrismShade.addon'` and `PrismShade menu
+registered` mean it loaded; `Skipped loading add-on ... limited add-on functionality` means
+the regular ReShade build is installed. On its first run the add-on also logs that it set
+ReShade's font to Segoe UI and marked ReShade's tutorial done, when `ReShade.ini` named
+neither. The window's own settings (accent, tone, opacity, size, width, chosen view) are in
+`PrismShade.ini` beside it.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
 **Configure ReShade**. Press **Home** in the colored preview, choose effects and save your

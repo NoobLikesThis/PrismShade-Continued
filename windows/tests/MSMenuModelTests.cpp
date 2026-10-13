@@ -153,17 +153,30 @@ static void test_prefs()
 
    Prefs edited;
    edited.accent[0] = 1.0f;
-   edited.accent[1] = 0.5f;
+   // Bytes in the file, so a component must be one of their 256 values.
+   edited.accent[1] = 128.0f / 255.0f;
    edited.accent[2] = 0.0f;
+   edited.accent_enabled = true;
+   edited.tone = Tone::midnight;
+   edited.window_opacity = 0.5f;
    edited.scale = 1.25f;
    edited.drag_as_slider = false;
+   edited.simple_view = false;
+   edited.width = 540.0f;
    Prefs round_trip = parse_prefs(serialize_prefs(edited));
-   require(!round_trip.drag_as_slider && round_trip.scale == 1.25f, "every preference survives a round trip");
+   require(same_prefs(round_trip, edited), "every preference survives a round trip");
+   require(!same_prefs(round_trip, defaults), "edited preferences differ from the defaults");
    require(round_trip.accent[0] == 1.0f && round_trip.accent[2] == 0.0f, "the accent survives a round trip");
 
-   Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nunknown=1\n");
+   Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nopacity=0\ntone=7\nwidth=-5\nunknown=1\n");
    require(clamped.scale == kMaxScale, "an out-of-range scale is clamped");
    require(clamped.accent[0] == 1.0f && clamped.accent[1] == 0.0f, "accent bytes are clamped");
+   require(clamped.window_opacity == kMinOpacity, "opacity never drops below the floor");
+   require(clamped.tone == Tone::charcoal, "an unknown tone keeps the default");
+   require(clamped.width == 0.0f, "a negative width reads as the default width");
+
+   Prefs older = parse_prefs("[Interface]\naccent=10,20,30\nscale=1.5\n");
+   require(!older.accent_enabled && older.simple_view && older.tone == Tone::charcoal, "a file from before these keys keeps their defaults");
 
    Prefs other_section = parse_prefs("[Other]\nscale=1.5\n");
    require(other_section.scale == 1.0f, "keys outside the interface section are ignored");
@@ -248,6 +261,35 @@ static void test_key_chords()
    require(key_name(250) == "key 250", "an unknown code keeps its number");
 }
 
+static void test_engine_status()
+{
+   EngineSummary loading;
+   require(engine_status(loading).light == EngineLight::loading, "no techniques yet reads as loading");
+
+   EngineSummary off;
+   off.technique_count = 36;
+   off.effects_enabled = false;
+   off.enabled_count = 3;
+   require(engine_status(off).light == EngineLight::off && engine_status(off).label == "Effects off",
+      "switched-off effects read as off whatever is enabled");
+
+   EngineSummary one;
+   one.technique_count = 36;
+   one.enabled_count = 1;
+   require(engine_status(one).detail == "1 effect on", "one effect is singular");
+
+   EngineSummary several;
+   several.technique_count = 36;
+   several.enabled_count = 8;
+   EngineStatus status = engine_status(several);
+   require(status.light == EngineLight::on && status.label == "Engine on" && status.detail == "8 effects on",
+      "several effects count in the detail");
+
+   EngineSummary none;
+   none.technique_count = 36;
+   require(engine_status(none).detail == "No effects on", "loaded with nothing on says so");
+}
+
 int main()
 {
    test_effect_list();
@@ -259,6 +301,7 @@ int main()
    test_preset_files();
    test_reshade_strings();
    test_key_chords();
+   test_engine_status();
    std::cout << "menu model: ok\n";
    return 0;
 }

@@ -388,4 +388,40 @@ std::string key_chord_label(const KeyChord &chord)
    return label + key_name(chord.key);
 }
 
+namespace {
+
+std::string effects_text(std::size_t count)
+{
+   return std::to_string(count) + (count == 1 ? " effect" : " effects");
+}
+
+}
+
+EngineStatus engine_status(const EngineSummary &summary)
+{
+   EngineStatus status;
+
+   if (summary.technique_count == 0) {
+      status.light = EngineLight::loading;
+      status.label = "Loading effects";
+      status.detail = "Waiting for ReShade";
+      status.tooltip = "ReShade is compiling its effect library, or found no effects in its search paths.";
+   } else if (!summary.effects_enabled) {
+      status.light = EngineLight::off;
+      status.label = "Effects off";
+      status.detail = "Switched off";
+      status.tooltip = "Turn Effects on, below the list, to bring them back.";
+   } else if (summary.enabled_count > 0) {
+      status.light = EngineLight::on;
+      status.label = "Engine on";
+      status.detail = effects_text(summary.enabled_count) + " on";
+   } else {
+      status.light = EngineLight::on;
+      status.label = "Engine on";
+      status.detail = "No effects on";
+   }
+
+   return status;
+}
+
 }

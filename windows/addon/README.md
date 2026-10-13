@@ -1,16 +1,21 @@
 # PrismShade add-on
 
-`PrismShade.addon` is the Windows menu: the macOS overlay's simple view, drawn inside the
-ReShade that the tester installs into `overlay.exe`. [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)
-records why it is an add-on rather than a second interface in the overlay process.
+`PrismShade.addon` is the Windows menu: the macOS overlay's simple view as the add-on's own
+window, drawn through the ReShade that the tester installs into `overlay.exe`, with ReShade's
+own window as the advanced view. [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)
+records why it is an add-on rather than a second interface in the overlay process, and
+[ADR 0037](../../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md) why the simple
+view is a window of its own rather than a tab in ReShade's.
 
 | File | Responsibility |
 | --- | --- |
 | `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, the search filter, the empty notices, the reader for ReShade's string getters and the names of ReShade's key chords. Portable and unit tested. |
-| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent, size, drag-as-slider. Portable and unit tested. |
+| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, size, drag-as-slider, the chosen view and the window width. Portable and unit tested. |
 | `MSReShadeWidgets.{h,cpp}` | ReShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
-| `MSMenu.{h,cpp}` | The window: Home, Settings and About, over `reshade::api::effect_runtime`. |
-| `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit` and the name exports ReShade reads. |
+| `MSMenuTheme.{h,cpp}` | ReShade's default style with the accent on every highlight, the palette roles, and the scope that pushes them over ReShade's style for the window. |
+| `MSMenuShell.{h,cpp}` | The macOS shell: tone surfaces, the logo mark, rail buttons, status chip, page header, cards, pill switches and the look card, through ImGui's draw list. |
+| `MSMenu.{h,cpp}` | The simple window (rail, Home, Settings, About), the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
+| `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
 | `MSMenuImGui.h` | The one include of `imgui.h` and `reshade.hpp`, in the order ReShade requires. |
 | `MSMenuIcons.h` | The Fork Awesome glyphs ReShade's font carries. |
 
@@ -32,5 +37,8 @@ without the terminator, not the documented length with it, so the derived effect
 matched no uniforms. `read_reshade_string` follows the real contract and its unit test uses
 a getter with the same copy semantics. Preset saving and the look in game remain to check.
 
-Out of scope here: the overlay process's own settings (hotkeys, frame pacing, depth views),
-which need a bridge between the add-on and `overlay.exe`.
+Performance mode and ReShade's key bindings are shown from ReShade's configuration and
+changed in the advanced view: ReShade reads them when it starts and on its own Reload, which
+no add-on call runs. Effects over UI has no Windows counterpart, since the overlay draws
+after Roblox's UI. Out of scope here: the overlay process's own settings (hotkeys, frame
+pacing, depth views) and recording, which need a bridge between the add-on and `overlay.exe`.
