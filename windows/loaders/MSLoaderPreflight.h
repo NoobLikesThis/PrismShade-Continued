@@ -35,6 +35,22 @@ inline LoaderBlock loader_block(bool dynamicCodeProhibited, bool microsoftSigned
    return LoaderBlock::None;
 }
 
+// A module snapshot of the target fails with these while another thread in the
+// target is changing its loader list, which a graphics driver loading its
+// user-mode modules does for a while after device creation. Windows documents
+// retrying the snapshot until it succeeds; every other error is a real
+// inspection failure and is reported at once.
+inline constexpr std::uint32_t SnapshotErrorBadLength = 24;
+inline constexpr std::uint32_t SnapshotErrorPartialCopy = 299;
+inline constexpr unsigned SnapshotRetryDelayMilliseconds = 10;
+inline constexpr unsigned SnapshotRetryLimit = 200;
+
+inline bool retry_module_snapshot(std::uint32_t error, unsigned retries)
+{
+   const bool listChanging = error == SnapshotErrorBadLength || error == SnapshotErrorPartialCopy;
+   return listChanging && retries < SnapshotRetryLimit;
+}
+
 inline bool same_name_ignoring_case(const wchar_t *left, const wchar_t *right)
 {
    for (; *left != L'\0' && *right != L'\0'; ++left, ++right) {

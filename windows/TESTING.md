@@ -38,8 +38,9 @@ untested. When reporting, state which launcher started Roblox and the injector's
 
 The supplied older log reaches a missing/unreadable target module list before invoking the
 capture entry point. That message alone does not establish why Roblox quit. This build
-separates module inspection errors from a completed lookup with no match, records target
-exit state, and refuses loading after failed initial inspection. Registry status 5 refers
+separates module inspection errors from a completed lookup with no match, snapshots the
+module list again while Windows reports it as changing, records target exit state, and
+refuses loading after failed initial inspection. Registry status 5 refers
 to login startup; the watcher continues. `loader-status=1` is a loader failure result, not
 the underlying Windows error.
 

@@ -93,7 +93,10 @@ run before that build and failed it: `_wfsopen_s` in `platform/MSProcessLog.h` d
 exist in any CRT, and `_wfreopen_s` in the controller's output redirection cannot share
 the process log that is already open. Both now use the sharing CRT calls on every
 toolchain. The synthetic host is not Roblox: focus requests were denied there, which the
-controller reports as expected.
+controller reports as expected. On 2026-10-13 the loader control failed once in three runs
+of the same binaries: the module snapshot of the synthetic host returned `ERROR_BAD_LENGTH`
+(24) while the graphics driver was still loading after device creation. The loader now
+retries that snapshot as Windows documents, and the `LOAD` lines count the retries.
 
 On macOS or Linux with CMake, Python and Git, the portable checks run without a Windows
 toolchain:
@@ -110,11 +113,15 @@ With the MinGW-w64 x64 toolchain installed, the native targets cross-compile thr
 
 ```bash
 cmake -S windows -B out/windows-x64-cross -DBUILD_TESTING=ON \
-   -DCMAKE_TOOLCHAIN_FILE=windows/cmake/mingw-x64.cmake
+   -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x64.cmake
 cmake --build out/windows-x64-cross --parallel
 python3 tools/package_windows.py --build out/windows-x64-cross/artifacts
 ```
 
+CMake resolves a relative toolchain file against the source directory, `windows/`, so the
+path is `cmake/mingw-x64.cmake` from the repository root. On a case-sensitive host the
+add-on's vendored `reshade.hpp` includes `Windows.h`; `windows/cmake/case-sensitive-host/`
+supplies that spelling over MinGW's `windows.h` for the cross build only.
 Cross-builds compile the native controls but do not execute Windows binaries on macOS.
 The package is `out/PrismShade-Windows-ReShade-Test-x64.zip`, with a checksum beside it.
 The expanded kit is `out/windows-reshade-test/`. Packaging validates AMD64 PE32+ headers,

@@ -9,25 +9,33 @@
 
 using namespace prismshade::windows;
 
-static std::uintptr_t module_base(DWORD process, const std::wstring &name, bool exactPath, DWORD &error)
+static_assert(SnapshotErrorBadLength == static_cast<std::uint32_t>(ERROR_BAD_LENGTH));
+static_assert(SnapshotErrorPartialCopy == static_cast<std::uint32_t>(ERROR_PARTIAL_COPY));
+
+static std::uintptr_t module_base(DWORD process, const std::wstring &name, bool exactPath, DWORD &error, unsigned &retries)
 {
-   error = ERROR_SUCCESS;
-   Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process));
-   if (!snapshot) { error = GetLastError(); return 0; }
-   MODULEENTRY32W entry{};
-   entry.dwSize = sizeof(entry);
-   if (!Module32FirstW(snapshot.get(), &entry)) {
-      error = GetLastError();
-      if (error == ERROR_NO_MORE_FILES) error = ERROR_MOD_NOT_FOUND;
-      return 0;
+   retries = 0;
+   for (;;) {
+      error = ERROR_SUCCESS;
+      Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, process));
+      if (snapshot) {
+         MODULEENTRY32W entry{};
+         entry.dwSize = sizeof(entry);
+         if (Module32FirstW(snapshot.get(), &entry)) {
+            do {
+               const wchar_t *observed = exactPath ? entry.szExePath : entry.szModule;
+               if (_wcsicmp(observed, name.c_str()) == 0) return reinterpret_cast<std::uintptr_t>(entry.modBaseAddr);
+            } while (Module32NextW(snapshot.get(), &entry));
+         }
+         error = GetLastError();
+         if (error == ERROR_NO_MORE_FILES) error = ERROR_MOD_NOT_FOUND;
+      } else {
+         error = GetLastError();
+      }
+      if (!retry_module_snapshot(error, retries)) return 0;
+      ++retries;
+      Sleep(SnapshotRetryDelayMilliseconds);
    }
-   do {
-      const wchar_t *observed = exactPath ? entry.szExePath : entry.szModule;
-      if (_wcsicmp(observed, name.c_str()) == 0) return reinterpret_cast<std::uintptr_t>(entry.modBaseAddr);
-   } while (Module32NextW(snapshot.get(), &entry));
-   error = GetLastError();
-   if (error == ERROR_NO_MORE_FILES) error = ERROR_MOD_NOT_FOUND;
-   return 0;
 }
 
 static void target_status(HANDLE process, const char *stage)
@@ -157,8 +165,10 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
    }
    const std::uintptr_t entryOffset = reinterpret_cast<std::uintptr_t>(entry) - reinterpret_cast<std::uintptr_t>(local);
    DWORD lookupError = ERROR_SUCCESS;
-   std::uintptr_t remote = module_base(target, path.wstring(), true, lookupError);
-   std::printf("LOAD stage=initial-module-lookup found=%u error=%lu\n", remote != 0 ? 1U : 0U, lookupError);
+   unsigned snapshotRetries = 0;
+   std::uintptr_t remote = module_base(target, path.wstring(), true, lookupError, snapshotRetries);
+   std::printf("LOAD stage=initial-module-lookup found=%u error=%lu snapshot-retries=%u\n",
+      remote != 0 ? 1U : 0U, lookupError, snapshotRetries);
    const bool inspectionFailed = remote == 0 && lookupError != ERROR_MOD_NOT_FOUND;
    if (inspectionFailed) {
       FreeLibrary(local);
@@ -177,7 +187,9 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
       wchar_t ownerPath[MAX_PATH]{};
       GetModuleFileNameW(owner, ownerPath, MAX_PATH);
       DWORD ownerError = ERROR_SUCCESS;
-      const auto ownerRemote = module_base(target, std::filesystem::path(ownerPath).filename().wstring(), false, ownerError);
+      const auto ownerRemote = module_base(target, std::filesystem::path(ownerPath).filename().wstring(), false, ownerError, snapshotRetries);
+      std::printf("LOAD stage=loader-module-lookup found=%u error=%lu snapshot-retries=%u\n",
+         ownerRemote != 0 ? 1U : 0U, ownerError, snapshotRetries);
       if (ownerRemote == 0) {
          FreeLibrary(local);
          std::fprintf(stderr, "Windows loader module was not observed in the target: lookup error %lu.\n", ownerError);
@@ -208,8 +220,9 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
          target_status(process.get(), "remote-library-failed");
          return failure("remote LoadLibraryW");
       }
-      remote = module_base(target, name, true, lookupError);
-      std::printf("LOAD stage=loaded-module-lookup found=%u error=%lu\n", remote != 0 ? 1U : 0U, lookupError);
+      remote = module_base(target, name, true, lookupError, snapshotRetries);
+      std::printf("LOAD stage=loaded-module-lookup found=%u error=%lu snapshot-retries=%u\n",
+         remote != 0 ? 1U : 0U, lookupError, snapshotRetries);
    }
    FreeLibrary(local);
    if (remote == 0) {

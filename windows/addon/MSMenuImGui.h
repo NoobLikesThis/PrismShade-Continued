@@ -18,5 +18,12 @@
 #define ImTextureID ImU64
 #endif
 
+#ifdef __MINGW32__
+// reshade.hpp uses __uuidof in a template body. MSVC resolves it as an
+// intrinsic; MinGW emulates it with a template that guiddef.h declares and
+// that the lean windows.h leaves out.
+#include <guiddef.h>
+#endif
+
 #include <imgui.h>
 #include <reshade.hpp>
