@@ -234,7 +234,8 @@ With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: nineteen CTest entries and repository consistency pass. Eight portable entries
+Expected: nineteen CTest entries and repository consistency pass, as they did on
+2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s). Eight portable entries
 cover loader preflight, frame/depth/color packets, manual launch, session lifecycle, coverage and packaging.
 Eleven native entries cover process logging fallback, saved fixture failure diagnostics,
 targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic

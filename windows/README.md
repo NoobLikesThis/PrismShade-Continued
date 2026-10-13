@@ -1,7 +1,8 @@
 # PrismShade Windows
 
-Status: persistent console and manual ReShade-host test kit implemented and x64
-cross-compiled. Windows, ReShade, NVIDIA and Roblox execution await tester evidence.
+Status: persistent console and manual ReShade-host test kit implemented, x64
+cross-compiled and, since 2026-10-12, built and verified with MSVC on Windows 11 against
+its own synthetic host. ReShade, NVIDIA and Roblox execution await tester evidence.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
 readiness, then open `overlay.exe` (or `eurotrucks2.exe` in the NVIDIA kit) from the same
@@ -73,8 +74,19 @@ The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs
 then repository consistency through `tools/verify_repository.py`.
 The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
 Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
-`Testing/Temporary/LastTest.log` in that build directory. MSVC and PowerShell execution
-have not been verified on the macOS host.
+`Testing/Temporary/LastTest.log` in that build directory.
+
+First verified on Windows on 2026-10-12 (Windows 11 build 26200, MSVC 19.44 from Visual
+Studio 2022 17.14, Windows SDK 10.0.26100, CMake, Python 3.14): 19 of 19 CTest entries in
+18.7 s, then repository consistency. The manual control loaded the runtime into its
+synthetic host, connected the renderer on both pipes, uploaded 640x360 D32 depth at the
+10 Hz cadence, detected absent depth, and took duplicate activation, renderer restart and
+controller shutdown to exit code zero. Two `_MSC_VER` branches had never been compiled or
+run before that build and failed it: `_wfsopen_s` in `platform/MSProcessLog.h` does not
+exist in any CRT, and `_wfreopen_s` in the controller's output redirection cannot share
+the process log that is already open. Both now use the sharing CRT calls on every
+toolchain. The synthetic host is not Roblox: focus requests were denied there, which the
+controller reports as expected.
 
 On macOS or Linux with CMake, Python and Git, the portable checks run without a Windows
 toolchain:
