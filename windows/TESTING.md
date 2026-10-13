@@ -41,14 +41,21 @@ The controller selects `RobloxPlayerBeta.exe`, and also `eurotrucks2.exe` when
 `RobloxPlayerBeta.dll` sits in the same folder. That second form is a client renamed by a
 bootstrapper option such as Voidstrap's "rename client to eurotrucks2.exe"; the folder check
 keeps PrismShade's own `eurotrucks2.exe` overlay and the real Euro Truck Simulator 2 from
-being selected. Detection does not by itself make loading succeed: loading into the stock
-client was rejected in tester logs, and whether a bootstrapped client behaves differently is
-untested. When reporting, state which launcher started Roblox and the injector's `TARGET` line.
+being selected. On the window capture path the name only decides which window is captured,
+and nothing is loaded into the client. Loading is attempted only under
+`injector.exe --hook-capture`, where the official client rejected it in tester logs on
+2026-10-08 and 2026-10-13; whether a bootstrapped client behaves differently is untested.
+When reporting, state which launcher started Roblox and the injector's `TARGET` line.
 
 ## If Roblox quits
 
+The default path loads nothing into Roblox and opens no handle for writing to it, so a quit
+is not caused by preparing capture. Report it with the logs anyway; the steps below isolate
+it, and they are the diagnosis for `injector.exe --hook-capture`, where a runtime is
+delivered.
+
 The supplied older log reaches a missing/unreadable target module list before invoking the
-capture entry point. That message alone does not establish why Roblox quit. This build
+capture entry point. That message alone does not establish why Roblox quit. The hook path
 separates module inspection errors from a completed lookup with no match, snapshots the
 module list again while Windows reports it as changing, records target exit state, and
 refuses loading after failed initial inspection. Registry status 5 refers
@@ -129,7 +136,8 @@ when needed. Input behavior requires Windows confirmation.
 | Failed | Read the specific failure and code above it; send the logs. |
 
 Rendering does not certify ReShade/NVIDIA effects or scene-depth correctness. Those need
-visible controls below. A loading failure has no alternate loader; the controller never intentionally terminates Roblox.
+visible controls below. The controller never intentionally terminates Roblox, and a loading
+failure on the hook path has no alternate loader.
 If the overlay was opened before Roblox, it can wait for a prepared game. If no matching
 injector is available, it reports that failure rather than silently forwarding and exiting.
 

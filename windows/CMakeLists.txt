@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.28)
+# RC builds the add-on's version resource, which ReShade reads and shows on
+# its Add-ons page.
 project(PrismShadeWindowsFoundation LANGUAGES CXX)
+
+if(WIN32)
+   enable_language(RC)
+endif()
+
+set(PRISMSHADE_ADDON_VERSION_MAJOR 0)
+set(PRISMSHADE_ADDON_VERSION_MINOR 2)
+set(PRISMSHADE_ADDON_VERSION_PATCH 0)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(CTest)
@@ -123,8 +133,9 @@ if(WIN32)
    # ImGui headers only; every implementation comes from that ReShade at run
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
+   configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
    add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
-      addon/MSReShadeWidgets.cpp)
+      addon/MSReShadeWidgets.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
    target_include_directories(PrismShadeAddon SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"

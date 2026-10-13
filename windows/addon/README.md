@@ -16,6 +16,7 @@ view is a window of its own rather than a tab in ReShade's.
 | `MSMenuShell.{h,cpp}` | The macOS shell: tone surfaces, the logo mark, rail buttons, status chip, page header, cards, pill switches and the look card, through ImGui's draw list. |
 | `MSMenu.{h,cpp}` | The simple window (rail, Home, Settings, About), the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
 | `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
+| `MSAddonVersion.rc.in` | The version resource ReShade shows beside the add-on's name; CMake fills its numbers. |
 | `MSMenuImGui.h` | The one include of `imgui.h` and `reshade.hpp`, in the order ReShade requires. |
 | `MSMenuIcons.h` | The Fork Awesome glyphs ReShade's font carries. |
 
@@ -29,7 +30,7 @@ Windows 11 with an NVIDIA RTX 5060, loaded the add-on on 2026-10-13: `ReShade.lo
 `Loading add-on from '...\PrismShade.addon'`, `Registered add-on "PrismShade" v0.0.0.0 using
 ReShade API version 20`, the add-on's own `PrismShade menu registered` line, and
 `Unregistered add-on "PrismShade"` at exit. The `v0.0.0.0` is ReShade reading a version
-resource the add-on does not carry. The tab then drew in ReShade's window: preset picker,
+resource the add-on did not carry at the time; it now ships one. The tab then drew in ReShade's window: preset picker,
 Effects switch, the empty notice, two effects added from the list, and Settings with a live
 accent and size. That first look showed every name one character short (`Deban`, `HD`) and
 both effects without settings: ReShade's string getters report the characters copied,
