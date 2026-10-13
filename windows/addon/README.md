@@ -6,7 +6,7 @@ records why it is an add-on rather than a second interface in the overlay proces
 
 | File | Responsibility |
 | --- | --- |
-| `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, the search filter and the empty notices. Portable and unit tested. |
+| `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, the search filter, the empty notices, the reader for ReShade's string getters and the names of ReShade's key chords. Portable and unit tested. |
 | `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent, size, drag-as-slider. Portable and unit tested. |
 | `MSReShadeWidgets.{h,cpp}` | ReShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
 | `MSMenu.{h,cpp}` | The window: Home, Settings and About, over `reshade::api::effect_runtime`. |
@@ -24,8 +24,13 @@ Windows 11 with an NVIDIA RTX 5060, loaded the add-on on 2026-10-13: `ReShade.lo
 `Loading add-on from '...\PrismShade.addon'`, `Registered add-on "PrismShade" v0.0.0.0 using
 ReShade API version 20`, the add-on's own `PrismShade menu registered` line, and
 `Unregistered add-on "PrismShade"` at exit. The `v0.0.0.0` is ReShade reading a version
-resource the add-on does not carry. The tab's drawing, effect toggles, settings and preset
-saving inside ReShade's window still await the tester's screenshot and log.
+resource the add-on does not carry. The tab then drew in ReShade's window: preset picker,
+Effects switch, the empty notice, two effects added from the list, and Settings with a live
+accent and size. That first look showed every name one character short (`Deban`, `HD`) and
+both effects without settings: ReShade's string getters report the characters copied,
+without the terminator, not the documented length with it, so the derived effect file name
+matched no uniforms. `read_reshade_string` follows the real contract and its unit test uses
+a getter with the same copy semantics. Preset saving and the look in game remain to check.
 
 Out of scope here: the overlay process's own settings (hotkeys, frame pacing, depth views),
 which need a bridge between the add-on and `overlay.exe`.

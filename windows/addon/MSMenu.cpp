@@ -77,40 +77,16 @@ MenuState &state()
    return *instance;
 }
 
-// ReShade's string getters take a buffer and report the size they need.
-template <typename Getter>
-std::string read_string(Getter getter)
-{
-   char buffer[512];
-   std::size_t size = sizeof(buffer);
-
-   if (!getter(buffer, &size)) {
-      return "";
-   }
-
-   bool fits = size <= sizeof(buffer);
-
-   if (fits) {
-      return std::string(buffer, size > 0 ? size - 1 : 0);
-   }
-
-   std::string text(size, '\0');
-   getter(text.data(), &size);
-   text.resize(size > 0 ? size - 1 : 0);
-
-   return text;
-}
-
 std::string uniform_string(effect_runtime *runtime, effect_uniform_variable variable, const char *annotation)
 {
-   return read_string([&](char *buffer, std::size_t *size) {
+   return read_reshade_string([&](char *buffer, std::size_t *size) {
       return runtime->get_annotation_string_from_uniform_variable(variable, annotation, buffer, size);
    });
 }
 
 std::string technique_string(effect_runtime *runtime, effect_technique technique, const char *annotation)
 {
-   return read_string([&](char *buffer, std::size_t *size) {
+   return read_reshade_string([&](char *buffer, std::size_t *size) {
       return runtime->get_annotation_string_from_technique(technique, annotation, buffer, size);
    });
 }
@@ -123,9 +99,26 @@ bool uniform_flag(effect_runtime *runtime, effect_uniform_variable variable, con
    return present && value;
 }
 
+// ReShade's default overlay key when its configuration does not name one.
+constexpr unsigned kDefaultOverlayKey = 36;
+
+std::string overlay_key_label(effect_runtime *runtime)
+{
+   std::string stored = read_reshade_string([&](char *buffer, std::size_t *size) {
+      return reshade::get_config_value(runtime, "INPUT", "KeyOverlay", buffer, size);
+   });
+   KeyChord chord;
+
+   if (!parse_key_chord(stored, chord)) {
+      chord.key = kDefaultOverlayKey;
+   }
+
+   return key_chord_label(chord);
+}
+
 std::string current_preset_path(effect_runtime *runtime)
 {
-   return read_string([&](char *buffer, std::size_t *size) {
+   return read_reshade_string([&](char *buffer, std::size_t *size) {
       runtime->get_current_preset_path(buffer, size);
       return *size > 0;
    });
@@ -140,11 +133,11 @@ std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
 
       TechniqueView view;
       view.handle = technique;
-      view.name = read_string([&](char *buffer, std::size_t *size) {
+      view.name = read_reshade_string([&](char *buffer, std::size_t *size) {
          inner->get_technique_name(technique, buffer, size);
          return *size > 0;
       });
-      view.effect_name = read_string([&](char *buffer, std::size_t *size) {
+      view.effect_name = read_reshade_string([&](char *buffer, std::size_t *size) {
          inner->get_technique_effect_name(technique, buffer, size);
          return *size > 0;
       });
@@ -231,7 +224,7 @@ std::vector<UniformView> read_uniforms(effect_runtime *runtime, const std::strin
 
       UniformView view;
       view.handle = variable;
-      view.name = read_string([&](char *buffer, std::size_t *size) {
+      view.name = read_reshade_string([&](char *buffer, std::size_t *size) {
          inner->get_uniform_variable_name(variable, buffer, size);
          return *size > 0;
       });
@@ -820,7 +813,7 @@ void draw_home(effect_runtime *runtime)
    add_effect_button(runtime, techniques, listed);
 }
 
-void draw_settings()
+void draw_settings(effect_runtime *runtime)
 {
    MenuState &menu = state();
    Prefs &prefs = menu.prefs;
@@ -829,7 +822,7 @@ void draw_settings()
 
    ImGui::SeparatorText("Appearance");
    ImGui::ColorEdit3("Accent", prefs.accent, ImGuiColorEditFlags_NoOptions);
-   ImGui::SetItemTooltip("The colour of switches, sliders and highlighted rows in this window.");
+   ImGui::SetItemTooltip("The color of switches, sliders and highlighted rows in this window.");
    ImGui::SliderFloat("Size", &prefs.scale, kMinScale, kMaxScale, "%.2fx");
    ImGui::SetItemTooltip("Scales the text and controls of this window. Ctrl+scroll in ReShade's own pages scales those.");
 
@@ -840,9 +833,10 @@ void draw_settings()
 
    ImGui::SeparatorText("Keys");
    ImGui::PushTextWrapPos();
-   ImGui::TextUnformatted("Home opens and closes this menu, as ReShade's overlay key. In the game overlay, "
-                          "Ctrl+Home turns input for the overlay on and off; while it is off, clicks reach "
-                          "Roblox. Change the overlay key on ReShade's Settings page.");
+   std::string keys_text = overlay_key_label(runtime) + " opens and closes this menu, as ReShade's overlay key; "
+      "change it on ReShade's Settings page. In the game overlay, Ctrl+Home turns input for the overlay on "
+      "and off; while it is off, clicks reach Roblox.";
+   ImGui::TextUnformatted(keys_text.c_str());
    ImGui::PopTextWrapPos();
 
    ImGui::Spacing();
@@ -945,7 +939,7 @@ void draw(effect_runtime *runtime)
       }
 
       if (ImGui::BeginTabItem("Settings")) {
-         draw_settings();
+         draw_settings(runtime);
          ImGui::EndTabItem();
       }
 

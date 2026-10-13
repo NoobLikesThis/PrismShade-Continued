@@ -144,4 +144,60 @@ bool matches_filter(std::string_view label, std::string_view effect_name, std::s
 // sorted by name without regard to case. An unreadable folder lists nothing.
 std::vector<std::filesystem::path> preset_files(const std::filesystem::path &directory);
 
+// Reads a string through one of ReShade's buffer getters, which all share one
+// contract at the pinned revision: given a buffer, the getter sets the size
+// to the characters it copied, without the terminator; given no buffer, to
+// the length it needs, with it. The getter returns false when there is
+// nothing to read. Only a copy that fills the stack buffer, and so may have
+// been cut, asks for the full length.
+template <typename Getter>
+std::string read_reshade_string(Getter getter)
+{
+   char buffer[512];
+   std::size_t copied = sizeof(buffer);
+
+   if (!getter(buffer, &copied)) {
+      return "";
+   }
+
+   bool possibly_cut = copied >= sizeof(buffer) - 1;
+
+   if (!possibly_cut) {
+      return std::string(buffer, copied);
+   }
+
+   std::size_t needed = 0;
+   getter(nullptr, &needed);
+
+   if (needed <= sizeof(buffer)) {
+      return std::string(buffer, copied);
+   }
+
+   std::string text(needed, '\0');
+   std::size_t length = needed;
+   getter(text.data(), &length);
+   text.resize(length);
+
+   return text;
+}
+
+// A key ReShade stores in its configuration: the virtual-key code and the
+// three modifier flags, written "36,0,0,0" in the file and handed to add-ons
+// as elements separated by NUL bytes.
+struct KeyChord {
+   unsigned key = 0;
+   bool ctrl = false;
+   bool shift = false;
+   bool alt = false;
+};
+
+bool parse_key_chord(std::string_view text, KeyChord &chord);
+
+// The name a key cap carries on a US layout: "Home", "F9", "`", "A"; any other
+// code reads "key N".
+std::string key_name(unsigned key);
+
+// "Ctrl+Shift+Home" for the chord, modifiers first.
+std::string key_chord_label(const KeyChord &chord);
+
 }

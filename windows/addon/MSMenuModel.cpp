@@ -252,4 +252,140 @@ std::vector<std::filesystem::path> preset_files(const std::filesystem::path &dir
    return files;
 }
 
+namespace {
+
+struct NamedKey {
+   unsigned key;
+   const char *name;
+};
+
+// Keys whose virtual-key code is not their own character.
+constexpr NamedKey kNamedKeys[] = {
+   {8, "Backspace"},   {9, "Tab"},         {13, "Enter"},       {19, "Pause"},
+   {20, "Caps Lock"},  {27, "Escape"},     {32, "Space"},       {33, "Page Up"},
+   {34, "Page Down"},  {35, "End"},        {36, "Home"},        {37, "Left"},
+   {38, "Up"},         {39, "Right"},      {40, "Down"},        {44, "Print Screen"},
+   {45, "Insert"},     {46, "Delete"},     {106, "Numpad *"},   {107, "Numpad +"},
+   {109, "Numpad -"},  {110, "Numpad ."},  {111, "Numpad /"},   {144, "Num Lock"},
+   {145, "Scroll Lock"}, {186, ";"},       {187, "="},          {188, ","},
+   {189, "-"},         {190, "."},         {191, "/"},          {192, "`"},
+   {219, "["},         {220, "\\"},        {221, "]"},          {222, "'"},
+};
+
+constexpr unsigned kFirstDigit = 48;
+constexpr unsigned kLastDigit = 57;
+constexpr unsigned kFirstLetter = 65;
+constexpr unsigned kLastLetter = 90;
+constexpr unsigned kFirstNumpadDigit = 96;
+constexpr unsigned kLastNumpadDigit = 105;
+constexpr unsigned kFirstFunctionKey = 112;
+constexpr unsigned kLastFunctionKey = 123;
+
+bool parse_field(std::string_view field, unsigned &value)
+{
+   if (field.empty() || field.size() > 9) {
+      return false;
+   }
+
+   value = 0;
+
+   for (char character : field) {
+      bool is_digit = character >= '0' && character <= '9';
+
+      if (!is_digit) {
+         return false;
+      }
+
+      value = value * 10 + static_cast<unsigned>(character - '0');
+   }
+
+   return true;
+}
+
+}
+
+bool parse_key_chord(std::string_view text, KeyChord &chord)
+{
+   unsigned fields[4] = {0, 0, 0, 0};
+   std::size_t count = 0;
+   std::size_t start = 0;
+
+   while (start <= text.size() && count < 4) {
+      std::size_t end = text.find_first_of(std::string_view(",\0", 2), start);
+
+      if (end == std::string_view::npos) {
+         end = text.size();
+      }
+
+      std::string_view field = text.substr(start, end - start);
+      bool trailing_empty = field.empty() && end == text.size();
+
+      if (trailing_empty) {
+         break;
+      }
+
+      if (!parse_field(field, fields[count])) {
+         return false;
+      }
+
+      ++count;
+      start = end + 1;
+   }
+
+   if (count == 0 || fields[0] == 0) {
+      return false;
+   }
+
+   chord.key = fields[0];
+   chord.ctrl = fields[1] != 0;
+   chord.shift = fields[2] != 0;
+   chord.alt = fields[3] != 0;
+
+   return true;
+}
+
+std::string key_name(unsigned key)
+{
+   for (const NamedKey &named : kNamedKeys) {
+      if (named.key == key) {
+         return named.name;
+      }
+   }
+
+   bool is_character = (key >= kFirstDigit && key <= kLastDigit) || (key >= kFirstLetter && key <= kLastLetter);
+
+   if (is_character) {
+      return std::string(1, static_cast<char>(key));
+   }
+
+   if (key >= kFirstNumpadDigit && key <= kLastNumpadDigit) {
+      return "Numpad " + std::to_string(key - kFirstNumpadDigit);
+   }
+
+   if (key >= kFirstFunctionKey && key <= kLastFunctionKey) {
+      return "F" + std::to_string(key - kFirstFunctionKey + 1);
+   }
+
+   return "key " + std::to_string(key);
+}
+
+std::string key_chord_label(const KeyChord &chord)
+{
+   std::string label;
+
+   if (chord.ctrl) {
+      label += "Ctrl+";
+   }
+
+   if (chord.shift) {
+      label += "Shift+";
+   }
+
+   if (chord.alt) {
+      label += "Alt+";
+   }
+
+   return label + key_name(chord.key);
+}
+
 }

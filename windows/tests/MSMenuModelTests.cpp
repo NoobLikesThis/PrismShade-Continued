@@ -195,6 +195,59 @@ static void test_preset_files()
    require(preset_files(folder).empty(), "a missing folder lists nothing");
 }
 
+// A getter with the copy contract of ReShade's runtime_api.cpp at the pinned
+// revision: no buffer reports length plus terminator; a buffer receives
+// string::copy's count, without it; absent text reports zero and false.
+static auto reshade_getter(const std::string &text, bool present)
+{
+   return [text, present](char *buffer, std::size_t *size) {
+      if (!present) {
+         *size = 0;
+         return false;
+      }
+
+      if (buffer == nullptr) {
+         *size = text.size() + 1;
+      } else if (*size != 0) {
+         *size = text.copy(buffer, *size - 1);
+         buffer[*size] = '\0';
+      }
+
+      return true;
+   };
+}
+
+static void test_reshade_strings()
+{
+   require(read_reshade_string(reshade_getter("Deband", true)) == "Deband", "a short name keeps its last character");
+   require(read_reshade_string(reshade_getter("HDR", true)) == "HDR", "a three-character name is whole");
+   require(read_reshade_string(reshade_getter("", true)).empty(), "an empty name reads as empty");
+   require(read_reshade_string(reshade_getter("ui_label", false)).empty(), "a missing annotation reads as empty");
+
+   std::string exact(511, 'x');
+   require(read_reshade_string(reshade_getter(exact, true)) == exact, "a name that fills the buffer is whole");
+
+   std::string longer(700, 'y');
+   require(read_reshade_string(reshade_getter(longer, true)) == longer, "a name longer than the buffer is whole");
+}
+
+static void test_key_chords()
+{
+   KeyChord chord;
+   require(parse_key_chord("36,0,0,0", chord) && chord.key == 36 && !chord.ctrl && !chord.shift && !chord.alt,
+      "the file form parses");
+   require(key_chord_label(chord) == "Home", "Home is named");
+   require(parse_key_chord(std::string("192\0" "1\0" "0\0" "1\0", 10), chord) && chord.key == 192 && chord.ctrl && !chord.shift && chord.alt,
+      "the NUL-separated form the add-on API hands over parses");
+   require(key_chord_label(chord) == "Ctrl+Alt+`", "modifiers lead the key name");
+   require(parse_key_chord("120", chord) && chord.key == 120 && key_chord_label(chord) == "F9", "a lone code is a key");
+   require(!parse_key_chord("", chord), "an empty value is not a key");
+   require(!parse_key_chord("0,0,0,0", chord), "an unset key is not a key");
+   require(!parse_key_chord("Home,0,0,0", chord), "a name is not a code");
+   require(key_name(65) == "A" && key_name(53) == "5" && key_name(100) == "Numpad 4" && key_name(123) == "F12", "characters, numpad and function keys are named");
+   require(key_name(250) == "key 250", "an unknown code keeps its number");
+}
+
 int main()
 {
    test_effect_list();
@@ -204,6 +257,8 @@ int main()
    test_filter();
    test_prefs();
    test_preset_files();
+   test_reshade_strings();
+   test_key_chords();
    std::cout << "menu model: ok\n";
    return 0;
 }
