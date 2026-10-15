@@ -4,6 +4,8 @@
 #include <string>
 #include <string_view>
 
+#include "MSMenuModel.h"
+
 // The interface preferences of the PrismShade menu, kept in PrismShade.ini
 // beside the add-on. They key on stable names, never positions, so a file
 // written by one build reads in the next.
@@ -18,6 +20,25 @@ enum class Tone {
 };
 
 constexpr int kToneCount = 3;
+
+// How the overlay opens over the game: the overlay key, or a PrismShade
+// button drawn over the game.
+enum class OpenMode {
+   keybind = 0,
+   button = 1,
+};
+
+constexpr int kOpenModeCount = 2;
+
+// How often the overlay draws over the game: once per display refresh, only
+// when the game shows a new frame, or at most a chosen rate.
+enum class FrameLimit {
+   display = 0,
+   match_game = 1,
+   custom = 2,
+};
+
+constexpr int kFrameLimitCount = 3;
 
 struct Prefs {
    // The accent every highlight takes while `accent_enabled`; off, the menu
@@ -34,6 +55,23 @@ struct Prefs {
    // The simple window's width in pixels; zero takes the default for the
    // screen.
    float width = 0.0f;
+   // How round every corner of the simple view is, from square at zero to
+   // twice the default at two.
+   float rounding = 1.0f;
+   // Shortcuts chosen in the Keybinds card, by KeyAction. A shortcut whose
+   // `key_chosen` is false is left as ReShade sets it.
+   KeyChord keys[kKeyActionCount] = {};
+   bool key_chosen[kKeyActionCount] = {};
+   OpenMode open_mode = OpenMode::keybind;
+   // The on-screen button's place as shares of the free space across and
+   // down the game's window; negative is the bottom-right corner.
+   float launcher_x = -1.0f;
+   float launcher_y = -1.0f;
+   // The average frame rates over the game, and the corner they sit in.
+   bool fps_counter = false;
+   ScreenCorner fps_corner = ScreenCorner::bottom_left;
+   FrameLimit frame_limit = FrameLimit::display;
+   int frame_rate_limit = 60;
 };
 
 constexpr float kMinScale = 0.75f;
@@ -41,13 +79,18 @@ constexpr float kMaxScale = 2.0f;
 constexpr float kMinOpacity = 0.25f;
 constexpr float kMaxOpacity = 1.0f;
 constexpr float kMaxWidth = 8192.0f;
+constexpr float kMinRounding = 0.0f;
+constexpr float kMaxRounding = 2.0f;
+constexpr int kMinFrameRateLimit = 20;
+constexpr int kMaxFrameRateLimit = 360;
 
 // The file's text for these preferences.
 std::string serialize_prefs(const Prefs &prefs);
 
 // Reads preferences from a file's text. Unknown keys are ignored, missing
 // keys keep their defaults, and out-of-range values are clamped, so an edited
-// or older file never produces an unusable menu.
+// or older file never produces an unusable menu. Shortcuts are read from the
+// Keys section; one with no key reads as cleared.
 Prefs parse_prefs(std::string_view text);
 
 // False when the file is missing or unreadable; `prefs` then keeps defaults.

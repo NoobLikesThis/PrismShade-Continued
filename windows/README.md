@@ -107,7 +107,9 @@ ReShade build with full add-on support.
 The overlay uses an HWND-backed D3D11 swapchain so ReShade can register its settings-menu
 input handler. Layered/transparent/no-activate window styles preserve game input. It follows
 the game client bounds, hides on focus loss/minimize and hides when color or depth is
-unavailable or stale. Ctrl+Home temporarily toggles editing input; Home opens ReShade.
+unavailable or stale. Its input switch, Ctrl+Home without the add-on and the overlay key or
+the on-screen button with it, temporarily toggles editing input, and is registered only while
+the overlay is shown.
 Its output is after the game's UI; macOS before-UI parity is not claimed.
 
 [ADR 0035](../docs/adr/0035-windows-capture-and-manual-overlay-have-separate-lifecycles.md)

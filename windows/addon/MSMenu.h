@@ -30,7 +30,13 @@ void draw_switch_tab(reshade::api::effect_runtime *runtime);
 
 // The reshade_open_overlay event. While the simple view is the chosen view,
 // the overlay key opens and closes the simple window instead of ReShade's;
-// returning true keeps ReShade's window as it is.
+// returning true keeps ReShade's window as it is. A request from an overlay
+// key changed in the Keybinds card since ReShade started is refused too.
 bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::api::input_source source);
+
+// The reshade_set_effects_state event. Returns true, which keeps the effects
+// as they are, for ReShade's old effects key after the Keybinds card changed
+// it, and while the card waits for new keys.
+bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled);
 
 }

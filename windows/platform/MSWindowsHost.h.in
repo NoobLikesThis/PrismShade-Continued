@@ -1,10 +1,47 @@
 #pragma once
 
+#include <cstdint>
+
 namespace prismshade::windows {
 
 inline constexpr wchar_t OverlayExecutable[] = L"@PRISMSHADE_WINDOWS_OVERLAY_NAME@";
 inline constexpr bool NvidiaFilenameExperiment = @nvidia_filename_experiment@;
 inline constexpr wchar_t ControllerWindowClass[] = L"PrismShadeController";
 inline constexpr wchar_t RendererWindowClass[] = L"PrismShadeShaderOverlay";
+// The overlay window's input switch. The overlay registers its chord as this
+// hotkey id, only while it is shown, so the key reaches other programs while
+// the game is not in front.
+inline constexpr int OverlayInputHotkey = 1;
+
+// The registered message the PrismShade add-on sends the overlay window; its
+// WPARAM is one of the requests below.
+//   OverlayInputChord   LPARAM: the switch's chord, the virtual key in the
+//                       low 16 bits and MOD_ flags in the next 16; zero for
+//                       none.
+//   OverlayInputOn/Off  switch input as the hotkey does.
+//   OverlayFramePacing  LPARAM: an OverlayPacing mode in the low 8 bits and,
+//                       for OverlayPacingLimited, frames per second above.
+//   OverlayCounters     returns the address of the overlay's OverlayCounters,
+//                       which the add-on reads on the overlay's own thread.
+inline constexpr wchar_t OverlayMessage[] = L"PrismShade.Overlay";
+inline constexpr unsigned OverlayInputChord = 0;
+inline constexpr unsigned OverlayInputOn = 1;
+inline constexpr unsigned OverlayInputOff = 2;
+inline constexpr unsigned OverlayFramePacing = 3;
+inline constexpr unsigned OverlayCounters = 4;
+
+// When the overlay draws: once per display refresh, only when the game shows
+// a new frame, or at most a set number of times a second.
+inline constexpr unsigned OverlayPacingDisplay = 0;
+inline constexpr unsigned OverlayPacingMatchGame = 1;
+inline constexpr unsigned OverlayPacingLimited = 2;
+
+// What the overlay counts for the add-on's Performance page. `size` grows
+// with the struct, so a reader checks it before using a later field.
+struct OverlayFrameCounters {
+   std::uint32_t size = sizeof(OverlayFrameCounters);
+   std::uint32_t target_process = 0;
+   std::uint64_t captured_frames = 0;
+};
 
 }

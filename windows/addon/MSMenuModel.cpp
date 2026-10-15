@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <limits>
 #include <system_error>
 
@@ -35,6 +38,69 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
    }
 
    return shown_;
+}
+
+void EffectList::remove(std::uint64_t id)
+{
+   used_.erase(std::remove(used_.begin(), used_.end(), id), used_.end());
+   shown_.erase(std::remove(shown_.begin(), shown_.end(), id), shown_.end());
+}
+
+void EffectList::restore(std::uint64_t id)
+{
+   bool already_used = std::find(used_.begin(), used_.end(), id) != used_.end();
+
+   if (!already_used) {
+      used_.push_back(id);
+   }
+}
+
+std::vector<std::uint64_t> move_in_order(const std::vector<std::uint64_t> &order, std::uint64_t moved,
+                                         std::uint64_t target)
+{
+   auto moved_at = std::find(order.begin(), order.end(), moved);
+   auto target_at = std::find(order.begin(), order.end(), target);
+   bool movable = moved != target && moved_at != order.end() && target_at != order.end();
+
+   if (!movable) {
+      return order;
+   }
+
+   bool moving_down = moved_at < target_at;
+   std::vector<std::uint64_t> result;
+   result.reserve(order.size());
+
+   for (std::uint64_t id : order) {
+      if (id == moved) {
+         continue;
+      }
+
+      if (id == target && !moving_down) {
+         result.push_back(moved);
+      }
+
+      result.push_back(id);
+
+      if (id == target && moving_down) {
+         result.push_back(moved);
+      }
+   }
+
+   return result;
+}
+
+std::uint64_t listed_neighbor(const std::vector<std::uint64_t> &listed, std::uint64_t id, int offset)
+{
+   auto found = std::find(listed.begin(), listed.end(), id);
+
+   if (found == listed.end()) {
+      return 0;
+   }
+
+   std::ptrdiff_t position = (found - listed.begin()) + offset;
+   bool inside = position >= 0 && position < static_cast<std::ptrdiff_t>(listed.size());
+
+   return inside ? listed[static_cast<std::size_t>(position)] : 0;
 }
 
 std::string empty_notice(const EmptyState &state)
@@ -254,6 +320,207 @@ std::vector<std::filesystem::path> preset_files(const std::filesystem::path &dir
 
 namespace {
 
+constexpr std::uintmax_t kMaxPresetBytes = 4u * 1024u * 1024u;
+constexpr int kMaxImportCopies = 99;
+constexpr std::string_view kByteOrderMark = "\xEF\xBB\xBF";
+
+std::string_view trimmed(std::string_view text)
+{
+   constexpr std::string_view kBlank = " \t\r";
+   std::size_t first = text.find_first_not_of(kBlank);
+
+   if (first == std::string_view::npos) {
+      return {};
+   }
+
+   std::size_t last = text.find_last_not_of(kBlank);
+
+   return text.substr(first, last - first + 1);
+}
+
+bool same_ignoring_case(std::string_view left, std::string_view right)
+{
+   auto same_letter = [](char a, char b) {
+      return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+   };
+
+   return left.size() == right.size() && std::equal(left.begin(), left.end(), right.begin(), same_letter);
+}
+
+bool ends_with_ignoring_case(std::string_view text, std::string_view suffix)
+{
+   return text.size() >= suffix.size() && same_ignoring_case(text.substr(text.size() - suffix.size()), suffix);
+}
+
+// Reads a whole file of at most `limit` bytes. False when it cannot be read
+// or is larger.
+bool read_limited(const std::filesystem::path &file, std::uintmax_t limit, std::string &contents)
+{
+   std::error_code error;
+   std::uintmax_t size = std::filesystem::file_size(file, error);
+   bool fits = !error && size <= limit;
+
+   if (!fits) {
+      return false;
+   }
+
+   std::ifstream stream(file, std::ios::binary);
+
+   if (!stream) {
+      return false;
+   }
+
+   contents.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
+
+   return !stream.bad();
+}
+
+}
+
+bool looks_like_preset(std::string_view text)
+{
+   bool starts_with_mark = text.substr(0, kByteOrderMark.size()) == kByteOrderMark;
+
+   if (starts_with_mark) {
+      text.remove_prefix(kByteOrderMark.size());
+   }
+
+   bool in_global_section = true;
+   std::size_t start = 0;
+
+   while (start < text.size()) {
+      std::size_t end = text.find('\n', start);
+
+      if (end == std::string_view::npos) {
+         end = text.size();
+      }
+
+      std::string_view line = trimmed(text.substr(start, end - start));
+      start = end + 1;
+
+      bool is_section = line.size() >= 2 && line.front() == '[' && line.back() == ']';
+
+      if (is_section) {
+         std::string_view section = trimmed(line.substr(1, line.size() - 2));
+
+         if (ends_with_ignoring_case(section, ".fx")) {
+            return true;
+         }
+
+         in_global_section = false;
+         continue;
+      }
+
+      std::size_t equals = line.find('=');
+      bool is_global_key = in_global_section && equals != std::string_view::npos;
+
+      if (!is_global_key) {
+         continue;
+      }
+
+      std::string_view key = trimmed(line.substr(0, equals));
+      bool names_techniques = same_ignoring_case(key, "Techniques") || same_ignoring_case(key, "TechniqueSorting");
+
+      if (names_techniques) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
+PresetCheck read_preset(const std::filesystem::path &file, std::string &contents)
+{
+   std::error_code error;
+   std::uintmax_t size = std::filesystem::file_size(file, error);
+
+   if (error) {
+      return PresetCheck::unreadable;
+   }
+
+   if (size > kMaxPresetBytes) {
+      return PresetCheck::too_large;
+   }
+
+   if (!read_limited(file, kMaxPresetBytes, contents)) {
+      return PresetCheck::unreadable;
+   }
+
+   return looks_like_preset(contents) ? PresetCheck::ok : PresetCheck::not_a_preset;
+}
+
+ImportTarget import_target(const std::filesystem::path &folder, const std::filesystem::path &source,
+                           std::string_view contents)
+{
+   std::string stem = source.stem().u8string();
+   ImportTarget target;
+
+   if (stem.empty()) {
+      stem = "Imported preset";
+   }
+
+   for (int copy = 1; copy <= kMaxImportCopies; copy++) {
+      std::string name = copy == 1 ? stem : stem + " (" + std::to_string(copy) + ")";
+      std::filesystem::path candidate = folder / std::filesystem::u8path(name + ".ini");
+      std::error_code error;
+      bool taken = std::filesystem::exists(candidate, error) || error;
+
+      if (!taken) {
+         target.path = candidate;
+         return target;
+      }
+
+      std::string existing;
+      bool holds_same_preset = read_limited(candidate, kMaxPresetBytes, existing) && existing == contents;
+
+      if (holds_same_preset) {
+         target.path = candidate;
+         target.already_present = true;
+         return target;
+      }
+   }
+
+   return target;
+}
+
+std::string cleaned_path_text(std::string_view text)
+{
+   std::string_view path = trimmed(text);
+   bool quoted = path.size() >= 2 && path.front() == '"' && path.back() == '"';
+
+   if (quoted) {
+      path = trimmed(path.substr(1, path.size() - 2));
+   }
+
+   return std::string(path);
+}
+
+FolderSwitch preset_for_folder(const std::filesystem::path &folder, const std::filesystem::path &current_preset)
+{
+   FolderSwitch choice;
+   std::filesystem::path same_name = folder / current_preset.filename();
+   std::string contents;
+
+   if (read_preset(same_name, contents) == PresetCheck::ok) {
+      choice.preset = same_name;
+      return choice;
+   }
+
+   for (const std::filesystem::path &file : preset_files(folder)) {
+      if (read_preset(file, contents) == PresetCheck::ok) {
+         choice.preset = file;
+         return choice;
+      }
+   }
+
+   choice.preset = same_name;
+   choice.copy_current = true;
+
+   return choice;
+}
+
+namespace {
+
 struct NamedKey {
    unsigned key;
    const char *name;
@@ -371,6 +638,10 @@ std::string key_name(unsigned key)
 
 std::string key_chord_label(const KeyChord &chord)
 {
+   if (chord.key == 0) {
+      return "Not set";
+   }
+
    std::string label;
 
    if (chord.ctrl) {
@@ -386,6 +657,300 @@ std::string key_chord_label(const KeyChord &chord)
    }
 
    return label + key_name(chord.key);
+}
+
+std::string key_chord_value(const KeyChord &chord)
+{
+   return std::to_string(chord.key) + (chord.ctrl ? ",1" : ",0") + (chord.shift ? ",1" : ",0") + (chord.alt ? ",1" : ",0");
+}
+
+bool same_chord(const KeyChord &left, const KeyChord &right)
+{
+   bool both_unset = left.key == 0 && right.key == 0;
+
+   if (both_unset) {
+      return true;
+   }
+
+   return left.key == right.key && left.ctrl == right.ctrl && left.shift == right.shift && left.alt == right.alt;
+}
+
+namespace {
+
+constexpr unsigned kHomeKey = 36;
+constexpr unsigned kPrintScreenKey = 44;
+
+constexpr KeyActionInfo kKeyActions[kKeyActionCount] = {
+   {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {kHomeKey, false, false, false}, true},
+   {KeyAction::effects, "KeyEffects", "Toggle effects", {}, false},
+   {KeyAction::reload, "KeyReload", "Reload effects", {}, false},
+   {KeyAction::previous_preset, "KeyPreviousPreset", "Previous preset", {}, false},
+   {KeyAction::next_preset, "KeyNextPreset", "Next preset", {}, false},
+   {KeyAction::screenshot, "KeyScreenshot", "Screenshot", {kPrintScreenKey, false, false, false}, false},
+};
+
+// RegisterHotKey's modifier flags.
+constexpr std::uint32_t kHotkeyAlt = 0x1;
+constexpr std::uint32_t kHotkeyControl = 0x2;
+constexpr std::uint32_t kHotkeyShift = 0x4;
+
+}
+
+const KeyActionInfo &key_action_info(std::size_t index)
+{
+   return kKeyActions[std::min(index, kKeyActionCount - 1)];
+}
+
+KeySync key_sync(const KeyChord &config, const KeyChord &loaded, const KeyChord &wanted)
+{
+   if (same_chord(config, wanted)) {
+      return KeySync::in_step;
+   }
+
+   if (same_chord(config, loaded)) {
+      return KeySync::rewrite;
+   }
+
+   return KeySync::adopt;
+}
+
+bool capturable_key(unsigned key)
+{
+   constexpr unsigned kBackspace = 8;
+   constexpr unsigned kShift = 16;
+   constexpr unsigned kAlt = 18;
+   constexpr unsigned kEscape = 27;
+   constexpr unsigned kLeftWindows = 91;
+   constexpr unsigned kRightWindows = 92;
+   constexpr unsigned kLeftShift = 160;
+   constexpr unsigned kRightAlt = 165;
+   constexpr unsigned kLastMouseButton = 6;
+   constexpr unsigned kLastKey = 254;
+
+   bool is_mouse_button = key <= kLastMouseButton;
+   bool is_modifier = (key >= kShift && key <= kAlt) || key == kLeftWindows || key == kRightWindows
+      || (key >= kLeftShift && key <= kRightAlt);
+   bool is_command = key == kEscape || key == kBackspace;
+
+   return !is_mouse_button && !is_modifier && !is_command && key <= kLastKey;
+}
+
+int key_conflict(const KeyChord *chords, std::size_t count, std::size_t index)
+{
+   if (index >= count || chords[index].key == 0) {
+      return -1;
+   }
+
+   for (std::size_t other = 0; other < count; other++) {
+      if (other != index && same_chord(chords[other], chords[index])) {
+         return static_cast<int>(other);
+      }
+   }
+
+   return -1;
+}
+
+std::uint32_t overlay_input_chord(const KeyChord &chord)
+{
+   if (chord.key == 0) {
+      return 0;
+   }
+
+   std::uint32_t modifiers = (chord.alt ? kHotkeyAlt : 0u) | (chord.ctrl ? kHotkeyControl : 0u) | (chord.shift ? kHotkeyShift : 0u);
+
+   return (chord.key & 0xFFFFu) | (modifiers << 16);
+}
+
+float launcher_position(float share, float display, float size, float margin)
+{
+   float free_space = std::max(0.0f, display - size);
+
+   if (share < 0.0f) {
+      return std::max(0.0f, free_space - margin);
+   }
+
+   return std::clamp(share, 0.0f, 1.0f) * free_space;
+}
+
+void RateMeter::sample(double now, std::uint64_t total)
+{
+   readings_.push_back(Reading{now, total});
+
+   auto expired = std::find_if(readings_.begin(), readings_.end(), [now](const Reading &reading) {
+      return now - reading.time <= kWindowSeconds;
+   });
+
+   // One reading older than the window stays, so the window is always full.
+   if (expired != readings_.begin()) {
+      readings_.erase(readings_.begin(), expired - 1);
+   }
+
+   if (next_history_ < 0.0) {
+      next_history_ = now + kHistoryStepSeconds;
+   } else if (now >= next_history_) {
+      history_.push_back(static_cast<float>(std::max(0.0, rate())));
+      next_history_ = now + kHistoryStepSeconds;
+
+      if (history_.size() > kHistoryLength) {
+         history_.erase(history_.begin());
+      }
+   }
+}
+
+double RateMeter::rate() const
+{
+   constexpr double kMinimumSpan = 0.25;
+
+   if (readings_.size() < 2) {
+      return -1.0;
+   }
+
+   const Reading &first = readings_.front();
+   const Reading &last = readings_.back();
+   double span = last.time - first.time;
+
+   if (span < kMinimumSpan || last.total < first.total) {
+      return -1.0;
+   }
+
+   return static_cast<double>(last.total - first.total) / span;
+}
+
+const std::vector<float> &RateMeter::history() const
+{
+   return history_;
+}
+
+namespace {
+
+bool contains_text_ignoring_case(std::string_view text, std::string_view needle)
+{
+   auto same_letter = [](char left, char right) {
+      return std::tolower(static_cast<unsigned char>(left)) == std::tolower(static_cast<unsigned char>(right));
+   };
+
+   return std::search(text.begin(), text.end(), needle.begin(), needle.end(), same_letter) != text.end();
+}
+
+bool engine_process(std::string_view instance, std::uint32_t &process)
+{
+   constexpr std::string_view kPrefix = "pid_";
+
+   if (instance.substr(0, kPrefix.size()) != kPrefix) {
+      return false;
+   }
+
+   std::size_t end = instance.find('_', kPrefix.size());
+   std::string_view digits = instance.substr(kPrefix.size(), end == std::string_view::npos ? std::string_view::npos : end - kPrefix.size());
+   unsigned value = 0;
+
+   if (!parse_field(digits, value)) {
+      return false;
+   }
+
+   process = value;
+
+   return true;
+}
+
+}
+
+GpuLoad gpu_load(const std::vector<GpuEngineReading> &readings, std::uint32_t game_process, std::uint32_t overlay_process,
+                 std::string_view adapter)
+{
+   struct Engine {
+      std::string_view key;
+      double total = 0.0;
+      double game = 0.0;
+      double overlay = 0.0;
+   };
+
+   std::vector<Engine> engines;
+
+   for (const GpuEngineReading &reading : readings) {
+      std::string_view instance = reading.instance;
+      std::size_t luid = instance.find("luid_");
+      std::uint32_t process = 0;
+      bool named = luid != std::string_view::npos && engine_process(instance, process);
+      bool on_adapter = adapter.empty() || contains_text_ignoring_case(instance, adapter);
+
+      if (!named || !on_adapter) {
+         continue;
+      }
+
+      std::string_view key = instance.substr(luid);
+      auto found = std::find_if(engines.begin(), engines.end(), [key](const Engine &engine) {
+         return engine.key == key;
+      });
+
+      if (found == engines.end()) {
+         engines.push_back(Engine{key});
+         found = engines.end() - 1;
+      }
+
+      double utilization = std::max(0.0, reading.utilization);
+      found->total += utilization;
+      found->game += process == game_process && game_process != 0 ? utilization : 0.0;
+      found->overlay += process == overlay_process ? utilization : 0.0;
+   }
+
+   GpuLoad load;
+
+   for (const Engine &engine : engines) {
+      load.total = std::max(load.total, engine.total);
+      load.game = std::max(load.game, engine.game);
+      load.overlay = std::max(load.overlay, engine.overlay);
+   }
+
+   load.total = std::min(load.total, 100.0);
+   load.game = std::min(load.game, 100.0);
+   load.overlay = std::min(load.overlay, 100.0);
+
+   return load;
+}
+
+std::string gpu_adapter_name(std::uint32_t high, std::uint32_t low)
+{
+   char name[40];
+   std::snprintf(name, sizeof(name), "luid_0x%08X_0x%08X", high, low);
+
+   return name;
+}
+
+double adapter_total(const std::vector<GpuEngineReading> &readings, std::string_view adapter)
+{
+   double total = 0.0;
+
+   for (const GpuEngineReading &reading : readings) {
+      if (adapter.empty() || contains_text_ignoring_case(reading.instance, adapter)) {
+         total += std::max(0.0, reading.utilization);
+      }
+   }
+
+   return total;
+}
+
+void corner_origin(ScreenCorner corner, float display_width, float display_height, float width, float height, float margin,
+                   float top_inset, float left_inset, float &x, float &y)
+{
+   bool left = corner == ScreenCorner::top_left || corner == ScreenCorner::bottom_left;
+   bool top = corner == ScreenCorner::top_left || corner == ScreenCorner::top_right;
+
+   x = left ? left_inset + margin : display_width - width - margin;
+   y = top ? top_inset + margin : display_height - height - margin;
+   x = std::max(0.0f, std::min(x, display_width - width));
+   y = std::max(0.0f, std::min(y, display_height - height));
+}
+
+float launcher_share(float position, float display, float size)
+{
+   float free_space = display - size;
+
+   if (free_space <= 0.0f) {
+      return 0.0f;
+   }
+
+   return std::clamp(position / free_space, 0.0f, 1.0f);
 }
 
 namespace {

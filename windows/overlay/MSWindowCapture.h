@@ -9,10 +9,10 @@
 namespace prismshade::windows {
 
 // One Windows.Graphics.Capture session over one window. The frames arrive
-// on the overlay's own D3D11 device and are polled from the render loop;
-// nothing is loaded into the captured process (ADR 0038). The frames carry
-// the window's composed surface, so a window covering it, such as the
-// overlay, is not in them.
+// on the overlay's own D3D11 device; the pool signals `frame_event` when one
+// is waiting and the render loop takes the newest. Nothing is loaded into
+// the captured process (ADR 0038). The frames carry the window's composed
+// surface, so a window covering it, such as the overlay, is not in them.
 class WindowCapture {
 public:
    WindowCapture();
@@ -29,9 +29,10 @@ public:
    bool active() const;
    HWND window() const;
 
-   // The newest frame since the last call, if there is one. `texture` is the
-   // pool's surface and stays valid until the next call or stop; `width` and
-   // `height` are the content inside it, from its top-left corner.
+   // The newest frame since the last call, if there is one; older frames
+   // waiting in the pool are dropped. `texture` is the pool's surface and
+   // stays valid until the next call or stop; `width` and `height` are the
+   // content inside it, from its top-left corner.
    bool next_frame(Microsoft::WRL::ComPtr<ID3D11Texture2D> &texture, UINT &width, UINT &height);
 
    HRESULT last_result() const;
@@ -39,7 +40,14 @@ public:
    // frames and to draw no capture border; older Windows refuse the second.
    bool cursor_excluded() const;
    bool border_removed() const;
-   // Frames the pool has handed over since start.
+   // Whether the session accepted the shorter time between frames that lifts
+   // Windows 11 24H2's 60 frames a second; older Windows have no such limit.
+   bool interval_lowered() const;
+   // Whether the pool signals `frame_event` as frames arrive.
+   bool frame_event_registered() const;
+   // An auto-reset event, set when a frame is waiting in the pool.
+   HANDLE frame_event() const;
+   // Frames the pool has handed over, dropped ones included.
    unsigned long long frames() const;
 
 private:

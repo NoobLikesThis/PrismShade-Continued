@@ -46,7 +46,7 @@ prismshade_windows_warnings(prismshade_windows_transport)
 # The menu's ReShade-free parts: which effects are listed, which widget a
 # uniform draws with, and the window preferences. Portable, so the unit tests
 # run wherever the repository builds.
-add_library(prismshade_menu_model STATIC addon/MSMenuModel.cpp addon/MSMenuPrefs.cpp)
+add_library(prismshade_menu_model STATIC addon/MSMenuModel.cpp addon/MSMenuPrefs.cpp addon/MSEffectFiles.cpp)
 target_include_directories(prismshade_menu_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/addon")
 target_compile_features(prismshade_menu_model PUBLIC cxx_std_17)
 set_target_properties(prismshade_menu_model PROPERTIES CXX_EXTENSIONS OFF)
@@ -135,12 +135,17 @@ if(WIN32)
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
    add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
-      addon/MSReShadeWidgets.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
+      addon/MSReShadeWidgets.cpp addon/MSSystemStats.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
    target_include_directories(PrismShadeAddon SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui-docking")
-   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model shell32)
+   # The overlay window's class and input hotkey id, shared with overlay.exe.
+   target_include_directories(PrismShadeAddon PRIVATE "${CMAKE_BINARY_DIR}/generated")
+   # ole32 and uuid carry the Explorer file picker behind Import custom presets;
+   # pdh, dxgi and advapi32 the Performance page's graphics, adapter and
+   # processor readings.
+   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model shell32 ole32 uuid pdh dxgi advapi32)
    target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
    prismshade_windows_warnings(PrismShadeAddon)
    if(MSVC)
@@ -235,6 +240,13 @@ if(BUILD_TESTING)
    target_link_libraries(prismshade_color_packet_tests PRIVATE prismshade_windows_transport)
    prismshade_windows_warnings(prismshade_color_packet_tests)
    add_test(NAME prismshade_color_packet COMMAND prismshade_color_packet_tests)
+   add_executable(prismshade_frame_pacer_tests tests/MSFramePacerTests.cpp)
+   target_compile_features(prismshade_frame_pacer_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_frame_pacer_tests)
+   if(MINGW)
+      target_link_options(prismshade_frame_pacer_tests PRIVATE -static)
+   endif()
+   add_test(NAME prismshade_frame_pacer COMMAND prismshade_frame_pacer_tests)
    add_executable(prismshade_overlay_launch_tests tests/MSOverlayLaunchTests.cpp)
    target_compile_features(prismshade_overlay_launch_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_overlay_launch_tests)

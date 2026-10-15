@@ -33,6 +33,11 @@ bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::
    return prismshade::menu::on_open_overlay(runtime, open, source);
 }
 
+bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
+{
+   return prismshade::menu::on_set_effects_state(runtime, enabled);
+}
+
 std::filesystem::path module_directory(HMODULE module)
 {
    wchar_t path[32768]{};
@@ -94,6 +99,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
    apply_reshade_defaults();
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+   reshade::register_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::register_overlay(kSwitchTabTitle, draw_switch_tab);
    reshade::log::message(reshade::log::level::info, "PrismShade menu registered; the overlay key opens its simple view, and the Simple view tab in ReShade's window returns to it.");
 
@@ -103,6 +109,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
 extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module)
 {
    reshade::unregister_overlay(kSwitchTabTitle, draw_switch_tab);
+   reshade::unregister_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    prismshade::menu::shutdown();

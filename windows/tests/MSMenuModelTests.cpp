@@ -1,3 +1,4 @@
+#include "../addon/MSEffectFiles.h"
 #include "../addon/MSMenuModel.h"
 #include "../addon/MSMenuPrefs.h"
 
@@ -55,6 +56,45 @@ static void test_effect_list()
    forgets.update("look.ini", {technique(1, true), technique(2, true)});
    require(forgets.update("look.ini", {technique(2, true)}) == std::vector<std::uint64_t>({2}),
       "a technique no longer loaded is not listed");
+
+   EffectList removes;
+   removes.update("look.ini", {technique(1, true), technique(2, false), technique(3, true)});
+   removes.update("look.ini", {technique(1, true), technique(2, true), technique(3, true)});
+   removes.remove(2);
+   require(removes.update("look.ini", {technique(1, true), technique(2, false), technique(3, true)})
+              == std::vector<std::uint64_t>({1, 3}),
+      "a removed technique, turned off, leaves the list");
+   require(removes.update("look.ini", {technique(1, true), technique(2, true), technique(3, true)})
+              == std::vector<std::uint64_t>({1, 2, 3}),
+      "a removed technique turned on again comes back");
+
+   EffectList restores;
+   restores.update("look.ini", {technique(1, true), technique(2, true)});
+   restores.remove(1);
+   restores.restore(1);
+   require(restores.update("look.ini", {technique(1, false), technique(2, true)}) == std::vector<std::uint64_t>({1, 2}),
+      "a restored technique is listed again in render order, even while off");
+}
+
+static void test_effect_order()
+{
+   std::vector<std::uint64_t> order = {10, 20, 30, 40, 50};
+   require(move_in_order(order, 20, 40) == std::vector<std::uint64_t>({10, 30, 40, 20, 50}),
+      "moving down places the effect after the one it is dropped on");
+   require(move_in_order(order, 40, 20) == std::vector<std::uint64_t>({10, 40, 20, 30, 50}),
+      "moving up places the effect before the one it is dropped on");
+   require(move_in_order(order, 10, 50) == std::vector<std::uint64_t>({20, 30, 40, 50, 10}), "an effect moves to the very end");
+   require(move_in_order(order, 50, 10) == std::vector<std::uint64_t>({50, 10, 20, 30, 40}), "an effect moves to the very start");
+   require(move_in_order(order, 30, 30) == order, "dropping an effect on itself changes nothing");
+   require(move_in_order(order, 30, 99) == order && move_in_order(order, 99, 30) == order,
+      "an effect that is not loaded changes nothing");
+
+   std::vector<std::uint64_t> listed = {20, 40, 50};
+   require(listed_neighbor(listed, 40, -1) == 20 && listed_neighbor(listed, 40, 1) == 50, "neighbors are the listed ones");
+   require(listed_neighbor(listed, 20, -1) == 0 && listed_neighbor(listed, 50, 1) == 0, "the ends have no neighbor past them");
+   require(listed_neighbor(listed, 30, 1) == 0, "an unlisted effect has no neighbor");
+   require(move_in_order(order, 50, listed_neighbor(listed, 50, -1)) == std::vector<std::uint64_t>({10, 20, 30, 50, 40}),
+      "moving up one place jumps over effects that are not listed");
 }
 
 static void test_notices()
@@ -163,17 +203,54 @@ static void test_prefs()
    edited.drag_as_slider = false;
    edited.simple_view = false;
    edited.width = 540.0f;
+   edited.rounding = 1.5f;
+   edited.keys[0] = KeyChord{192, false, false, false};
+   edited.key_chosen[0] = true;
+   edited.keys[1] = KeyChord{192, true, false, false};
+   edited.key_chosen[1] = true;
+   edited.key_chosen[3] = true;
+   edited.open_mode = OpenMode::button;
+   edited.launcher_x = 0.25f;
+   edited.launcher_y = 0.75f;
+   edited.fps_counter = true;
+   edited.fps_corner = ScreenCorner::top_right;
+   edited.frame_limit = FrameLimit::custom;
+   edited.frame_rate_limit = 90;
    Prefs round_trip = parse_prefs(serialize_prefs(edited));
+   require(round_trip.open_mode == OpenMode::button && round_trip.launcher_x == 0.25f && round_trip.launcher_y == 0.75f,
+      "the open mode and the button's place survive a round trip");
+   require(round_trip.fps_counter && round_trip.fps_corner == ScreenCorner::top_right && round_trip.frame_limit == FrameLimit::custom
+              && round_trip.frame_rate_limit == 90,
+      "the frame-rate readout and the overlay's limit survive a round trip");
+   Prefs limits = parse_prefs("[Interface]\nframe_rate_limit=5000\nframe_limit=9\nfps_corner=-1\n");
+   require(limits.frame_rate_limit == kMaxFrameRateLimit && limits.frame_limit == FrameLimit::display
+              && limits.fps_corner == ScreenCorner::bottom_left,
+      "an out-of-range limit is clamped and unknown choices keep their defaults");
    require(same_prefs(round_trip, edited), "every preference survives a round trip");
+   require(round_trip.rounding == 1.5f, "the corner roundness survives a round trip");
+   require(round_trip.key_chosen[1] && round_trip.keys[1].ctrl && round_trip.keys[1].key == 192, "a chosen shortcut survives a round trip");
+   require(round_trip.key_chosen[3] && round_trip.keys[3].key == 0, "a cleared shortcut stays cleared");
+   require(!round_trip.key_chosen[2], "a shortcut never chosen stays unchosen");
+   require(serialize_prefs(Prefs()).find("[Keys]") == std::string::npos, "no chosen shortcut writes no Keys section");
    require(!same_prefs(round_trip, defaults), "edited preferences differ from the defaults");
    require(round_trip.accent[0] == 1.0f && round_trip.accent[2] == 0.0f, "the accent survives a round trip");
 
-   Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nopacity=0\ntone=7\nwidth=-5\nunknown=1\n");
+   Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nopacity=0\ntone=7\nwidth=-5\nrounding=9\nunknown=1\n[Keys]\nKeyOverlay=Home\nKeyUnknown=36,0,0,0\n");
    require(clamped.scale == kMaxScale, "an out-of-range scale is clamped");
+   require(clamped.rounding == kMaxRounding, "an out-of-range roundness is clamped");
+   require(!clamped.key_chosen[0], "an unreadable shortcut is ignored");
    require(clamped.accent[0] == 1.0f && clamped.accent[1] == 0.0f, "accent bytes are clamped");
    require(clamped.window_opacity == kMinOpacity, "opacity never drops below the floor");
    require(clamped.tone == Tone::charcoal, "an unknown tone keeps the default");
    require(clamped.width == 0.0f, "a negative width reads as the default width");
+
+   Prefs legacy = parse_prefs("[Keys]\nKeyOverlayInput=9,0,0,0\n");
+   require(legacy.key_chosen[0] && legacy.keys[0].key == 9, "an earlier build's input switch becomes the overlay key");
+   Prefs both = parse_prefs("[Keys]\nKeyOverlayInput=9,0,0,0\nKeyOverlay=192,0,0,0\n");
+   require(both.keys[0].key == 192, "a chosen overlay key wins over the earlier input switch");
+   Prefs default_mode = parse_prefs("[Interface]\nopen_mode=5\nlauncher_x=-3\nlauncher_y=7\n");
+   require(default_mode.open_mode == OpenMode::keybind && default_mode.launcher_x == -1.0f && default_mode.launcher_y == 1.0f,
+      "an unknown mode keeps the key, and the button's place is clamped");
 
    Prefs older = parse_prefs("[Interface]\naccent=10,20,30\nscale=1.5\n");
    require(!older.accent_enabled && older.simple_view && older.tone == Tone::charcoal, "a file from before these keys keeps their defaults");
@@ -206,6 +283,61 @@ static void test_preset_files()
    require(files[0].filename() == "A-look.ini" && files[1].filename() == "b-look.ini", "presets sort by name without regard to case");
    std::filesystem::remove_all(folder);
    require(preset_files(folder).empty(), "a missing folder lists nothing");
+}
+
+static void test_preset_recognition()
+{
+   require(looks_like_preset("Techniques=MXAO@qUINT_mxao.fx\nTechniqueSorting=MXAO@qUINT_mxao.fx\n"), "a saved preset is recognized");
+   require(looks_like_preset("\xEF\xBB\xBFTechniques=\r\n"), "a byte order mark and an empty technique list are fine");
+   require(looks_like_preset("[Sepia.fx]\nTint=1.0,0.9,0.8\n"), "an effect section alone is a preset");
+   require(looks_like_preset("  techniquesorting = A@B.fx\n"), "keys match without regard to case or spacing");
+   require(!looks_like_preset("[GENERAL]\nPresetPath=.\\look.ini\n[INPUT]\nKeyOverlay=36,0,0,0\n"), "ReShade.ini is not a preset");
+   require(!looks_like_preset("[Interface]\nscale=1.25\n"), "PrismShade.ini is not a preset");
+   require(!looks_like_preset("[OVERLAY]\nTechniques=x\n"), "a Techniques key inside another section does not count");
+   require(!looks_like_preset(""), "an empty file is not a preset");
+}
+
+static void test_preset_import()
+{
+   std::filesystem::path root = std::filesystem::temp_directory_path() / "prismshade-menu-import-test";
+   std::filesystem::path presets = root / "presets";
+   std::filesystem::path downloads = root / "downloads";
+   std::filesystem::remove_all(root);
+   std::filesystem::create_directories(presets);
+   std::filesystem::create_directories(downloads);
+
+   const std::string look = "Techniques=Tint@Sepia.fx\n[Sepia.fx]\nStrength=0.58\n";
+   const std::string other = "Techniques=Border@Border.fx\n";
+   std::ofstream(downloads / "Look.ini", std::ios::binary) << look;
+   std::ofstream(downloads / "Legacy.txt", std::ios::binary) << other;
+   std::ofstream(downloads / "ReShade.ini", std::ios::binary) << "[GENERAL]\nPresetPath=.\\Look.ini\n";
+
+   std::string contents;
+   require(read_preset(downloads / "Look.ini", contents) == PresetCheck::ok && contents == look, "a preset reads whole");
+   require(read_preset(downloads / "ReShade.ini", contents) == PresetCheck::not_a_preset, "ReShade.ini is refused");
+   require(read_preset(downloads / "missing.ini", contents) == PresetCheck::unreadable, "a missing file is unreadable");
+
+   ImportTarget fresh = import_target(presets, downloads / "Look.ini", look);
+   require(fresh.path == presets / "Look.ini" && !fresh.already_present, "a new preset keeps its name");
+
+   ImportTarget renamed = import_target(presets, downloads / "Legacy.txt", other);
+   require(renamed.path == presets / "Legacy.ini", "a .txt preset is copied with the .ini extension the picker lists");
+
+   std::ofstream(presets / "Look.ini", std::ios::binary) << look;
+   ImportTarget again = import_target(presets, downloads / "Look.ini", look);
+   require(again.path == presets / "Look.ini" && again.already_present, "importing the same preset twice reuses the copy");
+
+   ImportTarget in_place = import_target(presets, presets / "Look.ini", look);
+   require(in_place.path == presets / "Look.ini" && in_place.already_present, "a preset already in the folder is not copied");
+
+   const std::string changed = "Techniques=Tint@Sepia.fx\n[Sepia.fx]\nStrength=0.90\n";
+   ImportTarget clash = import_target(presets, downloads / "Look.ini", changed);
+   require(clash.path == presets / "Look (2).ini" && !clash.already_present, "a different preset with a taken name gets a numbered name");
+
+   std::ofstream(presets / "Look (2).ini", std::ios::binary) << other;
+   require(import_target(presets, downloads / "Look.ini", changed).path == presets / "Look (3).ini", "numbering skips every taken name");
+
+   std::filesystem::remove_all(root);
 }
 
 // A getter with the copy contract of ReShade's runtime_api.cpp at the pinned
@@ -259,6 +391,176 @@ static void test_key_chords()
    require(!parse_key_chord("Home,0,0,0", chord), "a name is not a code");
    require(key_name(65) == "A" && key_name(53) == "5" && key_name(100) == "Numpad 4" && key_name(123) == "F12", "characters, numpad and function keys are named");
    require(key_name(250) == "key 250", "an unknown code keeps its number");
+
+   KeyChord none;
+   require(key_chord_label(none) == "Not set", "no key reads as not set");
+   KeyChord ctrl_backtick;
+   ctrl_backtick.key = 192;
+   ctrl_backtick.ctrl = true;
+   require(key_chord_value(ctrl_backtick) == "192,1,0,0" && key_chord_value(none) == "0,0,0,0", "chords write in ReShade's file form");
+   KeyChord round_trip;
+   require(parse_key_chord(key_chord_value(ctrl_backtick), round_trip) && same_chord(round_trip, ctrl_backtick), "the file form reads back");
+   KeyChord stray_modifier;
+   stray_modifier.ctrl = true;
+   require(same_chord(none, stray_modifier), "two unset shortcuts match whatever their modifiers");
+   KeyChord plain_backtick{192, false, false, false};
+   require(!same_chord(ctrl_backtick, plain_backtick), "modifiers tell chords apart");
+}
+
+static void test_keybinds()
+{
+   require(key_action_info(0).action == KeyAction::overlay && std::string(key_action_info(0).name) == "KeyOverlay", "the overlay key comes first");
+   require(key_action_info(0).fallback.key == 36 && !key_action_info(0).fallback.ctrl, "the overlay key falls back to Home");
+   require(key_action_info(0).required && !key_action_info(1).required, "only the overlay key is required");
+   require(kKeyActionCount == 6 && key_action_info(5).action == KeyAction::screenshot, "one overlay key, no separate input switch");
+
+   KeyChord home{36, false, false, false};
+   KeyChord backtick{192, false, false, false};
+   KeyChord f9{120, false, false, false};
+   require(key_sync(backtick, home, backtick) == KeySync::in_step, "a configuration holding the choice is in step");
+   require(key_sync(home, home, backtick) == KeySync::rewrite, "ReShade's save of the loaded chord is written over");
+   require(key_sync(f9, home, backtick) == KeySync::adopt, "a chord chosen on ReShade's own page is adopted");
+
+   require(capturable_key(65) && capturable_key(192) && capturable_key(123) && capturable_key(36), "letters, symbols, function keys and Home are shortcuts");
+   require(!capturable_key(1) && !capturable_key(2) && !capturable_key(4), "mouse buttons are not shortcuts");
+   require(!capturable_key(16) && !capturable_key(17) && !capturable_key(18) && !capturable_key(162) && !capturable_key(91), "modifiers alone are not shortcuts");
+   require(!capturable_key(27) && !capturable_key(8), "Escape cancels and Backspace clears");
+
+   KeyChord chords[3] = {backtick, f9, backtick};
+   require(key_conflict(chords, 3, 0) == 2 && key_conflict(chords, 3, 1) == -1, "a chord used twice is reported");
+   KeyChord unset[2] = {KeyChord(), KeyChord()};
+   require(key_conflict(unset, 2, 0) == -1, "unset shortcuts never conflict");
+
+   KeyChord ctrl_shift_tab{9, true, true, false};
+   require(overlay_input_chord(ctrl_shift_tab) == (9u | (0x6u << 16)), "the overlay message packs the key and the hotkey flags");
+   require(overlay_input_chord(backtick) == 192u && overlay_input_chord(KeyChord()) == 0u, "no modifiers packs the key alone, no key packs zero");
+   KeyChord alt_f9{120, false, false, true};
+   require(overlay_input_chord(alt_f9) >> 16 == 0x1u, "Alt is the hotkey's Alt flag");
+}
+
+static void test_corner_placement()
+{
+   float x = 0.0f;
+   float y = 0.0f;
+   corner_origin(ScreenCorner::bottom_left, 1920.0f, 1080.0f, 120.0f, 40.0f, 16.0f, 60.0f, 0.0f, x, y);
+   require(x == 16.0f && y == 1024.0f, "bottom left sits a margin in from both edges");
+   corner_origin(ScreenCorner::top_right, 1920.0f, 1080.0f, 120.0f, 40.0f, 16.0f, 60.0f, 0.0f, x, y);
+   require(x == 1784.0f && y == 76.0f, "a top corner clears the game's top bar");
+   corner_origin(ScreenCorner::top_left, 1920.0f, 1080.0f, 120.0f, 40.0f, 16.0f, 60.0f, 600.0f, x, y);
+   require(x == 616.0f, "a left corner clears the open menu");
+   corner_origin(ScreenCorner::top_left, 100.0f, 50.0f, 120.0f, 40.0f, 16.0f, 60.0f, 600.0f, x, y);
+   require(x == 0.0f && y == 10.0f, "a readout larger than the room left stays on screen");
+}
+
+static void test_rate_meter()
+{
+   RateMeter meter;
+   require(meter.rate() < 0.0, "no samples, no rate");
+
+   std::uint64_t frames = 0;
+
+   for (int frame = 0; frame <= 288; frame++) {
+      meter.sample(static_cast<double>(frame) / 144.0, frames++);
+   }
+
+   require(meter.rate() > 143.0 && meter.rate() < 145.0, "144 frames a second read as 144");
+   require(meter.history().size() == 4 && meter.history().back() > 143.0f, "a reading joins the history every half second");
+
+   for (int frame = 289; frame <= 289 + 60; frame++) {
+      meter.sample(2.0 + static_cast<double>(frame - 288) / 60.0, frames);
+      frames += (frame % 2 == 0) ? 1 : 0;
+   }
+
+   require(meter.rate() > 29.0 && meter.rate() < 31.5, "the rate follows a drop within a second");
+
+   RateMeter short_span;
+   short_span.sample(0.0, 0);
+   short_span.sample(0.1, 14);
+   require(short_span.rate() < 0.0, "a tenth of a second is too short to call a rate");
+
+   RateMeter history;
+
+   for (int step = 0; step < 200; step++) {
+      history.sample(static_cast<double>(step) * 0.5, static_cast<std::uint64_t>(step) * 30);
+   }
+
+   require(history.history().size() == RateMeter::kHistoryLength, "the history keeps the last thirty seconds");
+}
+
+static void test_gpu_load()
+{
+   const std::string adapter = gpu_adapter_name(0, 0xD1A2);
+   require(adapter == "luid_0x00000000_0x0000D1A2", "adapter names follow the counter instances");
+
+   std::vector<GpuEngineReading> readings = {
+      {"pid_100_luid_0x00000000_0x0000D1A2_phys_0_eng_0_engtype_3D", 40.0},
+      {"pid_200_luid_0x00000000_0x0000D1A2_phys_0_eng_0_engtype_3D", 15.0},
+      {"pid_100_luid_0x00000000_0x0000D1A2_phys_0_eng_3_engtype_VideoDecode", 70.0},
+      {"pid_300_luid_0x00000000_0x0000d1a2_phys_0_eng_0_engtype_3D", 10.0},
+      {"pid_100_luid_0x00000000_0x00001111_phys_0_eng_0_engtype_3D", 99.0},
+      {"not_a_process", 50.0},
+   };
+
+   GpuLoad load = gpu_load(readings, 100, 200, adapter);
+   require(load.total == 70.0, "the GPU's load is its busiest engine");
+   require(load.game == 70.0 && load.overlay == 15.0, "a process's load is its own busiest engine");
+
+   GpuLoad all = gpu_load(readings, 100, 200, "");
+   require(all.total == 99.0, "no adapter filter takes every adapter's engines");
+
+   std::vector<GpuEngineReading> crowded = {
+      {"pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 80.0}, {"pid_2_luid_0x0_0x1_phys_0_eng_0_engtype_3D", 60.0},
+   };
+   require(gpu_load(crowded, 1, 2, "").total == 100.0, "loads are capped at a hundred");
+   require(gpu_load(crowded, 0, 2, "").game == 0.0, "no game process, no game load");
+
+   std::vector<GpuEngineReading> memory = {
+      {"luid_0x00000000_0x0000D1A2_phys_0", 3.0e9}, {"luid_0x00000000_0x00001111_phys_0", 1.0e9},
+   };
+   require(adapter_total(memory, adapter) == 3.0e9, "adapter memory counts only that adapter");
+}
+
+static void test_launcher_placement()
+{
+   require(launcher_position(-1.0f, 1000.0f, 200.0f, 20.0f) == 780.0f, "the default sits at the far edge, a margin in");
+   require(launcher_position(0.0f, 1000.0f, 200.0f, 20.0f) == 0.0f && launcher_position(1.0f, 1000.0f, 200.0f, 20.0f) == 800.0f,
+      "shares span the free space");
+   require(launcher_position(0.5f, 1000.0f, 200.0f, 20.0f) == 400.0f, "a share places the button within it");
+   require(launcher_share(400.0f, 1000.0f, 200.0f) == 0.5f, "a position reads back to its share");
+   require(launcher_share(5000.0f, 1000.0f, 200.0f) == 1.0f && launcher_share(-50.0f, 1000.0f, 200.0f) == 0.0f, "shares are clamped");
+   require(launcher_share(10.0f, 100.0f, 200.0f) == 0.0f && launcher_position(0.5f, 100.0f, 200.0f, 20.0f) == 0.0f,
+      "a window narrower than the button pins it to the start");
+}
+
+static void test_folder_switch()
+{
+   require(cleaned_path_text("  \"C:\\Users\\Jr\\Presets\"  ") == "C:\\Users\\Jr\\Presets", "Explorer's quotes and spaces are dropped");
+   require(cleaned_path_text("D:\\Looks") == "D:\\Looks", "a plain path stays as typed");
+
+   std::filesystem::path root = std::filesystem::temp_directory_path() / "prismshade-menu-folder-test";
+   std::filesystem::remove_all(root);
+   std::filesystem::path kit = root / "kit";
+   std::filesystem::path shared = root / "shared";
+   std::filesystem::path empty = root / "empty";
+   std::filesystem::create_directories(kit);
+   std::filesystem::create_directories(shared);
+   std::filesystem::create_directories(empty);
+   std::ofstream(kit / "Look.ini") << "Techniques=Tint@Sepia.fx\n";
+   std::ofstream(shared / "ReShade.ini") << "[GENERAL]\nPresetPath=x\n";
+   std::ofstream(shared / "Bright.ini") << "Techniques=HDR@HDR.fx\n";
+   std::ofstream(shared / "Zoned.ini") << "Techniques=Border@Border.fx\n";
+
+   FolderSwitch first = preset_for_folder(shared, kit / "Look.ini");
+   require(first.preset == shared / "Bright.ini" && !first.copy_current, "the first preset by name loads, skipping ReShade.ini");
+
+   std::ofstream(shared / "Look.ini") << "Techniques=Tint@Sepia.fx\n";
+   FolderSwitch same = preset_for_folder(shared, kit / "Look.ini");
+   require(same.preset == shared / "Look.ini" && !same.copy_current, "a preset with the current name wins");
+
+   FolderSwitch copy = preset_for_folder(empty, kit / "Look.ini");
+   require(copy.preset == empty / "Look.ini" && copy.copy_current, "an empty folder gets a copy of the current preset");
+
+   std::filesystem::remove_all(root);
 }
 
 static void test_engine_status()
@@ -301,17 +603,106 @@ static void test_depth_source()
    require(depth_notice(DepthSource::unknown).empty(), "unknown depth says nothing");
 }
 
+static void write_file(const std::filesystem::path &path, const char *text)
+{
+   std::filesystem::create_directories(path.parent_path());
+   std::ofstream(path) << text;
+}
+
+static void test_search_folders()
+{
+   std::filesystem::path base = "/kit";
+   static const char raw[] = ".\\reshade-shaders\\Shaders\\**\0.\\reshade-shaders\\Shaders\0extra, ";
+   std::string listed(raw, sizeof(raw) - 1);
+   std::vector<SearchFolder> folders = search_folders(listed, base);
+   require(folders.size() == 2, "a folder listed twice is searched once");
+   require(folders[0].folder == std::filesystem::path("/kit/reshade-shaders/Shaders") && folders[0].recursive,
+      "a path ending in ** is searched with every folder below it");
+   require(folders[1].folder == std::filesystem::path("/kit/extra") && !folders[1].recursive, "commas separate paths too");
+   require(searched("/kit/reshade-shaders/Shaders/SweetFX/FXAA.fx", folders), "a pack folder below a ** path is searched");
+   require(searched("/kit/extra/Look.fx", folders) && !searched("/kit/extra/deeper/Look.fx", folders),
+      "a plain path is searched without the folders below it");
+   require(!searched("/kit/Duplicate effects/reshade-shaders/Shaders/FXAA.fx", folders), "a folder beside the shaders is not");
+}
+
+static void test_duplicate_effects()
+{
+   namespace fs = std::filesystem;
+   fs::path base = fs::temp_directory_path() / "prismshade-menu-duplicates-test";
+   fs::remove_all(base);
+   fs::path shaders = base / "reshade-shaders" / "Shaders";
+   fs::path store = base / "Duplicate effects";
+
+   write_file(shaders / "FXAA.fx", "loose copy");
+   write_file(shaders / "SweetFX" / "FXAA.fx", "pack copy");
+   write_file(shaders / "Bloom.fx", "newer loose copy");
+   write_file(shaders / "Pack" / "Bloom.fx", "older pack copy");
+   write_file(shaders / "Other" / "bloom.fx", "another effect to ReShade");
+   write_file(shaders / "Only.fx", "single");
+   write_file(shaders / "Pack" / "Notes.txt", "not an effect");
+   write_file(shaders / "Pack" / "Shout.FX", "not loaded either");
+
+   fs::file_time_type now = fs::last_write_time(shaders / "FXAA.fx");
+   fs::last_write_time(shaders / "SweetFX" / "FXAA.fx", now + std::chrono::seconds(1));
+   fs::last_write_time(shaders / "Pack" / "Bloom.fx", now - std::chrono::hours(24));
+   fs::last_write_time(shaders / "Bloom.fx", now);
+
+   std::vector<SearchFolder> folders = search_folders("reshade-shaders/Shaders/**", base);
+   std::vector<EffectFile> files = find_effect_files(folders);
+   require(files.size() == 6, "every .fx file in the folders is found, and nothing else");
+
+   std::vector<DuplicateEffect> duplicates = duplicate_effects(files);
+   require(duplicates.size() == 2, "file names found twice are duplicates, matched exactly as ReShade matches them");
+   require(duplicates[0].extra.size() == 1, "a name differing only in case is another effect");
+   require(duplicates[0].keep == (shaders / "Bloom.fx").lexically_normal(), "the newer copy is kept");
+   require(duplicates[1].keep == (shaders / "SweetFX" / "FXAA.fx").lexically_normal(),
+      "of copies equally new, the one in its pack's folder is kept");
+   require(duplicates[1].extra.size() == 1 && duplicates[1].extra[0] == (shaders / "FXAA.fx").lexically_normal(),
+      "the loose copy is the extra one");
+
+   FileMoves moved = set_aside(duplicates, base, store);
+   require(moved.moved == 2 && moved.failed == 0, "both extra copies are moved");
+   require(fs::exists(store / "reshade-shaders" / "Shaders" / "FXAA.fx") && !fs::exists(shaders / "FXAA.fx"),
+      "an extra copy keeps its place below the folder it moved to");
+   require(set_aside_count(store) == 2, "every move is recorded");
+   require(duplicate_effects(find_effect_files(folders)).empty(), "afterwards each file name loads once");
+
+   FileMoves returned = put_back(store);
+   require(returned.moved == 2 && returned.failed == 0, "put back returns both copies");
+   require(fs::exists(shaders / "FXAA.fx") && fs::exists(shaders / "Pack" / "Bloom.fx"), "the copies are where they were");
+   require(!fs::exists(store), "the emptied folder goes with them");
+
+   set_aside(duplicate_effects(find_effect_files(folders)), base, store);
+   write_file(shaders / "FXAA.fx", "a new file in the old place");
+   FileMoves blocked = put_back(store);
+   require(blocked.moved == 1 && blocked.failed == 1 && !blocked.error.empty(), "a copy whose place was taken stays set aside");
+   require(set_aside_count(store) == 1, "the record keeps the copy that could not go back");
+
+   fs::remove_all(base);
+}
+
 int main()
 {
    test_effect_list();
+   test_effect_order();
+   test_search_folders();
+   test_duplicate_effects();
    test_notices();
    test_formats();
    test_widget_plans();
    test_filter();
    test_prefs();
    test_preset_files();
+   test_preset_recognition();
+   test_preset_import();
    test_reshade_strings();
    test_key_chords();
+   test_keybinds();
+   test_launcher_placement();
+   test_rate_meter();
+   test_corner_placement();
+   test_gpu_load();
+   test_folder_switch();
    test_engine_status();
    test_depth_source();
    std::cout << "menu model: ok\n";

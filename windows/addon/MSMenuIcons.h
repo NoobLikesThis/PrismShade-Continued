@@ -9,6 +9,7 @@
 #define MS_ICON_REFRESH "\xEF\x80\xA1"
 #define MS_ICON_PLUS "\xEF\x81\xA7"
 #define MS_ICON_MINUS "\xEF\x81\xA8"
+#define MS_ICON_COPY "\xEF\x83\x85"
 #define MS_ICON_FLOPPY "\xEF\x83\x87"
 #define MS_ICON_UNDO "\xEF\x83\xA2"
 #define MS_ICON_FOLDER "\xEF\x84\x94"

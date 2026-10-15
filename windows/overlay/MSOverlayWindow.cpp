@@ -79,9 +79,12 @@ bool window_shown_to_user(HWND window)
 
 bool configure_overlay_window(HWND window)
 {
-   if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return false;
-   const MARGINS margins{-1, -1, -1, -1};
-   return SUCCEEDED(DwmExtendFrameIntoClientArea(window, &margins));
+   // Opaque, with no frame extended into the client area: each draw covers the
+   // whole game frame, and the effects ReShade runs over it do not keep the
+   // alpha channel at one (a pass returning three components leaves it
+   // undefined). A window whose per-pixel alpha DWM honored would mix the
+   // live game, a frame ahead, under the shaded frame as a ghost.
+   return SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) != FALSE;
 }
 
 bool set_overlay_editing(HWND window, bool editing)

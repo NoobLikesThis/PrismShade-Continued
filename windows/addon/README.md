@@ -9,12 +9,14 @@ view is a window of its own rather than a tab in ReShade's.
 
 | File | Responsibility |
 | --- | --- |
-| `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, the search filter, the empty notices, the reader for ReShade's string getters and the names of ReShade's key chords. Portable and unit tested. |
-| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, size, drag-as-slider, the chosen view and the window width. Portable and unit tested. |
+| `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, whether a file chosen for import is a preset and the name its copy takes, which preset a new presets folder loads, the Keybinds card's shortcuts and how a changed one stays in step with `ReShade.ini`, removing a technique from the list and moving one in the render order, the search filter, the empty notices, the reader for ReShade's string getters, the names of ReShade's key chords, the frame rate meter, the graphics engines' load per process and the FPS readout's corner placement. Portable and unit tested. |
+| `MSEffectFiles.{h,cpp}` | ReShade's effect search paths and the `.fx` files in them, found as ReShade finds them; the file names it loads from more than one folder and the copy of each to keep; moving the extra copies aside and back with a record of each move. Portable and unit tested. |
+| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, corner roundness, size, drag-as-slider, the chosen view, the window width, the shortcuts chosen in the Keybinds card, the average FPS readout and its corner, and the overlay's frame rate limit. Portable and unit tested. |
 | `MSReShadeWidgets.{h,cpp}` | ReShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
 | `MSMenuTheme.{h,cpp}` | ReShade's default style with the accent on every highlight, the palette roles, and the scope that pushes them over ReShade's style for the window. |
-| `MSMenuShell.{h,cpp}` | The macOS shell: tone surfaces, the logo mark, rail buttons, status chip, page header, cards, pill switches and the look card, through ImGui's draw list. |
-| `MSMenu.{h,cpp}` | The simple window (rail, Home, Settings, About), the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
+| `MSMenuShell.{h,cpp}` | The macOS shell: tone surfaces, the logo mark, rail buttons, status chip, page header, cards, pill switches, the Customization / Look card, shortcut rows, folder rows, the Performance page's frame rate tiles and meter rows, and the FPS readout, through ImGui's draw list. Every corner follows the roundness preference. |
+| `MSSystemStats.{h,cpp}` | Processor, graphics and memory load for the system, the game and the overlay, sampled once a second on a thread of its own while the Performance page asks. |
+| `MSMenu.{h,cpp}` | The simple window (rail, Home, Performance, Settings, About), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until ReShade next starts, the Folders card, the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
 | `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
 | `MSAddonVersion.rc.in` | The version resource ReShade shows beside the add-on's name; CMake fills its numbers. |
 | `MSMenuImGui.h` | The one include of `imgui.h` and `reshade.hpp`, in the order ReShade requires. |
@@ -24,6 +26,51 @@ The add-on compiles against `third_party/reshade-api/` and `third_party/imgui-do
 only. It needs the ReShade build with full add-on support: ReShade's regular build does not
 load `.addon` files and says so in `ReShade.log`. Edits save to the current preset a second
 after the last change, or at once with the Save button.
+
+The effect list follows ReShade's render order, which the preset saves as its technique
+sorting. Dragging an effect's name moves it as the pointer passes other rows, through
+`reorder_techniques` as ReShade's own list does, and the list scrolls when the pointer nears
+the card's top or bottom; a drag never opens or closes the row. Right-clicking a name opens
+its menu: turn it on or off, reset every setting of its effect file (behind a second step,
+since it has no undo), move it up, down, to the top or to the bottom, and **Remove**. Removing
+turns the effect off and takes it off the list; its settings stay in the preset, **Add effect**
+brings it back, and the line under the search row offers Undo while it shows, finding the
+effect again by file and technique name. **Remove effects that are off** does the same for
+every listed effect that is off. Rows are told apart by effect file and technique name, so
+two files' techniques of the same name keep their own state; a technique ReShade loaded twice
+from the same file name also adds its handle. Not yet checked on Windows.
+
+ReShade searches every folder below a search path ending in `**` and loads each `.fx` file it
+meets, and a preset names techniques by file name (`FXAA@FXAA.fx`), so a file copied into the
+shaders folder beside the pack folder it came from loads twice and both copies switch on
+together: the effect runs twice and every reload compiles both. The tester's kit on 2026-10-14
+held 215 such names, loose copies at the top of `Shaders` beside `SweetFX`, `CShade`, `PD80`
+and the other pack folders. `MSEffectFiles` reads `EffectSearchPaths` and ReShade's base path
+through the add-on API and lists the names found more than once, matched exactly as ReShade
+matches them, so `cEnsor.fx` and `Censor.fx` stay two effects. When there are any, Home says so
+above the preset and names the listed effects running twice, and **Keep one copy of each**
+keeps the newest copy of each name (of copies written within two seconds of each other, the
+deepest, which is a pack's own copy beside its headers), moves the others into
+`Duplicate effects` beside ReShade's base path, mirroring their folders, records every move in
+its `moved.txt`, saves the preset and reloads the effects. Settings > Folders shows the same
+state, **Put them back** returns every copy whose place is still free, and the record keeps
+the rest. Nothing moves when the `Duplicate effects` folder would itself be searched.
+`ReShade.log` carries a `Duplicate effects:` line for each scan and move. Not yet checked on
+Windows.
+
+**Import custom presets** is the square plus button beside the preset picker. It opens
+Explorer's file picker on a thread of its own, so the overlay keeps presenting, and owned by
+the overlay's window, so it stays above that topmost window; it starts in Downloads until
+Windows remembers the last folder. Each chosen `.ini` or `.txt` must read as a ReShade preset
+(a `Techniques` or `TechniqueSorting` key, or a section named after an `.fx` file), which
+keeps `ReShade.ini` and `PrismShade.ini` out. The copy goes into the folder the picker lists,
+the current preset's, under its own name with `.ini`, or `name (2).ini` when a different
+preset already has that name; a file there that already holds the same preset is reused. The
+first preset imported is loaded, and a line under the preset row says what happened.
+`ReShade.log` carries a `Preset import:` line for the picker, each file and the load, which
+is the control. The thread holds a reference to the add-on until it exits, so ReShade
+unloading the add-on with the picker open does not unmap its code. Not yet checked on
+Windows.
 
 ReShade 6.8.0.2155 with full add-on support, installed for the kit's `overlay.exe` on
 Windows 11 with an NVIDIA RTX 5060, loaded the add-on on 2026-10-13: `ReShade.log` recorded
@@ -57,8 +104,76 @@ ReShade exposes a texture's annotations to add-ons but not its semantic, so the 
 cannot see which effects read depth without matching texture names, which no contract
 guarantees.
 
-Performance mode and ReShade's key bindings are shown from ReShade's configuration and
-changed in the advanced view: ReShade reads them when it starts and on its own Reload, which
-no add-on call runs. Effects over UI has no Windows counterpart, since the overlay draws
-after Roblox's UI. Out of scope here: the overlay process's own settings (hotkeys, frame
-pacing, depth views) and recording, which need a bridge between the add-on and `overlay.exe`.
+Settings has three cards. **Customization / Look** holds the accent, tone, window opacity,
+corner roundness (0% square to 200%; every card, field, button, popup, scrollbar and switch
+follows it), size and drag-as-slider. **Keybinds** edits the overlay key, how the overlay
+opens over the game, toggle effects, reload, previous and next preset, and screenshot:
+click a field, press the new keys; Escape cancels, Backspace clears, and the overlay key cannot
+be cleared. A shortcut used twice is flagged under both rows. **Folders** stacks **Local Files**
+(the kit folder, read-only but selectable) and **Presets**, each with its path and a copy
+button; typing another folder into the Presets box and pressing Enter loads the preset with
+the current one's name there, else the first preset there, else a copy of the current preset.
+
+ReShade reads its keys when it starts and acts on those for the whole run, which no add-on
+call changes. A key changed in the card is written to `ReShade.ini` at once, so ReShade uses
+it from the next start, and until then the add-on handles it itself and refuses the old
+overlay and effects keys through the `reshade_open_overlay` and `reshade_set_effects_state`
+events. The old reload, preset and screenshot keys have no such event, and the card says
+they keep working until the overlay restarts. ReShade writes every key back from memory
+whenever it saves its configuration, as on a preset switch; the add-on checks once a second
+and writes its choice back, and takes up a key changed on ReShade's own Settings page. The
+chosen keys are also kept in `PrismShade.ini` under `[Keys]` and applied on the next start.
+
+Over the game, opening takes one key or one click. The overlay window lets clicks through to
+Roblox until its input switch is on, and that switch belongs to `overlay.exe`: it registers
+the switch's chord as hotkey `OverlayInputHotkey` only while it is shown, so the key reaches
+other programs while the game is not in front, and it takes the `OverlayMessage` the
+add-on posts (both in `platform/MSWindowsHost.h.in`): a new chord, or input on or off. With
+**Open the overlay with** set to **Keybind**, the add-on sends the overlay key as that chord;
+set to **Button**, it sends none and draws the PrismShade button (the sidebar's logo, name
+and line on a small plate) over the game. ImGui draws the button, and since the overlay lets
+clicks through, a window of the same size at an alpha of 1 in 255 sits on top of it to take
+the click, which asks for input on; dragging it moves it, and its place is kept in
+`PrismShade.ini` as shares of the free space. The view follows the input switch each frame,
+read from the overlay window's styles: input on opens the chosen view, input off closes it,
+and a view closed from inside (Escape, the sidebar's logo, ReShade's key) asks for input off.
+The setup preview has no input switch and keeps ReShade's overlay key alone. An earlier
+build's separate `KeyOverlayInput` becomes the overlay key when that was never chosen.
+ReShade's log carries a `Keybinds:` line for each change, and the overlay log an `INPUT
+chord` line for each chord it receives.
+
+**Performance** sits under Home. **Frame rate** shows Roblox's rate and the overlay's, each
+the frames of the last second with the time a frame takes and the last 30 seconds as a line.
+Roblox's rate is the frames `overlay.exe` takes from the window capture: nothing runs inside
+Roblox, so frames Roblox drew between two of Windows' compositions never reach the overlay,
+and the rate reads at most the display's refresh, which the card names. The add-on asks the
+overlay window once for the address of its `OverlayFrameCounters` (an `OverlayMessage` with
+`OverlayCounters`; both run in the same process) and reads its captured frame count each
+frame; the overlay's own rate is the add-on's `reshade_overlay` calls. **Show average FPS over
+the game** draws both rates on a small plate in the chosen corner (a top corner clears
+Roblox's top bar), and beside the simple window when that is open on the left. **Overlay frame
+rate** limits how often the overlay draws: **Display** draws each captured frame as it arrives
+and once per refresh while none does, **Match Roblox** only when a new captured frame arrived
+(at least ten times a second while the game is still), and **Custom** at most the chosen rate,
+20 to 360 FPS, skipping frames rather than showing any late. The add-on posts the choice as
+`OverlayFramePacing`, the mode in the low eight bits and the rate above them, whenever it
+changes; `overlay/README.md` describes how the overlay paces its draws. Roblox's own rate is
+not limited. **System** shows processor, graphics, graphics memory and memory use with the
+share Roblox and the overlay take, sampled once a second while the page is open: processor
+time from `GetSystemTimes` and each process's times, the graphics engines' load from the `GPU
+Engine` counters (each process's engines summed per kind, the busiest kind counting),
+dedicated graphics memory in use from the `GPU Adapter Memory` counters against the adapter's
+size, and memory from `GlobalMemoryStatusEx` and each process's working set. A value that
+could not be read shows as `--`. Not yet checked on Windows.
+
+**Performance mode** compiles every effect with the values its preset file holds built in as
+constants, so the compiler drops the work behind options that are off and effects run faster;
+the settings cannot change until it is off again, and the effect rows say so instead of listing
+them. ReShade reads its whole configuration again whenever an add-on writes to it through the
+runtime (`ReShadeSetConfigValue` calls `load_config`, as in 6.8.0), the step its own Reload
+button takes, so the switch saves the preset, writes `PerformanceMode` and asks for a reload of
+every effect, and `ReShade.log` records the change. Effects over UI has
+no Windows counterpart, since the overlay draws after Roblox's UI. Out of scope here: the
+overlay process's other settings (frame pacing, depth views) and recording, which need a
+bridge between the add-on and `overlay.exe`. The settings cards, keybinds and folders have not
+yet been checked on Windows.

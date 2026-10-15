@@ -16,10 +16,15 @@ NVIDIA runtime code is introduced.
 `MSWindowCapture` is the Roblox path ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)):
 one Windows.Graphics.Capture session over the game window, created through the WinRT
 activation factories bound at run time, delivering frames on the overlay's own D3D11 device
-through a free-threaded pool the render loop polls. The overlay copies the client area out
-of each frame (the client bounds against DWM's extended frame bounds) into the scene
-texture and draws without a depth attachment. `overlay.exe --capture-check` is its control:
-the preview pattern captured back from this process's own window.
+through a free-threaded pool. The pool's `FrameArrived` handler sets an event the render loop
+waits on, and the loop takes the newest frame and closes any older one unseen, since the pool
+hands frames over oldest first (WebRTC's capturer flushes it for the same reason, and Magpie
+drains it the same way). On Windows 11 24H2 the session asks for 1 ms between frames, without
+which capture stops at 60 frames a second; the `CAPTURE started` line records
+`interval-lowered` and `frame-event`. The overlay copies the client area out of each frame
+(the client bounds against DWM's extended frame bounds) into the scene texture and draws
+without a depth attachment. `overlay.exe --capture-check` is its control: the preview pattern
+captured back from this process's own window.
 
 `MSOverlayFeed` is the hook path: it receives color metadata and raw depth on separate local pipe workers.
 `MSOverlayRender` opens the color resource on the advertised adapter, compares actual
@@ -31,11 +36,18 @@ its native HWND. The official implementation references are in
 [REFERENCES.md](../../docs/REFERENCES.md).
 
 The game mode uses layered, transparent, no-activate styles to pass mouse input through.
+The window is opaque, with no frame extended into its client area: each draw covers the whole
+game frame, and ReShade's effects do not keep the alpha channel at one (a pass that returns
+three components leaves it undefined, as FakeHDR's does). With DWM honoring per-pixel alpha,
+as it did while the window extended its frame, the live game showed through under the
+shaded frame, a frame ahead of it, as a ghost of everything that moved.
 `MSOverlayWindow` selects the foreground process window or largest visible main window,
 converts both client corners to screen coordinates and applies borderless bounds without
 activation. It tracks game client bounds and hides for focus loss, minimize or stale/unavailable data.
 Both current color and depth are required before showing the overlay on the hook path; window
-capture needs current color only. Ctrl+Home temporarily
+capture needs current color only. The input switch, registered as hotkey `OverlayInputHotkey`
+only while the window is shown (Ctrl+Home until the add-on posts `OverlayMessage` with
+its overlay key, or with no chord for its on-screen button), temporarily
 permits editing input, and toggles back to game input. Home opens ReShade while editing.
 Hiding restores click-through, so a hidden window never takes input it cannot show, but the
 person's choice outlives it: a menu left open comes back when the overlay does, without
@@ -46,6 +58,25 @@ CoreWindows that take the foreground without appearing. `window_shown_to_user` r
 that, the render loop and the shortcut both read it, and the overlay log names the
 foreground it ignores.
 Resize hides the overlay until a new frame has been drawn, preventing a blank resize surface.
+`MSFramePacer` decides on each loop pass whether to draw, from the pacing the add-on posts as
+`OverlayFramePacing` in `OverlayMessage`. On the window capture path the loop sleeps until a
+frame arrives, a message comes in or the next draw is due (on a high-resolution waitable
+timer), draws a new frame at once and presents it without waiting for the refresh, so DWM
+shows it at its next composition: one composed frame after Roblox's own, the floor for a
+capture overlay. DXGI's frame queue is held to one (`frame-queue=1` on the `START` line);
+its default of three let frames wait between the overlay and the screen. Display pacing (the
+default) draws every arriving frame and, while none arrives, once per refresh of the display
+showing Roblox (the `PACING refresh` line); a draw without a frame waits half a refresh past
+its interval after one with a frame, so it does not land just before the next. Match pacing
+draws arriving frames and at least every 0.1 s. A limit draws an arriving frame at once or
+skips it, from an allowance earned at the limit's rate (held to the display's) that carries
+up to half a draw over, so frames that arrive unevenly at the limit's rate are each drawn as
+they arrive and none is shown late. The hook path presents on the refresh as before, and a
+pass there that does not draw calls `DwmFlush`. A window about to be shown is drawn first,
+and the preview and `--check` always draw. `OverlayCounters` returns the address of
+the window's `OverlayFrameCounters`: the target process and the count of captured frames,
+which the add-on, in the same process, reads for Roblox's frame rate. The overlay log carries
+a `PACING` line for each change.
 The native preview is a graphics control, not a replacement React launcher UI.
 
 Color is the already-composited backbuffer, including game UI. Before-UI effect parity is

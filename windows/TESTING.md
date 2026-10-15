@@ -97,16 +97,29 @@ this installation. Shader packs and ReShade itself are not bundled.
 `PrismShade.addon` from this kit already sits beside the ReShade DLL the installer places next
 to `overlay.exe`, so ReShade loads it on the next start. Press **Home** (ReShade's overlay key;
 change it on ReShade's Settings page) in the colored preview and PrismShade's **simple view**
-opens: a sidebar with Home, Settings and About and the engine's status, and beside it the
-preset, every effect with its switch and settings, a search, and **Add effect**. Escape or the
-key closes it. **Advanced view** at the foot of the sidebar opens ReShade's own window instead,
+opens: a sidebar with Home, Performance, Settings and About and the engine's status, and beside it the
+preset, every effect with its switch and settings, a search, and **Add effect**. Drag an
+effect's name to move it in the chain; right-click it to turn it on or off, reset its
+settings, move it, or remove it (Undo appears under the search box). When effect files load
+twice, Home says so and **Keep one copy of each** moves the extra copies into
+`Duplicate effects` in the kit; Settings > Folders puts them back. **Performance mode** at the
+foot of Home reloads every effect with its settings built in. Escape or the key closes it. The square **+** beside the preset picker is **Import custom presets**: it opens
+a file picker, copies the chosen preset into the presets folder beside the current one, and
+loads it. **Advanced view** at the foot of the sidebar opens ReShade's own window instead,
 and from then on the key opens that; its **Simple view** tab comes back. `ReShade.log` beside
 `overlay.exe` is the control: `Loading add-on from '...PrismShade.addon'` and `PrismShade menu
 registered` mean it loaded; `Skipped loading add-on ... limited add-on functionality` means
 the regular ReShade build is installed. On its first run the add-on also logs that it set
 ReShade's font to Segoe UI and marked ReShade's tutorial done, when `ReShade.ini` named
-neither. The window's own settings (accent, tone, opacity, size, width, chosen view) are in
-`PrismShade.ini` beside it.
+neither. The window's own settings (accent, tone, opacity, corner roundness, size, width,
+chosen view, keybinds, how the overlay opens, the FPS readout, the overlay's frame rate
+limit) are in `PrismShade.ini` beside it. Settings > **Keybinds** changes ReShade's keys; a
+changed key works at once. **Performance** shows Roblox's and the overlay's frame rates,
+processor, graphics and memory use, a switch that shows both average rates in a corner over
+the game, and the overlay's frame rate limit. Roblox's rate counts the frames Windows hands
+the overlay, so it reads at most the display's refresh rate; Roblox's own rate is not changed.
+The overlay shows each Roblox frame one composed frame after Roblox's own window would: with
+an effect on, turn the camera quickly and nothing that moves may show a second, fainter copy.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
 **Configure ReShade**. Press **Home** in the colored preview, choose effects and save your
@@ -114,11 +127,14 @@ preset, then close the preview. This preview is only for choosing settings. It i
 Roblox overlay. The explicit preview command is `overlay.exe --setup`.
 
 The injector preserves existing INI files, presets, shader folders and ReShade DLLs.
-During play, **Ctrl+Home** enables overlay input; **Home** opens ReShade's menu. **Ctrl+Home**
-again returns clicks to Roblox. Switching apps hides the overlay and restores click-through;
-the menu you left open returns with the overlay when Roblox is in front again. To close only the
-visible overlay, enable its input with Ctrl+Home and press Alt+F4, then reopen its executable
-when needed. Input behavior requires Windows confirmation.
+During play, the overlay key (set in Settings > **Keybinds**) opens the overlay ready for
+clicks, and pressing it again closes it and returns clicks to Roblox. With **Open the overlay
+with: Button**, click the PrismShade button over the game instead; drag it to move it, and
+click the logo at the top of the window to close it. Without the add-on, as in the NVIDIA
+kit, **Ctrl+Home** switches overlay input. Switching apps hides the overlay and restores
+click-through; the menu you left open returns with the overlay when Roblox is in front again.
+To close only the visible overlay, open it with its key or button and press Alt+F4, then
+reopen its executable when needed. Input behavior requires Windows confirmation.
 
 ## Read the console
 
@@ -272,11 +288,11 @@ With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: twenty-one CTest entries and repository consistency pass; nineteen did on
+Expected: twenty-two CTest entries and repository consistency pass; nineteen did on
 2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model and window capture
 entries were added.
-Nine portable entries cover loader preflight, frame/depth/color packets, manual launch,
-session lifecycle, the menu model, coverage and packaging.
+Ten portable entries cover loader preflight, frame/depth/color packets, manual launch,
+session lifecycle, the menu model, the overlay's frame pacer, coverage and packaging.
 Twelve native entries cover process logging fallback, saved fixture failure diagnostics,
 targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic
 GPU paths, capture preparation, ordinary delivery and restricted-policy loader controls, and

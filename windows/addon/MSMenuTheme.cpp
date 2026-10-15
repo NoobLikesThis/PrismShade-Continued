@@ -156,22 +156,24 @@ ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
 
    // ImGui's own layout values, scaled with the font the window draws at, so
    // the window looks the same whatever spacing ReShade's pages are set to.
+   // Every rounded corner follows the roundness preference.
    float font = ImGui::GetFontSize();
    float scale = prefs.scale;
+   float corner = font * prefs.rounding;
 
    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * scale, 3.0f * scale));
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, font * kFrameRoundingFonts);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, corner * kFrameRoundingFonts);
    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 4.0f * scale));
    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(4.0f * scale, 4.0f * scale));
    ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 21.0f * scale);
    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, font * kScrollbarSizeFonts);
-   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, font * kScrollbarRoundingFonts);
+   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, corner * kScrollbarRoundingFonts);
    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 10.0f * scale);
-   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, font * kFrameRoundingFonts);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, font * kFrameRoundingFonts);
+   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, corner * kFrameRoundingFonts);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, corner * kFrameRoundingFonts);
    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);

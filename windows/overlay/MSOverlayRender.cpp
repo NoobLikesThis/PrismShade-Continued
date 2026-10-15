@@ -43,6 +43,10 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    const auto driver = selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
    if (!succeeded(D3D11CreateDevice(selected.Get(), driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
       nullptr, 0, D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf()))) return false;
+   // DXGI otherwise lets three frames queue ahead of the display, and each
+   // queued frame is one more frame between the game and the screen.
+   Pointer<IDXGIDevice1> queue;
+   frameLatencyLimited_ = SUCCEEDED(device_.As(&queue)) && SUCCEEDED(queue->SetMaximumFrameLatency(1));
    Pointer<IDXGIFactory2> factory2;
    if (!succeeded(factory.As(&factory2))) return false;
    DXGI_SWAP_CHAIN_DESC1 description{};
@@ -279,7 +283,7 @@ bool OverlayRender::preview()
    return upload_depth(header, depths);
 }
 
-bool OverlayRender::draw(bool depthReady)
+bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
 {
    if (!colorView_ || !output_) return false;
    const float clear[] = {0, 0, 0, 0};
@@ -299,7 +303,7 @@ bool OverlayRender::draw(bool depthReady)
    ID3D11SamplerState *sampler = sampler_.Get();
    context_->PSSetSamplers(0, 1, &sampler);
    context_->Draw(3, 0);
-   lastResult_ = swap_->Present(1, 0);
+   lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    return SUCCEEDED(lastResult_);
 }
 

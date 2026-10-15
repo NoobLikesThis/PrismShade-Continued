@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 
 namespace prismshade::menu {
@@ -11,6 +12,11 @@ namespace prismshade::menu {
 namespace {
 
 constexpr const char *kSection = "[Interface]";
+constexpr const char *kKeysSection = "[Keys]";
+constexpr const char *kClearedChord = "0,0,0,0";
+// The separate overlay input switch of an earlier build; its chord becomes
+// the overlay key when that was never chosen.
+constexpr const char *kLegacyInputKey = "KeyOverlayInput";
 
 int accent_byte(float component)
 {
@@ -140,6 +146,70 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       if (parse_float(value, number)) {
          prefs.width = std::clamp(number, 0.0f, kMaxWidth);
       }
+   } else if (key == "rounding") {
+      if (parse_float(value, number)) {
+         prefs.rounding = std::clamp(number, kMinRounding, kMaxRounding);
+      }
+   } else if (key == "open_mode") {
+      bool known_mode = parse_int(value, integer) && integer >= 0 && integer < kOpenModeCount;
+
+      if (known_mode) {
+         prefs.open_mode = static_cast<OpenMode>(integer);
+      }
+   } else if (key == "fps_counter") {
+      parse_flag(value, prefs.fps_counter);
+   } else if (key == "fps_corner") {
+      bool known_corner = parse_int(value, integer) && integer >= 0 && integer < kScreenCornerCount;
+
+      if (known_corner) {
+         prefs.fps_corner = static_cast<ScreenCorner>(integer);
+      }
+   } else if (key == "frame_limit") {
+      bool known_limit = parse_int(value, integer) && integer >= 0 && integer < kFrameLimitCount;
+
+      if (known_limit) {
+         prefs.frame_limit = static_cast<FrameLimit>(integer);
+      }
+   } else if (key == "frame_rate_limit") {
+      if (parse_int(value, integer)) {
+         prefs.frame_rate_limit = std::clamp(integer, kMinFrameRateLimit, kMaxFrameRateLimit);
+      }
+   } else if (key == "launcher_x" || key == "launcher_y") {
+      float &share = key == "launcher_x" ? prefs.launcher_x : prefs.launcher_y;
+
+      if (parse_float(value, number)) {
+         share = number < 0.0f ? -1.0f : std::min(number, 1.0f);
+      }
+   }
+}
+
+bool parse_chord_value(std::string_view value, KeyChord &chord)
+{
+   bool cleared = value == kClearedChord || value == "0";
+
+   if (cleared) {
+      chord = KeyChord();
+      return true;
+   }
+
+   return parse_key_chord(value, chord);
+}
+
+void apply_shortcut(std::string_view key, std::string_view value, Prefs &prefs)
+{
+   for (std::size_t index = 0; index < kKeyActionCount; index++) {
+      if (key != key_action_info(index).name) {
+         continue;
+      }
+
+      KeyChord chord;
+
+      if (parse_chord_value(value, chord)) {
+         prefs.keys[index] = chord;
+         prefs.key_chosen[index] = true;
+      }
+
+      return;
    }
 }
 
@@ -160,6 +230,15 @@ std::string serialize_prefs(const Prefs &prefs)
    char width[32];
    std::snprintf(width, sizeof(width), "%.0f", std::clamp(prefs.width, 0.0f, kMaxWidth));
 
+   char rounding[32];
+   std::snprintf(rounding, sizeof(rounding), "%.2f", std::clamp(prefs.rounding, kMinRounding, kMaxRounding));
+
+   char launcher_x[32];
+   std::snprintf(launcher_x, sizeof(launcher_x), "%.4f", prefs.launcher_x < 0.0f ? -1.0f : std::min(prefs.launcher_x, 1.0f));
+
+   char launcher_y[32];
+   std::snprintf(launcher_y, sizeof(launcher_y), "%.4f", prefs.launcher_y < 0.0f ? -1.0f : std::min(prefs.launcher_y, 1.0f));
+
    std::string text = kSection;
    text += "\naccent=";
    text += accent;
@@ -177,7 +256,44 @@ std::string serialize_prefs(const Prefs &prefs)
    text += prefs.simple_view ? "1" : "0";
    text += "\nwidth=";
    text += width;
+   text += "\nrounding=";
+   text += rounding;
+   text += "\nopen_mode=";
+   text += std::to_string(static_cast<int>(prefs.open_mode));
+   text += "\nlauncher_x=";
+   text += launcher_x;
+   text += "\nlauncher_y=";
+   text += launcher_y;
+   text += "\nfps_counter=";
+   text += prefs.fps_counter ? "1" : "0";
+   text += "\nfps_corner=";
+   text += std::to_string(static_cast<int>(prefs.fps_corner));
+   text += "\nframe_limit=";
+   text += std::to_string(static_cast<int>(prefs.frame_limit));
+   text += "\nframe_rate_limit=";
+   text += std::to_string(std::clamp(prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit));
    text += "\n";
+
+   bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {
+      return chosen;
+   });
+
+   if (!any_shortcut) {
+      return text;
+   }
+
+   text += "\n";
+   text += kKeysSection;
+   text += "\n";
+
+   for (std::size_t index = 0; index < kKeyActionCount; index++) {
+      if (prefs.key_chosen[index]) {
+         text += key_action_info(index).name;
+         text += "=";
+         text += key_chord_value(prefs.keys[index]);
+         text += "\n";
+      }
+   }
 
    return text;
 }
@@ -186,6 +302,9 @@ Prefs parse_prefs(std::string_view text)
 {
    Prefs prefs;
    bool in_section = false;
+   bool in_keys = false;
+   KeyChord legacy_input;
+   bool has_legacy_input = false;
    std::size_t start = 0;
 
    while (start < text.size()) {
@@ -201,15 +320,36 @@ Prefs parse_prefs(std::string_view text)
 
       if (line.front() == '[') {
          in_section = line == kSection;
+         in_keys = line == kKeysSection;
          continue;
       }
 
       std::size_t equals = line.find('=');
-      bool is_assignment = in_section && equals != std::string_view::npos;
 
-      if (is_assignment) {
-         apply_key(trimmed(line.substr(0, equals)), trimmed(line.substr(equals + 1)), prefs);
+      if (equals == std::string_view::npos) {
+         continue;
       }
+
+      std::string_view key = trimmed(line.substr(0, equals));
+      std::string_view value = trimmed(line.substr(equals + 1));
+
+      bool is_legacy_input = in_keys && key == kLegacyInputKey;
+
+      if (in_section) {
+         apply_key(key, value, prefs);
+      } else if (is_legacy_input) {
+         has_legacy_input = parse_chord_value(value, legacy_input) && legacy_input.key != 0;
+      } else if (in_keys) {
+         apply_shortcut(key, value, prefs);
+      }
+   }
+
+   std::size_t overlay = static_cast<std::size_t>(KeyAction::overlay);
+   bool adopts_legacy_input = has_legacy_input && !prefs.key_chosen[overlay];
+
+   if (adopts_legacy_input) {
+      prefs.keys[overlay] = legacy_input;
+      prefs.key_chosen[overlay] = true;
    }
 
    return prefs;
@@ -250,8 +390,20 @@ bool same_prefs(const Prefs &left, const Prefs &right)
    bool same_look = left.tone == right.tone && left.window_opacity == right.window_opacity
       && left.scale == right.scale && left.width == right.width;
    bool same_behavior = left.drag_as_slider == right.drag_as_slider && left.simple_view == right.simple_view;
+   bool same_corners = left.rounding == right.rounding;
+   bool same_opening = left.open_mode == right.open_mode && left.launcher_x == right.launcher_x
+      && left.launcher_y == right.launcher_y;
+   bool same_performance = left.fps_counter == right.fps_counter && left.fps_corner == right.fps_corner
+      && left.frame_limit == right.frame_limit && left.frame_rate_limit == right.frame_rate_limit;
+   bool same_shortcuts = true;
 
-   return same_accent && same_look && same_behavior;
+   for (std::size_t index = 0; index < kKeyActionCount; index++) {
+      bool same_choice = left.key_chosen[index] == right.key_chosen[index];
+      bool same_key = !left.key_chosen[index] || same_chord(left.keys[index], right.keys[index]);
+      same_shortcuts = same_shortcuts && same_choice && same_key;
+   }
+
+   return same_accent && same_look && same_behavior && same_corners && same_shortcuts && same_opening && same_performance;
 }
 
 }

@@ -1,4 +1,5 @@
 #include "MSOverlayRender.h"
+#include "MSFramePacer.h"
 #include "MSOverlayFeed.h"
 #include "MSOverlayLaunch.h"
 #include "MSOverlayWindow.h"
@@ -26,6 +27,74 @@ static bool editing = false;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
+// The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
+// one chosen in its Keybinds card, or none for its on-screen button.
+static UINT inputKey = VK_HOME;
+static UINT inputModifiers = MOD_CONTROL;
+static bool inputChordChanged = false;
+static bool inputHotkeyRegistered = false;
+static bool inputFailureLogged = false;
+static UINT overlayMessage = 0;
+// The add-on's frame-rate limit and what the Performance page reads.
+static FramePacer pacer;
+static unsigned pacingMode = OverlayPacingDisplay;
+static unsigned pacingRate = 0;
+static bool pacingChanged = false;
+static OverlayFrameCounters counters;
+
+static double steady_seconds()
+{
+   LARGE_INTEGER frequency{};
+   LARGE_INTEGER counter{};
+   QueryPerformanceFrequency(&frequency);
+   QueryPerformanceCounter(&counter);
+   return static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart);
+}
+
+// The longest the window capture loop sleeps, so focus changes and window
+// moves are still followed while the game shows nothing new.
+constexpr double kLongestPaceWaitSeconds = 0.1;
+// A due time nearer than this is not worth a timer.
+constexpr double kShortestPaceWaitSeconds = 0.0005;
+constexpr ULONGLONG kRefreshCheckMilliseconds = 2000;
+
+// The refresh interval of the display showing `window`; 60 Hz when Windows
+// does not say.
+static double refresh_interval_seconds(HWND window)
+{
+   constexpr double fallback = 1.0 / 60.0;
+   const HMONITOR monitor = window ? MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) : nullptr;
+   MONITORINFOEXW info{};
+   info.cbSize = sizeof(info);
+   DEVMODEW mode{};
+   mode.dmSize = sizeof(mode);
+   const bool described = monitor && GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO *>(&info))
+      && EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode);
+   // Windows reports 0 or 1 for the hardware's default rate.
+   const bool rateKnown = described && mode.dmDisplayFrequency > 1;
+   return rateKnown ? 1.0 / static_cast<double>(mode.dmDisplayFrequency) : fallback;
+}
+
+// Sleeps until the capture signals a frame, a message arrives, or `seconds`
+// pass, whichever comes first.
+static void wait_for_next_pass(HANDLE frameEvent, HANDLE timer, double seconds)
+{
+   const double bounded = std::min(seconds, kLongestPaceWaitSeconds);
+   if (bounded < kShortestPaceWaitSeconds) return;
+
+   HANDLE handles[2]{};
+   DWORD count = 0;
+   if (frameEvent) handles[count++] = frameEvent;
+
+   LARGE_INTEGER due{};
+   due.QuadPart = -static_cast<LONGLONG>(bounded * 10000000.0);
+   const bool timed = timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+   if (timed) handles[count++] = timer;
+
+   // The millisecond timeout only decides when the timer could not be set.
+   const auto milliseconds = static_cast<DWORD>(std::ceil(bounded * 1000.0));
+   MsgWaitForMultipleObjectsEx(count, count > 0 ? handles : nullptr, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+}
 
 class OverlayControl {
 public:
@@ -221,7 +290,7 @@ static bool run_capture_check(HWND window, OverlayRender &renderer, FILE *log)
       RECT client{};
       GetClientRect(window, &client);
       if (client.right > 0 && client.bottom > 0) renderer.resize(static_cast<UINT>(client.right), static_cast<UINT>(client.bottom));
-      if (!renderer.draw(true)) {
+      if (!renderer.draw(true, true)) {
          std::fprintf(log, "CAPTURE check draw HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer.last_result()));
          return false;
       }
@@ -272,21 +341,76 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
       foregroundPid, className, imagePath.c_str());
 }
 
+// Input on takes the foreground so the menu gets keys; input off hands it
+// back to the game. A request to turn input off always clears the person's
+// wish, so a menu closed while the game was not in front stays closed.
+static void switch_input(HWND window, bool wanted)
+{
+   if (!wanted) editingWanted = false;
+   const HWND foreground = GetForegroundWindow();
+   const bool ownsForeground = foreground == targetWindow || (editing && foreground == window);
+   // As in the render loop: a foreground window the person cannot see does
+   // not mean they left the game, so the shortcut still applies.
+   const bool active = ownsForeground || !window_shown_to_user(foreground);
+   if (!targetWindow || !IsWindowVisible(window) || !active || wanted == editing) return;
+   if (!set_overlay_editing(window, wanted)) return;
+   editing = wanted;
+   editingWanted = editing;
+   SetForegroundWindow(editing ? window : targetWindow);
+}
+
+// Registers the chord while the overlay is shown and releases it while it is
+// hidden; a new chord from the add-on replaces the old one at once.
+static void sync_input_hotkey(HWND window, bool shown, FILE *log)
+{
+   if (inputChordChanged) {
+      if (inputHotkeyRegistered) UnregisterHotKey(window, OverlayInputHotkey);
+      inputHotkeyRegistered = false;
+      inputFailureLogged = false;
+      inputChordChanged = false;
+      std::fprintf(log, "INPUT chord key=%u modifiers=%u\n", inputKey, inputModifiers);
+      std::fflush(log);
+   }
+   const bool wanted = shown && inputKey != 0;
+   if (wanted && !inputHotkeyRegistered) {
+      inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
+      if (!inputHotkeyRegistered && !inputFailureLogged) {
+         std::fprintf(log, "INPUT key=%u modifiers=%u unavailable: another program registered it\n", inputKey, inputModifiers);
+         std::fflush(log);
+         inputFailureLogged = true;
+      }
+   } else if (!wanted && inputHotkeyRegistered) {
+      UnregisterHotKey(window, OverlayInputHotkey);
+      inputHotkeyRegistered = false;
+   }
+}
+
 static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARAM data)
 {
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
-   if (message == WM_HOTKEY && key == 1) {
-      const HWND foreground = GetForegroundWindow();
-      const bool ownsForeground = foreground == targetWindow || (editing && foreground == window);
-      // As in the render loop: a foreground window the person cannot see does
-      // not mean they left the game, so the shortcut still applies.
-      const bool active = ownsForeground || !window_shown_to_user(foreground);
-      if (!targetWindow || !IsWindowVisible(window) || !active) return 0;
-      if (!set_overlay_editing(window, !editing)) return 0;
-      editing = !editing;
-      editingWanted = editing;
-      SetForegroundWindow(editing ? window : targetWindow);
+   if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
+      switch_input(window, !editing);
+      return 0;
+   }
+   if (overlayMessage != 0 && message == overlayMessage) {
+      if (key == OverlayInputChord) {
+         inputKey = static_cast<UINT>(data & 0xFFFF);
+         inputModifiers = static_cast<UINT>((data >> 16) & 0xFFFF);
+         inputChordChanged = true;
+      } else if (key == OverlayInputOn || key == OverlayInputOff) {
+         switch_input(window, key == OverlayInputOn);
+      } else if (key == OverlayFramePacing) {
+         const auto request = static_cast<std::uint64_t>(data);
+         pacingMode = static_cast<unsigned>(request & 0xFF);
+         pacingRate = static_cast<unsigned>((request >> 8) & 0xFFFFFF);
+         const FramePacing pacing = pacingMode == OverlayPacingMatchGame ? FramePacing::match_game
+            : pacingMode == OverlayPacingLimited ? FramePacing::limited : FramePacing::display;
+         pacer.configure(pacing, pacingRate);
+         pacingChanged = true;
+      } else if (key == OverlayCounters) {
+         return reinterpret_cast<LRESULT>(&counters);
+      }
       return 0;
    }
    if (message == WM_DWMCOMPOSITIONCHANGED && targetPid != 0) {
@@ -331,6 +455,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    windowClass.lpszClassName = RendererWindowClass;
    windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
    RegisterClassW(&windowClass);
+   overlayMessage = RegisterWindowMessageW(OverlayMessage);
    const DWORD extended = preview ? 0 : OverlayExtendedStyle;
    const DWORD style = preview ? WS_OVERLAPPEDWINDOW : OverlayWindowStyle;
    HWND window = CreateWindowExW(extended, windowClass.lpszClassName,
@@ -385,12 +510,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    }
    if (!preview) {
       if (!configure_overlay_window(window)) {
-         if (log) std::fputs("ERROR transparent window configuration failed\n", log);
+         if (log) std::fputs("ERROR layered window configuration failed\n", log);
          DestroyWindow(window);
          return 1;
       }
-      if (!check && !RegisterHotKey(window, 1, MOD_CONTROL | MOD_NOREPEAT, VK_HOME) && log)
-         std::fputs("INPUT Ctrl+Home unavailable: shortcut already registered\n", log);
    }
    OverlayFeed feed(targetPid);
    const bool feedWanted = !preview && !windowCapture;
@@ -413,6 +536,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    DWORD loggedDepthError = MAXDWORD;
    HRESULT loggedImportResult = S_OK;
    std::uint64_t copiedTime = 0;
+   bool gameFramePending = false;
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
    RECT loggedBounds{};
@@ -423,6 +547,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    constexpr ULONGLONG inactiveGraceMilliseconds = 300;
    ULONGLONG inactiveSince = 0;
    DWORD loggedCloakedPid = 0;
+   ULONGLONG refreshCheckedAt = 0;
+   double loggedRefreshInterval = 0.0;
+   // The capture path's pacing timer: the high-resolution kind wakes within
+   // a fraction of a millisecond rather than on the 15.6 ms system tick.
+   Handle paceTimer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+   if (!paceTimer) paceTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
+   // Presenting without waiting for the refresh, the capture path needs an
+   // idle interval from its first pass, until the display's own is read.
+   if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
    while (!done) {
       MSG message{};
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -460,7 +593,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             break;
          }
          renderingAdapter = adapter;
-         if (log) { std::fputs("START backend=d3d11 click-through=default\n", log); std::fflush(log); }
+         if (log) {
+            std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
+               renderer->frame_latency_limited() ? "1" : "default");
+            std::fflush(log);
+         }
          if (preview) ShowWindow(window, SW_SHOW);
          if (captureCheck) {
             passed = run_capture_check(window, *renderer, log);
@@ -478,6 +615,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          continue;
       }
       const auto previousIndex = renderer->copied_index();
+      bool freshFrame = false;
       if (windowCapture) {
          const HWND liveTarget = process_window(targetPid);
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
@@ -485,8 +623,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
-               std::fprintf(log, "CAPTURE started window=%p cursor-excluded=%u border-removed=%u\n", static_cast<void *>(liveTarget),
-                  capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U);
+               std::fprintf(log, "CAPTURE started window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
+                  static_cast<void *>(liveTarget), capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U,
+                  capture.interval_lowered() ? 1U : 0U, capture.frame_event_registered() ? 1U : 0U);
                loggedCaptureResult = S_OK;
             } else if (capture.last_result() != loggedCaptureResult) {
                loggedCaptureResult = capture.last_result();
@@ -496,11 +635,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          Microsoft::WRL::ComPtr<ID3D11Texture2D> frame;
          UINT frameWidth = 0;
          UINT frameHeight = 0;
+         const unsigned long long framesBefore = capture.frames();
          if (capture.active() && capture.next_frame(frame, frameWidth, frameHeight)) {
             CaptureRegion region;
             const bool regionKnown = capture_region(liveTarget, frameWidth, frameHeight, region);
             if (regionKnown && renderer->import_capture(frame.Get(), region.left, region.top, region.width, region.height)) {
                copiedTime = GetTickCount64();
+               // Frames dropped for a newer one still count as the game's.
+               counters.captured_frames += capture.frames() - framesBefore;
+               freshFrame = true;
+               gameFramePending = true;
                const bool regionChanged = region.left != loggedRegion.left || region.top != loggedRegion.top
                   || region.width != loggedRegion.width || region.height != loggedRegion.height;
                if (regionChanged) {
@@ -522,6 +666,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          if (imported && renderer->copied_index() != previousIndex) {
             copiedTime = color.capturedMilliseconds;
+            ++counters.captured_frames;
+            freshFrame = true;
+            gameFramePending = true;
             if (check && !colorControl) colorControl = renderer->check_color();
          }
       }
@@ -554,6 +701,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
       } else {
          targetWindow = process_window(targetPid);
+         const bool refreshDue = windowCapture && targetWindow && now - refreshCheckedAt >= kRefreshCheckMilliseconds;
+         if (refreshDue) {
+            refreshCheckedAt = now;
+            const double interval = refresh_interval_seconds(targetWindow);
+            pacer.set_refresh_interval(interval);
+            const bool intervalChanged = std::fabs(interval - loggedRefreshInterval) > 1e-6;
+            if (intervalChanged) {
+               loggedRefreshInterval = interval;
+               std::fprintf(log, "PACING refresh=%.0fHz\n", 1.0 / interval);
+               std::fflush(log);
+            }
+         }
          const HWND foregroundWindow = GetForegroundWindow();
          DWORD foreground = 0;
          GetWindowThreadProcessId(foregroundWindow, &foreground);
@@ -621,20 +780,55 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             showGame = !check;
          }
       }
-      if (currentColor && !renderer->draw(currentDepth && !windowCapture)) {
-         std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
-         control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
+      counters.target_process = targetPid;
+      if (pacingChanged) {
+         std::fprintf(log, "PACING mode=%u rate=%u\n", pacingMode, pacingRate);
+         std::fflush(log);
+         pacingChanged = false;
+      }
+      // A window about to be shown is filled first, so it never appears with
+      // the contents of an earlier size.
+      const double passTime = steady_seconds();
+      const bool revealing = showGame && !IsWindowVisible(window);
+      const bool drawRegardless = preview || check || revealing;
+      bool drawsThisPass = false;
+      if (currentColor && drawRegardless) {
+         pacer.record_draw(passTime);
+         drawsThisPass = true;
+      } else if (currentColor) {
+         drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
+      }
+      if (drawsThisPass) {
+         gameFramePending = false;
+         // The capture path presents at once; the hook path keeps presenting
+         // on the refresh, which also paces its loop.
+         if (!renderer->draw(currentDepth && !windowCapture, !windowCapture)) {
+            std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
+            control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
+         }
+      } else if (currentColor && !windowCapture) {
+         // A pass that does not draw still waits for the next composition,
+         // so the loop keeps picking the game's frames up once per refresh
+         // without spinning.
+         DwmFlush();
       }
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
+      sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       const bool rendering = showGame && currentColor && currentDepth && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();
-      if (!currentColor) Sleep(10);
+      if (!currentColor) {
+         Sleep(10);
+      } else if (windowCapture) {
+         const double passEnd = steady_seconds();
+         const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         wait_for_next_pass(capture.frame_event(), paceTimer.get(), untilDue);
+      }
    }
-   UnregisterHotKey(window, 1);
+   UnregisterHotKey(window, OverlayInputHotkey);
    capture.stop();
    feed.stop();
    std::fprintf(log, "STOP control=%s fatal=%u\n", passed ? "passed" : "not-passed-or-interactive", fatal ? 1U : 0U);

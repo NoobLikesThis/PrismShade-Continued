@@ -46,7 +46,7 @@ public:
          file_ = _wfsopen(file.c_str(), L"a", _SH_DENYNO);
          if (file_) { path_ = file; setvbuf(file_, nullptr, _IONBF, 0); break; }
       }
-      if (file_) std::fprintf(file_, "BUILD 2026-10-09-bootstrap-clients process=%lu\n", GetCurrentProcessId());
+      if (file_) std::fprintf(file_, "BUILD 2026-10-14-ghost-fix process=%lu\n", GetCurrentProcessId());
    }
    ~ProcessLog() { if (file_) std::fclose(file_); }
    ProcessLog(const ProcessLog &) = delete;

@@ -1,8 +1,10 @@
 #include "MSWindowCapture.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cwchar>
+#include <new>
 #include <inspectable.h>
 #include <roapi.h>
 #include <winstring.h>
@@ -24,6 +26,14 @@ namespace prismshade::windows {
 
 namespace {
 
+#define PRISMSHADE_IID(Interface, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
+   template <> \
+   const IID &iid_of<Interface>() \
+   { \
+      static const IID iid = {l, w1, w2, {b1, b2, b3, b4, b5, b6, b7, b8}}; \
+      return iid; \
+   }
+
 #ifdef _MSC_VER
 
 namespace abi = ABI::Windows::Graphics::Capture;
@@ -41,6 +51,8 @@ const IID &iid_of()
 {
    return __uuidof(Interface);
 }
+
+using FrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<abi::Direct3D11CaptureFramePool *, IInspectable *>;
 
 #else
 
@@ -127,18 +139,14 @@ struct IDirect3DDxgiInterfaceAccess : IUnknown {
    virtual HRESULT STDMETHODCALLTYPE GetInterface(REFIID iid, void **object) = 0;
 };
 
+struct FrameArrivedHandler : IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE Invoke(abi::IDirect3D11CaptureFramePool *sender, IInspectable *args) = 0;
+};
+
 // Only the interfaces the class asks for by IID; the rest come typed out of
 // factory and pool methods.
 template <typename Interface>
 const IID &iid_of();
-
-#define PRISMSHADE_IID(Interface, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
-   template <> \
-   const IID &iid_of<Interface>() \
-   { \
-      static const IID iid = {l, w1, w2, {b1, b2, b3, b4, b5, b6, b7, b8}}; \
-      return iid; \
-   }
 
 PRISMSHADE_IID(abi::IGraphicsCaptureItem, 0x79C3F95B, 0x31F7, 0x4EC2, 0xA4, 0x64, 0x63, 0x2E, 0xF5, 0xD3, 0x07, 0x60)
 PRISMSHADE_IID(abi::IGraphicsCaptureSession2, 0x2C39AE40, 0x7D2E, 0x5044, 0x80, 0x4E, 0x8B, 0x67, 0x99, 0xD4, 0xCF, 0x9E)
@@ -150,14 +158,40 @@ PRISMSHADE_IID(IDirect3DDevice, 0xA37624AB, 0x8D5F, 0x4650, 0x9D, 0x3E, 0x9E, 0x
 PRISMSHADE_IID(IDirect3DDxgiInterfaceAccess, 0xA9B3D012, 0x3DF2, 0x4EE3, 0xB8, 0xD1, 0x86, 0x95, 0xF4, 0x57, 0xD3, 0xC1)
 PRISMSHADE_IID(IClosable, 0x30D5A829, 0x7FA4, 0x4026, 0x83, 0xBB, 0xD7, 0x5B, 0xAE, 0x4E, 0xA9, 0x9E)
 
+#endif
+
+struct TimeSpanValue {
+   INT64 Duration;
+};
+
+// GraphicsCaptureSession.MinUpdateInterval, from Windows 11 24H2. Declared
+// here for both compilers, since a Windows SDK older than 24H2 lacks it.
+struct CaptureSessionUpdateInterval : IInspectable {
+   virtual HRESULT STDMETHODCALLTYPE get_MinUpdateInterval(TimeSpanValue *value) = 0;
+   virtual HRESULT STDMETHODCALLTYPE put_MinUpdateInterval(TimeSpanValue value) = 0;
+};
+
+PRISMSHADE_IID(CaptureSessionUpdateInterval, 0x67C0EA62, 0x1F85, 0x5061, 0x92, 0x5A, 0x23, 0x9B, 0xE0, 0xAC, 0x09, 0xCB)
+
 #undef PRISMSHADE_IID
 
-#endif
+// TypedEventHandler<Direct3D11CaptureFramePool, Object>, the FrameArrived
+// delegate, and IAgileObject, which marks it callable from the pool's own
+// threads.
+constexpr IID kFrameArrivedHandlerIid = {0x51A947F7, 0x79CF, 0x5A3E, {0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}};
+constexpr IID kAgileObjectIid = {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
 
 template <class Type>
 using Pointer = Microsoft::WRL::ComPtr<Type>;
 
-constexpr INT32 kPoolBuffers = 2;
+// One buffer stays with the frame last handed over while the capture fills
+// the others.
+constexpr INT32 kPoolBuffers = 3;
+
+// Windows 11 24H2 delivers at most 60 frames a second unless a session asks
+// for less time between frames; one millisecond, in 100 ns units, leaves the
+// display's refresh as the only limit.
+constexpr INT64 kMinimumUpdateInterval = 10000;
 constexpr const wchar_t *kItemClass = L"Windows.Graphics.Capture.GraphicsCaptureItem";
 constexpr const wchar_t *kPoolClass = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
 constexpr const wchar_t *kSessionClass = L"Windows.Graphics.Capture.GraphicsCaptureSession";
@@ -224,13 +258,68 @@ void close(IInspectable *object)
    if (SUCCEEDED(object->QueryInterface(iid_of<IClosable>(), reinterpret_cast<void **>(closable.GetAddressOf())))) closable->Close();
 }
 
+// Signals the render loop that a frame is waiting in the pool. It runs on
+// the pool's threads and holds its own handle to the event, so it stays safe
+// for as long as the pool keeps a reference.
+class FrameArrived final : public FrameArrivedHandler {
+public:
+   explicit FrameArrived(HANDLE event) : event_(event) {}
+
+   ~FrameArrived()
+   {
+      CloseHandle(event_);
+   }
+
+   FrameArrived(const FrameArrived &) = delete;
+   FrameArrived &operator=(const FrameArrived &) = delete;
+
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+   {
+      if (!object) return E_POINTER;
+      const bool known = IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, kAgileObjectIid) || IsEqualIID(iid, kFrameArrivedHandlerIid);
+      if (!known) {
+         *object = nullptr;
+         return E_NOINTERFACE;
+      }
+      *object = static_cast<FrameArrivedHandler *>(this);
+      AddRef();
+      return S_OK;
+   }
+
+   ULONG STDMETHODCALLTYPE AddRef() override
+   {
+      return ++references_;
+   }
+
+   ULONG STDMETHODCALLTYPE Release() override
+   {
+      const ULONG remaining = --references_;
+      if (remaining == 0) delete this;
+      return remaining;
+   }
+
+   HRESULT STDMETHODCALLTYPE Invoke(abi::IDirect3D11CaptureFramePool *, IInspectable *) override
+   {
+      SetEvent(event_);
+      return S_OK;
+   }
+
+private:
+   std::atomic<ULONG> references_{1};
+   HANDLE event_;
+};
+
 }
 
 struct WindowCapture::State {
    HWND window = nullptr;
+   HANDLE frameArrived = nullptr;
    HRESULT lastResult = S_OK;
    bool cursorExcluded = false;
    bool borderRemoved = false;
+   bool intervalLowered = false;
+   bool frameEventRegistered = false;
+   EventRegistrationToken frameArrivedToken{};
    unsigned long long frames = 0;
    SizeInt32 poolSize{};
    Pointer<IDirect3DDevice> device;
@@ -240,11 +329,15 @@ struct WindowCapture::State {
    Pointer<abi::IDirect3D11CaptureFrame> frame;
 };
 
-WindowCapture::WindowCapture() : state_(std::make_unique<State>()) {}
+WindowCapture::WindowCapture() : state_(std::make_unique<State>())
+{
+   state_->frameArrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+}
 
 WindowCapture::~WindowCapture()
 {
    stop();
+   if (state_->frameArrived) CloseHandle(state_->frameArrived);
 }
 
 bool WindowCapture::supported(HRESULT &result)
@@ -299,6 +392,22 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    result = state.pool->CreateCaptureSession(state.item.Get(), state.session.GetAddressOf());
    if (FAILED(result)) return fail(result);
 
+   // The loop waits on this event rather than polling once per refresh, so a
+   // frame is drawn the moment it arrives. Without it the loop still polls
+   // on its pacing timer.
+   HANDLE handlerEvent = nullptr;
+   const bool duplicated = state.frameArrived && DuplicateHandle(GetCurrentProcess(), state.frameArrived, GetCurrentProcess(),
+      &handlerEvent, 0, FALSE, DUPLICATE_SAME_ACCESS);
+   if (duplicated) {
+      FrameArrived *handler = new (std::nothrow) FrameArrived(handlerEvent);
+      if (handler) {
+         state.frameEventRegistered = SUCCEEDED(state.pool->add_FrameArrived(handler, &state.frameArrivedToken));
+         handler->Release();
+      } else {
+         CloseHandle(handlerEvent);
+      }
+   }
+
    // The cursor is drawn by Windows over the overlay already, and the capture
    // border would frame the game; both requests are refused by older Windows
    // and recorded rather than required.
@@ -308,6 +417,9 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    Pointer<abi::IGraphicsCaptureSession3> session3;
    if (SUCCEEDED(state.session->QueryInterface(iid_of<abi::IGraphicsCaptureSession3>(), reinterpret_cast<void **>(session3.GetAddressOf()))))
       state.borderRemoved = SUCCEEDED(session3->put_IsBorderRequired(0));
+   Pointer<CaptureSessionUpdateInterval> session5;
+   if (SUCCEEDED(state.session->QueryInterface(iid_of<CaptureSessionUpdateInterval>(), reinterpret_cast<void **>(session5.GetAddressOf()))))
+      state.intervalLowered = SUCCEEDED(session5->put_MinUpdateInterval(TimeSpanValue{kMinimumUpdateInterval}));
 
    result = state.session->StartCapture();
    if (FAILED(result)) return fail(result);
@@ -321,6 +433,7 @@ void WindowCapture::stop()
    state.frame.Reset();
    close(state.session.Get());
    state.session.Reset();
+   if (state.pool && state.frameEventRegistered) state.pool->remove_FrameArrived(state.frameArrivedToken);
    close(state.pool.Get());
    state.pool.Reset();
    state.item.Reset();
@@ -329,6 +442,9 @@ void WindowCapture::stop()
    state.poolSize = {};
    state.cursorExcluded = false;
    state.borderRemoved = false;
+   state.intervalLowered = false;
+   state.frameEventRegistered = false;
+   state.frameArrivedToken = {};
 }
 
 bool WindowCapture::active() const
@@ -346,8 +462,20 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
    State &state = *state_;
    if (!state.pool) return false;
    state.frame.Reset();
-   HRESULT result = state.pool->TryGetNextFrame(state.frame.GetAddressOf());
-   if (FAILED(result)) { state.lastResult = result; return false; }
+
+   // The pool hands frames over oldest first. Every one but the newest is
+   // closed unseen, so a frame that waited in the pool never reaches the
+   // screen late.
+   HRESULT result = S_OK;
+   while (true) {
+      Pointer<abi::IDirect3D11CaptureFrame> candidate;
+      result = state.pool->TryGetNextFrame(candidate.GetAddressOf());
+      if (FAILED(result)) { state.lastResult = result; break; }
+      if (!candidate) break;
+      if (state.frame) close(state.frame.Get());
+      state.frame = candidate;
+      ++state.frames;
+   }
    if (!state.frame) return false;
 
    SizeInt32 content{};
@@ -368,7 +496,6 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
    if (!contentValid) return false;
    width = std::min(static_cast<UINT>(content.Width), descriptor.Width);
    height = std::min(static_cast<UINT>(content.Height), descriptor.Height);
-   ++state.frames;
 
    // The pool is sized to the window; a resized window delivers its new
    // content size in a frame of the old size until the pool follows it.
@@ -394,6 +521,21 @@ bool WindowCapture::cursor_excluded() const
 bool WindowCapture::border_removed() const
 {
    return state_->borderRemoved;
+}
+
+bool WindowCapture::interval_lowered() const
+{
+   return state_->intervalLowered;
+}
+
+bool WindowCapture::frame_event_registered() const
+{
+   return state_->frameEventRegistered;
+}
+
+HANDLE WindowCapture::frame_event() const
+{
+   return state_->frameArrived;
 }
 
 unsigned long long WindowCapture::frames() const
