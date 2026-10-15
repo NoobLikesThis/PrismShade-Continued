@@ -31,7 +31,7 @@ def package_windows(root, build):
    kit_name = "PrismShade-Windows-NVIDIA-Test-x64" if nvidia else "PrismShade-Windows-ReShade-Test-x64"
    names = ("injector.exe", overlay, "PrismShadeRuntime.dll",
       "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
-      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll")
+      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon")
    for name in names:
       check_x64_image(build / name)
    output = root / "out" / ("windows-nvidia-test" if nvidia else "windows-reshade-test")
@@ -66,7 +66,10 @@ The current log folder is printed in the injector console. ReShade setup below i
    (output / "README.md").write_text(instructions, encoding="utf-8")
    shutil.copy2(root / "LICENSE", output / "LICENSE")
    shutil.copy2(root / "third_party/minhook/LICENSE.txt", output / "MinHook-LICENSE.txt")
-   packaged = (*names, "test-depth.ps1", "observe-roblox.cmd", "test-manual.cmd", "test-loader.cmd", "README.md", "LICENSE", "MinHook-LICENSE.txt")
+   shutil.copy2(root / "third_party/reshade-api/LICENSE.md", output / "ReShade-API-LICENSE.md")
+   shutil.copy2(root / "third_party/imgui-docking/LICENSE.txt", output / "ImGui-LICENSE.txt")
+   packaged = (*names, "test-depth.ps1", "observe-roblox.cmd", "test-manual.cmd", "test-loader.cmd", "README.md", "LICENSE",
+      "MinHook-LICENSE.txt", "ReShade-API-LICENSE.md", "ImGui-LICENSE.txt")
    manifest = {
       "name": "PrismShade Windows NVIDIA filename test kit" if nvidia else "PrismShade Windows ReShade test kit",
       "architecture": "AMD64",
@@ -83,6 +86,8 @@ The current log folder is printed in the injector console. ReShade setup below i
       "setup": f"The tray Configure ReShade action opens {overlay} --setup; ordinary launches never open the colored preview.",
       "runtime_validation": "Consult tester logs; cross-compilation does not verify Windows execution.",
       "minhook_revision": "c3fcafdc10146beb5919319d0683e44e3c30d537",
+      "reshade_api_revision": "7bf9de8b33bc",
+      "menu_addon": "PrismShade.addon beside the ReShade DLL adds the PrismShade tab to ReShade's overlay. It needs the ReShade build with full add-on support; the regular build logs that it skipped the file.",
       "sha256": {name: hashlib.sha256((output / name).read_bytes()).hexdigest() for name in packaged},
    }
    (output / "manifest.json").write_text(json.dumps(manifest, indent=3) + "\n", encoding="utf-8")

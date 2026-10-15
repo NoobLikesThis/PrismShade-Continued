@@ -1,0 +1,117 @@
+#include <cstddef>
+#include <filesystem>
+
+#include "MSMenu.h"
+
+// What ReShade shows for the add-on on its Add-ons page.
+extern "C" {
+__declspec(dllexport) const char *NAME = "PrismShade";
+__declspec(dllexport) const char *DESCRIPTION =
+   "The PrismShade menu: the effects the preset uses, their settings and the preset picker, in one window.";
+__declspec(dllexport) const char *WEBSITE = "https://github.com/prism-shader/Windows-prism-shade";
+}
+
+namespace {
+
+constexpr const char *kSwitchTabTitle = "Simple view";
+constexpr const char *kFontPath = "C:\\Windows\\Fonts\\segoeui.ttf";
+constexpr const char *kFontSize = "15";
+constexpr const char *kTutorialDone = "4";
+
+void draw_switch_tab(reshade::api::effect_runtime *runtime)
+{
+   prismshade::menu::draw_switch_tab(runtime);
+}
+
+void draw_overlay(reshade::api::effect_runtime *runtime)
+{
+   prismshade::menu::draw_overlay(runtime);
+}
+
+bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::api::input_source source)
+{
+   return prismshade::menu::on_open_overlay(runtime, open, source);
+}
+
+bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
+{
+   return prismshade::menu::on_set_effects_state(runtime, enabled);
+}
+
+std::filesystem::path module_directory(HMODULE module)
+{
+   wchar_t path[32768]{};
+   const DWORD length = GetModuleFileNameW(module, path, 32768);
+   bool resolved = length != 0 && length < 32768;
+
+   return resolved ? std::filesystem::path(path).parent_path() : std::filesystem::path{};
+}
+
+bool config_names(const char *section, const char *key)
+{
+   std::size_t size = 0;
+
+   return reshade::get_config_value(nullptr, section, key, nullptr, &size);
+}
+
+// ReShade reads its configuration when the effect runtime starts, after the
+// add-on loaded, so a value set here applies to this run. Each is set only
+// when the configuration names none, so a value the tester chose stays.
+// ReShade prefixes the add-on's log lines with its name.
+void apply_reshade_defaults()
+{
+   // ReShade draws its English interface with ImGui's bitmap font, which
+   // scales as blurred pixels. Segoe UI is the Windows face of the system
+   // font the macOS overlay uses.
+   bool font_wanted = !config_names("STYLE", "Font") && std::filesystem::exists(kFontPath);
+
+   if (font_wanted) {
+      reshade::set_config_value(nullptr, "STYLE", "Font", kFontPath);
+
+      if (!config_names("STYLE", "FontSize")) {
+         reshade::set_config_value(nullptr, "STYLE", "FontSize", kFontSize);
+      }
+
+      reshade::log::message(reshade::log::level::info, "ReShade.ini named no font; set Segoe UI 15.");
+   }
+
+   // Until its tutorial has run, ReShade keeps a banner on screen that names
+   // the overlay key as the way to start it, and the key opens the simple
+   // view instead.
+   if (!config_names("OVERLAY", "TutorialProgress")) {
+      reshade::set_config_value(nullptr, "OVERLAY", "TutorialProgress", kTutorialDone);
+      reshade::log::message(reshade::log::level::info, "Marked ReShade's tutorial as done; the overlay key opens the simple view.");
+   }
+}
+
+}
+
+// ReShade calls this after loading the .addon file; it is the place for the
+// file work DllMain may not do. Returning false makes ReShade unload the add-on
+// and log that initialization failed.
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE reshade_module)
+{
+   if (!reshade::register_addon(addon_module, reshade_module)) {
+      return false;
+   }
+
+   prismshade::menu::initialize(module_directory(addon_module));
+   apply_reshade_defaults();
+   reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
+   reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+   reshade::register_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
+   reshade::register_overlay(kSwitchTabTitle, draw_switch_tab);
+   reshade::log::message(reshade::log::level::info, "PrismShade menu registered; the overlay key opens its simple view, and the Simple view tab in ReShade's window returns to it.");
+
+   return true;
+}
+
+extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE reshade_module)
+{
+   reshade::unregister_overlay(kSwitchTabTitle, draw_switch_tab);
+   reshade::unregister_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
+   reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+   reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
+   prismshade::menu::shutdown();
+   reshade::unregister_addon(addon_module, reshade_module);
+}

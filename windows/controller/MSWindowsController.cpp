@@ -29,6 +29,10 @@ static std::filesystem::path directory;
 static std::filesystem::path logDirectory;
 static ControlState controlState;
 static std::mutex controlLock;
+// Roblox sessions capture the client's window from outside its process
+// (ADR 0038). --hook-capture keeps the loader path for a client that accepts
+// it; fixtures always use the loader, since the controls exercise it.
+static bool hookCapture = false;
 static NOTIFYICONDATAW tray{};
 static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -157,6 +161,22 @@ static bool prepare(Session &session)
    }
    session.started = true;
    std::printf("CAPTURE ready target=%lu\n", session.pid);
+   return true;
+}
+
+// Window capture needs no delivery: the session is reserved, nothing is
+// loaded, and the overlay captures the window the controller selected.
+static bool prepare_window_capture(Session &session)
+{
+   session.attempted = true;
+   std::printf("STATUS Preparing window capture target=%lu creation=%llu\n", session.pid,
+      static_cast<unsigned long long>(session.creation));
+   const std::wstring reservation = L"Local\\PrismShadeTarget-" + std::to_wstring(session.pid)
+      + L"-" + std::to_wstring(session.creation);
+   session.reservation.reset(CreateMutexW(nullptr, FALSE, reservation.c_str()));
+   const DWORD reservationError = GetLastError();
+   if (!session.reservation || reservationError == ERROR_ALREADY_EXISTS) { session.failure = reservationError; return false; }
+   std::printf("CAPTURE ready target=%lu mode=window\n", session.pid);
    return true;
 }
 
@@ -306,7 +326,9 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
    DWORD lastForeground = 0;
    std::uint64_t focusSequence = 0;
    ControlStage selection = ControlStage::Waiting;
+   const bool windowCapture = fixture == 0 && !hookCapture;
    std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
+      : windowCapture ? "MODE Window capture: the Roblox window is captured from outside; nothing is loaded into Roblox."
       : "MODE Capture enabled: one loading attempt per Roblox session.");
    std::puts("STATUS Waiting for Roblox");
    try {
@@ -364,7 +386,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
             }
             inspectionFailures.erase(pid);
             std::printf("TARGET selected pid=%lu creation=%llu mode=%s\n", pid,
-               static_cast<unsigned long long>(session.creation), observeOnly ? "observe" : "capture");
+               static_cast<unsigned long long>(session.creation), observeOnly ? "observe" : windowCapture ? "window-capture" : "capture");
             found = sessions.emplace(pid, std::move(session)).first;
             if (observeOnly && fixture != 0) {
                const auto name = L"Local\\PrismShadeObserved-" + std::to_wstring(pid);
@@ -379,7 +401,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
             const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
-               && std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
+               && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");
             if (!requiredFiles || !effectsReady) continue;
@@ -388,11 +410,11 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
                if (!controlState.prepare(target)) { session.attempted = true; continue; }
                controlState.observe(target, visible, foreground == pid ? focusSequence : 0);
             }
-            const bool prepared = prepare(session);
+            const bool prepared = windowCapture ? prepare_window_capture(session) : prepare(session);
             const DWORD error = session.failure;
             {
                std::lock_guard<std::mutex> guard(controlLock);
-               if (prepared) controlState.ready(target);
+               if (prepared) controlState.ready(target, windowCapture);
                else controlState.fail(target, error);
             }
             if (prepared) {
@@ -403,6 +425,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
                   if (event) SetEvent(event.get());
                }
             }
+            else if (windowCapture) { std::fprintf(stderr, "STATUS Failed: window capture reservation target=%lu code=%lu\n", pid, error); finish(session); }
             else { std::fprintf(stderr, "STATUS Failed: runtime loading target=%lu loader-status=%lu; see loader output above\n", pid, error); finish(session); }
          }
          {
@@ -490,13 +513,20 @@ static BOOL WINAPI console_control(DWORD event)
 
 static bool redirect_output(const std::filesystem::path &file)
 {
+   // The process log is already open for writing in this process and the console
+   // mirror reads it live, so the reopen has to share the file. _wfreopen_s opens
+   // in secure mode and fails against that existing write handle; _wfreopen shares,
+   // which is the only reason the deprecation warning is suppressed here.
 #ifdef _MSC_VER
-   FILE *opened = nullptr;
-   if (_wfreopen_s(&opened, file.c_str(), L"a", stdout) != 0) return false;
-   if (_wfreopen_s(&opened, file.c_str(), L"a", stderr) != 0) return false;
-#else
-   if (!_wfreopen(file.c_str(), L"a", stdout) || !_wfreopen(file.c_str(), L"a", stderr)) return false;
+#pragma warning(push)
+#pragma warning(disable : 4996)
 #endif
+   const bool stdoutRedirected = _wfreopen(file.c_str(), L"a", stdout) != nullptr;
+   const bool stderrRedirected = stdoutRedirected && _wfreopen(file.c_str(), L"a", stderr) != nullptr;
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+   if (!stderrRedirected) return false;
    setvbuf(stdout, nullptr, _IONBF, 0);
    setvbuf(stderr, nullptr, _IONBF, 0);
    return true;
@@ -533,6 +563,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
    const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
    const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
+   hookCapture = count == 2 && wcscmp(arguments[1], L"--hook-capture") == 0;
    const bool observation = (count == 2 || count == 3) && wcscmp(arguments[1], L"--observe") == 0;
    const bool attach = (count == 3 || count == 4) && wcscmp(arguments[1], L"--attach") == 0;
    const bool preparation = count == 3 && wcscmp(arguments[1], L"--prepare") == 0;
@@ -550,7 +581,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       LocalFree(arguments);
       return removed ? 0 : 1;
    }
-   if (count != 1 && !watchMode && !observation && !attach && !preparation) { std::fputs("ERROR invalid launch arguments\n", stderr); LocalFree(arguments); return 2; }
+   if (count != 1 && !watchMode && !hookCapture && !observation && !attach && !preparation) { std::fputs("ERROR invalid launch arguments\n", stderr); LocalFree(arguments); return 2; }
    DWORD pid = 0;
    if (attach || preparation || (observation && count == 3)) {
       wchar_t *end = nullptr;
@@ -561,7 +592,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const bool install = count == 1;
    LocalFree(arguments);
    if (!observation) defaults();
-   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable) || !std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
+   const bool runtimeWanted = hookCapture || attach || preparation;
+   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable)
+      || (runtimeWanted && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
    if (!observation && incompleteKit) {
       std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);

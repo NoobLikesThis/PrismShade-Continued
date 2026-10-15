@@ -21,6 +21,17 @@ reject the first focus request: if the console reports that, click Roblox once. 
 not repeatedly steal focus. The game image and enabled effects fill the overlay; window
 transparency does not fade the rendered effects.
 
+The game image comes from Windows window capture of the Roblox window, from outside its
+process: nothing is loaded into Roblox, which rejected loading on 2026-10-08 and 2026-10-13
+([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)). The console says
+**MODE Window capture**. Effects that read depth (MXAO, depth of field, god rays,
+DisplayDepth) draw nothing useful on this path; color effects work. Windows 10 before
+version 1903 has no window capture and the overlay says so. The PrismShade menu's Home
+carries a line saying depth readers draw nothing whenever the overlay reports no depth. Older Windows draws a thin
+border around a captured window; the overlay asks for none and logs whether that was
+granted. `injector.exe --hook-capture` keeps the earlier loader path for a client that
+accepts it.
+
 ## Bootstrappers and renamed clients
 
 Bloxstrap and Froststrap start the client as `RobloxPlayerBeta.exe` (their sources show no
@@ -30,16 +41,24 @@ The controller selects `RobloxPlayerBeta.exe`, and also `eurotrucks2.exe` when
 `RobloxPlayerBeta.dll` sits in the same folder. That second form is a client renamed by a
 bootstrapper option such as Voidstrap's "rename client to eurotrucks2.exe"; the folder check
 keeps PrismShade's own `eurotrucks2.exe` overlay and the real Euro Truck Simulator 2 from
-being selected. Detection does not by itself make loading succeed: loading into the stock
-client was rejected in tester logs, and whether a bootstrapped client behaves differently is
-untested. When reporting, state which launcher started Roblox and the injector's `TARGET` line.
+being selected. On the window capture path the name only decides which window is captured,
+and nothing is loaded into the client. Loading is attempted only under
+`injector.exe --hook-capture`, where the official client rejected it in tester logs on
+2026-10-08 and 2026-10-13; whether a bootstrapped client behaves differently is untested.
+When reporting, state which launcher started Roblox and the injector's `TARGET` line.
 
 ## If Roblox quits
 
+The default path loads nothing into Roblox and opens no handle for writing to it, so a quit
+is not caused by preparing capture. Report it with the logs anyway; the steps below isolate
+it, and they are the diagnosis for `injector.exe --hook-capture`, where a runtime is
+delivered.
+
 The supplied older log reaches a missing/unreadable target module list before invoking the
-capture entry point. That message alone does not establish why Roblox quit. This build
-separates module inspection errors from a completed lookup with no match, records target
-exit state, and refuses loading after failed initial inspection. Registry status 5 refers
+capture entry point. That message alone does not establish why Roblox quit. The hook path
+separates module inspection errors from a completed lookup with no match, snapshots the
+module list again while Windows reports it as changing, records target exit state, and
+refuses loading after failed initial inspection. Registry status 5 refers
 to login startup; the watcher continues. `loader-status=1` is a loader failure result, not
 the underlying Windows error.
 
@@ -69,9 +88,38 @@ if the baseline needs to continue after signing out or restarting Windows.
 
 Extract the **entire kit** into a permanent writable folder before setup.
 
-Install ReShade for `overlay.exe` using the official [ReShade installer](https://reshade.me/).
-Choose **DirectX 10/11/12**, then select the shader packs you want. The standard kit requires
+Install ReShade for `overlay.exe` using the official [ReShade installer](https://reshade.me/),
+the download named **with full add-on support**: the regular build does not load add-ons, and
+the PrismShade menu is one. Choose **DirectX 10/11/12**, then select the shader packs you
+want. The standard kit requires
 this installation. Shader packs and ReShade itself are not bundled.
+
+`PrismShade.addon` from this kit already sits beside the ReShade DLL the installer places next
+to `overlay.exe`, so ReShade loads it on the next start. Press **Home** (ReShade's overlay key;
+change it on ReShade's Settings page) in the colored preview and PrismShade's **simple view**
+opens: a sidebar with Home, Performance, Settings and About and the engine's status, and beside it the
+preset, every effect with its switch and settings, a search, and **Add effect**. Drag an
+effect's name to move it in the chain; right-click it to turn it on or off, reset its
+settings, move it, or remove it (Undo appears under the search box). When effect files load
+twice, Home says so and **Keep one copy of each** moves the extra copies into
+`Duplicate effects` in the kit; Settings > Folders puts them back. **Performance mode** at the
+foot of Home reloads every effect with its settings built in. Escape or the key closes it. The square **+** beside the preset picker is **Import custom presets**: it opens
+a file picker, copies the chosen preset into the presets folder beside the current one, and
+loads it. **Advanced view** at the foot of the sidebar opens ReShade's own window instead,
+and from then on the key opens that; its **Simple view** tab comes back. `ReShade.log` beside
+`overlay.exe` is the control: `Loading add-on from '...PrismShade.addon'` and `PrismShade menu
+registered` mean it loaded; `Skipped loading add-on ... limited add-on functionality` means
+the regular ReShade build is installed. On its first run the add-on also logs that it set
+ReShade's font to Segoe UI and marked ReShade's tutorial done, when `ReShade.ini` named
+neither. The window's own settings (accent, tone, opacity, corner roundness, size, width,
+chosen view, keybinds, how the overlay opens, the FPS readout, the overlay's frame rate
+limit) are in `PrismShade.ini` beside it. Settings > **Keybinds** changes ReShade's keys; a
+changed key works at once. **Performance** shows Roblox's and the overlay's frame rates,
+processor, graphics and memory use, a switch that shows both average rates in a corner over
+the game, and the overlay's frame rate limit. Roblox's rate counts the frames Windows hands
+the overlay, so it reads at most the display's refresh rate; Roblox's own rate is not changed.
+The overlay shows each Roblox frame one composed frame after Roblox's own window would: with
+an effect on, turn the camera quickly and nothing that moves may show a second, fainter copy.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
 **Configure ReShade**. Press **Home** in the colored preview, choose effects and save your
@@ -79,28 +127,34 @@ preset, then close the preview. This preview is only for choosing settings. It i
 Roblox overlay. The explicit preview command is `overlay.exe --setup`.
 
 The injector preserves existing INI files, presets, shader folders and ReShade DLLs.
-During play, **Ctrl+Home** enables overlay input; **Home** opens ReShade's menu. **Ctrl+Home**
-again returns clicks to Roblox. Switching apps restores click-through. To close only the
-visible overlay, enable its input with Ctrl+Home and press Alt+F4, then reopen its executable
-when needed. Input behavior requires Windows confirmation.
+During play, the overlay key (set in Settings > **Keybinds**) opens the overlay ready for
+clicks, and pressing it again closes it and returns clicks to Roblox. With **Open the overlay
+with: Button**, click the PrismShade button over the game instead; drag it to move it, and
+click the logo at the top of the window to close it. Without the add-on, as in the NVIDIA
+kit, **Ctrl+Home** switches overlay input. Switching apps hides the overlay and restores
+click-through; the menu you left open returns with the overlay when Roblox is in front again.
+To close only the visible overlay, open it with its key or button and press Alt+F4, then
+reopen its executable when needed. Input behavior requires Windows confirmation.
 
 ## Read the console
 
 | Status | What to do |
 | --- | --- |
 | Waiting for Roblox | Open Roblox and enter a scene. |
-| Preparing capture | Wait for the loading result. |
+| Preparing window capture | The window is reserved for capture; Open overlay.exe follows at once. |
+| Preparing capture | Hook path only: wait for the loading result. |
 | Open overlay.exe | Open that executable from the same kit. |
 | Connecting / Waiting for fresh color | Wait for capture. If it persists, send the logs. |
 | Bypass: depth unavailable or stale | The overlay stays hidden; send the logs from a 3D scene. |
-| Hidden: game inactive or minimized | Return to Roblox or restore its window. |
+| Hidden: game inactive or minimized | Return to Roblox or restore its window. A window the person cannot see, such as Windows 11's prelaunched search host, never counts as leaving the game; the overlay log names any foreground it ignores. |
 | Focus request denied | Click Roblox once. |
 | Focus the intended Roblox window | Focus the desired game, then reopen the overlay. |
 | Rendering | Fresh color and depth were presented and the overlay was shown. |
 | Failed | Read the specific failure and code above it; send the logs. |
 
 Rendering does not certify ReShade/NVIDIA effects or scene-depth correctness. Those need
-visible controls below. A loading failure has no alternate loader; the controller never intentionally terminates Roblox.
+visible controls below. The controller never intentionally terminates Roblox, and a loading
+failure on the hook path has no alternate loader.
 If the overlay was opened before Roblox, it can wait for a prepared game. If no matching
 injector is available, it reports that failure rather than silently forwarding and exiting.
 
@@ -234,11 +288,16 @@ With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: nineteen CTest entries and repository consistency pass. Eight portable entries
-cover loader preflight, frame/depth/color packets, manual launch, session lifecycle, coverage and packaging.
-Eleven native entries cover process logging fallback, saved fixture failure diagnostics,
+Expected: twenty-two CTest entries and repository consistency pass; nineteen did on
+2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model and window capture
+entries were added.
+Ten portable entries cover loader preflight, frame/depth/color packets, manual launch,
+session lifecycle, the menu model, the overlay's frame pacer, coverage and packaging.
+Twelve native entries cover process logging fallback, saved fixture failure diagnostics,
 targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic
-GPU paths, plus capture preparation, ordinary delivery and restricted-policy loader controls. The shutdown regression checks unrelated owned windows, another process's matching
+GPU paths, capture preparation, ordinary delivery and restricted-policy loader controls, and
+the window capture control, in which the overlay captures its own preview window through
+Windows.Graphics.Capture and reads the pattern back from the frames. The shutdown regression checks unrelated owned windows, another process's matching
 status window, missing windows and exited processes. Cross-builds compile these native controls
 but cannot execute them on macOS. Return
 `out/windows-x64/verification.txt` and `out/windows-x64/Testing/Temporary/LastTest.log`.

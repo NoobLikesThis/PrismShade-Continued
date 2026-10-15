@@ -9,6 +9,10 @@ native ARM64; older systems fall back only to an unambiguous native AMD64 result
 Before start, observed dynamic-code and binary-signature restrictions can decline delivery.
 The injector never changes target mitigations. Stop remains available for cleanup.
 Remote thread waits are bounded. Failure reports the observed error and ends the operation.
+A module snapshot of the target is taken again, for at most two seconds, while Windows
+reports the target's loader list as changing (`ERROR_BAD_LENGTH` or `ERROR_PARTIAL_COPY`),
+which a graphics driver still loading its user-mode modules on another thread causes; each
+`LOAD` lookup line records the retries it needed. Any other error ends the lookup at once.
 
 `DllMain` records the module handle only. Graphics and worker initialization run through
 an explicit entry outside loader lock. Repeated active starts are idempotent; stop disables

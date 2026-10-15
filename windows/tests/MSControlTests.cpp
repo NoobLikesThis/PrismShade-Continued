@@ -24,6 +24,28 @@ int main()
    packet = encode_control(request);
    packet[71] = 1;
    require(!decode_control(packet, decoded), "Reserved bytes accepted");
+   request.flags = ControlWindowCapture;
+   packet = encode_control(request);
+   require(decode_control(packet, decoded) && decoded.flags == ControlWindowCapture, "Window capture flag lost in transit");
+   request.flags = ControlKnownFlags + 1;
+   packet = encode_control(request);
+   require(!decode_control(packet, decoded), "Unknown flag accepted");
+   request.flags = 0;
+
+   ControlState captureState;
+   require(captureState.prepare({56, 902}), "Window capture session preparation failed");
+   captureState.ready({56, 902}, true);
+   require((captureState.discover().flags & ControlWindowCapture) == 0, "Hidden session discovered");
+   captureState.observe({56, 902}, true, 1);
+   require((captureState.discover().flags & ControlWindowCapture) != 0, "Window capture flag missing from discovery");
+   ControlMessage captureRegistration{};
+   captureRegistration.operation = ControlOperation::Register;
+   captureRegistration.target = {56, 902};
+   captureRegistration.renderer = {78, 903};
+   require((captureState.register_renderer(captureRegistration).flags & ControlWindowCapture) != 0, "Window capture flag missing from registration");
+   captureState.detach({56, 902}, {78, 903});
+   require((captureState.discover().flags & ControlWindowCapture) != 0 && captureState.discover().stage == ControlStage::Ready,
+      "Window capture flag lost when the renderer detached");
 
    ControlState state;
    require(state.discover().stage == ControlStage::Waiting, "Empty controller not waiting");

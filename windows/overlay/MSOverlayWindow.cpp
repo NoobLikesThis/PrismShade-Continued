@@ -55,11 +55,36 @@ bool target_client_bounds(HWND target, RECT &bounds)
    return bounds.right > bounds.left && bounds.bottom > bounds.top;
 }
 
+bool target_frame_bounds(HWND target, RECT &bounds)
+{
+   bounds = {};
+   if (!target || !IsWindow(target)) return false;
+   const HRESULT asked = DwmGetWindowAttribute(target, DWMWA_EXTENDED_FRAME_BOUNDS, &bounds, sizeof(bounds));
+   const bool answered = SUCCEEDED(asked) && bounds.right > bounds.left && bounds.bottom > bounds.top;
+   if (answered) return true;
+   return GetWindowRect(target, &bounds) != FALSE && bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
+bool window_shown_to_user(HWND window)
+{
+   if (!window || !IsWindowVisible(window) || IsIconic(window)) return false;
+   int cloaked = 0;
+   const HRESULT asked = DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+   const bool hidden_by_composition = SUCCEEDED(asked) && cloaked != 0;
+   if (hidden_by_composition) return false;
+   RECT bounds{};
+   const bool measured = GetWindowRect(window, &bounds) != FALSE;
+   return measured && bounds.right > bounds.left && bounds.bottom > bounds.top;
+}
+
 bool configure_overlay_window(HWND window)
 {
-   if (!SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) return false;
-   const MARGINS margins{-1, -1, -1, -1};
-   return SUCCEEDED(DwmExtendFrameIntoClientArea(window, &margins));
+   // Opaque, with no frame extended into the client area: each draw covers the
+   // whole game frame, and the effects ReShade runs over it do not keep the
+   // alpha channel at one (a pass returning three components leaves it
+   // undefined). A window whose per-pixel alpha DWM honored would mix the
+   // live game, a frame ahead, under the shaded frame as a ghost.
+   return SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) != FALSE;
 }
 
 bool set_overlay_editing(HWND window, bool editing)

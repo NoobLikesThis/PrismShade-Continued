@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.28)
+# RC builds the add-on's version resource, which ReShade reads and shows on
+# its Add-ons page.
 project(PrismShadeWindowsFoundation LANGUAGES CXX)
+
+if(WIN32)
+   enable_language(RC)
+endif()
+
+set(PRISMSHADE_ADDON_VERSION_MAJOR 0)
+set(PRISMSHADE_ADDON_VERSION_MINOR 2)
+set(PRISMSHADE_ADDON_VERSION_PATCH 0)
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 include(CTest)
@@ -32,6 +42,15 @@ function(prismshade_windows_warnings target)
 endfunction()
 
 prismshade_windows_warnings(prismshade_windows_transport)
+
+# The menu's ReShade-free parts: which effects are listed, which widget a
+# uniform draws with, and the window preferences. Portable, so the unit tests
+# run wherever the repository builds.
+add_library(prismshade_menu_model STATIC addon/MSMenuModel.cpp addon/MSMenuPrefs.cpp addon/MSEffectFiles.cpp)
+target_include_directories(prismshade_menu_model PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/addon")
+target_compile_features(prismshade_menu_model PUBLIC cxx_std_17)
+set_target_properties(prismshade_menu_model PROPERTIES CXX_EXTENSIONS OFF)
+prismshade_windows_warnings(prismshade_menu_model)
 
 if(WIN32)
    enable_language(C)
@@ -67,7 +86,7 @@ if(WIN32)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)
-   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp)
+   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -109,6 +128,38 @@ if(WIN32)
    if(MINGW)
       target_link_options(PrismShadeRuntime PRIVATE -static)
    endif()
+   # The PrismShade menu, loaded by the ReShade the tester installs into the
+   # overlay process. It compiles against the vendored ReShade add-on API and
+   # ImGui headers only; every implementation comes from that ReShade at run
+   # time. The vendored headers are system includes so first-party strict
+   # warnings do not apply to upstream code.
+   configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
+   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
+      addon/MSReShadeWidgets.cpp addon/MSSystemStats.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
+   set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
+   target_include_directories(PrismShadeAddon SYSTEM PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui-docking")
+   # The overlay window's class and input hotkey id, shared with overlay.exe.
+   target_include_directories(PrismShadeAddon PRIVATE "${CMAKE_BINARY_DIR}/generated")
+   # ole32 and uuid carry the Explorer file picker behind Import custom presets;
+   # pdh, dxgi and advapi32 the Performance page's graphics, adapter and
+   # processor readings.
+   target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model shell32 ole32 uuid pdh dxgi advapi32)
+   target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
+   prismshade_windows_warnings(PrismShadeAddon)
+   if(MSVC)
+      # C4702 is raised during code generation, which /external:W0 does not
+      # cover: reshade_overlay.hpp's variadic wrappers place va_end after
+      # return, and the vendored header is not edited.
+      target_compile_options(PrismShadeAddon PRIVATE /external:anglebrackets /external:W0 /wd4702)
+   endif()
+   if(MINGW)
+      target_link_options(PrismShadeAddon PRIVATE -static)
+      if(NOT CMAKE_HOST_WIN32)
+         target_include_directories(PrismShadeAddon SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/case-sensitive-host")
+      endif()
+   endif()
    if(BUILD_TESTING)
       add_executable(prismshade_fixture_shutdown_tests tests/MSFixtureShutdownTests.cpp)
       target_include_directories(prismshade_fixture_shutdown_tests PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -148,9 +199,13 @@ if(WIN32)
       add_test(NAME prismshade_windows_restricted_loader_control COMMAND prismshade-depth-host --restricted-loader-self-test)
       set_tests_properties(prismshade_windows_loader_control prismshade_windows_restricted_loader_control
          PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+      # The overlay captures its own window through Windows.Graphics.Capture
+      # and must read the preview pattern back from the frames (ADR 0038).
+      add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
+      set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
-      PrismShadeLoaderControl PrismShadeLoaderReject)
+      PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
       foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
          set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${configuration} "${CMAKE_BINARY_DIR}/artifacts")
@@ -185,6 +240,13 @@ if(BUILD_TESTING)
    target_link_libraries(prismshade_color_packet_tests PRIVATE prismshade_windows_transport)
    prismshade_windows_warnings(prismshade_color_packet_tests)
    add_test(NAME prismshade_color_packet COMMAND prismshade_color_packet_tests)
+   add_executable(prismshade_frame_pacer_tests tests/MSFramePacerTests.cpp)
+   target_compile_features(prismshade_frame_pacer_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_frame_pacer_tests)
+   if(MINGW)
+      target_link_options(prismshade_frame_pacer_tests PRIVATE -static)
+   endif()
+   add_test(NAME prismshade_frame_pacer COMMAND prismshade_frame_pacer_tests)
    add_executable(prismshade_overlay_launch_tests tests/MSOverlayLaunchTests.cpp)
    target_compile_features(prismshade_overlay_launch_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_overlay_launch_tests)
@@ -193,6 +255,13 @@ if(BUILD_TESTING)
    target_compile_features(prismshade_control_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_control_tests)
    add_test(NAME prismshade_control COMMAND prismshade_control_tests)
+   add_executable(prismshade_menu_model_tests tests/MSMenuModelTests.cpp)
+   target_link_libraries(prismshade_menu_model_tests PRIVATE prismshade_menu_model)
+   prismshade_windows_warnings(prismshade_menu_model_tests)
+   if(MINGW)
+      target_link_options(prismshade_menu_model_tests PRIVATE -static)
+   endif()
+   add_test(NAME prismshade_menu_model COMMAND prismshade_menu_model_tests)
    add_test(NAME prismshade_windows_source_coverage
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_repository_coverage.py")
    add_test(NAME prismshade_windows_package

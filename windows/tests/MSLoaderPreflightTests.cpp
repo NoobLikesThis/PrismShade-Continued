@@ -39,6 +39,14 @@ int main()
       "Store-only signatures reject this runtime");
    require(loader_block(false, false, false) == LoaderBlock::None,
       "unrestricted process permits ordinary loading");
+   constexpr std::uint32_t moduleNotFound = 126;
+   constexpr std::uint32_t accessDenied = 5;
+   require(retry_module_snapshot(SnapshotErrorBadLength, 0), "a changing target module list is snapshotted again");
+   require(retry_module_snapshot(SnapshotErrorPartialCopy, SnapshotRetryLimit - 1), "the last permitted retry is still taken");
+   require(!retry_module_snapshot(SnapshotErrorBadLength, SnapshotRetryLimit), "snapshot retries are bounded");
+   require(!retry_module_snapshot(moduleNotFound, 0), "a completed lookup with no match is not retried");
+   require(!retry_module_snapshot(accessDenied, 0), "an inspection failure is reported at once");
+   require(SnapshotRetryLimit * SnapshotRetryDelayMilliseconds == 2000, "snapshot retries wait at most two seconds");
    require(supports_capture_hooks(0x8664), "native AMD64 permits the x64 capture hook backend");
    require(!supports_capture_hooks(0xaa64), "ARM64 native code rejects the x64 capture hook backend");
    require(!supports_capture_hooks(0xffff), "unknown native code rejects the x64 capture hook backend");

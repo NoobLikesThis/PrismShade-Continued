@@ -22,6 +22,8 @@ int main()
    const wchar_t *manualCheck[] = {L"overlay.exe", L"--manual-check"};
    require(overlay_launch(2, manualCheck).mode == OverlayMode::ManualCheck, "Manual synthetic control unavailable");
    require(overlay_launch(2, setup).mode == OverlayMode::Setup, "Explicit ReShade setup unavailable");
+   const wchar_t *captureCheck[] = {L"overlay.exe", L"--capture-check"};
+   require(overlay_launch(2, captureCheck).mode == OverlayMode::CaptureCheck, "Window capture control unavailable");
    const wchar_t *game[] = {L"overlay.exe", L"--pid", L"1234"};
    const auto attached = overlay_launch(3, game);
    require(attached.mode == OverlayMode::Attach && attached.pid == 1234, "Game attachment identity changed");
