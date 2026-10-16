@@ -3,6 +3,7 @@
 #include "MSOverlayFeed.h"
 #include "MSOverlayLaunch.h"
 #include "MSOverlayWindow.h"
+#include "MSOverlayCapture.h"
 #include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
@@ -262,6 +263,22 @@ static bool capture_region(HWND target, UINT frameWidth, UINT frameHeight, Captu
    return region.width > 0 && region.height > 0;
 }
 
+// PRISMSHADE_CAPTURE picks the capture mechanism: "window" or "desktop". Left
+// unset, the overlay chooses (ADR 0040).
+static CaptureMode requested_capture_mode()
+{
+   wchar_t value[16]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_CAPTURE", value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   const bool fits = length > 0 && length < sizeof(value) / sizeof(value[0]);
+   return fits ? capture_mode(value) : CaptureMode::Automatic;
+}
+
+static bool client_area_region(UINT frameWidth, UINT frameHeight, CaptureRegion &region)
+{
+   region = {0, 0, frameWidth, frameHeight};
+   return frameWidth > 0 && frameHeight > 0;
+}
+
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -490,6 +507,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // keyed-mutex color and depth pipes, or window capture with no depth
    // (ADR 0038).
    const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   const CaptureMode captureMode = requested_capture_mode();
    // ReShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
    // effects which read depth have none.
@@ -497,9 +515,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       std::fprintf(log, "CAPTURE depth notice unavailable error=%lu\n", GetLastError());
    if (windowCapture) {
       HRESULT support = S_OK;
-      const bool supported = WindowCapture::supported(support);
-      std::fprintf(log, "CAPTURE mode=window target=%lu supported=%u HRESULT=0x%08lx\n", targetPid, supported ? 1U : 0U,
-         static_cast<unsigned long>(support));
+      // Desktop capture needs no window capture, so only the other modes
+      // depend on this Windows offering it.
+      const bool desktopOnly = captureMode == CaptureMode::Desktop;
+      const bool supported = desktopOnly || WindowCapture::supported(support);
+      std::fprintf(log, "CAPTURE mode=%s target=%lu supported=%u HRESULT=0x%08lx\n",
+         captureMode == CaptureMode::Desktop ? "desktop" : captureMode == CaptureMode::Window ? "window" : "automatic",
+         targetPid, supported ? 1U : 0U, static_cast<unsigned long>(support));
       if (!supported) {
          control.report(ControlStage::Failed, static_cast<DWORD>(support));
          MessageBoxW(nullptr, L"This Windows does not offer window capture (Windows 10 version 1903 or later is needed). See the overlay log.",
@@ -518,7 +540,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    OverlayFeed feed(targetPid);
    const bool feedWanted = !preview && !windowCapture;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
-   WindowCapture capture;
+   OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
    CaptureRegion loggedRegion;
    std::unique_ptr<OverlayRender> renderer;
@@ -623,8 +645,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
-               std::fprintf(log, "CAPTURE started window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
-                  static_cast<void *>(liveTarget), capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U,
+               std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
+                  capture.name(), static_cast<void *>(liveTarget), capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U,
                   capture.interval_lowered() ? 1U : 0U, capture.frame_event_registered() ? 1U : 0U);
                loggedCaptureResult = S_OK;
             } else if (capture.last_result() != loggedCaptureResult) {
@@ -638,7 +660,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const unsigned long long framesBefore = capture.frames();
          if (capture.active() && capture.next_frame(frame, frameWidth, frameHeight)) {
             CaptureRegion region;
-            const bool regionKnown = capture_region(liveTarget, frameWidth, frameHeight, region);
+            // A desktop frame arrives already cut to the client area.
+            const bool regionKnown = capture.frame_is_client_area() ? client_area_region(frameWidth, frameHeight, region)
+               : capture_region(liveTarget, frameWidth, frameHeight, region);
             if (regionKnown && renderer->import_capture(frame.Get(), region.left, region.top, region.width, region.height)) {
                copiedTime = GetTickCount64();
                // Frames dropped for a newer one still count as the game's.

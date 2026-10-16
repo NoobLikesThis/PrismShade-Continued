@@ -26,6 +26,18 @@ which capture stops at 60 frames a second; the `CAPTURE started` line records
 without a depth attachment. `overlay.exe --capture-check` is its control: the preview pattern
 captured back from this process's own window.
 
+`MSOverlayCapture` chooses the capture source ([ADR 0040](../../docs/adr/0040-windows-10-capture-without-a-border-uses-desktop-duplication.md)).
+Both sources implement `CaptureSource`. Automatic mode starts window capture only where it
+can run without the capture border, which is checked before capture begins; otherwise it
+starts `MSDesktopCapture`, which duplicates the monitor that shows the game and copies the
+client area out of it, then window capture with its border as the last resort.
+Desktop duplication has no border but captures whatever is on the monitor, so the overlay
+window is excluded from capture while it runs (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version
+2004 and later, which is also its floor). The desktop path has no frame event and wakes the
+loop on a 2 ms timer instead; its latency against window capture is unmeasured.
+`PRISMSHADE_CAPTURE=window` or `desktop` forces one source. `MSCapturePolicy.h` holds the
+mode parsing, attempt order and crop rule as pure functions with native tests.
+
 `MSOverlayFeed` is the hook path: it receives color metadata and raw depth on separate local pipe workers.
 `MSOverlayRender` opens the color resource on the advertised adapter, compares actual
 metadata and uses bounded keyed-mutex ownership to copy it into a private texture. It

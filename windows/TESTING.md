@@ -28,9 +28,15 @@ process: nothing is loaded into Roblox, which rejected loading on 2026-10-08 and
 DisplayDepth) draw nothing useful on this path; color effects work. Windows 10 before
 version 1903 has no window capture and the overlay says so. The PrismShade menu's Home
 carries a line saying depth readers draw nothing whenever the overlay reports no depth. Older Windows draws a thin
-border around a captured window; the overlay asks for none and logs whether that was
-granted. `injector.exe --hook-capture` keeps the earlier loader path for a client that
-accepts it.
+border around a captured window; the overlay asks for none and, where Windows refuses,
+takes desktop capture instead, which draws none
+([ADR 0040](../docs/adr/0040-windows-10-capture-without-a-border-uses-desktop-duplication.md)).
+The overlay log's `CAPTURE started` line names the `backend` (`window` or `desktop`) and
+`border-removed`. Windows 10 before version 2004 has neither, so the border stays there.
+While the desktop backend runs, the overlay is left out of screen recordings. Setting
+`PRISMSHADE_CAPTURE` to `window` or `desktop` before starting the overlay forces one backend,
+for comparing the two. `injector.exe --hook-capture` keeps the earlier loader path for a
+client that accepts it.
 
 ## Bootstrappers and renamed clients
 

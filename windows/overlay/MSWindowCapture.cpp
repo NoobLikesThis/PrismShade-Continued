@@ -319,6 +319,7 @@ struct WindowCapture::State {
    bool borderRemoved = false;
    bool intervalLowered = false;
    bool frameEventRegistered = false;
+   bool borderlessRequired = false;
    EventRegistrationToken frameArrivedToken{};
    unsigned long long frames = 0;
    SizeInt32 poolSize{};
@@ -350,6 +351,11 @@ bool WindowCapture::supported(HRESULT &result)
    unsigned char value = 0;
    result = statics->IsSupported(&value);
    return SUCCEEDED(result) && value != 0;
+}
+
+void WindowCapture::set_borderless_required(bool required)
+{
+   state_->borderlessRequired = required;
 }
 
 bool WindowCapture::start(HWND window, ID3D11Device *device)
@@ -417,6 +423,13 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    Pointer<abi::IGraphicsCaptureSession3> session3;
    if (SUCCEEDED(state.session->QueryInterface(iid_of<abi::IGraphicsCaptureSession3>(), reinterpret_cast<void **>(session3.GetAddressOf()))))
       state.borderRemoved = SUCCEEDED(session3->put_IsBorderRequired(0));
+   // The border is drawn when capture starts, so refusing here, before
+   // StartCapture, leaves the game untouched.
+   if (state.borderlessRequired && !state.borderRemoved) {
+      stop();
+      state.lastResult = kCaptureRefused;
+      return false;
+   }
    Pointer<CaptureSessionUpdateInterval> session5;
    if (SUCCEEDED(state.session->QueryInterface(iid_of<CaptureSessionUpdateInterval>(), reinterpret_cast<void **>(session5.GetAddressOf()))))
       state.intervalLowered = SUCCEEDED(session5->put_MinUpdateInterval(TimeSpanValue{kMinimumUpdateInterval}));
@@ -506,6 +519,16 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
       else state.lastResult = result;
    }
    return true;
+}
+
+bool WindowCapture::frame_is_client_area() const
+{
+   return false;
+}
+
+const char *WindowCapture::name() const
+{
+   return "window";
 }
 
 HRESULT WindowCapture::last_result() const
