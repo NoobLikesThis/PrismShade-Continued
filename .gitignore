@@ -1,2 +1,4 @@
 out/
 __pycache__/
+launcher/node_modules/
+launcher/src-tauri/gen/

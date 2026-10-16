@@ -1,0 +1,138 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+
+export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
+export type Animations = "full" | "reduced";
+export type Quality = "high" | "balanced" | "low";
+
+export interface Settings {
+   onboarded: boolean;
+   accent: Accent;
+   animatedBackground: boolean;
+   animations: Animations;
+   quality: Quality;
+   kitDir: string | null;
+   startWatcherWithApp: boolean;
+}
+
+export type AddonState = "unknown" | "loaded" | "limitedBuild" | "notLoaded";
+
+export interface KitStatus {
+   dir: string | null;
+   overlayName: string | null;
+   nvidia: boolean;
+   injector: boolean;
+   overlay: boolean;
+   addonFile: boolean;
+   reshade: boolean;
+   addon: AddonState;
+   logsDir: string | null;
+}
+
+export type Stage =
+   | "idle"
+   | "waitingForRoblox"
+   | "preparing"
+   | "readyForOverlay"
+   | "connecting"
+   | "waitingForColor"
+   | "hidden"
+   | "rendering"
+   | "needsFocus"
+   | "stopping"
+   | "failed";
+
+export interface Running {
+   injector: boolean;
+   overlay: boolean;
+   roblox: number[];
+}
+
+export interface Reading {
+   stage: Stage;
+   message: string | null;
+}
+
+export interface SessionStatus {
+   running: Running;
+   reading: Reading;
+}
+
+export interface Launcher {
+   name: string;
+   found: boolean;
+}
+
+export interface RobloxStatus {
+   install: { client: string | null; launchers: Launcher[] };
+   running: number[];
+}
+
+export interface AppInfo {
+   version: string;
+   windows: boolean;
+   kitBeside: string | null;
+}
+
+export type Place = "kit" | "logs" | "shaders" | "presets" | "reshade";
+
+export const SETTINGS_CHANGED = "prismshade:settings-changed";
+
+export function appInfo(): Promise<AppInfo> {
+   return invoke<AppInfo>("app_info");
+}
+
+export function getSettings(): Promise<Settings> {
+   return invoke<Settings>("get_settings");
+}
+
+// Returns what was stored, with a kit folder that no longer exists dropped, and tells the rest of the app.
+export async function saveSettings(settings: Settings): Promise<Settings> {
+   const stored = await invoke<Settings>("save_settings", { settings });
+
+   window.dispatchEvent(new CustomEvent<Settings>(SETTINGS_CHANGED, { detail: stored }));
+
+   return stored;
+}
+
+export function kitStatus(): Promise<KitStatus> {
+   return invoke<KitStatus>("kit_status");
+}
+
+export function setKitDir(path: string): Promise<KitStatus> {
+   return invoke<KitStatus>("set_kit_dir", { path });
+}
+
+export function robloxStatus(): Promise<RobloxStatus> {
+   return invoke<RobloxStatus>("roblox_status");
+}
+
+export function sessionStatus(): Promise<SessionStatus> {
+   return invoke<SessionStatus>("session_status");
+}
+
+export function startSession(): Promise<void> {
+   return invoke("start_session");
+}
+
+export function openOverlay(): Promise<void> {
+   return invoke("open_overlay");
+}
+
+export function stopSession(): Promise<number> {
+   return invoke<number>("stop_session");
+}
+
+export function readLog(lines: number): Promise<string[]> {
+   return invoke<string[]>("read_log", { lines });
+}
+
+export function openPlace(place: Place): Promise<void> {
+   return invoke("open_place", { place });
+}
+
+export async function chooseKitFolder(): Promise<string | null> {
+   const picked = await open({ title: "Choose the PrismShade kit folder", directory: true, multiple: false });
+
+   return typeof picked === "string" ? picked : null;
+}

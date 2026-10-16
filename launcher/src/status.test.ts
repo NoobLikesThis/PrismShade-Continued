@@ -1,0 +1,83 @@
+import { describe, expect, it } from "vitest";
+
+import type { KitStatus, SessionStatus, Stage } from "./api";
+import { heroFor, stepsFor } from "./status";
+
+const FULL_KIT: KitStatus = {
+   dir: "C:\\PrismShade",
+   overlayName: "overlay.exe",
+   nvidia: false,
+   injector: true,
+   overlay: true,
+   addonFile: true,
+   reshade: true,
+   addon: "loaded",
+   logsDir: "C:\\PrismShade\\logs",
+};
+
+function session(injector: boolean, stage: Stage, overlay = false, message: string | null = null): SessionStatus {
+   return { running: { injector, overlay, roblox: [] }, reading: { stage, message } };
+}
+
+describe("heroFor", () => {
+   it("asks for the kit folder first", () => {
+      const hero = heroFor({ ...FULL_KIT, dir: null, injector: false }, session(false, "idle"));
+
+      expect(hero.action.kind).toBe("chooseKit");
+      expect(hero.canStop).toBe(false);
+   });
+
+   it("calls out a kit with no overlay as broken", () => {
+      const hero = heroFor({ ...FULL_KIT, overlay: false }, session(false, "idle"));
+
+      expect(hero.tone).toBe("bad");
+   });
+
+   it("sends a missing ReShade to its download, but not for the NVIDIA kit", () => {
+      expect(heroFor({ ...FULL_KIT, reshade: false }, session(false, "idle")).action.kind).toBe("getReshade");
+      expect(heroFor({ ...FULL_KIT, reshade: false, nvidia: true }, session(false, "idle")).action.kind).toBe("start");
+   });
+
+   it("offers Start when the watcher is not running", () => {
+      expect(heroFor(FULL_KIT, session(false, "idle")).action.kind).toBe("start");
+   });
+
+   it("ignores an old log when the watcher is gone", () => {
+      expect(heroFor(FULL_KIT, session(false, "rendering")).action.kind).toBe("start");
+   });
+
+   it("offers the overlay when capture is prepared and runs full energy while rendering", () => {
+      expect(heroFor(FULL_KIT, session(true, "readyForOverlay")).action.kind).toBe("openOverlay");
+      expect(heroFor(FULL_KIT, session(true, "rendering", true)).energy).toBe(1);
+   });
+
+   it("shows the controller's own words for a failure", () => {
+      const hero = heroFor(FULL_KIT, session(true, "failed", false, "Failed: window capture reservation"));
+
+      expect(hero.tone).toBe("bad");
+      expect(hero.text).toContain("window capture reservation");
+      expect(hero.canStop).toBe(true);
+   });
+});
+
+describe("stepsFor", () => {
+   it("marks a complete setup done", () => {
+      const steps = stepsFor(FULL_KIT, { install: { client: "C:\\x.exe", launchers: [] }, running: [] }, session(true, "waitingForRoblox"));
+
+      expect(steps.map((step) => step.state)).toEqual(["ok", "ok", "ok", "ok", "ok"]);
+   });
+
+   it("warns when ReShade is the regular build", () => {
+      const steps = stepsFor({ ...FULL_KIT, addon: "limitedBuild" }, null, session(false, "idle"));
+      const addon = steps.find((step) => step.id === "addon");
+
+      expect(addon?.state).toBe("warn");
+      expect(addon?.action?.kind).toBe("getReshade");
+   });
+
+   it("treats ReShade as optional for the NVIDIA kit", () => {
+      const steps = stepsFor({ ...FULL_KIT, nvidia: true, reshade: false }, null, session(false, "idle"));
+
+      expect(steps.find((step) => step.id === "reshade")?.state).toBe("wait");
+   });
+});

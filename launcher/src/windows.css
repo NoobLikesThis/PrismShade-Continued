@@ -1,0 +1,472 @@
+/* Windows window frame */
+
+.winbar {
+   position: fixed;
+   top: 0;
+   right: 0;
+   z-index: 400;
+   display: flex;
+}
+
+.winbar__button {
+   display: grid;
+   place-items: center;
+   width: 46px;
+   height: 36px;
+   border: 0;
+   background: transparent;
+   color: var(--text-dim);
+   transition: background 0.15s, color 0.15s;
+}
+
+.winbar__button:hover {
+   background: var(--raise-hover);
+   color: var(--text);
+}
+
+.winbar__button--close:hover {
+   background: #c42b1c;
+   color: #fff;
+}
+
+/* Session status at the foot of the sidebar */
+
+.sidebar__list {
+   flex: 1;
+}
+
+.session-chip {
+   display: flex;
+   align-items: center;
+   gap: 10px;
+   margin: 0 2px 8px;
+   padding: 10px 12px;
+   border: 1px solid var(--line);
+   border-radius: var(--square);
+   background: var(--raise);
+}
+
+.session-chip__mark {
+   flex: none;
+   width: 9px;
+   height: 9px;
+   border-radius: 3px;
+   background: var(--text-faint);
+   transform: rotate(-13deg);
+   transition: background 0.3s;
+}
+
+.session-chip[data-live="true"] .session-chip__mark {
+   background: var(--ok);
+}
+
+.session-chip[data-stage="failed"] .session-chip__mark {
+   background: var(--danger);
+}
+
+.session-chip[data-stage="rendering"] .session-chip__mark {
+   animation: chip-turn 2.4s var(--ease) infinite;
+}
+
+.session-chip__text {
+   display: flex;
+   align-items: center;
+   gap: 6px;
+   color: var(--text-dim);
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 11px;
+   letter-spacing: 0.06em;
+   text-transform: uppercase;
+}
+
+@keyframes chip-turn {
+   0%,
+   100% {
+      transform: rotate(-13deg) scale(1);
+   }
+
+   50% {
+      transform: rotate(32deg) scale(1.25);
+   }
+}
+
+/* The big card on Home */
+
+.stage {
+   position: relative;
+   height: 296px;
+   overflow: hidden;
+   border: 1px solid var(--line-strong);
+   border-radius: 20px;
+   background: var(--panel-solid);
+}
+
+.stage__field {
+   position: absolute;
+   inset: 0;
+   display: block;
+   width: 100%;
+   height: 100%;
+}
+
+.prism-field--static {
+   background: linear-gradient(115deg, #070d1f 0%, #0c1a44 55%, #1b4fb8 130%);
+}
+
+.stage__shade {
+   position: absolute;
+   inset: 0;
+   background: linear-gradient(90deg, rgba(5, 9, 18, 0.9) 0%, rgba(5, 9, 18, 0.6) 42%, rgba(5, 9, 18, 0) 72%);
+   pointer-events: none;
+}
+
+.stage__content {
+   position: absolute;
+   inset: 0;
+   display: flex;
+   flex-direction: column;
+   justify-content: flex-end;
+   gap: 18px;
+   padding: 32px 40px;
+   pointer-events: none;
+}
+
+.stage__content > * {
+   pointer-events: auto;
+}
+
+.stage__copy {
+   max-width: 480px;
+}
+
+.stage__kicker {
+   display: flex;
+   align-items: center;
+   gap: 9px;
+   margin-bottom: 8px;
+   color: var(--accent-hover);
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 11.5px;
+   letter-spacing: 0.1em;
+   text-transform: uppercase;
+}
+
+.stage__dot {
+   width: 8px;
+   height: 8px;
+   border-radius: 3px;
+   background: currentColor;
+   transform: rotate(-13deg);
+}
+
+.stage[data-tone="live"] .stage__kicker {
+   color: var(--ok);
+}
+
+.stage[data-tone="warn"] .stage__kicker {
+   color: var(--caution);
+}
+
+.stage[data-tone="bad"] .stage__kicker {
+   color: var(--danger);
+}
+
+.stage[data-tone="live"] .stage__dot {
+   animation: chip-turn 2.4s var(--ease) infinite;
+}
+
+.stage__title {
+   font-size: 46px;
+   font-weight: 650;
+   letter-spacing: -0.045em;
+   line-height: 1.02;
+}
+
+.stage__text {
+   margin-top: 10px;
+   color: var(--text-dim);
+}
+
+.stage__actions {
+   display: flex;
+   align-items: center;
+   gap: 10px;
+}
+
+.button--ghost {
+   background: rgba(5, 9, 18, 0.5);
+   backdrop-filter: blur(10px);
+}
+
+.banner--bad {
+   margin-top: 16px;
+   border-color: rgba(240, 112, 95, 0.4);
+   color: var(--danger);
+}
+
+/* Setup checklist */
+
+.setup {
+   overflow: hidden;
+   border: 1px solid var(--line);
+   border-radius: 14px;
+   background: var(--panel);
+   backdrop-filter: blur(20px);
+}
+
+.setup__item {
+   display: flex;
+   align-items: center;
+   gap: 16px;
+   padding: 15px 20px;
+}
+
+.setup__item + .setup__item {
+   border-top: 1px solid var(--line);
+}
+
+.setup__mark {
+   display: grid;
+   place-items: center;
+   flex: none;
+   width: 24px;
+   height: 24px;
+   border-radius: 7px;
+   background: var(--raise-hover);
+   color: var(--text-faint);
+   transform: rotate(-13deg);
+   transition: background 0.3s, color 0.3s;
+}
+
+.setup__mark > * {
+   transform: rotate(13deg);
+}
+
+.setup__mark--ok {
+   background: rgba(82, 214, 160, 0.16);
+   color: var(--ok);
+}
+
+.setup__mark--todo {
+   background: var(--accent-soft);
+   color: var(--accent-hover);
+}
+
+.setup__mark--bad {
+   background: rgba(240, 112, 95, 0.14);
+   color: var(--danger);
+}
+
+.setup__mark--warn {
+   background: rgba(233, 187, 82, 0.16);
+   color: var(--caution);
+}
+
+.setup__text {
+   display: flex;
+   flex: 1;
+   flex-direction: column;
+   min-width: 0;
+}
+
+.setup__title {
+   font-weight: 600;
+}
+
+.setup__detail {
+   overflow-wrap: anywhere;
+   color: var(--text-dim);
+   font-size: 12.5px;
+}
+
+/* Launchers */
+
+.chips {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 8px;
+}
+
+.chip {
+   display: flex;
+   align-items: center;
+   gap: 9px;
+   padding: 9px 13px;
+   border: 1px solid var(--line);
+   border-radius: var(--square);
+   background: var(--raise);
+   color: var(--text-dim);
+   transition: border-color 0.2s, color 0.2s, background 0.2s;
+}
+
+.chip__mark {
+   width: 8px;
+   height: 8px;
+   border-radius: 3px;
+   background: var(--text-faint);
+   transform: rotate(-13deg);
+}
+
+.chip[data-found="true"] {
+   border-color: var(--line-strong);
+   color: var(--text);
+}
+
+.chip[data-found="true"] .chip__mark {
+   background: var(--accent);
+}
+
+.chip__state {
+   color: var(--text-faint);
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 10.5px;
+   letter-spacing: 0.08em;
+   text-transform: uppercase;
+}
+
+.chips__note {
+   margin-top: 10px;
+   font-size: 12.5px;
+}
+
+.notice {
+   display: flex;
+   align-items: flex-start;
+   gap: 10px;
+   margin-top: 28px;
+   padding: 13px 16px;
+   border: 1px solid var(--line);
+   border-radius: var(--radius);
+   background: var(--raise);
+   color: var(--text-dim);
+   font-size: 12.5px;
+}
+
+.notice svg {
+   flex: none;
+   margin-top: 2px;
+   color: var(--accent);
+}
+
+/* Diagnostics */
+
+.diag {
+   padding: 56px 40px;
+   max-width: 1240px;
+}
+
+.diag__now {
+   margin-bottom: 14px;
+}
+
+.diag__now .label {
+   margin: 0 0 6px;
+}
+
+.diag__state {
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 13px;
+}
+
+.diag__tools {
+   display: flex;
+   gap: 8px;
+   margin-bottom: 14px;
+}
+
+.log {
+   height: calc(100vh - 340px);
+   min-height: 220px;
+   padding: 14px 16px;
+   overflow: auto;
+   border: 1px solid var(--line);
+   border-radius: 14px;
+   background: rgba(2, 5, 12, 0.55);
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 12px;
+   line-height: 1.6;
+   user-select: text;
+   cursor: text;
+}
+
+.log__line {
+   overflow-wrap: anywhere;
+   color: var(--text-dim);
+}
+
+.log__line[data-kind="status"] {
+   color: var(--accent-hover);
+}
+
+.log__line[data-kind="bad"] {
+   color: var(--danger);
+}
+
+[data-motion="reduced"] .session-chip__mark,
+[data-motion="reduced"] .stage__dot {
+   animation: none;
+}
+
+@media (max-width: 860px) {
+   .stage__title {
+      font-size: 34px;
+   }
+
+   .stage__content,
+   .home,
+   .diag {
+      padding-left: 22px;
+      padding-right: 22px;
+   }
+}
+
+/* The welcome tour carries the prism too, brighter with every step */
+
+.wizard__field {
+   position: absolute;
+   inset: 0;
+   width: 100%;
+   height: 100%;
+   opacity: 0.5;
+   -webkit-mask-image: linear-gradient(90deg, transparent 0%, #000 55%);
+   mask-image: linear-gradient(90deg, transparent 0%, #000 55%);
+   pointer-events: none;
+}
+
+.wizard__actions {
+   flex-wrap: wrap;
+}
+
+.wizard__actions .button {
+   white-space: nowrap;
+}
+
+/* The main action is a quiet tinted button, not a solid fill */
+
+.stage .play {
+   height: 40px;
+   gap: 8px;
+   padding: 0 18px 0 14px;
+   border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+   border-radius: var(--square);
+   background: color-mix(in srgb, var(--accent) 16%, rgba(5, 9, 18, 0.55));
+   backdrop-filter: blur(10px);
+   color: var(--accent-hover);
+   font-size: 14px;
+   font-weight: 600;
+}
+
+.stage .play:hover:not(:disabled) {
+   border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+   background: color-mix(in srgb, var(--accent) 26%, rgba(5, 9, 18, 0.55));
+}
+
+.stage .play:disabled {
+   border-color: var(--line);
+   background: rgba(5, 9, 18, 0.45);
+   color: var(--text-dim);
+}
+
+.stage .button--ghost {
+   height: 40px;
+}

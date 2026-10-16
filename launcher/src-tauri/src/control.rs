@@ -1,0 +1,101 @@
+use std::path::Path;
+use std::process::Command;
+
+use crate::kit;
+
+#[cfg(windows)]
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
+// The kit's watcher keeps its live console open, as it does when it is double-clicked.
+pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
+   let injector = kit_dir.join("injector.exe");
+
+   if !injector.is_file() {
+      return Err("injector.exe is not in the kit folder".to_string());
+   }
+
+   let mut command = Command::new(&injector);
+
+   command.current_dir(kit_dir);
+
+   #[cfg(windows)]
+   {
+      use std::os::windows::process::CommandExt;
+
+      command.creation_flags(CREATE_NEW_CONSOLE);
+   }
+
+   command
+      .spawn()
+      .map(|_| ())
+      .map_err(|error| format!("could not start injector.exe: {error}"))
+}
+
+pub fn open_overlay(kit_dir: &Path) -> Result<(), String> {
+   let name = kit::overlay_name(kit_dir).ok_or("the kit has no overlay executable")?;
+
+   Command::new(kit_dir.join(name))
+      .current_dir(kit_dir)
+      .spawn()
+      .map(|_| ())
+      .map_err(|error| format!("could not start {name}: {error}"))
+}
+
+// Asks the kit's own windows to close, the way its fixtures do. Nothing is killed.
+#[cfg(windows)]
+pub fn stop_session() -> Result<u32, String> {
+   use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowExW, PostMessageW, WM_CLOSE};
+
+   fn wide(text: &str) -> Vec<u16> {
+      text.encode_utf16().chain(std::iter::once(0)).collect()
+   }
+
+   let mut posted = 0;
+
+   for class in ["PrismShadeShaderOverlay", "PrismShadeController"] {
+      let class = wide(class);
+      let mut previous = std::ptr::null_mut();
+
+      loop {
+         let window = unsafe { FindWindowExW(std::ptr::null_mut(), previous, class.as_ptr(), std::ptr::null()) };
+
+         if window.is_null() {
+            break;
+         }
+
+         if unsafe { PostMessageW(window, WM_CLOSE, 0, 0) } != 0 {
+            posted += 1;
+         }
+
+         previous = window;
+      }
+   }
+
+   Ok(posted)
+}
+
+#[cfg(not(windows))]
+pub fn stop_session() -> Result<u32, String> {
+   Err("stopping the kit only works on Windows".to_string())
+}
+
+pub fn reveal(path: &Path) -> Result<(), String> {
+   #[cfg(windows)]
+   let opener = "explorer";
+   #[cfg(not(windows))]
+   let opener = "open";
+
+   Command::new(opener)
+      .arg(path)
+      .spawn()
+      .map(|_| ())
+      .map_err(|error| format!("could not open {}: {error}", path.display()))
+}
+
+pub fn open_page(url: &str) -> Result<(), String> {
+   if !url.starts_with("https://") {
+      return Err("only https pages can be opened".to_string());
+   }
+
+   reveal(Path::new(url))
+}

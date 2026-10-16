@@ -1,0 +1,183 @@
+import * as Tooltip from "@radix-ui/react-tooltip";
+import { AnimatePresence, MotionConfig, motion } from "motion/react";
+import { useCallback, useEffect, useRef, useState } from "react";
+
+import {
+   getSettings,
+   kitStatus,
+   robloxStatus,
+   saveSettings,
+   sessionStatus,
+   startSession,
+   SETTINGS_CHANGED,
+   type KitStatus,
+   type RobloxStatus,
+   type SessionStatus,
+   type Settings as SettingsValues,
+} from "./api";
+import { AppearanceProvider } from "./appearance";
+import { Backdrop } from "./components/Shader";
+import { Sidebar, type Page } from "./components/Sidebar";
+import { TitleBar } from "./components/TitleBar";
+import { Diagnostics } from "./pages/Diagnostics";
+import { Home } from "./pages/Home";
+import { Onboarding } from "./pages/Onboarding";
+import { Settings } from "./pages/Settings";
+
+const SESSION_POLL_MS = 1500;
+const KIT_POLL_MS = 4000;
+const ROBLOX_POLL_MS = 6000;
+
+const EMPTY_KIT: KitStatus = {
+   dir: null,
+   overlayName: null,
+   nvidia: false,
+   injector: false,
+   overlay: false,
+   addonFile: false,
+   reshade: false,
+   addon: "unknown",
+   logsDir: null,
+};
+
+const EMPTY_SESSION: SessionStatus = {
+   running: { injector: false, overlay: false, roblox: [] },
+   reading: { stage: "idle", message: null },
+};
+
+function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T, () => void] {
+   const [value, setValue] = useState<T>(initial);
+   const loader = useRef(load);
+
+   loader.current = load;
+
+   const refresh = useCallback(() => {
+      loader.current()
+         .then(setValue)
+         .catch(() => undefined);
+   }, []);
+
+   useEffect(() => {
+      refresh();
+
+      const timer = window.setInterval(refresh, intervalMs);
+
+      return () => window.clearInterval(timer);
+   }, [refresh, intervalMs]);
+
+   return [value, refresh];
+}
+
+export default function App() {
+   const [settings, setSettings] = useState<SettingsValues | null>(null);
+   const [page, setPage] = useState<Page>("home");
+   const [kit, refreshKit] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
+   const [session, refreshSession] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
+   const [roblox, refreshRoblox] = usePoll<RobloxStatus | null>(robloxStatus, ROBLOX_POLL_MS, null);
+   const watcherStarted = useRef(false);
+
+   useEffect(() => {
+      void getSettings().then(setSettings);
+
+      const onChanged = (event: Event) => setSettings((event as CustomEvent<SettingsValues>).detail);
+
+      window.addEventListener(SETTINGS_CHANGED, onChanged);
+
+      return () => window.removeEventListener(SETTINGS_CHANGED, onChanged);
+   }, []);
+
+   useEffect(() => {
+      if (settings === null) {
+         return;
+      }
+
+      const root = document.documentElement;
+
+      root.dataset.accent = settings.accent;
+      root.dataset.motion = settings.animations;
+   }, [settings]);
+
+   const kitReady = kit.dir !== null && kit.injector && kit.overlay;
+
+   useEffect(() => {
+      if (watcherStarted.current || settings === null || !settings.onboarded || !settings.startWatcherWithApp || !kitReady) {
+         return;
+      }
+
+      watcherStarted.current = true;
+
+      if (!session.running.injector) {
+         void startSession().then(refreshSession, () => undefined);
+      }
+   }, [settings, kitReady, session.running.injector, refreshSession]);
+
+   const change = useCallback((next: SettingsValues) => {
+      setSettings(next);
+      void saveSettings(next).then(setSettings);
+   }, []);
+
+   const refreshAll = useCallback(() => {
+      refreshKit();
+      refreshSession();
+      refreshRoblox();
+   }, [refreshKit, refreshSession, refreshRoblox]);
+
+   if (settings === null) {
+      return null;
+   }
+
+   return (
+      <AppearanceProvider settings={settings}>
+         <MotionConfig reducedMotion={settings.animations === "reduced" ? "always" : "user"}>
+            <Tooltip.Provider delayDuration={350}>
+               <div className="shell">
+                  {settings.onboarded ? <Backdrop /> : null}
+                  <TitleBar />
+                  <Sidebar page={page} onPage={setPage} running={session.running.injector} stage={session.reading.stage} />
+                  <main className="main">
+                     <div className="main__drag" data-tauri-drag-region />
+                     <AnimatePresence mode="wait" initial={false}>
+                        <motion.div
+                           key={page}
+                           className="main__page"
+                           initial={{ opacity: 0, y: 12, filter: "blur(4px)" }}
+                           animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+                           exit={{ opacity: 0, y: -8, filter: "blur(4px)" }}
+                           transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                        >
+                           {page === "home" ? (
+                              <Home kit={kit} roblox={roblox} session={session} onRefresh={refreshAll} />
+                           ) : page === "diagnostics" ? (
+                              <Diagnostics kit={kit} session={session} />
+                           ) : (
+                              <Settings
+                                 settings={settings}
+                                 kit={kit}
+                                 onChange={change}
+                                 onKitChanged={refreshAll}
+                                 onRestartOnboarding={() => change({ ...settings, onboarded: false })}
+                              />
+                           )}
+                        </motion.div>
+                     </AnimatePresence>
+                  </main>
+                  <AnimatePresence>
+                     {!settings.onboarded ? (
+                        <Onboarding
+                           key="onboarding"
+                           settings={settings}
+                           onChange={change}
+                           onKitChanged={refreshAll}
+                           onDone={() => {
+                              setPage("home");
+                              change({ ...settings, onboarded: true });
+                           }}
+                        />
+                     ) : null}
+                  </AnimatePresence>
+               </div>
+            </Tooltip.Provider>
+         </MotionConfig>
+      </AppearanceProvider>
+   );
+}
