@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "MSMenuIcons.h"
+#include "MSMenuTheme.h"
 
 namespace prismshade::menu {
 
@@ -35,7 +36,9 @@ void label_after_widget(const char *label)
 
    if (has_visible_label) {
       ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+      ImGui::PushTextWrapPos(0.0f);
       ImGui::TextUnformatted(label, end);
+      ImGui::PopTextWrapPos();
    }
 }
 
@@ -151,9 +154,14 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
    float item_width_with_buttons = item_width - static_cast<float>(components) * 2.0f * (button_spacing + button_size);
 
    bool with_buttons = item_width_with_buttons > 50.0f * static_cast<float>(components) && !ImGui::GetIO().KeyShift;
+   bool shared_buttons = !with_buttons && item_width > 50.0f + 2.0f * (button_spacing + button_size);
    bool ignore_limits = ImGui::GetIO().KeyCtrl;
 
-   float row_width = with_buttons ? item_width_with_buttons : item_width - 2.0f * (button_spacing + button_size);
+   float row_width = with_buttons ? item_width_with_buttons : item_width;
+
+   if (shared_buttons) {
+      row_width -= 2.0f * (button_spacing + button_size);
+   }
    float component_width = std::max(1.0f, (row_width - button_spacing * static_cast<float>(components - 1))
                                              / static_cast<float>(components));
 
@@ -181,7 +189,32 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
          changed |= ImGui::DragScalar("##value", data_type, value + component, static_cast<float>(step), &minimum,
                                       &maximum, format);
       } else {
+         // Keep ImGui's input, navigation and Ctrl-click editing, but place
+         // the position marker in the lower padding, clear of the number.
+         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          changed |= ImGui::SliderScalar("##value", data_type, value + component, &minimum, &maximum, format);
+         ImGui::PopStyleColor(2);
+
+         bool editing_text = ImGui::IsItemActive() && ImGui::GetIO().KeyCtrl;
+         double range = static_cast<double>(maximum) - static_cast<double>(minimum);
+
+         if (!editing_text && range > 0.0) {
+            ImVec2 start = ImGui::GetItemRectMin();
+            ImVec2 end = ImGui::GetItemRectMax();
+            float inset = std::max(6.0f, ImGui::GetStyle().FrameRounding);
+            float progress = static_cast<float>(std::clamp((static_cast<double>(value[component]) - static_cast<double>(minimum)) / range, 0.0, 1.0));
+            float left = start.x + inset;
+            float right = std::max(left, end.x - inset);
+            float marker = left + (right - left) * progress;
+            float y = end.y - 4.0f;
+            ImDrawList *draw = ImGui::GetWindowDrawList();
+            ImVec4 rail = palette().text;
+            rail.w = 0.12f;
+            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(right, y + 1.0f), ImGui::GetColorU32(rail), 1.0f);
+            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(marker, y + 1.0f), ImGui::GetColorU32(palette().accent), 1.0f);
+            draw->AddCircleFilled(ImVec2(marker, y), 2.5f, ImGui::GetColorU32(palette().accent));
+         }
       }
 
       if (with_buttons) {
@@ -210,7 +243,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
       ImGui::PopID();
    }
 
-   if (!with_buttons) {
+   if (shared_buttons) {
       ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
       ImGui::SameLine(0.0f, button_spacing);
 

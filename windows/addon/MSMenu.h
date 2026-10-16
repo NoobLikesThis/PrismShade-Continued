@@ -22,6 +22,9 @@ void shutdown();
 // The reshade_overlay event: once per frame, whether or not ReShade's own
 // window is open. Draws the simple window while it is open and runs the
 // delayed preset and preference saves.
+void initialize_runtime(reshade::api::effect_runtime *runtime);
+void destroy_runtime(reshade::api::effect_runtime *runtime);
+
 void draw_overlay(reshade::api::effect_runtime *runtime);
 
 // The "Simple view" tab ReShade docks into its own window: the way back from

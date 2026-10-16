@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -59,7 +60,7 @@ bool parse_float(std::string_view value, float &out)
    std::string buffer(value);
    char *end = nullptr;
    float parsed = std::strtof(buffer.c_str(), &end);
-   bool consumed_everything = end != nullptr && *end == '\0' && !buffer.empty();
+   bool consumed_everything = end != nullptr && *end == '\0' && !buffer.empty() && std::isfinite(parsed);
 
    if (!consumed_everything) {
       return false;
@@ -140,12 +141,23 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       }
    } else if (key == "drag_as_slider") {
       parse_flag(value, prefs.drag_as_slider);
+   } else if (key == "compact_rows") {
+      parse_flag(value, prefs.compact_rows);
    } else if (key == "simple_view") {
       parse_flag(value, prefs.simple_view);
    } else if (key == "width") {
       if (parse_float(value, number)) {
          prefs.width = std::clamp(number, 0.0f, kMaxWidth);
       }
+   } else if (key == "height" || key == "window_x" || key == "window_y") {
+      if (parse_float(value, number)) {
+         float &field = key == "height" ? prefs.height : key == "window_x" ? prefs.window_x : prefs.window_y;
+         field = std::clamp(number, 0.0f, kMaxWidth);
+      }
+   } else if (key == "grain_strength") {
+      if (parse_float(value, number)) prefs.grain_strength = std::clamp(number, 0.0f, 1.0f);
+   } else if (key == "animations_enabled") {
+      parse_flag(value, prefs.animations_enabled);
    } else if (key == "rounding") {
       if (parse_float(value, number)) {
          prefs.rounding = std::clamp(number, kMinRounding, kMaxRounding);
@@ -215,6 +227,15 @@ void apply_shortcut(std::string_view key, std::string_view value, Prefs &prefs)
 
 }
 
+MenuBounds fit_menu_window(float display_width, float display_height, float width, float height, float x, float y)
+{
+   float available_width = std::max(1.0f, display_width);
+   float available_height = std::max(1.0f, display_height);
+   width = std::clamp(width, std::min(360.0f, available_width), available_width);
+   height = std::clamp(height, std::min(280.0f, available_height), available_height);
+   return {std::clamp(x, 0.0f, available_width - width), std::clamp(y, 0.0f, available_height - height), width, height};
+}
+
 std::string serialize_prefs(const Prefs &prefs)
 {
    char accent[32];
@@ -252,10 +273,18 @@ std::string serialize_prefs(const Prefs &prefs)
    text += scale;
    text += "\ndrag_as_slider=";
    text += prefs.drag_as_slider ? "1" : "0";
+   text += "\ncompact_rows=";
+   text += prefs.compact_rows ? "1" : "0";
    text += "\nsimple_view=";
    text += prefs.simple_view ? "1" : "0";
    text += "\nwidth=";
    text += width;
+   text += "\nheight=" + std::to_string(prefs.height);
+   text += "\nwindow_x=" + std::to_string(prefs.window_x);
+   text += "\nwindow_y=" + std::to_string(prefs.window_y);
+   text += "\ngrain_strength=" + std::to_string(prefs.grain_strength);
+   text += "\nanimations_enabled=";
+   text += prefs.animations_enabled ? "1" : "0";
    text += "\nrounding=";
    text += rounding;
    text += "\nopen_mode=";
@@ -388,9 +417,12 @@ bool same_prefs(const Prefs &left, const Prefs &right)
    bool same_accent = left.accent[0] == right.accent[0] && left.accent[1] == right.accent[1]
       && left.accent[2] == right.accent[2] && left.accent_enabled == right.accent_enabled;
    bool same_look = left.tone == right.tone && left.window_opacity == right.window_opacity
-      && left.scale == right.scale && left.width == right.width;
-   bool same_behavior = left.drag_as_slider == right.drag_as_slider && left.simple_view == right.simple_view;
-   bool same_corners = left.rounding == right.rounding;
+      && left.scale == right.scale && left.width == right.width
+      && left.height == right.height && left.window_x == right.window_x && left.window_y == right.window_y;
+   bool same_behavior = left.drag_as_slider == right.drag_as_slider && left.simple_view == right.simple_view
+      && left.compact_rows == right.compact_rows;
+   bool same_corners = left.rounding == right.rounding && left.grain_strength == right.grain_strength
+      && left.animations_enabled == right.animations_enabled;
    bool same_opening = left.open_mode == right.open_mode && left.launcher_x == right.launcher_x
       && left.launcher_y == right.launcher_y;
    bool same_performance = left.fps_counter == right.fps_counter && left.fps_corner == right.fps_corner

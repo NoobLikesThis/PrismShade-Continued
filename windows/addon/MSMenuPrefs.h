@@ -11,15 +11,15 @@
 // written by one build reads in the next.
 namespace prismshade::menu {
 
-// The surfaces of the simple view's shell: neutral charcoal, a blue-tinted
-// dark, or near black.
+// Persisted tone values: retain the three legacy dark values and append light.
 enum class Tone {
    charcoal = 0,
    midnight = 1,
    black = 2,
+   light = 3,
 };
 
-constexpr int kToneCount = 3;
+constexpr int kToneCount = 4;
 
 // How the overlay opens over the game: the overlay key, or a PrismShade
 // button drawn over the game.
@@ -41,22 +41,28 @@ enum class FrameLimit {
 constexpr int kFrameLimitCount = 3;
 
 struct Prefs {
-   // The accent every highlight takes while `accent_enabled`; off, the menu
-   // keeps ReShade's default blue, which is also the value kept here.
-   float accent[3] = {100.0f / 255.0f, 150.0f / 255.0f, 240.0f / 255.0f};
-   bool accent_enabled = false;
-   Tone tone = Tone::charcoal;
+   // Windows' blue by default; saved custom colors retain their values.
+   float accent[3] = {0.0f, 120.0f / 255.0f, 215.0f / 255.0f};
+   bool accent_enabled = true;
+   Tone tone = Tone::light;
    float window_opacity = 1.0f;
    float scale = 1.0f;
    bool drag_as_slider = true;
-   // The simple view is the sidebar window; false opens ReShade's own window
+   // Rows and spacing a step tighter, for a window that holds more without
+   // scrolling.
+   bool compact_rows = false;
+   float grain_strength = 0.45f;
+   bool animations_enabled = true;
+   // The simple view is the floating window; false opens ReShade's own window
    // on the overlay key instead.
    bool simple_view = true;
    // The simple window's width in pixels; zero takes the default for the
    // screen.
    float width = 0.0f;
-   // How round every corner of the simple view is, from square at zero to
-   // twice the default at two.
+   float height = 0.0f;
+   float window_x = 24.0f;
+   float window_y = 24.0f;
+   // Scales the rounded window and control corners. Zero keeps square corners.
    float rounding = 1.0f;
    // Shortcuts chosen in the Keybinds card, by KeyAction. A shortcut whose
    // `key_chosen` is false is left as ReShade sets it.
@@ -83,6 +89,15 @@ constexpr float kMinRounding = 0.0f;
 constexpr float kMaxRounding = 2.0f;
 constexpr int kMinFrameRateLimit = 20;
 constexpr int kMaxFrameRateLimit = 360;
+
+struct MenuBounds {
+   float x;
+   float y;
+   float width;
+   float height;
+};
+
+MenuBounds fit_menu_window(float display_width, float display_height, float width, float height, float x, float y);
 
 // The file's text for these preferences.
 std::string serialize_prefs(const Prefs &prefs);

@@ -103,6 +103,33 @@ std::uint64_t listed_neighbor(const std::vector<std::uint64_t> &listed, std::uin
    return inside ? listed[static_cast<std::size_t>(position)] : 0;
 }
 
+std::vector<std::uint64_t> all_effects_order(const std::vector<std::uint64_t> &listed,
+                                             const std::vector<TechniqueEntry> &techniques)
+{
+   std::vector<std::uint64_t> result;
+   result.reserve(techniques.size());
+
+   for (std::uint64_t id : listed) {
+      bool loaded = std::any_of(techniques.begin(), techniques.end(), [id](const TechniqueEntry &entry) {
+         return entry.id == id;
+      });
+
+      if (loaded) {
+         result.push_back(id);
+      }
+   }
+
+   for (const TechniqueEntry &entry : techniques) {
+      bool already = std::find(result.begin(), result.end(), entry.id) != result.end();
+
+      if (!already) {
+         result.push_back(entry.id);
+      }
+   }
+
+   return result;
+}
+
 std::string empty_notice(const EmptyState &state)
 {
    if (state.listed_count > 0) {
@@ -1002,13 +1029,20 @@ DepthSource depth_source(const char *value)
 
 std::string depth_notice(DepthSource source)
 {
-   if (source != DepthSource::none) {
-      return "";
+   switch (source) {
+      case DepthSource::none:
+         return "Depth unavailable. Color effects work; effects that need scene depth remain available in the library, "
+            "but need a validated depth source to render correctly.";
+      case DepthSource::candidate:
+         return "Depth candidate: unvalidated and not paired with each color frame. Depth effects are available, "
+            "but their geometry may be incorrect.";
+      case DepthSource::preview:
+         return "Depth preview: synthetic test pattern, not game geometry.";
+      case DepthSource::validated:
+         return "Scene depth available.";
+      default:
+         return "Depth status unknown. Depth effects are available; scene depth has not been confirmed.";
    }
-
-   return "No depth here: the game's depth buffer exists only inside its own process, and PrismShade captures the "
-      "game's window from outside it. Effects that read depth, such as ambient occlusion, reflections and depth of "
-      "field, draw nothing however they are set. Color effects work.";
 }
 
 }

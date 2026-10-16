@@ -1,6 +1,7 @@
 #include "../addon/MSEffectFiles.h"
 #include "../addon/MSMenuModel.h"
 #include "../addon/MSMenuPrefs.h"
+#include "../addon/MSMenuGrain.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -50,7 +51,7 @@ static void test_effect_list()
    TechniqueEntry forced = technique(2, true);
    forced.listable = false;
    require(skips.update("look.ini", {technique(1, true), forced}) == std::vector<std::uint64_t>({1}),
-      "hidden and self-enabling techniques are never listed");
+      "hidden helper techniques are never listed in the editable chain");
 
    EffectList forgets;
    forgets.update("look.ini", {technique(1, true), technique(2, true)});
@@ -95,6 +96,14 @@ static void test_effect_order()
    require(listed_neighbor(listed, 30, 1) == 0, "an unlisted effect has no neighbor");
    require(move_in_order(order, 50, listed_neighbor(listed, 50, -1)) == std::vector<std::uint64_t>({10, 20, 30, 50, 40}),
       "moving up one place jumps over effects that are not listed");
+
+   TechniqueEntry helper = technique(30, false);
+   helper.listable = false;
+   std::vector<TechniqueEntry> loaded = {technique(10, false), technique(20, true), helper, technique(40, true), technique(50, false)};
+   require(all_effects_order({40, 20}, loaded) == std::vector<std::uint64_t>({40, 20, 10, 30, 50}),
+      "the All view keeps the preset's effects first, then the rest in render order, helpers included");
+   require(all_effects_order({40, 99}, loaded) == std::vector<std::uint64_t>({40, 10, 20, 30, 50}),
+      "a listed effect that is no longer loaded is left out of the All view");
 }
 
 static void test_notices()
@@ -188,7 +197,29 @@ static void test_filter()
 
 static void test_prefs()
 {
+   auto bounds = fit_menu_window(1280.0f, 720.0f, 600.0f, 500.0f, 1100.0f, -10.0f);
+   require(bounds.x == 680.0f && bounds.y == 0.0f, "dragging stays inside the game viewport");
+   auto small = fit_menu_window(320.0f, 200.0f, 600.0f, 500.0f, 80.0f, 90.0f);
+   require(small.width == 320.0f && small.height == 200.0f && small.x == 0.0f && small.y == 0.0f,
+      "a smaller viewport keeps the menu reachable");
+   Prefs invalid = parse_prefs("[Interface]\nwindow_x=nan\nwindow_y=inf\nheight=-20\n");
+   require(invalid.window_x == Prefs().window_x && invalid.window_y == Prefs().window_y && invalid.height == 0.0f,
+      "invalid saved geometry does not strand the window");
+   auto grain = make_menu_grain();
+   require(grain == make_menu_grain(), "grain is stable instead of flickering between frames");
+   std::uint64_t sum = 0;
+   for (std::uint32_t pixel : grain) {
+      require((pixel >> 24) == 255, "grain texels have defined opaque alpha");
+      sum += pixel & 255;
+   }
+   require(sum / grain.size() > 110 && sum / grain.size() < 145, "grain has balanced luminance");
    Prefs defaults;
+   require(defaults.tone == Tone::light, "the reference layout defaults to light");
+   require(parse_prefs("[Interface]\ntone=0\n").tone == Tone::charcoal, "saved charcoal remains dark");
+   require(parse_prefs("[Interface]\ntone=1\n").tone == Tone::midnight, "saved midnight retains its value");
+   require(parse_prefs("[Interface]\ntone=2\n").tone == Tone::black, "saved black retains its value");
+   require(parse_prefs("[Interface]\ntone=3\n").tone == Tone::light, "the appended light theme can be loaded");
+   require(parse_prefs(serialize_prefs(defaults)).tone == Tone::light, "light survives a round trip");
    require(parse_prefs("").scale == 1.0f && parse_prefs("").drag_as_slider, "an empty file keeps the defaults");
 
    Prefs edited;
@@ -201,9 +232,15 @@ static void test_prefs()
    edited.window_opacity = 0.5f;
    edited.scale = 1.25f;
    edited.drag_as_slider = false;
+   edited.compact_rows = true;
    edited.simple_view = false;
    edited.width = 540.0f;
+   edited.height = 620.0f;
+   edited.window_x = 320.0f;
+   edited.window_y = 180.0f;
    edited.rounding = 1.5f;
+   edited.grain_strength = 0.37f;
+   edited.animations_enabled = false;
    edited.keys[0] = KeyChord{192, false, false, false};
    edited.key_chosen[0] = true;
    edited.keys[1] = KeyChord{192, true, false, false};
@@ -228,6 +265,8 @@ static void test_prefs()
       "an out-of-range limit is clamped and unknown choices keep their defaults");
    require(same_prefs(round_trip, edited), "every preference survives a round trip");
    require(round_trip.rounding == 1.5f, "the corner roundness survives a round trip");
+   require(round_trip.compact_rows, "the compact rows choice survives a round trip");
+
    require(round_trip.key_chosen[1] && round_trip.keys[1].ctrl && round_trip.keys[1].key == 192, "a chosen shortcut survives a round trip");
    require(round_trip.key_chosen[3] && round_trip.keys[3].key == 0, "a cleared shortcut stays cleared");
    require(!round_trip.key_chosen[2], "a shortcut never chosen stays unchosen");
@@ -235,13 +274,16 @@ static void test_prefs()
    require(!same_prefs(round_trip, defaults), "edited preferences differ from the defaults");
    require(round_trip.accent[0] == 1.0f && round_trip.accent[2] == 0.0f, "the accent survives a round trip");
 
+   Prefs grain_limits = parse_prefs("[Interface]\ngrain_strength=4\nanimations_enabled=0\n");
+   require(grain_limits.grain_strength == 1.0f && !grain_limits.animations_enabled,
+      "grain is clamped and motion can be disabled");
    Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nopacity=0\ntone=7\nwidth=-5\nrounding=9\nunknown=1\n[Keys]\nKeyOverlay=Home\nKeyUnknown=36,0,0,0\n");
    require(clamped.scale == kMaxScale, "an out-of-range scale is clamped");
    require(clamped.rounding == kMaxRounding, "an out-of-range roundness is clamped");
    require(!clamped.key_chosen[0], "an unreadable shortcut is ignored");
    require(clamped.accent[0] == 1.0f && clamped.accent[1] == 0.0f, "accent bytes are clamped");
    require(clamped.window_opacity == kMinOpacity, "opacity never drops below the floor");
-   require(clamped.tone == Tone::charcoal, "an unknown tone keeps the default");
+   require(clamped.tone == defaults.tone, "an unknown tone keeps the default");
    require(clamped.width == 0.0f, "a negative width reads as the default width");
 
    Prefs legacy = parse_prefs("[Keys]\nKeyOverlayInput=9,0,0,0\n");
@@ -253,7 +295,7 @@ static void test_prefs()
       "an unknown mode keeps the key, and the button's place is clamped");
 
    Prefs older = parse_prefs("[Interface]\naccent=10,20,30\nscale=1.5\n");
-   require(!older.accent_enabled && older.simple_view && older.tone == Tone::charcoal, "a file from before these keys keeps their defaults");
+   require(older.accent_enabled == defaults.accent_enabled && older.simple_view && older.tone == defaults.tone, "a file from before these keys keeps their defaults");
 
    Prefs other_section = parse_prefs("[Other]\nscale=1.5\n");
    require(other_section.scale == 1.0f, "keys outside the interface section are ignored");
@@ -600,7 +642,18 @@ static void test_depth_source()
    require(depth_source("hook") == DepthSource::unknown, "another path leaves depth unknown");
    require(depth_source("NONE") == DepthSource::unknown, "the value is matched exactly");
    require(!depth_notice(DepthSource::none).empty(), "no depth is explained");
-   require(depth_notice(DepthSource::unknown).empty(), "unknown depth says nothing");
+   require(!depth_notice(DepthSource::unknown).empty(), "unknown depth is explicit");
+   require(depth_notice(DepthSource::candidate).find("unvalidated") != std::string::npos,
+      "candidate depth never claims validated geometry");
+   require(depth_notice(DepthSource::preview).find("test pattern") != std::string::npos,
+      "preview depth is identified as synthetic");
+   require(depth_notice(DepthSource::validated).find("available") != std::string::npos,
+      "future validated depth has a status");
+   using prismshade::windows::overlay_depth_status;
+   require(overlay_depth_status(true, false, true) == DepthSource::none, "window capture has no scene depth");
+   require(overlay_depth_status(false, true, false) == DepthSource::preview, "preview has synthetic depth");
+   require(overlay_depth_status(false, false, true) == DepthSource::candidate, "fresh hook depth is only a candidate");
+   require(overlay_depth_status(false, false, false) == DepthSource::none, "stale depth is unavailable");
 }
 
 static void write_file(const std::filesystem::path &path, const char *text)

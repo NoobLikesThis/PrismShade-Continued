@@ -1,4 +1,5 @@
 #include "MSOverlayRender.h"
+#include "../platform/MSOverlayDepth.h"
 #include "MSFramePacer.h"
 #include "MSOverlayFeed.h"
 #include "MSOverlayLaunch.h"
@@ -42,6 +43,7 @@ static unsigned pacingMode = OverlayPacingDisplay;
 static unsigned pacingRate = 0;
 static bool pacingChanged = false;
 static OverlayFrameCounters counters;
+static OverlayDepthStatus sceneDepthStatus = OverlayDepthStatus::unknown;
 
 static double steady_seconds()
 {
@@ -425,6 +427,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             : pacingMode == OverlayPacingLimited ? FramePacing::limited : FramePacing::display;
          pacer.configure(pacing, pacingRate);
          pacingChanged = true;
+      } else if (key == OverlayDepth) {
+         return static_cast<LRESULT>(sceneDepthStatus);
       } else if (key == OverlayCounters) {
          return reinterpret_cast<LRESULT>(&counters);
       }
@@ -717,6 +721,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || windowCapture || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
+      sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady);
       RECT targetBounds{};
       bool showGame = false;
       if (preview) {

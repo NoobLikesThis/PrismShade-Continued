@@ -307,3 +307,42 @@ Windows.Graphics.Capture and reads the pattern back from the frames. The shutdow
 status window, missing windows and exited processes. Cross-builds compile these native controls
 but cannot execute them on macOS. Return
 `out/windows-x64/verification.txt` and `out/windows-x64/Testing/Temporary/LastTest.log`.
+
+## Floating menu and library controls
+
+- In the simple menu, drag its top strip to each corner; resize both dimensions, close and
+  reopen it, and restart the overlay. Position and dimensions should persist. Shrink the game
+  viewport: the menu must remain reachable. Change UI scale and check text, scroll areas,
+  the close control and resize handles at the smallest supported viewport.
+- In Settings choose Light, Charcoal, Midnight and Black, then an accent tile and a custom
+  color. Change opacity, text size and Compact rows. Reopen and restart to verify persistence.
+  Existing tone values 0, 1 and 2 must retain their dark appearance. Check Advanced view keeps
+  its own styling and popup text remains readable in each theme.
+- Install a known color-only shader and a depth shader outside the active preset. Start with
+  `SkipLoadingDisabledEffects=1`; restart with the add-on and check both appear once the
+  **All effects** checkbox is on, dimmed, after the preset's effects. Switch each on independently, edit
+  its settings and save/reload the preset; it must then appear with the All chip off. Include
+  two techniques with the same name from different files; selecting one must not select the
+  other.
+- Include a timed technique: it must be available and still time out as ReShade specifies.
+  Hidden helpers show dimmed and off. A deliberately broken `.fx` must have a compilation
+  diagnostic in Advanced view rather than being counted as a working effect.
+- Color capture should report unavailable depth, setup a synthetic test pattern, and the
+  hook path only an unvalidated candidate while fresh. Read the full notice from the status
+  tooltip. Stale candidates must never report validated depth.
+
+Check wide text navigation and narrow text pivots at 360 px, then UI scales 0.75 and 2.0,
+with Compact rows on and off. Long effect names must stop before the toggle. Enabling a row
+must not expand it, and expanding a row must not enable it. Check drag reordering, context
+menus, uniform edits and All effects discovery. The list should scroll while its master
+switches remain reachable. Close and reopen from keyboard and on-screen button modes.
+
+
+Check Roundness at 0, 1 and 2 in both light and dark themes. Acrylic grain must appear only
+on the navigation pane, never the content page or the scene backdrop. At grain strength 0
+its texture draws should disappear; raising it must not cause flicker. Switch Animations off
+and verify toggles, list hover and navigation selection update immediately. Restore it and
+check smooth transitions while effects and uniform edits remain responsive. Save and reload
+the preferences. Recreate/destroy the ReShade runtime and unload the add-on to check for
+resource leaks or stale grain views. Simulated texture-creation failure must leave the menu
+usable with a diagnostic. Measure before/after UI GPU cost on the Windows host.

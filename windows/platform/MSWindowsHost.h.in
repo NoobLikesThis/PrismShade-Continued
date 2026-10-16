@@ -29,6 +29,8 @@ inline constexpr unsigned OverlayInputOn = 1;
 inline constexpr unsigned OverlayInputOff = 2;
 inline constexpr unsigned OverlayFramePacing = 3;
 inline constexpr unsigned OverlayCounters = 4;
+// Returns an OverlayDepthStatus value; no texture or pointer crosses this query.
+inline constexpr unsigned OverlayDepth = 5;
 
 // When the overlay draws: once per display refresh, only when the game shows
 // a new frame, or at most a set number of times a second.

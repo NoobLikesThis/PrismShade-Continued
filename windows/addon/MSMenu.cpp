@@ -12,6 +12,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 #include <objbase.h>
@@ -20,6 +21,7 @@
 
 #include "MSEffectFiles.h"
 #include "MSMenuIcons.h"
+#include "MSMenuGrain.h"
 #include "MSMenuModel.h"
 #include "MSMenuPrefs.h"
 #include "MSMenuShell.h"
@@ -39,11 +41,24 @@ namespace prismshade::menu {
 
 namespace {
 
-constexpr float kAddListRows = 14.0f;
+struct MenuGrainTexture {
+   reshade::api::device *device = nullptr;
+   reshade::api::resource texture{};
+   reshade::api::resource_view view{};
+};
+std::unordered_map<effect_runtime *, MenuGrainTexture> grain_textures;
+
+void release_grain(MenuGrainTexture &grain)
+{
+   if (grain.view.handle != 0) grain.device->destroy_resource_view(grain.view);
+   if (grain.texture.handle != 0) grain.device->destroy_resource(grain.texture);
+}
+
 constexpr float kSettingsWidgetShare = 0.55f;
-constexpr float kWindowShare = 0.35f;
-constexpr float kWindowMinimumFonts = 38.0f;
-constexpr float kWindowMinimumWidth = 200.0f;
+constexpr float kWindowShare = 0.36f;
+constexpr float kWindowMinimumFonts = 24.0f;
+constexpr float kContentPaddingFonts = 1.6f;
+constexpr float kWindowMinimumWidth = 360.0f;
 constexpr double kPresetSaveDelaySeconds = 1.0;
 constexpr std::size_t kMaxComponents = 16;
 constexpr const char *kPrefsFileName = "PrismShade.ini";
@@ -246,7 +261,8 @@ struct MenuState {
    fs::path prefs_file;
    EffectList list;
    std::vector<fs::path> preset_files;
-   char add_filter[64] = "";
+   // The All view: every loaded effect, not only the ones the preset uses.
+   bool show_all = false;
    char search[64] = "";
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
@@ -351,9 +367,7 @@ std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
 
       bool hidden = false;
       bool is_hidden = inner->get_annotation_bool_from_technique(technique, "hidden", &hidden, 1) && hidden;
-      std::int32_t timeout = 0;
-      bool switches_itself_off = inner->get_annotation_int_from_technique(technique, "timeout", &timeout, 1) && timeout > 0;
-      view.listable = !is_hidden && !switches_itself_off;
+      view.listable = !is_hidden;
 
       list.push_back(view);
    }, &techniques);
@@ -1369,7 +1383,7 @@ bool performance_mode(effect_runtime *runtime);
 // `has_twin` when ReShade loaded the same file name from another folder too,
 // so another row carries the same file and technique name.
 void effect_row(effect_runtime *runtime, const FrameData &frame, const TechniqueView &technique, bool has_twin,
-                std::vector<std::string> &effects_drawn)
+                bool listed, std::vector<std::string> &effects_drawn)
 {
    MenuState &menu = state();
    std::uint64_t id = technique.handle.handle;
@@ -1387,20 +1401,11 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    ImVec2 row_start = ImGui::GetCursorScreenPos();
    bool enabled = technique.enabled;
 
-   if (ImGui::Checkbox("##on", &enabled)) {
+   bool open = shell_list_row(technique.label.c_str(), technique.effect_name.c_str(), &enabled, listed);
+   if (enabled != technique.enabled) {
       runtime->set_technique_state(technique.handle, enabled);
       mark_preset_dirty();
    }
-
-   ImGui::SetItemTooltip(enabled ? "Turn this effect off." : "Turn this effect on.");
-   ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-
-   ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth;
-   ImVec4 label_color = ImGui::GetStyleColorVec4(enabled ? ImGuiCol_Text : ImGuiCol_TextDisabled);
-
-   ImGui::PushStyleColor(ImGuiCol_Text, label_color);
-   bool open = ImGui::TreeNodeEx("##settings", flags, "%s", technique.label.c_str());
-   ImGui::PopStyleColor();
 
    ImVec2 row_end = ImGui::GetItemRectMax();
    bool dragging_any = menu.dragging != 0;
@@ -1422,15 +1427,16 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    }
 
    // Dragging the name moves the effect as the pointer passes other rows, as
-   // ReShade's own list does. A drag never opens or closes the row.
-   if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
+   // ReShade's own list does. A drag never opens or closes the row. Only the
+   // preset's effects move: the All view keeps ReShade's order for the rest.
+   if (listed && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
       ImGui::SetDragDropPayload(kEffectPayload, &id, sizeof(id), ImGuiCond_Once);
       menu.dragging = id;
       ImGui::TextUnformatted(technique.label.c_str());
       ImGui::EndDragDropSource();
    }
 
-   if (ImGui::BeginDragDropTarget()) {
+   if (listed && ImGui::BeginDragDropTarget()) {
       ImGuiDragDropFlags accept = ImGuiDragDropFlags_AcceptBeforeDelivery | ImGuiDragDropFlags_AcceptNoDrawDefaultRect;
       const ImGuiPayload *payload = ImGui::AcceptDragDropPayload(kEffectPayload, accept);
       bool carries_effect = payload && payload->DataSize == static_cast<int>(sizeof(std::uint64_t));
@@ -1446,13 +1452,13 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
 
    if (menu.dragging == id) {
       ImVec2 padding = ImGui::GetStyle().ItemInnerSpacing;
-      ImGui::GetWindowDrawList()->AddRect(ImVec2(row_start.x - padding.x, row_start.y - padding.y * 0.5f),
-                                          ImVec2(row_end.x + padding.x, row_end.y + padding.y * 0.5f),
-                                          ImGui::GetColorU32(palette().accent), ImGui::GetStyle().FrameRounding, 0,
+      ImGui::GetWindowDrawList()->AddRect(ImVec2(row_start.x - padding.x * 0.5f, row_start.y - padding.y * 0.5f),
+                                          ImVec2(row_end.x + padding.x * 0.5f, row_end.y + padding.y * 0.5f),
+                                          ImGui::GetColorU32(palette().accent), 0.0f, 0,
                                           kDragOutlineThickness);
    }
 
-   if (ImGui::BeginPopupContextItem("##effect_menu", ImGuiPopupFlags_MouseButtonRight)) {
+   if (listed && ImGui::BeginPopupContextItem("##effect_menu", ImGuiPopupFlags_MouseButtonRight)) {
       effect_menu(runtime, frame, technique);
       ImGui::EndPopup();
    }
@@ -1460,9 +1466,7 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    if (open) {
       bool drawn_above = std::find(effects_drawn.begin(), effects_drawn.end(), technique.effect_name) != effects_drawn.end();
 
-      // Widths follow the indented space, so labels and reset buttons fit.
-      ImGui::Indent();
-      ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * kSettingsWidgetShare);
+      shell_settings_begin();
 
       if (drawn_above) {
          ImGui::PushTextWrapPos();
@@ -1490,9 +1494,7 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
          }
       }
 
-      ImGui::PopItemWidth();
-      ImGui::Unindent();
-      ImGui::Spacing();
+      shell_settings_end();
    }
 
    if (has_twin) {
@@ -1514,8 +1516,9 @@ std::size_t technique_copies(const FrameData &frame, const TechniqueView &techni
 void effect_list(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
+   bool all_empty = menu.show_all && frame.techniques.empty();
 
-   if (frame.listed.empty()) {
+   if (frame.listed.empty() && (!menu.show_all || all_empty)) {
       EmptyState empty;
       empty.technique_count = frame.techniques.size();
       empty.listed_count = 0;
@@ -1537,7 +1540,24 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       menu.dragging = 0;
    }
 
-   for (std::uint64_t id : frame.listed) {
+   std::vector<std::uint64_t> order = frame.listed;
+
+   if (menu.show_all) {
+      std::vector<TechniqueEntry> entries;
+      entries.reserve(frame.techniques.size());
+
+      for (const TechniqueView &technique : frame.techniques) {
+         TechniqueEntry entry;
+         entry.id = technique.handle.handle;
+         entry.enabled = technique.enabled;
+         entry.listable = technique.listable;
+         entries.push_back(entry);
+      }
+
+      order = all_effects_order(frame.listed, entries);
+   }
+
+   for (std::uint64_t id : order) {
       auto found = std::find_if(frame.techniques.begin(), frame.techniques.end(), [id](const TechniqueView &technique) {
          return technique.handle.handle == id;
       });
@@ -1552,12 +1572,13 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
          continue;
       }
 
-      effect_row(runtime, frame, *found, technique_copies(frame, *found) > 1, effects_drawn);
+      bool listed = std::find(frame.listed.begin(), frame.listed.end(), id) != frame.listed.end();
+      effect_row(runtime, frame, *found, technique_copies(frame, *found) > 1, listed, effects_drawn);
       shown++;
    }
 
    if (searching && shown == 0) {
-      ImGui::TextDisabled("No effect in this preset matches the search.");
+      ImGui::TextDisabled(menu.show_all ? "No loaded effect matches." : "No effect in this preset matches.");
    }
 
    // So an effect can travel past the rows that fit in the card.
@@ -1578,91 +1599,20 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
    }
 }
 
-void add_effect_popup(effect_runtime *runtime, const FrameData &frame)
-{
-   MenuState &menu = state();
-
-   if (!ImGui::BeginPopup("##add_effect")) {
-      return;
-   }
-
-   if (ImGui::IsWindowAppearing()) {
-      menu.add_filter[0] = '\0';
-      ImGui::SetKeyboardFocusHere();
-   }
-
-   search_input_box(menu.add_filter, static_cast<int>(sizeof(menu.add_filter)), 0.0f);
-
-   std::vector<std::size_t> candidates;
-
-   for (std::size_t position = 0; position < frame.techniques.size(); position++) {
-      const TechniqueView &technique = frame.techniques[position];
-      bool is_listed = std::find(frame.listed.begin(), frame.listed.end(), technique.handle.handle) != frame.listed.end();
-      bool matches = matches_filter(technique.label, technique.effect_name, menu.add_filter);
-
-      if (technique.listable && !is_listed && matches) {
-         candidates.push_back(position);
-      }
-   }
-
-   float list_height = ImGui::GetTextLineHeightWithSpacing() * kAddListRows;
-
-   if (ImGui::BeginChild("##candidates", ImVec2(0.0f, list_height), ImGuiChildFlags_Borders)) {
-      if (candidates.empty()) {
-         ImGui::TextDisabled("No other effects match.");
-      }
-
-      ImGuiListClipper clipper;
-      clipper.Begin(static_cast<int>(candidates.size()));
-
-      while (clipper.Step()) {
-         for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; row++) {
-            const TechniqueView &technique = frame.techniques[candidates[static_cast<std::size_t>(row)]];
-
-            ImGui::PushID(technique.name.c_str());
-
-            if (ImGui::Selectable(technique.label.c_str(), false)) {
-               runtime->set_technique_state(technique.handle, true);
-               mark_preset_dirty();
-               ImGui::CloseCurrentPopup();
-            }
-
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s", technique.effect_name.c_str());
-            ImGui::PopID();
-         }
-      }
-   }
-
-   ImGui::EndChild();
-   ImGui::EndPopup();
-}
-
-// The search box over the preset's effects and the button that adds another
-// one. The list opens below the row, as wide as it.
-void search_row(effect_runtime *runtime, const FrameData &frame)
+// The search box over the effects and the chip that shows every loaded
+// effect rather than the preset's.
+void search_row(effect_runtime *, const FrameData &)
 {
    MenuState &menu = state();
    ImGuiStyle &style = ImGui::GetStyle();
-   ImVec2 row_position = ImGui::GetCursorScreenPos();
+   float font = ImGui::GetFontSize();
    float row_width = ImGui::GetContentRegionAvail().x;
-   float add_width = ImGui::CalcTextSize(MS_ICON_PLUS " Add effect").x + style.FramePadding.x * 2.0f;
+   float check_width = ImGui::CalcTextSize("All effects").x + font * 2.0f;
 
-   search_input_box(menu.search, static_cast<int>(sizeof(menu.search)), row_width - add_width - style.ItemSpacing.x);
+   search_input_box(menu.search, static_cast<int>(sizeof(menu.search)), row_width - check_width - style.ItemSpacing.x);
    ImGui::SameLine();
-
-   if (ImGui::Button(MS_ICON_PLUS " Add effect", ImVec2(add_width, 0.0f))) {
-      ImGui::OpenPopup("##add_effect");
-   }
-
-   ImGui::SetItemTooltip("Turn on an effect this preset does not use.");
-
-   float row_height = ImGui::GetFrameHeight();
-
-   ImGui::SetNextWindowPos(ImVec2(row_position.x, row_position.y + row_height + style.ItemSpacing.y), ImGuiCond_Appearing,
-                           ImVec2(0.0f, 0.0f));
-   ImGui::SetNextWindowSize(ImVec2(row_width, 0.0f));
-   add_effect_popup(runtime, frame);
+   shell_check("##show_all", "All effects", &menu.show_all);
+   ImGui::SetItemTooltip("Every effect ReShade has loaded, not only this preset's. Missing one? Add its folder in Advanced and reload.");
 }
 
 bool performance_mode(effect_runtime *runtime)
@@ -1822,7 +1772,7 @@ void duplicates_card(effect_runtime *runtime, const FrameData &frame)
       return;
    }
 
-   if (shell_card_begin("##duplicates", ImVec2(-FLT_MIN, 0.0f))) {
+   {
       if (has_duplicates) {
          std::vector<std::string> doubled;
 
@@ -1856,16 +1806,7 @@ void duplicates_card(effect_runtime *runtime, const FrameData &frame)
       draw_notice(scan.notice);
    }
 
-   shell_card_end();
-   ImGui::Spacing();
-}
-
-float switches_height()
-{
-   float rows = shell_switch_row_height(false) + shell_switch_row_height(true);
-   float padding = ImGui::GetFontSize() * 0.55f * 2.0f;
-
-   return rows + ImGui::GetStyle().ItemSpacing.y + padding + 2.0f;
+   shell_divider();
 }
 
 // The overlay process sets this before ReShade starts, so it is read once at
@@ -1879,56 +1820,31 @@ std::string environment_value(const char *name)
    return read ? std::string(value, length) : std::string();
 }
 
-void switches_card(effect_runtime *runtime)
+// The two switches under the list: every effect, and performance mode.
+void master_rows(effect_runtime *runtime)
 {
-   if (shell_card_begin("##switches", ImVec2(-FLT_MIN, switches_height()))) {
-      bool effects_enabled = runtime->get_effects_state();
+   bool effects_enabled = runtime->get_effects_state();
 
-      if (shell_switch_row("##effects_on", "Effects on", "", &effects_enabled)) {
-         runtime->set_effects_state(effects_enabled);
-      }
-
-      ImGui::SetItemTooltip("Turn every effect on or off.");
-
-      bool performance = performance_mode(runtime);
-      const char *hint = performance ? "On: settings are fixed at their saved values" : "Faster effects, settings locked while on";
-
-      if (shell_switch_row("##performance_mode", "Performance mode", hint, &performance)) {
-         set_performance_mode(runtime, performance);
-      }
-
-      ImGui::SetItemTooltip("Compiles every effect with its saved settings built in, which lets the graphics driver drop "
-                            "the work for options that are off, so effects run faster. Settings cannot change until it is "
-                            "turned off again. Switching saves the preset and reloads every effect.");
+   if (shell_toggle_row("##effects_on", "Effects", "", &effects_enabled)) {
+      runtime->set_effects_state(effects_enabled);
    }
 
-   shell_card_end();
-}
+   ImGui::SetItemTooltip("Turn every effect on or off.");
 
-// What the overlay process cannot offer on this path, said once rather than
-// per effect: the add-on cannot see which effects read depth, since ReShade
-// exposes a texture's annotations to add-ons but not its semantic.
-void depth_card()
-{
-   std::string notice = depth_notice(state().depth);
+   bool performance = performance_mode(runtime);
 
-   if (notice.empty()) {
-      return;
+   if (shell_toggle_row("##performance_mode", "Performance mode", "", &performance)) {
+      set_performance_mode(runtime, performance);
    }
 
-   if (shell_card_begin("##depth", ImVec2(-FLT_MIN, 0.0f))) {
-      ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("%s", notice.c_str());
-      ImGui::PopTextWrapPos();
-   }
-
-   shell_card_end();
-   ImGui::Spacing();
+   ImGui::SetItemTooltip("Compiles every effect with its saved settings built in, so effects run faster. Settings cannot "
+                         "change until it is off again. Switching saves the preset and reloads every effect.");
 }
 
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
-   depth_card();
+   ImGuiStyle &style = ImGui::GetStyle();
+
    duplicates_card(runtime, frame);
    preset_row(runtime);
    import_notice();
@@ -1936,14 +1852,19 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    removal_notice(runtime);
    ImGui::Spacing();
 
-   float bottom_height = switches_height() + ImGui::GetStyle().ItemSpacing.y;
+   float bottom = shell_toggle_row_height(false) * 2.0f + style.ItemSpacing.y * 3.0f;
 
-   if (shell_card_begin("##effects", ImVec2(-FLT_MIN, -bottom_height))) {
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+   bool open = ImGui::BeginChild("##effects", ImVec2(0.0f, -bottom), ImGuiChildFlags_None);
+   ImGui::PopStyleVar();
+
+   if (open) {
       effect_list(runtime, frame);
    }
 
-   shell_card_end();
-   switches_card(runtime);
+   ImGui::EndChild();
+   shell_divider();
+   master_rows(runtime);
 }
 
 void open_folder(const fs::path &folder)
@@ -2421,9 +2342,9 @@ void keybinds_card(effect_runtime *runtime)
    MenuState &menu = state();
    Keybinds &keys = menu.keybinds;
 
-   if (shell_card_begin("##keybinds", ImVec2(-FLT_MIN, 0.0f))) {
+   {
       keys.drawn_frame = ImGui::GetFrameCount();
-      ImGui::TextUnformatted("Keybinds");
+      shell_section("Keybinds");
 
       key_row(runtime, key_index(KeyAction::overlay));
       open_mode_row();
@@ -2440,11 +2361,6 @@ void keybinds_card(effect_runtime *runtime)
 
       capture_shortcut(runtime);
 
-      ImGui::Spacing();
-      ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("Click a shortcut, then press the new keys: Esc cancels, Backspace clears.");
-      ImGui::PopTextWrapPos();
-
       std::string still_live = old_keys_still_live(keys);
 
       if (!still_live.empty()) {
@@ -2453,8 +2369,6 @@ void keybinds_card(effect_runtime *runtime)
 
       draw_notice(keys.notice);
    }
-
-   shell_card_end();
 }
 
 LRESULT CALLBACK launcher_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -2748,7 +2662,7 @@ void duplicates_row(effect_runtime *runtime)
    scan_duplicates(runtime);
 
    ImGui::Spacing();
-   ImGui::TextUnformatted("Duplicate effects");
+   ImGui::TextDisabled("Duplicate effects");
 
    bool has_duplicates = !scan.duplicates.empty();
    bool has_set_aside = scan.set_aside_count > 0;
@@ -2792,8 +2706,8 @@ void folders_card(effect_runtime *runtime)
 {
    MenuState &menu = state();
 
-   if (shell_card_begin("##folders", ImVec2(-FLT_MIN, 0.0f))) {
-      ImGui::TextUnformatted("Folders");
+   {
+      shell_section("Folders");
 
       ImGuiStyle &style = ImGui::GetStyle();
       const char *local_label = MS_ICON_FOLDER " Local Files";
@@ -2843,8 +2757,6 @@ void folders_card(effect_runtime *runtime)
       draw_notice(menu.folders_notice);
       duplicates_row(runtime);
    }
-
-   shell_card_end();
 }
 
 void draw_settings(effect_runtime *runtime)
@@ -2854,16 +2766,19 @@ void draw_settings(effect_runtime *runtime)
 
    // The scopes rebuild from the preferences every frame, so `apply` needs
    // no step of its own; `save` is handled once the hand is off the control.
-   shell_look_card(&prefs);
+   shell_look_section(&prefs);
+   ImGui::Spacing();
    ImGui::Spacing();
    keybinds_card(runtime);
    ImGui::Spacing();
+   ImGui::Spacing();
    folders_card(runtime);
+   ImGui::Spacing();
    ImGui::Spacing();
 
    // Keybinds are ReShade's and the overlay's, not this window's, so they
    // survive the reset.
-   if (ImGui::Button(MS_ICON_UNDO " Reset this window's settings")) {
+   if (ImGui::Button(MS_ICON_UNDO " Reset window settings")) {
       Prefs fresh;
       std::copy(std::begin(prefs.keys), std::end(prefs.keys), std::begin(fresh.keys));
       std::copy(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), std::begin(fresh.key_chosen));
@@ -3023,8 +2938,8 @@ void frame_rate_card()
    ImGuiStyle &style = ImGui::GetStyle();
    bool over_game = menu.keybinds.game_window != nullptr;
 
-   if (shell_card_begin("##frame_rate", ImVec2(-FLT_MIN, 0.0f))) {
-      ImGui::TextUnformatted("Frame rate");
+   {
+      shell_section("Frame rate");
 
       double game_rate = stats.game.rate();
       double overlay_rate = stats.overlay.rate();
@@ -3041,15 +2956,15 @@ void frame_rate_card()
       float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
       std::string game_detail = over_game ? frame_time(game_rate) : std::string("Shown over the game");
 
-      shell_stat_tile("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
+      shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
                       stats.game.history(), scale, width);
       ImGui::SameLine(0.0f, style.ItemSpacing.x);
-      shell_stat_tile("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
+      shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
                       scale, width);
 
       ImGui::Spacing();
 
-      shell_switch_row("##fps_counter", "Show average FPS over the game", "Both rates, averaged over the last second, in a corner",
+      shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
                        &prefs.fps_counter);
 
       static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
@@ -3068,8 +2983,6 @@ void frame_rate_card()
          + refresh_text(stats.refresh) + ".";
       draw_notice_text(note.c_str(), false);
    }
-
-   shell_card_end();
 }
 
 void overlay_limit_card()
@@ -3079,10 +2992,10 @@ void overlay_limit_card()
    ImGuiStyle &style = ImGui::GetStyle();
    double refresh = menu.frame_stats.refresh;
 
-   if (shell_card_begin("##overlay_limit", ImVec2(-FLT_MIN, 0.0f))) {
-      ImGui::TextUnformatted("Overlay frame rate");
+   {
+      shell_section("Overlay frame rate");
 
-      static const char *const kLimits[] = {"Display", "Match Roblox", "Custom"};
+      static const char *const kLimits[] = {"Display", "Roblox", "Custom"};
       int limit = static_cast<int>(prefs.frame_limit);
       std::string hint;
 
@@ -3112,8 +3025,6 @@ void overlay_limit_card()
          draw_notice_text("The limit applies while the overlay runs over the game.", false);
       }
    }
-
-   shell_card_end();
 }
 
 std::string process_shares(double game, double overlay, bool over_game, std::string (*format)(double))
@@ -3125,9 +3036,8 @@ std::string process_shares(double game, double overlay, bool over_game, std::str
 
 void system_card(const SystemSnapshot &system, bool over_game)
 {
-   if (shell_card_begin("##system", ImVec2(-FLT_MIN, 0.0f))) {
-      ImGui::TextUnformatted("System");
-      ImGui::Spacing();
+   {
+      shell_section("System");
 
       float cpu = system.cpu_percent < 0.0 ? -1.0f : static_cast<float>(system.cpu_percent / 100.0);
       shell_meter_row("CPU", system.cpu_name, percent_text(system.cpu_percent), cpu,
@@ -3153,8 +3063,6 @@ void system_card(const SystemSnapshot &system, bool over_game)
       ImGui::Spacing();
       draw_notice_text(system.sampled ? "Updated every second while this page is open." : "Reading the system...", false);
    }
-
-   shell_card_end();
 }
 
 void draw_performance()
@@ -3168,7 +3076,9 @@ void draw_performance()
 
    frame_rate_card();
    ImGui::Spacing();
+   ImGui::Spacing();
    overlay_limit_card();
+   ImGui::Spacing();
    ImGui::Spacing();
    system_card(system_stats(), over_game);
 }
@@ -3197,9 +3107,8 @@ void draw_about()
 {
    MenuState &menu = state();
 
-   if (shell_card_begin("##about", ImVec2(-FLT_MIN, 0.0f))) {
+   {
       ImGui::PushTextWrapPos();
-      ImGui::TextUnformatted("PrismShade for Windows");
       ImGui::TextDisabled("Build %s. ReShade add-on API %u.", kBuild, static_cast<unsigned>(RESHADE_API_VERSION));
       ImGui::Spacing();
       ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects ReShade has loaded. "
@@ -3218,8 +3127,6 @@ void draw_about()
       ImGui::TextDisabled("Window settings: %s", menu.prefs_file.u8string().c_str());
       ImGui::PopTextWrapPos();
    }
-
-   shell_card_end();
 }
 
 EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
@@ -3255,132 +3162,162 @@ void show_simple_view(effect_runtime *runtime)
    }
 }
 
-void draw_rail(effect_runtime *runtime, const FrameData &frame, float rail_width, bool compact)
+constexpr const char *kPageLabels[] = {"Effects", "Performance", "Settings", "About"};
+constexpr const char *kPageTitles[] = {"Effects", "Performance", "Settings", "About"};
+constexpr Page kPages[] = {Page::home, Page::performance, Page::settings, Page::about};
+
+int page_index(Page page)
 {
-   MenuState &menu = state();
-   ImGuiStyle &style = ImGui::GetStyle();
-   float font = ImGui::GetFontSize();
-   ShellSurface surface = shell_current_surface();
-
-   ImVec2 origin = ImGui::GetWindowPos();
-   ImVec2 size = ImGui::GetWindowSize();
-   ImDrawList *draw = ImGui::GetWindowDrawList();
-
-   draw->AddRectFilled(origin, ImVec2(origin.x + rail_width, origin.y + size.y), ImGui::GetColorU32(surface.sidebar));
-   draw->AddLine(ImVec2(origin.x + rail_width - 0.5f, origin.y), ImVec2(origin.x + rail_width - 0.5f, origin.y + size.y),
-                 ImGui::GetColorU32(surface.border));
-
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(font * 0.6f, font * 0.8f));
-   bool open = ImGui::BeginChild("##rail", ImVec2(rail_width, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding,
-                                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-   ImGui::PopStyleVar();
-
-   if (open) {
-      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemSpacing.x, font * 0.25f));
-
-      // The logo closes the window: over the game in button mode it is the
-      // way out, as the button over the game is the way in.
-      if (shell_brand(compact)) {
-         menu.simple_open = false;
+   for (int index = 0; index < IM_ARRAYSIZE(kPages); index++) {
+      if (kPages[index] == page) {
+         return index;
       }
-
-      ImGui::Dummy(ImVec2(0.0f, font * 0.8f));
-
-      struct NavEntry {
-         Page page;
-         const char *id;
-         const char *label;
-         ShellIcon icon;
-      };
-
-      static const NavEntry kNav[] = {
-         {Page::home, "##nav_home", "Home", ShellIcon::home},
-         {Page::performance, "##nav_performance", "Performance", ShellIcon::performance},
-         {Page::settings, "##nav_settings", "Settings", ShellIcon::settings},
-         {Page::about, "##nav_about", "About", ShellIcon::about},
-      };
-
-      for (const NavEntry &entry : kNav) {
-         bool selected = menu.page == entry.page;
-
-         if (shell_nav_button(entry.id, entry.label, entry.icon, selected, compact)) {
-            menu.page = entry.page;
-         }
-
-         if (compact) {
-            ImGui::SetItemTooltip("%s", entry.label);
-         }
-      }
-
-      float chip_height = font * (compact ? 2.3f : 3.0f);
-      float foot_height = chip_height + ImGui::GetFrameHeight() + style.ItemSpacing.y * 2.0f;
-      float gap = ImGui::GetContentRegionAvail().y - foot_height;
-
-      if (gap > 0.0f) {
-         ImGui::Dummy(ImVec2(0.0f, gap));
-      }
-
-      shell_status_chip(frame_status(runtime, frame), compact);
-
-      if (ImGui::Button(compact ? "Adv." : "Advanced view", ImVec2(-FLT_MIN, 0.0f))) {
-         show_advanced_view(runtime);
-      }
-
-      ImGui::SetItemTooltip("Show ReShade's full interface: every effect, the render order, preprocessor definitions, "
-                            "and its Add-ons, Settings, Statistics and Log pages.");
-
-      ImGui::PopStyleVar();
    }
 
-   ImGui::EndChild();
+   return 0;
 }
 
-void draw_page_header(Page page)
+// What the host reports about depth, in a few words; the full notice is the
+// status tooltip.
+std::string depth_caption()
 {
-   if (page == Page::home) {
-      shell_header("Home", "Your effect chain: switch effects on and change their settings.");
-   } else if (page == Page::performance) {
-      shell_header("Performance", "Frame rates, system load and how often the overlay draws.");
-   } else if (page == Page::settings) {
-      shell_header("Settings", "How this window looks and behaves.");
+   DepthSource depth = state().depth;
+
+   if (depth == DepthSource::validated) {
+      return "Scene depth available";
+   }
+
+   if (depth == DepthSource::preview) {
+      return "Test-pattern depth";
+   }
+
+   if (depth == DepthSource::candidate) {
+      return "Unvalidated depth";
+   }
+
+   return "No scene depth";
+}
+
+// The status and the way to ReShade's own window, at the foot of the pane or
+// under the content in a narrow window.
+void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
+{
+   EngineStatus status = frame_status(runtime, frame);
+   std::string notice = depth_notice(state().depth);
+
+   status.tooltip = status.tooltip.empty() ? notice : status.tooltip + "\n" + notice;
+   shell_status(status, depth_caption());
+
+   if (shell_link_button("Advanced")) {
+      show_advanced_view(runtime);
+   }
+
+   ImGui::SetItemTooltip("ReShade's full editor");
+}
+
+void draw_page(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+
+   shell_page_title(kPageTitles[page_index(menu.page)]);
+
+   if (menu.page == Page::home) {
+      draw_home(runtime, frame);
+   } else if (menu.page == Page::performance) {
+      draw_performance();
+   } else if (menu.page == Page::settings) {
+      draw_settings(runtime);
    } else {
-      shell_header("About", "Version, credits and licenses.");
+      draw_about();
    }
 }
 
-void draw_content(effect_runtime *runtime, const FrameData &frame)
+// The wide layout: the pane at the left, the page beside it.
+void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
    float font = ImGui::GetFontSize();
+   float padding = font * kContentPaddingFonts;
 
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(font * 1.0f, font * 0.9f));
-   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding,
-                                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+   shell_pane_begin();
+
+   for (int index = 0; index < IM_ARRAYSIZE(kPages); index++) {
+      if (shell_nav_item(kPageLabels[index], menu.page == kPages[index])) {
+         menu.page = kPages[index];
+      }
+   }
+
+   float foot = font * 2.4f + font * 1.6f + font * 0.8f;
+   float gap = ImGui::GetContentRegionAvail().y - foot;
+
+   if (gap > 0.0f) {
+      ImGui::Dummy(ImVec2(0.0f, gap));
+   }
+
+   ImGui::Indent(font * 1.2f);
+   draw_status_foot(runtime, frame);
+   ImGui::Unindent(font * 1.2f);
+   shell_pane_end();
+   ImGui::SameLine(0.0f, 0.0f);
+
+   bool page_scrolls_itself = menu.page == Page::home;
+   ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+                                                     : ImGuiWindowFlags_None;
+
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding * 0.5f));
+   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
    ImGui::PopStyleVar();
 
    if (open) {
-      draw_page_header(menu.page);
-
-      bool page_scrolls_itself = menu.page == Page::home;
-      ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
-                                                        : ImGuiWindowFlags_None;
-
-      if (ImGui::BeginChild("##page", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None, page_flags)) {
-         if (menu.page == Page::home) {
-            draw_home(runtime, frame);
-         } else if (menu.page == Page::performance) {
-            draw_performance();
-         } else if (menu.page == Page::settings) {
-            draw_settings(runtime);
-         } else {
-            draw_about();
-         }
-      }
-
-      ImGui::EndChild();
+      draw_page(runtime, frame);
    }
 
    ImGui::EndChild();
+}
+
+// The narrow layout: a pivot of the pages across the top, the status under
+// the page.
+void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   float font = ImGui::GetFontSize();
+   float padding = font * 1.0f;
+   int pressed = shell_pivot(kPageLabels, IM_ARRAYSIZE(kPages), page_index(menu.page));
+
+   if (pressed >= 0) {
+      menu.page = kPages[pressed];
+   }
+
+   bool page_scrolls_itself = menu.page == Page::home;
+   ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+                                                     : ImGuiWindowFlags_None;
+   float foot = font * 2.4f;
+
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding * 0.5f));
+   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, -foot), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
+   ImGui::PopStyleVar();
+
+   if (open) {
+      draw_page(runtime, frame);
+   }
+
+   ImGui::EndChild();
+
+   ImVec2 origin = ImGui::GetCursorScreenPos();
+   float width = ImGui::GetWindowWidth();
+   EngineStatus status = frame_status(runtime, frame);
+   std::string notice = depth_notice(state().depth);
+
+   status.tooltip = status.tooltip.empty() ? notice : status.tooltip + "\n" + notice;
+   ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + font * 0.2f));
+   shell_status(status, "");
+   ImGui::SetCursorScreenPos(ImVec2(origin.x + width - padding - ImGui::CalcTextSize("Advanced").x - font * 0.4f, origin.y + font * 0.1f));
+
+   if (shell_link_button("Advanced")) {
+      show_advanced_view(runtime);
+   }
+
+   ImGui::SetItemTooltip("ReShade's full editor");
 }
 
 FrameData read_frame(effect_runtime *runtime)
@@ -3405,8 +3342,7 @@ FrameData read_frame(effect_runtime *runtime)
    return frame;
 }
 
-// The window stays pinned to the left edge at full height; only its right
-// edge moves, as ReShade's own dock does.
+// The floating window keeps its own geometry, independent of ReShade docking.
 void draw_simple_window(effect_runtime *runtime)
 {
    MenuState &menu = state();
@@ -3415,47 +3351,58 @@ void draw_simple_window(effect_runtime *runtime)
    // Escape that ends a capture this frame must not also close the window.
    bool was_capturing = menu.keybinds.capturing >= 0;
    float font = ImGui::GetFontSize();
-   float default_width = std::max(display.x * kWindowShare, font * kWindowMinimumFonts);
+   float default_width = std::min(font * 44.0f, std::max(display.x * kWindowShare, font * kWindowMinimumFonts));
    float width = prefs.width > 0.0f ? prefs.width : default_width;
+   float height = prefs.height > 0.0f ? prefs.height : std::min(display.y * 0.72f, font * 34.0f);
+   MenuBounds bounds = fit_menu_window(display.x, display.y, width, height, prefs.window_x, prefs.window_y);
 
-   ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f), ImGuiCond_Always, ImVec2(0.0f, 0.0f));
-   ImGui::SetNextWindowSize(ImVec2(width, display.y), ImGuiCond_Appearing);
-   ImGui::SetNextWindowSizeConstraints(ImVec2(kWindowMinimumWidth, display.y), ImVec2(display.x, display.y));
+   ImGui::SetNextWindowPos(ImVec2(bounds.x, bounds.y), ImGuiCond_Always);
+   if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+      ImGui::SetNextWindowSize(ImVec2(bounds.width, bounds.height), ImGuiCond_Always);
+   } else {
+      ImGui::SetNextWindowSize(ImVec2(bounds.width, bounds.height), ImGuiCond_Appearing);
+   }
+   ImGui::SetNextWindowSizeConstraints(ImVec2(std::min(kWindowMinimumWidth, display.x), std::min(280.0f, display.y)),
+                                      display);
 
    ImGuiWindowFlags window_flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse
       | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoSavedSettings
       | ImGuiWindowFlags_NoDocking;
 
-   ImVec4 hidden = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-
-   // The rail and content children bring their own padding; popups opened
-   // inside keep the style's, so the push ends right after Begin.
    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-   ImGui::PushStyleColor(ImGuiCol_ResizeGrip, hidden);
-   ImGui::PushStyleColor(ImGuiCol_ResizeGripHovered, hidden);
-   ImGui::PushStyleColor(ImGuiCol_ResizeGripActive, hidden);
-
    bool open = ImGui::Begin("PrismShade###prismshade_simple", nullptr, window_flags);
-
-   ImGui::PopStyleColor(3);
    ImGui::PopStyleVar();
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
-      bool resized = drawn_width != width && !ImGui::IsMouseDown(ImGuiMouseButton_Left);
       menu.window_width = drawn_width;
+      prefs.width = drawn_width;
+      prefs.height = ImGui::GetWindowHeight();
+      prefs.window_x = bounds.x;
+      prefs.window_y = bounds.y;
 
-      if (resized) {
-         prefs.width = drawn_width;
+      shell_window_shadow(ImGui::GetWindowPos(), ImGui::GetWindowSize());
+      ShellBarAction action = shell_title_bar("PrismShade");
+
+      if (action.close) {
+         menu.simple_open = false;
+      }
+
+      if (action.dragging) {
+         ImVec2 delta = ImGui::GetIO().MouseDelta;
+         MenuBounds moved = fit_menu_window(display.x, display.y, prefs.width, prefs.height,
+                                             prefs.window_x + delta.x, prefs.window_y + delta.y);
+         prefs.window_x = moved.x;
+         prefs.window_y = moved.y;
       }
 
       FrameData frame = read_frame(runtime);
-      bool compact = drawn_width < shell_compact_below();
-      float rail_width = shell_rail_width(drawn_width);
 
-      draw_rail(runtime, frame, rail_width, compact);
-      ImGui::SameLine(0.0f, 0.0f);
-      draw_content(runtime, frame);
+      if (shell_wide(drawn_width)) {
+         draw_with_pane(runtime, frame);
+      } else {
+         draw_with_pivot(runtime, frame);
+      }
    }
 
    ImGui::End();
@@ -3480,6 +3427,40 @@ void save_prefs_if_changed()
 
 }
 
+void initialize_runtime(effect_runtime *runtime)
+{
+   if (grain_textures.find(runtime) != grain_textures.end()) return;
+   auto *device = runtime->get_device();
+   if (device->get_api() != reshade::api::device_api::d3d11) return;
+   auto pixels = make_menu_grain();
+   reshade::api::resource_desc descriptor(kMenuGrainSize, kMenuGrainSize, 1, 1,
+      reshade::api::format::r8g8b8a8_unorm, 1, reshade::api::memory_heap::default_, reshade::api::resource_usage::shader_resource);
+   reshade::api::subresource_data initial{pixels.data(), kMenuGrainSize * 4, kMenuGrainSize * kMenuGrainSize * 4};
+   MenuGrainTexture grain;
+   grain.device = device;
+   bool created = device->create_resource(descriptor, &initial, reshade::api::resource_usage::shader_resource, &grain.texture);
+   if (created) {
+      created = device->create_resource_view(grain.texture, reshade::api::resource_usage::shader_resource,
+         reshade::api::resource_view_desc(reshade::api::format::r8g8b8a8_unorm), &grain.view);
+   }
+   if (!created) {
+      release_grain(grain);
+      reshade::log::message(reshade::log::level::warning, "Menu grain unavailable; drawing without texture grain.");
+      return;
+   }
+   grain_textures.emplace(runtime, grain);
+}
+
+void destroy_runtime(effect_runtime *runtime)
+{
+   auto found = grain_textures.find(runtime);
+   if (found != grain_textures.end()) {
+      release_grain(found->second);
+      grain_textures.erase(found);
+   }
+   shell_set_grain_texture(0);
+}
+
 void initialize(const fs::path &addon_directory)
 {
    MenuState &menu = state();
@@ -3489,10 +3470,23 @@ void initialize(const fs::path &addon_directory)
    menu.prefs_file = addon_directory / kPrefsFileName;
    load_prefs(menu.prefs_file, menu.prefs);
    menu.written_prefs = menu.prefs;
+   bool pink_default = menu.prefs.accent[0] == 238.0f / 255.0f
+      && menu.prefs.accent[1] == 174.0f / 255.0f && menu.prefs.accent[2] == 201.0f / 255.0f;
+   bool soft_blue_default = menu.prefs.accent[0] == 143.0f / 255.0f
+      && menu.prefs.accent[1] == 190.0f / 255.0f && menu.prefs.accent[2] == 245.0f / 255.0f;
+   bool previous_default = pink_default || soft_blue_default;
+
+   if (previous_default) {
+      Prefs defaults;
+      std::copy(std::begin(defaults.accent), std::end(defaults.accent), std::begin(menu.prefs.accent));
+   }
 }
 
 void shutdown()
 {
+   for (auto &entry : grain_textures) release_grain(entry.second);
+   grain_textures.clear();
+   shell_set_grain_texture(0);
    MenuState &menu = state();
 
    if (!same_prefs(menu.prefs, menu.written_prefs)) {
@@ -3521,6 +3515,8 @@ void shutdown()
 
 void draw_overlay(effect_runtime *runtime)
 {
+   auto grain = grain_textures.find(runtime);
+   shell_set_grain_texture(grain == grain_textures.end() ? 0 : grain->second.view.handle);
    MenuState &menu = state();
    Keybinds &keys = menu.keybinds;
    bool card_hidden = keys.capturing >= 0 && ImGui::GetFrameCount() - keys.drawn_frame > 1;
@@ -3533,6 +3529,11 @@ void draw_overlay(effect_runtime *runtime)
    update_input_chord();
    update_frame_pacing();
    track_frames(runtime);
+   if (keys.game_window != nullptr && keys.input_message != 0) {
+      LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
+      bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
+      if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
+   }
    run_changed_shortcuts(runtime);
    couple_view_and_input(runtime);
 

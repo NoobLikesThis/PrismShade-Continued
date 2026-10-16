@@ -3,9 +3,8 @@
 #include "MSMenuImGui.h"
 #include "MSMenuPrefs.h"
 
-// The colors of the simple view: ReShade's default style with PrismShade's
-// accent on every highlight, as the macOS overlay's theme builds it, pushed
-// over whatever style ReShade's own pages use for the span of the window.
+// Fluent's light and dark styles for the simple window, scoped so the advanced
+// ReShade window keeps its own style.
 namespace prismshade::menu {
 
 // Color roles used outside the ImGui style itself: status lights, warnings
@@ -19,15 +18,15 @@ struct Palette {
    ImVec4 danger;
 };
 
-// The accent the preferences choose: theirs while enabled, ReShade's blue
+// The accent the preferences choose: theirs while enabled, Windows' blue
 // otherwise.
 ImVec4 accent_color(const Prefs &prefs);
 
-// Fills `colors` (ImGuiCol_COUNT entries) with ReShade's default style, the
-// accent replacing the hue of every highlight while keeping its opacity.
+// Fills `colors` (ImGuiCol_COUNT entries) with Fluent's controls for the selected tone, the
+// accent on marks, grabs, selections and links.
 void theme_colors(const Prefs &prefs, ImVec4 *colors);
 
-// The palette of the scope alive now; ReShade's defaults when there is none.
+// The palette of the scope alive now; Fluent's defaults when there is none.
 const Palette &palette();
 
 // Pushes the theme's colors and the layout values the window is built from,
