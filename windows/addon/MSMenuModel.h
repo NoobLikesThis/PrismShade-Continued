@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../platform/MSOverlayDepth.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -20,8 +22,7 @@ namespace prismshade::menu {
 struct TechniqueEntry {
    std::uint64_t id = 0;
    bool enabled = false;
-   // False for techniques people cannot switch: hidden ones, and ones that
-   // turn themselves on for a time.
+   // False for hidden helper techniques controlled by their effect.
    bool listable = true;
 };
 
@@ -57,6 +58,12 @@ std::vector<std::uint64_t> move_in_order(const std::vector<std::uint64_t> &order
 // The listed technique `offset` places from `id`, negative being up the
 // list, or zero when there is none.
 std::uint64_t listed_neighbor(const std::vector<std::uint64_t> &listed, std::uint64_t id, int offset);
+
+// Every loaded technique for the All view: the listed ones first, in list
+// order, then the rest in render order. Hidden helpers stay in, so the view
+// can show them dimmed.
+std::vector<std::uint64_t> all_effects_order(const std::vector<std::uint64_t> &listed,
+                                             const std::vector<TechniqueEntry> &techniques);
 
 // What the page knows when its effect list has nothing to show.
 struct EmptyState {
@@ -436,20 +443,13 @@ struct EngineStatus {
 
 EngineStatus engine_status(const EngineSummary &summary);
 
-// What the overlay process tells the add-on about the scene depth, through
-// the PRISMSHADE_DEPTH variable it sets before ReShade starts. "none" is the
-// window capture path, where depth exists only inside the game's process;
-// anything else, including no variable at all, leaves it unknown and the
-// menu says nothing.
-enum class DepthSource {
-   unknown,
-   none,
-};
+// Live host status, shared with the renderer. The environment value is only
+// a fallback for hosts without the live query.
+using DepthSource = prismshade::windows::OverlayDepthStatus;
 
 DepthSource depth_source(const char *value);
 
-// The one line Home shows when there is no depth. Empty when there is, or
-// when the overlay said nothing.
+// The status Home shows without inferring which third-party effects use depth.
 std::string depth_notice(DepthSource source);
 
 }

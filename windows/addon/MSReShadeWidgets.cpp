@@ -4,6 +4,7 @@
 // See third_party/reshade-api/LICENSE.md.
 
 #include "MSReShadeWidgets.h"
+#include "MSMenuTheme.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "MSMenuIcons.h"
+#include "MSMenuTheme.h"
 
 namespace prismshade::menu {
 
@@ -35,7 +37,9 @@ void label_after_widget(const char *label)
 
    if (has_visible_label) {
       ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
+      ImGui::PushTextWrapPos(0.0f);
       ImGui::TextUnformatted(label, end);
+      ImGui::PopTextWrapPos();
    }
 }
 
@@ -68,14 +72,14 @@ bool step_through_items(int count, int *value, float button_size, float button_s
    ImGui::BeginDisabled(count == 0);
    ImGui::SameLine(0.0f, button_spacing);
 
-   if (ImGui::Button("<", ImVec2(button_size, 0.0f))) {
+   if (material_button("<", ImVec2(button_size, 0.0f))) {
       *value = *value <= 0 ? count - 1 : *value - 1;
       changed = true;
    }
 
    ImGui::SameLine(0.0f, button_spacing);
 
-   if (ImGui::Button(">", ImVec2(button_size, 0.0f))) {
+   if (material_button(">", ImVec2(button_size, 0.0f))) {
       *value = *value >= count - 1 ? 0 : *value + 1;
       changed = true;
    }
@@ -151,9 +155,14 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
    float item_width_with_buttons = item_width - static_cast<float>(components) * 2.0f * (button_spacing + button_size);
 
    bool with_buttons = item_width_with_buttons > 50.0f * static_cast<float>(components) && !ImGui::GetIO().KeyShift;
+   bool shared_buttons = !with_buttons && item_width > 50.0f + 2.0f * (button_spacing + button_size);
    bool ignore_limits = ImGui::GetIO().KeyCtrl;
 
-   float row_width = with_buttons ? item_width_with_buttons : item_width - 2.0f * (button_spacing + button_size);
+   float row_width = with_buttons ? item_width_with_buttons : item_width;
+
+   if (shared_buttons) {
+      row_width -= 2.0f * (button_spacing + button_size);
+   }
    float component_width = std::max(1.0f, (row_width - button_spacing * static_cast<float>(components - 1))
                                              / static_cast<float>(components));
 
@@ -181,7 +190,32 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
          changed |= ImGui::DragScalar("##value", data_type, value + component, static_cast<float>(step), &minimum,
                                       &maximum, format);
       } else {
+         // Keep ImGui's input, navigation and Ctrl-click editing, but place
+         // the position marker in the lower padding, clear of the number.
+         ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          changed |= ImGui::SliderScalar("##value", data_type, value + component, &minimum, &maximum, format);
+         ImGui::PopStyleColor(2);
+
+         bool editing_text = ImGui::IsItemActive() && ImGui::GetIO().KeyCtrl;
+         double range = static_cast<double>(maximum) - static_cast<double>(minimum);
+
+         if (!editing_text && range > 0.0) {
+            ImVec2 start = ImGui::GetItemRectMin();
+            ImVec2 end = ImGui::GetItemRectMax();
+            float inset = std::max(6.0f, ImGui::GetStyle().FrameRounding);
+            float progress = static_cast<float>(std::clamp((static_cast<double>(value[component]) - static_cast<double>(minimum)) / range, 0.0, 1.0));
+            float left = start.x + inset;
+            float right = std::max(left, end.x - inset);
+            float marker = left + (right - left) * progress;
+            float y = end.y - 4.0f;
+            ImDrawList *draw = ImGui::GetWindowDrawList();
+            ImVec4 rail = palette().text;
+            rail.w = 0.12f;
+            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(right, y + 1.0f), ImGui::GetColorU32(rail), 1.0f);
+            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(marker, y + 1.0f), ImGui::GetColorU32(palette().accent), 1.0f);
+            draw->AddCircleFilled(ImVec2(marker, y), 2.5f, ImGui::GetColorU32(palette().accent));
+         }
       }
 
       if (with_buttons) {
@@ -190,7 +224,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
          bool can_step_down = ignore_limits || value[component] > minimum;
 
-         if (ImGui::Button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
+         if (material_button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
             step_down(component);
             changed = true;
          }
@@ -199,7 +233,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
          bool can_step_up = ignore_limits || value[component] < maximum;
 
-         if (ImGui::Button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
+         if (material_button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
             step_up(component);
             changed = true;
          }
@@ -210,13 +244,13 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
       ImGui::PopID();
    }
 
-   if (!with_buttons) {
+   if (shared_buttons) {
       ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
       ImGui::SameLine(0.0f, button_spacing);
 
       bool can_step_down = ignore_limits || value[0] > minimum;
 
-      if (ImGui::Button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
+      if (material_button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
          for (int component = 0; component < components; component++) {
             step_down(component);
          }
@@ -228,7 +262,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
       bool can_step_up = ignore_limits || value[0] < maximum;
 
-      if (ImGui::Button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
+      if (material_button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
          for (int component = 0; component < components; component++) {
             step_up(component);
          }
@@ -290,7 +324,7 @@ bool search_input_box(char *filter, int filter_size, float width)
    if (show_clear_button) {
       ImGui::SameLine();
 
-      if (ImGui::Button(MS_ICON_CANCEL "##clear_filter", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
+      if (material_button(MS_ICON_CANCEL "##clear_filter", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
          filter[0] = '\0';
          changed = true;
       }
@@ -301,7 +335,7 @@ bool search_input_box(char *filter, int filter_size, float width)
 
 bool popup_button(const char *label, float width)
 {
-   if (ImGui::Button(label, ImVec2(width, 0.0f))) {
+   if (material_button(label, ImVec2(width, 0.0f))) {
       ImGui::OpenPopup(label);
    }
 
@@ -323,14 +357,14 @@ bool confirm_button(const char *label, float width, const char *message)
    // at some scales, and an auto-sizing popup then grows a pixel every frame.
    float button_width = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
-   if (ImGui::Button(MS_ICON_OK " Yes", ImVec2(button_width, 0.0f))) {
+   if (material_button(MS_ICON_OK " Yes", ImVec2(button_width, 0.0f))) {
       ImGui::CloseCurrentPopup();
       confirmed = true;
    }
 
    ImGui::SameLine();
 
-   if (ImGui::Button(MS_ICON_CANCEL " No", ImVec2(button_width, 0.0f))) {
+   if (material_button(MS_ICON_CANCEL " No", ImVec2(button_width, 0.0f))) {
       ImGui::CloseCurrentPopup();
    }
 

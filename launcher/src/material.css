@@ -1,0 +1,75 @@
+/* Material 3 roles from the shared MSMaterialColor implementation. */
+@font-face { font-family: Jua; src: url("./assets/fonts/Jua-Latin.ttf") format("truetype"); font-display: swap; }
+:root[data-accent="blue"] { --ink: #050912; --ink-2: #0a1020; --panel: rgb(12 19 38 / 62%); --panel-solid: #0c1326; --accent: #65a9ff; --accent-hover: #8bbfff; --accent-ink: #04122a; --accent-soft: rgb(79 157 255 / 16%); }
+:root[data-accent="violet"] { --ink: #080616; --ink-2: #100c29; --panel: rgb(22 15 48 / 62%); --panel-solid: #160f30; --accent: #ae95ff; --accent-hover: #c0adff; --accent-ink: #130a30; --accent-soft: rgb(155 132 255 / 16%); }
+:root[data-accent="teal"] { --ink: #031014; --ink-2: #071c23; --panel: rgb(8 30 36 / 62%); --panel-solid: #081e24; --accent: #49dcc8; --accent-hover: #76e8d9; --accent-ink: #03211c; --accent-soft: rgb(47 201 179 / 16%); }
+:root[data-accent="rose"] { --ink: #11060e; --ink-2: #230d1b; --panel: rgb(40 15 31 / 62%); --panel-solid: #280f1f; --accent: #f58bb2; --accent-hover: #ffb0cc; --accent-ink: #2d0716; --accent-soft: rgb(240 104 154 / 16%); }
+:root[data-accent="amber"] { --ink: #100b04; --ink-2: #21170a; --panel: rgb(39 26 11 / 62%); --panel-solid: #271a0b; --accent: #ffbc64; --accent-hover: #ffd294; --accent-ink: #2b1800; --accent-soft: rgb(240 169 61 / 16%); }
+
+:root { --sidebar: 228px; --radius: 20px; --square: 12px; }
+body { font-family: "Geist Variable", sans-serif; }
+.backdrop { display: block; opacity: 1; }
+.backdrop__veil, .backdrop[data-drawn="true"] .backdrop__veil { background: linear-gradient(180deg, rgb(5 9 18 / 12%), rgb(5 9 18 / 42%)); }
+.backdrop::after { opacity: 0.13; }
+.shell { background: transparent; }
+.sidebar { padding: 90px 16px 16px; border-right: 1px solid color-mix(in srgb, var(--accent) 15%, transparent); background: color-mix(in srgb, var(--ink-2) 68%, transparent); backdrop-filter: blur(28px) saturate(125%); }
+.brand { top: 26px; left: 24px; gap: 12px; }
+.brand__text { display: flex; }
+.brand__name { font: 22px/1.15 Jua, sans-serif; }
+.brand__product { font: 11px/1.5 "Geist Variable", sans-serif; letter-spacing: 0.08em; color: var(--text-dim); }
+.sidebar__list { display: flex; flex-direction: column; gap: 8px; }
+.row--nav { height: 48px; display: flex; flex-direction: row; align-items: center; justify-content: flex-start; gap: 14px; padding: 0 18px; text-align: left; border-radius: 16px; }
+.row--nav > svg { width: 21px; height: 21px; }
+.row__name { font-size: 14px; font-weight: 550; }
+.row--nav .row__active { inset: 0; border-radius: 16px; background: color-mix(in srgb, var(--accent-soft) 65%, transparent); box-shadow: inset 3px 0 0 var(--accent); }
+.session-chip { padding: 14px 16px; margin: 0; gap: 10px; flex-direction: row; border: 1px solid color-mix(in srgb, var(--accent) 14%, transparent); background: color-mix(in srgb, var(--raise) 55%, transparent); text-align: left; border-radius: 16px; }
+.session-chip__mark { border-radius: 50%; transform: none; }
+.session-chip__text { font: 11px/1.4 "Geist Variable", sans-serif; letter-spacing: 0; text-transform: none; display: block; }
+.session-chip__text svg { display: inline-block; vertical-align: middle; margin-right: 4px; }
+.main { margin: 14px 14px 14px 0; border: 1px solid color-mix(in srgb, var(--accent) 10%, transparent); border-radius: 24px; background: color-mix(in srgb, var(--ink-2) 42%, transparent); backdrop-filter: blur(10px); }
+.home, .prefs { padding: 52px 36px 36px; }
+.page-head { display: block; margin-bottom: 28px; }
+.page-title { margin: 0 0 6px; font: 600 30px/1.25 "Geist Variable", sans-serif; letter-spacing: -0.025em; }
+.page-meta { font: 14px/1.5 "Geist Variable", sans-serif; color: var(--text-dim); }
+.stage { height: 284px; border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent); border-radius: 22px; background: color-mix(in srgb, var(--panel-solid) 60%, #071731); box-shadow: 0 14px 40px rgb(0 0 0 / 12%); }
+.stage__field { left: 35%; width: 65%; opacity: 1; }
+.stage__shade { background: linear-gradient(90deg, color-mix(in srgb, var(--panel-solid) 60%, #071731) 30%, transparent 100%); }
+.stage__content { padding: 28px 32px; justify-content: center; gap: 22px; }
+.stage__copy { max-width: 440px; }
+.stage__kicker { font: 500 13px/1.4 "Geist Variable", sans-serif; text-transform: none; letter-spacing: 0; color: var(--accent); }
+.stage__dot { border-radius: 50%; transform: none; }
+.stage__title { font: 30px/1.2 Jua, sans-serif; letter-spacing: 0; }
+.stage__text { color: var(--text-dim); font-size: 14px; line-height: 1.6; max-width: 390px; }
+.play, .button, .pill { border-radius: 999px; min-height: 40px; box-shadow: none; }
+.play { min-height: 48px; padding: 0 24px; }
+.button { padding: 10px 20px; }
+.button--ghost { background: transparent; }
+.label, .prefs__heading, .stage__kicker { text-transform: none; letter-spacing: 0; font-family: "Geist Variable", sans-serif; }
+.prefs__heading { font-size: 16px; color: var(--text); }
+.label::after { display: none; }
+.prefs__card, .notice, .banner, .kit, .setup { border-radius: 16px; background: color-mix(in srgb, var(--panel-solid) 65%, transparent); border: 1px solid var(--line); box-shadow: none; }
+.search, input, select { border-radius: 12px; }
+.home-shortcuts { display: grid; grid-template-columns: 1.1fr 1fr; gap: 16px; margin: 20px 0 24px; }
+.home-shortcut { display: flex; gap: 16px; align-items: center; padding: 24px; border-radius: 20px; background: color-mix(in srgb, var(--panel-solid) 72%, transparent); color: var(--text); border: 1px solid color-mix(in srgb, var(--accent) 12%, transparent); text-align: left; font: inherit; }
+button.home-shortcut:hover { background: var(--raise); }
+.home-shortcut > span:nth-child(2), .home-shortcut > span:last-child { display: grid; gap: 7px; }
+.home-shortcut strong { font: 600 17px/1.3 "Geist Variable", sans-serif; }
+.home-shortcut span span { color: var(--text-dim); font-size: 13px; line-height: 1.55; }
+.home-shortcut__icon { display: grid; place-items: center; color: var(--accent); width: 44px; height: 44px; flex: none; border-radius: 14px; background: var(--accent-soft); }
+.home-shortcut > svg { flex: none; color: var(--accent); }
+.home-shortcut kbd { flex: none; border: 1px solid var(--line); border-radius: 12px; padding: 12px 10px; font: 14px "Geist Variable", sans-serif; color: var(--accent); }
+.home-details { margin: 0 0 20px; border-radius: 16px; }
+.home-details summary { padding: 14px 0; cursor: pointer; font-size: 14px; color: var(--text-dim); }
+.home-details summary span { float: right; font-size: 12px; }
+.home-details[open] summary { color: var(--text); }
+.home .notice { font-size: 12px; line-height: 1.6; color: var(--text-dim); padding: 16px 20px; }
+.starter-effects { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px; }
+.starter-effects span { background: var(--accent-soft); color: var(--accent); border-radius: 999px; padding: 10px 16px; font-size: 13px; }
+@media (max-width: 1000px) { .home-shortcuts { grid-template-columns: 1fr; } .stage__field { opacity: 0.75; } .home, .prefs { padding: 48px 28px 28px; } }
+@media (prefers-reduced-motion: reduce) { .session-chip__mark { animation: none !important; } }
+
+.wizard { background: var(--ink-2); border: 0; border-radius: 28px; }
+.wizard__side { background: var(--panel-solid); border: 0; }
+.wizard__title, .wizard__name { font-family: Jua, sans-serif; font-weight: 400; letter-spacing: 0; }
+.wizard__text { color: var(--text-dim); line-height: 1.7; }
+.wizard__product, .steps { font-family: "Geist Variable", sans-serif; text-transform: none; letter-spacing: 0; }

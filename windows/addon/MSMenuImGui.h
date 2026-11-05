@@ -25,5 +25,4 @@
 #include <guiddef.h>
 #endif
 
-#include <imgui.h>
-#include <reshade.hpp>
+#include "MSImGui.h"

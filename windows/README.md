@@ -1,5 +1,9 @@
 # PrismShade Windows
 
+The current single-EXE delivery prepares its kit automatically and opens the launcher.
+See [single-EXE delivery](bootstrap/README.md) for packaging and native verification.
+The detailed notes below also cover raw dev kits.
+
 Status: working over Roblox since 2026-10-13. `overlay.exe` captures the Roblox window from
 outside its process, the installed ReShade runs effects on those frames, `PrismShade.addon`
 draws the menu over the game, and switching Effects off and on visibly changed the image in

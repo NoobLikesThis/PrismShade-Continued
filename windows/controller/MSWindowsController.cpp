@@ -100,6 +100,7 @@ struct Session {
    Handle reservation;
    Handle job;
    Handle overlay;
+   bool autoLaunchAttempted = false;
    bool attempted = false;
    bool started = false;
    DWORD failure = 0;
@@ -207,6 +208,26 @@ static bool begin(Session &session, bool control)
    std::printf("OVERLAY started pid=%lu target=%lu\n", process.dwProcessId, session.pid);
    std::fflush(stdout);
    return true;
+}
+
+// Start the ordinary renderer once for the selected live session. Its normal
+// controller handshake retains duplicate-renderer and process-identity checks.
+static void start_renderer(Session &session)
+{
+   session.autoLaunchAttempted = true;
+   const auto executable = directory / OverlayExecutable;
+   std::wstring command = L"\"" + executable.wstring() + L"\"";
+   STARTUPINFOW info{};
+   info.cb = sizeof(info);
+   PROCESS_INFORMATION process{};
+   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+      nullptr, directory.c_str(), &info, &process)) {
+      std::fprintf(stderr, "ERROR automatic overlay launch target=%lu code=%lu; open the overlay to retry\n", session.pid, GetLastError());
+      return;
+   }
+   session.overlay.reset(process.hProcess);
+   Handle thread(process.hThread);
+   std::printf("OVERLAY automatic start renderer=%lu target=%lu\n", process.dwProcessId, session.pid);
 }
 
 static BOOL CALLBACK close_window(HWND window, LPARAM pid)
@@ -428,9 +449,13 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
             else if (windowCapture) { std::fprintf(stderr, "STATUS Failed: window capture reservation target=%lu code=%lu\n", pid, error); finish(session); }
             else { std::fprintf(stderr, "STATUS Failed: runtime loading target=%lu loader-status=%lu; see loader output above\n", pid, error); finish(session); }
          }
+         bool automaticStart = false;
          {
             std::lock_guard<std::mutex> guard(controlLock);
             controlState.observe(target, visible, foreground == pid ? focusSequence : 0);
+            const auto selected = controlState.discover();
+            automaticStart = fixture == 0 && !session.autoLaunchAttempted && selected.target == target
+               && selected.stage == ControlStage::Ready && selected.renderer.pid == 0;
             for (const auto &entry : controlState.sessions()) {
                const auto &message = entry.message;
                if (message.target == target && message.renderer.pid != 0 && !matching_process(message.renderer)) {
@@ -446,6 +471,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
                }
             }
          }
+         if (automaticStart) start_renderer(session);
       }
       {
          std::lock_guard<std::mutex> guard(controlLock);

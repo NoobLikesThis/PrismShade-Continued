@@ -4,50 +4,45 @@
 #include <string>
 #include <vector>
 
-#include "MSMenuImGui.h"
+#include "MSImGui.h"
 #include "MSMenuModel.h"
 #include "MSMenuPrefs.h"
 
-// The simple view's sidebar shell, as the macOS overlay draws it: the rail,
-// status chip, header, cards and switches, drawn with ImGui's draw list and
-// plain widgets through ReShade's function table. They read the ImGui style
-// and the theme palette, so the accent and font size apply. The layout and
-// the pages are composed in MSMenu.cpp.
+// Material 3 rail, tonal surfaces and rounded controls, matching the shared
+// PrismShade overlay. All rendering uses the public ReShade ImGui table.
 namespace prismshade::menu {
 
-enum class ShellIcon {
-   home,
-   performance,
-   settings,
-   about,
-};
-
-// The rail shrinks to icons when the window is narrower than this.
-float shell_compact_below();
-float shell_rail_width(float window_width);
-
-// Surface colors behind the shell. The sidebar and cards sit a step darker
-// and lighter than the window, which the tone choice colors.
+// The colors of the shell, worked out from the preferences.
 struct ShellSurface {
-   ImVec4 window;
-   ImVec4 sidebar;
-   ImVec4 card;
-   ImVec4 frame;
-   ImVec4 popup;
-   ImVec4 border;
-   // The roundness preference every corner the shell draws follows.
+   // The pane's acrylic and the content's white, both at the window opacity.
+   ImVec4 pane;
+   ImVec4 content;
+   ImVec4 text;
+   ImVec4 text_secondary;
+   ImVec4 divider;
+   ImVec4 hover;
+   ImVec4 pressed;
+   ImVec4 field;
+   ImVec4 button;
+   ImVec4 accent;
+   ImVec4 on_accent;
+   bool compact = false;
    float rounding = 1.0f;
+   float grain_strength = 0.45f;
+   bool animations_enabled = true;
 };
+
+void shell_set_grain_texture(ImTextureID texture);
+void shell_grain(ImVec2 origin, ImVec2 size);
 
 ShellSurface shell_surface(const Prefs &prefs);
 
-// The surface of the scope alive now; one worked out from the ImGui style
-// when there is none.
+// The surface of the scope alive now; defaults when there is none.
 ShellSurface shell_current_surface();
 
-// Pushes the shell's window, frame, popup and border colors for the span it
-// lives in. Create it before the window begins, since the window's own
-// background is read there.
+// Pushes the shell's colors over ReShade's style for the span it lives in.
+// Create it before the window begins, since the window's own background is
+// read there.
 class ShellStyleScope {
 public:
    explicit ShellStyleScope(const Prefs &prefs);
@@ -62,69 +57,114 @@ private:
    int pushed_ = 0;
 };
 
-// Logo mark, name and a line below it. Returns true when clicked.
-bool shell_brand(bool compact);
+// The pane shows from this window width; below it the pages are a pivot of
+// text tabs across the top.
+bool shell_wide(float window_width);
+float shell_pane_width();
+float shell_title_bar_height();
 
-// A full-width row in the rail. Returns true when pressed. It sets no
-// tooltip; the rail adds one when it shows icons only.
-bool shell_nav_button(const char *id, const char *label, ShellIcon icon, bool selected, bool compact);
+// A soft shadow under the window, on the background draw list.
+void shell_window_shadow(ImVec2 origin, ImVec2 size);
 
-// Status light and text at the foot of the rail.
-void shell_status_chip(const EngineStatus &status, bool compact);
+struct ShellBarAction {
+   bool close = false;
+   bool dragging = false;
+};
 
-// A page's title with the accent bar beside it, and one line of what it
-// does below.
-void shell_header(const char *title, const char *subtitle);
+// The title bar across the top: the name at the left, the close button at
+// the right. Dragging the rest of it moves the window.
+ShellBarAction shell_title_bar(const char *title);
 
-// A bordered, rounded panel. A height of 0 fits the panel to its content.
-// Always call shell_card_end, whatever this returns.
-bool shell_card_begin(const char *id, ImVec2 size);
-void shell_card_end();
+// The navigation pane: begin it, add its items, its foot, and end it. An item
+// returns true when pressed; the chosen one carries the accent bar.
+void shell_pane_begin();
+bool shell_nav_item(const char *label, bool selected);
+void shell_pane_end();
 
-// The height of one switch row, with or without its hint line.
-float shell_switch_row_height(bool has_hint);
+// The pivot across the top of a narrow window. Returns the tab pressed this
+// frame, or -1.
+int shell_pivot(const char *const *labels, int count, int selected);
 
-// A label with a hint line below it and a pill switch at the right edge.
-// Returns true when it flips. A disabled row draws dimmed and never flips.
-bool shell_switch_row(const char *id, const char *label, const char *hint, bool *value, bool enabled = true);
+// The status light with its short text, and a caption under it.
+void shell_status(const EngineStatus &status, const std::string &caption);
 
-// What the look card changed: `apply` when the style must be rebuilt, `save`
-// when the change is final and belongs in the preferences file.
+// A text button in the accent, as Fluent's hyperlink buttons. Returns true
+// when pressed.
+bool shell_link_button(const char *label);
+
+// The page's title, large and light.
+void shell_page_title(const char *title);
+
+// A subtitle above a group of rows, and a one-pixel divider.
+void shell_section(const char *title);
+void shell_divider();
+
+// A pill toggle on its own. Returns true when it flips.
+ImVec2 shell_toggle_size();
+bool shell_toggle(const char *id, bool *value, bool enabled = true);
+
+// One effect as a list row: the expander, its name, its file in the
+// secondary color when the row is wide enough, and the toggle at the right.
+// Returns true while its settings are open. The name button is left as the
+// last item, so drag and drop and context menus attach to the row and not to
+// its toggle. A row that is not `listed` draws in the secondary color.
+float shell_list_row_height();
+bool shell_list_row(const char *label, const char *source, bool *enabled, bool listed);
+
+// Indents the settings under an open row; call the end once they are drawn.
+void shell_settings_begin();
+void shell_settings_end();
+
+// A label with an optional hint line below it and a toggle at the right
+// edge. Returns true when it flips. A disabled row draws dimmed and never
+// flips.
+float shell_toggle_row_height(bool has_hint);
+bool shell_toggle_row(const char *id, const char *label, const char *hint, bool *value, bool enabled = true);
+
+// A Fluent check box with its label. Returns true when it flips.
+bool shell_check(const char *id, const char *label, bool *value);
+
+// A label at the left and a slider at the right. Returns true while the
+// value changes.
+bool shell_slider_row(const char *id, const char *label, float *value, float minimum, float maximum, const char *format,
+                      const char *tooltip);
+
+// What the look section changed: `apply` when the style must be rebuilt,
+// `save` when the change is final and belongs in the preferences file.
 struct ShellLookChange {
    bool apply = false;
    bool save = false;
 };
 
-// The Customization / Look card: the accent swatches, the tone choice, the
-// window's opacity, corner roundness and size, and how ranged values draw.
-ShellLookChange shell_look_card(Prefs *prefs);
+// The Appearance section: the accent tiles and any color, opacity, size and
+// the two behavior toggles.
+ShellLookChange shell_look_section(Prefs *prefs);
 
-// A shortcut row in the Keybinds card: the action on the left and, at the
-// right, a field showing its chord. Returns true when the field is clicked.
-// While `capturing`, the field is outlined in the accent and asks for a key.
-// `note` is drawn under the row in the warning color when not empty.
+// A shortcut row: the action on the left and, at the right, a box showing
+// its chord. Returns true when the box is clicked. While `capturing`, the
+// box is outlined in the accent and asks for a key. `note` is drawn under the
+// row in the warning color when not empty.
 bool shell_key_row(const char *id, const char *label, const std::string &chord, bool capturing, bool unset,
                    const std::string &note);
 
-// A choice row in the Keybinds card: the label on the left and, at the
-// right, a segmented control as wide as a shortcut field. Returns true when
-// `value` changed. `hint` is drawn under the row, small and dim.
+// A choice row: the label on the left and radio buttons across the right.
+// Returns true when `value` changed. `hint` is the row's tooltip.
 bool shell_choice_row(const char *id, const char *label, const char *const *options, int count, int *value, const char *hint);
 
-// The PrismShade button drawn over the game: the logo, the name and the line
-// below it on a small plate, as the sidebar's top shows them. The size is
-// what `shell_launcher` draws at the current font.
+// A dropdown row: the label on the left and a combo box at the right.
+// Returns true when `value` changed.
+bool shell_combo_row(const char *id, const char *label, const char *const *items, int count, int *value);
+
+// The PrismShade button drawn over the game: the name and the line below it
+// on a small plate. The size is what `shell_launcher` draws at the current
+// font.
 ImVec2 shell_launcher_size();
 void shell_launcher(ImDrawList *draw, ImVec2 origin, bool hovered, bool pressed);
 
-// A dropdown row: the label on the left and a combo as wide as a shortcut
-// field at the right. Returns true when `value` changed.
-bool shell_combo_row(const char *id, const char *label, const char *const *items, int count, int *value);
-
-// A frame-rate tile: its title, the value large with its unit, a line of
+// A frame-rate reading: its title, the value large with its unit, a line of
 // detail, and the recent history as a small graph scaled to `scale`.
-void shell_stat_tile(const char *id, const char *title, const std::string &value, const char *unit, const std::string &detail,
-                     const std::vector<float> &history, float scale, float width);
+void shell_stat(const char *id, const char *title, const std::string &value, const char *unit, const std::string &detail,
+                const std::vector<float> &history, float scale, float width);
 
 // A load row: the label with a dim note after it, the value at the right, a
 // bar filled to `fraction` (none when negative) and a line of detail.

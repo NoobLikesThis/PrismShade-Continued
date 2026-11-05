@@ -79,7 +79,7 @@ The current log folder is printed in the injector console. ReShade setup below i
       "nvidia_filter_validation": "Experimental filename; NVIDIA recognition, filter output and depth support are unverified." if nvidia else "Not a filename experiment.",
       "scope": f"Manual D3D11 color/depth overlay host; optional ReShade installed separately against {overlay}" if nvidia
          else f"Manual D3D11 color/depth overlay host; ReShade installed separately against {overlay}",
-      "startup": f"Opening injector.exe keeps a live console and registers per-account login startup for capture preparation. Open {overlay} manually; injector.exe --uninstall removes startup.",
+      "startup": f"Opening injector.exe keeps a live console and registers per-account login startup for capture preparation. The renderer opens automatically for the selected game; open {overlay} to retry. injector.exe --uninstall removes startup.",
       "quit_diagnostics": "observe-roblox.cmd uses injector.exe --observe with no loading or startup registration; target exit codes and capture setup stages are logged.",
       "fixture_diagnostics": "Double-click test-manual.cmd after closing other sessions. Timestamped depth-host logs identify stage, graphics/Windows failures, child PIDs, the targeted status-window shutdown request and decimal/hex exit codes. Injector logs record observed console-control events.",
       "control_protocol": "PSC1 v1: fixed 72-byte account/session-local control packets; creation identities and peer image checks.",

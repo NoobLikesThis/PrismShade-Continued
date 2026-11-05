@@ -1,8 +1,11 @@
 #include "MSOverlayRender.h"
+#include "../platform/MSOverlayDepth.h"
 #include "MSFramePacer.h"
+#include "MSInputShortcut.h"
 #include "MSOverlayFeed.h"
 #include "MSOverlayLaunch.h"
 #include "MSOverlayWindow.h"
+#include "MSOverlayCapture.h"
 #include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
@@ -16,6 +19,7 @@
 #include <algorithm>
 #include <atomic>
 #include <exception>
+#include <cwchar>
 
 using namespace prismshade::windows;
 
@@ -35,12 +39,51 @@ static bool inputChordChanged = false;
 static bool inputHotkeyRegistered = false;
 static bool inputFailureLogged = false;
 static UINT overlayMessage = 0;
+static InputShortcut inputShortcut;
 // The add-on's frame-rate limit and what the Performance page reads.
 static FramePacer pacer;
 static unsigned pacingMode = OverlayPacingDisplay;
 static unsigned pacingRate = 0;
 static bool pacingChanged = false;
 static OverlayFrameCounters counters;
+static OverlayDepthStatus sceneDepthStatus = OverlayDepthStatus::unknown;
+
+// Written by the VEH so it survives re-entry and async calls.
+static FILE *g_crashLog = nullptr;
+
+static LONG WINAPI crash_handler(EXCEPTION_POINTERS *info)
+{
+   FILE *log = g_crashLog;
+   if (!log) return EXCEPTION_CONTINUE_SEARCH;
+   const DWORD code = info->ExceptionRecord->ExceptionCode;
+   // Filter: only unrecoverable hardware faults and protection violations.
+   const bool hardware = code == EXCEPTION_ACCESS_VIOLATION
+      || code == EXCEPTION_ILLEGAL_INSTRUCTION
+      || code == EXCEPTION_STACK_OVERFLOW
+      || code == EXCEPTION_IN_PAGE_ERROR
+      || code == EXCEPTION_PRIV_INSTRUCTION;
+   if (!hardware) return EXCEPTION_CONTINUE_SEARCH;
+   const void *address = info->ExceptionRecord->ExceptionAddress;
+   HMODULE module = nullptr;
+   wchar_t modulePath[512]{};
+   const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+   const bool located = GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(address), &module) != FALSE;
+   if (located) GetModuleFileNameW(module, modulePath, 512);
+   const wchar_t *leaf = std::wcsrchr(modulePath, L'\\');
+   const wchar_t *name = modulePath[0] == L'\0' ? L"unknown" : leaf ? leaf + 1 : modulePath;
+   const auto offset = located ? reinterpret_cast<std::uintptr_t>(address) - reinterpret_cast<std::uintptr_t>(module) : 0;
+   std::fprintf(log, "CRASH exception=0x%08lx address=%p module=%ls offset=0x%llx\n",
+      static_cast<unsigned long>(code), address, name, static_cast<unsigned long long>(offset));
+   if (code == EXCEPTION_ACCESS_VIOLATION && info->ExceptionRecord->NumberParameters >= 2) {
+      const ULONG_PTR op = info->ExceptionRecord->ExceptionInformation[0];
+      const ULONG_PTR target = info->ExceptionRecord->ExceptionInformation[1];
+      std::fprintf(log, "CRASH detail=%s target_address=%p\n",
+         op == 0 ? "read" : op == 1 ? "write" : "execute",
+         reinterpret_cast<const void *>(target));
+   }
+   std::fflush(log);
+   return EXCEPTION_CONTINUE_SEARCH;
+}
 
 static double steady_seconds()
 {
@@ -53,7 +96,7 @@ static double steady_seconds()
 
 // The longest the window capture loop sleeps, so focus changes and window
 // moves are still followed while the game shows nothing new.
-constexpr double kLongestPaceWaitSeconds = 0.1;
+constexpr double kLongestPaceWaitSeconds = 0.01;
 // A due time nearer than this is not worth a timer.
 constexpr double kShortestPaceWaitSeconds = 0.0005;
 constexpr ULONGLONG kRefreshCheckMilliseconds = 2000;
@@ -262,6 +305,22 @@ static bool capture_region(HWND target, UINT frameWidth, UINT frameHeight, Captu
    return region.width > 0 && region.height > 0;
 }
 
+// PRISMSHADE_CAPTURE picks the capture mechanism: "window" or "desktop". Left
+// unset, the overlay chooses (ADR 0040).
+static CaptureMode requested_capture_mode()
+{
+   wchar_t value[16]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_CAPTURE", value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   const bool fits = length > 0 && length < sizeof(value) / sizeof(value[0]);
+   return fits ? capture_mode(value) : CaptureMode::Automatic;
+}
+
+static bool client_area_region(UINT frameWidth, UINT frameHeight, CaptureRegion &region)
+{
+   region = {0, 0, frameWidth, frameHeight};
+   return frameWidth > 0 && frameHeight > 0;
+}
+
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -359,6 +418,19 @@ static void switch_input(HWND window, bool wanted)
    SetForegroundWindow(editing ? window : targetWindow);
 }
 
+// Poll only the configured chord's held state, never the unreliable low bit.
+// This handles physical keyboard input even when WM_HOTKEY is not delivered.
+static void poll_input_shortcut(HWND window)
+{
+   const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+   const bool modifiers = down(VK_CONTROL) == ((inputModifiers & MOD_CONTROL) != 0)
+      && down(VK_SHIFT) == ((inputModifiers & MOD_SHIFT) != 0)
+      && down(VK_MENU) == ((inputModifiers & MOD_ALT) != 0)
+      && (down(VK_LWIN) || down(VK_RWIN)) == ((inputModifiers & MOD_WIN) != 0);
+   const bool held = inputKey != 0 && down(static_cast<int>(inputKey)) && modifiers;
+   if (inputShortcut.poll(held, IsWindowVisible(window) != FALSE)) switch_input(window, !editing);
+}
+
 // Registers the chord while the overlay is shown and releases it while it is
 // hidden; a new chord from the add-on replaces the old one at once.
 static void sync_input_hotkey(HWND window, bool shown, FILE *log)
@@ -390,7 +462,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
-      switch_input(window, !editing);
+      if (inputShortcut.message(IsWindowVisible(window) != FALSE)) switch_input(window, !editing);
       return 0;
    }
    if (overlayMessage != 0 && message == overlayMessage) {
@@ -408,6 +480,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             : pacingMode == OverlayPacingLimited ? FramePacing::limited : FramePacing::display;
          pacer.configure(pacing, pacingRate);
          pacingChanged = true;
+      } else if (key == OverlayDepth) {
+         return static_cast<LRESULT>(sceneDepthStatus);
       } else if (key == OverlayCounters) {
          return reinterpret_cast<LRESULT>(&counters);
       }
@@ -435,6 +509,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
       return 1;
    }
+   g_crashLog = log;
+   PVOID veh = AddVectoredExceptionHandler(1, crash_handler);
    try {
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -490,6 +566,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // keyed-mutex color and depth pipes, or window capture with no depth
    // (ADR 0038).
    const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   const CaptureMode captureMode = requested_capture_mode();
    // ReShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
    // effects which read depth have none.
@@ -497,9 +574,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       std::fprintf(log, "CAPTURE depth notice unavailable error=%lu\n", GetLastError());
    if (windowCapture) {
       HRESULT support = S_OK;
-      const bool supported = WindowCapture::supported(support);
-      std::fprintf(log, "CAPTURE mode=window target=%lu supported=%u HRESULT=0x%08lx\n", targetPid, supported ? 1U : 0U,
-         static_cast<unsigned long>(support));
+      // Desktop capture needs no window capture, so only the other modes
+      // depend on this Windows offering it.
+      const bool desktopOnly = captureMode == CaptureMode::Desktop;
+      const bool supported = desktopOnly || WindowCapture::supported(support);
+      std::fprintf(log, "CAPTURE mode=%s target=%lu supported=%u HRESULT=0x%08lx\n",
+         captureMode == CaptureMode::Desktop ? "desktop" : captureMode == CaptureMode::Window ? "window" : "automatic",
+         targetPid, supported ? 1U : 0U, static_cast<unsigned long>(support));
       if (!supported) {
          control.report(ControlStage::Failed, static_cast<DWORD>(support));
          MessageBoxW(nullptr, L"This Windows does not offer window capture (Windows 10 version 1903 or later is needed). See the overlay log.",
@@ -518,7 +599,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    OverlayFeed feed(targetPid);
    const bool feedWanted = !preview && !windowCapture;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
-   WindowCapture capture;
+   OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
    CaptureRegion loggedRegion;
    std::unique_ptr<OverlayRender> renderer;
@@ -529,6 +610,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    bool colorControl = false;
    bool depthControl = false;
    bool depthRenderControl = false;
+   Handle positiveDepth;
+   if (check) {
+      const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(targetPid);
+      positiveDepth.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
+   }
    bool passed = false;
    bool done = false;
    bool fatal = false;
@@ -623,8 +709,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
-               std::fprintf(log, "CAPTURE started window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
-                  static_cast<void *>(liveTarget), capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U,
+               std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
+                  capture.name(), static_cast<void *>(liveTarget), capture.cursor_excluded() ? 1U : 0U, capture.border_removed() ? 1U : 0U,
                   capture.interval_lowered() ? 1U : 0U, capture.frame_event_registered() ? 1U : 0U);
                loggedCaptureResult = S_OK;
             } else if (capture.last_result() != loggedCaptureResult) {
@@ -638,7 +724,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const unsigned long long framesBefore = capture.frames();
          if (capture.active() && capture.next_frame(frame, frameWidth, frameHeight)) {
             CaptureRegion region;
-            const bool regionKnown = capture_region(liveTarget, frameWidth, frameHeight, region);
+            // A desktop frame arrives already cut to the client area.
+            const bool regionKnown = capture.frame_is_client_area() ? client_area_region(frameWidth, frameHeight, region)
+               : capture_region(liveTarget, frameWidth, frameHeight, region);
             if (regionKnown && renderer->import_capture(frame.Get(), region.left, region.top, region.width, region.height)) {
                copiedTime = GetTickCount64();
                // Frames dropped for a newer one still count as the game's.
@@ -693,6 +781,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || windowCapture || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
+      sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady);
       RECT targetBounds{};
       bool showGame = false;
       if (preview) {
@@ -816,10 +905,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
+      if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor && currentDepth && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();
+      if (positiveDepth && colorControl && depthControl && depthRenderControl) {
+         if (!SetEvent(positiveDepth.get())) {
+            std::fprintf(log, "ERROR signal positive depth error=%lu\n", GetLastError());
+            fatal = true;
+            break;
+         }
+         positiveDepth.reset();
+      }
       if (!currentColor) {
          Sleep(10);
       } else if (windowCapture) {
@@ -833,9 +931,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    feed.stop();
    std::fprintf(log, "STOP control=%s fatal=%u\n", passed ? "passed" : "not-passed-or-interactive", fatal ? 1U : 0U);
    if (IsWindow(window)) DestroyWindow(window);
+   if (veh) RemoveVectoredExceptionHandler(veh);
+   g_crashLog = nullptr;
    return check || captureCheck ? (passed ? 0 : 1) : fatal ? 1 : 0;
    } catch (const std::exception &error) { std::fprintf(log, "ERROR overlay exception: %s\n", error.what()); }
    catch (...) { std::fputs("ERROR overlay unknown exception\n", log); }
+   if (veh) RemoveVectoredExceptionHandler(veh);
+   g_crashLog = nullptr;
    MessageBoxW(nullptr, L"Overlay startup or rendering failed. Send the devs the current overlay log.", L"PrismShade", MB_OK | MB_ICONERROR);
    return 1;
 }

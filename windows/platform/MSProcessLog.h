@@ -5,6 +5,10 @@
 #include <filesystem>
 #include <share.h>
 
+#ifndef PRISMSHADE_BUILD_ID
+#define PRISMSHADE_BUILD_ID "development"
+#endif
+
 namespace prismshade::windows {
 
 inline std::filesystem::path fallback_logs()
@@ -46,7 +50,7 @@ public:
          file_ = _wfsopen(file.c_str(), L"a", _SH_DENYNO);
          if (file_) { path_ = file; setvbuf(file_, nullptr, _IONBF, 0); break; }
       }
-      if (file_) std::fprintf(file_, "BUILD 2026-10-14-ghost-fix process=%lu\n", GetCurrentProcessId());
+      if (file_) std::fprintf(file_, "BUILD %s process=%lu\n", PRISMSHADE_BUILD_ID, GetCurrentProcessId());
    }
    ~ProcessLog() { if (file_) std::fclose(file_); }
    ProcessLog(const ProcessLog &) = delete;

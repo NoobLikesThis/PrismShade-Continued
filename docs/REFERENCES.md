@@ -19,3 +19,37 @@ source itself words it.
 | [ReShade](https://github.com/crosire/reshade) (BSD-3-Clause OR MIT) `include/` at `7bf9de8b33bc` | Vendored dependency, headers only | The add-on API: `register_addon`, `register_overlay` (a titled overlay is "displayed as an additional window when the ReShade overlay is opened"), and `effect_runtime` for techniques, uniforms, annotations and presets. `reshade_overlay.hpp` forwards ImGui to the installed ReShade's function table and refuses any ImGui header but 19250. `source/addon_manager.cpp` loads `.addon` files from ReShade's own folder and, in the regular build, logs that it skipped them for limited add-on functionality. | `third_party/reshade-api/`, `windows/addon/` |
 | [Dear ImGui](https://github.com/ocornut/imgui) 1.92.5 docking (MIT), commit `3912b3d9` | Vendored dependency, header only | The `imgui.h` ReShade's function table was built against; no ImGui source is compiled into the add-on. | `third_party/imgui-docking/`, `windows/addon/` |
 | [ReShade](https://github.com/crosire/reshade) `res/fonts/forkawesome.h` | Upstream behavioural reference | The Fork Awesome code points ReShade merges into its font, which the add-on's labels use for the same icons. | `windows/addon/MSMenuIcons.h` |
+| [Tauri 2](https://v2.tauri.app/) (MIT OR Apache-2.0) | Vendored dependency, fetched by Cargo and npm | The launcher's window shell, command bridge and NSIS bundle. | `launcher/src-tauri/`, ADR 0039 |
+| [Paper Shaders](https://github.com/paper-design/shaders) `@paper-design/shaders-react` (Apache-2.0) | Dependency fetched by npm | The mesh gradient behind the launcher and the grain panel of the welcome tour. | `launcher/src/components/Shader.tsx`, ADR 0039 |
+| [Motion](https://motion.dev/) (MIT), [Radix Primitives](https://www.radix-ui.com/primitives) (MIT), [Remix Icon](https://remixicon.com/) `@remixicon/react` (Apache-2.0), [Geist](https://vercel.com/font) (SIL OFL 1.1) | Dependencies fetched by npm | Animation, accessible controls, the only icon set, and the interface fonts. | `launcher/src/`, ADR 0039 |
+| [sysinfo](https://github.com/GuillaumeGomez/sysinfo) (MIT) | Dependency fetched by Cargo | Lists processes to see the watcher, the overlay and Roblox without spawning a console. | `launcher/src-tauri/src/processes.rs`, ADR 0039 |
+| [windows-sys](https://github.com/microsoft/windows-rs) (MIT OR Apache-2.0) | Dependency fetched by Cargo | `FindWindowExW` and `PostMessageW` to ask the kit's windows to close. | `launcher/src-tauri/src/control.rs`, ADR 0039 |
+| [PostMessageW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-postmessagew) | Authoritative platform documentation | Places a message in a window's queue and returns without waiting, so `WM_CLOSE` asks the kit's windows to close and kills nothing. | `launcher/src-tauri/src/control.rs`, ADR 0039 |
+| [IDXGIOutput1::DuplicateOutput](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutput1-duplicateoutput) | Authoritative platform documentation | The device "must be created from the adapter to which the output is connected" and from a DXGI factory 1 or later; a process "can have only one desktop duplication interface on a single desktop output"; "only four processes" may duplicate at once; `DXGI_ERROR_UNSUPPORTED` and `E_ACCESSDENIED` come with unsupported modes and the secure desktop. The overlay opens the output on its own adapter and falls back to window capture when it cannot. | `windows/overlay/MSDesktopCapture.cpp`, ADR 0040 |
+| [SetWindowDisplayAffinity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowdisplayaffinity) | Authoritative platform documentation | `WDA_EXCLUDEFROMCAPTURE` shows a window "only on a monitor. Everywhere else, the window does not appear at all", from Windows 10 version 2004; "on previous version of Windows" it "will behave as if WDA_MONITOR is applied". The window "must belong to the current process". The overlay excludes its own window so the desktop frame does not contain it, and refuses the desktop path below build 19041. | `windows/overlay/MSDesktopCapture.cpp`, `windows/overlay/MSCapturePolicy.h`, ADR 0040 |
+| [GraphicsCaptureSession.IsBorderRequired](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.graphicscapturesession.isborderrequired) | Authoritative platform documentation | Introduced in Windows 10 version 2104 (build 20348). Disabling the border needs the user's consent through `GraphicsCaptureAccess.RequestAccessAsync`; when it is denied, setting the property to false "will succeed, but the value will be ignored". A successful call is therefore not proof of a borderless capture; the overlay logs it as `border-removed`. | `windows/overlay/MSWindowCapture.cpp`, ADR 0040 |
+| [QWLEY-SHADE-OVERLAY](https://github.com/daniil179828/QWLEY-SHADE-OVERLAY) | Informational, not authoritative; partner project (Qwley is helping the devs with Windows), but its license forbids copying and publishing, so reusing any of its code needs Qwley's explicit permission | A Dear ImGui overlay that receives the game's color and depth from an in-process publisher over a named pipe and a shared texture, as this kit's hook path does. It has no window or desktop capture, so it carries no border-free capture technique. Read for comparison only; no code is taken from it. | `windows/overlay/` (comparison only) |
+
+The floating menu's full-library startup setting follows the official
+[ReShade runtime configuration reader](https://github.com/crosire/reshade/blob/7bf9de8b33bc/source/runtime.cpp)
+(authoritative upstream behavior): `GENERAL/SkipLoadingDisabledEffects` controls whether
+effects outside the preset are skipped. Used by the Windows add-on's library initialization.
+
+| Reference | Status | Purpose and subsystem |
+| --- | --- | --- |
+| [Microsoft Acrylic material](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic) | Authoritative design guidance | Windows menu acrylic pane texture and material placement; the ImGui treatment does not implement native Acrylic blur. |
+| [ReShade ImGui renderer at the vendored revision](https://github.com/crosire/reshade/blob/7bf9de8b33bc/source/runtime_gui.cpp) | Authoritative upstream behavior | Windows menu grain uses resource-view handles as ImGui texture IDs; checked against `render_imgui_draw_data`. |
+
+## Community effect catalog
+
+- [GitHub licensing guidance](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
+  (authoritative service documentation): public availability and catalog inclusion do not
+  grant unrestricted redistribution rights. Used by the launcher's community installation
+  documentation; per-project and per-file terms still apply.
+- [ReShade shared headers](https://github.com/crosire/reshade-shaders/tree/fd0022170615ce0d8162d219bff07232fa6dd84f/Shaders)
+  (authoritative upstream dependency, fetched on demand): `ReShade.fxh` declares CC0-1.0 in
+  its source header. Other shared headers retain their own upstream terms. Used by
+  `launcher/src-tauri/src/shaders.rs` to supply standard includes without the ReShade installer.
+- [zip-rs](https://github.com/zip-rs/zip2) (MIT, Cargo dependency): ZIP parsing for selected
+  GitHub collections. Archive extraction is restricted by the launcher's own path, file-type
+  and size checks; project archives are never executed.

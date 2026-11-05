@@ -16,6 +16,7 @@ WINDOWS_ENTRYPOINT = "tools/msdev.ps1"
 WINDOWS_PACKAGER = "tools/package_windows.py"
 PACKAGER_OUTPUT_DIRECTORY = "out"
 ACTIVE_DOCUMENTS = {
+   "launcher/README.md",
    "windows/README.md",
    "windows/TESTING.md",
    "windows/addon/README.md",

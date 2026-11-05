@@ -1,0 +1,187 @@
+import { RiFolderOpenLine, RiResetLeftLine } from "@remixicon/react";
+import { motion } from "motion/react";
+import { useEffect, useState } from "react";
+
+import {
+   appInfo,
+   chooseKitFolder,
+   openPlace,
+   setKitDir,
+   type Animations,
+   type AppInfo,
+   type KitStatus,
+   type Place,
+   type Quality,
+   type Settings as SettingsValues,
+} from "../api";
+import { AccentPicker, Segmented, Toggle } from "../components/controls";
+import { Logo } from "../components/Logo";
+
+interface SettingsProps {
+   settings: SettingsValues;
+   kit: KitStatus;
+   onChange: (settings: SettingsValues) => void;
+   onKitChanged: () => void;
+   onRestartOnboarding: () => void;
+}
+
+const ANIMATIONS: readonly { value: Animations; label: string }[] = [
+   { value: "full", label: "Full" },
+   { value: "reduced", label: "Reduced" },
+];
+
+const QUALITY: readonly { value: Quality; label: string }[] = [
+   { value: "high", label: "High" },
+   { value: "balanced", label: "Balanced" },
+   { value: "low", label: "Low" },
+];
+
+const PREFS = {
+   hidden: {},
+   shown: { transition: { staggerChildren: 0.06 } },
+} as const;
+
+const SECTION = {
+   hidden: { opacity: 0, y: 14 },
+   shown: { opacity: 1, y: 0, transition: { type: "spring", stiffness: 300, damping: 32 } },
+} as const;
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+   return (
+      <motion.section className="prefs__section" variants={SECTION}>
+         <h2 className="prefs__heading">{title}</h2>
+         <div className="prefs__card">{children}</div>
+      </motion.section>
+   );
+}
+
+function Row({ title, text, children }: { title: string; text?: string; children: React.ReactNode }) {
+   return (
+      <div className="prefs__row">
+         <div className="prefs__label">
+            <h3 className="prefs__title">{title}</h3>
+            {text !== undefined ? <p className="prefs__text">{text}</p> : null}
+         </div>
+         <div className="prefs__control">{children}</div>
+      </div>
+   );
+}
+
+export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
+   const [info, setInfo] = useState<AppInfo | null>(null);
+   const [problem, setProblem] = useState<string | null>(null);
+
+   useEffect(() => {
+      appInfo()
+         .then(setInfo)
+         .catch((failure: unknown) => setProblem(String(failure)));
+   }, []);
+
+   const update = (change: Partial<SettingsValues>) => onChange({ ...settings, ...change });
+
+   async function changeKit() {
+      try {
+         setProblem(null);
+
+         const folder = await chooseKitFolder();
+
+         if (folder !== null) {
+            await setKitDir(folder);
+            onKitChanged();
+         }
+      } catch (failure) {
+         setProblem(String(failure));
+      }
+   }
+
+   async function open(place: Place) {
+      try {
+         setProblem(null);
+         await openPlace(place);
+      } catch (failure) {
+         setProblem(String(failure));
+      }
+   }
+
+   return (
+      <motion.div className="prefs" variants={PREFS} initial="hidden" animate="shown">
+         <header className="prefs__head">
+            <h1 className="page-title">Settings</h1>
+         </header>
+
+         <Section title="Appearance">
+            <Row title="Accent colour" text="Used for buttons, highlights and the shader behind the app.">
+               <AccentPicker value={settings.accent} onChange={(accent) => update({ accent })} />
+            </Row>
+            <Row title="Animated background" text="A slow shader behind the whole app. Turn it off to save power.">
+               <Toggle
+                  label="Animated background"
+                  checked={settings.animatedBackground}
+                  onChange={(animatedBackground) => update({ animatedBackground })}
+               />
+            </Row>
+            <Row title="Animations" text="Reduced keeps the interface still: no sliding, fading or moving shaders.">
+               <Segmented
+                  label="Animations"
+                  value={settings.animations}
+                  options={ANIMATIONS}
+                  onChange={(animations) => update({ animations })}
+               />
+            </Row>
+            <Row
+               title="Launcher visuals"
+               text="Balanced draws smaller shaders so the game keeps the GPU. Low turns the shaders off."
+            >
+               <Segmented label="Launcher visuals" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
+            </Row>
+         </Section>
+
+         <Section title="PrismShade kit">
+            <Row title="Kit folder" text={kit.dir ?? "No folder chosen yet."}>
+               <button type="button" className="button" onClick={() => void changeKit()}>
+                  <RiFolderOpenLine size={14} aria-hidden="true" />
+                  Change
+               </button>
+            </Row>
+            <Row title="Open a folder" text="Presets and effects live beside the overlay, where ReShade put them.">
+               <button type="button" className="button" onClick={() => void open("kit")}>
+                  Kit
+               </button>
+               <button type="button" className="button" onClick={() => void open("presets")}>
+                  Presets
+               </button>
+               <button type="button" className="button" onClick={() => void open("shaders")}>
+                  Effects
+               </button>
+               <button type="button" className="button" onClick={() => void open("logs")}>
+                  Logs
+               </button>
+            </Row>
+            <Row title="Start with the launcher" text="Start the PrismShade watcher when this app opens, so Roblox is picked up on its own.">
+               <Toggle
+                  label="Start with the launcher"
+                  checked={settings.startWatcherWithApp}
+                  onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
+               />
+            </Row>
+            {problem !== null ? <p className="prefs__problem">{problem}</p> : null}
+         </Section>
+
+         <Section title="About">
+            <div className="about">
+               <Logo size={44} />
+               <div className="about__text">
+                  <p className="about__name">PrismShade for Windows</p>
+                  <p className="muted">{info === null ? "Version" : `Version ${info.version}`}</p>
+               </div>
+            </div>
+            <Row title="Welcome tour" text="Walk through the first-run setup again. Your kit and settings stay as they are.">
+               <button type="button" className="button" onClick={onRestartOnboarding}>
+                  <RiResetLeftLine size={14} aria-hidden="true" />
+                  Restart onboarding
+               </button>
+            </Row>
+         </Section>
+      </motion.div>
+   );
+}

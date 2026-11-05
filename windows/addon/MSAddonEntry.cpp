@@ -2,6 +2,7 @@
 #include <filesystem>
 
 #include "MSMenu.h"
+#include "MSReShadeImGuiAbi.h"
 
 // What ReShade shows for the add-on on its Add-ons page.
 extern "C" {
@@ -60,6 +61,8 @@ bool config_names(const char *section, const char *key)
 // ReShade prefixes the add-on's log lines with its name.
 void apply_reshade_defaults()
 {
+   // The library must include effects outside the current preset.
+   reshade::set_config_value(nullptr, "GENERAL", "SkipLoadingDisabledEffects", "0");
    // ReShade draws its English interface with ImGui's bitmap font, which
    // scales as blurred pixels. Segoe UI is the Windows face of the system
    // font the macOS overlay uses.
@@ -95,8 +98,16 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
       return false;
    }
 
+   if (!prismshade::menu::bind_reshade_imgui_abi()) {
+      reshade::log::message(reshade::log::level::error, "ImGui ABI initialization failed: required vector-return functions are missing.");
+      reshade::unregister_addon(addon_module, reshade_module);
+      return false;
+   }
+
    prismshade::menu::initialize(module_directory(addon_module));
    apply_reshade_defaults();
+   reshade::register_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
+   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::register_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
@@ -112,6 +123,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
    reshade::unregister_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
+   reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
+   reshade::unregister_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
    prismshade::menu::shutdown();
    reshade::unregister_addon(addon_module, reshade_module);
 }

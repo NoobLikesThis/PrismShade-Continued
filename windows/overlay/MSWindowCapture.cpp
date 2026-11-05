@@ -11,9 +11,8 @@
 
 // The capture types are WinRT ABI interfaces. The shipping MSVC build takes
 // Microsoft's declarations from the Windows SDK, so the vtables and IIDs are
-// theirs. MinGW's SDK stops at IGraphicsCaptureSession, so the cross-compile
-// check carries the same declarations here; it compiles the class and never
-// ships.
+// theirs. MinGW's SDK stops at IGraphicsCaptureSession, so the cross build
+// carries the matching declarations here.
 #ifdef _MSC_VER
 #pragma warning(push, 3)
 #include <windows.graphics.capture.h>
@@ -24,7 +23,11 @@
 
 namespace prismshade::windows {
 
-namespace {
+// These interfaces are implemented by Windows, outside this translation unit.
+// Internal linkage lets GCC treat the hierarchy as closed and replace WinRT
+// vtable calls with __cxa_pure_virtual, even though activation succeeded.
+// Keep the ABI types in a named namespace, including optional SDK extensions.
+namespace capture_detail {
 
 #define PRISMSHADE_IID(Interface, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
    template <> \
@@ -311,6 +314,8 @@ private:
 
 }
 
+using namespace capture_detail;
+
 struct WindowCapture::State {
    HWND window = nullptr;
    HANDLE frameArrived = nullptr;
@@ -319,6 +324,7 @@ struct WindowCapture::State {
    bool borderRemoved = false;
    bool intervalLowered = false;
    bool frameEventRegistered = false;
+   bool borderlessRequired = false;
    EventRegistrationToken frameArrivedToken{};
    unsigned long long frames = 0;
    SizeInt32 poolSize{};
@@ -350,6 +356,11 @@ bool WindowCapture::supported(HRESULT &result)
    unsigned char value = 0;
    result = statics->IsSupported(&value);
    return SUCCEEDED(result) && value != 0;
+}
+
+void WindowCapture::set_borderless_required(bool required)
+{
+   state_->borderlessRequired = required;
 }
 
 bool WindowCapture::start(HWND window, ID3D11Device *device)
@@ -417,6 +428,13 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    Pointer<abi::IGraphicsCaptureSession3> session3;
    if (SUCCEEDED(state.session->QueryInterface(iid_of<abi::IGraphicsCaptureSession3>(), reinterpret_cast<void **>(session3.GetAddressOf()))))
       state.borderRemoved = SUCCEEDED(session3->put_IsBorderRequired(0));
+   // The border is drawn when capture starts, so refusing here, before
+   // StartCapture, leaves the game untouched.
+   if (state.borderlessRequired && !state.borderRemoved) {
+      stop();
+      state.lastResult = kCaptureRefused;
+      return false;
+   }
    Pointer<CaptureSessionUpdateInterval> session5;
    if (SUCCEEDED(state.session->QueryInterface(iid_of<CaptureSessionUpdateInterval>(), reinterpret_cast<void **>(session5.GetAddressOf()))))
       state.intervalLowered = SUCCEEDED(session5->put_MinUpdateInterval(TimeSpanValue{kMinimumUpdateInterval}));
@@ -506,6 +524,16 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
       else state.lastResult = result;
    }
    return true;
+}
+
+bool WindowCapture::frame_is_client_area() const
+{
+   return false;
+}
+
+const char *WindowCapture::name() const
+{
+   return "window";
 }
 
 HRESULT WindowCapture::last_result() const

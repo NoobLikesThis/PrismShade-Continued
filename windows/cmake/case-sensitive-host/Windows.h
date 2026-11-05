@@ -2,4 +2,5 @@
 // header as windows.h, which a case-sensitive cross host does not match.
 #pragma once
 
-#include <windows.h>
+// Skip this shim on case-insensitive hosts, where windows.h also finds it.
+#include_next <windows.h>

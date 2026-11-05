@@ -11,12 +11,12 @@ view is a window of its own rather than a tab in ReShade's.
 | --- | --- |
 | `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, whether a file chosen for import is a preset and the name its copy takes, which preset a new presets folder loads, the Keybinds card's shortcuts and how a changed one stays in step with `ReShade.ini`, removing a technique from the list and moving one in the render order, the search filter, the empty notices, the reader for ReShade's string getters, the names of ReShade's key chords, the frame rate meter, the graphics engines' load per process and the FPS readout's corner placement. Portable and unit tested. |
 | `MSEffectFiles.{h,cpp}` | ReShade's effect search paths and the `.fx` files in them, found as ReShade finds them; the file names it loads from more than one folder and the copy of each to keep; moving the extra copies aside and back with a record of each move. Portable and unit tested. |
-| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, corner roundness, size, drag-as-slider, the chosen view, the window width, the shortcuts chosen in the Keybinds card, the average FPS readout and its corner, and the overlay's frame rate limit. Portable and unit tested. |
+| `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, corner roundness, size, drag-as-slider, compact rows, the chosen view, the window's position and size, the shortcuts chosen in the Keybinds card, the average FPS readout and its corner, and the overlay's frame rate limit. Portable and unit tested. |
 | `MSReShadeWidgets.{h,cpp}` | ReShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
 | `MSMenuTheme.{h,cpp}` | ReShade's default style with the accent on every highlight, the palette roles, and the scope that pushes them over ReShade's style for the window. |
-| `MSMenuShell.{h,cpp}` | The macOS shell: tone surfaces, the logo mark, rail buttons, status chip, page header, cards, pill switches, the Customization / Look card, shortcut rows, folder rows, the Performance page's frame rate tiles and meter rows, and the FPS readout, through ImGui's draw list. Every corner follows the roundness preference. |
+| `MSMenuShell.{h,cpp}` | The window's shell: tone surfaces, the logo mark, the top strip with its tab pills and close bubble, effect rows and their settings bubble, chips, pill switches, the status dot, cards, the Look card, shortcut, choice, slider and folder rows, the Activity tiles and meters, the button and the FPS readout over the game, through ImGui's draw list. Every corner follows the roundness preference and every row the density. |
 | `MSSystemStats.{h,cpp}` | Processor, graphics and memory load for the system, the game and the overlay, sampled once a second on a thread of its own while the Performance page asks. |
-| `MSMenu.{h,cpp}` | The simple window (rail, Home, Performance, Settings, About), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until ReShade next starts, the Folders card, the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
+| `MSMenu.{h,cpp}` | The simple window (top strip, Effects, Activity, Customize, About, footer), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until ReShade next starts, the Folders card, the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
 | `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
 | `MSAddonVersion.rc.in` | The version resource ReShade shows beside the add-on's name; CMake fills its numbers. |
 | `MSMenuImGui.h` | The one include of `imgui.h` and `reshade.hpp`, in the order ReShade requires. |
@@ -99,14 +99,14 @@ menu changed the game's image.
 When the overlay captures the game's window there is no scene depth
 ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)), and
 `overlay.exe` says so by setting `PRISMSHADE_DEPTH=none` before ReShade starts; Home then
-carries one line explaining that depth readers draw nothing. The notice is not per effect:
+carries one line explaining that depth effects need validated scene depth to render correctly. The notice is not per effect:
 ReShade exposes a texture's annotations to add-ons but not its semantic, so the add-on
 cannot see which effects read depth without matching texture names, which no contract
 guarantees.
 
-Settings has three cards. **Customization / Look** holds the accent, tone, window opacity,
-corner roundness (0% square to 200%; every card, field, button, popup, scrollbar and switch
-follows it), size and drag-as-slider. **Keybinds** edits the overlay key, how the overlay
+Settings has three sections. **Appearance** holds the light or dark theme, accent, window
+opacity, text size, compact rows and drag-as-slider. Roundness adjusts window and control corners; Acrylic grain changes the pane texture,
+and Animations controls eased toggle and hover transitions. **Keybinds** edits the overlay key, how the overlay
 opens over the game, toggle effects, reload, previous and next preset, and screenshot:
 click a field, press the new keys; Escape cancels, Backspace clears, and the overlay key cannot
 be cleared. A shortcut used twice is flagged under both rows. **Folders** stacks **Local Files**
@@ -130,19 +130,19 @@ the switch's chord as hotkey `OverlayInputHotkey` only while it is shown, so the
 other programs while the game is not in front, and it takes the `OverlayMessage` the
 add-on posts (both in `platform/MSWindowsHost.h.in`): a new chord, or input on or off. With
 **Open the overlay with** set to **Keybind**, the add-on sends the overlay key as that chord;
-set to **Button**, it sends none and draws the PrismShade button (the sidebar's logo, name
-and line on a small plate) over the game. ImGui draws the button, and since the overlay lets
+set to **Button**, it sends none and draws the PrismShade button (the logo, name and line on
+a small plate) over the game. ImGui draws the button, and since the overlay lets
 clicks through, a window of the same size at an alpha of 1 in 255 sits on top of it to take
 the click, which asks for input on; dragging it moves it, and its place is kept in
 `PrismShade.ini` as shares of the free space. The view follows the input switch each frame,
 read from the overlay window's styles: input on opens the chosen view, input off closes it,
-and a view closed from inside (Escape, the sidebar's logo, ReShade's key) asks for input off.
+and a view closed from inside (Escape, the close bubble, ReShade's key) asks for input off.
 The setup preview has no input switch and keeps ReShade's overlay key alone. An earlier
 build's separate `KeyOverlayInput` becomes the overlay key when that was never chosen.
 ReShade's log carries a `Keybinds:` line for each change, and the overlay log an `INPUT
 chord` line for each chord it receives.
 
-**Performance** sits under Home. **Frame rate** shows Roblox's rate and the overlay's, each
+**Activity** is the second tab. **Frame rate** shows Roblox's rate and the overlay's, each
 the frames of the last second with the time a frame takes and the last 30 seconds as a line.
 Roblox's rate is the frames `overlay.exe` takes from the window capture: nothing runs inside
 Roblox, so frames Roblox drew between two of Windows' compositions never reach the overlay,
@@ -169,7 +169,7 @@ could not be read shows as `--`. Not yet checked on Windows.
 **Performance mode** compiles every effect with the values its preset file holds built in as
 constants, so the compiler drops the work behind options that are off and effects run faster;
 the settings cannot change until it is off again, and the effect rows say so instead of listing
-them. ReShade reads its whole configuration again whenever an add-on writes to it through the
+them. It is the Performance mode switch below the effect list. ReShade reads its whole configuration again whenever an add-on writes to it through the
 runtime (`ReShadeSetConfigValue` calls `load_config`, as in 6.8.0), the step its own Reload
 button takes, so the switch saves the preset, writes `PerformanceMode` and asks for a reload of
 every effect, and `ReShade.log` records the change. Effects over UI has
@@ -177,3 +177,56 @@ no Windows counterpart, since the overlay draws after Roblox's UI. Out of scope 
 overlay process's other settings (frame pacing, depth views) and recording, which need a
 bridge between the add-on and `overlay.exe`. The settings cards, keybinds and folders have not
 yet been checked on Windows.
+
+## Floating menu and full effect library
+
+[ADR 0041](../../docs/adr/0041-windows-menu-floats-and-browses-the-installed-effect-library.md)
+supersedes the pinned sidebar layout. Drag the top strip to place the menu anywhere inside
+the game viewport; resize its edges to change its dimensions. Position and size persist in
+`PrismShade.ini` and stay within the viewport after resolution changes.
+
+At startup the add-on disables ReShade's disabled-effect load skipping, so the current preset
+does not restrict discovery, and the **All effects** checkbox beside the search field shows every
+technique ReShade loaded: the preset's effects first, then the rest in ReShade's render
+order, dimmed until switched on, timed techniques and depth effects included. Hidden helpers
+show dimmed and off; their effect controls them. This does not install every third-party
+shader: use Advanced view to configure shader folders and inspect compilation failures, then
+reload.
+
+The status area reads the host's live `OverlayDepth` status. The pane shows a short depth
+caption, and the status tooltip carries the full notice; narrow windows retain that tooltip.
+Capture reports unavailable, fresh hook readback reports an unvalidated candidate, and setup
+reports a synthetic test pattern. The current host never emits the reserved validated-depth
+state. Depth effects remain in the library regardless of that state.
+
+### Reference Fluent layout
+
+[ADR 0043](../../docs/adr/0043-windows-menu-follows-the-light-and-dark-fluent-reference.md)
+supersedes ADR 0042's icon strip. A wide window has a text navigation pane and a content
+area; a narrow window uses text pivots above the page. Drag the title strip and resize the
+window edges. Plain effect rows keep independent expand and enable controls, shader names
+when space permits, drag reordering and context actions. The effect list scrolls independently
+of its master Effects and Performance mode switches. Status and Advanced stay in the pane
+or the narrow footer.
+
+Appearance offers Light, Charcoal, Midnight and Black, accent tiles and a custom color,
+opacity, text size and Compact rows. Light is the default; existing saved dark tone values
+retain their meanings. The pane uses translucent tint, with no scene blur or extra render
+target. All action icons use ReShade's Fork Awesome glyphs; navigation uses text labels.
+The native prototype uses the same shell with sample data and an upstream Fork Awesome font.
+Live appearance and persistence inside ReShade on Windows still require tester controls.
+
+
+### Rounded acrylic details
+
+[ADR 0044](../../docs/adr/0044-rounded-fluent-controls-use-cached-acrylic-grain.md) restores
+adjustable roundness and adds static acrylic grain to the navigation pane only. The main
+content and the game backdrop stay clean. `MSMenuGrain.h` generates a deterministic 64 by 64
+RGBA tile; the add-on uploads its 16 KiB resource once per D3D11 effect runtime and releases
+it when that runtime is destroyed. Failed texture creation leaves grain off and logs why.
+There are no scene copies, blur passes, per-frame texture uploads or animated noise.
+
+Settings exposes Roundness, Acrylic grain and Animations. Turning animations off makes
+switches and hover/selection states update immediately. Grain strength zero skips its draw
+commands. Both preferences survive normal save/load. Runtime texture lifetime, GPU timings
+and ReShade appearance on Windows remain tester controls.
