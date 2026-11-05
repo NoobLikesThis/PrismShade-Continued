@@ -433,6 +433,12 @@ P ps(V input) {
       return diagnostics.fail("Fixture shader creation failed");
 
    Handle checker;
+   Handle positiveDepth;
+   if (manual || automatic) {
+      const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(GetCurrentProcessId());
+      positiveDepth.reset(CreateEventW(nullptr, TRUE, FALSE, name.c_str()));
+      if (!positiveDepth) return diagnostics.win32_failure("CreateEventW positive depth");
+   }
    ManualChildren manualChildren;
    if (observation) {
       const int result = observation_control(directory, swap.Get(), diagnostics);
@@ -492,7 +498,12 @@ P ps(V input) {
          DispatchMessageW(&message);
       }
       const ULONGLONG elapsed = GetTickCount64() - began;
-      const bool depthOn = !check || relaunched || elapsed < (manual ? 4500U : 2500U);
+      const bool overlaySawDepth = positiveDepth && WaitForSingleObject(positiveDepth.get(), 0) == WAIT_OBJECT_0;
+      const bool duplicateDone = manualChildren.duplicate
+         && WaitForSingleObject(manualChildren.duplicate.get(), 0) == WAIT_OBJECT_0;
+      // Keep depth available until the overlay verifies it and any duplicate can activate it.
+      const bool depthOn = !check || relaunched
+         || (positiveDepth ? !overlaySawDepth || (manual && !duplicateDone) : elapsed < 2500U);
       const float clear[] = {0.05F, 0.05F, 0.05F, 1.0F};
       context->ClearRenderTargetView(colorView.Get(), clear);
       context->ClearDepthStencilView(depthView.Get(), D3D11_CLEAR_DEPTH, 0.0F, 0);
@@ -506,7 +517,7 @@ P ps(V input) {
       context->PSSetShader(pixel.Get(), nullptr, 0);
       if (depthOn) context->Draw(3, 0);
       if (!diagnostics.graphics_result("Fixture Present", swap->Present(1, 0))) return diagnostics.fail("Host presentation failed");
-      if (manual && elapsed >= 1500 && !manualChildren.duplicate) {
+      if (manual && overlaySawDepth && !manualChildren.duplicate) {
          manualChildren.duplicate = launch(directory, OverlayExecutable, L"", diagnostics);
          if (!manualChildren.duplicate) return diagnostics.fail("Duplicate renderer did not launch");
       }

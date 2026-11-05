@@ -610,6 +610,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    bool colorControl = false;
    bool depthControl = false;
    bool depthRenderControl = false;
+   Handle positiveDepth;
+   if (check) {
+      const auto name = L"Local\\PrismShadePositiveDepth-" + std::to_wstring(targetPid);
+      positiveDepth.reset(OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str()));
+   }
    bool passed = false;
    bool done = false;
    bool fatal = false;
@@ -905,6 +910,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();
+      if (positiveDepth && colorControl && depthControl && depthRenderControl) {
+         if (!SetEvent(positiveDepth.get())) {
+            std::fprintf(log, "ERROR signal positive depth error=%lu\n", GetLastError());
+            fatal = true;
+            break;
+         }
+         positiveDepth.reset();
+      }
       if (!currentColor) {
          Sleep(10);
       } else if (windowCapture) {
