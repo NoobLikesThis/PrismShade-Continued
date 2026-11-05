@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "MSMenuIcons.h"
@@ -14,17 +15,16 @@ namespace prismshade::menu {
 
 namespace {
 
-// Fluent's 2017 metrics in font sizes, at Segoe UI 15: a 32 px title bar,
-// 40 px navigation items and list rows, a 240 px pane, a 44 by 20 toggle.
+// The familiar sidebar and labeled rows, with Material sizing and switches.
 constexpr float kWideFromFonts = 34.0f;
-constexpr float kPaneFonts = 15.0f;
+constexpr float kPaneFonts = 12.5f;
 constexpr float kTitleBarFonts = 2.15f;
-constexpr float kNavItemFonts = 2.67f;
+constexpr float kNavItemFonts = 3.0f;
 constexpr float kRowFonts = 2.67f;
 constexpr float kCompactRowFonts = 2.15f;
 constexpr float kPivotFonts = 2.9f;
-constexpr float kToggleWidthFonts = 2.93f;
-constexpr float kToggleHeightFonts = 1.33f;
+constexpr float kToggleWidthFonts = 3.25f;
+constexpr float kToggleHeightFonts = 2.0f;
 constexpr float kCheckFonts = 1.33f;
 constexpr float kTitleScale = 1.75f;
 constexpr float kSubtitleScale = 1.33f;
@@ -117,27 +117,21 @@ float toggle_progress(bool value)
    return shown;
 }
 
-// Fluent's toggle: a bordered track that fills with the accent, a dark knob
-// that turns white on it.
+// Material's 52 by 32 dp switch: tonal track, outlined when off.
 void draw_toggle(ImDrawList *draw, ImVec2 origin, float shown, bool hovered, float dim)
 {
-   float font = ImGui::GetFontSize();
-   float width = font * kToggleWidthFonts;
-   float height = font * kToggleHeightFonts;
-   float border = std::max(1.5f, font * 0.13f);
-   ImVec2 end = ImVec2(origin.x + width, origin.y + height);
-   ImVec4 text = palette().text;
-   ImVec4 accent = palette().accent;
-   ImVec4 fill = mixed(ImVec4(1.0f, 1.0f, 1.0f, 0.0f), hovered ? darker(accent, 0.15f) : accent, shown);
-   ImVec4 outline = mixed(with_alpha(text, hovered ? 0.95f : 0.8f), with_alpha(accent, 0.0f), shown);
-   float knob_radius = height * 0.25f;
-   float knob_travel = width - height;
-   ImVec2 knob = ImVec2(origin.x + height * 0.5f + knob_travel * shown, origin.y + height * 0.5f);
-   ImVec4 knob_color = mixed(with_alpha(text, 0.9f), ImVec4(1.0f, 1.0f, 1.0f, 1.0f), shown);
-
-   draw->AddRectFilled(origin, end, ImGui::GetColorU32(with_alpha(fill, fill.w * dim)), height * 0.5f);
-   draw->AddRect(origin, end, ImGui::GetColorU32(with_alpha(outline, outline.w * dim)), height * 0.5f, 0, border);
-   draw->AddCircleFilled(knob, knob_radius, ImGui::GetColorU32(with_alpha(knob_color, knob_color.w * dim)));
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const ShellSurface surface = shell_current_surface();
+   const float width = 52.0f * dp, height = 32.0f * dp;
+   const ImVec2 end(origin.x + width, origin.y + height);
+   ImVec4 fill = mixed(surface.field, surface.accent, shown);
+   draw->AddRectFilled(origin, end, ImGui::GetColorU32(with_alpha(fill, dim)), height * 0.5f);
+   draw->AddRect(origin, end, ImGui::GetColorU32(with_alpha(surface.text_secondary, (1.0f - shown) * dim)), height * 0.5f, 0, 2.0f * dp);
+   const float radius = (8.0f + 4.0f * shown) * dp;
+   const ImVec2 knob(origin.x + (16.0f + 20.0f * shown) * dp, origin.y + height * 0.5f);
+   if (hovered) draw->AddCircleFilled(knob, 20.0f * dp, ImGui::GetColorU32(with_alpha(surface.accent, 0.08f)));
+   const ImVec4 on = surface.on_accent;
+   draw->AddCircleFilled(knob, radius, ImGui::GetColorU32(with_alpha(mixed(surface.text_secondary, on, shown), dim)));
 }
 
 float transition(bool active, ImGuiID channel)
@@ -229,31 +223,24 @@ void shell_grain(ImVec2 origin, ImVec2 size)
 
 ShellSurface shell_surface(const Prefs &prefs)
 {
-   float opacity = prefs.window_opacity;
+   const auto &role = material_scheme(prefs);
+   const float opacity = prefs.window_opacity;
    ShellSurface surface;
-   surface.pane = ImVec4(0.96f, 0.96f, 0.97f, 0.82f * opacity);
-   surface.content = ImVec4(1.0f, 1.0f, 1.0f, 0.97f * opacity);
-   surface.text = black(0.9f);
-   surface.text_secondary = black(0.55f);
-   surface.divider = black(0.1f);
-   surface.hover = black(0.06f);
-   surface.pressed = black(0.11f);
-   surface.field = ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-   surface.button = black(0.13f);
-   if (prefs.tone != Tone::light) {
-      ImVec4 base = prefs.tone == Tone::midnight ? ImVec4(0.055f, 0.075f, 0.12f, 1.0f)
-         : prefs.tone == Tone::black ? ImVec4(0.025f, 0.025f, 0.03f, 1.0f) : ImVec4(0.10f, 0.11f, 0.12f, 1.0f);
-      surface.pane = with_alpha(darker(base, 0.12f), opacity * 0.90f);
-      surface.content = with_alpha(base, opacity * 0.98f);
-      surface.text = ImVec4(1.0f, 1.0f, 1.0f, 0.92f);
-      surface.text_secondary = ImVec4(1.0f, 1.0f, 1.0f, 0.60f);
-      surface.divider = ImVec4(1.0f, 1.0f, 1.0f, 0.12f);
-      surface.hover = ImVec4(1.0f, 1.0f, 1.0f, 0.07f);
-      surface.pressed = ImVec4(1.0f, 1.0f, 1.0f, 0.12f);
-      surface.field = mixed(base, ImVec4(1.0f, 1.0f, 1.0f, 1.0f), 0.06f);
-      surface.button = ImVec4(1.0f, 1.0f, 1.0f, 0.14f);
-   }
-   surface.accent = accent_color(prefs);
+   const bool dark = prefs.tone != Tone::light;
+   const ImVec4 blue = ImVec4(0.025f, 0.055f, 0.12f, 1.0f);
+   const ImVec4 pane = dark ? mixed(material_color(role.surface), blue, 0.5f) : material_color(role.surface);
+   surface.pane = with_alpha(pane, opacity * 0.9f);
+   const ImVec4 content = dark ? mixed(material_color(role.surface_container_low), blue, 0.25f) : material_color(role.surface_container_low);
+   surface.content = with_alpha(content, opacity * 0.97f);
+   surface.text = material_color(role.on_surface);
+   surface.text_secondary = material_color(role.on_surface_variant);
+   surface.divider = material_color(role.outline_variant);
+   surface.hover = with_alpha(material_color(role.on_surface), kMSStateHover);
+   surface.pressed = with_alpha(material_color(role.on_surface), kMSStatePressed);
+   surface.field = material_color(role.surface_container_highest);
+   surface.button = material_color(role.secondary_container);
+   surface.accent = material_color(role.primary);
+   surface.on_accent = material_color(role.on_primary);
    surface.compact = prefs.compact_rows;
    surface.rounding = prefs.rounding;
    surface.grain_strength = prefs.grain_strength;
@@ -347,18 +334,18 @@ ShellBarAction shell_title_bar(const char *title)
    bool close_held = ImGui::IsItemActive();
 
    if (close_hovered) {
-      ImVec4 red = close_held ? darker(palette().danger, 0.2f) : palette().danger;
+      ImVec4 red = close_held ? surface.pressed : surface.hover;
 
       draw->AddRectFilled(close_origin, ImVec2(close_origin.x + close_width, close_origin.y + height), ImGui::GetColorU32(red),
                           ImGui::GetStyle().WindowRounding, ImDrawFlags_RoundCornersTopRight);
    }
 
-   ImVec2 glyph = ImGui::CalcTextSize(MS_ICON_CANCEL);
-   ImU32 ink = ImGui::GetColorU32(close_hovered ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : surface.text);
+   const ImU32 ink = ImGui::GetColorU32(surface.text);
+   const ImVec2 centre(close_origin.x + close_width * 0.5f, close_origin.y + height * 0.5f);
+   const float reach = font * 0.25f;
+   draw->AddLine(ImVec2(centre.x - reach, centre.y - reach), ImVec2(centre.x + reach, centre.y + reach), ink, 1.5f);
+   draw->AddLine(ImVec2(centre.x + reach, centre.y - reach), ImVec2(centre.x - reach, centre.y + reach), ink, 1.5f);
 
-   draw->AddText(ImVec2(close_origin.x + (close_width - glyph.x) * 0.5f, close_origin.y + (height - glyph.y) * 0.5f), ink,
-                 MS_ICON_CANCEL);
-   ImGui::SetItemTooltip("Close");
    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
 
    return action;
@@ -389,38 +376,53 @@ void shell_pane_begin()
 
 bool shell_nav_item(const char *label, bool selected)
 {
-   float font = ImGui::GetFontSize();
-   float width = ImGui::GetContentRegionAvail().x;
-   float height = font * kNavItemFonts;
-   ImVec2 origin = ImGui::GetCursorScreenPos();
-   ImDrawList *draw = ImGui::GetWindowDrawList();
-   ShellSurface surface = shell_current_surface();
-
+   const float font = ImGui::GetFontSize(), dp = font / 16.0f;
+   const float width = ImGui::GetContentRegionAvail().x, height = font * kNavItemFonts;
+   const ImVec2 origin = ImGui::GetCursorScreenPos();
    ImGui::PushID(label);
-   bool pressed = ImGui::InvisibleButton("##nav", ImVec2(width, height), ImGuiButtonFlags_EnableNav);
-   bool hovered = ImGui::IsItemHovered();
-   bool held = ImGui::IsItemActive();
+   const bool pressed = ImGui::InvisibleButton("##nav", ImVec2(width, height), ImGuiButtonFlags_EnableNav);
+   const bool hovered = ImGui::IsItemHovered(), held = ImGui::IsItemActive();
+   const float selection = transition(selected, 0x7731u);
    ImGui::PopID();
-
-   ImVec2 end = ImVec2(origin.x + width, origin.y + height);
-
-   float highlight = transition(held || hovered || selected, 0x3127u);
-   float selection = transition(selected, 0x7731u);
-   if (highlight > 0.001f) {
-      ImVec4 fill = held ? surface.pressed : surface.hover;
-      draw->AddRectFilled(origin, end, ImGui::GetColorU32(with_alpha(fill, fill.w * highlight)), font * surface.rounding * 0.4f);
+   const ShellSurface surface = shell_current_surface();
+   ImDrawList *draw = ImGui::GetWindowDrawList();
+   const ImVec2 pill(origin.x + 4.0f * dp, origin.y + 5.0f * dp);
+   const ImVec2 end(origin.x + width - 4.0f * dp, origin.y + height - 5.0f * dp);
+   if (selection > 0.001f) draw->AddRectFilled(pill, end, ImGui::GetColorU32(with_alpha(surface.button, selection)), 16.0f * dp);
+   if (hovered || held) draw->AddRectFilled(pill, end, ImGui::GetColorU32(held ? surface.pressed : surface.hover), 16.0f * dp);
+   if (selection > 0.001f) draw->AddRectFilled(ImVec2(pill.x, pill.y + 9 * dp), ImVec2(pill.x + 3 * dp, end.y - 9 * dp), ImGui::GetColorU32(with_alpha(surface.accent, selection)), 1.5f * dp);
+   const ImVec2 centre(pill.x + 22.0f * dp, origin.y + height * 0.5f);
+   const ImU32 ink = ImGui::GetColorU32(selected ? surface.text : surface.text_secondary);
+   const float line = 1.7f * dp;
+   if (std::strcmp(label, "Effects") == 0) {
+      for (int i = -1; i <= 1; ++i) {
+         const float y = centre.y + static_cast<float>(i) * 6.0f * dp;
+         draw->AddLine(ImVec2(centre.x - 10 * dp, y), ImVec2(centre.x + 10 * dp, y), ink, line);
+         const float x = centre.x + (i == 0 ? 4 : -4) * dp;
+         draw->AddCircleFilled(ImVec2(x, y), 3 * dp, ink);
+      }
+   } else if (std::strcmp(label, "Performance") == 0) {
+      for (int i = 0; i < 3; ++i) {
+         const float x = centre.x + static_cast<float>(i - 1) * 7 * dp;
+         const float h = static_cast<float>(i == 1 ? 19 : i == 0 ? 10 : 14) * dp;
+         draw->AddRectFilled(ImVec2(x - 2 * dp, centre.y + 10 * dp - h), ImVec2(x + 2 * dp, centre.y + 10 * dp), ink, dp);
+      }
+   } else if (std::strcmp(label, "Settings") == 0) {
+      draw->AddCircle(centre, 8 * dp, ink, 24, line);
+      draw->AddCircle(centre, 3 * dp, ink, 16, line);
+      for (int i = 0; i < 8; ++i) {
+         const float angle = static_cast<float>(i) * 0.78539816f;
+         const float x = std::cos(angle), y = std::sin(angle);
+         draw->AddLine(ImVec2(centre.x + x * 8 * dp, centre.y + y * 8 * dp), ImVec2(centre.x + x * 11 * dp, centre.y + y * 11 * dp), ink, 3 * dp);
+      }
+   } else {
+      draw->AddCircle(centre, 10 * dp, ink, 24, line);
+      draw->AddCircleFilled(ImVec2(centre.x, centre.y - 5 * dp), dp, ink);
+      draw->AddLine(ImVec2(centre.x, centre.y - dp), ImVec2(centre.x, centre.y + 6 * dp), ink, line);
    }
-
-   if (selection > 0.001f) {
-      float bar = std::max(2.0f, font * kAccentBarFonts);
-      float inset = height * 0.25f;
-
-      draw->AddRectFilled(ImVec2(origin.x + font * 0.35f, origin.y + inset), ImVec2(origin.x + font * 0.35f + bar, end.y - inset),
-                          ImGui::GetColorU32(with_alpha(surface.accent, selection)), bar * 0.5f);
-   }
-
-   draw->AddText(ImVec2(origin.x + font * 1.2f, origin.y + (height - font) * 0.5f), ImGui::GetColorU32(surface.text), label);
-
+   draw->PushClipRect(ImVec2(pill.x + 44 * dp, pill.y), end, true);
+   draw->AddText(ImVec2(pill.x + 44 * dp, origin.y + (height - font) * 0.5f), ink, label);
+   draw->PopClipRect();
    return pressed;
 }
 
@@ -431,46 +433,28 @@ void shell_pane_end()
 
 int shell_pivot(const char *const *labels, int count, int selected)
 {
-   float font = ImGui::GetFontSize();
-   float height = font * kPivotFonts;
-   ImVec2 origin = ImGui::GetCursorScreenPos();
+   const float font = ImGui::GetFontSize(), height = font * kPivotFonts;
+   const float width = ImGui::GetContentRegionAvail().x / static_cast<float>(std::max(1, count));
+   const ImVec2 origin = ImGui::GetCursorScreenPos();
+   const ShellSurface surface = shell_current_surface();
    ImDrawList *draw = ImGui::GetWindowDrawList();
-   ShellSurface surface = shell_current_surface();
-   float x = origin.x + font * 1.5f;
    int pressed = -1;
-
-   for (int index = 0; index < count; index++) {
-      bool is_selected = index == selected;
-      float text_width = ImGui::CalcTextSize(labels[index]).x;
-      float item_width = text_width + font * 1.2f;
-
+   for (int index = 0; index < count; ++index) {
+      const float x = origin.x + width * static_cast<float>(index);
       ImGui::SetCursorScreenPos(ImVec2(x, origin.y));
       ImGui::PushID(index);
-
-      if (ImGui::InvisibleButton("##pivot", ImVec2(item_width, height), ImGuiButtonFlags_EnableNav)) {
-         pressed = index;
-      }
-
-      bool hovered = ImGui::IsItemHovered();
+      if (ImGui::InvisibleButton("##page", ImVec2(width, height), ImGuiButtonFlags_EnableNav)) pressed = index;
+      const bool hovered = ImGui::IsItemHovered();
       ImGui::PopID();
-
-      ImVec4 ink = is_selected ? surface.text : with_alpha(surface.text, hovered ? 0.8f : 0.55f);
-
-      draw->AddText(ImVec2(x + font * 0.6f, origin.y + (height - font) * 0.5f), ImGui::GetColorU32(ink), labels[index]);
-
-      if (is_selected) {
-         float bar = std::max(2.0f, font * kAccentBarFonts);
-
-         draw->AddRectFilled(ImVec2(x + font * 0.6f, origin.y + height - bar - font * 0.3f),
-                             ImVec2(x + font * 0.6f + text_width, origin.y + height - font * 0.3f),
-                             ImGui::GetColorU32(surface.accent));
-      }
-
-      x += item_width;
+      const bool active = selected == index;
+      if (active || hovered) draw->AddRectFilled(ImVec2(x + 2, origin.y + 4), ImVec2(x + width - 2, origin.y + height - 4),
+         ImGui::GetColorU32(active ? surface.button : surface.hover), height * 0.5f);
+      const float scale = std::min(0.85f, (width - 10) / std::max(1.0f, ImGui::CalcTextSize(labels[index]).x));
+      const float text_width = ImGui::CalcTextSize(labels[index]).x * scale;
+      sized_text(draw, ImVec2(x + (width - text_width) * 0.5f, origin.y + (height - font * scale) * 0.5f), scale,
+         ImGui::GetColorU32(active ? surface.text : surface.text_secondary), labels[index]);
    }
-
    ImGui::SetCursorScreenPos(ImVec2(origin.x, origin.y + height));
-
    return pressed;
 }
 
@@ -806,7 +790,9 @@ bool shell_slider_row(const char *id, const char *label, float *value, float min
    float middle = origin.y + frame * 0.5f;
    ShellSurface surface = shell_current_surface();
 
-   bool changed = ImGui::SliderFloat(id, value, minimum, maximum, "", ImGuiSliderFlags_AlwaysClamp);
+   ImGui::PushID(id);
+   bool changed = ImGui::SliderFloat("##value", value, minimum, maximum, "", ImGuiSliderFlags_AlwaysClamp);
+   ImGui::PopID();
    ImGui::PopStyleColor(6);
 
    bool editing_text = ImGui::IsItemActive() && ImGui::GetIO().KeyCtrl;
@@ -1298,7 +1284,7 @@ ShellPathRow shell_path_row(const char *id, const char *button_label, float butt
 
    // Stacked rows read as a list, so the folder glyphs line up on the left.
    ImGui::PushStyleVar(ImGuiStyleVar_ButtonTextAlign, ImVec2(0.0f, 0.5f));
-   row.open = ImGui::Button(button_label, ImVec2(button_width, 0.0f));
+   row.open = material_button(button_label, ImVec2(button_width, 0.0f));
    ImGui::PopStyleVar();
    ImGui::SetItemTooltip("Open this folder in Explorer.");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
@@ -1312,7 +1298,7 @@ ShellPathRow shell_path_row(const char *id, const char *button_label, float butt
    ImGui::SetItemTooltip("%s", box_tooltip);
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   row.copy = ImGui::Button(MS_ICON_COPY "##copy", ImVec2(frame, frame));
+   row.copy = material_button(MS_ICON_COPY "##copy", ImVec2(frame, frame));
    ImGui::SetItemTooltip("Copy the path.");
 
    ImGui::PopID();

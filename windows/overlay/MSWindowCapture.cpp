@@ -11,9 +11,8 @@
 
 // The capture types are WinRT ABI interfaces. The shipping MSVC build takes
 // Microsoft's declarations from the Windows SDK, so the vtables and IIDs are
-// theirs. MinGW's SDK stops at IGraphicsCaptureSession, so the cross-compile
-// check carries the same declarations here; it compiles the class and never
-// ships.
+// theirs. MinGW's SDK stops at IGraphicsCaptureSession, so the cross build
+// carries the matching declarations here.
 #ifdef _MSC_VER
 #pragma warning(push, 3)
 #include <windows.graphics.capture.h>
@@ -24,7 +23,11 @@
 
 namespace prismshade::windows {
 
-namespace {
+// These interfaces are implemented by Windows, outside this translation unit.
+// Internal linkage lets GCC treat the hierarchy as closed and replace WinRT
+// vtable calls with __cxa_pure_virtual, even though activation succeeded.
+// Keep the ABI types in a named namespace, including optional SDK extensions.
+namespace capture_detail {
 
 #define PRISMSHADE_IID(Interface, l, w1, w2, b1, b2, b3, b4, b5, b6, b7, b8) \
    template <> \
@@ -310,6 +313,8 @@ private:
 };
 
 }
+
+using namespace capture_detail;
 
 struct WindowCapture::State {
    HWND window = nullptr;

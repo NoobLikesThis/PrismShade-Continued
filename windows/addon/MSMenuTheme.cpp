@@ -1,176 +1,145 @@
 #include "MSMenuTheme.h"
 
+#include <algorithm>
+
 namespace prismshade::menu {
 
 namespace {
-
-constexpr float kScrollbarSizeFonts = 0.6f;
-
-// Fluent's light palette: near-black text, Windows' blue, and its green,
-// orange and red for status.
-const Palette kDefaultPalette = {
-   ImVec4(0.0f, 0.0f, 0.0f, 0.90f),
-   ImVec4(0.0f, 0.0f, 0.0f, 0.55f),
-   ImVec4(0.0f, 120.0f / 255.0f, 215.0f / 255.0f, 1.00f),
-   ImVec4(16.0f / 255.0f, 137.0f / 255.0f, 62.0f / 255.0f, 1.00f),
-   ImVec4(202.0f / 255.0f, 80.0f / 255.0f, 16.0f / 255.0f, 1.00f),
-   ImVec4(232.0f / 255.0f, 17.0f / 255.0f, 35.0f / 255.0f, 1.00f),
-};
-
 const Palette *g_active_palette = nullptr;
-
-ImVec4 black(float alpha)
-{
-   return ImVec4(0.0f, 0.0f, 0.0f, alpha);
+const Palette kDefaultPalette = {
+   ImVec4(0.90f, 0.89f, 0.92f, 1.0f), ImVec4(0.77f, 0.76f, 0.80f, 1.0f),
+   ImVec4(0.69f, 0.78f, 1.0f, 1.0f), ImVec4(0.4f, 0.85f, 0.55f, 1.0f),
+   ImVec4(1.0f, 0.75f, 0.35f, 1.0f), ImVec4(1.0f, 0.70f, 0.67f, 1.0f),
+};
 }
 
-ImVec4 with_alpha(const ImVec4 &color, float alpha)
+ImVec4 material_color(std::uint32_t argb)
 {
-   return ImVec4(color.x, color.y, color.z, alpha);
+   return ImVec4(static_cast<float>((argb >> 16) & 255) / 255.0f,
+      static_cast<float>((argb >> 8) & 255) / 255.0f, static_cast<float>(argb & 255) / 255.0f, 1.0f);
 }
 
-ImVec4 darker(const ImVec4 &color, float amount)
+const MSMaterialScheme &material_scheme(const Prefs &prefs)
 {
-   float keep = 1.0f - amount;
-
-   return ImVec4(color.x * keep, color.y * keep, color.z * keep, color.w);
-}
-
-}
-
-ImVec4 accent_color(const Prefs &prefs)
-{
-   if (prefs.accent_enabled) {
-      return ImVec4(prefs.accent[0], prefs.accent[1], prefs.accent[2], 1.0f);
+   auto channel = [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
+   const std::uint32_t seed = prefs.accent_enabled ? 0xFF000000u | (channel(prefs.accent[0]) << 16)
+      | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2]) : 0xFF6496F0u;
+   const bool dark = prefs.tone != Tone::light;
+   static std::uint32_t previous_seed = 0;
+   static bool previous_dark = false;
+   static MSMaterialScheme scheme{};
+   if (seed != previous_seed || dark != previous_dark) {
+      scheme = ms_material_scheme(seed, dark);
+      previous_seed = seed;
+      previous_dark = dark;
    }
-
-   return kDefaultPalette.accent;
+   return scheme;
 }
 
-// Fluent's light controls over a white content area: white boxes with grey
-// borders, grey buttons, and the accent on marks, grabs, selections and
-// links.
+ImVec4 accent_color(const Prefs &prefs) { return material_color(material_scheme(prefs).primary); }
+
 void theme_colors(const Prefs &prefs, ImVec4 *colors)
 {
-   ImVec4 accent = accent_color(prefs);
-   bool dark = prefs.tone != Tone::light;
-   ImVec4 white = dark ? ImVec4(0.13f, 0.14f, 0.16f, 1.0f) : ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-   auto neutral = [dark](float alpha) { return dark ? ImVec4(1.0f, 1.0f, 1.0f, alpha) : black(alpha); };
-
-   for (int index = 0; index < ImGuiCol_COUNT; index++) {
-      colors[index] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-   }
-
-   colors[ImGuiCol_Text] = neutral(0.90f);
-   colors[ImGuiCol_TextDisabled] = neutral(0.55f);
-   colors[ImGuiCol_WindowBg] = white;
-   colors[ImGuiCol_ChildBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-   colors[ImGuiCol_Border] = neutral(0.32f);
-   colors[ImGuiCol_FrameBg] = white;
-   colors[ImGuiCol_FrameBgHovered] = white;
-   colors[ImGuiCol_FrameBgActive] = white;
-   colors[ImGuiCol_TitleBg] = white;
-   colors[ImGuiCol_TitleBgCollapsed] = white;
-   colors[ImGuiCol_TitleBgActive] = white;
-   colors[ImGuiCol_MenuBarBg] = white;
-   colors[ImGuiCol_ScrollbarBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.0f);
-   colors[ImGuiCol_ScrollbarGrab] = neutral(0.22f);
-   colors[ImGuiCol_ScrollbarGrabHovered] = neutral(0.35f);
-   colors[ImGuiCol_ScrollbarGrabActive] = neutral(0.45f);
-   colors[ImGuiCol_PopupBg] = with_alpha(white, 0.98f);
+   const auto &role = material_scheme(prefs);
+   const ImVec4 text = material_color(role.on_surface);
+   const ImVec4 secondary = material_color(role.on_surface_variant);
+   const ImVec4 accent = material_color(role.primary);
+   auto layer = [&role](std::uint32_t base, float amount) {
+      return material_color(ms_material_blend(base, role.on_surface, amount));
+   };
+   for (int i = 0; i < ImGuiCol_COUNT; ++i) colors[i] = text;
+   colors[ImGuiCol_Text] = text;
+   colors[ImGuiCol_TextDisabled] = secondary;
+   colors[ImGuiCol_WindowBg] = material_color(role.surface_container_low);
+   colors[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
+   colors[ImGuiCol_PopupBg] = material_color(role.surface_container_high);
+   colors[ImGuiCol_Border] = material_color(role.outline_variant);
+   colors[ImGuiCol_BorderShadow] = ImVec4(0, 0, 0, 0);
+   colors[ImGuiCol_FrameBg] = material_color(role.surface_container_highest);
+   colors[ImGuiCol_FrameBgHovered] = layer(role.surface_container_highest, kMSStateHover);
+   colors[ImGuiCol_FrameBgActive] = layer(role.surface_container_highest, kMSStatePressed);
+   colors[ImGuiCol_TitleBg] = material_color(role.surface_container_low);
+   colors[ImGuiCol_TitleBgActive] = material_color(role.surface_container_low);
+   colors[ImGuiCol_TitleBgCollapsed] = material_color(role.surface);
+   colors[ImGuiCol_MenuBarBg] = material_color(role.surface_container);
+   colors[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+   colors[ImGuiCol_ScrollbarGrab] = material_color(role.outline);
+   colors[ImGuiCol_ScrollbarGrabHovered] = secondary;
+   colors[ImGuiCol_ScrollbarGrabActive] = accent;
    colors[ImGuiCol_CheckMark] = accent;
    colors[ImGuiCol_SliderGrab] = accent;
-   colors[ImGuiCol_SliderGrabActive] = darker(accent, 0.2f);
-   colors[ImGuiCol_Button] = neutral(0.06f);
-   colors[ImGuiCol_ButtonHovered] = neutral(0.12f);
-   colors[ImGuiCol_ButtonActive] = neutral(0.20f);
-   colors[ImGuiCol_Header] = neutral(0.06f);
-   colors[ImGuiCol_HeaderHovered] = neutral(0.10f);
-   colors[ImGuiCol_HeaderActive] = neutral(0.14f);
-   colors[ImGuiCol_Separator] = neutral(0.10f);
+   colors[ImGuiCol_SliderGrabActive] = accent;
+   colors[ImGuiCol_Button] = material_color(role.secondary_container);
+   colors[ImGuiCol_ButtonHovered] = layer(role.secondary_container, kMSStateHover);
+   colors[ImGuiCol_ButtonActive] = layer(role.secondary_container, kMSStatePressed);
+   colors[ImGuiCol_Header] = material_color(role.secondary_container);
+   colors[ImGuiCol_HeaderHovered] = layer(role.surface_container, kMSStateHover);
+   colors[ImGuiCol_HeaderActive] = layer(role.surface_container, kMSStatePressed);
+   colors[ImGuiCol_Separator] = material_color(role.outline_variant);
    colors[ImGuiCol_SeparatorHovered] = accent;
    colors[ImGuiCol_SeparatorActive] = accent;
-   colors[ImGuiCol_ResizeGrip] = neutral(0.0f);
-   colors[ImGuiCol_ResizeGripHovered] = with_alpha(accent, 0.6f);
+   colors[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
+   colors[ImGuiCol_ResizeGripHovered] = accent;
    colors[ImGuiCol_ResizeGripActive] = accent;
-   colors[ImGuiCol_Tab] = neutral(0.0f);
-   colors[ImGuiCol_TabHovered] = neutral(0.06f);
-   colors[ImGuiCol_TabSelected] = neutral(0.0f);
+   colors[ImGuiCol_Tab] = material_color(role.surface_container);
+   colors[ImGuiCol_TabHovered] = material_color(role.secondary_container);
+   colors[ImGuiCol_TabSelected] = material_color(role.secondary_container);
    colors[ImGuiCol_TabSelectedOverline] = accent;
-   colors[ImGuiCol_TabDimmed] = neutral(0.0f);
-   colors[ImGuiCol_TabDimmedSelected] = neutral(0.0f);
+   colors[ImGuiCol_TabDimmed] = material_color(role.surface_container_low);
+   colors[ImGuiCol_TabDimmedSelected] = material_color(role.surface_container);
    colors[ImGuiCol_TabDimmedSelectedOverline] = accent;
    colors[ImGuiCol_PlotLines] = accent;
-   colors[ImGuiCol_PlotLinesHovered] = darker(accent, 0.2f);
+   colors[ImGuiCol_PlotLinesHovered] = material_color(role.tertiary);
    colors[ImGuiCol_PlotHistogram] = accent;
-   colors[ImGuiCol_PlotHistogramHovered] = darker(accent, 0.2f);
-   colors[ImGuiCol_TextSelectedBg] = with_alpha(accent, 0.30f);
-   colors[ImGuiCol_TableHeaderBg] = neutral(0.04f);
-   colors[ImGuiCol_TableBorderStrong] = neutral(0.20f);
-   colors[ImGuiCol_TableBorderLight] = neutral(0.10f);
-   colors[ImGuiCol_TableRowBgAlt] = neutral(0.03f);
-   colors[ImGuiCol_DragDropTarget] = accent;
-   colors[ImGuiCol_NavCursor] = with_alpha(accent, 0.8f);
-   colors[ImGuiCol_NavWindowingHighlight] = neutral(0.5f);
-   colors[ImGuiCol_NavWindowingDimBg] = neutral(0.2f);
-   colors[ImGuiCol_ModalWindowDimBg] = neutral(0.3f);
+   colors[ImGuiCol_PlotHistogramHovered] = material_color(role.tertiary);
+   colors[ImGuiCol_TextSelectedBg] = material_color(role.secondary_container);
+   colors[ImGuiCol_TableHeaderBg] = material_color(role.surface_container_high);
+   colors[ImGuiCol_TableBorderStrong] = material_color(role.outline_variant);
+   colors[ImGuiCol_TableBorderLight] = material_color(role.outline_variant);
+   colors[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0);
+   colors[ImGuiCol_TableRowBgAlt] = material_color(role.surface_container);
    colors[ImGuiCol_TextLink] = accent;
-   colors[ImGuiCol_InputTextCursor] = neutral(0.90f);
-   colors[ImGuiCol_TreeLines] = neutral(0.15f);
-   colors[ImGuiCol_DockingPreview] = with_alpha(accent, 0.7f);
-   colors[ImGuiCol_DockingEmptyBg] = white;
+   colors[ImGuiCol_InputTextCursor] = accent;
+   colors[ImGuiCol_NavCursor] = accent;
+   colors[ImGuiCol_DragDropTarget] = accent;
+   colors[ImGuiCol_DockingPreview] = material_color(role.primary_container);
+   colors[ImGuiCol_DockingEmptyBg] = material_color(role.surface);
+   colors[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.4f);
+   colors[ImGuiCol_NavWindowingDimBg] = ImVec4(0, 0, 0, 0.25f);
+   colors[ImGuiCol_NavWindowingHighlight] = secondary;
 }
 
-const Palette &palette()
-{
-   if (g_active_palette != nullptr) {
-      return *g_active_palette;
-   }
-
-   return kDefaultPalette;
-}
+const Palette &palette() { return g_active_palette ? *g_active_palette : kDefaultPalette; }
 
 ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
 {
-   palette_.accent = accent_color(prefs);
-   if (prefs.tone != Tone::light) {
-      palette_.text = ImVec4(1.0f, 1.0f, 1.0f, 0.92f);
-      palette_.text_disabled = ImVec4(1.0f, 1.0f, 1.0f, 0.60f);
-      palette_.success = ImVec4(0.40f, 0.85f, 0.55f, 1.0f);
-      palette_.warning = ImVec4(1.0f, 0.72f, 0.30f, 1.0f);
-   }
+   const auto &role = material_scheme(prefs);
+   palette_.text = material_color(role.on_surface);
+   palette_.text_disabled = material_color(role.on_surface_variant);
+   palette_.accent = material_color(role.primary);
+   palette_.danger = material_color(role.error);
    previous_ = g_active_palette;
    g_active_palette = &palette_;
-
    ImVec4 colors[ImGuiCol_COUNT];
    theme_colors(prefs, colors);
-
-   for (int index = 0; index < ImGuiCol_COUNT; index++) {
-      ImGui::PushStyleColor(index, colors[index]);
-   }
-
+   for (int i = 0; i < ImGuiCol_COUNT; ++i) ImGui::PushStyleColor(i, colors[i]);
    pushed_colors_ = ImGuiCol_COUNT;
-
-   // Small controls retain distinct corners at maximum roundness. Window
-   // curvature scales independently so checkboxes never turn into circles.
-   float font = ImGui::GetFontSize();
-   float scale = prefs.scale;
-
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, font * prefs.rounding * 0.85f);
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(10.0f * scale, 7.0f * scale));
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, font * prefs.rounding * 0.20f);
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * scale, 8.0f * scale));
-   ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(6.0f * scale, 4.0f * scale));
-   ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 24.0f * scale);
-   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, font * kScrollbarSizeFonts);
-   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 0.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 18.0f * scale);
-   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, font);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, font * prefs.rounding * 0.6f);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, font * prefs.rounding * 0.45f);
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 28.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
+   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 10.0f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * dp, 12.0f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8.0f * dp, 4.0f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 24.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 16.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 16.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
+   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
    pushed_vars_ = 16;
 }
@@ -180,6 +149,14 @@ ThemeScope::~ThemeScope()
    ImGui::PopStyleVar(pushed_vars_);
    ImGui::PopStyleColor(pushed_colors_);
    g_active_palette = previous_;
+}
+
+bool material_button(const char *label, const ImVec2 &size)
+{
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ImGui::GetFontSize() * 1.25f);
+   const bool pressed = ImGui::Button(label, size);
+   ImGui::PopStyleVar();
+   return pressed;
 }
 
 }

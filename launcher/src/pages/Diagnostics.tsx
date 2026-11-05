@@ -2,7 +2,7 @@ import { RiFileCopyLine, RiFolderOpenLine } from "@remixicon/react";
 import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 
-import { openPlace, readLog, type KitStatus, type Place, type SessionStatus } from "../api";
+import { openPlace, readLog, readOverlayLog, type KitStatus, type Place, type SessionStatus } from "../api";
 
 interface DiagnosticsProps {
    kit: KitStatus;
@@ -12,8 +12,227 @@ interface DiagnosticsProps {
 const POLL_MS = 2000;
 const LINES = 200;
 
+type LineKind = "plain" | "status" | "bad" | "dim";
+
+interface ParsedLine {
+   text: string;
+   kind: LineKind;
+   raw: string;
+}
+
+// Pull a named key=value from a log line, e.g. kv("HRESULT=0x1234 foo=bar", "HRESULT") → "0x1234"
+function kv(line: string, key: string): string {
+   const match = new RegExp(`${key}=(\\S+)`).exec(line);
+   return match?.[1] ?? "";
+}
+
+export function parseOverlayLine(raw: string): ParsedLine {
+   const line = raw.trim();
+
+   if (line.startsWith("CRASH ")) {
+      const exc = kv(line, "exception");
+      const addr = kv(line, "address");
+      const detail = kv(line, "detail");
+      const target = kv(line, "target_address");
+      if (exc) {
+         const code = Number(exc) >>> 0;
+         let name = `exception 0x${code.toString(16).toUpperCase().padStart(8, "0")}`;
+         if (code === 0xc0000005) name = "access violation (0xC0000005)";
+         else if (code === 0xc000001d) name = "illegal instruction (0xC000001D)";
+         else if (code === 0xc0000096) name = "privileged instruction (0xC0000096)";
+         else if (code === 0xc00000fd) name = "stack overflow (0xC00000FD)";
+         const module = kv(line, "module");
+         const offset = kv(line, "offset");
+         const where = module && module !== "unknown" && offset
+            ? ` in ${module}+${offset}${addr ? ` (${addr})` : ""}`
+            : addr ? ` at ${addr}` : "";
+         const op = detail && target ? ` (${detail} of ${target})` : "";
+         return { text: `CRASH: ${name}${where}${op}`, kind: "bad", raw };
+      }
+      return { text: raw, kind: "bad", raw };
+   }
+
+   if (line.startsWith("ERROR ")) {
+      const rest = line.slice(6);
+      let text = rest;
+      if (rest.startsWith("command line parsing")) text = `Failed to parse launch arguments (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("invalid launch")) text = "Invalid launch arguments";
+      else if (rest.startsWith("CreateWindowEx")) text = `Failed to create overlay window (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("target identity")) text = `Failed to open Roblox process (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("control worker start")) text = `Failed to start controller thread (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("layered window configuration")) text = "Failed to configure transparent window";
+      else if (rest.startsWith("feed startup")) text = `Failed to start frame feed (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("feed worker failure")) text = `Frame feed worker crashed (code ${kv(rest, "code")})`;
+      else if (rest.startsWith("D3D11 overlay initialization")) text = `Direct3D 11 init failed — ${kv(rest, "HRESULT")}`;
+      else if (rest.startsWith("draw/presentation")) text = `Render/present failed — ${kv(rest, "HRESULT")}`;
+      else if (rest.startsWith("window alignment")) text = `Failed to align overlay window (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("swapchain resize")) text = `Failed to resize swapchain — ${kv(rest, "HRESULT")}`;
+      else if (rest.startsWith("control worker exception:")) text = `Controller exception: ${rest.slice("control worker exception:".length).trim()}`;
+      else if (rest.startsWith("control worker unknown exception")) text = "Unknown controller exception (crash)";
+      else if (rest.startsWith("controller unavailable")) text = `Controller unavailable (error ${kv(rest, "error")})`;
+      else if (rest.startsWith("COLOR import failed")) text = `Color frame import failed — ${kv(rest, "HRESULT")}`;
+      return { text, kind: "bad", raw };
+   }
+
+   if (line.startsWith("START mode=")) {
+      const mode = kv(line, "mode");
+      const pid = kv(line, "target");
+      if (mode === "manual" && pid === "0") return { text: "Overlay started, waiting for the prepared Roblox session", kind: "status", raw };
+      if (mode === "game" || mode === "manual") return { text: `Overlay started, targeting Roblox (PID ${pid})`, kind: "status", raw };
+      if (mode === "setup" || mode === "capture-check") return { text: "Overlay started in preview/check mode", kind: "status", raw };
+      if (mode === "check") return { text: "Overlay started in compatibility check mode", kind: "status", raw };
+      return { text: `Overlay started (mode: ${mode})`, kind: "status", raw };
+   }
+
+   if (line.startsWith("START backend=")) {
+      const fq = kv(line, "frame-queue");
+      return { text: `Direct3D 11 initialized (frame queue: ${fq === "1" ? "low-latency" : "default"})`, kind: "status", raw };
+   }
+
+   if (line.startsWith("TARGET pid=")) {
+      return { text: `Attached to Roblox (PID ${kv(line, "pid")})`, kind: "status", raw };
+   }
+
+   if (line.startsWith("CAPTURE mode=")) {
+      const supported = kv(line, "supported");
+      const hr = kv(line, "HRESULT");
+      if (supported === "1") return { text: "Window capture supported on this Windows", kind: "status", raw };
+      return { text: `Window capture not supported on this Windows — ${hr}`, kind: "bad", raw };
+   }
+
+   if (line.startsWith("CAPTURE started")) {
+      const backend = kv(line, "backend");
+      const name = backend === "wgc" ? "WGC (Windows Graphics Capture)" : backend === "bitblt" ? "BitBlt (legacy)" : backend;
+      return { text: `Capture started — ${name}`, kind: "status", raw };
+   }
+
+   if (line.startsWith("CAPTURE start failed")) {
+      return { text: `Capture failed to start — ${kv(line, "HRESULT")}`, kind: "bad", raw };
+   }
+
+   if (line.startsWith("CAPTURE stopped:")) {
+      return { text: "Capture stopped: Roblox window changed", kind: "plain", raw };
+   }
+
+   if (line.startsWith("CAPTURE")) {
+      return { text: raw, kind: "dim", raw };
+   }
+
+   if (line.startsWith("PIPE ")) {
+      const colorErr = kv(line, "color-error");
+      const depthErr = kv(line, "depth-error");
+      if (colorErr === "0" && depthErr === "0") return { text: "Connected to Roblox frame pipe", kind: "status", raw };
+      const parts: string[] = [];
+      if (colorErr !== "0") parts.push(`color: ${colorErr}`);
+      if (depthErr !== "0") parts.push(`depth: ${depthErr}`);
+      return { text: `Frame pipe disconnected (${parts.join(", ")})`, kind: "bad", raw };
+   }
+
+   if (line.startsWith("WINDOW ")) {
+      if (line.includes("reason=waiting-for-color")) return { text: "Waiting for first frame from Roblox", kind: "plain", raw };
+      const state = kv(line, "state");
+      if (state === "shown") return { text: "Overlay window is visible", kind: "status", raw };
+      if (state === "hidden") return { text: "Overlay window is hidden", kind: "plain", raw };
+      return { text: raw, kind: "dim", raw };
+   }
+
+   if (line.startsWith("STOP ")) {
+      const rest = line.slice(5);
+      if (rest.startsWith("controller exited")) return { text: "Session stopped by controller", kind: "plain", raw };
+      return { text: "Session stopped", kind: "plain", raw };
+   }
+
+   if (line.startsWith("STATUS ")) {
+      return { text: line.slice(7), kind: "status", raw };
+   }
+
+   if (line.startsWith("CONTROL disconnected")) {
+      return { text: `Controller disconnected (error ${kv(line, "error")})`, kind: "bad", raw };
+   }
+
+   // Noise: suppress with dim
+   if (
+      line.startsWith("ACTIVATE ")
+      || line.startsWith("FOCUS ")
+      || line.startsWith("PACING ")
+      || line.startsWith("DEPTH ")
+      || line.startsWith("INPUT ")
+      || line.startsWith("FOREGROUND ")
+   ) {
+      return { text: raw, kind: "dim", raw };
+   }
+
+   return { text: raw, kind: "plain", raw };
+}
+
+function parseInjectorLine(raw: string): ParsedLine {
+   const line = raw.trim();
+
+   if (line.startsWith("STATUS ")) {
+      const msg = line.slice(7);
+      return { text: msg, kind: msg.startsWith("Failed") ? "bad" : "status", raw };
+   }
+
+   if (line.startsWith("ERROR ")) return { text: line.slice(6), kind: "bad", raw };
+
+   if (line.startsWith("TARGET selected pid=")) {
+      return { text: `Selected Roblox process (PID ${kv(line, "pid")})`, kind: "status", raw };
+   }
+
+   if (line.startsWith("TARGET exited")) {
+      const exitCode = kv(line, "exit-code");
+      const hex = Number(exitCode).toString(16).toUpperCase().padStart(8, "0");
+      return { text: `Roblox exited (code 0x${hex})`, kind: "plain", raw };
+   }
+
+   if (line.startsWith("OVERLAY exited")) {
+      const exitCode = kv(line, "exit-code");
+      const hex = Number(exitCode).toString(16).toUpperCase().padStart(8, "0");
+      const pid = kv(line, "renderer");
+      let text = `Overlay (PID ${pid}) exited with code 0x${hex}`;
+      if (exitCode === "3221225477") text = `Overlay crashed: access violation (0xC0000005) — check overlay log`;
+      else if (exitCode === "3221225688") text = `Overlay crashed: illegal instruction (0xC0000096)`;
+      else if (exitCode === "3221225725") text = `Overlay crashed: stack overflow (0xC00000FD)`;
+      else if (exitCode === "1") text = `Overlay exited with error — check overlay log`;
+      else if (exitCode === "0") text = `Overlay exited cleanly (PID ${pid})`;
+      return { text, kind: exitCode === "0" ? "plain" : "bad", raw };
+   }
+
+   if (line.startsWith("OVERLAY started")) {
+      return { text: `Overlay launched (PID ${kv(line, "pid")}, targeting Roblox PID ${kv(line, "target")})`, kind: "status", raw };
+   }
+
+   if (line.startsWith("CAPTURE ready")) {
+      return { text: `Capture ready for Roblox PID ${kv(line, "target")}`, kind: "status", raw };
+   }
+
+   if (line.startsWith("LOAD ")) return { text: raw, kind: "dim", raw };
+
+   return { text: raw, kind: "plain", raw };
+}
+
+export function parseOverlayLines(lines: string[]): ParsedLine[] {
+   const parsed: ParsedLine[] = [];
+   for (let index = 0; index < lines.length; index += 1) {
+      let raw = lines[index];
+      // The native handler writes one exception followed by its memory access.
+      // Keep them together so the banner retains both the cause and operation.
+      if (raw.trim().startsWith("CRASH exception=") && lines[index + 1]?.trim().startsWith("CRASH detail=")) {
+         raw += `\n${lines[++index]}`;
+      }
+      parsed.push(parseOverlayLine(raw));
+   }
+   return parsed;
+}
+
+export function topError(parsed: ParsedLine[]): string | null {
+   const last = [...parsed].reverse().find((p) => p.kind === "bad");
+   return last?.text ?? null;
+}
+
 export function Diagnostics({ kit, session }: DiagnosticsProps) {
    const [lines, setLines] = useState<string[]>([]);
+   const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
    const [copied, setCopied] = useState(false);
    const end = useRef<HTMLDivElement>(null);
@@ -22,14 +241,16 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
       let current = true;
 
       const load = () =>
-         readLog(LINES)
-            .then((next) => {
-               if (current) {
-                  setLines(next);
-                  setProblem(null);
-               }
-            })
-            .catch((failure: unknown) => current && setProblem(String(failure)));
+         Promise.all([
+            readLog(LINES).catch(() => [] as string[]),
+            readOverlayLog(LINES).catch(() => [] as string[]),
+         ]).then(([next, overlay]) => {
+            if (current) {
+               setLines(next);
+               setOverlayLines(overlay);
+               setProblem(null);
+            }
+         }).catch((failure: unknown) => current && setProblem(String(failure)));
 
       void load();
 
@@ -55,10 +276,21 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
    }
 
    async function copy() {
-      await navigator.clipboard.writeText(lines.join("\n"));
+      const all = [
+         overlayLines.length > 0 ? "--- overlay ---" : null,
+         ...overlayLines,
+         lines.length > 0 ? "--- injector ---" : null,
+         ...lines,
+      ].filter(Boolean).join("\n");
+      await navigator.clipboard.writeText(all);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
    }
+
+   const parsedOverlay = parseOverlayLines(overlayLines);
+   const parsedInjector = lines.map(parseInjectorLine);
+   const overlayError = topError(parsedOverlay);
+   const injectorError = topError(parsedInjector);
 
    const reading = session.reading;
 
@@ -82,19 +314,37 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
             <button type="button" className="button" onClick={() => void open("kit")}>
                Kit folder
             </button>
-            <button type="button" className="button" disabled={lines.length === 0} onClick={() => void copy()}>
+            <button type="button" className="button" disabled={lines.length === 0 && overlayLines.length === 0} onClick={() => void copy()}>
                <RiFileCopyLine size={14} aria-hidden="true" />
                {copied ? "Copied" : "Copy log"}
             </button>
          </div>
 
          {problem !== null ? <p className="banner banner--bad">{problem}</p> : null}
+         {overlayError !== null && !session.running.overlay ? (
+            <p className="banner banner--bad">Overlay error: {overlayError}</p>
+         ) : null}
+         {injectorError !== null && !session.running.injector ? (
+            <p className="banner banner--bad">Session error: {injectorError}</p>
+         ) : null}
+
+         {parsedOverlay.length > 0 ? (
+            <div className="log" role="log" aria-label="Overlay log">
+               <p className="log__section">overlay</p>
+               {parsedOverlay.map((entry, index) => (
+                  <p key={`o:${index}:${entry.raw}`} className="log__line" data-kind={entry.kind} title={entry.raw !== entry.text ? entry.raw : undefined}>
+                     {entry.text}
+                  </p>
+               ))}
+            </div>
+         ) : null}
 
          <div className="log" role="log" aria-label="Controller log">
-            {lines.length === 0 && problem === null ? <p className="muted">Nothing logged yet.</p> : null}
-            {lines.map((line, index) => (
-               <p key={`${index}:${line}`} className="log__line" data-kind={line.startsWith("STATUS") ? "status" : line.startsWith("ERROR") || line.includes("Failed") ? "bad" : "plain"}>
-                  {line}
+            {parsedOverlay.length > 0 ? <p className="log__section">injector</p> : null}
+            {parsedInjector.length === 0 && parsedOverlay.length === 0 && problem === null ? <p className="muted">Nothing logged yet.</p> : null}
+            {parsedInjector.map((entry, index) => (
+               <p key={`${index}:${entry.raw}`} className="log__line" data-kind={entry.kind} title={entry.raw !== entry.text ? entry.raw : undefined}>
+                  {entry.text}
                </p>
             ))}
             <div ref={end} />

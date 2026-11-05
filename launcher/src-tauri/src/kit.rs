@@ -52,8 +52,10 @@ pub fn addon_state(log: &str) -> AddonState {
          state = AddonState::Loaded;
       } else if names_addon && line.contains("limited add-on functionality") {
          state = AddonState::LimitedBuild;
-      } else if names_addon && line.contains("Loading add-on") && state == AddonState::NotLoaded {
-         state = AddonState::Loaded;
+      } else if names_addon && (line.contains("Loading add-on") || line.contains("Failed to load add-on")) {
+         // ReShade logs this before LoadLibraryEx and AddonInit. The menu's
+         // own completion marker is the evidence that initialization worked.
+         state = AddonState::NotLoaded;
       }
    }
 
@@ -169,6 +171,15 @@ mod tests {
          AddonState::LimitedBuild
       );
       assert_eq!(addon_state("Loading add-on from 'C:\\other\\Thing.addon'"), AddonState::NotLoaded);
+      assert_eq!(addon_state("Loading add-on from 'C:\\kit\\PrismShade.addon' ..."), AddonState::NotLoaded);
+      assert_eq!(
+         addon_state("Loading add-on from 'C:\\kit\\PrismShade.addon' ...\nFailed to load add-on from 'C:\\kit\\PrismShade.addon' with error code 126!"),
+         AddonState::NotLoaded
+      );
+      assert_eq!(
+         addon_state("PrismShade menu registered\nLoading add-on from 'C:\\kit\\PrismShade.addon' ..."),
+         AddonState::NotLoaded
+      );
    }
 
    #[test]

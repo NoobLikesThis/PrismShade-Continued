@@ -41,17 +41,17 @@ enum class FrameLimit {
 constexpr int kFrameLimitCount = 3;
 
 struct Prefs {
-   // Windows' blue by default; saved custom colors retain their values.
-   float accent[3] = {0.0f, 120.0f / 255.0f, 215.0f / 255.0f};
+   // The shared PrismShade seed; saved custom colors retain their values.
+   float accent[3] = {100.0f / 255.0f, 150.0f / 255.0f, 240.0f / 255.0f};
    bool accent_enabled = true;
-   Tone tone = Tone::light;
+   Tone tone = Tone::charcoal;
    float window_opacity = 1.0f;
    float scale = 1.0f;
    bool drag_as_slider = true;
    // Rows and spacing a step tighter, for a window that holds more without
    // scrolling.
    bool compact_rows = false;
-   float grain_strength = 0.45f;
+   float grain_strength = 0.15f;
    bool animations_enabled = true;
    // The simple view is the floating window; false opens ReShade's own window
    // on the overlay key instead.

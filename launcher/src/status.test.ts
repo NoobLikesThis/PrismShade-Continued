@@ -20,6 +20,12 @@ function session(injector: boolean, stage: Stage, overlay = false, message: stri
 }
 
 describe("heroFor", () => {
+   it("explains automatic startup and offers a manual recovery", () => {
+      const hero = heroFor(FULL_KIT, session(true, "readyForOverlay"));
+      expect(hero.text).toContain("automatically");
+      expect(hero.action).toEqual({ kind: "openOverlay", label: "Reopen overlay" });
+      expect(heroFor(FULL_KIT, session(true, "rendering")).text).toContain("Press Home");
+   });
    it("asks for the kit folder first", () => {
       const hero = heroFor({ ...FULL_KIT, dir: null, injector: false }, session(false, "idle"));
 

@@ -6,6 +6,8 @@ import "@fontsource-variable/geist";
 import "@fontsource-variable/geist-mono";
 import "./styles.css";
 import "./windows.css";
+import "./material.css";
+import "./effects.css";
 
 async function start() {
    const isBrowserPreview = import.meta.env.DEV && !("__TAURI_INTERNALS__" in window);

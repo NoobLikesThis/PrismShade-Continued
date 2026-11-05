@@ -1,4 +1,4 @@
-import { RiArrowRightLine, RiInformationFill, RiPlayFill, RiStopFill } from "@remixicon/react";
+import { RiArrowRightLine, RiBrushLine, RiInformationFill, RiPlayFill, RiStopFill } from "@remixicon/react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 
@@ -16,6 +16,7 @@ import {
 import { PALETTES, useAppearance } from "../appearance";
 import { fromHex, type Rgb } from "../colour";
 import { Magnetic } from "../components/Magnetic";
+import type { Page } from "../components/Sidebar";
 import { PrismField } from "../components/PrismField";
 import { SetupList } from "../components/SetupList";
 import { heroFor, NO_DEPTH, stepsFor, type Action, type Tone } from "../status";
@@ -25,6 +26,7 @@ interface HomeProps {
    roblox: RobloxStatus | null;
    session: SessionStatus;
    onRefresh: () => void;
+   onNavigate: (page: Page) => void;
 }
 
 const TONE_TINTS: Record<Exclude<Tone, "idle">, Rgb> = {
@@ -46,7 +48,7 @@ const RISE = (delay: number) =>
       transition: { type: "spring", stiffness: 260, damping: 30, delay },
    }) as const;
 
-export function Home({ kit, roblox, session, onRefresh }: HomeProps) {
+export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps) {
    const [busy, setBusy] = useState(false);
    const [problem, setProblem] = useState<string | null>(null);
    const hero = heroFor(kit, session);
@@ -94,13 +96,14 @@ export function Home({ kit, roblox, session, onRefresh }: HomeProps) {
       }
    }
 
-   const actionable = hero.action.kind !== "none";
+   const browsing = session.reading.stage === "rendering";
+   const actionable = browsing || hero.action.kind !== "none";
 
    return (
       <div className="home">
          <header className="page-head">
-            <h1 className="page-title">Home</h1>
-            <p className="page-meta">PrismShade for Roblox</p>
+            <h1 className="page-title">Make it yours.</h1>
+            <p className="page-meta">A little color. A whole different feeling.</p>
          </header>
 
          <motion.section className="stage" data-tone={hero.tone} {...RISE(0.02)}>
@@ -120,12 +123,12 @@ export function Home({ kit, roblox, session, onRefresh }: HomeProps) {
                         <span className="stage__dot" aria-hidden="true" />
                         {hero.kicker}
                      </p>
-                     <h2 className="stage__title">Roblox</h2>
+                     <h2 className="stage__title">{session.reading.stage === "failed" ? "Let’s get you connected." : session.reading.stage === "rendering" ? "You’re all set." : session.running.injector ? "We’ll take it from here." : "Your next look starts here."}</h2>
                      <p className="stage__text">{hero.text}</p>
                   </motion.div>
                </AnimatePresence>
                <div className="stage__actions">
-                  <Magnetic className="play" disabled={!actionable || busy} onClick={() => void run(hero.action)}>
+                  <Magnetic className="play" disabled={!actionable || busy} onClick={() => browsing ? onNavigate("shaders") : void run(hero.action)}>
                      {hero.action.kind === "openOverlay" || hero.action.kind === "start" ? (
                         <RiPlayFill size={18} aria-hidden="true" />
                      ) : (
@@ -139,7 +142,7 @@ export function Home({ kit, roblox, session, onRefresh }: HomeProps) {
                            exit={{ opacity: 0, y: -6 }}
                            transition={{ duration: 0.12 }}
                         >
-                           {busy ? "Working" : hero.action.label}
+                           {busy ? "Working" : browsing ? "Browse effects" : hero.action.label}
                         </motion.span>
                      </AnimatePresence>
                   </Magnetic>
@@ -170,31 +173,26 @@ export function Home({ kit, roblox, session, onRefresh }: HomeProps) {
             </p>
          ) : null}
 
-         <motion.section aria-label="Setup" {...RISE(0.1)}>
-            <h2 className="label">
-               <span>Setup</span>
-               <span className="label__count">
-                  {String(steps.filter((step) => step.state === "ok").length).padStart(2, "0")}/{String(steps.length).padStart(2, "0")}
-               </span>
-            </h2>
-            <SetupList steps={steps} onAction={(action) => void run(action)} />
-         </motion.section>
+         <section className="home-shortcuts" aria-label="Make your look">
+            <button className="home-shortcut" type="button" onClick={() => onNavigate("shaders")}>
+               <span className="home-shortcut__icon" aria-hidden="true"><RiBrushLine size={24} /></span>
+               <span><strong>Find your look</strong><span>Color grading, sharpen and vignette are included. Add more whenever you like.</span></span>
+               <RiArrowRightLine size={22} aria-hidden="true" />
+            </button>
+            <div className="home-shortcut home-shortcut--key">
+               <kbd>Home</kbd>
+               <span><strong>Your controls, in game</strong><span>Press Home to open PrismShade. Pick an effect, then make it your own.</span></span>
+            </div>
+         </section>
 
-         <motion.section aria-label="Launchers" {...RISE(0.16)}>
-            <h2 className="label">
-               <span>Roblox launchers</span>
-            </h2>
-            <ul className="chips">
-               {launchers.map((launcher) => (
-                  <li key={launcher.name} className="chip" data-found={launcher.found}>
-                     <span className="chip__mark" aria-hidden="true" />
-                     {launcher.name}
-                     <span className="chip__state">{launcher.found ? "Found" : "Not installed"}</span>
-                  </li>
-               ))}
-            </ul>
-            <p className="muted chips__note">PrismShade follows the Roblox window, so it works with whichever launcher you use.</p>
-         </motion.section>
+         <details className="home-details">
+            <summary>Check my setup <span>{steps.filter((step) => step.state === "ok").length} of {steps.length} ready</span></summary>
+            <SetupList steps={steps} onAction={(action) => void run(action)} />
+            {launchers.filter((launcher) => launcher.found).length > 0 ? (
+               <p className="muted">Works with {launchers.filter((launcher) => launcher.found).map((launcher) => launcher.name).join(", ")} and the Roblox app.</p>
+            ) : null}
+            <button className="button button--ghost" type="button" onClick={() => onNavigate("diagnostics")}>Something not working? Open diagnostics</button>
+         </details>
 
          <motion.p className="notice" {...RISE(0.22)}>
             <RiInformationFill size={16} aria-hidden="true" />

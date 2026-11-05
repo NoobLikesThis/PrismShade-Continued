@@ -1,11 +1,15 @@
 #pragma once
 
-#include "MSMenuImGui.h"
+#include "MSImGui.h"
 #include "MSMenuPrefs.h"
+#include "MSMaterialColor.h"
 
-// Fluent's light and dark styles for the simple window, scoped so the advanced
-// ReShade window keeps its own style.
+// Shared Material 3 color roles and controls for the PrismShade window.
 namespace prismshade::menu {
+
+const MSMaterialScheme &material_scheme(const Prefs &prefs);
+ImVec4 material_color(std::uint32_t argb);
+bool material_button(const char *label, const ImVec2 &size = ImVec2(0, 0));
 
 // Color roles used outside the ImGui style itself: status lights, warnings
 // and errors. The style carries everything else.

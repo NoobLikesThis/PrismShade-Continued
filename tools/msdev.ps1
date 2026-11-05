@@ -1,7 +1,7 @@
 param(
    [ValidateSet("windows")]
    [string]$Command = "windows",
-   [ValidateSet("build", "test", "verify", "package")]
+   [ValidateSet("build", "test", "verify", "package", "launcher")]
    [string]$Action = "verify",
    [switch]$Nvidia
 )
@@ -38,7 +38,7 @@ try {
       Invoke-Checked -Executable "ctest" -Arguments @("--test-dir", $output, "-C", "Release", "--output-on-failure")
    }
 
-   if ($Action -eq "verify" -or $Action -eq "package") {
+   if ($Action -eq "verify" -or $Action -eq "package" -or $Action -eq "launcher") {
       $python = (Get-Command "python" -ErrorAction Stop).Source
       Invoke-Checked -Executable $python -Arguments @(
          (Join-Path $projectRoot "tools/verify_repository.py"), "--root", $projectRoot
@@ -47,6 +47,28 @@ try {
          Invoke-Checked -Executable $python -Arguments @(
             (Join-Path $projectRoot "tools/package_windows.py"), "--build", (Join-Path $output "artifacts")
          )
+      }
+      if ($Action -eq "launcher") {
+         $kitFiles = @(
+            "injector.exe", "overlay.exe", "PrismShadeRuntime.dll",
+            "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
+            "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon"
+         )
+         $launcherKit = Join-Path $projectRoot "out/launcher-kit"
+         New-Item -ItemType Directory -Force -Path $launcherKit | Out-Null
+         foreach ($name in $kitFiles) {
+            $src = Join-Path $output "artifacts/$name"
+            if (Test-Path $src) {
+               Copy-Item $src (Join-Path $launcherKit $name) -Force
+            } else {
+               Write-Warning "Kit file not found, skipping: $name"
+            }
+         }
+         $launcherDir = Join-Path $projectRoot "launcher"
+         Invoke-Checked -Executable "npm" -Arguments @("install", "--prefix", $launcherDir)
+         Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "build")
+         Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "tauri", "--", "build")
+         Write-Host "Launcher installer: $launcherDir/src-tauri/target/release/bundle/nsis/"
       }
    }
 } finally {

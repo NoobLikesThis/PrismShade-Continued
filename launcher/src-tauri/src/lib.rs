@@ -4,11 +4,12 @@ mod logs;
 mod processes;
 mod roblox;
 mod settings;
+mod shaders;
 
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::kit::KitStatus;
 use crate::logs::Reading;
@@ -27,7 +28,16 @@ fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_settings(app: &AppHandle) -> Result<Settings, String> {
-   Ok(Settings::load(&settings_file(app)?))
+   let mut settings = Settings::load(&settings_file(app)?);
+   if let Some(path) = std::env::var_os("PRISMSHADE_BUNDLED_KIT") {
+      let directory = PathBuf::from(path);
+      let status = kit::inspect(Some(&directory));
+      if !(status.injector && status.overlay && status.reshade && status.addon_file) {
+         return Err("The included PrismShade files are incomplete. Reopen the downloaded EXE to repair them.".into());
+      }
+      settings.kit_dir = Some(directory.to_string_lossy().into_owned());
+   }
+   Ok(settings)
 }
 
 fn kit_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -43,6 +53,7 @@ struct AppInfo {
    version: String,
    windows: bool,
    kit_beside: Option<PathBuf>,
+   bundled_kit: bool,
 }
 
 #[derive(Serialize)]
@@ -63,7 +74,7 @@ struct RobloxStatus {
 fn app_info() -> AppInfo {
    let beside = std::env::current_exe().ok().and_then(|exe| kit::find_beside(&exe));
 
-   AppInfo { version: env!("CARGO_PKG_VERSION").to_string(), windows: cfg!(windows), kit_beside: beside }
+   AppInfo { version: env!("CARGO_PKG_VERSION").to_string(), windows: cfg!(windows), kit_beside: beside, bundled_kit: std::env::var_os("PRISMSHADE_BUNDLED_KIT").is_some() }
 }
 
 #[tauri::command]
@@ -171,6 +182,34 @@ fn read_log(app: AppHandle, lines: usize) -> Result<Vec<String>, String> {
 }
 
 #[tauri::command]
+fn read_overlay_log(app: AppHandle, lines: usize) -> Result<Vec<String>, String> {
+   let logs = kit_dir(&app)?.join("logs");
+   let file = logs::newest(&logs, "overlay-").ok_or("There is no overlay log yet.")?;
+
+   Ok(logs::last_lines(&logs::tail_text(&file), lines.clamp(1, 500)))
+}
+
+#[tauri::command]
+async fn install_shaders(
+   app: AppHandle,
+   to_install: Vec<shaders::ShaderToInstall>,
+) -> Result<shaders::InstallResult, String> {
+   let dir = kit_dir(&app)?;
+
+   tauri::async_runtime::spawn_blocking(move || shaders::install(&dir, &to_install, Some(&|progress| {
+      let _ = app.emit("shader-install-progress", progress);
+   })))
+      .await
+      .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn shader_state(app: AppHandle) -> Result<Vec<String>, String> {
+   let dir = kit_dir(&app)?;
+   Ok(shaders::list_installed(&dir))
+}
+
+#[tauri::command]
 fn open_place(app: AppHandle, place: String) -> Result<(), String> {
    if place == "reshade" {
       return control::open_page(RESHADE_PAGE);
@@ -207,7 +246,10 @@ pub fn run() {
          open_overlay,
          stop_session,
          read_log,
+         read_overlay_log,
          open_place,
+         install_shaders,
+         shader_state,
       ])
       .run(tauri::generate_context!())
       .expect("the launcher could not start");

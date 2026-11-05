@@ -389,6 +389,16 @@
    cursor: text;
 }
 
+.log__section {
+   color: var(--text-muted, var(--text-dim));
+   font-size: 10px;
+   letter-spacing: 0.08em;
+   text-transform: uppercase;
+   margin-top: 8px;
+   margin-bottom: 2px;
+   opacity: 0.5;
+}
+
 .log__line {
    overflow-wrap: anywhere;
    color: var(--text-dim);
@@ -400,6 +410,11 @@
 
 .log__line[data-kind="bad"] {
    color: var(--danger);
+}
+
+.log__line[data-kind="dim"] {
+   color: var(--text-dim);
+   opacity: 0.4;
 }
 
 [data-motion="reduced"] .session-chip__mark,

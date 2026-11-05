@@ -23,6 +23,7 @@ import { Diagnostics } from "./pages/Diagnostics";
 import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
 import { Settings } from "./pages/Settings";
+import { Shaders } from "./pages/Shaders";
 
 const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
@@ -146,7 +147,9 @@ export default function App() {
                            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                         >
                            {page === "home" ? (
-                              <Home kit={kit} roblox={roblox} session={session} onRefresh={refreshAll} />
+                              <Home kit={kit} roblox={roblox} session={session} onRefresh={refreshAll} onNavigate={setPage} />
+                           ) : page === "shaders" ? (
+                              <Shaders kitDir={kit.dir} />
                            ) : page === "diagnostics" ? (
                               <Diagnostics kit={kit} session={session} />
                            ) : (

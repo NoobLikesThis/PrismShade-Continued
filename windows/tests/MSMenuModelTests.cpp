@@ -214,12 +214,12 @@ static void test_prefs()
    }
    require(sum / grain.size() > 110 && sum / grain.size() < 145, "grain has balanced luminance");
    Prefs defaults;
-   require(defaults.tone == Tone::light, "the reference layout defaults to light");
+   require(defaults.tone == Tone::charcoal, "Material defaults to the shared dark scheme");
    require(parse_prefs("[Interface]\ntone=0\n").tone == Tone::charcoal, "saved charcoal remains dark");
    require(parse_prefs("[Interface]\ntone=1\n").tone == Tone::midnight, "saved midnight retains its value");
    require(parse_prefs("[Interface]\ntone=2\n").tone == Tone::black, "saved black retains its value");
    require(parse_prefs("[Interface]\ntone=3\n").tone == Tone::light, "the appended light theme can be loaded");
-   require(parse_prefs(serialize_prefs(defaults)).tone == Tone::light, "light survives a round trip");
+   require(parse_prefs(serialize_prefs(defaults)).tone == Tone::charcoal, "the Material default survives a round trip");
    require(parse_prefs("").scale == 1.0f && parse_prefs("").drag_as_slider, "an empty file keeps the defaults");
 
    Prefs edited;

@@ -129,10 +129,10 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                />
             </Row>
             <Row
-               title="Shader quality"
+               title="Launcher visuals"
                text="Balanced draws smaller shaders so the game keeps the GPU. Low turns the shaders off."
             >
-               <Segmented label="Shader quality" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
+               <Segmented label="Launcher visuals" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
             </Row>
          </Section>
 

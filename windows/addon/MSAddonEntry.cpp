@@ -2,6 +2,7 @@
 #include <filesystem>
 
 #include "MSMenu.h"
+#include "MSReShadeImGuiAbi.h"
 
 // What ReShade shows for the add-on on its Add-ons page.
 extern "C" {
@@ -94,6 +95,12 @@ void apply_reshade_defaults()
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE reshade_module)
 {
    if (!reshade::register_addon(addon_module, reshade_module)) {
+      return false;
+   }
+
+   if (!prismshade::menu::bind_reshade_imgui_abi()) {
+      reshade::log::message(reshade::log::level::error, "ImGui ABI initialization failed: required vector-return functions are missing.");
+      reshade::unregister_addon(addon_module, reshade_module);
       return false;
    }
 

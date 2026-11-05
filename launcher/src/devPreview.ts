@@ -1,6 +1,7 @@
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import type { KitStatus, RobloxStatus, SessionStatus, Settings, Stage } from "./api";
+import type { KitStatus, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
+import { effectPath } from "./effects";
 
 const KIT: KitStatus = {
    dir: "C:\\Users\\player\\PrismShade",
@@ -72,10 +73,14 @@ export function installPreview(scene: string): void {
    let injector = false;
    let overlay = false;
    let roblox: RobloxStatus = ROBLOX;
+   const installedEffects = new Set<string>();
+   let failNextEffect = new URLSearchParams(window.location.search).has("effectsFailure");
 
    if (scene === "setup") {
       kit = NO_KIT;
       settings = { ...settings, kitDir: null };
+   } else if (scene === "singleexe") {
+      settings = { ...settings, onboarded: false };
    } else if (scene === "onboarding") {
       kit = NO_KIT;
       settings = { ...settings, kitDir: null, onboarded: false };
@@ -103,8 +108,18 @@ export function installPreview(scene: string): void {
    mockIPC(
       (command, payload) => {
          switch (command) {
+            case "shader_state":
+               return [...installedEffects];
+            case "install_shaders": {
+               const entries = (payload as { toInstall: ShaderToInstall[] }).toInstall;
+               const failed = failNextEffect ? [{ name: entries[0].name, reason: "Preview download failure" }] : [];
+               const installed = entries.slice(failNextEffect ? 1 : 0).map((entry) => effectPath({ name: entry.name, github_url: entry.githubUrl }));
+               installed.forEach((path) => installedEffects.add(path));
+               failNextEffect = false;
+               return { installed, failed };
+            }
             case "app_info":
-               return { version: "0.1.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade" };
+               return { version: "0.1.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
             case "get_settings":
                return settings;
             case "save_settings":

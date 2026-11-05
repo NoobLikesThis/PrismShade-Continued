@@ -4,17 +4,12 @@
 #include <string>
 #include <vector>
 
-#include "MSMenuImGui.h"
+#include "MSImGui.h"
 #include "MSMenuModel.h"
 #include "MSMenuPrefs.h"
 
-// The window's shell in Fluent's 2017 form: a light acrylic navigation pane
-// with an accent bar on the chosen page, a white content area with a large
-// light title, square corners, thin dividers, and a pivot of text tabs when
-// the window is too narrow for the pane. Everything is drawn with ImGui's
-// draw list and plain widgets through ReShade's function table; the only
-// glyphs are the Fork Awesome ones ReShade's font carries. The pages are
-// composed in MSMenu.cpp.
+// Material 3 rail, tonal surfaces and rounded controls, matching the shared
+// PrismShade overlay. All rendering uses the public ReShade ImGui table.
 namespace prismshade::menu {
 
 // The colors of the shell, worked out from the preferences.
@@ -30,6 +25,7 @@ struct ShellSurface {
    ImVec4 field;
    ImVec4 button;
    ImVec4 accent;
+   ImVec4 on_accent;
    bool compact = false;
    float rounding = 1.0f;
    float grain_strength = 0.45f;

@@ -4,6 +4,7 @@
 // See third_party/reshade-api/LICENSE.md.
 
 #include "MSReShadeWidgets.h"
+#include "MSMenuTheme.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -71,14 +72,14 @@ bool step_through_items(int count, int *value, float button_size, float button_s
    ImGui::BeginDisabled(count == 0);
    ImGui::SameLine(0.0f, button_spacing);
 
-   if (ImGui::Button("<", ImVec2(button_size, 0.0f))) {
+   if (material_button("<", ImVec2(button_size, 0.0f))) {
       *value = *value <= 0 ? count - 1 : *value - 1;
       changed = true;
    }
 
    ImGui::SameLine(0.0f, button_spacing);
 
-   if (ImGui::Button(">", ImVec2(button_size, 0.0f))) {
+   if (material_button(">", ImVec2(button_size, 0.0f))) {
       *value = *value >= count - 1 ? 0 : *value + 1;
       changed = true;
    }
@@ -223,7 +224,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
          bool can_step_down = ignore_limits || value[component] > minimum;
 
-         if (ImGui::Button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
+         if (material_button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
             step_down(component);
             changed = true;
          }
@@ -232,7 +233,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
          bool can_step_up = ignore_limits || value[component] < maximum;
 
-         if (ImGui::Button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
+         if (material_button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
             step_up(component);
             changed = true;
          }
@@ -249,7 +250,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
       bool can_step_down = ignore_limits || value[0] > minimum;
 
-      if (ImGui::Button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
+      if (material_button("<", ImVec2(button_size, 0.0f)) && can_step_down) {
          for (int component = 0; component < components; component++) {
             step_down(component);
          }
@@ -261,7 +262,7 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
 
       bool can_step_up = ignore_limits || value[0] < maximum;
 
-      if (ImGui::Button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
+      if (material_button(">", ImVec2(button_size, 0.0f)) && can_step_up) {
          for (int component = 0; component < components; component++) {
             step_up(component);
          }
@@ -323,7 +324,7 @@ bool search_input_box(char *filter, int filter_size, float width)
    if (show_clear_button) {
       ImGui::SameLine();
 
-      if (ImGui::Button(MS_ICON_CANCEL "##clear_filter", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
+      if (material_button(MS_ICON_CANCEL "##clear_filter", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
          filter[0] = '\0';
          changed = true;
       }
@@ -334,7 +335,7 @@ bool search_input_box(char *filter, int filter_size, float width)
 
 bool popup_button(const char *label, float width)
 {
-   if (ImGui::Button(label, ImVec2(width, 0.0f))) {
+   if (material_button(label, ImVec2(width, 0.0f))) {
       ImGui::OpenPopup(label);
    }
 
@@ -356,14 +357,14 @@ bool confirm_button(const char *label, float width, const char *message)
    // at some scales, and an auto-sizing popup then grows a pixel every frame.
    float button_width = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
 
-   if (ImGui::Button(MS_ICON_OK " Yes", ImVec2(button_width, 0.0f))) {
+   if (material_button(MS_ICON_OK " Yes", ImVec2(button_width, 0.0f))) {
       ImGui::CloseCurrentPopup();
       confirmed = true;
    }
 
    ImGui::SameLine();
 
-   if (ImGui::Button(MS_ICON_CANCEL " No", ImVec2(button_width, 0.0f))) {
+   if (material_button(MS_ICON_CANCEL " No", ImVec2(button_width, 0.0f))) {
       ImGui::CloseCurrentPopup();
    }
 

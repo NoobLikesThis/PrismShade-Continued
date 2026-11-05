@@ -39,3 +39,17 @@ effects outside the preset are skipped. Used by the Windows add-on's library ini
 | --- | --- | --- |
 | [Microsoft Acrylic material](https://learn.microsoft.com/en-us/windows/apps/design/style/acrylic) | Authoritative design guidance | Windows menu acrylic pane texture and material placement; the ImGui treatment does not implement native Acrylic blur. |
 | [ReShade ImGui renderer at the vendored revision](https://github.com/crosire/reshade/blob/7bf9de8b33bc/source/runtime_gui.cpp) | Authoritative upstream behavior | Windows menu grain uses resource-view handles as ImGui texture IDs; checked against `render_imgui_draw_data`. |
+
+## Community effect catalog
+
+- [GitHub licensing guidance](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository)
+  (authoritative service documentation): public availability and catalog inclusion do not
+  grant unrestricted redistribution rights. Used by the launcher's community installation
+  documentation; per-project and per-file terms still apply.
+- [ReShade shared headers](https://github.com/crosire/reshade-shaders/tree/fd0022170615ce0d8162d219bff07232fa6dd84f/Shaders)
+  (authoritative upstream dependency, fetched on demand): `ReShade.fxh` declares CC0-1.0 in
+  its source header. Other shared headers retain their own upstream terms. Used by
+  `launcher/src-tauri/src/shaders.rs` to supply standard includes without the ReShade installer.
+- [zip-rs](https://github.com/zip-rs/zip2) (MIT, Cargo dependency): ZIP parsing for selected
+  GitHub collections. Archive extraction is restricted by the launcher's own path, file-type
+  and size checks; project archives are never executed.

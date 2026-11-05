@@ -1,10 +1,10 @@
-import { RiHome5Fill, RiHome5Line, RiPulseLine, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
+import { RiBrushFill, RiBrushLine, RiHome5Fill, RiHome5Line, RiPulseLine, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
 import { motion } from "motion/react";
 
 import type { Stage } from "../api";
 import { Logo } from "./Logo";
 
-export type Page = "home" | "diagnostics" | "settings";
+export type Page = "home" | "shaders" | "diagnostics" | "settings";
 
 interface SidebarProps {
    page: Page;
@@ -17,6 +17,12 @@ const SPRING = { type: "spring", stiffness: 520, damping: 42 } as const;
 
 const ITEMS: readonly { page: Page; label: string; icon: React.ReactNode; active: React.ReactNode }[] = [
    { page: "home", label: "Home", icon: <RiHome5Line size={18} aria-hidden="true" />, active: <RiHome5Fill size={18} aria-hidden="true" /> },
+   {
+      page: "shaders",
+      label: "Effects",
+      icon: <RiBrushLine size={18} aria-hidden="true" />,
+      active: <RiBrushFill size={18} aria-hidden="true" />,
+   },
    {
       page: "diagnostics",
       label: "Diagnostics",
@@ -34,18 +40,18 @@ const ITEMS: readonly { page: Page; label: string; icon: React.ReactNode; active
 const STAGE_TEXT: Partial<Record<Stage, string>> = {
    waitingForRoblox: "Waiting for Roblox",
    preparing: "Preparing",
-   readyForOverlay: "Ready for overlay",
+   readyForOverlay: "Starting overlay",
    connecting: "Connecting",
    waitingForColor: "Connecting",
    hidden: "Overlay hidden",
    needsFocus: "Needs focus",
-   rendering: "Rendering",
+   rendering: "Connected",
    stopping: "Stopping",
    failed: "Failed",
 };
 
 function statusText(running: boolean, stage: Stage): string {
-   return running ? (STAGE_TEXT[stage] ?? "Running") : "Not running";
+   return running ? (STAGE_TEXT[stage] ?? "Running") : "Ready when you are";
 }
 
 export function Sidebar({ page, onPage, running, stage }: SidebarProps) {

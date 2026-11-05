@@ -79,13 +79,13 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("--manual-self-test", package.read(prefix + "test-manual.cmd").decode())
             self.assertIn("%~dp0", package.read(prefix + "test-manual.cmd").decode())
             self.assertIn("test-manual.cmd", readme)
-            self.assertIn("Double-click `eurotrucks2.exe` from the **same kit folder**", readme)
+            self.assertIn("renderer opens automatically", readme)
             self.assertIn("This NVIDIA kit can run without ReShade.", readme)
             self.assertNotIn("name automatically", readme)
             manifest = json.loads(package.read(prefix + "manifest.json"))
             self.assertEqual(manifest["overlay_executable"], "eurotrucks2.exe")
             self.assertFalse(manifest["requires_reshade"])
-            self.assertIn("Open eurotrucks2.exe manually", manifest["startup"])
+            self.assertIn("renderer opens automatically", manifest["startup"])
             self.assertEqual(manifest["build"], "2026-10-09-bootstrap-clients")
             self.assertIn("PrismShade.addon", manifest["sha256"])
             self.assertIn("full add-on support", manifest["menu_addon"])
@@ -101,11 +101,11 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("PrismShade-Windows-ReShade-Test-x64/overlay.exe", package.namelist())
             prefix = "PrismShade-Windows-ReShade-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
-            self.assertIn("Double-click `overlay.exe` from the **same kit folder**", readme)
+            self.assertIn("renderer opens automatically", readme)
             self.assertIn("The standard kit requires", readme)
             manifest = json.loads(package.read(prefix + "manifest.json"))
             self.assertTrue(manifest["requires_reshade"])
-            self.assertIn("Open overlay.exe manually", manifest["startup"])
+            self.assertIn("renderer opens automatically", manifest["startup"])
 
    def test_unrecognized_build_name_is_rejected(self):
       with tempfile.TemporaryDirectory(dir=ROOT / "out") as directory:

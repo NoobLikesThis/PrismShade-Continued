@@ -63,7 +63,7 @@ constexpr double kPresetSaveDelaySeconds = 1.0;
 constexpr std::size_t kMaxComponents = 16;
 constexpr const char *kPrefsFileName = "PrismShade.ini";
 constexpr const char *kDepthVariable = "PRISMSHADE_DEPTH";
-constexpr const char *kBuild = "2026-10-14-toggle-effects";
+constexpr const char *kBuild = PRISMSHADE_BUILD_ID;
 constexpr const wchar_t *kWebsite = L"https://github.com/prism-shader/Windows-prism-shade";
 constexpr double kNoticeSeconds = 8.0;
 // The drag-and-drop payload of an effect row: its technique handle.
@@ -262,7 +262,7 @@ struct MenuState {
    EffectList list;
    std::vector<fs::path> preset_files;
    // The All view: every loaded effect, not only the ones the preset uses.
-   bool show_all = false;
+   bool show_all = true;
    char search[64] = "";
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
@@ -533,7 +533,7 @@ bool draw_bool_widget(const UniformView &uniform, const WidgetPlan &plan, Unifor
    int components = static_cast<int>(component_count(uniform));
 
    if (plan.kind == WidgetKind::button) {
-      if (ImGui::Button(plan.label.c_str(), ImVec2(ImGui::CalcItemWidth(), 0.0f))) {
+      if (material_button(plan.label.c_str(), ImVec2(ImGui::CalcItemWidth(), 0.0f))) {
          value.as_uint[0] = 1;
          return true;
       }
@@ -685,7 +685,7 @@ bool draw_uniform(effect_runtime *runtime, const UniformView &uniform)
    if (ImGui::BeginPopupContextItem("##context")) {
       ImGui::BeginDisabled(annotations.noreset);
 
-      if (ImGui::Button(MS_ICON_UNDO " Reset to default", ImVec2(18.0f * ImGui::GetFontSize(), 0.0f))) {
+      if (material_button(MS_ICON_UNDO " Reset to default", ImVec2(18.0f * ImGui::GetFontSize(), 0.0f))) {
          runtime->reset_uniform_value(uniform.handle);
          mark_preset_dirty();
          ImGui::CloseCurrentPopup();
@@ -1123,7 +1123,7 @@ void import_button(effect_runtime *runtime, float size)
 
    ImGui::BeginDisabled(picking);
 
-   if (ImGui::Button(MS_ICON_PLUS "##import_presets", ImVec2(size, size))) {
+   if (material_button(MS_ICON_PLUS "##import_presets", ImVec2(size, size))) {
       start_preset_import(runtime);
    }
 
@@ -1175,7 +1175,7 @@ void preset_row(effect_runtime *runtime)
    import_button(runtime, button);
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   if (ImGui::Button(MS_ICON_REFRESH "##reload", ImVec2(button, button))) {
+   if (material_button(MS_ICON_REFRESH "##reload", ImVec2(button, button))) {
       state().duplicate_scan.stale = true;
       runtime->reload_effect_next_frame(nullptr);
    }
@@ -1796,7 +1796,7 @@ void duplicates_card(effect_runtime *runtime, const FrameData &frame)
          ImGui::TextDisabled("%s", text.c_str());
          ImGui::PopTextWrapPos();
 
-         if (ImGui::Button("Keep one copy of each")) {
+         if (material_button("Keep one copy of each")) {
             keep_one_copy(runtime);
          }
 
@@ -1849,6 +1849,8 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    preset_row(runtime);
    import_notice();
    search_row(runtime, frame);
+   if (material_button("Reload effects")) runtime->reload_effect_next_frame(nullptr);
+   ImGui::SetItemTooltip("Load newly installed effects and retry shaders that failed to compile.");
    removal_notice(runtime);
    ImGui::Spacing();
 
@@ -2671,7 +2673,7 @@ void duplicates_row(effect_runtime *runtime)
       std::string status = std::to_string(scan.duplicates.size()) + " effect files load more than once.";
       ImGui::TextDisabled("%s", status.c_str());
 
-      if (ImGui::Button("Keep one copy of each")) {
+      if (material_button("Keep one copy of each")) {
          keep_one_copy(runtime);
       }
 
@@ -2682,7 +2684,7 @@ void duplicates_row(effect_runtime *runtime)
       std::string status = std::to_string(scan.set_aside_count) + " copies are set aside in Duplicate effects.";
       ImGui::TextDisabled("%s", status.c_str());
 
-      if (ImGui::Button("Put them back")) {
+      if (material_button("Put them back")) {
          put_duplicates_back(runtime);
       }
 
@@ -2690,7 +2692,7 @@ void duplicates_row(effect_runtime *runtime)
                             "reloads the effects.");
       ImGui::SameLine();
 
-      if (ImGui::Button(MS_ICON_FOLDER " Open##duplicates")) {
+      if (material_button(MS_ICON_FOLDER " Open##duplicates")) {
          open_folder(scan.store);
       }
    }
@@ -2778,7 +2780,7 @@ void draw_settings(effect_runtime *runtime)
 
    // Keybinds are ReShade's and the overlay's, not this window's, so they
    // survive the reset.
-   if (ImGui::Button(MS_ICON_UNDO " Reset window settings")) {
+   if (material_button(MS_ICON_UNDO " Reset window settings")) {
       Prefs fresh;
       std::copy(std::begin(prefs.keys), std::end(prefs.keys), std::begin(fresh.keys));
       std::copy(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), std::begin(fresh.key_chosen));
@@ -3119,7 +3121,7 @@ void draw_about()
                              "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
       ImGui::Spacing();
 
-      if (ImGui::Button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
+      if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
          open_url(kWebsite);
       }
 
@@ -3206,9 +3208,15 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
    std::string notice = depth_notice(state().depth);
 
    status.tooltip = status.tooltip.empty() ? notice : status.tooltip + "\n" + notice;
-   shell_status(status, depth_caption());
+   const bool rail = ImGui::GetContentRegionAvail().x < ImGui::GetFontSize() * 8.0f;
+   if (rail) {
+      ImGui::TextColored(palette().accent, "%s", status.light == EngineLight::on ? "Live" : "Idle");
+      ImGui::SetItemTooltip("%s\n%s", status.label.c_str(), status.tooltip.c_str());
+   } else {
+      shell_status(status, depth_caption());
+   }
 
-   if (shell_link_button("Advanced")) {
+   if (shell_link_button("Editor")) {
       show_advanced_view(runtime);
    }
 
@@ -3254,9 +3262,9 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
       ImGui::Dummy(ImVec2(0.0f, gap));
    }
 
-   ImGui::Indent(font * 1.2f);
+   ImGui::Indent(font * 0.4f);
    draw_status_foot(runtime, frame);
-   ImGui::Unindent(font * 1.2f);
+   ImGui::Unindent(font * 0.4f);
    shell_pane_end();
    ImGui::SameLine(0.0f, 0.0f);
 
@@ -3313,7 +3321,7 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
    shell_status(status, "");
    ImGui::SetCursorScreenPos(ImVec2(origin.x + width - padding - ImGui::CalcTextSize("Advanced").x - font * 0.4f, origin.y + font * 0.1f));
 
-   if (shell_link_button("Advanced")) {
+   if (shell_link_button("Editor")) {
       show_advanced_view(runtime);
    }
 
@@ -3469,6 +3477,8 @@ void initialize(const fs::path &addon_directory)
    menu.addon_directory = addon_directory;
    menu.prefs_file = addon_directory / kPrefsFileName;
    load_prefs(menu.prefs_file, menu.prefs);
+   // Every launch starts with PrismShade; the legacy editor remains an explicit action.
+   menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;
    bool pink_default = menu.prefs.accent[0] == 238.0f / 255.0f
       && menu.prefs.accent[1] == 174.0f / 255.0f && menu.prefs.accent[2] == 201.0f / 255.0f;
@@ -3586,7 +3596,7 @@ void draw_switch_tab(effect_runtime *runtime)
    ImGui::PopTextWrapPos();
    ImGui::Spacing();
 
-   if (ImGui::Button("Open the simple view")) {
+   if (material_button("Open the simple view")) {
       show_simple_view(runtime);
    }
 

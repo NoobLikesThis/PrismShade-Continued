@@ -95,7 +95,7 @@ export function heroFor(kit: KitStatus, session: SessionStatus): Hero {
          return {
             tone: "bad",
             kicker: "Something failed",
-            text: reading.message ?? "The watcher reported a failure. Open Diagnostics for the log.",
+            text: reading.message ?? "PrismShade could not connect. Diagnostics has the details.",
             action: { kind: "none", label: "Failed" },
             canStop: true,
             energy: 0.12,
@@ -104,16 +104,16 @@ export function heroFor(kit: KitStatus, session: SessionStatus): Hero {
          return {
             tone: "live",
             kicker: "Roblox is ready",
-            text: "Capture is prepared. Open the overlay to see your effects.",
-            action: { kind: "openOverlay", label: "Open overlay" },
+            text: "Your overlay is starting automatically. If it stays here, use Reopen overlay.",
+            action: { kind: "openOverlay", label: "Reopen overlay" },
             canStop: true,
             energy: 0.62,
          };
       case "rendering":
          return {
             tone: "live",
-            kicker: "Rendering over Roblox",
-            text: "Effects are on. Press the overlay key in game to open the menu.",
+            kicker: "Connected to Roblox",
+            text: "Press Home in Roblox to choose effects and adjust your look.",
             action: { kind: "none", label: "Rendering" },
             canStop: true,
             energy: 1,
@@ -152,10 +152,10 @@ export function heroFor(kit: KitStatus, session: SessionStatus): Hero {
 }
 
 const ADDON_TEXT: Record<KitStatus["addon"], string> = {
-   unknown: "Not checked yet. ReShade writes its log the first time the overlay opens.",
-   loaded: "Loaded by ReShade. The PrismShade menu is registered.",
-   limitedBuild: "ReShade skipped it. The regular ReShade build is installed; use the download with full add-on support.",
-   notLoaded: "ReShade's log does not show it loading. Check that PrismShade.addon sits beside ReShade's DLL.",
+   unknown: "Not checked yet — the overlay hasn't run this session yet.",
+   loaded: "Loaded by ReShade. The PrismShade menu is active.",
+   limitedBuild: "ReShade is installed but it's the standard build, not the add-on build. Re-install ReShade: in the installer, browse to overlay.exe in this folder and pick Direct3D 10/11/12.",
+   notLoaded: "ReShade has not confirmed that the PrismShade menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",
 };
 
 // The checklist on Home, each line with what to do when it is not done.
@@ -181,10 +181,10 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
       detail: kit.nvidia
          ? "Optional for the NVIDIA kit."
          : kit.reshade
-           ? "Installed beside the overlay."
-           : "Not installed for this kit. Choose DirectX 10/11/12 in its installer.",
+           ? "Bundled with this kit."
+           : "ReShade is missing. Re-extract the zip, or run the ReShade add-on build installer and select overlay.exe in this folder with Direct3D 10/11/12.",
       state: kit.reshade ? "ok" : kit.nvidia ? "wait" : "todo",
-      action: kit.reshade ? null : { kind: "getReshade", label: "Get ReShade" },
+      action: kit.reshade ? null : { kind: "getReshade", label: "Get ReShade add-on build" },
    });
 
    const addonState: StepState =
@@ -220,8 +220,8 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
       title: "PrismShade is running",
       detail: running.injector
          ? running.overlay
-            ? "The watcher and the overlay are running."
-            : "The watcher is running. The overlay is not open."
+            ? "PrismShade is connected to the game."
+            : "PrismShade is waiting for the game, then opens the overlay automatically."
          : "Not started.",
       state: running.injector ? "ok" : "wait",
       action: null,

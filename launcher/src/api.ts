@@ -72,6 +72,7 @@ export interface AppInfo {
    version: string;
    windows: boolean;
    kitBeside: string | null;
+   bundledKit?: boolean;
 }
 
 export type Place = "kit" | "logs" | "shaders" | "presets" | "reshade";
@@ -127,8 +128,35 @@ export function readLog(lines: number): Promise<string[]> {
    return invoke<string[]>("read_log", { lines });
 }
 
+export function readOverlayLog(lines: number): Promise<string[]> {
+   return invoke<string[]>("read_overlay_log", { lines });
+}
+
 export function openPlace(place: Place): Promise<void> {
    return invoke("open_place", { place });
+}
+
+export interface ShaderToInstall {
+   name: string;
+   githubUrl: string;
+}
+
+export interface FailedShader {
+   name: string;
+   reason: string;
+}
+
+export interface InstallResult {
+   installed: string[];
+   failed: FailedShader[];
+}
+
+export function installShaders(toInstall: ShaderToInstall[]): Promise<InstallResult> {
+   return invoke<InstallResult>("install_shaders", { toInstall });
+}
+
+export function shaderState(): Promise<string[]> {
+   return invoke<string[]>("shader_state");
 }
 
 export async function chooseKitFolder(): Promise<string | null> {
