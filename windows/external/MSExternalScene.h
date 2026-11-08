@@ -16,9 +16,20 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace prismshade::windows {
+
+// Sampled world-space points for one primitive.  Anchored parts cannot move, so
+// their samples are reused every frame instead of being re-read and re-walked:
+// a place with tens of thousands of parts otherwise spends its whole frame in
+// ReadProcessMemory.  Unanchored parts are rebuilt each frame because they do.
+struct CachedPrimitive {
+   std::vector<ScenePoint> points;
+   bool anchored = false;
+   std::uint64_t generation = 0;
+};
 
 class ExternalScene {
 public:
@@ -45,6 +56,8 @@ private:
    std::uintptr_t dataModel_ = 0;
    std::uintptr_t workspace_ = 0;
    std::int64_t placeId_ = 0;
+   std::unordered_map<std::uintptr_t, CachedPrimitive> cache_;
+   std::uint64_t generation_ = 0;
 };
 
 }
