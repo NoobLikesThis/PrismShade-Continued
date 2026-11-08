@@ -252,6 +252,14 @@ bool DepthRaster::add_box(const SceneBox &box)
          visible = project(corners[face[index]], &quad[index]);
       }
       if (!visible) continue;
+      // Half of a box's faces point away from the camera and cannot be seen, so
+      // they are dropped here instead of being rasterised and then losing the
+      // depth test pixel by pixel.  The faces are wound consistently outward,
+      // so the projected winding separates the two sets; screen Y points down,
+      // which is why the surviving sign is the negative one.
+      const float winding = (quad[1].x - quad[0].x) * (quad[2].y - quad[0].y)
+         - (quad[1].y - quad[0].y) * (quad[2].x - quad[0].x);
+      if (winding == 0.0f) continue;
       drawn |= triangle(quad[0], quad[1], quad[2]);
       drawn |= triangle(quad[0], quad[2], quad[3]);
    }
