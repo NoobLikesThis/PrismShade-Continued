@@ -101,6 +101,26 @@ bool ExternalScene::sample(std::vector<ScenePoint> *points, float worldToClip[16
    if (reader_ == nullptr || points == nullptr || worldToClip == nullptr) return false;
    points->clear();
 
+   // Re-walk the whole chain every frame.  The client rebuilds its DataModel and
+   // workspace when a place loads and on every teleport, and a cached chain then
+   // reads zeros for the rest of the session — which is exactly why depth died on
+   // any game entered after the host started.  Four pointer reads a frame is
+   // nothing next to the geometry walk below.
+   std::uintptr_t fake = 0;
+   if (!read_pointer(*reader_, base_ + kFakeDataModelPointer, &fake)
+      || !read_pointer(*reader_, fake + kFakeDataModelRealDataModel, &dataModel_)) {
+      if (stage != nullptr) *stage = L"no-datamodel";
+      return false;
+   }
+   if (!read_pointer(*reader_, dataModel_ + kDataModelWorkspace, &workspace_)) {
+      if (stage != nullptr) *stage = L"no-workspace";
+      return false;
+   }
+   if (!read_pointer(*reader_, base_ + kVisualEnginePointer, &visualEngine_)) {
+      if (stage != nullptr) *stage = L"no-visual-engine";
+      return false;
+   }
+
    // Read the place id every frame: a host that attached while the client was
    // still on its home screen would otherwise latch "no place" forever and keep
    // publishing no-depth frames after the person joins an experience.

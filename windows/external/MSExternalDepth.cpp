@@ -364,8 +364,11 @@ int external_command(int count, wchar_t **arguments)
    unsigned long long frame = 0;
    unsigned points = 0;
    std::int64_t reportedPlace = -1;
+   double frameMsSum = 0.0;
+   unsigned frameMsCount = 0;
    for (unsigned long index = 0; untilExit || index < frames; ++index) {
       if (untilExit && !reader.alive()) break;
+      const auto frameStart = std::chrono::steady_clock::now();
       // The client builds its real DataModel when a place starts loading, so a
       // host launched from the home screen has no scene to read yet.  Keep
       // looking instead of serving stand-in geometry for the whole session.
@@ -386,9 +389,27 @@ int external_command(int count, wchar_t **arguments)
          std::fflush(stdout);
       }
 
+      // A resolution change, alt-tab out of fullscreen or a DPI change moves the
+      // render target under us; depth must follow it or the resample stretches.
+      if (liveScene) {
+         std::uint32_t liveWidth = width;
+         std::uint32_t liveHeight = height;
+         if (scene.viewport(&liveWidth, &liveHeight)
+            && (liveWidth != width || liveHeight != height)) {
+            width = liveWidth;
+            height = liveHeight;
+            raster.configure(make_camera(width, height));
+            if (!raster.ready()) return 1;
+            std::printf("EXTERNAL viewport=changed %ux%u\n", width, height);
+            std::fflush(stdout);
+         }
+      }
+
       std::vector<ScenePoint> livePoints;
       float matrix[16]{};
+      bool sampled = false;
       if (liveScene && scene.sample(&livePoints, matrix, &sceneStage)) {
+         sampled = true;
          raster.update_clip(matrix);
          raster.clear();
          for (const ScenePoint &point : livePoints) raster.add(point);
@@ -440,8 +461,11 @@ int external_command(int count, wchar_t **arguments)
          }
          std::fflush(stdout);
       }
+      // Only claim candidate depth when there is a place and geometry actually
+      // came back: a failed read must read as no depth, not as an empty scene.
+      const bool publishable = !menu && (!liveScene || sampled);
       DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points,
-         menu ? DepthReason::NoCandidate : DepthReason::Candidate);
+         publishable ? DepthReason::Candidate : DepthReason::NoCandidate);
       std::vector<float> pixels(raster.pixels());
       // The overlay writes these straight into a D32 target as SV_Depth and
       // ReShade hands that buffer to effects as normalised device depth. Metres
@@ -453,11 +477,17 @@ int external_command(int count, wchar_t **arguments)
          value = value > 0.0f ? std::min(1.0f, kDepthNearMetres / value) : 0.0f;
       }
       server.submit(header, pixels);
+      frameMsSum += std::chrono::duration<double, std::milli>(
+         std::chrono::steady_clock::now() - frameStart).count();
+      ++frameMsCount;
       if (index % 30 == 0) {
-         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld\n",
+         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld cpu-ms=%.2f\n",
             frame, liveScene ? "game" : "test", points, server.sent(),
             server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U,
-            static_cast<long long>(reportedPlace));
+            static_cast<long long>(reportedPlace),
+            static_cast<double>(frameMsSum) / static_cast<double>(frameMsCount == 0 ? 1 : frameMsCount));
+         frameMsSum = 0.0;
+         frameMsCount = 0;
          std::fflush(stdout);
       }
       if (!reader.alive()) {
