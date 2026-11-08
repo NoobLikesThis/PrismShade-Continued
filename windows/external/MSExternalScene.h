@@ -35,12 +35,16 @@ public:
 
    std::uintptr_t data_model() const { return dataModel_; }
 
+   // Zero while the client sits on its menus; the place id otherwise.
+   std::int64_t place_id() const { return placeId_; }
+
 private:
    ExternalReader *reader_ = nullptr;
    std::uintptr_t base_ = 0;
    std::uintptr_t visualEngine_ = 0;
    std::uintptr_t dataModel_ = 0;
    std::uintptr_t workspace_ = 0;
+   std::int64_t placeId_ = 0;
 };
 
 }

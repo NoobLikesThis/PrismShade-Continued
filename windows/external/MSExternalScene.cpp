@@ -10,6 +10,7 @@ constexpr std::uintptr_t kVisualEnginePointer = 0x8942e38;
 constexpr std::uintptr_t kFakeDataModelPointer = 0x8eb6960;
 constexpr std::uintptr_t kFakeDataModelRealDataModel = 0x1f8;
 constexpr std::uintptr_t kDataModelWorkspace = 0x148;
+constexpr std::uintptr_t kDataModelPlaceId = 0x180;
 constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;
 constexpr std::uintptr_t kVisualEngineDimensions = 0xb10;
 constexpr std::uintptr_t kWorkspaceWorld = 0x3f8;
@@ -66,6 +67,11 @@ bool ExternalScene::open(ExternalReader &reader, std::wstring *stage)
       if (stage != nullptr) *stage = L"no-visual-engine";
       return false;
    }
+   // Zero means the client is on its own menus.  The DataModel exists there,
+   // but its "world" is interface scaffolding, not a place, and publishing that
+   // as scene depth paints invented shapes over the frame.
+   std::int64_t place = 0;
+   placeId_ = reader.read(dataModel_ + kDataModelPlaceId, &place, sizeof(place)) ? place : 0;
    if (stage != nullptr) *stage = L"resolved";
    return true;
 }

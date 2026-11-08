@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -231,10 +232,10 @@ unsigned build_scene(DepthRaster &raster, double seconds)
 }
 
 DepthHeader make_header(std::uint32_t process, std::uint32_t width, std::uint32_t height,
-   std::uint64_t frame, std::uint64_t vertices)
+   std::uint64_t frame, std::uint64_t vertices, DepthReason reason = DepthReason::Candidate)
 {
    DepthHeader header{};
-   header.reason = DepthReason::Candidate;
+   header.reason = reason;
    header.process = process;
    header.width = width;
    header.height = height;
@@ -327,6 +328,9 @@ int external_command(int count, wchar_t **arguments)
    }
    // 0 keeps the host alive for the whole session; it exits with the game.
    const bool untilExit = frames == 0;
+   // `--points` dumps the sampled geometry, which is how a wrong offset or a
+   // menu-screen scene is told apart from a real place.
+   const bool dumpPoints = count >= 5 && wcscmp(arguments[4], L"--points") == 0;
 
    ExternalReader reader;
    std::wstring stage;
@@ -359,6 +363,7 @@ int external_command(int count, wchar_t **arguments)
 
    unsigned long long frame = 0;
    unsigned points = 0;
+   std::int64_t reportedPlace = -1;
    for (unsigned long index = 0; untilExit || index < frames; ++index) {
       if (untilExit && !reader.alive()) break;
       // The client builds its real DataModel when a place starts loading, so a
@@ -396,7 +401,47 @@ int external_command(int count, wchar_t **arguments)
       } else {
          points = build_scene(raster, static_cast<double>(index) * 0.033);
       }
-      DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points);
+
+      // A client on its menus has a DataModel but no place, and its "world" is
+      // interface scaffolding.  Publishing that would paint invented shapes
+      // over the frame, so send an explicit no-depth frame instead.
+      const std::int64_t place = liveScene ? scene.place_id() : 0;
+      const bool menu = liveScene && place == 0;
+      if (place != reportedPlace) {
+         reportedPlace = place;
+         std::printf("EXTERNAL place=%lld detail=%s\n", static_cast<long long>(place),
+            place == 0 ? (liveScene ? "menu, no scene depth" : "no scene yet") : "place loaded");
+         std::fflush(stdout);
+      }
+      if (liveScene && place == 0) {
+         raster.clear();
+         points = 0;
+      }
+
+      if (dumpPoints && index == 0 && !menu && !livePoints.empty()) {
+         float lowest[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
+         float highest[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+         float widest = 0.0f;
+         for (const ScenePoint &point : livePoints) {
+            const float position[3] = {point.x, point.y, point.z};
+            for (int axis = 0; axis < 3; ++axis) {
+               lowest[axis] = std::min(lowest[axis], position[axis]);
+               highest[axis] = std::max(highest[axis], position[axis]);
+            }
+            widest = std::max(widest, point.radius * 2.0f);
+         }
+         std::printf("EXTERNAL bounds x=[%.2f %.2f] y=[%.2f %.2f] z=[%.2f %.2f] widest=%.2f\n",
+            lowest[0], highest[0], lowest[1], highest[1], lowest[2], highest[2], widest);
+         const std::size_t listed = std::min<std::size_t>(livePoints.size(), 24);
+         for (std::size_t i = 0; i < listed; ++i) {
+            const ScenePoint &point = livePoints[i];
+            std::printf("EXTERNAL point[%zu] pos=(%.2f %.2f %.2f) size=%.2f\n", i,
+               point.x, point.y, point.z, point.radius * 2.0f);
+         }
+         std::fflush(stdout);
+      }
+      DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points,
+         menu ? DepthReason::NoCandidate : DepthReason::Candidate);
       std::vector<float> pixels(raster.pixels());
       // The overlay writes these straight into a D32 target as SV_Depth and
       // ReShade hands that buffer to effects as normalised device depth. Metres

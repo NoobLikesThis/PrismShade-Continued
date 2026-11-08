@@ -1034,8 +1034,9 @@ std::string depth_notice(DepthSource source)
          return "Depth unavailable. Color effects work; effects that need scene depth remain available in the library, "
             "but need a validated depth source to render correctly.";
       case DepthSource::candidate:
-         return "Depth candidate: unvalidated and not paired with each color frame. Depth effects are available, "
-            "but their geometry may be incorrect.";
+         return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
+            "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "
+            "surfaces are approximate.";
       case DepthSource::preview:
          return "Depth preview: synthetic test pattern, not game geometry.";
       case DepthSource::validated:

@@ -3194,7 +3194,7 @@ std::string depth_caption()
    }
 
    if (depth == DepthSource::candidate) {
-      return "Unvalidated depth";
+      return "External depth";
    }
 
    return "No scene depth";

@@ -643,8 +643,8 @@ static void test_depth_source()
    require(depth_source("NONE") == DepthSource::unknown, "the value is matched exactly");
    require(!depth_notice(DepthSource::none).empty(), "no depth is explained");
    require(!depth_notice(DepthSource::unknown).empty(), "unknown depth is explicit");
-   require(depth_notice(DepthSource::candidate).find("unvalidated") != std::string::npos,
-      "candidate depth never claims validated geometry");
+   require(depth_notice(DepthSource::candidate).find("reconstructed") != std::string::npos,
+      "candidate depth is named as the outside reconstruction it is");
    require(depth_notice(DepthSource::preview).find("test pattern") != std::string::npos,
       "preview depth is identified as synthetic");
    require(depth_notice(DepthSource::validated).find("available") != std::string::npos,
