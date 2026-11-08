@@ -373,6 +373,15 @@ int external_command(int count, wchar_t **arguments)
       }
       DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points);
       std::vector<float> pixels(raster.pixels());
+      // The overlay writes these straight into a D32 target as SV_Depth and
+      // ReShade hands that buffer to effects as normalised device depth. Metres
+      // would clamp to 1 across the whole frame, which is why depth readers saw
+      // a flat surface. Emit reversed-Z, the D3D11 assumption ReShade uses by
+      // default: near maps to 1, far to 0.
+      constexpr float kDepthNearMetres = 0.1f;
+      for (float &value : pixels) {
+         value = value > 0.0f ? std::min(1.0f, kDepthNearMetres / value) : 0.0f;
+      }
       server.submit(header, pixels);
       if (index % 30 == 0) {
          std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u\n",

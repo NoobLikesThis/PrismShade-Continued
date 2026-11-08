@@ -15,10 +15,13 @@ enum class OverlayDepthStatus : std::uint32_t {
 };
 
 // A fresh diagnostic candidate is never promoted to validated scene depth.
+// Window capture streams synthesised depth from the external host, so the path
+// no longer decides whether depth exists; freshness does.
 inline OverlayDepthStatus overlay_depth_status(bool window_capture, bool preview, bool fresh_candidate)
 {
+   (void)window_capture;
    if (preview) return OverlayDepthStatus::preview;
-   if (window_capture || !fresh_candidate) return OverlayDepthStatus::none;
+   if (!fresh_candidate) return OverlayDepthStatus::none;
    return OverlayDepthStatus::candidate;
 }
 
