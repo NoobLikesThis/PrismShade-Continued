@@ -6,6 +6,7 @@
 #include <string>
 #include "MSWindowsLoader.h"
 #include "MSLoaderPreflight.h"
+#include "../external/MSExternalDepth.h"
 #include "../external/MSExternalReader.h"
 #include "MSManualMap.h"
 #include "MSLoaderInject.h"
@@ -450,6 +451,8 @@ int wmain(int count, wchar_t **arguments)
       return loader_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"probe") == 0)
       return probe_command(count, arguments);
+   if (count >= 2 && wcscmp(arguments[1], L"external") == 0)
+      return external_command(count, arguments);
    return runtime_command(count, arguments);
 }
 #endif

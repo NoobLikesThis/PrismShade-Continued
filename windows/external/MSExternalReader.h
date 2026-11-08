@@ -16,6 +16,11 @@
 #include <cstdint>
 #include <string>
 
+// windows.h defines min/max as macros, which breaks std::min/std::max in any
+// translation unit that includes this header first.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 namespace prismshade::windows {

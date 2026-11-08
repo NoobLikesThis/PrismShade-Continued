@@ -1,0 +1,402 @@
+#include "MSExternalDepth.h"
+
+#include "MSDepthRaster.h"
+#include "MSExternalReader.h"
+#include "MSExternalScene.h"
+#include "../transport/MSWindowsPipe.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <limits>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace prismshade::windows {
+
+ExternalDepthServer::~ExternalDepthServer()
+{
+   stop();
+}
+
+bool ExternalDepthServer::start(std::uint32_t targetProcess, std::wstring *stage)
+{
+   stop();
+   if (targetProcess == 0) {
+      if (stage != nullptr) *stage = L"invalid-pid";
+      return false;
+   }
+   target_ = targetProcess;
+   stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+   updated_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+   if (stop_ == nullptr || updated_ == nullptr) {
+      stop();
+      if (stage != nullptr) *stage = L"event-failed";
+      return false;
+   }
+   try {
+      worker_ = std::thread([this] { run(); });
+   } catch (...) {
+      stop();
+      if (stage != nullptr) *stage = L"thread-failed";
+      return false;
+   }
+   if (stage != nullptr) *stage = L"started";
+   return true;
+}
+
+void ExternalDepthServer::stop()
+{
+   if (stop_ != nullptr) SetEvent(stop_);
+   if (worker_.joinable()) worker_.join();
+   if (updated_ != nullptr) {
+      CloseHandle(updated_);
+      updated_ = nullptr;
+   }
+   if (stop_ != nullptr) {
+      CloseHandle(stop_);
+      stop_ = nullptr;
+   }
+   connected_ = false;
+}
+
+bool ExternalDepthServer::submit(const DepthHeader &header, std::vector<float> &pixels)
+{
+   {
+      std::lock_guard<std::mutex> guard(lock_);
+      newest_ = header;
+      newestPixels_.swap(pixels);
+      pending_ = true;
+   }
+   if (updated_ != nullptr) SetEvent(updated_);
+   return true;
+}
+
+void ExternalDepthServer::run()
+{
+   std::vector<float> pixels;
+   const std::wstring name = depth_pipe(target_);
+
+   while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
+      HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED
+         | FILE_FLAG_FIRST_PIPE_INSTANCE,
+         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+         1, 65536, 0, 0, nullptr);
+      if (pipe == INVALID_HANDLE_VALUE) {
+         // Another server still owns the name, usually the previous instance
+         // tearing down; retry rather than treating it as fatal.
+         WaitForSingleObject(stop_, 250);
+         continue;
+      }
+      if (!pipe_connect(pipe, stop_, 500)) {
+         CloseHandle(pipe);
+         continue;
+      }
+      connected_ = true;
+
+      bool failed = false;
+      while (!failed && WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
+         DepthHeader header{};
+         bool have = false;
+         {
+            std::lock_guard<std::mutex> guard(lock_);
+            if (pending_) {
+               header = newest_;
+               pixels.swap(newestPixels_);
+               pending_ = false;
+               have = true;
+            }
+         }
+         if (!have) {
+            const HANDLE events[] = {stop_, updated_};
+            if (WaitForMultipleObjects(2, events, FALSE, 1000) != WAIT_OBJECT_0 + 1) continue;
+            std::lock_guard<std::mutex> guard(lock_);
+            if (!pending_) continue;
+            header = newest_;
+            pixels.swap(newestPixels_);
+            pending_ = false;
+         }
+
+         DepthPacket packet = encode_depth(header);
+         const DWORD bytes = depth_payload_bytes(header);
+         const bool headerSent = pipe_transfer(pipe, packet.data(),
+            static_cast<DWORD>(packet.size()), true, stop_, 1000);
+         const bool payloadSent = !headerSent ? false
+            : bytes == 0 || (pixels.size() * sizeof(float) >= bytes
+               && pipe_transfer(pipe, pixels.data(), bytes, true, stop_, 1000));
+         if (!payloadSent) {
+            failed = true;
+            break;
+         }
+         ++sent_;
+      }
+
+      connected_ = false;
+      DisconnectNamedPipe(pipe);
+      CloseHandle(pipe);
+      if (failed) WaitForSingleObject(stop_, 100);
+   }
+}
+
+namespace {
+
+// Fixed test camera: at (0, 4, -12) looking toward +Z, 57 degrees vertical.
+CameraView make_camera(std::uint32_t width, std::uint32_t height)
+{
+   CameraView camera{};
+   camera.width = width;
+   camera.height = height;
+
+   const float eye[3] = {0.0f, 4.0f, -12.0f};
+   const float forward[3] = {0.0f, -2.0f / 24.0f, 1.0f};
+   const float right[3] = {1.0f, 0.0f, 0.0f};
+   float up[3] = {
+      forward[1] * right[2] - forward[2] * right[1],
+      forward[2] * right[0] - forward[0] * right[2],
+      forward[0] * right[1] - forward[1] * right[0],
+   };
+   const float upLength = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+   for (float &value : up) value /= upLength;
+
+   const float rows[3][4] = {
+      {right[0], right[1], right[2], -(right[0] * eye[0] + right[1] * eye[1] + right[2] * eye[2])},
+      {up[0], up[1], up[2], -(up[0] * eye[0] + up[1] * eye[1] + up[2] * eye[2])},
+      {-forward[0], -forward[1], -forward[2],
+         forward[0] * eye[0] + forward[1] * eye[1] + forward[2] * eye[2]},
+   };
+   for (int row = 0; row < 3; ++row) {
+      for (int column = 0; column < 4; ++column) camera.worldToView[row * 4 + column] = rows[row][column];
+   }
+   camera.worldToView[15] = 1.0f;
+
+   const float nearPlane = 0.1f;
+   const float farPlane = 500.0f;
+   const float focal = 1.0f / std::tan(0.5f);
+   const float aspect = static_cast<float>(width) / static_cast<float>(height);
+   camera.projection[0] = focal / aspect;
+   camera.projection[5] = focal;
+   camera.projection[10] = (farPlane + nearPlane) / (nearPlane - farPlane);
+   camera.projection[11] = (2.0f * farPlane * nearPlane) / (nearPlane - farPlane);
+   camera.projection[14] = -1.0f;
+   camera.nearPlane = nearPlane;
+   return camera;
+}
+
+// Stand-in scene until the geometry source is wired: ground, two pillar rows
+// and an orbiting sphere.  It exists to exercise the whole pipe path with real
+// perspective, not to look like anything.
+unsigned build_scene(DepthRaster &raster, double seconds)
+{
+   raster.clear();
+   unsigned points = 0;
+   ScenePoint point{};
+
+   for (int z = 0; z <= 64; z += 2) {
+      for (int x = -24; x <= 24; x += 2) {
+         point.x = static_cast<float>(x);
+         point.y = 0.0f;
+         point.z = static_cast<float>(z);
+         point.radius = 0.7f;
+         if (raster.add(point)) ++points;
+      }
+   }
+
+   for (int z = 6; z <= 42; z += 12) {
+      for (int level = 1; level <= 6; ++level) {
+         point.x = (z % 8 == 0) ? -3.5f : 3.5f;
+         point.y = static_cast<float>(level) * 1.2f;
+         point.z = static_cast<float>(z);
+         point.radius = 0.8f;
+         if (raster.add(point)) ++points;
+      }
+   }
+
+   const float angle = static_cast<float>(seconds) * 0.8f;
+   const float centerX = std::sin(angle) * 6.0f;
+   const float centerZ = 12.0f + std::cos(angle) * 3.0f;
+   for (int index = 0; index < 240; ++index) {
+      const float phi = static_cast<float>(index) * 2.399963f;
+      const float y = 1.0f - (2.0f * static_cast<float>(index) + 1.0f) / 240.0f;
+      const float ring = std::sqrt(std::max(0.0f, 1.0f - y * y));
+      point.x = centerX + std::cos(phi) * ring * 1.6f;
+      point.y = 2.6f + y * 1.6f;
+      point.z = centerZ + std::sin(phi) * ring * 1.6f;
+      point.radius = 0.35f;
+      if (raster.add(point)) ++points;
+   }
+   return points;
+}
+
+DepthHeader make_header(std::uint32_t process, std::uint32_t width, std::uint32_t height,
+   std::uint64_t frame, std::uint64_t vertices)
+{
+   DepthHeader header{};
+   header.reason = DepthReason::Candidate;
+   header.process = process;
+   header.width = width;
+   header.height = height;
+   header.samples = 1;
+   header.frame = frame;
+   header.capturedMilliseconds = GetTickCount64();
+   header.drawVertices = vertices;
+   return header;
+}
+
+int run_self_test()
+{
+   const std::uint32_t self = GetCurrentProcessId();
+   ExternalDepthServer server;
+   std::wstring stage;
+   if (!server.start(self, &stage)) {
+      std::printf("EXTERNAL self-test server failed=%ls\n", stage.c_str());
+      return 1;
+   }
+
+   HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+   std::atomic<unsigned> received{0};
+   std::atomic<bool> readable{true};
+   std::thread reader([&] {
+      const std::wstring name = depth_pipe(self);
+      for (int attempt = 0; attempt < 40 && received < 3; ++attempt) {
+         HANDLE pipe = CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED, nullptr);
+         if (pipe == INVALID_HANDLE_VALUE) {
+            WaitForSingleObject(stop, 100);
+            continue;
+         }
+         while (received < 3) {
+            DepthPacket packet{};
+            DepthHeader header{};
+            if (!pipe_transfer(pipe, packet.data(), static_cast<DWORD>(packet.size()), false, stop, 1500)
+               || !decode_depth(packet, header)) { readable = false; break; }
+            std::vector<float> buffer(depth_payload_bytes(header) / sizeof(float));
+            if (!buffer.empty()
+               && !pipe_transfer(pipe, buffer.data(), static_cast<DWORD>(buffer.size() * sizeof(float)),
+                     false, stop, 1500)) { readable = false; break; }
+            if (header.process != self || buffer.empty()) { readable = false; break; }
+            ++received;
+         }
+         CloseHandle(pipe);
+      }
+   });
+
+   DepthRaster raster;
+   raster.configure(make_camera(1920, 1080));
+   unsigned long long frame = 0;
+   for (int index = 0; index < 240 && received < 3; ++index) {
+      const unsigned points = build_scene(raster, static_cast<double>(index) * 0.03);
+      DepthHeader header = make_header(self, raster.width(), raster.height(), ++frame, points);
+      std::vector<float> pixels(raster.pixels());
+      server.submit(header, pixels);
+      WaitForSingleObject(stop, 25);
+   }
+   SetEvent(stop);
+   reader.join();
+   CloseHandle(stop);
+   server.stop();
+   std::printf("EXTERNAL self-test frames=%u readable=%u\n", received.load(), readable ? 1U : 0U);
+   return received >= 3 && readable ? 0 : 1;
+}
+
+}
+
+int external_command(int count, wchar_t **arguments)
+{
+   if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
+   if (count < 3) {
+      std::fputs("usage: prismshade-injector.exe external <PID> [frames] | external --self-test\n", stderr);
+      return 2;
+   }
+
+   wchar_t *end = nullptr;
+   const unsigned long long number = wcstoull(arguments[2], &end, 10);
+   if (*arguments[2] == L'\0' || *end != L'\0' || number == 0
+      || number > std::numeric_limits<DWORD>::max()) return 2;
+   const std::uint32_t target = static_cast<std::uint32_t>(number);
+
+   unsigned long frames = 180;
+   if (count >= 4) {
+      wchar_t *tail = nullptr;
+      const unsigned long parsed = wcstoul(arguments[3], &tail, 10);
+      if (*arguments[3] == L'\0' || *tail != L'\0' || parsed == 0 || parsed > 100000) return 2;
+      frames = parsed;
+   }
+
+   ExternalReader reader;
+   std::wstring stage;
+   if (!reader.attach(target, &stage)) {
+      std::printf("EXTERNAL attach ok=0 detail=%ls\n", stage.c_str());
+      return 1;
+   }
+   std::printf("EXTERNAL attach ok=1 pid=%lu detail=%ls\n", target, stage.c_str());
+
+   ExternalDepthServer server;
+   if (!server.start(target, &stage)) {
+      std::printf("EXTERNAL server ok=0 detail=%ls\n", stage.c_str());
+      return 1;
+   }
+   std::printf("EXTERNAL server pipe=%ls\n", depth_pipe(target).c_str());
+
+   ExternalScene scene;
+   std::wstring sceneStage;
+   const bool liveScene = scene.open(reader, &sceneStage);
+   std::printf("EXTERNAL source=%s detail=%ls\n", liveScene ? "game" : "test", sceneStage.c_str());
+
+   std::uint32_t width = 1920;
+   std::uint32_t height = 1080;
+   if (liveScene) scene.viewport(&width, &height);
+   std::printf("EXTERNAL viewport=%ux%u\n", width, height);
+
+   DepthRaster raster;
+   raster.configure(make_camera(width, height));
+   if (!raster.ready()) return 1;
+
+   unsigned long long frame = 0;
+   unsigned points = 0;
+   for (unsigned long index = 0; index < frames; ++index) {
+      std::vector<ScenePoint> livePoints;
+      float matrix[16]{};
+      if (liveScene && scene.sample(&livePoints, matrix, &sceneStage)) {
+         raster.update_clip(matrix);
+         raster.clear();
+         for (const ScenePoint &point : livePoints) raster.add(point);
+         points = static_cast<unsigned>(livePoints.size());
+      } else {
+         points = build_scene(raster, static_cast<double>(index) * 0.033);
+      }
+      DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points);
+      std::vector<float> pixels(raster.pixels());
+      server.submit(header, pixels);
+      if (index % 30 == 0) {
+         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u\n",
+            frame, liveScene ? "game" : "test", points, server.sent(),
+            server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U);
+      }
+      if (!reader.alive()) {
+         std::printf("EXTERNAL target exited at frame=%llu\n", frame);
+         break;
+      }
+      Sleep(33);
+   }
+   server.stop();
+   std::size_t covered = 0;
+   float nearest = 0.0f;
+   float farthest = 0.0f;
+   for (const float value : raster.pixels()) {
+      if (value <= 0.0f) continue;
+      if (covered == 0 || value < nearest) nearest = value;
+      if (value > farthest) farthest = value;
+      ++covered;
+   }
+   const std::size_t total = raster.pixels().size();
+   std::printf("EXTERNAL depth coverage=%.1f%% near=%.2fm far=%.2fm\n",
+      total == 0 ? 0.0 : 100.0 * static_cast<double>(covered) / static_cast<double>(total), nearest, farthest);
+   std::printf("EXTERNAL result frames=%llu sent=%llu alive=%u\n", frame, server.sent(),
+      reader.alive() ? 1U : 0U);
+   return 0;
+}
+
+}

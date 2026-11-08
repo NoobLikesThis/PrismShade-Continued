@@ -1,0 +1,147 @@
+#include "MSExternalScene.h"
+
+#include <algorithm>
+
+namespace prismshade::windows {
+namespace {
+
+// windows/generated/offsets.h for client build version-f0ea5da9412f4e35.
+constexpr std::uintptr_t kVisualEnginePointer = 0x8942e38;
+constexpr std::uintptr_t kFakeDataModelPointer = 0x8eb6960;
+constexpr std::uintptr_t kFakeDataModelRealDataModel = 0x1f8;
+constexpr std::uintptr_t kDataModelWorkspace = 0x148;
+constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;
+constexpr std::uintptr_t kVisualEngineDimensions = 0xb10;
+constexpr std::uintptr_t kWorkspaceWorld = 0x3f8;
+constexpr std::uintptr_t kWorldPrimitives = 0x2a0;
+constexpr std::uintptr_t kPrimitivePosition = 0xd4;
+constexpr std::uintptr_t kPrimitiveSize = 0x1c4;
+
+// A corrupted length is a refused read, not a loop: the vector is bounded and
+// every element is validated before it is used.
+constexpr std::uint64_t kMaxPrimitives = 40000;
+constexpr std::uintptr_t kMinAddress = 0x10000;
+constexpr std::uintptr_t kMaxAddress = 0x00007FFFFFFFFFFFULL;
+
+bool read_pointer(ExternalReader &reader, std::uintptr_t address, std::uintptr_t *out)
+{
+   std::uint64_t value = 0;
+   if (!reader.read(address, &value, sizeof(value))) return false;
+   const auto pointer = static_cast<std::uintptr_t>(value);
+   if (pointer < kMinAddress || pointer >= kMaxAddress) return false;
+   *out = pointer;
+   return true;
+}
+
+}
+
+bool ExternalScene::open(ExternalReader &reader, std::wstring *stage)
+{
+   reader_ = &reader;
+   ExternalReader::Module module{};
+   if (!reader.module(L"RobloxPlayerBeta.exe", &module)) {
+      if (stage != nullptr) *stage = L"module";
+      return false;
+   }
+   base_ = module.base;
+   if (kVisualEnginePointer >= module.size || kFakeDataModelPointer >= module.size) {
+      if (stage != nullptr) *stage = L"offsets-mismatch";
+      return false;
+   }
+
+   std::uintptr_t fake = 0;
+   if (!read_pointer(reader, base_ + kFakeDataModelPointer, &fake)) {
+      if (stage != nullptr) *stage = L"no-fake-datamodel";
+      return false;
+   }
+   if (!read_pointer(reader, fake + kFakeDataModelRealDataModel, &dataModel_)) {
+      if (stage != nullptr) *stage = L"no-datamodel";
+      return false;
+   }
+   if (!read_pointer(reader, dataModel_ + kDataModelWorkspace, &workspace_)) {
+      if (stage != nullptr) *stage = L"no-workspace";
+      return false;
+   }
+   if (!read_pointer(reader, base_ + kVisualEnginePointer, &visualEngine_)) {
+      if (stage != nullptr) *stage = L"no-visual-engine";
+      return false;
+   }
+   if (stage != nullptr) *stage = L"resolved";
+   return true;
+}
+
+bool ExternalScene::viewport(std::uint32_t *width, std::uint32_t *height)
+{
+   if (reader_ == nullptr || width == nullptr || height == nullptr) return false;
+   float values[2]{};
+   if (!reader_->read(visualEngine_ + kVisualEngineDimensions, values, sizeof(values))) return false;
+   if (!(values[0] >= 64.0f && values[0] <= 4096.0f)) return false;
+   if (!(values[1] >= 64.0f && values[1] <= 4096.0f)) return false;
+   *width = static_cast<std::uint32_t>(values[0]);
+   *height = static_cast<std::uint32_t>(values[1]);
+   return true;
+}
+
+bool ExternalScene::sample(std::vector<ScenePoint> *points, float worldToClip[16],
+   std::wstring *stage)
+{
+   if (reader_ == nullptr || points == nullptr || worldToClip == nullptr) return false;
+   points->clear();
+
+   if (!reader_->read(visualEngine_ + kVisualEngineViewMatrix, worldToClip, 16 * sizeof(float))) {
+      if (stage != nullptr) *stage = L"no-view-matrix";
+      return false;
+   }
+
+   std::uintptr_t world = 0;
+   if (!read_pointer(*reader_, workspace_ + kWorkspaceWorld, &world)) {
+      if (stage != nullptr) *stage = L"no-world";
+      return false;
+   }
+
+   std::uint64_t begin = 0;
+   std::uint64_t end = 0;
+   if (!reader_->read(world + kWorldPrimitives, &begin, sizeof(begin))
+      || !reader_->read(world + kWorldPrimitives + 8, &end, sizeof(end))) {
+      if (stage != nullptr) *stage = L"no-primitive-vector";
+      return false;
+   }
+   if (begin < kMinAddress || end <= begin) {
+      if (stage != nullptr) *stage = L"empty-world";
+      return false;
+   }
+
+   std::uint64_t count = (end - begin) / sizeof(std::uintptr_t);
+   count = std::min(count, kMaxPrimitives);
+   points->reserve(static_cast<std::size_t>(count));
+
+   for (std::uint64_t index = 0; index < count; ++index) {
+      std::uintptr_t primitive = 0;
+      if (!read_pointer(*reader_, static_cast<std::uintptr_t>(begin) + index * sizeof(std::uintptr_t),
+             &primitive))
+         continue;
+      float position[3]{};
+      float size[3]{};
+      if (!reader_->read(primitive + kPrimitivePosition, position, sizeof(position))) continue;
+      if (!reader_->read(primitive + kPrimitiveSize, size, sizeof(size))) continue;
+
+      const float width = std::max({size[0], size[1], size[2]});
+      if (!(width > 0.0f) || !(width < 4096.0f)) continue;
+
+      ScenePoint point{};
+      point.x = position[0];
+      point.y = position[1];
+      point.z = position[2];
+      point.radius = std::max(0.1f, std::min(width * 0.5f, 64.0f));
+      points->push_back(point);
+   }
+
+   if (points->empty()) {
+      if (stage != nullptr) *stage = L"no-primitives";
+      return false;
+   }
+   if (stage != nullptr) *stage = L"sampled";
+   return true;
+}
+
+}

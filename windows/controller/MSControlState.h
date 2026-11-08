@@ -19,8 +19,8 @@ enum class ControlStage : std::uint32_t {
 };
 inline constexpr std::uint32_t ControlActivate = 1;
 inline constexpr std::uint32_t ControlShutdown = 2;
-// The session captures the target's window from outside its process and
-// carries no depth (ADR 0038); without it the session is the hook path.
+// The session captures the target's window and takes depth from the external
+// host instead of the hook runtime; without it the session is the hook path.
 inline constexpr std::uint32_t ControlWindowCapture = 4;
 inline constexpr std::uint32_t ControlKnownFlags = ControlActivate | ControlShutdown | ControlWindowCapture;
 inline constexpr std::uint32_t ControlIdentityError = 1168;

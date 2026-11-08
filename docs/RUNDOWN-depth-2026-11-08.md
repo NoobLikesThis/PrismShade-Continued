@@ -25,7 +25,7 @@ Two delivery paths exist in the code:
 | Path | Flag | Inside client | Colour | Depth |
 |---|---|---|---|---|
 | Loader (manual map) | `--watch`, `--depth <pid>`, `--hook-capture` | full runtime image + hooks | colour pipe | bridge page **and** depth pipe |
-| Window capture (external) | `--window-capture` (added today) | **nothing** | Windows.Graphics.Capture of the window | none by design (`PRISMSHADE_DEPTH=none`) |
+| Window capture (external) | `--window-capture` (added today) | **nothing** | Windows.Graphics.Capture of the window | external host streams `\.\pipe\PrismShadeDepth-<pid>` |
 
 ## 2. Measured state today
 

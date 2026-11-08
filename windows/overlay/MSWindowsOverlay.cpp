@@ -562,19 +562,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (manual) request_focus(log, control);
    }
-   // The controller says which path the session uses: the hook runtime's
-   // keyed-mutex color and depth pipes, or window capture with no depth
-   // (ADR 0038).
+   // The controller says which path the session uses for color: the hook
+   // runtime's keyed-mutex pipe, or window capture (ADR 0038).  Depth comes
+   // from the external host on both paths.
    const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
    // ReShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
    // effects which read depth have none.
-   if (windowCapture && !SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", L"none"))
-      std::fprintf(log, "CAPTURE depth notice unavailable error=%lu\n", GetLastError());
+   // Depth is supplied externally on both paths, so no "none" notice is published.
+   SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", nullptr);
    // Depth is always on for the loading path; clear any inherited notice so the
    // menu cannot report that depth effects have nothing to read.
-   else if (!windowCapture) SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", nullptr);
+   // Inherited notices are cleared so the menu cannot report depth as absent.
    if (windowCapture) {
       HRESULT support = S_OK;
       // Desktop capture needs no window capture, so only the other modes
@@ -600,7 +600,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
    }
    OverlayFeed feed(targetPid);
-   const bool feedWanted = !preview && !windowCapture;
+   const bool colorFeedWanted = !preview && !windowCapture; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
    OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
@@ -659,14 +659,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          break;
       }
       if (manual && control.activation()) request_focus(log, control);
-      if (feedWanted && (feed.color_error() != loggedColorError || feed.depth_error() != loggedDepthError)) {
+      if (depthFeedWanted && (feed.color_error() != loggedColorError || feed.depth_error() != loggedDepthError)) {
          loggedColorError = feed.color_error(); loggedDepthError = feed.depth_error();
          std::fprintf(log, "PIPE color-error=%lu depth-error=%lu (0=connected)\n", loggedColorError, loggedDepthError);
       }
       if (feed.failure() != 0) { std::fprintf(log, "ERROR feed worker failure code=%lu\n", feed.failure()); control.report(ControlStage::Failed, feed.failure()); fatal = true; break; }
       if (check && GetTickCount64() > deadline) break;
-      const bool hasColor = preview || (feedWanted && feed.color(color));
-      if (renderer && feedWanted && hasColor && renderingAdapter != color.frame.adapter) {
+      const bool hasColor = preview || (colorFeedWanted && feed.color(color));
+      if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
          renderer.reset();
          copiedTime = 0;
@@ -749,7 +749,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "CAPTURE frame failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedCaptureResult));
          }
       }
-      if (feedWanted && hasColor) {
+      if (colorFeedWanted && hasColor) {
          const bool imported = renderer->import_color(color);
          if (!imported && renderer->last_result() != loggedImportResult) {
             loggedImportResult = renderer->last_result();
@@ -780,9 +780,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       const ULONGLONG now = GetTickCount64();
       const bool capturedColor = windowCapture && copiedTime != 0 && now >= copiedTime && now - copiedTime <= 1000;
-      const bool currentColor = preview || capturedColor || (feedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
+      const bool currentColor = preview || capturedColor || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
       // Window capture carries no depth by design, so the frame is complete without it.
-      const bool currentDepth = preview || windowCapture || (depthReady && now >= depth.capturedMilliseconds
+      const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
       sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady);
       RECT targetBounds{};
@@ -823,7 +823,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
-         const bool frameReady = currentColor && currentDepth;
+         const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
@@ -894,7 +894,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          gameFramePending = false;
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
-         if (!renderer->draw(currentDepth && !windowCapture, !windowCapture)) {
+         if (!renderer->draw(currentDepth, !windowCapture)) {
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
@@ -909,7 +909,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
-      const bool rendering = showGame && currentColor && currentDepth && renderer->last_result() == S_OK && IsWindowVisible(window);
+      const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();

@@ -15,7 +15,8 @@ ReShade add-on and their tests.
   overlay are working; switching effects off and on changes the visible image.
 - The PrismShade menu is a ReShade add-on (`PrismShade.addon`) that draws the macOS simple
   view as its own window, with settings, presets and the effect list.
-- Depth effects do not work on the window-capture path, and the menu says so.
+- Depth works on the window-capture path: an external host reads the scene from
+  outside Roblox and streams synthesised depth on `\\.\pipe\PrismShadeDepth-<pid>`.
 - The in-process hook path and its standard loader exist for clients that accept loading.
   The official Roblox client rejects remote-thread delivery with `STATUS_INVALID_THREAD`,
   so the window-capture path is the one used for Roblox.

@@ -9,3 +9,6 @@ tools/build/
 /NUL
 /n1
 /OpenCode-Infinite.exe
+
+# Dumper output: per client build, regenerate with tools/build/dumper
+windows/generated/

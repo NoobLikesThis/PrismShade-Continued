@@ -96,10 +96,11 @@ their settings; ReShade's Add-ons page read `PrismShade 0.2.0.0` from the new ve
 resource, Home carried the no-depth notice, and switching Effects off and on through the
 menu changed the game's image.
 
-When the overlay captures the game's window there is no scene depth
-([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)), and
-`overlay.exe` says so by setting `PRISMSHADE_DEPTH=none` before ReShade starts; Home then
-carries one line explaining that depth effects need validated scene depth to render correctly. The notice is not per effect:
+When the overlay captures the game's window, scene depth comes from the external depth
+host ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)): a CPU
+rasteriser splats the game's primitives into view-space metres and `overlay.exe` uploads
+that buffer before ReShade starts, so depth readers have a texture. When the host is not
+running there is no depth and Home says so; that notice is not per effect:
 ReShade exposes a texture's annotations to add-ons but not its semantic, so the add-on
 cannot see which effects read depth without matching texture names, which no contract
 guarantees.

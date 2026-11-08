@@ -1,13 +1,13 @@
 # ADR 0038: Windows color comes from window capture
 
-Status: accepted, implemented and verified over the official client on 2026-10-13
+Status: accepted and implemented 2026-10-13; depth superseded 2026-11-08 (see below)
 
 Date: 2026-10-13
 
 The overlay captured the maximized Roblox window at 1920x1080, cut its 1920x1057 client
 area out, drew the PrismShade menu over the game, and switching Effects off and on changed
 the live image between the game's raw look and the color effect's. Ambient occlusion,
-reflections and depth of field changed nothing, as this decision says they cannot.
+reflections and depth of field changed nothing, as this decision said they could not.
 
 ## Context
 
@@ -41,10 +41,8 @@ alone has no such loop.
   window, into the D3D11 texture ReShade already observes, and presents it in the window
   it already has: topmost, tool-window, layered, click-through until Ctrl+Home, sized to
   the client area, hidden on minimize and focus loss. Nothing is loaded into Roblox.
-- Depth is not available from outside the process. The overlay publishes no depth
-  attachment on this path; effects that read depth draw nothing useful, and the kit's
-  instructions say so. The raw-depth diagnostics and the hook runtime stay in the tree for
-  a client that accepts loading, and the controller records which path a session used.
+- Depth is not read from the client's own depth buffer, which is not reachable from
+  outside. The path for it is described in the update below.
 - Capture runs at the game's refresh and adds the latency of one composed frame.
   Measurements belong in the verification record before parity claims.
 - `injector.exe` keeps its console, session control and startup registration, selects the
@@ -53,11 +51,36 @@ alone has no such loop.
 ## Consequences
 
 - Color effects (color grading, LUTs, sharpening, CAS, bloom, vignette, grain, tone
-  mapping) work over Roblox on Windows. MXAO, depth of field, god rays, DisplayDepth and
-  every other depth reader do not, and macOS parity for them is not claimed.
+  mapping) work over Roblox on Windows.
 - The overlay cannot read the frame before Roblox draws its UI; Effects over UI stays
   unavailable on Windows ([ADR 0037](0037-the-simple-view-is-the-add-ons-own-window.md)).
 - Windows 10 1903 or later is required for Windows.Graphics.Capture; the kit's prerequisite
   check gains that floor.
 - The Windows README's architecture section and `windows/TESTING.md` change to describe
   this path, with the remote-thread rejection recorded as the reason.
+
+## Update 2026-11-08: depth is supplied externally
+
+The client's depth buffer is still unreachable, and nothing is loaded into Roblox. Depth is
+instead synthesised from what an external reader can see: the camera's combined
+world-to-clip matrix, the world's primitive list with positions and sizes, and the render
+target size, all read through a handle opened with narrow rights. A CPU rasteriser splats
+those world-space points into view-space metres at the game's own viewport size.
+
+The overlay opens `\\.\pipe\PrismShadeDepth-<game pid>` as a client and validates only the
+process id in the header, so the producer does not have to be inside the game. On the
+capture path the depth feed now starts too, and its frames are uploaded into the texture
+ReShade's depth readers sample. `PRISMSHADE_DEPTH=none` is no longer published, because
+depth is present.
+
+Consequences of the update:
+
+- MXAO, depth of field, god rays and DisplayDepth now have depth to read on the capture
+  path, at the resolution of the splats rather than the game's depth precision.
+- The synthesised buffer is point-splat geometry, so silhouettes are approximate and thin
+  geometry smaller than a splat can disappear. It is not equivalent to a hardware depth
+  buffer and parity is not claimed for it.
+- The offsets table (`windows/generated/offsets.h`) is per client build; a Roblox update
+  invalidates it and the host refuses to run rather than reading junk.
+- `README.md`, `windows/addon/README.md` and the depth rundown no longer describe depth as
+  absent on this path.
