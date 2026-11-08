@@ -160,7 +160,8 @@ fn start_session(app: AppHandle) -> Result<(), String> {
       return Ok(());
    }
 
-   control::start_watcher(&dir)
+   let settings = load_settings(&app)?;
+   control::start_watcher(&dir, settings.hook_capture)
 }
 
 #[tauri::command]

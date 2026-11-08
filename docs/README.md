@@ -18,5 +18,7 @@ instead of editing it.
 | [0036](adr/0036-the-windows-menu-is-a-reshade-add-on.md) | The Windows menu is a ReShade add-on |
 | [0037](adr/0037-the-simple-view-is-the-add-ons-own-window.md) | The simple view is the add-on's own window |
 | [0038](adr/0038-windows-color-comes-from-window-capture.md) | Windows color comes from window capture |
+| [0039](adr/0039-windows-color-is-delivered-by-manual-map.md) | Windows color is delivered by manual map |
+| [0049](adr/0049-windows-manual-map-hardening-against-hyperion-detection.md) | The manual map must stay ahead of the remaining Hyperion detection surfaces |
 
 ADR 0034 is not present in this repository.

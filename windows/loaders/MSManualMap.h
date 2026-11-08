@@ -1,19 +1,71 @@
 #pragma once
 
+#include "../platform/MSWin32.h"
+#include <cstdint>
+#include <filesystem>
+
 // Manual‑map injector for PrismShade Windows.
 // Provides the manual sub‑command for prismshade‑injector.exe and the
 // runtime exports that the manual‑map runtime DLL must provide.
 //
-// The API is intentionally small: a `manual_map` helper that the
-// injector can invoke and two runtime functions.
+// The API is intentionally small: a `manual_map` helper that the injector can
+// invoke and two runtime functions.
+//
+// Injection primitives go through the direct-syscall layer (MSNtSyscall.h), so
+// no user-mode hook on OpenProcess / NtWriteVirtualMemory / NtProtectVirtualMemory
+// sees the operation.
 
 namespace prismshade::windows {
 
-// Exported from PrismShadeRuntime.dll
-extern "C" __declspec(dllexport) DWORD WINAPI prism_runtime_manual_begin(void *);
-extern "C" __declspec(dllexport) DWORD WINAPI prism_runtime_manual_end(void *);
+// Payload written into the target process and passed as the `arg` pointer to
+// the manual-map entry functions.  Both the injector and the DLL must agree on
+// this layout (both are x64 MSVC, so packing is identical).
+struct ManualMapArg {
+   wchar_t eventName[128]; // name of the host-side completion event to set
+   DWORD64 imageBase;      // remote base the DLL was mapped at
+   DWORD   excDirRva;      // IMAGE_DIRECTORY_ENTRY_EXCEPTION VirtualAddress
+   DWORD   excDirSize;     // IMAGE_DIRECTORY_ENTRY_EXCEPTION Size (bytes)
+   DWORD   crtEntryRva;    // AddressOfEntryPoint (_DllMainCRTStartup) RVA
+   DWORD64 eventHandle;    // reserved; zero means resolve the named event
+   DWORD64 hookTargets[5]; // resolved d3d11/dxgi Present+Draw addresses in the target
+   volatile DWORD stage;   // runtime writes its progress here, no CRT needed
+   DWORD64 ntStub;         // executable NtQueryVirtualMemory stub inside the target (0 = none)
+   DWORD   bringUp;        // 1 = live depth bring-up: publishers stay off
+   DWORD64 factoryTarget;  // target-build dxgi!CreateDXGIFactory1 (0 = none)
+   DWORD64 pdataFn;        // ntdll!RtlAddFunctionTable in the target (0 = none)
+   DWORD64 pdataTable;     // remote base + exception directory RVA
+   DWORD   pdataCount;     // RUNTIME_FUNCTION entry count
+   DWORD64 bridgeBase;     // RW page the runtime stores depth frames into (0 = none)
+   DWORD   bridgeSize;     // bytes committed at bridgeBase
+   DWORD64 trampolineBase; // RWX page within rel32 range of hookTargets[0] (0 = none)
+   DWORD   trampolineSize; // bytes committed at trampolineBase
+   DWORD64 swapchainObject; // live IDXGISwapChain found externally (0 = none)
+   DWORD   hookLimit;      // how many of the five sites to hook (0 = none)
+   DWORD   stopStage;      // bring-up bisect: capture_start returns after this step (0 = run it all)
+   DWORD   bodyStage;      // detour bisect: 1 = stamp+original, 2 = +COM, 3 = +readback, 4 = full
+};
 
-// Helper that the injector calls to deliver the manual map.
+// Exported from PrismShadeRuntime.dll
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *);
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *);
+
+// Helper that the injector calls to deliver the manual map. The caller owns
+// `process` and must have granted PROCESS_VM_OPERATION | PROCESS_VM_READ |
+// PROCESS_VM_WRITE; no thread-creation right is needed.
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start);
 
-}
+// Opens the target through NtOpenProcess with the minimal mask and performs the
+// same map. Preferred by the controller: the process handle is created and
+// destroyed inside one call instead of living in the caller.
+bool manual_map_pid(DWORD pid, const std::filesystem::path &dllPath, bool start,
+   std::uint64_t expectedCreation = 0, bool bringUp = false);
+
+// Address inside the target where the mapped runtime writes its progress word
+// (0 address returned when no mapping is registered for that pid).
+bool manual_map_progress_address(DWORD pid, std::uintptr_t *address);
+
+// Address and size of the bridge page committed in the target, so the injector
+// can read frames with ReadProcessMemory and hold nothing inside the client.
+bool manual_map_bridge_address(DWORD pid, std::uintptr_t *address, DWORD *size);
+
+} // namespace prismshade::windows

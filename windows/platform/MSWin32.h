@@ -37,6 +37,15 @@ private:
    HANDLE value_ = nullptr;
 };
 
+// SRWLOCK-backed mutex safe with zero-initialization — no constructor needed.
+// Drop-in for std::mutex: satisfies BasicLockable and Lockable concepts.
+struct SrwMutex {
+   SRWLOCK srw = SRWLOCK_INIT;
+   void lock()     noexcept { AcquireSRWLockExclusive(&srw); }
+   void unlock()   noexcept { ReleaseSRWLockExclusive(&srw); }
+   bool try_lock() noexcept { return TryAcquireSRWLockExclusive(&srw) != 0; }
+};
+
 template<class Function>
 Function function_address(HMODULE module, const char *name)
 {

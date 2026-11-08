@@ -1,4 +1,5 @@
 #include "../platform/MSWin32.h"
+#include <cstring>
 #include "../platform/MSCaptureCompatibility.h"
 #include "../platform/MSProcessLog.h"
 #include "MSWindowsHost.h"
@@ -593,8 +594,42 @@ P ps(V input) {
    return 0;
 }
 
+// Writes where the fixture actually died: code, RIP, owning module.  The
+// synthetic host is a test process, so an unhandled fault here is data.
+static LONG WINAPI report_fault(EXCEPTION_POINTERS *info)
+{
+   const auto *record = info ? info->ExceptionRecord : nullptr;
+   const auto *context = info ? info->ContextRecord : nullptr;
+   HMODULE owner = nullptr;
+   wchar_t module[MAX_PATH]{};
+   if (context) GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+      | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+      reinterpret_cast<LPCWSTR>(context->Rip), &owner);
+   if (owner) GetModuleFileNameW(owner, module, MAX_PATH);
+   char line[600]{};
+   _snprintf_s(line, sizeof(line), _TRUNCATE,
+      "FAULT code=0x%08lx rip=0x%llx module=%ls access=0x%llx\r\n",
+      record ? record->ExceptionCode : 0,
+      context ? static_cast<unsigned long long>(context->Rip) : 0ULL,
+      owner ? module : L"(unmapped)",
+      record && record->NumberParameters >= 2
+         ? static_cast<unsigned long long>(record->ExceptionInformation[1]) : 0ULL);
+   std::fputs(line, stderr);
+   std::fflush(stderr);
+   const HANDLE file = CreateFileA("C:/Users/Public/ps_host_fault.log", GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
+   if (file != INVALID_HANDLE_VALUE) {
+      SetFilePointer(file, 0, nullptr, FILE_END);
+      DWORD written = 0;
+      WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+      CloseHandle(file);
+   }
+   return EXCEPTION_EXECUTE_HANDLER;
+}
+
 int wmain(int count, wchar_t **arguments)
 {
+   SetUnhandledExceptionFilter(report_fault);
    try {
       wchar_t executable[32768]{};
       const DWORD length = GetModuleFileNameW(nullptr, executable, 32768);

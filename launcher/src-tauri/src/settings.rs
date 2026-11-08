@@ -28,6 +28,9 @@ pub enum Quality {
    Low,
 }
 
+// Bumped whenever a stored default has to change for a kit already on disk.
+const SETTINGS_REVISION: u32 = 1;
+
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
@@ -38,6 +41,8 @@ pub struct Settings {
    pub quality: Quality,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
+   pub hook_capture: bool,
+   pub settings_revision: u32,
 }
 
 impl Default for Settings {
@@ -49,7 +54,9 @@ impl Default for Settings {
          animations: Animations::Full,
          quality: Quality::High,
          kit_dir: None,
-         start_watcher_with_app: false,
+         start_watcher_with_app: true,
+         hook_capture: true,
+         settings_revision: SETTINGS_REVISION,
       }
    }
 }
@@ -67,15 +74,34 @@ impl Settings {
          self.kit_dir = None;
       }
 
+      // Depth capture is always on in this build; the toggle only reports it.
+      self.hook_capture = true;
+
       self
    }
 
    pub fn load(file: &Path) -> Settings {
-      fs::read_to_string(file)
-         .ok()
-         .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
+      let text = fs::read_to_string(file).ok();
+      // The struct fills missing fields from Default, which already carries the
+      // new revision, so presence has to be checked on the raw document. A file
+      // without the key predates the watcher start default and its stored
+      // `false` means "never chose", not "opted out".
+      let legacy = text
+         .as_deref()
+         .and_then(|document| serde_json::from_str::<serde_json::Value>(document).ok())
+         .is_some_and(|document| document.get("settingsRevision").is_none());
+      let mut settings = text
+         .as_deref()
+         .and_then(|document| serde_json::from_str::<Settings>(document).ok())
          .unwrap_or_default()
-         .sanitized()
+         .sanitized();
+
+      if legacy || settings.settings_revision < SETTINGS_REVISION {
+         settings.start_watcher_with_app = true;
+         settings.settings_revision = SETTINGS_REVISION;
+      }
+
+      settings
    }
 
    pub fn save(&self, file: &Path) -> Result<(), String> {
@@ -83,7 +109,8 @@ impl Settings {
 
       fs::create_dir_all(folder).map_err(|error| format!("could not create {}: {error}", folder.display()))?;
 
-      let text = serde_json::to_string_pretty(self).map_err(|error| error.to_string())?;
+      let stamped = Settings { settings_revision: self.settings_revision.max(SETTINGS_REVISION), ..self.clone() };
+      let text = serde_json::to_string_pretty(&stamped).map_err(|error| error.to_string())?;
       let temporary: PathBuf = file.with_extension("json.tmp");
 
       fs::write(&temporary, text).map_err(|error| format!("could not write the settings: {error}"))?;
@@ -146,6 +173,30 @@ mod tests {
       assert_eq!(gone.sanitized().kit_dir, None);
       assert_eq!(relative.sanitized().kit_dir, None);
       assert!(real.sanitized().kit_dir.is_some());
+   }
+
+   #[test]
+   fn an_old_file_starts_the_watcher_once() {
+      let folder = scratch("old-watcher");
+      let file = folder.join("Settings.json");
+
+      fs::write(&file, r#"{"onboarded":true,"startWatcherWithApp":false}"#).unwrap();
+
+      let loaded = Settings::load(&file);
+
+      assert!(loaded.start_watcher_with_app);
+      assert_eq!(loaded.settings_revision, SETTINGS_REVISION);
+   }
+
+   #[test]
+   fn a_deliberate_opt_out_survives() {
+      let folder = scratch("opt-out");
+      let file = folder.join("Settings.json");
+      let chosen = Settings { onboarded: true, start_watcher_with_app: false, ..Settings::default() };
+
+      chosen.save(&file).unwrap();
+
+      assert!(!Settings::load(&file).start_watcher_with_app);
    }
 
    #[test]

@@ -18,7 +18,7 @@ static Handle updated;
 static Handle worker;
 static std::atomic<bool> connected{false};
 static std::atomic<std::uint64_t> connection{0};
-static std::mutex mailbox;
+static SrwMutex mailbox;
 static ColorFrame latest{};
 static bool available = false;
 static ComPtr<ID3D11Texture2D> shared;
@@ -39,7 +39,7 @@ static void serve(FILE *log)
       if (!pipe) { if (log) std::fprintf(log, "ERROR color pipe creation failed Windows error=%lu\n", GetLastError()); return; }
       if (!pipe_connect(pipe.get(), stopped.get(), 1000)) continue;
       {
-         std::lock_guard<std::mutex> guard(mailbox);
+         std::lock_guard<SrwMutex> guard(mailbox);
          available = false;
       }
       ++connection;
@@ -56,7 +56,7 @@ static void serve(FILE *log)
          if (ending) break;
          ColorFrame frame{};
          {
-            std::lock_guard<std::mutex> guard(mailbox);
+            std::lock_guard<SrwMutex> guard(mailbox);
             if (!available) continue;
             frame = latest;
             available = false;
@@ -164,7 +164,7 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
       resourceConnection = session;
       ++generation;
    }
-   std::unique_lock<std::mutex> guard(mailbox, std::try_to_lock);
+   std::unique_lock<SrwMutex> guard(mailbox, std::try_to_lock);
    if (!guard) return;
    const HRESULT acquired = ownership->AcquireSync(0, 0);
    if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) shared.Reset();

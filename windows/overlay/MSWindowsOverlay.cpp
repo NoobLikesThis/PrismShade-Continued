@@ -572,6 +572,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // effects which read depth have none.
    if (windowCapture && !SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", L"none"))
       std::fprintf(log, "CAPTURE depth notice unavailable error=%lu\n", GetLastError());
+   // Depth is always on for the loading path; clear any inherited notice so the
+   // menu cannot report that depth effects have nothing to read.
+   else if (!windowCapture) SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", nullptr);
    if (windowCapture) {
       HRESULT support = S_OK;
       // Desktop capture needs no window capture, so only the other modes

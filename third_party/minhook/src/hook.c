@@ -34,6 +34,15 @@
 #include "buffer.h"
 #include "trampoline.h"
 
+// Memory and protection calls go through the syscall shim in buffer.c.  On the
+// injected path the shim is installed and the library issues its own syscalls;
+// otherwise every one of these falls back to the Win32 API it replaces.
+#define HeapAlloc(h, f, n)             PsHeapAlloc(n)
+#define HeapReAlloc(h, f, b, n)        PsHeapRealloc((b), (n))
+#define HeapFree(h, f, b)              PsHeapFree((b))
+#define VirtualProtect(a, s, p, o)     PsProtect((a), (s), (p), (o))
+#define FlushInstructionCache(h, a, s) PsFlush((a), (s))
+
 #ifndef ARRAYSIZE
     #define ARRAYSIZE(A) (sizeof(A)/sizeof((A)[0]))
 #endif
@@ -115,8 +124,27 @@ static UINT FindHookEntry(LPVOID pTarget)
 }
 
 //-------------------------------------------------------------------------
+// Storage for the injected path: the shim is installed only by a manually
+// mapped runtime, and that runtime never installs more hooks than this.  Using
+// a static array keeps hook creation free of any allocation.
+static HOOK_ENTRY g_injectedEntries[INITIAL_HOOK_CAPACITY];
+static BOOL g_injectedEntriesInUse = FALSE;
+
+// Same treatment for the thread list Freeze() builds: HeapAlloc reaches
+// ntdll, which kills injected code, so the list gets static storage too.
+static DWORD g_injectedThreads[INITIAL_THREAD_CAPACITY];
+static BOOL g_injectedThreadsInUse = FALSE;
+
+
 static PHOOK_ENTRY AddHookEntry()
 {
+    if (g_hooks.pItems == NULL && !g_injectedEntriesInUse && PsShimInstalled())
+    {
+        g_injectedEntriesInUse = TRUE;
+        g_hooks.capacity = INITIAL_HOOK_CAPACITY;
+        g_hooks.pItems = g_injectedEntries;
+        return &g_hooks.pItems[g_hooks.size++];
+    }
     if (g_hooks.pItems == NULL)
     {
         g_hooks.capacity = INITIAL_HOOK_CAPACITY;
@@ -262,6 +290,12 @@ static VOID ProcessThreadIPs(HANDLE hThread, UINT pos, UINT action)
 //-------------------------------------------------------------------------
 static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
 {
+    if (PsShimInstalled() && !g_injectedThreadsInUse)
+    {
+        g_injectedThreadsInUse = TRUE;
+        pThreads->pItems = g_injectedThreads;
+        pThreads->capacity = INITIAL_THREAD_CAPACITY;
+    }
     BOOL succeeded = FALSE;
 
     HANDLE hSnapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
@@ -289,7 +323,7 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
                             break;
                         }
                     }
-                    else if (pThreads->size >= pThreads->capacity)
+                    else if (pThreads->size >= pThreads->capacity && pThreads->pItems != g_injectedThreads)
                     {
                         LPDWORD p;
                         pThreads->capacity *= 2;
@@ -312,9 +346,10 @@ static BOOL EnumerateThreads(PFROZEN_THREADS pThreads)
             if (succeeded && GetLastError() != ERROR_NO_MORE_FILES)
                 succeeded = FALSE;
 
-            if (!succeeded && pThreads->pItems != NULL)
+            if (!succeeded && pThreads->pItems != NULL && pThreads->pItems != g_injectedThreads)
             {
-                HeapFree(g_hHeap, 0, pThreads->pItems);
+                if (pThreads->pItems != g_injectedThreads)
+                    HeapFree(g_hHeap, 0, pThreads->pItems);
                 pThreads->pItems = NULL;
             }
         }
@@ -403,7 +438,7 @@ static MH_STATUS EnableHookLL(UINT pos, BOOL enable)
         patchSize    += sizeof(JMP_REL_SHORT);
     }
 
-    if (!VirtualProtect(pPatchTarget, patchSize, PAGE_EXECUTE_READWRITE, &oldProtect))
+    if (!VirtualProtect(pPatchTarget, patchSize, PAGE_READWRITE, &oldProtect))
         return MH_ERROR_MEMORY_PROTECT;
 
     if (enable)
@@ -515,7 +550,9 @@ MH_STATUS WINAPI MH_Initialize(VOID)
 
     if (g_hHeap == NULL)
     {
-        g_hHeap = HeapCreate(0, 0, 0);
+        // Creating a private heap faults inside guarded targets; hook entries
+        // live on the process heap instead.
+        g_hHeap = GetProcessHeap();
         if (g_hHeap != NULL)
         {
             // Initialize the internal function buffer.
@@ -556,7 +593,7 @@ MH_STATUS WINAPI MH_Uninitialize(VOID)
             UninitializeBuffer();
 
             HeapFree(g_hHeap, 0, g_hooks.pItems);
-            HeapDestroy(g_hHeap);
+            (void)0; // the process heap is not ours to destroy
 
             g_hHeap = NULL;
 
@@ -576,20 +613,31 @@ MH_STATUS WINAPI MH_Uninitialize(VOID)
 }
 
 //-------------------------------------------------------------------------
+// Optional progress callback so a live bring-up can see which step of hook
+// creation is reached when the host dies mid-install.
+void (*g_psHookTrace)(unsigned long) = NULL;
+#define PS_TRACE(n) do { if (g_psHookTrace) g_psHookTrace(n); } while (0)
+
 MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOriginal)
 {
     MH_STATUS status = MH_OK;
 
+    PS_TRACE(300);
     EnterSpinLock();
+    PS_TRACE(301);
 
     if (g_hHeap != NULL)
     {
+        PS_TRACE(302);
         if (IsExecutableAddress(pTarget) && IsExecutableAddress(pDetour))
         {
+            PS_TRACE(303);
             UINT pos = FindHookEntry(pTarget);
+            PS_TRACE(304);
             if (pos == INVALID_HOOK_POS)
             {
                 LPVOID pBuffer = AllocateBuffer(pTarget);
+                PS_TRACE(305);
                 if (pBuffer != NULL)
                 {
                     TRAMPOLINE ct;
@@ -599,7 +647,12 @@ MH_STATUS WINAPI MH_CreateHook(LPVOID pTarget, LPVOID pDetour, LPVOID *ppOrigina
                     ct.pTrampoline = pBuffer;
                     if (CreateTrampolineFunction(&ct))
                     {
+                        PS_TRACE(306);
+                        // Trampoline and relay are complete: drop write access.
+                        SetBufferProtection(pBuffer, PAGE_EXECUTE_READ);
+                        PS_TRACE(307);
                         PHOOK_ENTRY pHook = AddHookEntry();
+                        PS_TRACE(308);
                         if (pHook != NULL)
                         {
                             pHook->pTarget     = ct.pTarget;
@@ -852,7 +905,20 @@ MH_STATUS WINAPI MH_ApplyQueued(VOID)
         if (first != INVALID_HOOK_POS)
         {
             FROZEN_THREADS threads;
-            status = Freeze(&threads, ALL_HOOKS_POS, ACTION_APPLY_QUEUED);
+            // A toolhelp snapshot and the heap behind the thread list both reach
+            // ntdll, which ends injected code.  The shimmed bring-up path never
+            // freezes: it has exactly one queued site and no worker of its own.
+            if (PsShimInstalled())
+            {
+                threads.pItems = NULL;
+                threads.size = 0;
+                threads.capacity = 0;
+                status = MH_OK;
+            }
+            else
+            {
+                status = Freeze(&threads, ALL_HOOKS_POS, ACTION_APPLY_QUEUED);
+            }
             if (status == MH_OK)
             {
                 for (i = first; i < g_hooks.size; ++i)
@@ -877,6 +943,7 @@ MH_STATUS WINAPI MH_ApplyQueued(VOID)
 
     LeaveSpinLock();
 
+    PS_TRACE(1600 + (unsigned)status);
     return status;
 }
 

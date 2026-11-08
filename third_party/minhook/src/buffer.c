@@ -27,6 +27,7 @@
  */
 
 #include <windows.h>
+#include <string.h>
 #include "buffer.h"
 
 // Size of each memory block. (= page size of VirtualAlloc)
@@ -63,6 +64,151 @@ typedef struct _MEMORY_BLOCK
 
 // First element of the memory block list.
 PMEMORY_BLOCK g_pMemoryBlocks;
+
+//-------------------------------------------------------------------------
+// Syscall-backed memory shim.
+//
+// A manually mapped runtime installs four raw NT stubs here.  Every memory
+// primitive the hoo loader uses then issues its own syscall instead of entering
+// an ntdll export, because the guarded target terminates the calling thread on
+// the first ntdll call made from injected code (measured: a VirtualQuery never
+// returned).  With no shim installed everything falls back to Win32.
+//-------------------------------------------------------------------------
+typedef LONG (NTAPI *PS_QUERY_FN)(HANDLE, VOID *, ULONG, VOID *, SIZE_T, SIZE_T *);
+typedef LONG (NTAPI *PS_PROTECT_FN)(HANDLE, VOID **, SIZE_T *, ULONG, ULONG *);
+typedef LONG (NTAPI *PS_ALLOC_FN)(HANDLE, VOID **, ULONG_PTR, SIZE_T *, ULONG, ULONG);
+typedef LONG (NTAPI *PS_FREE_FN)(HANDLE, VOID **, SIZE_T *, ULONG);
+
+#define PS_STUB_QUERY   0
+#define PS_STUB_PROTECT 1
+#define PS_STUB_ALLOC   2
+#define PS_STUB_FREE    3
+#define PS_HEAP_HEADER  16
+
+static VOID *g_psStubs[4] = { NULL, NULL, NULL, NULL };
+
+VOID PsInstallMemoryShim(VOID **stubs)
+{
+    UINT i;
+    if (stubs == NULL)
+        return;
+    for (i = 0; i < 4; ++i)
+        g_psStubs[i] = stubs[i];
+}
+
+BOOL PsShimInstalled(VOID)
+{
+    return g_psStubs[PS_STUB_ALLOC] != NULL;
+}
+
+LPVOID PsAlloc(LPVOID address, SIZE_T size, DWORD protect)
+{
+    if (g_psStubs[PS_STUB_ALLOC] == NULL)
+        return VirtualAlloc(address, size, MEM_COMMIT | MEM_RESERVE, protect);
+    {
+        PS_ALLOC_FN fn = (PS_ALLOC_FN)g_psStubs[PS_STUB_ALLOC];
+        PVOID base = address;
+        SIZE_T region = size;
+        if (fn(GetCurrentProcess(), &base, 0, &region, MEM_COMMIT | MEM_RESERVE, protect) < 0)
+            return NULL;
+        return base;
+    }
+}
+
+BOOL PsFree(LPVOID address)
+{
+    if (address == NULL)
+        return FALSE;
+    if (g_psStubs[PS_STUB_FREE] == NULL)
+        return VirtualFree(address, 0, MEM_RELEASE);
+    {
+        PS_FREE_FN fn = (PS_FREE_FN)g_psStubs[PS_STUB_FREE];
+        PVOID base = address;
+        SIZE_T region = 0;
+        return fn(GetCurrentProcess(), &base, &region, MEM_RELEASE) >= 0;
+    }
+}
+
+BOOL PsProtect(LPVOID address, SIZE_T size, DWORD protect, LPDWORD oldProtect)
+{
+    if (g_psStubs[PS_STUB_PROTECT] == NULL)
+        return VirtualProtect(address, size, protect, oldProtect);
+    {
+        PS_PROTECT_FN fn = (PS_PROTECT_FN)g_psStubs[PS_STUB_PROTECT];
+        PVOID base = address;
+        SIZE_T region = size;
+        ULONG previous = 0;
+        const LONG status = fn(GetCurrentProcess(), &base, &region, protect, &previous);
+        if (oldProtect != NULL)
+            *oldProtect = previous;
+        return status >= 0;
+    }
+}
+
+SIZE_T PsQuery(LPVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T size)
+{
+    if (g_psStubs[PS_STUB_QUERY] == NULL)
+        return VirtualQuery(address, info, size);
+    {
+        PS_QUERY_FN fn = (PS_QUERY_FN)g_psStubs[PS_STUB_QUERY];
+        SIZE_T returned = 0;
+        if (fn(GetCurrentProcess(), address, 0, info, size, &returned) < 0)
+            return 0;
+        return returned;
+    }
+}
+
+VOID PsFlush(LPVOID address, SIZE_T size)
+{
+    if (g_psStubs[PS_STUB_QUERY] == NULL)
+        FlushInstructionCache(GetCurrentProcess(), address, size);
+    // With the shim installed the I-cache is left to the CPU: x64 keeps it
+    // coherent and the flush itself would need an ntdll-adjacent call.
+}
+
+VOID *PsHeapAlloc(SIZE_T size)
+{
+    LPVOID block;
+    if (size > 0x7FFFFFF0u)
+        return NULL;
+    block = PsAlloc(NULL, size + PS_HEAP_HEADER, PAGE_READWRITE);
+    if (block == NULL)
+        return NULL;
+    *(SIZE_T *)block = size;
+    memset((LPBYTE)block + PS_HEAP_HEADER, 0, size);
+    return (LPBYTE)block + PS_HEAP_HEADER;
+}
+
+VOID *PsHeapRealloc(VOID *block, SIZE_T size)
+{
+    LPBYTE base;
+    SIZE_T previous;
+    VOID *next;
+    if (block == NULL)
+        return PsHeapAlloc(size);
+    base = (LPBYTE)block - PS_HEAP_HEADER;
+    previous = *(SIZE_T *)base;
+    next = PsHeapAlloc(size);
+    if (next == NULL)
+        return NULL;
+    memcpy(next, block, previous < size ? previous : size);
+    PsFree(base);
+    return next;
+}
+
+VOID PsHeapFree(VOID *block)
+{
+    if (block != NULL)
+        PsFree((LPBYTE)block - PS_HEAP_HEADER);
+}
+
+// Route this translation unit's memory calls through the shim.  The shim
+// functions above are defined first so they still reach the real Win32 APIs.
+#define VirtualAlloc(a, s, t, p)       PsAlloc((a), (s), (p))
+#define VirtualFree(a, s, t)           PsFree((a))
+#define VirtualProtect(a, s, p, o)     PsProtect((a), (s), (p), (o))
+#define VirtualQuery(a, i, s)          PsQuery((a), (i), (s))
+#define FlushInstructionCache(h, a, s) PsFlush((a), (s))
 
 //-------------------------------------------------------------------------
 VOID InitializeBuffer(VOID)
@@ -155,10 +301,12 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
     ULONG_PTR minAddr;
     ULONG_PTR maxAddr;
 
+    // Fixed x64 user address-space limits and the invariant 64 KB allocation
+    // granularity: the values are architectural, so no system query is needed.
     SYSTEM_INFO si;
-    GetSystemInfo(&si);
-    minAddr = (ULONG_PTR)si.lpMinimumApplicationAddress;
-    maxAddr = (ULONG_PTR)si.lpMaximumApplicationAddress;
+    si.dwAllocationGranularity = 0x10000;
+    minAddr = 0x10000;
+    maxAddr = 0x00007FFFFFFEFFFFull;
 
     // pOrigin ± 512MB
     if ((ULONG_PTR)pOrigin > MAX_MEMORY_RANGE && minAddr < (ULONG_PTR)pOrigin - MAX_MEMORY_RANGE)
@@ -181,7 +329,10 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
 #endif
         // The block has at least one unused slot.
         if (pBlock->pFree != NULL)
+        {
+            SetBufferProtection(pBlock, PAGE_READWRITE);
             return pBlock;
+        }
     }
 
 #if defined(_M_X64) || defined(__x86_64__)
@@ -195,7 +346,7 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
                 break;
 
             pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (pBlock != NULL)
                 break;
         }
@@ -212,7 +363,7 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
                 break;
 
             pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+                pAlloc, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
             if (pBlock != NULL)
                 break;
         }
@@ -220,7 +371,7 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
 #else
     // In x86 mode, a memory block can be placed anywhere.
     pBlock = (PMEMORY_BLOCK)VirtualAlloc(
-        NULL, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        NULL, MEMORY_BLOCK_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
 #endif
 
     if (pBlock != NULL)
@@ -241,6 +392,18 @@ static PMEMORY_BLOCK GetMemoryBlock(LPVOID pOrigin)
     }
 
     return pBlock;
+}
+
+//-------------------------------------------------------------------------
+VOID SetBufferProtection(LPVOID pBuffer, DWORD flProtect)
+{
+    ULONG_PTR blockBase = ((ULONG_PTR)pBuffer / MEMORY_BLOCK_SIZE) * MEMORY_BLOCK_SIZE;
+    DWORD oldProtect;
+    if (VirtualProtect((LPVOID)blockBase, MEMORY_BLOCK_SIZE, flProtect, &oldProtect))
+    {
+        if ((flProtect & PAGE_EXECUTE_FLAGS) != 0)
+            FlushInstructionCache(GetCurrentProcess(), (LPVOID)blockBase, MEMORY_BLOCK_SIZE);
+    }
 }
 
 //-------------------------------------------------------------------------
@@ -274,6 +437,7 @@ VOID FreeBuffer(LPVOID pBuffer)
         if ((ULONG_PTR)pBlock == pTargetBlock)
         {
             PMEMORY_SLOT pSlot = (PMEMORY_SLOT)pBuffer;
+            SetBufferProtection(pBlock, PAGE_READWRITE);
 #ifdef _DEBUG
             // Clear the released slot for debugging.
             memset(pSlot, 0x00, sizeof(MEMORY_SLOT));

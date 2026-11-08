@@ -1,6 +1,15 @@
 #include "../platform/MSWin32.h"
+#include "MSSeal.h"
+#include <fstream>
+#include <iterator>
+#include <vector>
+#include <string>
 #include "MSWindowsLoader.h"
 #include "MSLoaderPreflight.h"
+#include "../external/MSExternalReader.h"
+#include "MSManualMap.h"
+#include "MSLoaderInject.h"
+#include "MSOffsetDump.h"
 
 #include <tlhelp32.h>
 #include <cstdio>
@@ -8,6 +17,7 @@
 #include <limits>
 
 using namespace prismshade::windows;
+
 
 static_assert(SnapshotErrorBadLength == static_cast<std::uint32_t>(ERROR_BAD_LENGTH));
 static_assert(SnapshotErrorPartialCopy == static_cast<std::uint32_t>(ERROR_PARTIAL_COPY));
@@ -38,6 +48,7 @@ static std::uintptr_t module_base(DWORD process, const std::wstring &name, bool 
    }
 }
 
+
 static void target_status(HANDLE process, const char *stage)
 {
    const DWORD preservedError = GetLastError();
@@ -67,10 +78,129 @@ static bool remote_call(HANDLE process, std::uintptr_t address, void *argument, 
    return GetExitCodeThread(thread.get(), &result) != FALSE;
 }
 
+
 static int failure(const char *operation)
 {
    std::fprintf(stderr, "%s failed: Windows error %lu\n", operation, GetLastError());
    return 1;
+}
+
+int prismshade::windows::manual_command(int count, wchar_t **arguments)
+{
+   if (count != 4) {
+      std::fputs("usage: prismshade-injector.exe manual <x64 PID> <absolute DLL path>\n", stderr);
+      return 2;
+   }
+   wchar_t *end = nullptr;
+   const unsigned long long number = wcstoull(arguments[2], &end, 10);
+   if (*arguments[2] == L'\0' || *end != L'\0' || number == 0 || number > std::numeric_limits<DWORD>::max()) return 2;
+   const DWORD target = static_cast<DWORD>(number);
+   std::error_code pathError;
+   const auto path = std::filesystem::canonical(arguments[3], pathError);
+   if (pathError) {
+      std::fprintf(stderr, "DLL path unavailable: %s\n", pathError.message().c_str());
+      return 1;
+   }
+   std::printf("LOAD stage=manual-map action=start pid=%lu\n", target);
+   // manual_map_pid opens the target through NtOpenProcess with the minimal
+   // injection mask; no CREATE_THREAD, no DUP_HANDLE, no long-lived handle.
+   const bool ok = manual_map_pid(target, path, true);
+   std::printf("LOAD stage=manual-map result=%u\n", ok ? 1U : 0U);
+   return ok ? 0 : 1;
+}
+
+int prismshade::windows::probe_command(int count, wchar_t **arguments)
+{
+   if (count < 3) {
+      std::fputs("usage: prismshade-injector.exe probe <PID> [samples]\n", stderr);
+      return 2;
+   }
+   wchar_t *end = nullptr;
+   const unsigned long long number = wcstoull(arguments[2], &end, 10);
+   if (*arguments[2] == L'\0' || *end != L'\0' || number == 0
+      || number > std::numeric_limits<DWORD>::max())
+      return 2;
+   unsigned long samples = 20;
+   if (count >= 4) {
+      wchar_t *tail = nullptr;
+      const unsigned long parsed = wcstoul(arguments[3], &tail, 10);
+      if (*arguments[3] == L'\0' || *tail != L'\0' || parsed == 0 || parsed > 200) return 2;
+      samples = parsed;
+   }
+
+   ExternalReader reader;
+   std::wstring stage;
+   const bool attached = reader.attach(static_cast<std::uint32_t>(number), &stage);
+   std::printf("PROBE stage=attach ok=%u detail=%ls\n", attached ? 1U : 0U, stage.c_str());
+   if (!attached) return 1;
+
+   std::wstring image;
+   if (reader.image(&image)) std::printf("PROBE stage=image path=%ls\n", image.c_str());
+   const std::wstring name = image.empty() ? std::wstring(L"RobloxPlayerBeta.exe")
+      : std::filesystem::path(image).filename().wstring();
+   ExternalReader::Module module{};
+   const bool found = reader.module(name, &module);
+   std::printf("PROBE stage=module name=%ls found=%u base=0x%llx size=0x%llx\n", name.c_str(),
+      found ? 1U : 0U, static_cast<unsigned long long>(module.base),
+      static_cast<unsigned long long>(module.size));
+   if (!found) return 1;
+
+   LARGE_INTEGER frequency{}, started{}, ended{};
+   QueryPerformanceFrequency(&frequency);
+   // Ticks are accumulated raw and converted once: a microsecond round is
+   // coarser than a single read and would report zero for every sample.
+   unsigned long long ticks = 0;
+   unsigned long long worstTicks = 0;
+   unsigned long long sink = 0;
+   unsigned ok = 0;
+   for (unsigned long index = 0; index < samples; ++index) {
+      std::uint64_t word = 0;
+      QueryPerformanceCounter(&started);
+      const bool good = reader.read(module.base, &word, sizeof(word));
+      QueryPerformanceCounter(&ended);
+      const auto elapsed = static_cast<unsigned long long>(ended.QuadPart - started.QuadPart);
+      ticks += elapsed;
+      if (elapsed > worstTicks) worstTicks = elapsed;
+      if (good) {
+         ++ok;
+         sink ^= word;
+      }
+   }
+   const auto to_nanoseconds = [&frequency](unsigned long long value) {
+      return value * 1000000000ull / static_cast<unsigned long long>(frequency.QuadPart);
+   };
+   std::printf("PROBE stage=read samples=%lu ok=%u avg-ns=%llu worst-ns=%llu sink=0x%llx alive=%u\n",
+      samples, ok, to_nanoseconds(ticks / samples), to_nanoseconds(worstTicks), sink,
+      reader.alive() ? 1U : 0U);
+   const bool healthy = ok == samples && reader.alive();
+   std::printf("PROBE result=%s\n", healthy ? "ok" : "degraded");
+   return healthy ? 0 : 1;
+}
+
+int prismshade::windows::loader_command(int count, wchar_t **arguments)
+{
+   if (count != 4) {
+      std::fputs("usage: prismshade-injector.exe loader <x64 PID> <absolute DLL path>\n", stderr);
+      return 2;
+   }
+   wchar_t *end = nullptr;
+   const unsigned long long number = wcstoull(arguments[2], &end, 10);
+   if (*arguments[2] == L'\0' || *end != L'\0' || number == 0
+      || number > std::numeric_limits<DWORD>::max())
+      return 2;
+   const DWORD target = static_cast<DWORD>(number);
+   std::error_code pathError;
+   const auto path = std::filesystem::canonical(arguments[3], pathError);
+   if (pathError) {
+      std::fprintf(stderr, "DLL path unavailable: %s\n", pathError.message().c_str());
+      return 1;
+   }
+
+   std::printf("LOAD stage=loader action=start pid=%lu dll=%ls\n", target, path.c_str());
+   std::wstring stage;
+   const bool ok = loader_inject(target, path, &stage);
+   std::printf("LOAD stage=loader result=%u stage=%ls\n", ok ? 1U : 0U, stage.c_str());
+   return ok ? 0 : 1;
 }
 
 int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::uint64_t expectedCreation)
@@ -92,8 +222,8 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
    }
    std::printf("LOAD stage=open-target action=%s pid=%lu creation=%llu\n", start ? "start" : "stop", target,
       static_cast<unsigned long long>(expectedCreation));
-   Handle process(OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION
-      | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, target));
+   Handle process(OpenProcess(PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION
+      | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ | SYNCHRONIZE, FALSE, target));
    if (!process) return failure("OpenProcess");
    if (expectedCreation != 0) {
       FILETIME created{}, exited{}, kernel{}, user{};
@@ -155,10 +285,44 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
 
    // Local loading resolves the exported entry RVA; DllMain performs no capture work.
    std::puts("LOAD stage=local-export-validation begin");
-   HMODULE local = LoadLibraryExW(path.c_str(), nullptr,
+   // The shipped payload is sealed (tools/harden/seal.py), so it is not a
+   // loadable PE on disk.  Validate the unsealed image, and delete the temp
+   // copy as soon as this scope ends.
+   std::filesystem::path localPath = path;
+   std::filesystem::path tempPayload;
+   {
+      std::ifstream sealedInput(path, std::ios::binary);
+      std::vector<std::uint8_t> payload((std::istreambuf_iterator<char>(sealedInput)),
+         std::istreambuf_iterator<char>());
+      const std::size_t onDisk = payload.size();
+      if (prismshade::windows::unseal_payload(payload) && payload.size() != onDisk) {
+         tempPayload = std::filesystem::temp_directory_path()
+            / (L"ps-" + std::to_wstring(GetCurrentProcessId()));
+         std::error_code dirError;
+         std::filesystem::create_directories(tempPayload, dirError);
+         tempPayload /= path.filename();
+         std::ofstream tempOutput(tempPayload, std::ios::binary | std::ios::trunc);
+         tempOutput.write(reinterpret_cast<const char *>(payload.data()),
+            static_cast<std::streamsize>(payload.size()));
+         localPath = tempPayload;
+      }
+   }
+   struct TempPayloadGuard
+   {
+      std::filesystem::path file;
+      ~TempPayloadGuard()
+      {
+         if (file.empty()) return;
+         std::error_code ignored;
+         std::filesystem::remove(file, ignored);
+         if (file.parent_path().filename().wstring().rfind(L"ps-", 0) == 0)
+            std::filesystem::remove(file.parent_path(), ignored);
+      }
+   } tempGuard{tempPayload};
+   HMODULE local = LoadLibraryExW(localPath.c_str(), nullptr,
       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
    if (!local) return failure("LoadLibraryExW (local DLL validation)");
-   const auto entry = GetProcAddress(local, start ? "prism_runtime_start" : "prism_runtime_stop");
+   const auto entry = GetProcAddress(local, start ? "DxCacheOpen" : "DxCacheClose");
    if (!entry) {
       FreeLibrary(local);
       return failure("runtime export lookup");
@@ -166,7 +330,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
    const std::uintptr_t entryOffset = reinterpret_cast<std::uintptr_t>(entry) - reinterpret_cast<std::uintptr_t>(local);
    DWORD lookupError = ERROR_SUCCESS;
    unsigned snapshotRetries = 0;
-   std::uintptr_t remote = module_base(target, path.wstring(), true, lookupError, snapshotRetries);
+   std::uintptr_t remote = module_base(target, path.filename().wstring(), false, lookupError, snapshotRetries);
    std::printf("LOAD stage=initial-module-lookup found=%u error=%lu snapshot-retries=%u\n",
       remote != 0 ? 1U : 0U, lookupError, snapshotRetries);
    const bool inspectionFailed = remote == 0 && lookupError != ERROR_MOD_NOT_FOUND;
@@ -198,7 +362,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
       }
       const std::uintptr_t loadRemote = ownerRemote + reinterpret_cast<std::uintptr_t>(load)
          - reinterpret_cast<std::uintptr_t>(owner);
-      const std::wstring name = path.wstring();
+      const std::wstring name = localPath.wstring();   // unsealed copy, when sealed
       const SIZE_T bytes = (name.size() + 1) * sizeof(wchar_t);
       void *storage = VirtualAllocEx(process.get(), nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
       SIZE_T wrote = 0;
@@ -220,7 +384,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
          target_status(process.get(), "remote-library-failed");
          return failure("remote LoadLibraryW");
       }
-      remote = module_base(target, name, true, lookupError, snapshotRetries);
+      remote = module_base(target, path.filename().wstring(), false, lookupError, snapshotRetries);
       std::printf("LOAD stage=loaded-module-lookup found=%u error=%lu snapshot-retries=%u\n",
          remote != 0 ? 1U : 0U, lookupError, snapshotRetries);
    }
@@ -246,9 +410,46 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
    return 0;
 }
 
+
 #ifndef PRISMSHADE_CONTROLLER
 int wmain(int count, wchar_t **arguments)
 {
+   // Offsets harvested from a live client: `dump <pid> [outdir]`.  Read-only,
+   // and the folder it writes is self-contained (kit binaries + offsets).
+   if (count >= 2 && wcscmp(arguments[1], L"dump") == 0) {
+      if (count < 3) {
+         std::fputs("usage: prismshade-injector.exe dump <pid> [outdir]\n", stderr);
+         return 2;
+      }
+      wchar_t *end = nullptr;
+      const unsigned long parsed = wcstoul(arguments[2], &end, 10);
+      if (end == nullptr || *end != L'\0' || parsed == 0 || parsed > MAXDWORD) {
+         std::fputs("usage: prismshade-injector.exe dump <pid> [outdir]\n", stderr);
+         return 2;
+      }
+      std::filesystem::path out;
+      if (count >= 4) {
+         out = arguments[3];
+      } else {
+         wchar_t module[MAX_PATH]{};
+         GetModuleFileNameW(nullptr, module, MAX_PATH);
+         out = std::filesystem::path(module).parent_path()
+            / (std::wstring(L"offsets-") + std::to_wstring(parsed));
+      }
+      std::wstring error;
+      if (!dump_offsets(static_cast<std::uint32_t>(parsed), out, &error)) {
+         std::fwprintf(stderr, L"dump failed: %ls\n", error.c_str());
+         return 1;
+      }
+      std::wprintf(L"dump wrote %ls\n", out.c_str());
+      return 0;
+   }
+   if (count >= 2 && wcscmp(arguments[1], L"manual") == 0)
+      return manual_command(count, arguments);
+   if (count >= 2 && wcscmp(arguments[1], L"loader") == 0)
+      return loader_command(count, arguments);
+   if (count >= 2 && wcscmp(arguments[1], L"probe") == 0)
+      return probe_command(count, arguments);
    return runtime_command(count, arguments);
 }
 #endif

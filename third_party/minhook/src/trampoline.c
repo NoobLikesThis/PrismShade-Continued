@@ -114,6 +114,9 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
     UINT8     instBuf[16];
 #endif
 
+    extern void (*g_psHookTrace)(unsigned long);
+#define PS_TRACE(n) do { if (g_psHookTrace) g_psHookTrace(n); } while (0)
+    PS_TRACE(600);
     ct->patchAbove = FALSE;
     ct->nIP        = 0;
 
@@ -125,6 +128,7 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         ULONG_PTR pOldInst = (ULONG_PTR)ct->pTarget     + oldPos;
         ULONG_PTR pNewInst = (ULONG_PTR)ct->pTrampoline + newPos;
 
+        PS_TRACE(601);
         copySize = HDE_DISASM((LPVOID)pOldInst, &hs);
         if (hs.flags & F_ERROR)
             return FALSE;
@@ -286,6 +290,7 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
         newPos += copySize;
         oldPos += hs.len;
     } while (!finished);
+    PS_TRACE(602);
 
     // Is there enough place for a long jump?
     if (oldPos < sizeof(JMP_REL)
@@ -310,6 +315,7 @@ BOOL CreateTrampolineFunction(PTRAMPOLINE ct)
 
 #if defined(_M_X64) || defined(__x86_64__)
     // Create a relay function.
+    PS_TRACE(603);
     jmp.address = (ULONG_PTR)ct->pDetour;
 
     ct->pRelay = (LPBYTE)ct->pTrampoline + newPos;

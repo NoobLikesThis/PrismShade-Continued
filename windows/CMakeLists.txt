@@ -10,11 +10,25 @@ endif()
 set(PRISMSHADE_ADDON_VERSION_MAJOR 0)
 set(PRISMSHADE_ADDON_VERSION_MINOR 2)
 set(PRISMSHADE_ADDON_VERSION_PATCH 0)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# Dynamic CRT for every target in this project.  Two reasons, both load-bearing:
+#  - PrismShadeRuntime is manual-mapped, so there is no CRT initialisation; the
+#    static CRT heap (_crtheap) is null at entry and the first operator new dies.
+#    /MD keeps the heap in ucrtbase.dll, which the target already has loaded.
+#  - the static libs (transport, pipe, control_pipe, overlay_window) are compiled
+#    into several executables, and a /MD lib next to /MT objects fails to link
+#    with LNK2038 for every one of them.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 include(CTest)
 
 set(PRISMSHADE_WINDOWS_OVERLAY_NAME "overlay.exe" CACHE STRING "Windows overlay executable filename")
+option(PRISMSHADE_RUNTIME_DIAG "Write the raw runtime step log to C:\\Users\\Public\\ps_rt.log. Leave off for hardened builds." OFF)
+# Release hardening (tools/harden/build.ps1 sets this): whole-program
+# optimisation across every shipped target, no PDB, no incremental state.  /GL
+# lets the linker inline across translation units, which removes the call
+# structure and the per-function boundaries a reader recovers by inspecting the
+# shipped image; the metadata pass that follows the build is pe_scrub.py.
+option(PRISMSHADE_HARDENED "Build shipped targets with whole-program optimisation and no debug information." OFF)
 set_property(CACHE PRISMSHADE_WINDOWS_OVERLAY_NAME PROPERTY STRINGS "overlay.exe" "eurotrucks2.exe")
 if(NOT PRISMSHADE_WINDOWS_OVERLAY_NAME STREQUAL "overlay.exe"
    AND NOT PRISMSHADE_WINDOWS_OVERLAY_NAME STREQUAL "eurotrucks2.exe")
@@ -54,6 +68,25 @@ prismshade_windows_warnings(prismshade_menu_model)
 
 if(WIN32)
    enable_language(C)
+   # Hardened release (tools/harden/build.ps1): /GL on every shipped target, /Gy
+   # so unused COMDATs fold away, /LTCG at link, and no PDB at all.  Inlining
+   # across translation units is what removes the per-function call structure a
+   # reader would otherwise recover from the shipped image.
+   function(prismshade_windows_harden target)
+      if(NOT PRISMSHADE_HARDENED OR NOT MSVC)
+         return()
+      endif()
+      # /GL + /LTCG are deliberately absent: the whole-program build inlined
+      # across translation units and produced an injector the Roblox client
+      # refuses at startup ("third-party software is interfering with Roblox"),
+      # where the same source built without it runs clean.
+      target_compile_options(${target} PRIVATE $<$<CONFIG:Release>:/Gy /Gw /O2 /Oi>)
+      target_link_options(${target} PRIVATE $<$<CONFIG:Release>:/OPT:REF /OPT:ICF /INCREMENTAL:NO>)
+      set_target_properties(${target} PROPERTIES
+         INTERPROCEDURAL_OPTIMIZATION_RELEASE OFF
+         COMPILE_PDB_OUTPUT_DIRECTORY_RELEASE ""
+         PDB_OUTPUT_DIRECTORY_RELEASE "")
+   endfunction()
    add_compile_definitions(UNICODE _UNICODE)
    set(PRISMSHADE_BUILD_ID "development" CACHE STRING "Build identifier written to process logs")
    add_compile_definitions(PRISMSHADE_BUILD_ID="${PRISMSHADE_BUILD_ID}")
@@ -72,15 +105,20 @@ if(WIN32)
    target_compile_features(prismshade_overlay_window PUBLIC cxx_std_17)
    target_link_libraries(prismshade_overlay_window PUBLIC user32 dwmapi)
    prismshade_windows_warnings(prismshade_overlay_window)
-   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp)
+   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade-injector)
-   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp)
+   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp)
+
+   # Bring-up comparison probe: maps the runtime with the external mapper.
+   add_executable(ps_map_probe tests/MSMapProbe.cpp "C:/Users/Kai/MappingDLL-main/MappingDLL-main/Manual/mmap.cpp")
+   target_include_directories(ps_map_probe PRIVATE "C:/Users/Kai/MappingDLL-main/MappingDLL-main/Manual")
    target_compile_definitions(injector PRIVATE PRISMSHADE_CONTROLLER)
    target_compile_features(injector PRIVATE cxx_std_17)
    target_include_directories(injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(injector PRIVATE prismshade_overlay_window prismshade_control_pipe user32 shell32 advapi32)
    prismshade_windows_warnings(injector)
+   prismshade_windows_harden(injector)
    add_executable(prismshade-depth overlay/MSDepthViewer.cpp)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
    prismshade_windows_warnings(prismshade-depth)
@@ -95,6 +133,7 @@ if(WIN32)
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe user32 shell32 dwmapi)
    prismshade_windows_warnings(overlay)
+   prismshade_windows_harden(overlay)
    add_executable(prismshade-depth-host tests/MSDepthHost.cpp)
    target_include_directories(prismshade-depth-host PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(prismshade-depth-host PRIVATE d3d11 dxgi d3dcompiler)
@@ -127,7 +166,19 @@ if(WIN32)
       prismshade_minhook d3d11 dxgi)
    target_compile_features(PrismShadeRuntime PRIVATE cxx_std_17)
    set_target_properties(PrismShadeRuntime PROPERTIES PREFIX "")
+   # /MD: heap goes to ucrtbase.dll which the target process already has loaded.
+   # Without this the static CRT heap (_crtheap) is null at manual-map entry and
+   # the first operator new crashes before any user code runs.
+   # Must apply to every static lib that links into PrismShadeRuntime too.
+   foreach(md_target PrismShadeRuntime prismshade_windows_transport prismshade_windows_pipe prismshade_minhook
+                     prismshade_control_pipe prismshade_overlay_window injector prismshade-injector)
+      set_target_properties(${md_target} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
+   endforeach()
    prismshade_windows_warnings(PrismShadeRuntime)
+   prismshade_windows_harden(PrismShadeRuntime)
+   if(PRISMSHADE_RUNTIME_DIAG)
+      target_compile_definitions(PrismShadeRuntime PRIVATE PRISMSHADE_RUNTIME_DIAG)
+   endif()
    if(MINGW)
       # -lmsvcrt before -static: redirect memchr/memcmp/longjmp/__intrinsic_setjmp
       # to msvcrt.dll (always present) instead of api-ms-win-crt-private-l1-1-0.dll
@@ -154,6 +205,7 @@ if(WIN32)
    target_link_libraries(PrismShadeAddon PRIVATE prismshade_menu_model shell32 ole32 uuid pdh dxgi advapi32)
    target_compile_features(PrismShadeAddon PRIVATE cxx_std_17)
    prismshade_windows_warnings(PrismShadeAddon)
+   prismshade_windows_harden(PrismShadeAddon)
    if(MSVC)
       # C4702 is raised during code generation, which /external:W0 does not
       # cover: reshade_overlay.hpp's variadic wrappers place va_end after

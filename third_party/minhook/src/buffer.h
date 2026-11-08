@@ -37,6 +37,22 @@
 
 VOID   InitializeBuffer(VOID);
 VOID   UninitializeBuffer(VOID);
+// Syscall-backed memory primitives.  A manually mapped runtime installs these
+// so hook installation never enters a guarded ntdll export: the target kills the
+// calling thread on the first such call.  Everything falls back to Win32 when no
+// shim is installed, so normal hosts and the self-tests are unaffected.
+VOID   PsInstallMemoryShim(VOID **stubs);   // [0]=query [1]=protect [2]=alloc [3]=free
+BOOL   PsShimInstalled(VOID);
+LPVOID PsAlloc(LPVOID address, SIZE_T size, DWORD protect);
+BOOL   PsFree(LPVOID address);
+BOOL   PsProtect(LPVOID address, SIZE_T size, DWORD protect, LPDWORD oldProtect);
+SIZE_T PsQuery(LPVOID address, PMEMORY_BASIC_INFORMATION info, SIZE_T size);
+VOID   PsFlush(LPVOID address, SIZE_T size);
+VOID  *PsHeapAlloc(SIZE_T size);
+VOID  *PsHeapRealloc(VOID *block, SIZE_T size);
+VOID   PsHeapFree(VOID *block);
+
 LPVOID AllocateBuffer(LPVOID pOrigin);
+VOID   SetBufferProtection(LPVOID pBuffer, DWORD flProtect);
 VOID   FreeBuffer(LPVOID pBuffer);
 BOOL   IsExecutableAddress(LPVOID pAddress);

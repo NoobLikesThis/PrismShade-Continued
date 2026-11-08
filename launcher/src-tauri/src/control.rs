@@ -7,7 +7,8 @@ use crate::kit;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 // The kit's watcher keeps its live console open, as it does when it is double-clicked.
-pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
+// hook_capture enables DLL injection for depth: without it only colour is captured.
+pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
    let injector = kit_dir.join("injector.exe");
 
    if !injector.is_file() {
@@ -17,6 +18,10 @@ pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
    let mut command = Command::new(&injector);
 
    command.current_dir(kit_dir);
+
+   if hook_capture {
+      command.arg("--hook-capture");
+   }
 
    #[cfg(windows)]
    {

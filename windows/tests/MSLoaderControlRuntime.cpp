@@ -10,7 +10,7 @@ static DWORD signal_entry()
    return ERROR_SUCCESS;
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI prism_runtime_start(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheOpen(void *)
 {
    const DWORD signaled = signal_entry();
    if (signaled != ERROR_SUCCESS) return signaled;
@@ -23,7 +23,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI prism_runtime_start(void *)
    return *end == L'\0' ? value : ERROR_INVALID_DATA;
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI prism_runtime_stop(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheClose(void *)
 {
    return signal_entry();
 }

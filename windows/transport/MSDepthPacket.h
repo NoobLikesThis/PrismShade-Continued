@@ -23,6 +23,76 @@ struct DepthHeader {
 };
 
 constexpr std::size_t DepthHeaderSize = 64;
+
+// Frame block the runtime stores into the bridge page the injector commits in
+// the target.  The writer is the client's own render thread, so it performs
+// plain stores only: no lock, no handle, no thread, no ntdll call.
+struct BridgeFrame {
+   volatile std::uint64_t sequence;   // odd while a frame is being written
+   std::uint32_t headerBytes;
+   std::uint32_t payloadBytes;
+   std::uint64_t frame;
+   std::uint64_t capturedMilliseconds;
+   std::uint64_t drawVertices;
+   std::uint32_t process;
+   std::uint32_t reason;
+   std::uint32_t width;
+   std::uint32_t height;
+   std::uint32_t samples;
+   std::uint32_t reserved;
+};
+static_assert(sizeof(BridgeFrame) == 64, "bridge frame must stay one cache line");
+// Payload starts on the next page so a reader never shares a cache line with
+// the sequence it is ordering against.
+constexpr std::size_t BridgePayloadOffset = 4096;
+// Plain-store liveness counter the Present detour bumps before doing any work.
+// It sits in the first page, clear of the frame header and the payload, so a
+// reader can tell "the detour never ran" from "it ran and something later
+// failed" even after the target is gone.
+constexpr std::size_t BridgeMarkerOffset = 0x3F8;
+
+
+// Per-session key slot.  The injector writes a fresh 64-bit key here when it
+// commits the page; the runtime and the reader both take it from there.
+constexpr std::size_t BridgeKeyOffset = 0x3F0;
+
+
+// Frame records are stored under this mask, not in the clear: a scan of the
+// client's memory finds noise where the frame record would sit.  XOR with a
+// lane-mixed key, so the same call encodes and decodes.
+enum BridgeLane : unsigned {
+   BridgeLaneHeaderBytes = 1,
+   BridgeLanePayloadBytes,
+   BridgeLaneFrame,
+   BridgeLaneMilliseconds,
+   BridgeLaneVertices,
+   BridgeLaneProcess,
+   BridgeLaneReason,
+   BridgeLaneWidth,
+   BridgeLaneHeight,
+   BridgeLaneSamples
+};
+
+
+inline std::uint64_t bridge_mask(std::uint64_t key, unsigned lane)
+{
+   std::uint64_t mixed = key + static_cast<std::uint64_t>(lane) * 0x9E3779B97F4A7C15ULL;
+   mixed ^= mixed >> 31;
+   return mixed;
+}
+
+
+inline std::uint64_t bridge_field(std::uint64_t value, std::uint64_t key, unsigned lane)
+{
+   return value ^ bridge_mask(key, lane);
+}
+
+
+inline std::uint32_t bridge_field32(std::uint32_t value, std::uint64_t key, unsigned lane)
+{
+   return static_cast<std::uint32_t>(value ^ bridge_mask(key, lane));
+}
+constexpr std::size_t BridgePageBytes = 20 * 1024 * 1024;
 using DepthPacket = std::array<std::uint8_t, DepthHeaderSize>;
 DepthPacket encode_depth(const DepthHeader &header);
 bool decode_depth(const DepthPacket &packet, DepthHeader &header);

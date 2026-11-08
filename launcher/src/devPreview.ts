@@ -38,6 +38,7 @@ const DEFAULTS: Settings = {
    quality: "high",
    kitDir: KIT.dir,
    startWatcherWithApp: false,
+   hookCapture: true,
 };
 
 const LOG = [

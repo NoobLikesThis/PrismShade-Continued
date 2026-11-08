@@ -13,6 +13,8 @@ export interface Settings {
    quality: Quality;
    kitDir: string | null;
    startWatcherWithApp: boolean;
+   hookCapture: boolean;
+   settingsRevision: number;
 }
 
 export type AddonState = "unknown" | "loaded" | "limitedBuild" | "notLoaded";

@@ -2,6 +2,7 @@
 #include "../transport/MSWindowsPipe.h"
 #include "../platform/MSProcessLog.h"
 
+#include <cstring>
 #include <mutex>
 #include <process.h>
 #include <exception>
@@ -11,10 +12,67 @@ namespace prismshade::windows {
 static Handle stop;
 static Handle updated;
 static Handle worker;
-static std::mutex mailbox;
+static SrwMutex mailbox;
 static DepthHeader newest{};
 static std::vector<float> newestPixels;
 static bool available = false;
+
+// Bridge state.  Written once before capture_start and read from the render
+// thread; unsigned long long stores are atomic on x64, so no lock is taken on
+// the path that must never fault.
+static unsigned long long bridgeBase = 0;
+static unsigned long long bridgeKey = 0;
+static unsigned long long bridgeSize = 0;
+
+void publisher_set_bridge(unsigned long long base, unsigned long long size)
+{
+   const bool usable = base != 0 && size > BridgePayloadOffset + DepthHeaderSize;
+   bridgeBase = usable ? base : 0;
+   bridgeKey = usable
+      ? *reinterpret_cast<volatile std::uint64_t *>(static_cast<std::uintptr_t>(base) + BridgeKeyOffset)
+      : 0;
+   bridgeSize = usable ? size : 0;
+}
+
+void publisher_mark_detour()
+{
+   if (bridgeBase == 0) return;
+   auto *marker = reinterpret_cast<volatile unsigned long long *>(
+      static_cast<std::uintptr_t>(bridgeBase) + BridgeMarkerOffset);
+   *marker = *marker + 1;
+}
+
+// Plain stores onto the injector's page.  A frame that does not fit is
+// recorded header-only rather than truncated: the reader can tell them apart
+// by payloadBytes, and a short copy would hand it a corrupt depth image.
+static void bridge_write(const DepthHeader &header, std::vector<float> &pixels)
+{
+   auto *frame = reinterpret_cast<volatile BridgeFrame *>(
+      static_cast<std::uintptr_t>(bridgeBase));
+   const std::size_t bytes = depth_payload_bytes(header);
+   const bool fits = bytes != 0 && pixels.size() >= bytes / sizeof(float)
+      && bytes <= bridgeSize - BridgePayloadOffset;
+   frame->sequence = frame->sequence + 1;
+   frame->headerBytes = bridge_field32(static_cast<std::uint32_t>(DepthHeaderSize), bridgeKey,
+      BridgeLaneHeaderBytes);
+   frame->payloadBytes = bridge_field32(fits ? static_cast<std::uint32_t>(bytes) : 0, bridgeKey,
+      BridgeLanePayloadBytes);
+   frame->frame = bridge_field(header.frame, bridgeKey, BridgeLaneFrame);
+   frame->capturedMilliseconds = bridge_field(header.capturedMilliseconds, bridgeKey,
+      BridgeLaneMilliseconds);
+   frame->drawVertices = bridge_field(header.drawVertices, bridgeKey, BridgeLaneVertices);
+   frame->process = bridge_field32(header.process, bridgeKey, BridgeLaneProcess);
+   frame->reason = bridge_field32(
+      static_cast<std::uint32_t>(fits ? header.reason : DepthReason::UnsupportedFormat), bridgeKey,
+      BridgeLaneReason);
+   frame->width = bridge_field32(header.width, bridgeKey, BridgeLaneWidth);
+   frame->height = bridge_field32(header.height, bridgeKey, BridgeLaneHeight);
+   frame->samples = bridge_field32(header.samples, bridgeKey, BridgeLaneSamples);
+   frame->reserved = 0;
+   if (fits) std::memcpy(reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase)
+      + BridgePayloadOffset), pixels.data(), bytes);
+   frame->sequence = frame->sequence + 1;
+}
 
 static void publish_worker(FILE *log)
 {
@@ -30,7 +88,7 @@ static void publish_worker(FILE *log)
       while (WaitForMultipleObjects(2, events, FALSE, 1000) != WAIT_OBJECT_0) {
          DepthHeader header{};
          {
-            std::lock_guard<std::mutex> guard(mailbox);
+            std::lock_guard<SrwMutex> guard(mailbox);
             if (!available) continue;
             header = newest;
             pixels.swap(newestPixels);
@@ -73,7 +131,7 @@ void publisher_stop()
    if (stop) SetEvent(stop.get());
    if (worker) WaitForSingleObject(worker.get(), INFINITE);
    worker.reset();
-   std::lock_guard<std::mutex> guard(mailbox);
+   std::lock_guard<SrwMutex> guard(mailbox);
    available = false;
    newestPixels.clear();
    stop.reset();
@@ -82,7 +140,8 @@ void publisher_stop()
 
 void publish_depth(const DepthHeader &header, std::vector<float> &pixels)
 {
-   std::unique_lock<std::mutex> guard(mailbox, std::try_to_lock);
+   if (bridgeBase != 0) { bridge_write(header, pixels); return; }
+   std::unique_lock<SrwMutex> guard(mailbox, std::try_to_lock);
    if (!guard || !updated) return;
    const std::size_t expected = depth_payload_bytes(header) / sizeof(float);
    if (pixels.size() != expected) return;

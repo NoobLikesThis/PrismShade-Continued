@@ -1,6 +1,8 @@
 #include "../platform/MSWin32.h"
 #include "../loaders/MSWindowsLoader.h"
 #include "../loaders/MSLoaderPreflight.h"
+#include "../loaders/MSManualMap.h"
+#include "../transport/MSDepthPacket.h"
 #include "../overlay/MSOverlayWindow.h"
 #include "MSWindowsHost.h"
 #include "MSControlPipe.h"
@@ -93,6 +95,20 @@ static bool run_entry(DWORD pid, std::uint64_t creation, bool start, DWORD *resu
    return result == 0;
 }
 
+static bool run_manual_entry(DWORD pid, std::uint64_t creation, bool start, DWORD *resultCode = nullptr, bool bringUp = false)
+{
+   std::printf("STATUS Manual-map %s target=%lu creation=%llu\n",
+      start ? "start" : "stop", pid,
+      static_cast<unsigned long long>(creation));
+   const std::filesystem::path runtime = directory / L"PrismShadeRuntime.dll";
+   // manual_map_pid opens through NtOpenProcess with a minimal access mask and
+   // closes the handle inside the call; the caller never holds a writable
+   // handle to the target.
+   const bool ok = manual_map_pid(pid, runtime, start, creation, bringUp);
+   if (resultCode) *resultCode = ok ? ERROR_SUCCESS : ERROR_GEN_FAILURE;
+   return ok;
+}
+
 struct Session {
    DWORD pid = 0;
    std::uint64_t creation = 0;
@@ -103,6 +119,7 @@ struct Session {
    bool autoLaunchAttempted = false;
    bool attempted = false;
    bool started = false;
+   bool manualDelivery = false;
    DWORD failure = 0;
 };
 
@@ -156,11 +173,29 @@ static bool prepare(Session &session)
    session.reservation.reset(CreateMutexW(nullptr, FALSE, reservation.c_str()));
    const DWORD reservationError = GetLastError();
    if (!session.reservation || reservationError == ERROR_ALREADY_EXISTS) { session.failure = reservationError; return false; }
-   if (!run_entry(session.pid, session.creation, true, &session.failure)) {
+   // bringUp allocates the bridge page and the rel32 trampoline page in the
+   // target and keeps the publisher threads out of it, which is what the real
+   // client needs.  It is scoped to the client: the self-tests map the runtime
+   // into a host of ours where the publisher path must stay intact, or the
+   // readiness handshake never fires.
+   bool targetIsClient = false;
+   {
+      wchar_t imagePath[MAX_PATH * 2]{};
+      DWORD imageLength = static_cast<DWORD>(sizeof(imagePath) / sizeof(imagePath[0]));
+      if (QueryFullProcessImageNameW(session.target.get(), 0, imagePath, &imageLength)) {
+         const std::wstring image(imagePath, imageLength);
+         targetIsClient = image.find(L"RobloxPlayerBeta.exe") != std::wstring::npos;
+      }
+   }
+   const bool ok = hookCapture
+      ? run_manual_entry(session.pid, session.creation, true, &session.failure, targetIsClient)
+      : run_entry(session.pid, session.creation, true, &session.failure);
+   if (!ok) {
       notice(L"Runtime loading failed. See the active injector log for the observed error.");
       return false;
    }
    session.started = true;
+   session.manualDelivery = hookCapture;
    std::printf("CAPTURE ready target=%lu\n", session.pid);
    return true;
 }
@@ -246,9 +281,22 @@ static void finish(Session &session)
    }
    session.overlay.reset();
    session.job.reset();
-   if (session.started && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0)
-      if (!run_entry(session.pid, session.creation, false))
+   if (session.started && session.manualDelivery && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0) {
+      // A manually mapped image is not in the loader module list, so stopping it
+      // used to mean mapping a second copy into the live client just to call the
+      // close export -- and that second map is what ended the client with
+      // 0xC0000141 on the stop pass.  The image stays resident until the game
+      // exits; nothing here holds a writable handle to it.
+      std::printf("STOP capture left resident target=%lu\n", session.pid);
+   } else if (session.started && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0) {
+      // Stop through the same delivery path that loaded the runtime: a
+      // manually mapped image is absent from the loader module list, so the
+      // ordinary loader stop cannot find it.
+      const bool stoppedOk = hookCapture ? run_manual_entry(session.pid, session.creation, false)
+                                         : run_entry(session.pid, session.creation, false);
+      if (!stoppedOk)
          std::fprintf(stderr, "ERROR capture stop failed target=%lu; see loader output\n", session.pid);
+   }
    session.started = false;
 
 }
@@ -589,10 +637,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
    const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
    const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
-   hookCapture = count == 2 && wcscmp(arguments[1], L"--hook-capture") == 0;
+   // Depth is the shipped path now: the runtime loads into the client so scene
+   // depth exists, and --hook-capture from the launcher selects the same thing.
+   // The flag is still accepted so existing shortcuts keep working.
+   const bool hookCaptureRequested = count == 2 && wcscmp(arguments[1], L"--hook-capture") == 0;
+   hookCapture = true;
+   // External route (ADR 0038): the overlay captures the client's window and no
+   // payload is mapped into Roblox.  --watch always asks for the loader path, so
+   // this flag is the way to select window capture by hand.
+   const bool windowCaptureRequested = count == 2 && wcscmp(arguments[1], L"--window-capture") == 0;
+   if (windowCaptureRequested) hookCapture = false;
    const bool observation = (count == 2 || count == 3) && wcscmp(arguments[1], L"--observe") == 0;
+   // Observation is the capture-free baseline, so it never loads anything.
+   if (observation) hookCapture = false;
    const bool attach = (count == 3 || count == 4) && wcscmp(arguments[1], L"--attach") == 0;
    const bool preparation = count == 3 && wcscmp(arguments[1], L"--prepare") == 0;
+   // Depth bring-up: one-shot manual-map capture path against a live target.
+   const bool depthMode = count == 3 && wcscmp(arguments[1], L"--depth") == 0;
+   if (depthMode) hookCapture = true;
    const bool control = attach && count == 4 && wcscmp(arguments[3], L"--control") == 0;
    const bool direct = count == 4 && (wcscmp(arguments[1], L"start") == 0 || wcscmp(arguments[1], L"stop") == 0);
    if (direct) {
@@ -607,9 +669,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       LocalFree(arguments);
       return removed ? 0 : 1;
    }
-   if (count != 1 && !watchMode && !hookCapture && !observation && !attach && !preparation) { std::fputs("ERROR invalid launch arguments\n", stderr); LocalFree(arguments); return 2; }
+   if (count != 1 && !watchMode && !hookCaptureRequested && !windowCaptureRequested && !observation && !attach && !preparation && !depthMode) { std::fputs("ERROR invalid launch arguments\n", stderr); LocalFree(arguments); return 2; }
    DWORD pid = 0;
-   if (attach || preparation || (observation && count == 3)) {
+   if (attach || preparation || depthMode || (observation && count == 3)) {
       wchar_t *end = nullptr;
       const auto number = wcstoull(arguments[2], &end, 10);
       if (*end != L'\0' || number == 0 || number > MAXDWORD || (count == 4 && !control)) { LocalFree(arguments); return 2; }
@@ -628,10 +690,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    }
    const bool requiresReShade = !observation && !attach && !preparation && !NvidiaFilenameExperiment;
    if (requiresReShade && !std::filesystem::exists(directory / L"dxgi.dll") && !std::filesystem::exists(directory / L"d3d11.dll")) {
-      const std::wstring message = L"Install ReShade for " + std::wstring(OverlayExecutable)
-         + L" and select DirectX 10/11/12, then run injector.exe. Your settings will be reused automatically.";
+      // Status only. A modal box here ran before the controller loop started, so
+      // a double-click launch sat on a dialog waiting for a keypress and looked
+      // like the injector had failed to load. The console and the process log
+      // both carry the same notice, and capture keeps waiting for ReShade.
       std::fputs("STATUS Failed: ReShade DLL missing. Install ReShade using DirectX 10/11/12; capture waits until it is present.\n", stderr);
-      if (install) MessageBoxW(nullptr, message.c_str(), L"PrismShade setup", MB_OK | MB_ICONINFORMATION);
    }
    if (attach) {
       Session session;
@@ -642,6 +705,89 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (waited == WAIT_OBJECT_0) GetExitCodeProcess(session.overlay.get(), &result);
       finish(session);
       return static_cast<int>(result);
+   }
+   if (depthMode) {
+      Session session;
+      if (!identify(session, pid)) {
+         std::fprintf(stderr, "ERROR depth target identify failed pid=%lu\n", pid);
+         return 1;
+      }
+      session.attempted = true;
+      DWORD failure = 0;
+      const bool ok = run_manual_entry(session.pid, session.creation, true, &failure, true);
+      std::uintptr_t stageAddress = 0;
+      if (manual_map_progress_address(session.pid, &stageAddress)) {
+         Handle reader(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION
+            | SYNCHRONIZE, FALSE, session.pid));
+         DWORD lastStage = 0;
+         for (int sample = 0; sample < 80; ++sample) {
+            if (reader && WaitForSingleObject(reader.get(), 0) == WAIT_OBJECT_0) {
+               DWORD code = 0;
+               GetExitCodeProcess(reader.get(), &code);
+               std::printf("DEPTH target-exited code=%lu (0x%08lx) after-stage=%lu\n",
+                  code, code, lastStage);
+               break;
+            }
+            DWORD value = 0;
+            SIZE_T got = 0;
+            if (reader && ReadProcessMemory(reader.get(),
+                   reinterpret_cast<LPCVOID>(stageAddress), &value, sizeof(value), &got)
+                && got == sizeof(value) && value != lastStage) {
+               lastStage = value;
+               std::printf("DEPTH stage=%lu\n", value);
+            }
+            Sleep(500);
+         }
+      }
+
+      // Bridge readback: the injector committed the page, the client's own
+      // render thread filled it, and this process only reads.  A frame count of
+      // zero with a live target means the detour published nothing.
+      std::uintptr_t bridgeAddress = 0;
+      DWORD bridgeSize = 0;
+      unsigned bridgeFrames = 0;
+      unsigned long long detourHits = 0;
+      if (manual_map_bridge_address(session.pid, &bridgeAddress, &bridgeSize)) {
+         Handle reader(OpenProcess(PROCESS_VM_READ, FALSE, session.pid));
+         ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress
+                + prismshade::windows::BridgeMarkerOffset),
+            &detourHits, sizeof(detourHits), nullptr);
+         std::uint64_t bridgeKey = 0;
+         ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress
+               + prismshade::windows::BridgeKeyOffset), &bridgeKey, sizeof(bridgeKey), nullptr);
+         std::uint64_t lastSequence = 0;
+         for (int sample = 0; sample < 60 && reader; ++sample) {
+            prismshade::windows::BridgeFrame frame{};
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(reader.get(), reinterpret_cast<LPCVOID>(bridgeAddress),
+                   &frame, sizeof(frame), &got) || got != sizeof(frame)) break;
+            frame.headerBytes = bridge_field32(frame.headerBytes, bridgeKey, BridgeLaneHeaderBytes);
+            frame.payloadBytes = bridge_field32(frame.payloadBytes, bridgeKey, BridgeLanePayloadBytes);
+            frame.frame = bridge_field(frame.frame, bridgeKey, BridgeLaneFrame);
+            frame.capturedMilliseconds = bridge_field(frame.capturedMilliseconds, bridgeKey,
+               BridgeLaneMilliseconds);
+            frame.drawVertices = bridge_field(frame.drawVertices, bridgeKey, BridgeLaneVertices);
+            frame.process = bridge_field32(frame.process, bridgeKey, BridgeLaneProcess);
+            frame.reason = bridge_field32(frame.reason, bridgeKey, BridgeLaneReason);
+            frame.width = bridge_field32(frame.width, bridgeKey, BridgeLaneWidth);
+            frame.height = bridge_field32(frame.height, bridgeKey, BridgeLaneHeight);
+            frame.samples = bridge_field32(frame.samples, bridgeKey, BridgeLaneSamples);
+            if (frame.sequence != lastSequence && (frame.sequence & 1) == 0) {
+               lastSequence = frame.sequence;
+               ++bridgeFrames;
+               std::printf("DEPTH bridge frame=%llu reason=%lu size=%lux%lu samples=%lu payload=%lu\n",
+                  static_cast<unsigned long long>(frame.frame),
+                  static_cast<unsigned long>(frame.reason), frame.width, frame.height,
+                  frame.samples, static_cast<unsigned long>(frame.payloadBytes));
+            }
+            Sleep(250);
+         }
+      } else {
+         std::printf("DEPTH bridge=none\n");
+      }
+      std::printf("DEPTH result=%s failure=%lu pid=%lu bridge-frames=%u detour-hits=%llu\n",
+         ok ? "ok" : "failed", failure, session.pid, bridgeFrames, detourHits);
+      return ok ? 0 : 1;
    }
    Handle singleton(CreateMutexW(nullptr, FALSE, L"Local\\PrismShadeWindowsController"));
    if (!singleton) { std::fprintf(stderr, "ERROR singleton creation error=%lu\n", GetLastError()); return 1; }
