@@ -307,7 +307,8 @@ int external_command(int count, wchar_t **arguments)
 {
    if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
    if (count < 3) {
-      std::fputs("usage: prismshade-injector.exe external <PID> [frames] | external --self-test\n", stderr);
+      std::fputs("usage: prismshade-injector.exe external <PID> [frames] | external --self-test\n"
+         "       frames 0 (default 180) runs until the game exits\n", stderr);
       return 2;
    }
 
@@ -321,9 +322,11 @@ int external_command(int count, wchar_t **arguments)
    if (count >= 4) {
       wchar_t *tail = nullptr;
       const unsigned long parsed = wcstoul(arguments[3], &tail, 10);
-      if (*arguments[3] == L'\0' || *tail != L'\0' || parsed == 0 || parsed > 100000) return 2;
+      if (*arguments[3] == L'\0' || *tail != L'\0' || parsed > 100000) return 2;
       frames = parsed;
    }
+   // 0 keeps the host alive for the whole session; it exits with the game.
+   const bool untilExit = frames == 0;
 
    ExternalReader reader;
    std::wstring stage;
@@ -356,7 +359,8 @@ int external_command(int count, wchar_t **arguments)
 
    unsigned long long frame = 0;
    unsigned points = 0;
-   for (unsigned long index = 0; index < frames; ++index) {
+   for (unsigned long index = 0; untilExit || index < frames; ++index) {
+      if (untilExit && !reader.alive()) break;
       std::vector<ScenePoint> livePoints;
       float matrix[16]{};
       if (liveScene && scene.sample(&livePoints, matrix, &sceneStage)) {

@@ -1,4 +1,5 @@
 mod control;
+mod depth;
 mod kit;
 mod logs;
 mod processes;
@@ -161,7 +162,15 @@ fn start_session(app: AppHandle) -> Result<(), String> {
    }
 
    let settings = load_settings(&app)?;
-   control::start_watcher(&dir, settings.hook_capture)
+   let started = control::start_watcher(&dir, settings.hook_capture);
+
+   // The overlay reads depth from the host on the window-capture path, so the
+   // host comes up with the session that needs it.
+   if started.is_ok() {
+      depth::start(dir.clone());
+   }
+
+   started
 }
 
 #[tauri::command]
@@ -171,6 +180,7 @@ fn open_overlay(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn stop_session() -> Result<u32, String> {
+   depth::stop();
    control::stop_session()
 }
 
@@ -252,6 +262,11 @@ pub fn run() {
          install_shaders,
          shader_state,
       ])
-      .run(tauri::generate_context!())
-      .expect("the launcher could not start");
+      .build(tauri::generate_context!())
+      .expect("the launcher could not start")
+      .run(|_app, event| {
+         if let tauri::RunEvent::Exit = event {
+            depth::stop();
+         }
+      });
 }

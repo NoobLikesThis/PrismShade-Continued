@@ -55,7 +55,7 @@ impl Default for Settings {
          quality: Quality::High,
          kit_dir: None,
          start_watcher_with_app: true,
-         hook_capture: true,
+         hook_capture: false,
          settings_revision: SETTINGS_REVISION,
       }
    }
@@ -74,8 +74,9 @@ impl Settings {
          self.kit_dir = None;
       }
 
-      // Depth capture is always on in this build; the toggle only reports it.
-      self.hook_capture = true;
+      // Depth comes from the external host now, so the launcher stays on the
+      // window-capture path and never asks the controller to load into the client.
+      self.hook_capture = false;
 
       self
    }

@@ -206,6 +206,16 @@ int prismshade::windows::loader_command(int count, wchar_t **arguments)
 
 int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::uint64_t expectedCreation)
 {
+   if (count < 2) {
+      std::fputs("usage: prismshade-injector.exe <command>\n"
+         "  external <PID> [frames]     stream synthesised depth (0 = until the game exits)\n"
+         "  external --self-test       depth pipe round-trip check\n"
+         "  probe <PID> [samples]      read rate and module base, read-only\n"
+         "  start|stop <PID> <dll>     controller for the hook path\n"
+         "  manual|loader <PID> <dll>  delivery experiments\n"
+         "  dump <pid> [outdir]        offsets dump\n", stderr);
+      return 2;
+   }
    if (count != 4 || (wcscmp(arguments[1], L"start") != 0 && wcscmp(arguments[1], L"stop") != 0)) {
       std::fputs("usage: prismshade-injector.exe {start|stop} <x64 PID> <absolute DLL path>\n", stderr);
       return 2;

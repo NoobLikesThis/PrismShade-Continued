@@ -637,11 +637,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
    const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
    const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
-   // Depth is the shipped path now: the runtime loads into the client so scene
-   // depth exists, and --hook-capture from the launcher selects the same thing.
-   // The flag is still accepted so existing shortcuts keep working.
+   // Depth now comes from the external host, so window capture is the default and
+   // nothing is loaded into the client.  --hook-capture is still accepted for a
+   // client that takes the runtime, and existing shortcuts keep working.
    const bool hookCaptureRequested = count == 2 && wcscmp(arguments[1], L"--hook-capture") == 0;
-   hookCapture = true;
+   hookCapture = hookCaptureRequested;
    // External route (ADR 0038): the overlay captures the client's window and no
    // payload is mapped into Roblox.  --watch always asks for the loader path, so
    // this flag is the way to select window capture by hand.
