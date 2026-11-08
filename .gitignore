@@ -6,7 +6,6 @@ refs/
 windows/build-hardened/
 windows/build-msvc/
 tools/build/
-tools/harden/keys/
 /NUL
 /n1
 /OpenCode-Infinite.exe
