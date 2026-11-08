@@ -345,7 +345,7 @@ int external_command(int count, wchar_t **arguments)
 
    ExternalScene scene;
    std::wstring sceneStage;
-   const bool liveScene = scene.open(reader, &sceneStage);
+   bool liveScene = scene.open(reader, &sceneStage);
    std::printf("EXTERNAL source=%s detail=%ls\n", liveScene ? "game" : "test", sceneStage.c_str());
 
    std::uint32_t width = 1920;
@@ -361,6 +361,26 @@ int external_command(int count, wchar_t **arguments)
    unsigned points = 0;
    for (unsigned long index = 0; untilExit || index < frames; ++index) {
       if (untilExit && !reader.alive()) break;
+      // The client builds its real DataModel when a place starts loading, so a
+      // host launched from the home screen has no scene to read yet.  Keep
+      // looking instead of serving stand-in geometry for the whole session.
+      // Once a second is enough: open() re-reads the module base.
+      if (!liveScene && index % 30 == 0 && scene.open(reader, &sceneStage)) {
+         liveScene = true;
+         std::uint32_t liveWidth = width;
+         std::uint32_t liveHeight = height;
+         const bool sized = scene.viewport(&liveWidth, &liveHeight);
+         if (sized && (liveWidth != width || liveHeight != height)) {
+            width = liveWidth;
+            height = liveHeight;
+            raster.configure(make_camera(width, height));
+            if (!raster.ready()) return 1;
+         }
+         std::printf("EXTERNAL source=game detail=%ls resolved-at=%llu viewport=%ux%u\n",
+            sceneStage.c_str(), frame, width, height);
+         std::fflush(stdout);
+      }
+
       std::vector<ScenePoint> livePoints;
       float matrix[16]{};
       if (liveScene && scene.sample(&livePoints, matrix, &sceneStage)) {
@@ -368,6 +388,11 @@ int external_command(int count, wchar_t **arguments)
          raster.clear();
          for (const ScenePoint &point : livePoints) raster.add(point);
          points = static_cast<unsigned>(livePoints.size());
+      } else if (liveScene) {
+         // Resolved but nothing to splat yet (loading, empty sky).  Holes are
+         // honest; synthetic shapes over a real frame are not.
+         raster.clear();
+         points = 0;
       } else {
          points = build_scene(raster, static_cast<double>(index) * 0.033);
       }
