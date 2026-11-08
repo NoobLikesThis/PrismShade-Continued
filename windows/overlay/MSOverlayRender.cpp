@@ -237,14 +237,40 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    D3D11_TEXTURE2D_DESC colorDesc{};
    color_->GetDesc(&colorDesc);
    if (!scene_dimensions_match(header.width, header.height, colorDesc.Width, colorDesc.Height)) return false;
+
+   // The outside host sizes its raster from the game's render target, which is
+   // not the same as the client area the capture path grabs (borders and DPI
+   // scaling differ).  The depth texture must match the colour frame exactly or
+   // the pixel shader writes depth with mismatched geometry, so resample rather
+   // than refuse the frame.
+   const std::uint32_t outWidth = colorDesc.Width;
+   const std::uint32_t outHeight = colorDesc.Height;
+   const bool sameSize = header.width == outWidth && header.height == outHeight;
+   const float *source = pixels.data();
+   std::vector<float> resampled;
+   if (!sameSize) {
+      resampled.resize(static_cast<std::size_t>(outWidth) * outHeight);
+      for (std::uint32_t y = 0; y < outHeight; ++y) {
+         const std::uint32_t sourceY = std::min(header.height - 1,
+            static_cast<std::uint32_t>(static_cast<std::uint64_t>(y) * header.height / outHeight));
+         for (std::uint32_t x = 0; x < outWidth; ++x) {
+            const std::uint32_t sourceX = std::min(header.width - 1,
+               static_cast<std::uint32_t>(static_cast<std::uint64_t>(x) * header.width / outWidth));
+            resampled[static_cast<std::size_t>(y) * outWidth + x]
+               = pixels[static_cast<std::size_t>(sourceY) * header.width + sourceX];
+         }
+      }
+      source = resampled.data();
+   }
+
    D3D11_TEXTURE2D_DESC descriptor{};
    if (depth_) depth_->GetDesc(&descriptor);
-   if (!depth_ || descriptor.Width != header.width || descriptor.Height != header.height) {
+   if (!depth_ || descriptor.Width != outWidth || descriptor.Height != outHeight) {
       depthView_.Reset();
       depth_.Reset();
       descriptor = {};
-      descriptor.Width = header.width;
-      descriptor.Height = header.height;
+      descriptor.Width = outWidth;
+      descriptor.Height = outHeight;
       descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
       descriptor.Format = DXGI_FORMAT_R32_FLOAT;
       descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -253,7 +279,7 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    }
    ID3D11ShaderResourceView *empty = nullptr;
    context_->PSSetShaderResources(1, 1, &empty);
-   context_->UpdateSubresource(depth_.Get(), 0, nullptr, pixels.data(), header.width * sizeof(float), 0);
+   context_->UpdateSubresource(depth_.Get(), 0, nullptr, source, outWidth * sizeof(float), 0);
    return true;
 }
 
