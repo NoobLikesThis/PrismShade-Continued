@@ -3,6 +3,7 @@
 #include <d3dcompiler.h>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <dxgi1_4.h>
 
 namespace prismshade::windows {
@@ -66,6 +67,7 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
 Texture2D<float4> scene : register(t0);
 Texture2D<float> rawDepth : register(t1);
 SamplerState linearSampler : register(s0);
+cbuffer Screen : register(b0) { float2 screenSize; float2 screenPad; };
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint index : SV_VertexID) {
    V output;
@@ -76,8 +78,9 @@ V vs(uint index : SV_VertexID) {
 struct P { float4 color : SV_Target; float depth : SV_Depth; };
 P ps(V input) {
    P output;
-   output.color = float4(scene.Sample(linearSampler, input.uv).rgb, 1);
-   output.depth = rawDepth.Sample(linearSampler, input.uv);
+   float2 uv = input.position.xy / screenSize;
+   output.color = float4(scene.Sample(linearSampler, uv).rgb, 1);
+   output.depth = rawDepth.Sample(linearSampler, uv);
    return output;
 })";
    Pointer<ID3DBlob> vertexCode;
@@ -94,6 +97,12 @@ P ps(V input) {
    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
    sampler.MaxLOD = D3D11_FLOAT32_MAX;
    if (!succeeded(device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()))) return false;
+   D3D11_BUFFER_DESC screen{};
+   screen.ByteWidth = sizeof(float) * 4;
+   screen.Usage = D3D11_USAGE_DYNAMIC;
+   screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+   screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+   if (!succeeded(device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()))) return false;
    D3D11_DEPTH_STENCIL_DESC depth{};
    depth.DepthEnable = TRUE;
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -318,8 +327,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    ID3D11RenderTargetView *output = output_.Get();
    context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);
    context_->OMSetDepthStencilState(depthState_.Get(), 0);
-   const D3D11_VIEWPORT viewport{0, 0, static_cast<float>(width_), static_cast<float>(height_), 0, 1};
-   context_->RSSetViewports(1, &viewport);
    context_->IASetInputLayout(nullptr);
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
@@ -328,7 +335,30 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    context_->PSSetShaderResources(0, 2, resources);
    ID3D11SamplerState *sampler = sampler_.Get();
    context_->PSSetSamplers(0, 1, &sampler);
-   context_->Draw(3, 0);
+   ID3D11Buffer *screenBuffer = screenBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &screenBuffer);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (SUCCEEDED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      const float sizes[4] = {static_cast<float>(width_), static_cast<float>(height_), 0.0f, 0.0f};
+      std::memcpy(mapped.pData, sizes, sizeof(sizes));
+      context_->Unmap(screenBuffer_.Get(), 0);
+   }
+   // ReShade's Generic Depth add-on builds its candidate list from the draws
+   // that touch a depth-stencil, and copies a candidate before clear operations
+   // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible
+   // to that heuristic and gets copied before it ever writes, which is why depth
+   // never reached the effects.  Issue the frame as horizontal bands instead:
+   // many depth-using draws, none of them fullscreen.
+   constexpr UINT kDepthBands = 32;
+   for (UINT band = 0; band < kDepthBands; ++band) {
+      const UINT top = static_cast<UINT>((static_cast<UINT64>(band) * height_) / kDepthBands);
+      const UINT bottom = static_cast<UINT>((static_cast<UINT64>(band + 1) * height_) / kDepthBands);
+      if (bottom <= top) continue;
+      const D3D11_VIEWPORT slice{0.0f, static_cast<FLOAT>(top), static_cast<FLOAT>(width_),
+         static_cast<FLOAT>(bottom - top), 0.0f, 1.0f};
+      context_->RSSetViewports(1, &slice);
+      context_->Draw(3, 0);
+   }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    return SUCCEEDED(lastResult_);
 }

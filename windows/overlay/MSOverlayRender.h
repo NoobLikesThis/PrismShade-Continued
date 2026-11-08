@@ -47,6 +47,7 @@ private:
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11SamplerState> sampler_;
+   Pointer<ID3D11Buffer> screenBuffer_;
    Pointer<ID3D11DepthStencilState> depthState_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
