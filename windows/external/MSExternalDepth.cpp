@@ -454,9 +454,11 @@ int external_command(int count, wchar_t **arguments)
       }
       server.submit(header, pixels);
       if (index % 30 == 0) {
-         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u\n",
+         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld\n",
             frame, liveScene ? "game" : "test", points, server.sent(),
-            server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U);
+            server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U,
+            static_cast<long long>(reportedPlace));
+         std::fflush(stdout);
       }
       if (!reader.alive()) {
          std::printf("EXTERNAL target exited at frame=%llu\n", frame);

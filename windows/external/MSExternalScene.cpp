@@ -101,6 +101,12 @@ bool ExternalScene::sample(std::vector<ScenePoint> *points, float worldToClip[16
    if (reader_ == nullptr || points == nullptr || worldToClip == nullptr) return false;
    points->clear();
 
+   // Read the place id every frame: a host that attached while the client was
+   // still on its home screen would otherwise latch "no place" forever and keep
+   // publishing no-depth frames after the person joins an experience.
+   std::int64_t place = 0;
+   placeId_ = reader_->read(dataModel_ + kDataModelPlaceId, &place, sizeof(place)) ? place : 0;
+
    if (!reader_->read(visualEngine_ + kVisualEngineViewMatrix, worldToClip, 16 * sizeof(float))) {
       if (stage != nullptr) *stage = L"no-view-matrix";
       return false;
