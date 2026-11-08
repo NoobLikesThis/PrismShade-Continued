@@ -50,7 +50,9 @@ $shipped = @(
     'PrismShadeRuntime.dll',
     'injector.exe',
     'overlay.exe',
-    'PrismShade.addon'
+    'PrismShade.addon',
+    # The launcher runs the depth host itself, so it belongs in the kit.
+    'prismshade-injector.exe'
 ) | ForEach-Object { Join-Path $artifacts $_ }
 
 $scrub = Join-Path $PSScriptRoot 'pe_scrub.py'
