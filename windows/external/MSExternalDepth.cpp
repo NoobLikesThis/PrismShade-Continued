@@ -407,6 +407,25 @@ int external_command(int count, wchar_t **arguments)
    const std::size_t total = raster.pixels().size();
    std::printf("EXTERNAL depth coverage=%.1f%% near=%.2fm far=%.2fm\n",
       total == 0 ? 0.0 : 100.0 * static_cast<double>(covered) / static_cast<double>(total), nearest, farthest);
+   // A coarse picture of what the pipe carries: dense characters are near,
+   // spaces are holes.  Reading the geometry beats trusting a point count.
+   constexpr int kMapWidth = 48;
+   constexpr int kMapHeight = 18;
+   const char *shades = "@%#*+=-:. ";
+   std::printf("EXTERNAL map %dx%d\n", kMapWidth, kMapHeight);
+   for (int row = 0; row < kMapHeight; ++row) {
+      std::string line;
+      for (int column = 0; column < kMapWidth; ++column) {
+         const std::uint32_t x = static_cast<std::uint32_t>((column + 0.5) * raster.width() / kMapWidth);
+         const std::uint32_t y = static_cast<std::uint32_t>((row + 0.5) * raster.height() / kMapHeight);
+         const float metres = raster.pixels()[static_cast<std::size_t>(y) * raster.width() + x];
+         if (metres <= 0.0f) { line.push_back(' '); continue; }
+         const float ndc = std::min(1.0f, 0.1f / metres);
+         const int band = std::min(8, static_cast<int>((1.0f - ndc) * 9.0f));
+         line.push_back(shades[band]);
+      }
+      std::printf("%s\n", line.c_str());
+   }
    std::printf("EXTERNAL result frames=%llu sent=%llu alive=%u\n", frame, server.sent(),
       reader.alive() ? 1U : 0U);
    return 0;
