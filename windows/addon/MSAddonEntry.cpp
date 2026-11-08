@@ -14,6 +14,22 @@ __declspec(dllexport) const char *WEBSITE = "https://github.com/prism-shader/Win
 
 namespace {
 
+// ReShade only says "initialization was not successful", so each step records
+// itself before it runs; the trace is deleted once the cause is known.
+void trace(const char *stage)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring file = std::wstring(folder) + L"prismshade-addon-init.txt";
+   HANDLE handle = CreateFileW(file.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (handle == INVALID_HANDLE_VALUE) return;
+   DWORD written = 0;
+   WriteFile(handle, stage, static_cast<DWORD>(std::strlen(stage)), &written, nullptr);
+   WriteFile(handle, "\r\n", 2, &written, nullptr);
+   CloseHandle(handle);
+}
+
 constexpr const char *kSwitchTabTitle = "Simple view";
 constexpr const char *kFontPath = "C:\\Windows\\Fonts\\segoeui.ttf";
 constexpr const char *kFontSize = "15";
@@ -94,9 +110,12 @@ void apply_reshade_defaults()
 // and log that initialization failed.
 extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE reshade_module)
 {
+   trace("enter");
    if (!reshade::register_addon(addon_module, reshade_module)) {
+      trace("register_addon failed");
       return false;
    }
+   trace("register_addon ok");
 
    if (!prismshade::menu::bind_reshade_imgui_abi()) {
       reshade::log::message(reshade::log::level::error, "ImGui ABI initialization failed: required vector-return functions are missing.");
@@ -104,8 +123,11 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
       return false;
    }
 
+   trace("imgui abi ok");
    prismshade::menu::initialize(module_directory(addon_module));
+   trace("menu initialized");
    apply_reshade_defaults();
+   trace("defaults applied");
    reshade::register_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);

@@ -31,14 +31,11 @@ from pathlib import Path
 RICH_MARKER = b"Rich"
 DANS_MARKER = b"DanS"
 
-# Strings that name the product, the capture or the tooling.  Only
-# literals the image can lose are listed: no import name and no module
-# name, since resolution reads those back at run time.
-SENSITIVE = (
-    b"PrismShade", b"prismshade", b"prism_runtime", b"ps_rt.log",
-    b"MANUALMAP", b"ReShade", b"DEPTH frame", b"PRESENT frame",
-    b"STAGE ", b"BYPASS ", b"RESULT ", b"depth publisher",
-)
+# Product and tooling names are deliberately NOT blanked.  These images resolve
+# ReShade's exports with GetProcAddress(reshade_module, "ReShade..."), open
+# their own pipes and window classes by name, and parse their own log stages,
+# so zeroing those literals stops the add-on from registering at all: ReShade
+# logs "initialization was not successful" and the menu never appears.
 DEBUG_DIRECTORY_INDEX = 6
 
 # Strings that give a reader a foothold.  ``PrismShade`` and the log path are
@@ -134,7 +131,7 @@ def _scrub(path: Path) -> dict[str, bool]:
     struct.pack_into("<I", data, pe_offset + 8, 0)
     # Living build paths: a PDB name or a source/build directory.  Blank them in
     # place, same length, so no RVA or offset moves.
-    for fragment in (b".pdb", b"\\Users\\", b"\\Users", b"Visual Studio") + SENSITIVE:
+    for fragment in (b".pdb", b"\\Users\\", b"\\Users", b"Visual Studio"):
         start = 0
         while True:
             at = data.find(fragment, start)
