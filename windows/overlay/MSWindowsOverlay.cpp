@@ -770,9 +770,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          depthReady = renderer->upload_depth(depth, pixels);
          if (log) {
-            std::fprintf(log, "DEPTH status=%u frame=%llu size=%ux%u uploaded=%u\n",
+            std::fprintf(log, "DEPTH status=%u frame=%llu size=%ux%u uploaded=%u validated=%u\n",
                static_cast<unsigned int>(depth.reason), static_cast<unsigned long long>(depth.frame),
-               depth.width, depth.height, depthReady ? 1U : 0U);
+               depth.width, depth.height, depthReady ? 1U : 0U,
+               depthReady && renderer->depth_validated() ? 1U : 0U);
             std::fflush(log);
          }
          if (check && colorControl && depthControl && depthRenderControl
@@ -784,7 +785,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
-      sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady);
+      sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady,
+         renderer->depth_validated());
       RECT targetBounds{};
       bool showGame = false;
       if (preview) {

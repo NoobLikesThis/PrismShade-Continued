@@ -171,27 +171,59 @@ bool DepthRaster::triangle(const Projected &a, const Projected &b, const Project
       static_cast<int>(std::ceil(std::max({a.y, b.y, c.y}))));
    if (left > right || top > bottom) return false;
 
+   // Edge functions are linear in screen space, so the barycentric weights step
+   // by a constant per pixel and per row instead of being recomputed from a
+   // multiply each time.  A scene-covering floor plane made the naive form the
+   // single most expensive thing in the frame.
+   const float edgeAx = b.y - c.y;
+   const float edgeAy = c.x - b.x;
+   const float edgeAc = b.x * c.y - b.y * c.x;
+   const float edgeBx = c.y - a.y;
+   const float edgeBy = a.x - c.x;
+   const float edgeBc = c.x * a.y - c.y * a.x;
+
+   const float weightAStepX = edgeAx * inverseArea;
+   const float weightAStepY = edgeAy * inverseArea;
+   const float weightBStepX = edgeBx * inverseArea;
+   const float weightBStepY = edgeBy * inverseArea;
+
+   // Clip w is linear in world space and 1/w is linear in screen space, so the
+   // plane below interpolates the reciprocal exactly across the triangle.
+   const float invWDeltaA = a.invW - c.invW;
+   const float invWDeltaB = b.invW - c.invW;
+   const float invWStepX = inverseArea * (edgeAx * invWDeltaA + edgeBx * invWDeltaB);
+   const float invWStepY = inverseArea * (edgeAy * invWDeltaA + edgeBy * invWDeltaB);
+   const float invWOrigin = inverseArea * (edgeAc * invWDeltaA + edgeBc * invWDeltaB) + c.invW;
+
    const std::size_t stride = camera_.width;
+   const float startX = static_cast<float>(left) + 0.5f;
+   const float startY = static_cast<float>(top) + 0.5f;
+   float weightA = (edgeAx * startX + edgeAy * startY + edgeAc) * inverseArea;
+   float weightB = (edgeBx * startX + edgeBy * startY + edgeBc) * inverseArea;
+   float inverseW = invWOrigin + invWStepX * startX + invWStepY * startY;
+
    bool drawn = false;
    for (int y = top; y <= bottom; ++y) {
-      const float pixelY = static_cast<float>(y) + 0.5f;
+      float rowA = weightA;
+      float rowB = weightB;
+      float rowInvW = inverseW;
+      float *row = pixels_.data() + static_cast<std::size_t>(y) * stride;
       for (int x = left; x <= right; ++x) {
-         const float pixelX = static_cast<float>(x) + 0.5f;
-         const float weightA = ((b.x - pixelX) * (c.y - pixelY) - (b.y - pixelY) * (c.x - pixelX)) * inverseArea;
-         const float weightB = ((c.x - pixelX) * (a.y - pixelY) - (c.y - pixelY) * (a.x - pixelX)) * inverseArea;
-         const float weightC = 1.0f - weightA - weightB;
-         if (weightA < 0.0f || weightB < 0.0f || weightC < 0.0f) continue;
-         // Clip w is linear in world space and 1/w is linear in screen space, so
-         // the interpolated reciprocal is exact across the triangle.
-         const float inverseW = weightA * a.invW + weightB * b.invW + weightC * c.invW;
-         if (!(inverseW > 0.0f)) continue;
-         const float depth = 1.0f / inverseW;
-         float &slot = pixels_[static_cast<std::size_t>(y) * stride + static_cast<std::size_t>(x)];
-         if (slot == 0.0f || depth < slot) {
-            slot = depth;
-            drawn = true;
+         if (rowA >= 0.0f && rowB >= 0.0f && rowA + rowB <= 1.0f && rowInvW > 0.0f) {
+            const float depth = 1.0f / rowInvW;
+            float &slot = row[x];
+            if (slot == 0.0f || depth < slot) {
+               slot = depth;
+               drawn = true;
+            }
          }
+         rowA += weightAStepX;
+         rowB += weightBStepX;
+         rowInvW += invWStepX;
       }
+      weightA += weightAStepY;
+      weightB += weightBStepY;
+      inverseW += invWStepY;
    }
    return drawn;
 }

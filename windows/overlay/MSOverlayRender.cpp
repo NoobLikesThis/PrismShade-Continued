@@ -359,6 +359,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    const float clear[] = {0, 0, 0, 0};
    context_->ClearRenderTargetView(output_.Get(), clear);
    context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+   // Validate the depth the effects are about to sample, on the GPU.  The probe
+   // sets its own targets, viewport and shaders and unbinds them again, so the
+   // frame's own setup below overwrites whatever it left behind.
+   if (depthReady) {
+      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthView_.Get());
+   }
    ID3D11RenderTargetView *output = output_.Get();
    context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);
    context_->OMSetDepthStencilState(depthState_.Get(), 0);

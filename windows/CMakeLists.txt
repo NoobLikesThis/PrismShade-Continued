@@ -123,7 +123,8 @@ if(WIN32)
    add_executable(prismshade-depth overlay/MSDepthViewer.cpp)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
    prismshade_windows_warnings(prismshade-depth)
-   add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp)
+   add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
+      overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)

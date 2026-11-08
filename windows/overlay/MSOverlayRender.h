@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../platform/MSWin32.h"
+#include "MSDepthProbe.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 
@@ -36,6 +37,9 @@ public:
    // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const { return outputDepthSrv_.Get(); }
+   // Whether a GPU-sampled frame of that depth passed validation, so the menu
+   // can say the depth is real instead of guessing from a header.
+   bool depth_validated() const { return probe_.validated(); }
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
@@ -54,6 +58,7 @@ private:
    Pointer<ID3D11SamplerState> sampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
    Pointer<ID3D11DepthStencilState> depthState_;
+   DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
    Pointer<ID3D11DepthStencilView> outputDepthView_;

@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <thread>
@@ -238,8 +239,12 @@ unsigned build_scene(DepthRaster &raster, double seconds)
 void raster_size(std::uint32_t width, std::uint32_t height,
    std::uint32_t *outWidth, std::uint32_t *outHeight)
 {
-   *outWidth = std::max<std::uint32_t>(64, width / 2);
-   *outHeight = std::max<std::uint32_t>(64, height / 2);
+   // Full colour resolution.  Half resolution halved the pixel work but every
+   // edge landed on a 2x2 stair step, which reads as blocky depth no matter how
+   // the sampler smooths it.  The incremental rasteriser pays for the extra
+   // pixels, so depth now lands one texel per output pixel.
+   *outWidth = std::max<std::uint32_t>(64, width);
+   *outHeight = std::max<std::uint32_t>(64, height);
 }
 
 DepthHeader make_header(std::uint32_t process, std::uint32_t width, std::uint32_t height,
@@ -315,6 +320,72 @@ int run_self_test()
 
 }
 
+namespace {
+
+// Writes the depth raster as a 24-bit BMP: near is dark, far is light, and
+// pixels no geometry covered stay white, which is how a hooked depth buffer
+// reads on screen. It exists so a frame can be looked at instead of guessed at.
+bool write_depth_image(const wchar_t *path, std::uint32_t width, std::uint32_t height,
+   const std::vector<float> &pixels)
+{
+   if (path == nullptr || width == 0 || height == 0) return false;
+   if (pixels.size() < static_cast<std::size_t>(width) * height) return false;
+   float low = 0.0f;
+   float high = 0.0f;
+   for (const float value : pixels) {
+      if (value <= 0.0f) continue;
+      if (low == 0.0f || value < low) low = value;
+      if (value > high) high = value;
+   }
+   if (low <= 0.0f) low = 0.1f;
+   if (high <= low) high = low * 1.01f;
+   const float logLow = std::log(low);
+   const float span = std::max(0.0001f, std::log(high) - logLow);
+
+   FILE *file = nullptr;
+   if (_wfopen_s(&file, path, L"wb") != 0 || file == nullptr) return false;
+   const std::uint32_t rowBytes = width * 3U;
+   const std::uint32_t padding = (4U - (rowBytes % 4U)) % 4U;
+   const std::uint32_t imageBytes = (rowBytes + padding) * height;
+   const std::uint32_t fileBytes = 54U + imageBytes;
+   unsigned char header[54]{};
+   header[0] = 'B';
+   header[1] = 'M';
+   std::memcpy(header + 2, &fileBytes, 4);
+   const std::uint32_t offset = 54;
+   std::memcpy(header + 10, &offset, 4);
+   const std::uint32_t dib = 40;
+   std::memcpy(header + 14, &dib, 4);
+   std::memcpy(header + 18, &width, 4);
+   std::memcpy(header + 22, &height, 4);
+   const std::uint16_t planes = 1;
+   const std::uint16_t bits = 24;
+   std::memcpy(header + 26, &planes, 2);
+   std::memcpy(header + 28, &bits, 2);
+   std::memcpy(header + 34, &imageBytes, 4);
+   std::fwrite(header, 1, sizeof(header), file);
+
+   const unsigned char pad[3] = {0, 0, 0};
+   for (std::uint32_t row = 0; row < height; ++row) {
+      const std::uint32_t y = height - 1U - row;
+      for (std::uint32_t x = 0; x < width; ++x) {
+         const float metres = pixels[static_cast<std::size_t>(y) * width + x];
+         unsigned char grey = 255;
+         if (metres > 0.0f) {
+            const float position = std::clamp((std::log(metres) - logLow) / span, 0.0f, 1.0f);
+            grey = static_cast<unsigned char>(25.0f + position * 215.0f);
+         }
+         const unsigned char bgr[3] = {grey, grey, grey};
+         std::fwrite(bgr, 1, 3, file);
+      }
+      if (padding != 0) std::fwrite(pad, 1, padding, file);
+   }
+   std::fclose(file);
+   return true;
+}
+
+}
+
 int external_command(int count, wchar_t **arguments)
 {
    if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
@@ -342,6 +413,9 @@ int external_command(int count, wchar_t **arguments)
    // `--points` dumps the sampled geometry, which is how a wrong offset or a
    // menu-screen scene is told apart from a real place.
    const bool dumpPoints = count >= 5 && wcscmp(arguments[4], L"--points") == 0;
+   // `--image <path>` writes the last frame as a BMP so the geometry can be
+   // looked at without going through ReShade and the game first.
+   const wchar_t *imagePath = count >= 6 && wcscmp(arguments[4], L"--image") == 0 ? arguments[5] : nullptr;
 
    ExternalReader reader;
    std::wstring stage;
@@ -564,6 +638,10 @@ int external_command(int count, wchar_t **arguments)
          line.push_back(shades[band]);
       }
       std::printf("%s\n", line.c_str());
+   }
+   if (imagePath != nullptr
+      && write_depth_image(imagePath, raster.width(), raster.height(), raster.pixels())) {
+      std::printf("EXTERNAL image=%ls\n", imagePath);
    }
    std::printf("EXTERNAL result frames=%llu sent=%llu alive=%u\n", frame, server.sent(),
       reader.alive() ? 1U : 0U);
