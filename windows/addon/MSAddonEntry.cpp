@@ -1,4 +1,5 @@
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 
 #include "MSMenu.h"
@@ -48,6 +49,44 @@ void draw_overlay(reshade::api::effect_runtime *runtime)
 bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::api::input_source source)
 {
    return prismshade::menu::on_open_overlay(runtime, open, source);
+}
+
+// The overlay writes real depth into its own D32 target, but ReShade's Generic
+// Depth add-on has to guess which draw in the process carried the game's depth,
+// and a game that never exposes a usable depth-stencil leaves that guess empty.
+// This binds the buffer the overlay just filled to the DEPTH semantic itself, so
+// any effect declaring a depth texture samples real scene depth, in every game,
+// with no guess in the path. It runs immediately before the effects render, so
+// it wins over whatever Generic Depth selected this frame.
+void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::command_list *,
+   reshade::api::resource_view, reshade::api::resource_view)
+{
+   using DepthView = void *(__cdecl *)();
+   static const DepthView depth_view = []() -> DepthView {
+      HMODULE overlay = GetModuleHandleW(L"overlay.exe");
+      if (overlay == nullptr) return nullptr;
+      return reinterpret_cast<DepthView>(GetProcAddress(overlay, "PrismShadeOverlayDepthView"));
+   }();
+   static bool logged_bound = false;
+   void *view = depth_view == nullptr ? nullptr : depth_view();
+   if (view == nullptr) {
+      // Once only: a missing export means this build of ReShade is running
+      // outside the overlay, and the log should say so instead of leaving it to
+      // a frame that silently has no depth.
+      static bool logged_missing = false;
+      if (!logged_missing) {
+         logged_missing = true;
+         reshade::log::message(reshade::log::level::warning,
+            "PrismShade: overlay depth unavailable; effects fall back to ReShade's own depth selection.");
+      }
+      return;
+   }
+   if (!logged_bound) {
+      logged_bound = true;
+      reshade::log::message(reshade::log::level::info, "PrismShade: overlay depth bound to the DEPTH semantic.");
+   }
+   const reshade::api::resource_view handle{reinterpret_cast<std::uintptr_t>(view)};
+   runtime->update_texture_bindings("DEPTH", handle, handle);
 }
 
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
@@ -131,6 +170,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
    reshade::register_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
+   reshade::register_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
    reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::register_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::register_overlay(kSwitchTabTitle, draw_switch_tab);
@@ -144,6 +184,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
    reshade::unregister_overlay(kSwitchTabTitle, draw_switch_tab);
    reshade::unregister_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
+   reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);

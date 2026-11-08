@@ -231,6 +231,17 @@ unsigned build_scene(DepthRaster &raster, double seconds)
    return points;
 }
 
+// The external rasteriser is CPU bound: every sample writes a disc of pixels and
+// a busy place produces tens of thousands of samples.  Splat at half the colour
+// resolution and let the overlay resample up — a quarter of the pixel work, and
+// AO or depth-of-field input loses nothing at that scale.
+void raster_size(std::uint32_t width, std::uint32_t height,
+   std::uint32_t *outWidth, std::uint32_t *outHeight)
+{
+   *outWidth = std::max<std::uint32_t>(64, width / 2);
+   *outHeight = std::max<std::uint32_t>(64, height / 2);
+}
+
 DepthHeader make_header(std::uint32_t process, std::uint32_t width, std::uint32_t height,
    std::uint64_t frame, std::uint64_t vertices, DepthReason reason = DepthReason::Candidate)
 {
@@ -358,7 +369,11 @@ int external_command(int count, wchar_t **arguments)
    std::printf("EXTERNAL viewport=%ux%u\n", width, height);
 
    DepthRaster raster;
-   raster.configure(make_camera(width, height));
+   std::uint32_t rasterWidth = width;
+   std::uint32_t rasterHeight = height;
+   raster_size(width, height, &rasterWidth, &rasterHeight);
+   raster.configure(make_camera(rasterWidth, rasterHeight));
+   std::printf("EXTERNAL raster=%ux%u\n", rasterWidth, rasterHeight);
    if (!raster.ready()) return 1;
 
    unsigned long long frame = 0;
@@ -381,7 +396,8 @@ int external_command(int count, wchar_t **arguments)
          if (sized && (liveWidth != width || liveHeight != height)) {
             width = liveWidth;
             height = liveHeight;
-            raster.configure(make_camera(width, height));
+            raster_size(width, height, &rasterWidth, &rasterHeight);
+            raster.configure(make_camera(rasterWidth, rasterHeight));
             if (!raster.ready()) return 1;
          }
          std::printf("EXTERNAL source=game detail=%ls resolved-at=%llu viewport=%ux%u\n",
@@ -398,22 +414,31 @@ int external_command(int count, wchar_t **arguments)
             && (liveWidth != width || liveHeight != height)) {
             width = liveWidth;
             height = liveHeight;
-            raster.configure(make_camera(width, height));
+            raster_size(width, height, &rasterWidth, &rasterHeight);
+            raster.configure(make_camera(rasterWidth, rasterHeight));
             if (!raster.ready()) return 1;
             std::printf("EXTERNAL viewport=changed %ux%u\n", width, height);
             std::fflush(stdout);
          }
       }
 
-      std::vector<ScenePoint> livePoints;
+      std::vector<SceneBox> liveBoxes;
       float matrix[16]{};
       bool sampled = false;
-      if (liveScene && scene.sample(&livePoints, matrix, &sceneStage)) {
+      const auto sampleStart = std::chrono::steady_clock::now();
+      const bool readGeometry = liveScene && scene.sample(&liveBoxes, matrix, &sceneStage);
+      const double sampleMs = std::chrono::duration<double, std::milli>(
+         std::chrono::steady_clock::now() - sampleStart).count();
+      const auto splatStart = std::chrono::steady_clock::now();
+      if (readGeometry) {
          sampled = true;
          raster.update_clip(matrix);
          raster.clear();
-         for (const ScenePoint &point : livePoints) raster.add(point);
-         points = static_cast<unsigned>(livePoints.size());
+         unsigned drawn = 0;
+         for (const SceneBox &box : liveBoxes) {
+            if (raster.add_box(box)) ++drawn;
+         }
+         points = drawn;
       } else if (liveScene) {
          // Resolved but nothing to splat yet (loading, empty sky).  Holes are
          // honest; synthetic shapes over a real frame are not.
@@ -422,6 +447,8 @@ int external_command(int count, wchar_t **arguments)
       } else {
          points = build_scene(raster, static_cast<double>(index) * 0.033);
       }
+      const double splatMs = std::chrono::duration<double, std::milli>(
+         std::chrono::steady_clock::now() - splatStart).count();
 
       // A client on its menus has a DataModel but no place, and its "world" is
       // interface scaffolding.  Publishing that would paint invented shapes
@@ -439,25 +466,25 @@ int external_command(int count, wchar_t **arguments)
          points = 0;
       }
 
-      if (dumpPoints && index == 0 && !menu && !livePoints.empty()) {
+      if (dumpPoints && index == 0 && !menu && !liveBoxes.empty()) {
          float lowest[3] = {FLT_MAX, FLT_MAX, FLT_MAX};
          float highest[3] = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
          float widest = 0.0f;
-         for (const ScenePoint &point : livePoints) {
-            const float position[3] = {point.x, point.y, point.z};
+         for (const SceneBox &box : liveBoxes) {
+            const float *position = box.center;
             for (int axis = 0; axis < 3; ++axis) {
                lowest[axis] = std::min(lowest[axis], position[axis]);
                highest[axis] = std::max(highest[axis], position[axis]);
             }
-            widest = std::max(widest, point.radius * 2.0f);
+            widest = std::max({widest, box.size[0], box.size[1], box.size[2]});
          }
          std::printf("EXTERNAL bounds x=[%.2f %.2f] y=[%.2f %.2f] z=[%.2f %.2f] widest=%.2f\n",
             lowest[0], highest[0], lowest[1], highest[1], lowest[2], highest[2], widest);
-         const std::size_t listed = std::min<std::size_t>(livePoints.size(), 24);
+         const std::size_t listed = std::min<std::size_t>(liveBoxes.size(), 24);
          for (std::size_t i = 0; i < listed; ++i) {
-            const ScenePoint &point = livePoints[i];
-            std::printf("EXTERNAL point[%zu] pos=(%.2f %.2f %.2f) size=%.2f\n", i,
-               point.x, point.y, point.z, point.radius * 2.0f);
+            const SceneBox &box = liveBoxes[i];
+            std::printf("EXTERNAL box[%zu] pos=(%.2f %.2f %.2f) size=(%.2f %.2f %.2f)\n", i,
+               box.center[0], box.center[1], box.center[2], box.size[0], box.size[1], box.size[2]);
          }
          std::fflush(stdout);
       }
@@ -481,11 +508,14 @@ int external_command(int count, wchar_t **arguments)
          std::chrono::steady_clock::now() - frameStart).count();
       ++frameMsCount;
       if (index % 30 == 0) {
-         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld cpu-ms=%.2f\n",
+         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld cpu-ms=%.2f read-ms=%.2f splat-ms=%.2f parts=%u anchored=%u hits=%u range=%llu begin=%llx\n",
             frame, liveScene ? "game" : "test", points, server.sent(),
             server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U,
             static_cast<long long>(reportedPlace),
-            static_cast<double>(frameMsSum) / static_cast<double>(frameMsCount == 0 ? 1 : frameMsCount));
+            static_cast<double>(frameMsSum) / static_cast<double>(frameMsCount == 0 ? 1 : frameMsCount),
+            sampleMs, splatMs, scene.last_parts(), scene.last_anchored(), scene.last_hits(),
+            static_cast<unsigned long long>(scene.last_range()),
+            static_cast<unsigned long long>(scene.last_begin()));
          frameMsSum = 0.0;
          frameMsCount = 0;
          std::fflush(stdout);

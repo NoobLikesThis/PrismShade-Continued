@@ -17,6 +17,28 @@ static DXGI_FORMAT color_format(TextureFormat format)
    }
 }
 
+namespace {
+OverlayRender *gLive = nullptr;
+}
+
+OverlayRender::~OverlayRender()
+{
+   if (gLive == this) gLive = nullptr;
+}
+
+ID3D11ShaderResourceView *overlay_depth_shader_view()
+{
+   if (gLive == nullptr) return nullptr;
+   return gLive->depth_shader_view();
+}
+
+// ReShade is loaded into this process, so its add-on can resolve this export and
+// bind the depth the overlay just wrote to the DEPTH semantic.
+extern "C" __declspec(dllexport) void *PrismShadeOverlayDepthView()
+{
+   return overlay_depth_shader_view();
+}
+
 bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
 {
    Pointer<IDXGIFactory1> factory;
@@ -108,6 +130,7 @@ P ps(V input) {
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
    depth.DepthFunc = D3D11_COMPARISON_ALWAYS;
    if (!succeeded(device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()))) return false;
+   gLive = this;
    return resize(width_, height_);
 }
 
@@ -117,6 +140,7 @@ bool OverlayRender::resize(UINT width, UINT height)
    if (output_ && width == width_ && height == height_) return true;
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
+   outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
    controlDepthReadback_.Reset();
@@ -128,10 +152,21 @@ bool OverlayRender::resize(UINT width, UINT height)
    descriptor.Width = width;
    descriptor.Height = height;
    descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
-   descriptor.Format = DXGI_FORMAT_D32_FLOAT;
-   descriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()))
-      || !succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), nullptr, outputDepthView_.GetAddressOf()))) return false;
+   // Typeless storage, because the same surface is bound two ways: a depth view
+   // for the depth write and a float view ReShade samples as the DEPTH texture.
+   descriptor.Format = DXGI_FORMAT_R32_TYPELESS;
+   descriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()))) return false;
+   D3D11_DEPTH_STENCIL_VIEW_DESC depthView{};
+   depthView.Format = DXGI_FORMAT_D32_FLOAT;
+   depthView.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+   depthView.Texture2D.MipSlice = 0;
+   D3D11_SHADER_RESOURCE_VIEW_DESC depthSrv{};
+   depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
+   depthSrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+   depthSrv.Texture2D.MipLevels = 1;
+   if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
+      || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
    width_ = width;
    height_ = height;
    return true;

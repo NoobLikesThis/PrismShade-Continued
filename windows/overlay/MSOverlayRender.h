@@ -13,6 +13,7 @@ namespace prismshade::windows {
 
 class OverlayRender {
 public:
+   ~OverlayRender();
    bool initialize(HWND window, std::uint64_t adapter);
    bool resize(UINT width, UINT height);
    bool import_color(const ColorFrame &frame);
@@ -31,6 +32,10 @@ public:
    // The scene color at one pixel, for the capture control: BGRA bytes.
    bool read_color(UINT x, UINT y, unsigned char *bgra);
    ID3D11Device *device() const { return device_.Get(); }
+   // The depth-stencil the overlay writes this frame, as a shader resource so
+   // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
+   // directly instead of guessing which draw carried the game's own depth.
+   ID3D11ShaderResourceView *depth_shader_view() const { return outputDepthSrv_.Get(); }
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
@@ -52,6 +57,7 @@ private:
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
+   Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
@@ -67,5 +73,11 @@ private:
    UINT width_ = 640;
    UINT height_ = 360;
 };
+
+// Cross-module handoff for the ReShade add-on, which runs in this same process
+// but cannot see this object.  Returns the live depth view, or null once the
+// overlay is gone, so a stale add-on frame binds nothing rather than a dead
+// resource.
+ID3D11ShaderResourceView *overlay_depth_shader_view();
 
 }
