@@ -51,7 +51,8 @@ bool decode_depth(const DepthPacket &packet, DepthHeader &header)
    candidate.frame = get(packet, 32, 8);
    candidate.capturedMilliseconds = get(packet, 40, 8);
    candidate.drawVertices = get(packet, 48, 8);
-   const bool knownReason = candidate.reason <= DepthReason::Stopped;
+   const bool knownReason = candidate.reason <= DepthReason::Stopped
+      || candidate.reason == DepthReason::SharedDepth;
    const bool readable = candidate.reason != DepthReason::Candidate || depth_payload_bytes(candidate) != 0;
    const bool dimensions = candidate.width <= 4096 && candidate.height <= 4096;
    if (!knownReason || !readable || !dimensions || candidate.process == 0) return false;
@@ -69,6 +70,7 @@ const char *depth_reason(DepthReason reason)
       case DepthReason::ReadbackPending: return "GPU readback pending";
       case DepthReason::ReadbackFailed: return "Depth readback failed";
       case DepthReason::Stopped: return "Capture stopped";
+      case DepthReason::SharedDepth: return "Shared GPU depth surface";
    }
    return "Unknown depth status";
 }

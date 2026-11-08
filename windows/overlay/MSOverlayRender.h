@@ -22,6 +22,12 @@ public:
    // `top` becomes the scene color. There is no depth on this path.
    bool import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height);
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
+   // Takes the game's own depth surface as a shared GPU texture: opened on this
+   // device, sampled directly, and bound to the DEPTH semantic in place of a
+   // reconstruction.  Returns false when the handle cannot be opened (wrong
+   // adapter, dead producer), in which case the reconstruction stays in use.
+   bool adopt_shared_depth(const DepthHeader &header);
+   bool shared_depth_live() const { return sharedDepthSrv_ != nullptr; }
    bool preview();
    // `waitForRefresh` presents on the next refresh; without it the frame goes
    // to the window at once and DWM shows the newest at its next composition,
@@ -36,7 +42,10 @@ public:
    // The depth-stencil the overlay writes this frame, as a shader resource so
    // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
    // directly instead of guessing which draw carried the game's own depth.
-   ID3D11ShaderResourceView *depth_shader_view() const { return outputDepthSrv_.Get(); }
+   ID3D11ShaderResourceView *depth_shader_view() const
+   {
+      return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
+   }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
@@ -63,6 +72,9 @@ private:
    Pointer<ID3D11Texture2D> outputDepth_;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
+   Pointer<ID3D11Texture2D> sharedDepth_;
+   Pointer<ID3D11ShaderResourceView> sharedDepthSrv_;
+   std::uint64_t sharedDepthHandle_ = 0;
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;

@@ -9,6 +9,9 @@ namespace prismshade::windows {
 enum class DepthReason : std::uint32_t {
    Candidate = 0, NoCandidate = 1, Multisample = 2, UnsupportedFormat = 3,
    ReadbackPending = 4, ReadbackFailed = 5, Stopped = 6,
+   // A shared GPU texture instead of a pixel payload: the handle is carried in
+   // drawVertices and the size in width/height.  Nothing crosses the CPU.
+   SharedDepth = 7,
 };
 
 struct DepthHeader {
@@ -56,6 +59,21 @@ constexpr std::size_t BridgeMarkerOffset = 0x3F8;
 // commits the page; the runtime and the reader both take it from there.
 constexpr std::size_t BridgeKeyOffset = 0x3F0;
 
+// Shared-depth handoff written by the runtime's Present detour and read by the
+// injector: the NT handle of the game's own depth surface plus its shape.  The
+// overlay opens it on its own device, so depth reaches ReShade through the GPU
+// with no readback and no reconstruction.
+struct BridgeSharedDepth {
+   volatile std::uint64_t sequence;   // odd while a record is being written
+   std::uint64_t handle;
+   std::uint64_t frame;
+   std::uint32_t width;
+   std::uint32_t height;
+   std::uint32_t format;
+   std::uint32_t reserved;
+};
+constexpr std::size_t BridgeSharedOffset = 0x380;
+
 
 // Frame records are stored under this mask, not in the clear: a scan of the
 // client's memory finds noise where the frame record would sit.  XOR with a
@@ -70,7 +88,11 @@ enum BridgeLane : unsigned {
    BridgeLaneReason,
    BridgeLaneWidth,
    BridgeLaneHeight,
-   BridgeLaneSamples
+   BridgeLaneSamples,
+   BridgeLaneSharedHandle,
+   BridgeLaneSharedWidth,
+   BridgeLaneSharedHeight,
+   BridgeLaneSharedFormat
 };
 
 

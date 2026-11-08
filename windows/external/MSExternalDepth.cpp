@@ -4,6 +4,7 @@
 #include "MSExternalReader.h"
 #include "MSExternalScene.h"
 #include "../transport/MSWindowsPipe.h"
+#include "../loaders/MSManualMap.h"
 
 #include <algorithm>
 #include <atomic>
@@ -386,6 +387,61 @@ bool write_depth_image(const wchar_t *path, std::uint32_t width, std::uint32_t h
 
 }
 
+namespace {
+
+// The runtime copies the client's own depth surface into a shared texture and
+// records its handle in the injector's bridge page.  Reading that record is all
+// the depth this host needs: the overlay opens the texture on its own device,
+// so nothing is reconstructed and no pixels cross the CPU.
+struct SharedDepthRecord {
+   std::uintptr_t bridge = 0;
+   std::uint32_t pid = 0;
+   HANDLE process = nullptr;
+   bool resolved = false;
+};
+
+bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
+   DepthHeader &header)
+{
+   if (!state.resolved || state.pid != pid) {
+      if (state.process != nullptr) CloseHandle(state.process);
+      state = {};
+      state.pid = pid;
+      state.process = OpenProcess(PROCESS_VM_READ, FALSE, pid);
+      if (state.process == nullptr) return false;
+      DWORD size = 0;
+      state.resolved = manual_map_bridge_address(pid, &state.bridge, &size)
+         && state.bridge != 0 && size > BridgeSharedOffset + sizeof(BridgeSharedDepth);
+      if (!state.resolved) return false;
+   }
+   BridgeSharedDepth record{};
+   if (!ReadProcessMemory(state.process,
+      reinterpret_cast<LPCVOID>(state.bridge + BridgeSharedOffset),
+      &record, sizeof(record), nullptr)) return false;
+   if (record.sequence == 0 || (record.sequence & 1U) != 0) return false;
+   std::uint64_t key = 0;
+   if (!ReadProcessMemory(state.process,
+      reinterpret_cast<LPCVOID>(state.bridge + BridgeKeyOffset),
+      &key, sizeof(key), nullptr)) return false;
+   const std::uint64_t handle = bridge_field(record.handle, key, BridgeLaneSharedHandle);
+   const std::uint32_t width = bridge_field32(record.width, key, BridgeLaneSharedWidth);
+   const std::uint32_t height = bridge_field32(record.height, key, BridgeLaneSharedHeight);
+   if (handle == 0 || width == 0 || height == 0 || width > 8192 || height > 8192) return false;
+   header = {};
+   header.reason = DepthReason::SharedDepth;
+   header.process = pid;
+   header.width = width;
+   header.height = height;
+   header.samples = 1;
+   header.frame = bridge_field(record.frame, key, BridgeLaneFrame);
+   header.capturedMilliseconds = GetTickCount64();
+   // The handle rides in the field the pipe already carries as a 64-bit word.
+   header.drawVertices = handle;
+   return true;
+}
+
+}
+
 int external_command(int count, wchar_t **arguments)
 {
    if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
@@ -457,6 +513,20 @@ int external_command(int count, wchar_t **arguments)
    unsigned frameMsCount = 0;
    for (unsigned long index = 0; untilExit || index < frames; ++index) {
       if (untilExit && !reader.alive()) break;
+      // Real depth first: when the client published a shared surface, forward
+      // its handle and skip the raster entirely.  The reconstruction is the
+      // fallback for a client with no in-process producer, not the plan.
+      static SharedDepthRecord shared{};
+      DepthHeader sharedHeader{};
+      if (read_shared_depth(shared, target, sharedHeader)) {
+         std::vector<float> none;
+         server.submit(sharedHeader, none);
+         if (dumpPoints && index % 120 == 0)
+            std::printf("EXTERNAL shared size=%ux%u handle=%llu\n", sharedHeader.width,
+               sharedHeader.height, static_cast<unsigned long long>(sharedHeader.drawVertices));
+         std::this_thread::sleep_for(std::chrono::milliseconds(4));
+         continue;
+      }
       const auto frameStart = std::chrono::steady_clock::now();
       // The client builds its real DataModel when a place starts loading, so a
       // host launched from the home screen has no scene to read yet.  Keep

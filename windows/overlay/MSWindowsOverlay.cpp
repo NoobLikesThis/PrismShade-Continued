@@ -610,6 +610,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    DepthHeader depth{};
    std::vector<float> pixels;
    bool depthReady = false;
+   std::uint64_t sharedDepthLogged = 0;
    bool colorControl = false;
    bool depthControl = false;
    bool depthRenderControl = false;
@@ -768,12 +769,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             depthControl = std::fabs(pixels[180U * 640U + 160U] - 0.2F) < 0.005F
                && std::fabs(pixels[180U * 640U + 480U] - 0.8F) < 0.005F;
          }
-         depthReady = renderer->upload_depth(depth, pixels);
+         if (depth.reason == DepthReason::SharedDepth) {
+            // Real depth: the game's own surface, opened here and sampled
+            // straight off the GPU.  Nothing reconstructed, nothing uploaded.
+            depthReady = renderer->adopt_shared_depth(depth);
+            const char *shared = renderer->shared_depth_live() ? "shared" : "rejected";
+            if (log && sharedDepthLogged != depth.drawVertices) {
+               sharedDepthLogged = depth.drawVertices;
+               std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u\n", shared,
+                  static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height);
+            }
+         } else {
+            depthReady = renderer->upload_depth(depth, pixels);
+         }
          if (log) {
-            std::fprintf(log, "DEPTH status=%u frame=%llu size=%ux%u uploaded=%u validated=%u\n",
+            std::fprintf(log, "DEPTH status=%u frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u\n",
                static_cast<unsigned int>(depth.reason), static_cast<unsigned long long>(depth.frame),
                depth.width, depth.height, depthReady ? 1U : 0U,
-               depthReady && renderer->depth_validated() ? 1U : 0U);
+               depthReady && renderer->depth_validated() ? 1U : 0U,
+               renderer->shared_depth_live() ? 1U : 0U);
             std::fflush(log);
          }
          if (check && colorControl && depthControl && depthRenderControl

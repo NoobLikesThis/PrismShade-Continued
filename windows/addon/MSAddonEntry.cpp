@@ -51,39 +51,69 @@ bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::
    return prismshade::menu::on_open_overlay(runtime, open, source);
 }
 
-// The overlay writes real depth into its own D32 target, but ReShade's Generic
-// Depth add-on has to guess which draw in the process carried the game's depth,
-// and a game that never exposes a usable depth-stencil leaves that guess empty.
-// This binds the buffer the overlay just filled to the DEPTH semantic itself, so
-// any effect declaring a depth texture samples real scene depth, in every game,
-// with no guess in the path. It runs immediately before the effects render, so
-// it wins over whatever Generic Depth selected this frame.
+// The depth the effects sample has to be the client's own depth buffer, not a
+// reconstruction: a regenerated surface turns every mesh into a slab.  ReShade
+// already resolves that buffer for the textures it declares with the DEPTH
+// semantic, so the view bound there this frame is read back and left alone.
+// Only when no loaded effect declares DEPTH does this bind the overlay's own
+// depth, and then it says so in the log.
+struct RealDepthProbe {
+   reshade::api::resource_view view{};
+};
+
+void consider_depth_texture(reshade::api::effect_runtime *runtime,
+   reshade::api::effect_texture_variable variable, void *user_data)
+{
+   auto *probe = static_cast<RealDepthProbe *>(user_data);
+   if (probe == nullptr || probe->view.handle != 0) return;
+   char semantic[64]{};
+   size_t size = sizeof(semantic);
+   if (!runtime->get_annotation_string_from_texture_variable(variable, "semantic", semantic, &size)) return;
+   if (_stricmp(semantic, "DEPTH") != 0) return;
+   reshade::api::resource_view bound{};
+   runtime->get_texture_binding(variable, &bound, nullptr);
+   if (bound.handle != 0) probe->view = bound;
+}
+
 void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::command_list *,
    reshade::api::resource_view, reshade::api::resource_view)
 {
+   static bool logged_real = false;
+   static bool logged_bound = false;
+   static bool logged_missing = false;
+
+   // Real depth first, always.  Overwriting this is what produced blocky depth:
+   // the effects then sampled a regenerated surface instead of the client's own.
+   RealDepthProbe real;
+   runtime->enumerate_texture_variables(nullptr, consider_depth_texture, &real);
+   if (real.view.handle != 0) {
+      if (!logged_real) {
+         logged_real = true;
+         reshade::log::message(reshade::log::level::info,
+            "PrismShade: effects sample the client's own depth buffer; no reconstruction bound.");
+      }
+      return;
+   }
+
    using DepthView = void *(__cdecl *)();
    static const DepthView depth_view = []() -> DepthView {
       HMODULE overlay = GetModuleHandleW(L"overlay.exe");
       if (overlay == nullptr) return nullptr;
       return reinterpret_cast<DepthView>(GetProcAddress(overlay, "PrismShadeOverlayDepthView"));
    }();
-   static bool logged_bound = false;
    void *view = depth_view == nullptr ? nullptr : depth_view();
    if (view == nullptr) {
-      // Once only: a missing export means this build of ReShade is running
-      // outside the overlay, and the log should say so instead of leaving it to
-      // a frame that silently has no depth.
-      static bool logged_missing = false;
       if (!logged_missing) {
          logged_missing = true;
          reshade::log::message(reshade::log::level::warning,
-            "PrismShade: overlay depth unavailable; effects fall back to ReShade's own depth selection.");
+            "PrismShade: no DEPTH texture in the loaded effects and no overlay depth; effects keep ReShade's own selection.");
       }
       return;
    }
    if (!logged_bound) {
       logged_bound = true;
-      reshade::log::message(reshade::log::level::info, "PrismShade: overlay depth bound to the DEPTH semantic.");
+      reshade::log::message(reshade::log::level::info,
+         "PrismShade: no effect declared DEPTH; bound the overlay depth as a stand-in.");
    }
    const reshade::api::resource_view handle{reinterpret_cast<std::uintptr_t>(view)};
    runtime->update_texture_bindings("DEPTH", handle, handle);

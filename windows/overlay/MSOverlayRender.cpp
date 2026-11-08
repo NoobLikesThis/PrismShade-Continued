@@ -327,6 +327,37 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    return true;
 }
 
+bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
+{
+   if (header.reason != DepthReason::SharedDepth) return false;
+   const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(header.drawVertices));
+   if (token == nullptr || header.width == 0 || header.height == 0) return false;
+   if (sharedDepthHandle_ != header.drawVertices || !sharedDepth_) {
+      sharedDepthSrv_.Reset();
+      sharedDepth_.Reset();
+      sharedDepthHandle_ = 0;
+      Pointer<ID3D11Texture2D> opened;
+      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf())))) return false;
+      D3D11_TEXTURE2D_DESC source{};
+      opened->GetDesc(&source);
+      // The client's surface is typeless or D32; the sampler wants a float view.
+      Pointer<ID3D11ShaderResourceView> view;
+      D3D11_SHADER_RESOURCE_VIEW_DESC description{};
+      description.Format = DXGI_FORMAT_R32_FLOAT;
+      description.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      description.Texture2D.MipLevels = 1;
+      if (!succeeded(device_->CreateShaderResourceView(opened.Get(), &description, view.GetAddressOf()))) {
+         // A depth format that is not a single 32-bit channel cannot be sampled
+         // as float; report it rather than binding a view that reads garbage.
+         return false;
+      }
+      sharedDepth_ = opened;
+      sharedDepthSrv_ = view;
+      sharedDepthHandle_ = header.drawVertices;
+   }
+   return true;
+}
+
 bool OverlayRender::preview()
 {
    D3D11_TEXTURE2D_DESC descriptor{};
@@ -363,7 +394,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    // sets its own targets, viewport and shaders and unbinds them again, so the
    // frame's own setup below overwrites whatever it left behind.
    if (depthReady) {
-      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthView_.Get());
+      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(),
+         sharedDepthSrv_ ? sharedDepthSrv_.Get() : depthView_.Get());
    }
    ID3D11RenderTargetView *output = output_.Get();
    context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);

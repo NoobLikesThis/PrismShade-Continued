@@ -163,7 +163,7 @@ if(WIN32)
       ../third_party/minhook/src/trampoline.c ../third_party/minhook/src/hde/hde64.c)
    target_include_directories(prismshade_minhook PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/minhook/include")
    add_library(PrismShadeRuntime SHARED runtime/MSWindowsRuntime.cpp bridge/MSDepthCapture.cpp
-      bridge/MSDepthPublisher.cpp bridge/MSColorPublisher.cpp)
+      bridge/MSDepthPublisher.cpp bridge/MSColorPublisher.cpp bridge/MSSharedDepth.cpp)
    target_link_libraries(PrismShadeRuntime PRIVATE prismshade_windows_transport prismshade_windows_pipe
       prismshade_minhook d3d11 dxgi)
    target_compile_features(PrismShadeRuntime PRIVATE cxx_std_17)

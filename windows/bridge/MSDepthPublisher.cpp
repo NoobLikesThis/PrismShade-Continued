@@ -34,6 +34,22 @@ void publisher_set_bridge(unsigned long long base, unsigned long long size)
    bridgeSize = usable ? size : 0;
 }
 
+void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
+   std::uint32_t height, std::uint32_t format, std::uint64_t frame)
+{
+   if (bridgeBase == 0) return;
+   auto *record = reinterpret_cast<volatile BridgeSharedDepth *>(
+      static_cast<std::uintptr_t>(bridgeBase) + BridgeSharedOffset);
+   record->sequence = record->sequence + 1;
+   record->handle = bridge_field(handle, bridgeKey, BridgeLaneSharedHandle);
+   record->frame = bridge_field(frame, bridgeKey, BridgeLaneFrame);
+   record->width = bridge_field32(width, bridgeKey, BridgeLaneSharedWidth);
+   record->height = bridge_field32(height, bridgeKey, BridgeLaneSharedHeight);
+   record->format = bridge_field32(format, bridgeKey, BridgeLaneSharedFormat);
+   record->reserved = 0;
+   record->sequence = record->sequence + 1;
+}
+
 void publisher_mark_detour()
 {
    if (bridgeBase == 0) return;

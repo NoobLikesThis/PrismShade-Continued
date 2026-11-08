@@ -19,4 +19,10 @@ void publisher_set_bridge(unsigned long long base, unsigned long long size);
 // the Present detour, before anything that can throw or block.
 void publisher_mark_detour();
 
+// Records the shared depth surface in the bridge page: one NT handle plus the
+// shape it was created with.  The injector relays it to the overlay, which
+// opens the texture on its own device and reads real depth off the GPU.
+void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
+   std::uint32_t height, std::uint32_t format, std::uint64_t frame);
+
 }
