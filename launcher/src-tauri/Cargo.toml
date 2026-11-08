@@ -10,6 +10,10 @@ publish = false
 name = "prismshade_windows_launcher_lib"
 crate-type = ["rlib"]
 
+[features]
+# Without this a release binary still loads devUrl instead of the bundled frontend.
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
