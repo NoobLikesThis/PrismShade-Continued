@@ -1,6 +1,7 @@
 #include "MSExternalScene.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace prismshade::windows {
 namespace {
@@ -17,10 +18,16 @@ constexpr std::uintptr_t kWorkspaceWorld = 0x3f8;
 constexpr std::uintptr_t kWorldPrimitives = 0x2a0;
 constexpr std::uintptr_t kPrimitivePosition = 0xd4;
 constexpr std::uintptr_t kPrimitiveSize = 0x1c4;
+constexpr std::uintptr_t kPrimitiveCFrame = 0xb0;
 
 // A corrupted length is a refused read, not a loop: the vector is bounded and
 // every element is validated before it is used.
 constexpr std::uint64_t kMaxPrimitives = 40000;
+// A part is a box, not a point: sampling it on a grid is what keeps a 128 m
+// slab from painting one depth across the whole frame.
+constexpr float kSampleMetres = 6.0f;
+constexpr int kMaxSamplesPerAxis = 10;
+constexpr std::size_t kMaxSamples = 120000;
 constexpr std::uintptr_t kMinAddress = 0x10000;
 constexpr std::uintptr_t kMaxAddress = 0x00007FFFFFFFFFFFULL;
 
@@ -131,15 +138,46 @@ bool ExternalScene::sample(std::vector<ScenePoint> *points, float worldToClip[16
       if (!reader_->read(primitive + kPrimitivePosition, position, sizeof(position))) continue;
       if (!reader_->read(primitive + kPrimitiveSize, size, sizeof(size))) continue;
 
-      const float width = std::max({size[0], size[1], size[2]});
-      if (!(width > 0.0f) || !(width < 4096.0f)) continue;
+      if (!(size[0] > 0.0f && size[1] > 0.0f && size[2] > 0.0f)) continue;
+      if (!(size[0] < 4096.0f && size[1] < 4096.0f && size[2] < 4096.0f)) continue;
 
-      ScenePoint point{};
-      point.x = position[0];
-      point.y = position[1];
-      point.z = position[2];
-      point.radius = std::max(0.1f, std::min(width * 0.5f, 64.0f));
-      points->push_back(point);
+      float rotation[9]{};
+      const bool rotated = reader_->read(primitive + kPrimitiveCFrame, rotation, sizeof(rotation));
+
+      const auto steps = [](float extent) {
+         const float wanted = std::ceil(extent / kSampleMetres);
+         return static_cast<int>(std::clamp(wanted, 1.0f, static_cast<float>(kMaxSamplesPerAxis)));
+      };
+      const int nx = steps(size[0]);
+      const int ny = steps(size[1]);
+      const int nz = steps(size[2]);
+      const float dx = size[0] / static_cast<float>(nx);
+      const float dy = size[1] / static_cast<float>(ny);
+      const float dz = size[2] / static_cast<float>(nz);
+      const float radius = std::max(0.5f, std::min(0.5f * std::max({dx, dy, dz}), 6.0f));
+
+      for (int iz = 0; iz < nz && points->size() < kMaxSamples; ++iz) {
+         for (int iy = 0; iy < ny && points->size() < kMaxSamples; ++iy) {
+            for (int ix = 0; ix < nx && points->size() < kMaxSamples; ++ix) {
+               const float localX = (ix + 0.5f) * dx - size[0] * 0.5f;
+               const float localY = (iy + 0.5f) * dy - size[1] * 0.5f;
+               const float localZ = (iz + 0.5f) * dz - size[2] * 0.5f;
+
+               ScenePoint point{};
+               if (rotated) {
+                  point.x = position[0] + rotation[0] * localX + rotation[1] * localY + rotation[2] * localZ;
+                  point.y = position[1] + rotation[3] * localX + rotation[4] * localY + rotation[5] * localZ;
+                  point.z = position[2] + rotation[6] * localX + rotation[7] * localY + rotation[8] * localZ;
+               } else {
+                  point.x = position[0] + localX;
+                  point.y = position[1] + localY;
+                  point.z = position[2] + localZ;
+               }
+               point.radius = radius;
+               points->push_back(point);
+            }
+         }
+      }
    }
 
    if (points->empty()) {

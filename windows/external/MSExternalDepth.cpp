@@ -490,8 +490,15 @@ int external_command(int count, wchar_t **arguments)
          const std::uint32_t y = static_cast<std::uint32_t>((row + 0.5) * raster.height() / kMapHeight);
          const float metres = raster.pixels()[static_cast<std::size_t>(y) * raster.width() + x];
          if (metres <= 0.0f) { line.push_back(' '); continue; }
-         const float ndc = std::min(1.0f, 0.1f / metres);
-         const int band = std::min(8, static_cast<int>((1.0f - ndc) * 9.0f));
+         // A real place spans orders of magnitude, so the ramp is logarithmic:
+         // a linear NDC ramp collapses everything past about ten metres into one
+         // character and hides the structure this map exists to show.
+         const float low = nearest > 0.0f ? nearest : 0.1f;
+         const float high = std::max(farthest, low * 1.01f);
+         const float span = std::log(high) - std::log(low);
+         const float position = std::clamp((std::log(metres) - std::log(low))
+            / std::max(0.0001f, span), 0.0f, 1.0f);
+         const int band = std::min(8, static_cast<int>(position * 9.0f));
          line.push_back(shades[band]);
       }
       std::printf("%s\n", line.c_str());
