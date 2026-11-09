@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -40,6 +41,17 @@ namespace prismshade::windows {
 namespace {
 
 constexpr int kMaxNotificationEntries = 64;
+
+// MV ships no PEB tampering that its strings name.  Its delivery names
+// ZwSetIoCompletion (a pool worker, the same primitive used here), it lists
+// ntdll only among the modules it looks up at runtime, and every hook it
+// announces lives inside ReShade - "ReShade runtime constructor hook
+// installed", "ReShade open_overlay hook installed" - never in the client.
+// Ours also unlinks the client's DLL-notification list and rewrites the stub
+// behind its NtCreateSection hook; both are writes into the client's own loader
+// state, and every run that did them ended at 0xC0000005.  Kept behind a
+// switch so the two postures can be measured, default off.
+constexpr bool kMuteLoaderNotifications = false;
 
 // A loader-notification entry begins with its list links; the callback pointer
 // follows.  Only the links matter here.
@@ -268,9 +280,28 @@ bool neutralise_section_hook(HANDLE process, std::uintptr_t ntdllBase,
    return written;
 }
 
-bool module_present(DWORD pid, const wchar_t *name)
+// The client already has the system dxgi.dll by the time we arrive, and a module
+// check by base name cannot tell that one from the file we asked for.  The full
+// path is the only honest answer, and MV ships the same check - their text for a
+// mismatch is "Windows loaded the system dxgi.dll instead of ReShade".
+std::wstring remote_module_path(DWORD pid, const wchar_t *name)
 {
-   return remote_module_base(pid, name) != 0;
+   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+   if (snapshot == INVALID_HANDLE_VALUE) return {};
+
+   MODULEENTRY32W module{};
+   module.dwSize = sizeof(module);
+   std::wstring found;
+   if (Module32FirstW(snapshot, &module)) {
+      do {
+         if (_wcsicmp(module.szModule, name) == 0) {
+            found = module.szExePath;
+            break;
+         }
+      } while (Module32NextW(snapshot, &module));
+   }
+   CloseHandle(snapshot);
+   return found;
 }
 
 // The payload ships sealed; LoadLibrary needs a real PE on disk.  Unsealing into
@@ -290,9 +321,18 @@ bool prepare_loadable_image(DWORD pid, const std::filesystem::path &source,
       return false;
    }
 
+   const std::size_t originalBytes = image.size();
    if (!unseal_payload(image)) {
       if (stage) *stage = L"image-unseal";
       return false;
+   }
+   if (image.size() == originalBytes) {
+      // A plain PE: ReShade and any other foreign DLL.  Nothing has to be
+      // reconstructed, so load the file where it already sits instead of
+      // dropping a copy in temp - one artefact on disk, and no dependence on
+      // being allowed to write a DLL out of the user's temp folder.
+      output = source;
+      return true;
    }
 
    wchar_t directory[MAX_PATH]{};
@@ -353,7 +393,7 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
    std::vector<SavedEntry> saved;
    std::uint64_t notificationHead = 0;
    bool listMuted = false;
-   {
+   if (kMuteLoaderNotifications) {
       std::uintptr_t localHead = 0;
       if (local_notification_head(localHead)) {
          const auto localNtdll =
@@ -365,12 +405,15 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
 
    std::uint64_t hookedAt = 0;
    std::vector<std::uint8_t> hookBytes;
-   neutralise_section_hook(process, ntdllBase, hookedAt, hookBytes);
+   if (kMuteLoaderNotifications) neutralise_section_hook(process, ntdllBase, hookedAt, hookBytes);
+   std::fprintf(stderr, "LOADER tamper=%s\n", kMuteLoaderNotifications ? "notifications" : "none");
 
    const std::uintptr_t kernel32Base = remote_module_base(pid, L"kernel32.dll");
    const std::uintptr_t loadLibrary =
       kernel32Base ? remote_export(process, kernel32Base, "LoadLibraryA") : 0;
-   if (loadLibrary == 0) {
+   const std::uintptr_t getLastError =
+      kernel32Base ? remote_export(process, kernel32Base, "GetLastError") : 0;
+   if (loadLibrary == 0 || getLastError == 0) {
       if (listMuted) restore_notifications(process, notificationHead, saved);
       CloseHandle(process);
       return fail(L"LoadLibraryA");
@@ -383,7 +426,9 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
    auto *fakePage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-   if (stubPage == nullptr || pathPage == nullptr || fakePage == nullptr) {
+   auto *resultPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   if (stubPage == nullptr || pathPage == nullptr || fakePage == nullptr || resultPage == nullptr) {
       if (listMuted) restore_notifications(process, notificationHead, saved);
       CloseHandle(process);
       return fail(L"allocate");
@@ -394,7 +439,7 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
    // that and the target died dereferencing a non-path.  The stub loads RCX from
    // its own immediate (the same shape as the manual-map entry stub), reserves
    // shadow space, calls LoadLibraryA, drops the frame and returns.
-   std::uint8_t stub[64]{};
+   std::uint8_t stub[256]{};
    std::size_t stubUsed = 0;
    const auto emit = [&stub, &stubUsed](const void *bytes, std::size_t count) {
       std::memcpy(stub + stubUsed, bytes, count);
@@ -404,13 +449,42 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
    const std::uint8_t loadRax[2] = {0x48, 0xB8};
    const std::uint64_t pathAddress = reinterpret_cast<std::uint64_t>(pathPage);
    const std::uint64_t callAddress = static_cast<std::uint64_t>(loadLibrary);
-   const std::uint8_t callTail[] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28,
-      0x31, 0xC0, 0xC3};
+   const std::uint8_t callLoadLibrary[] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28};
+   // Park LoadLibraryA's return value and GetLastError where we can read them
+   // back.  A zero handle with error 5 is the loader refusing the module; 126
+   // or 193 would be a broken dependency or a bad image instead.  Without this
+   // the two look identical from outside.
+   const std::uint8_t storeRdx[2] = {0x48, 0xBA};
+   const std::uint64_t resultAddress = reinterpret_cast<std::uint64_t>(resultPage);
+   const std::uint8_t storeRax[] = {0x48, 0x89, 0x02};
+   const std::uint64_t gleAddress = static_cast<std::uint64_t>(getLastError);
+   const std::uint8_t callGetLastError[] = {0x48, 0x83, 0xEC, 0x28, 0xFF, 0xD1, 0x48, 0x83, 0xC4, 0x28};
+   const std::uint64_t errorSlot = resultAddress + 8;
+   const std::uint8_t storeError[] = {0x89, 0x01, 0x31, 0xC0, 0xC3};
+   // First instruction writes a marker, so a result page that never receives it
+   // says the stub did not run at all - as opposed to running and being told no.
+   // Without this a zero handle and a dispatch that never fired look identical.
+   const std::uint64_t magicSlot = resultAddress + 16;
+   const std::uint32_t stubMagic = 0x4D525350U;
+   const std::uint8_t storeMagic[] = {0xC7, 0x01};
+   emit(loadRcx, sizeof(loadRcx));
+   emit(&magicSlot, sizeof(magicSlot));
+   emit(storeMagic, sizeof(storeMagic));
+   emit(&stubMagic, sizeof(stubMagic));
    emit(loadRcx, sizeof(loadRcx));
    emit(&pathAddress, sizeof(pathAddress));
    emit(loadRax, sizeof(loadRax));
    emit(&callAddress, sizeof(callAddress));
-   emit(callTail, sizeof(callTail));
+   emit(callLoadLibrary, sizeof(callLoadLibrary));
+   emit(storeRdx, sizeof(storeRdx));
+   emit(&resultAddress, sizeof(resultAddress));
+   emit(storeRax, sizeof(storeRax));
+   emit(loadRcx, sizeof(loadRcx));
+   emit(&gleAddress, sizeof(gleAddress));
+   emit(callGetLastError, sizeof(callGetLastError));
+   emit(loadRcx, sizeof(loadRcx));
+   emit(&errorSlot, sizeof(errorSlot));
+   emit(storeError, sizeof(storeError));
 
    const bool posted = write_remote(process, reinterpret_cast<std::uint64_t>(pathPage), narrow.c_str(),
          narrow.size() + 1)
@@ -420,19 +494,30 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
          reinterpret_cast<std::uint64_t>(fakePage));
 
    bool loaded = false;
+   bool wrongModule = false;
+   const std::wstring imageName = imagePath.filename().wstring();
    if (posted) {
-      const std::wstring name = imagePath.filename().wstring();
+      // Wait for *our* file, not for any module that happens to share the base
+      // name: the client already has the system dxgi.dll, so a name check would
+      // pass before the load even starts and report the wrong path forever.
+      std::wstring seen;
       for (int attempt = 0; attempt < 200; ++attempt) {
-         if (module_present(pid, name.c_str())) {
-            loaded = true;
-            break;
+         const std::wstring appeared = remote_module_path(pid, imageName.c_str());
+         if (!appeared.empty()) {
+            seen = appeared;
+            if (_wcsicmp(appeared.c_str(), imagePath.c_str()) == 0) {
+               loaded = true;
+               break;
+            }
          }
          Sleep(50);
       }
+      if (!seen.empty()) std::fprintf(stderr, "LOADER module=%ls\n", seen.c_str());
+      if (!loaded && !seen.empty()) wrongModule = true;
    }
 
-   restore_notifications(process, notificationHead, saved);
-   if (hookedAt != 0 && !hookBytes.empty()) {
+   if (kMuteLoaderNotifications) restore_notifications(process, notificationHead, saved);
+   if (kMuteLoaderNotifications && hookedAt != 0 && !hookBytes.empty()) {
       DWORD previous = 0;
       if (protect_remote(process, hookedAt, hookBytes.size(), PAGE_EXECUTE_READWRITE, &previous)) {
          write_remote(process, hookedAt, hookBytes.data(), hookBytes.size());
@@ -440,6 +525,18 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
          protect_remote(process, hookedAt, hookBytes.size(), previous, &ignored);
       }
    }
+
+   std::uint64_t remoteHandle = 0;
+   std::uint64_t remoteError = 0;
+   std::uint32_t remoteMagic = 0;
+   read_remote(process, resultAddress, &remoteHandle, sizeof(remoteHandle));
+   read_remote(process, resultAddress + 8, &remoteError, sizeof(remoteError));
+   read_remote(process, resultAddress + 16, &remoteMagic, sizeof(remoteMagic));
+   std::fprintf(stderr, "LOADER ans=0x%llX lasterror=%llu ran=%u module=%llu\n",
+      static_cast<unsigned long long>(remoteHandle),
+      static_cast<unsigned long long>(remoteError),
+      remoteMagic == 0x4D525350U ? 1U : 0U,
+      static_cast<unsigned long long>(loaded));
 
    CloseHandle(process);
    if (!posted) {
@@ -452,7 +549,19 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       }
       return false;
    }
-   if (!loaded) return fail(L"module-not-loaded");
+   if (!loaded) {
+      wchar_t text[128]{};
+      if (wrongModule) {
+         std::swprintf(text, std::size(text), L"wrong-module hmodule=0x%llX err=%llu",
+            static_cast<unsigned long long>(remoteHandle),
+            static_cast<unsigned long long>(remoteError));
+      } else {
+         std::swprintf(text, std::size(text), L"module-not-loaded hmodule=0x%llX err=%llu",
+            static_cast<unsigned long long>(remoteHandle),
+            static_cast<unsigned long long>(remoteError));
+      }
+      return fail(text);
+   }
    return true;
 }
 

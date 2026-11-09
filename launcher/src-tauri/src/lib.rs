@@ -1,5 +1,6 @@
 mod control;
 mod depth;
+mod elevation;
 mod kit;
 mod logs;
 mod processes;
@@ -17,6 +18,12 @@ use crate::logs::Reading;
 use crate::processes::Running;
 use crate::roblox::Install;
 use crate::settings::Settings;
+
+/// Called before Tauri starts: the children the kit launches inherit this
+/// process token, so this is the one place elevation has to happen.
+pub fn ensure_elevated() {
+   elevation::relaunch_elevated_if_needed();
+}
 
 const SETTINGS_FILE: &str = "Settings.json";
 const RESHADE_PAGE: &str = "https://reshade.me/";

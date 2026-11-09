@@ -507,13 +507,242 @@ bool remote_export_address(DWORD pid, const wchar_t *module, const char *name, D
 // identifies the swapchain class without assuming a single vtable address (a
 // chain created through IDXGIFactory can use a different class than one made by
 // D3D11CreateDeviceAndSwapChain).
+// The Present prologue differs per Windows build, and a hard-coded one matches
+// only the build it was written on (measured: zero hits on a real swapchain on
+// this machine).  The injector already stands up a probe swapchain against the
+// system dxgi the client forwards to, so its slot 8 is the exact signature to
+// look for.  Until that probe runs, the constant below is a last resort.
+static unsigned char g_presentHead[8] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74 };
+static bool g_presentHeadMeasured = false;
+// Where the last scan lost its candidates, reported by the caller.
+// Set when Present was read out of the target's own chain: the object holding
+// that chain is already known, so the later scan does not have to re-derive it.
+static DWORD64 g_chainObject = 0;
+static std::size_t g_scanTables = 0;
+static std::size_t g_scanSlots = 0;
+static std::size_t g_scanMatched = 0;
+
+static void set_present_signature(const void *present)
+{
+   if (present == nullptr) return;
+   std::memcpy(g_presentHead, present, sizeof(g_presentHead));
+   g_presentHeadMeasured = true;
+   log("MANUALMAP present-signature %02x %02x %02x %02x %02x %02x %02x %02x\n",
+      g_presentHead[0], g_presentHead[1], g_presentHead[2], g_presentHead[3],
+      g_presentHead[4], g_presentHead[5], g_presentHead[6], g_presentHead[7]);
+}
+
+// Every address in the target holding `needle` as a qword, up to `max`.
+static std::size_t find_qword_addresses(HANDLE process, DWORD64 needle,
+   DWORD64 *out, std::size_t max)
+{
+   if (process == nullptr || needle == 0 || out == nullptr || max == 0) return 0;
+   static unsigned char chunk[1 << 20];
+   const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
+   std::size_t scanned = 0;
+   std::size_t found = 0;
+   SYSTEM_INFO system{};
+   GetSystemInfo(&system);
+   DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
+   const DWORD64 ceiling = reinterpret_cast<DWORD64>(system.lpMaximumApplicationAddress);
+   while (address < ceiling && found < max && scanned < kScanCap) {
+      MEMORY_BASIC_INFORMATION region{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
+          != sizeof(region)) break;
+      const DWORD64 base = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 end = base + region.RegionSize;
+      const bool readable = region.State == MEM_COMMIT
+         && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED)
+         && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+         && (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!readable || region.RegionSize == 0) {
+         address = end > address ? end : address + 0x1000;
+         continue;
+      }
+      for (DWORD64 offset = 0; offset < region.RegionSize && found < max;
+           offset += sizeof(chunk)) {
+         const DWORD64 remaining = region.RegionSize - offset;
+         const std::size_t want = remaining < sizeof(chunk)
+            ? static_cast<std::size_t>(remaining) : sizeof(chunk);
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset), chunk, want, &got)
+             || got < 8) continue;
+         scanned += got;
+         for (SIZE_T i = 0; i + 8 <= got && found < max; i += 8) {
+            DWORD64 value = 0;
+            std::memcpy(&value, chunk + i, 8);
+            if (value != needle) continue;
+            out[found++] = base + offset + i;
+         }
+      }
+      address = end > address ? end : address + 0x1000;
+   }
+   return found;
+}
+
+// The vtable of a swapchain is not necessarily inside dxgi - the kit's dxgi
+// proxy wraps the chain in its own class and keeps the table in a private heap
+// page, which the prologue scan below rejects by construction.  The mapper
+// already knows Present's address, so nothing has to be guessed: the qword
+// equal to Present is vtable slot 8, and the qword equal to that slot's own
+// address is the object's first field.  Exact pointer identity, no byte
+// heuristics, works for wrapped chains.
+static std::size_t scan_swapchain_for_present(HANDLE process, DWORD64 present,
+   DWORD64 *out, DWORD64 *outSlot, DWORD64 *outRef, std::size_t max)
+{
+   if (process == nullptr || present == 0 || out == nullptr || outSlot == nullptr
+       || outRef == nullptr || max == 0) return 0;
+   DWORD64 slots[32]{};
+   const std::size_t slotHits = find_qword_addresses(process, present, slots, 32);
+   log("MANUALMAP swapchain-present-scan slots=%zu\n", slotHits);
+   std::size_t found = 0;
+   for (std::size_t i = 0; i < slotHits && found < max; ++i) {
+      if (slots[i] < 8 * 8) continue;
+      const DWORD64 table = slots[i] - 8 * 8;
+      DWORD64 objects[8]{};
+      const std::size_t objectHits = find_qword_addresses(process, table, objects, 8);
+      for (std::size_t j = 0; j < objectHits && found < max; ++j) {
+         DWORD64 refCount = 0;
+         SIZE_T refGot = 0;
+         ReadProcessMemory(process, reinterpret_cast<LPCVOID>(objects[j] + 8),
+            &refCount, sizeof(refCount), &refGot);
+         out[found] = objects[j];
+         outSlot[found] = slots[i];
+         outRef[found] = refGot == sizeof(refCount) ? refCount : 0;
+         log("MANUALMAP swapchain-table=0x%llx object=0x%llx ref=%llu\n",
+            static_cast<unsigned long long>(table),
+            static_cast<unsigned long long>(objects[j]),
+            static_cast<unsigned long long>(outRef[found]));
+         ++found;
+      }
+   }
+   return found;
+}
+
+// When the chain is wrapped by the kit's dxgi proxy, its vtable is a heap copy
+// whose entries point into the proxy's own image while the table itself is not
+// in it.  A vtable is still recognisable by its shape: a run of consecutive
+// qwords all pointing into the same module.  The object holding the run's base
+// is the swapchain, and slot 8 of that run is Present.
+static DWORD64 discover_present_from_vtable(HANDLE process, DWORD64 dxgiBase,
+   DWORD64 dxgiSpan, DWORD64 *swapchain)
+{
+   if (swapchain) *swapchain = 0;
+   if (process == nullptr || dxgiBase == 0 || dxgiSpan == 0) return 0;
+   struct Hit { DWORD64 address; DWORD64 value; };
+   static Hit hits[2048];
+   std::size_t count = 0;
+   static unsigned char chunk[1 << 20];
+   const DWORD64 dxgiEnd = dxgiBase + dxgiSpan;
+   const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
+   std::size_t scanned = 0;
+   SYSTEM_INFO system{};
+   GetSystemInfo(&system);
+   DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
+   const DWORD64 ceiling = reinterpret_cast<DWORD64>(system.lpMaximumApplicationAddress);
+   while (address < ceiling && count < 2048 && scanned < kScanCap) {
+      MEMORY_BASIC_INFORMATION region{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
+          != sizeof(region)) break;
+      const DWORD64 base = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 end = base + region.RegionSize;
+      const bool readable = region.State == MEM_COMMIT
+         && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED)
+         && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+         && (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!readable || region.RegionSize == 0) {
+         address = end > address ? end : address + 0x1000;
+         continue;
+      }
+      for (DWORD64 offset = 0; offset < region.RegionSize && count < 2048;
+           offset += sizeof(chunk)) {
+         const DWORD64 remaining = region.RegionSize - offset;
+         const std::size_t want = remaining < sizeof(chunk)
+            ? static_cast<std::size_t>(remaining) : sizeof(chunk);
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset), chunk, want, &got)
+             || got < 8) continue;
+         scanned += got;
+         for (SIZE_T i = 0; i + 8 <= got && count < 2048; i += 8) {
+            DWORD64 value = 0;
+            std::memcpy(&value, chunk + i, 8);
+            if (value < dxgiBase || value >= dxgiEnd) continue;
+            hits[count].address = base + offset + i;
+            hits[count].value = value;
+            ++count;
+         }
+      }
+      address = end > address ? end : address + 0x1000;
+   }
+   // A wrapped chain keeps only Present (slot 8) inside dxgi - the proxy's
+   // other methods come from elsewhere - so a run of same-module pointers never
+   // forms.  Instead every dxgi pointer in the heap is treated as a possible
+   // slot 8: the table is 64 bytes below it, and the object holding that table
+   // address is a swapchain candidate.  The one with the highest refcount wins.
+   log("MANUALMAP vtable-run pointers=%zu\n", count);
+   DWORD64 bestObject = 0;
+   DWORD64 bestPresent = 0;
+   DWORD64 bestRef = 0;
+   for (std::size_t i = 0; i < count; ++i) {
+      if (hits[i].address < 8 * 8) continue;
+      const DWORD64 table = hits[i].address - 8 * 8;
+      DWORD64 objects[8]{};
+      const std::size_t objectHits = find_qword_addresses(process, table, objects, 8);
+      for (std::size_t j = 0; j < objectHits; ++j) {
+         // A qword equal to the table address can sit in any heap block, and the
+         // field after it is not always a refcount.  A real COM object's table
+         // is eight code pointers, and on x64 every loaded module lives in the
+         // 0x7ff0_0000_0000 band, so a table with fewer than three of those is
+         // not an object and swapping it would kill the client.
+         DWORD64 entries[8]{};
+         SIZE_T entryGot = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(table), entries,
+                sizeof(entries), &entryGot) || entryGot != sizeof(entries))
+            continue;
+         unsigned moduleEntries = 0;
+         for (int slot = 0; slot < 8; ++slot)
+            if (entries[slot] >= 0x7ff000000000ULL && entries[slot] < 0x800000000000ULL)
+               ++moduleEntries;
+         if (moduleEntries < 3) {
+            log("MANUALMAP vtable-reject object=0x%llx table=0x%llx module=%u\n",
+               static_cast<unsigned long long>(objects[j]),
+               static_cast<unsigned long long>(table), moduleEntries);
+            continue;
+         }
+         DWORD64 refCount = 0;
+         SIZE_T refGot = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(objects[j] + 8),
+                &refCount, sizeof(refCount), &refGot) || refGot != sizeof(refCount))
+            continue;
+         log("MANUALMAP vtable-candidate object=0x%llx table=0x%llx present=0x%llx module=%u ref=%llu\n",
+            static_cast<unsigned long long>(objects[j]),
+            static_cast<unsigned long long>(table),
+            static_cast<unsigned long long>(hits[i].value), moduleEntries,
+            static_cast<unsigned long long>(refCount));
+         if (moduleEntries >= bestRef) {
+            bestRef = moduleEntries;
+            bestObject = objects[j];
+            bestPresent = hits[i].value;
+         }
+      }
+   }
+   if (bestObject == 0) return 0;
+   if (swapchain) *swapchain = bestObject;
+   log("MANUALMAP vtable-run object=0x%llx present=0x%llx ref=%llu\n",
+      static_cast<unsigned long long>(bestObject),
+      static_cast<unsigned long long>(bestPresent),
+      static_cast<unsigned long long>(bestRef));
+   return bestPresent;
+}
+
 static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    DWORD64 dxgiSpan, DWORD64 present, DWORD64 *out, DWORD64 *outSlot,
    DWORD64 *outRef, std::size_t max)
 {
    if (process == nullptr || dxgiBase == 0 || out == nullptr || max == 0) return 0;
    (void)present; // selection compares against it at the call site
-   static const unsigned char kPresentHead[8] = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74 };
    const DWORD64 dxgiEnd = dxgiBase + dxgiSpan;
    static unsigned char chunk[1 << 20];
    // Roblox keeps its heaps high in the address space; a small cap stops the
@@ -521,6 +750,12 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
    std::size_t scanned = 0;
    std::size_t found = 0;
+   // Which filter is eating the candidates: a qword into dxgi, a slot8 that
+   // lands in dxgi, or the prologue compare.  A zero at the first stage means
+   // the object is not in a region this walk reads at all.
+   g_scanTables = 0;
+   g_scanSlots = 0;
+   g_scanMatched = 0;
    std::size_t regions = 0;
    std::size_t readFailures = 0;
    SYSTEM_INFO system{};
@@ -561,17 +796,20 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
             DWORD64 value = 0;
             std::memcpy(&value, chunk + i, 8);
             if (value < dxgiBase || value >= dxgiEnd) continue;
+            ++g_scanTables;
             DWORD64 presentSlot = 0;
             SIZE_T slotGot = 0;
             if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(value + 8 * 8),
                    &presentSlot, sizeof(presentSlot), &slotGot)
                 || slotGot != sizeof(presentSlot) || presentSlot < 0x10000) continue;
+            if (presentSlot >= dxgiBase && presentSlot < dxgiEnd) ++g_scanSlots;
             unsigned char head[8]{};
             SIZE_T headGot = 0;
             if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(presentSlot),
                    head, sizeof(head), &headGot)
                 || headGot != sizeof(head)) continue;
-            if (std::memcmp(head, kPresentHead, sizeof(head)) != 0) continue;
+            if (std::memcmp(head, g_presentHead, sizeof(head)) != 0) continue;
+            ++g_scanMatched;
             DWORD64 refCount = 0;
             SIZE_T refGot = 0;
             ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset + i + 8),
@@ -1094,6 +1332,13 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
    RegisterClassW(&windowClass);
 
    bool resolved = false;
+   // Index 0 of the probe's table is Present; kept so its bytes can be compared
+   // with the target's before the derived address is trusted.
+   void *probePresent = nullptr;
+   // True when Present was read out of the target's own vtable rather than
+   // translated from a probe RVA; the build-stamp gate below only guards the
+   // latter, and the target's proxy dxgi never matches the system file.
+   bool presentFromTargetChain = false;
    HWND window = CreateWindowW(className, L"", WS_OVERLAPPED, 0, 0, 32, 32,
       nullptr, nullptr, instance, nullptr);
    if (window) {
@@ -1121,10 +1366,14 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
       if (SUCCEEDED(created) && swap && context) {
          auto **swapTable = *reinterpret_cast<void ***>(swap.Get());
          auto **contextTable = *reinterpret_cast<void ***>(context.Get());
+         // Slot 8 of the probe's table is the system dxgi Present this machine
+         // runs; the client's forwarding proxy ends up in the same function.
+         set_present_signature(swapTable[8]);
          // Same member order as the runtime probe, taken from the SDK vtbls.
          void *local[5] = {swapTable[8], contextTable[13], contextTable[12],
             contextTable[21], contextTable[20]};
          resolved = true;
+         probePresent = local[0];
          for (int i = 0; i < 5 && resolved; ++i) {
             HMODULE owner = owning_module(local[i]);
             if (!owner) {
@@ -1155,16 +1404,62 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
    // Present is taken from the target, never from the local probe: the probe's
    // swapchain belongs to ReShade when the kit's dxgi shadows System32, and a
    // rebased ReShade offset is not a valid system-dxgi address.
+   // Present's address is already derived above by rebasing the probe's slot 8
+   // onto the target's own dxgi.  That derivation is only trusted when the
+   // target serves the same sixteen bytes - the same module build, same
+   // function - which is exactly the condition the swapchain scan used to
+   // establish.  Discovering it from a swapchain instead needs a swapchain,
+   // and finding the swapchain needs Present, so the derived address has to be
+   // accepted first or neither route ever completes.
    if (resolved) {
-      Handle reader(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-      DWORD64 discoveredSwapchain = 0;
-      const DWORD64 discovered = reader
-         ? discover_remote_present(reader.get(), pid, &discoveredSwapchain) : 0;
-      if (discovered != 0) {
-         out[0] = discovered;
-      } else {
-         resolved = false;
-         log("MANUALMAP present-unresolved\n");
+      bool derivedIsSame = false;
+      if (probePresent != nullptr) {
+         Handle reader(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION,
+            FALSE, pid));
+         std::uint64_t localHead[2]{};
+         std::memcpy(localHead, probePresent, sizeof(localHead));
+         std::uint64_t remoteHead[2]{};
+         SIZE_T headGot = 0;
+         if (reader && ReadProcessMemory(reader.get(),
+                reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(out[0])), remoteHead,
+                sizeof(remoteHead), &headGot) && headGot == sizeof(remoteHead)
+             && remoteHead[0] == localHead[0] && remoteHead[1] == localHead[1]) {
+            derivedIsSame = true;
+            log("MANUALMAP present-derived 0x%llx build-match=1\n",
+               static_cast<unsigned long long>(out[0]));
+         } else {
+            log("MANUALMAP present-derived 0x%llx build-match=0\n",
+               static_cast<unsigned long long>(out[0]));
+         }
+      }
+      if (!derivedIsSame) {
+         Handle reader(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+         DWORD64 vtableSwapchain = 0;
+         DWORD64 fromVtable = 0;
+         const std::uintptr_t remoteDxgi = remote_module_base(pid, L"dxgi.dll");
+         if (reader && remoteDxgi != 0) {
+            const DWORD64 remoteSpan = remote_image_size(reader.get(), remoteDxgi, 0x1000000);
+            fromVtable = discover_present_from_vtable(reader.get(), remoteDxgi, remoteSpan,
+               &vtableSwapchain);
+         }
+         if (fromVtable != 0) {
+            out[0] = fromVtable;
+            presentFromTargetChain = true;
+            g_chainObject = vtableSwapchain;
+            log("MANUALMAP present-from-vtable 0x%llx swapchain=0x%llx\n",
+               static_cast<unsigned long long>(fromVtable),
+               static_cast<unsigned long long>(vtableSwapchain));
+         } else {
+            DWORD64 discoveredSwapchain = 0;
+            const DWORD64 discovered = reader
+               ? discover_remote_present(reader.get(), pid, &discoveredSwapchain) : 0;
+            if (discovered != 0) {
+               out[0] = discovered;
+            } else {
+               resolved = false;
+               log("MANUALMAP present-unresolved\n");
+            }
+         }
       }
    }
    if (resolved) {
@@ -1232,9 +1527,11 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
 
             remoteStamp, remoteSize, localStamp, localSize,
             static_cast<unsigned long long>(static_cast<std::uintptr_t>(out[0]) - remoteDxgi));
-         if (remoteStamp != localStamp) {
+         if (remoteStamp != localStamp && !presentFromTargetChain) {
             resolved = false;
             log("MANUALMAP hook-targets rejected build-mismatch\n");
+         } else if (remoteStamp != localStamp) {
+            log("MANUALMAP build-mismatch ignored, present came from the target chain\n");
          }
       }
    }
@@ -1783,7 +2080,11 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // ── 4. entry RVA from the image we are about to map ──────────────────────
    // Export names are compared against the on-disk export table, so their
    // literals are the most damning strings in the binary: hidden here.
-   const std::string entryStorage = start ? PS_OBF("DxCacheBegin")
+   // The depth image is never asked to do its work on the thread that delivered
+   // it: it is entered once, starts a thread it owns, and returns.  That is the
+   // shape the working reference internal uses, and it is the one that does not
+   // put a borrowed pool worker at risk.
+   const std::string entryStorage = start ? PS_OBF("DxCacheStartThread")
       : PS_OBF("DxCacheEnd");
    const char *entryName = entryStorage.c_str();
    DWORD entryRva = 0;
@@ -1851,6 +2152,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    }
 
    ManualMapArg argument{};
+   argument.structSize = sizeof(ManualMapArg);
    wcsncpy_s(argument.eventName, 128, eventName, 127);
    argument.imageBase   = reinterpret_cast<DWORD64>(remoteBase);
    argument.excDirRva   = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
@@ -1908,6 +2210,35 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.trampolineBase = 0;
    argument.trampolineSize = 0;
    argument.swapchainObject = 0;
+   // Explicit, not just zero-initialised: the stub reads this straight out of the
+   // arg page, and a host built before the field existed left the stub reading
+   // whatever occupied those bytes - which is exactly how the 21:12 run reached
+   // stage 4 with the gate nominally off and died on the vtable write.
+   // The client's chain is owned by the kit's ReShade dxgi proxy, and swapping
+   // a table ReShade already swapped is the one thing that has crashed the
+   // client.  Delivery (map + no touch) stays the default; the sampling route
+   // is opt-in until it is proven against a live ReShade chain.
+   argument.patchSwapchain = 0;
+   // The reference scores depth candidates on every frame boundary.  The sky
+   // cluster is an optimisation, not the policy, so this is on unless an
+   // operator turns it off.
+   argument.sampleOnPresent = 1;
+   {
+      wchar_t sampleText[8]{};
+      const DWORD sampleGot = GetEnvironmentVariableW(L"PRISMSHADE_SAMPLE_ON_PRESENT",
+         sampleText, 8);
+      if (sampleGot > 0 && sampleGot < 8 && sampleText[0] >= L'0' && sampleText[0] <= L'1')
+         argument.sampleOnPresent = static_cast<DWORD>(sampleText[0] - L'0');
+   }
+   {
+      // Runtime switch so one binary can prove the delivery (default, touches
+      // nothing of the client's) and then exercise the hooks without a rebuild.
+      wchar_t patchText[8]{};
+      const DWORD patchGot = GetEnvironmentVariableW(L"PRISMSHADE_PATCH_SWAPCHAIN",
+         patchText, 8);
+      if (patchGot > 0 && patchGot < 8 && patchText[0] >= L'0' && patchText[0] <= L'1')
+         argument.patchSwapchain = static_cast<DWORD>(patchText[0] - L'0');
+   }
 
    // Direct-syscall stub for the runtime.  The guard kills the process on the
    // first ntdll call made from injected code (measured: a VirtualQuery at
@@ -1938,7 +2269,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    {
       wchar_t bodyText[16]{};
       const DWORD bodyGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE", bodyText, 16);
-      if (bodyGot > 0 && bodyGot < 16 && bodyText[0] >= L'1' && bodyText[0] <= L'4')
+      // 9 is the stub's dry run: decode and range-check the patch, write nothing.
+      if (bodyGot > 0 && bodyGot < 16 && bodyText[0] >= L'1' && bodyText[0] <= L'9')
          argument.bodyStage = static_cast<DWORD>(bodyText[0] - L'0');
    }
    argument.ntStub = 0;
@@ -2040,6 +2372,36 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       log("MANUALMAP trampoline=0x%llx size=%lu\n",
          static_cast<unsigned long long>(argument.trampolineBase),
          static_cast<unsigned long>(argument.trampolineSize));
+      // The inline detour writes twelve bytes into Present's own code page.  The
+      // protection is flipped here, by a process that already holds VM rights,
+      // so the injected image never has to call a memory API of its own.
+      // A window around Present, not just its first page: DXGI can move the
+      // live entry to another function in the same image after the first frame,
+      // and the rebind patches that one too.  The window is prepared here so the
+      // injected image never calls a protection API.
+      // Protect only what is actually mapped around Present.  A fixed window ran
+      // off the end of dxgi's image on the live client and failed with
+      // ERROR_INVALID_ADDRESS (487), leaving the patch site read-only.
+      const DWORD64 presentBase = static_cast<DWORD64>(present) & ~static_cast<DWORD64>(0xFFF);
+      DWORD64 protectBase = presentBase;
+      DWORD64 protectSize = 0x1000;
+      MEMORY_BASIC_INFORMATION presentRegion{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(presentBase), &presentRegion,
+             sizeof(presentRegion)) == sizeof(presentRegion)) {
+         const DWORD64 regionBase = reinterpret_cast<DWORD64>(presentRegion.BaseAddress);
+         const DWORD64 regionEnd = regionBase + presentRegion.RegionSize;
+         protectBase = presentBase > regionBase + 0x40000 ? presentBase - 0x40000 : regionBase;
+         protectSize = regionEnd > protectBase ? regionEnd - protectBase : 0x1000;
+         if (protectSize > 0xC0000) protectSize = 0xC0000;
+      }
+      DWORD presentOldProtect = 0;
+      if (VirtualProtectEx(process,
+             reinterpret_cast<void *>(static_cast<std::uintptr_t>(protectBase)),
+             static_cast<SIZE_T>(protectSize), PAGE_EXECUTE_READWRITE, &presentOldProtect))
+         log("MANUALMAP present-page writable old=0x%lx\n",
+            static_cast<unsigned long>(presentOldProtect));
+      else
+         log("MANUALMAP present-page protect-failed error=%lu\n", GetLastError());
    }
    // External probe for the vtable-swap route.  Read-only; the client keeps
    // rendering and nothing of ours is mapped when this runs.
@@ -2067,12 +2429,21 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       DWORD64 swapchainHits[8]{};
       DWORD64 slotHits[8]{};
       DWORD64 refHits[8]{};
-      const std::size_t hitCount = scan_swapchain_candidates(process,
-         static_cast<DWORD64>(dxgiBase), dxgiSpan, argument.hookTargets[0],
+      log("MANUALMAP swapchain-targets present=0x%llx draw=0x%llx dxgi=0x%llx\n",
+         static_cast<unsigned long long>(argument.hookTargets[0]),
+         static_cast<unsigned long long>(argument.hookTargets[1]),
+         static_cast<unsigned long long>(dxgiBase));
+      std::size_t hitCount = scan_swapchain_for_present(process, argument.hookTargets[0],
          swapchainHits, slotHits, refHits, 8);
+      if (hitCount == 0)
+         hitCount = scan_swapchain_candidates(process,
+            static_cast<DWORD64>(dxgiBase), dxgiSpan, argument.hookTargets[0],
+            swapchainHits, slotHits, refHits, 8);
       log("MANUALMAP swapchain-scan hits=%zu dxgi=0x%llx span=%llu\n", hitCount,
          static_cast<unsigned long long>(dxgiBase),
          static_cast<unsigned long long>(dxgiSpan));
+      log("MANUALMAP swapchain-scan detail tables=%zu slots=%zu matched=%zu\n",
+         g_scanTables, g_scanSlots, g_scanMatched);
       for (std::size_t i = 0; i < hitCount; ++i)
          log("MANUALMAP swapchain-candidate[%zu]=0x%llx slot8=0x%llx ref=%llu\n", i,
             static_cast<unsigned long long>(swapchainHits[i]),
@@ -2091,8 +2462,28 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
           && indexText[0] >= L'0' && indexText[0] < L'0' + 8)
          chosen = static_cast<std::size_t>(indexText[0] - L'0');
       argument.swapchainObject = chosen < hitCount ? swapchainHits[chosen] : 0;
-      log("MANUALMAP swapchain-chosen index=%zu object=0x%llx\n", chosen,
-         static_cast<unsigned long long>(argument.swapchainObject));
+      if (argument.swapchainObject == 0 && g_chainObject != 0) {
+         argument.swapchainObject = g_chainObject;
+         log("MANUALMAP swapchain-from-chain object=0x%llx\n",
+            static_cast<unsigned long long>(g_chainObject));
+      }
+      log("MANUALMAP swapchain-chosen index=%zu object=0x%llx reshade=%u\n", chosen,
+         static_cast<unsigned long long>(argument.swapchainObject),
+         remote_module_base(targetPid, L"ReShade64.dll") != 0 ? 1U : 0U);
+      // The scan only sees a table whose Present slot lands in dxgi, and on a
+      // hidden or freshly presented swapchain that table is not always present.
+      // An operator who already knows the object - from an offset dump, or from
+      // a bench target that names it - supplies it here and skips the scan.
+      wchar_t objectText[32]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_SWAPCHAIN_OBJECT", objectText, 32) > 0
+          && objectText[0] != L'\0') {
+         const DWORD64 supplied = static_cast<DWORD64>(_wcstoui64(objectText, nullptr, 16));
+         if (supplied != 0) {
+            argument.swapchainObject = supplied;
+            log("MANUALMAP swapchain-supplied object=0x%llx\n",
+               static_cast<unsigned long long>(supplied));
+         }
+      }
    }
    // Context probe: the immediate context is the other place a depth render
    // target is set, so it is the last useful interception surface.
@@ -2384,21 +2775,133 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       std::memcpy(entryStub + 84, &entryAddress, sizeof(entryAddress));
       std::memcpy(entryStub + 96, &controlAddress, sizeof(controlAddress));
       // The entry runs as a thread-pool callback inside the target.  A pool
-      // callback returns; the pool owns the worker.  Exiting that worker through
-      // NtTerminateThread -- what this stub used to do -- kills a thread the
-      // client's pool still counts on, and the client answers with 0xc0000141 a
-      // few seconds later.  So the stub always returns:
+      // callback must return; the pool owns the worker.  Exiting that worker
+      // through NtTerminateThread -- what this stub used to do -- kills a thread
+      // the client's pool still counts on, and the client answers with 0xc0000141
+      // a few seconds later.  So the stub ends in `xor eax, eax ; ret`.
       //
-      //   xor eax, eax ; ret
+      // The tail is FOUND, never assumed.  It is the one `48 B8` whose eight-byte
+      // immediate is still all zero -- every other `mov rax, imm64` in the blob
+      // is filled in by a memcpy above -- followed by `FF E0`:
       //
-      // Those bytes go at offset 110, where the tail's `mov rax, imm64` and
-      // `jmp rax` live (110..117 and 118..119).  They must not be written at
-      // 121: that is the displacement byte of the trailing `jmp $`, and leaving
-      // it behind turns the tail into a jump into uninitialised memory.
-      entryStub[110] = 0x31;
-      entryStub[111] = 0xC0;
-      entryStub[112] = 0xC3;
-      for (int pad = 113; pad < 120; ++pad) entryStub[pad] = 0x90;
+      //   48 B8 00 00 00 00 00 00 00 00     mov rax, 0
+      //   FF E0                            jmp rax
+      //   EB FE                            jmp $
+      //
+      // Hard-coding this offset is what broke every run until now: the tail grew
+      // a seven-byte stage store, slid from 110 to 125, and the patch at 110
+      // landed inside the `done` store instead.  The worker therefore finished by
+      // executing `mov rax, 0 ; jmp rax` and took the client down with a null
+      // jump -- the 0xc0000005 in every single run, ours, not the client's.
+      std::size_t tailAt = sizeof(entryStub);
+      for (std::size_t index = 10; index + 11 < sizeof(entryStub); ++index) {
+         if (entryStub[index] != 0x48 || entryStub[index + 1] != 0xB8) continue;
+         if (entryStub[index + 10] != 0xFF || entryStub[index + 11] != 0xE0) continue;
+         bool zeroImmediate = true;
+         for (std::size_t byte = 2; byte < 10; ++byte) {
+            if (entryStub[index + byte] != 0) zeroImmediate = false;
+         }
+         if (!zeroImmediate) continue;
+         tailAt = index;
+         break;
+      }
+      if (tailAt >= sizeof(entryStub)) {
+         // Never dispatch a stub whose tail could not be located: the unpatched
+         // tail is a jump to null, and that is a dead client, not a failed map.
+         log("MANUALMAP tail-not-found\n");
+         return bail();
+      }
+      const std::size_t tailRoom = sizeof(entryStub) - tailAt;
+      wchar_t tailMode[16]{};
+      const DWORD tailGot = GetEnvironmentVariableW(L"PRISMSHADE_ENTRY_TAIL", tailMode, 16);
+      const bool returnTail = tailGot > 0 && (tailMode[0] == L'r' || tailMode[0] == L'R');
+      const bool exitTail = tailGot > 0 && (tailMode[0] == L'e' || tailMode[0] == L'E');
+      DWORD64 waitAddress = 0;
+      DWORD64 exitAddress = 0;
+      if (!returnTail) {
+         remote_export_address(targetPid, L"kernel32.dll", "Sleep", &waitAddress);
+         if (exitTail) {
+            remote_export_address(targetPid, L"ntdll.dll", "RtlExitUserThread", &exitAddress);
+         }
+      }
+      if (returnTail) {
+         entryStub[tailAt] = 0x31;      // xor eax, eax
+         entryStub[tailAt + 1] = 0xC0;
+         entryStub[tailAt + 2] = 0x5B;  // pop rbx
+         entryStub[tailAt + 3] = 0xC3;  // ret
+         for (std::size_t pad = tailAt + 4; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
+         log("MANUALMAP tail-return room=%llu\n",
+            static_cast<unsigned long long>(tailRoom));
+      } else if (exitTail && exitAddress != 0 && tailRoom >= 14) {
+         entryStub[tailAt] = 0x48;      // mov rax, imm64
+         entryStub[tailAt + 1] = 0xB8;
+         std::memcpy(entryStub + tailAt + 2, &exitAddress, sizeof(exitAddress));
+         entryStub[tailAt + 10] = 0x31; // xor ecx, ecx
+         entryStub[tailAt + 11] = 0xC9;
+         entryStub[tailAt + 12] = 0xFF; // jmp rax
+         entryStub[tailAt + 13] = 0xE0;
+         for (std::size_t pad = tailAt + 14; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
+         log("MANUALMAP tail-exit rtl=0x%llx\n",
+            static_cast<unsigned long long>(exitAddress));
+      } else if (waitAddress != 0 && tailRoom >= 17) {
+         // The callback is never allowed to return: measured 0x7FFE0386, DEP, in
+         // no module, i.e. the pool did not call it and there is no frame to
+         // return to.  Ending the worker takes the pool down with it.  Parking it
+         // in the kernel costs one idle worker and no CPU, and the hook lives on
+         // the client's own render thread, so nothing here is needed afterwards.
+         entryStub[tailAt] = 0xB9;      // mov ecx, -1  (INFINITE)
+         entryStub[tailAt + 1] = 0xFF;
+         entryStub[tailAt + 2] = 0xFF;
+         entryStub[tailAt + 3] = 0xFF;
+         entryStub[tailAt + 4] = 0xFF;
+         entryStub[tailAt + 5] = 0x48;  // mov rax, imm64
+         entryStub[tailAt + 6] = 0xB8;
+         std::memcpy(entryStub + tailAt + 7, &waitAddress, sizeof(waitAddress));
+         entryStub[tailAt + 15] = 0xFF; // jmp rax
+         entryStub[tailAt + 16] = 0xE0;
+         for (std::size_t pad = tailAt + 17; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
+         log("MANUALMAP tail-wait sleep=0x%llx room=%llu\n",
+            static_cast<unsigned long long>(waitAddress),
+            static_cast<unsigned long long>(tailRoom));
+      } else {
+         entryStub[tailAt] = 0x31;      // xor eax, eax
+         entryStub[tailAt + 1] = 0xC0;
+         entryStub[tailAt + 2] = 0x5B;  // pop rbx
+         entryStub[tailAt + 3] = 0xC3;  // ret
+         for (std::size_t pad = tailAt + 4; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
+         log("MANUALMAP tail-return fallback room=%llu\n",
+            static_cast<unsigned long long>(tailRoom));
+      }
+
+      constexpr std::size_t kEntryOffset = 16;
+      std::uint8_t stubImage[kEntryOffset + sizeof(entryStub)] = {};
+      stubImage[0] = 0x53;  // push rbx
+      stubImage[1] = 0xE9;  // jmp rel32
+      const std::int32_t skip = static_cast<std::int32_t>(kEntryOffset - 6);
+      std::memcpy(stubImage + 2, &skip, sizeof(skip));
+      std::memcpy(stubImage + kEntryOffset, entryStub, sizeof(entryStub));
+      log("MANUALMAP stub-image entry=%llu blob-at=%llu\n",
+         static_cast<unsigned long long>(0), static_cast<unsigned long long>(kEntryOffset));
+      // no-crt: skip the image's CRT entry and call the capture export with the
+      // stub's own registers.  The first `call rax` in the blob is that CRT
+      // call; NOPing it is found by pattern so no offset can drift.  Every run
+      // that executed CRT init died, so the init is worth isolating from the
+      // export, which does nothing at stage 6 but return.
+      if (GetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", nullptr, 0) > 0) {
+         for (std::size_t index = 10; index + 1 < sizeof(entryStub); ++index) {
+            // `mov rax, imm64` is 48 B8 plus eight bytes; the CRT call is the two
+            // bytes right after it.  Requiring the mov keeps an address whose
+            // bytes happen to read FF D0 from matching instead.
+            if (entryStub[index] == 0xFF && entryStub[index + 1] == 0xD0
+               && entryStub[index - 10] == 0x48 && entryStub[index - 9] == 0xB8) {
+               entryStub[index] = 0x90;
+               entryStub[index + 1] = 0x90;
+               log("MANUALMAP no-crt patched offset=%llu\n",
+                  static_cast<unsigned long long>(index));
+               break;
+            }
+         }
+      }
       // The stub gets its own private page rather than a slot inside the mapped
       // view: a thread started on a section-backed page did not run its first
       // instruction at all (started=0, target still alive).
@@ -2434,8 +2937,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
       if (ownStub == nullptr || fakePage == nullptr) {
          log("MANUALMAP tpio-alloc-failed error=%lu\n", GetLastError());
-      } else if (!write_remote(process, ownStub, entryStub, sizeof(entryStub))) {
+      } else if (!write_remote(process, ownStub, stubImage, sizeof(stubImage))) {
          log("MANUALMAP stub-write-failed error=%lu\n", GetLastError());
+      } else if (GetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", nullptr, 0) > 0) {
+         log("MANUALMAP entry-skipped map-only=1\n");
       } else if (dispatch_via_thread_pool(process, targetPid, ownStub,
                     reinterpret_cast<std::uint64_t>(fakePage))) {
          usedRemoteThread = true;
@@ -2461,6 +2966,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       }
       // The thread-pool path reports its own failure above; only a refused
       // CreateRemoteThread has an error worth printing here.
+   }
+
+   // Bisect: the image is in the target and nothing has been called in it.  If a
+   // client survives this, the map is safe and only the entry is fatal; if it
+   // dies here, the mapped image itself is what the client reacts to.
+   if (GetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", nullptr, 0) > 0) {
+      log("MANUALMAP map-only return=1\n");
+      return true;
    }
 
    HijackedThread hijack;
@@ -2595,14 +3108,51 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
     // entry has returned by now and nothing re-reads the headers, so blank the
     // header page: the image reads as anonymous committed memory.  Sections
     // begin on the next page boundary, so no live code or data is touched.
-    if (argument.imageBase != 0) {
+    // keep-headers.txt beside the host turns this off: the blanking is the only
+    // thing the mapper writes into the target after a clean entry, so a run
+    // without it separates a fatal blank from a fatal entry.
+    const bool blankHeaders =
+       GetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", nullptr, 0) == 0;
+    log("MANUALMAP headers blank=%u base=%p\n", blankHeaders ? 1UL : 0UL,
+       reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.imageBase)));
+    if (argument.imageBase != 0 && blankHeaders) {
        void *headerPage = reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.imageBase));
        std::vector<std::uint8_t> blank(0x1000, 0);
-       if (protect_remote(process, headerPage, 0x1000, PAGE_READWRITE))
+       const bool protectedPage =
+          protect_remote(process, headerPage, 0x1000, PAGE_READWRITE);
+       if (protectedPage)
           write_remote(process, headerPage, blank.data(), blank.size());
+       // Logged after the write: the mapper does nothing else to the target
+       // before it returns, so whether this line appears is what tells a fall
+       // from a death caused by the blank itself.
+       log("MANUALMAP headers blanked base=%p ok=%u\n", headerPage,
+          protectedPage ? 1UL : 0UL);
     }
 
-    DWORD finalStage = 0;
+    // The client can die seconds after a clean entry return, and a log that ends
+   // at "complete" cannot say when or at which stage.  Sample both for three
+   // seconds so the next run pins the moment of death.
+   if (payload != nullptr) {
+      DWORD watched = 0xFFFFFFFF;
+      for (int tick = 0; tick < 30; ++tick) {
+         DWORD runtimeNow = 0;
+         if (ReadProcessMemory(process,
+                reinterpret_cast<const std::uint8_t *>(payload) + offsetof(ManualMapArg, stage),
+                &runtimeNow, sizeof(runtimeNow), nullptr) && runtimeNow != watched) {
+            log("MANUALMAP watch t=%dms stage=%lu\n", tick * 100,
+               static_cast<unsigned long>(runtimeNow));
+            watched = runtimeNow;
+         }
+         if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
+            log("MANUALMAP watch client-gone t=%dms stage=%lu\n", tick * 100,
+               static_cast<unsigned long>(watched));
+            break;
+         }
+         Sleep(100);
+      }
+   }
+
+   DWORD finalStage = 0;
    if (payload != nullptr) {
       ReadProcessMemory(process,
          reinterpret_cast<const std::uint8_t *>(payload) + offsetof(ManualMapArg, stage),

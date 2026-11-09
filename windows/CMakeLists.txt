@@ -105,11 +105,11 @@ if(WIN32)
    target_compile_features(prismshade_overlay_window PUBLIC cxx_std_17)
    target_link_libraries(prismshade_overlay_window PUBLIC user32 dwmapi)
    prismshade_windows_warnings(prismshade_overlay_window)
-   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp)
+   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe)
    prismshade_windows_warnings(prismshade-injector)
-   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp)
+   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
    add_executable(ps_map_probe tests/MSMapProbe.cpp "C:/Users/Kai/MappingDLL-main/MappingDLL-main/Manual/mmap.cpp")
@@ -136,6 +136,66 @@ if(WIN32)
    target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe user32 shell32 dwmapi)
    prismshade_windows_warnings(overlay)
    prismshade_windows_harden(overlay)
+   # These three read and write another process: the host needs a handle with
+   # VM rights on the client, the controller drives it, the overlay draws over
+   # it.  Asking in the manifest means they are elevated on every launch instead
+   # of failing later with access-denied.  The launcher that starts them is a
+   # separate Tauri binary and elevates itself before it spawns anything.
+   if(MSVC)
+      foreach(elevated_target prismshade-injector injector overlay)
+         target_link_options(${elevated_target} PRIVATE "/MANIFESTUAC:level='requireAdministrator'")
+      endforeach()
+   endif()
+   # The dxgi.dll proxy: the only delivery route into the client that is not an
+   # injector.  The loader maps it because of its name, and it forwards to the
+   # system dxgi while sampling the depth surface at the sky pass.
+   add_library(PrismShadeDxgiProxy SHARED proxy/MSDxgiProxy.cpp proxy/MSProxyDepth.cpp
+      proxy/MSSkyCluster.cpp proxy/dxgi.def)
+   # A proxy must sit beside the executable it proxies, so the test and the kit
+   # both point at the build tree's own copy.
+   set_target_properties(PrismShadeDxgiProxy PROPERTIES PREFIX "" OUTPUT_NAME "dxgi")
+   target_compile_features(PrismShadeDxgiProxy PRIVATE cxx_std_17)
+   target_link_libraries(PrismShadeDxgiProxy PRIVATE d3d11 dxgi)
+   prismshade_windows_warnings(PrismShadeDxgiProxy)
+   prismshade_windows_harden(PrismShadeDxgiProxy)
+   # The internal producer the merge runs on: manual-mapped into the client,
+   # no thread, no pipe, no code-page patch.  It writes the shared depth handle
+   # into the bridge page the external host already reads.
+   add_library(PrismShadeDepthStub SHARED stub/MSDepthStub.cpp proxy/MSSkyCluster.cpp
+      ../third_party/minhook/src/hde/hde64.c)
+   target_include_directories(PrismShadeDepthStub PRIVATE
+      ../third_party/minhook/src/hde)
+   if(MSVC)
+      # Vendored length decoder: its warnings are not this project's, and the
+      # project builds with warnings as errors.
+      set_source_files_properties(../third_party/minhook/src/hde/hde64.c PROPERTIES
+         COMPILE_OPTIONS "/W0")
+   endif()
+   set_target_properties(PrismShadeDepthStub PROPERTIES PREFIX "")
+   target_compile_features(PrismShadeDepthStub PRIVATE cxx_std_17)
+   target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi)
+   prismshade_windows_warnings(PrismShadeDepthStub)
+   add_executable(prismshade_stub_self_test tests/MSStubSelfTest.cpp)
+   target_compile_features(prismshade_stub_self_test PRIVATE cxx_std_17)
+   target_link_libraries(prismshade_stub_self_test PRIVATE d3d11 dxgi)
+   prismshade_windows_warnings(prismshade_stub_self_test)
+   add_dependencies(prismshade_stub_self_test PrismShadeDepthStub)
+   add_test(NAME prismshade_stub_self
+      COMMAND prismshade_stub_self_test $<TARGET_FILE:PrismShadeDepthStub>)
+   set_tests_properties(prismshade_stub_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+   # Cross-process survival bench: a disposable D3D11 target the mapper owns and
+   # elevates nothing for, so the delivery path is exercised without the game.
+   add_executable(prismshade_depth_target tests/MSDepthTarget.cpp)
+   target_compile_features(prismshade_depth_target PRIVATE cxx_std_17)
+   target_link_libraries(prismshade_depth_target PRIVATE d3d11 dxgi d3dcompiler dbghelp)
+   prismshade_windows_warnings(prismshade_depth_target)
+   add_executable(prismshade_map_bench tests/MSDepthMapTest.cpp loaders/MSManualMap.cpp
+      loaders/MSTpDispatch.cpp loaders/MSNtSyscall.cpp)
+   target_compile_features(prismshade_map_bench PRIVATE cxx_std_17)
+   target_link_libraries(prismshade_map_bench PRIVATE prismshade_windows_transport
+      prismshade_windows_pipe d3d11 dxgi)
+   prismshade_windows_warnings(prismshade_map_bench)
+   add_dependencies(prismshade_map_bench PrismShadeDepthStub prismshade_depth_target)
    add_executable(prismshade-depth-host tests/MSDepthHost.cpp)
    target_include_directories(prismshade-depth-host PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(prismshade-depth-host PRIVATE d3d11 dxgi d3dcompiler)
@@ -172,7 +232,7 @@ if(WIN32)
    # Without this the static CRT heap (_crtheap) is null at manual-map entry and
    # the first operator new crashes before any user code runs.
    # Must apply to every static lib that links into PrismShadeRuntime too.
-   foreach(md_target PrismShadeRuntime prismshade_windows_transport prismshade_windows_pipe prismshade_minhook
+   foreach(md_target PrismShadeRuntime PrismShadeDepthStub prismshade_windows_transport prismshade_windows_pipe prismshade_minhook
                      prismshade_control_pipe prismshade_overlay_window injector prismshade-injector)
       set_target_properties(${md_target} PROPERTIES MSVC_RUNTIME_LIBRARY "MultiThreadedDLL")
    endforeach()
@@ -194,6 +254,7 @@ if(WIN32)
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
    add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
+      proxy/MSProxyDepth.cpp
       addon/MSReShadeWidgets.cpp addon/MSSystemStats.cpp addon/MSReShadeImGuiAbi.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
    target_include_directories(PrismShadeAddon SYSTEM PRIVATE
@@ -272,7 +333,8 @@ if(WIN32)
       set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
-      PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon)
+      PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
+      PrismShadeDxgiProxy)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
       foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
          set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${configuration} "${CMAKE_BINARY_DIR}/artifacts")
@@ -338,6 +400,18 @@ if(BUILD_TESTING)
    target_compile_features(prismshade_overlay_launch_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_overlay_launch_tests)
    add_test(NAME prismshade_overlay_launch COMMAND prismshade_overlay_launch_tests)
+   add_executable(prismshade_proxy_self_test tests/MSProxySelfTest.cpp proxy/MSProxyDepth.cpp)
+   target_compile_features(prismshade_proxy_self_test PRIVATE cxx_std_17)
+   target_link_libraries(prismshade_proxy_self_test PRIVATE d3d11 dxgi)
+   prismshade_windows_warnings(prismshade_proxy_self_test)
+   add_dependencies(prismshade_proxy_self_test PrismShadeDxgiProxy)
+   add_test(NAME prismshade_proxy_self
+      COMMAND prismshade_proxy_self_test $<TARGET_FILE:PrismShadeDxgiProxy>)
+   set_tests_properties(prismshade_proxy_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+   add_executable(prismshade_sky_cluster_tests tests/MSSkyClusterTests.cpp proxy/MSSkyCluster.cpp)
+   target_compile_features(prismshade_sky_cluster_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_sky_cluster_tests)
+   add_test(NAME prismshade_sky_cluster COMMAND prismshade_sky_cluster_tests)
    add_executable(prismshade_capture_policy_tests tests/MSCapturePolicyTests.cpp)
    target_compile_features(prismshade_capture_policy_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_capture_policy_tests)

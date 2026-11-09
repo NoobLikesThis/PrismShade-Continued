@@ -1,0 +1,10 @@
+; The names a client imports are attached here rather than by __declspec,
+; because dxgi.h already declares the public ones and a second declaration with
+; different linkage is a compile error.  Every other export a client might
+; import is forwarded by proxy_forward at load time.
+EXPORTS
+    CreateDXGIFactory=proxy_create_factory
+    CreateDXGIFactory1=proxy_create_factory1
+    CreateDXGIFactory2=proxy_create_factory2
+    DXGIGetDebugInterface1=proxy_get_debug_interface1
+    DXGIDeclareAdapterRemovalSupport=proxy_declare_adapter_removal_support

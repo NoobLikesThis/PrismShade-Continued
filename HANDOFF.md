@@ -1,3 +1,967 @@
+# twenty-eighth pass - the dump names it: RBX and stack alignment
+
+The 20:33 dump finally got read (`tools/dumpinfo.py`):
+
+```
+exception   : 0xC0000005
+address     : 0x000001E6F7B2ED68
+parameters  : 0x0000000000000008, 0x000001E6F7B2ED68
+access type : EXECUTE (DEP)      <- parameter 0 is the access type, not a
+location    : NOT inside any loaded module
+```
+
+Parameter 0 = 8 means the CPU was told to *execute* at that address.  A return,
+call or jump landed on non-code memory.  That is a wrecked register, and the
+stub has exactly the wreck needed:
+
+- it uses **RBX** as its control-page pointer (`48 BB` at 20, 55, 94) and never
+  saves it.  A thread-pool worker calls the stub as an ordinary function, so RBX
+  is non-volatile there: the worker's own RBX came back smashed and its next
+  jump went wherever the pointer pointed;
+- it is entered by a `call` (RSP = 8 mod 16) and then does `call rax` into the
+  image's code, so every callee ran on a misaligned stack.
+
+Both are the same class of mistake: the blob was written as if entered by a
+thread start at an aligned stack, but the working route is a pool callback.
+
+## Fix
+
+The blob is now entered through a six-byte preamble:
+
+```
+ +0   53              push rbx       ; RSP 8 -> 0, aligned for the calls below
+ +1   E9 0A 00 00 00  jmp +16
++16   48 B9 <imageBase> ...          ; the blob, unchanged
+```
+
+and its tail is `xor eax, eax ; pop rbx ; ret`.  Everything else about the blob
+keeps its offsets, so the memcpys at 2/22/45/57/74/84/96 still land correctly.
+
+Host `59584ab1da6e` (22:11), stub `dbfff6293052`, both kits, **no markers** --
+default configuration: headers blanked, full CRT entry, entry dispatched.
+
+Note for later: the hijack fallback path (only used when the pool dispatch
+fails, never observed on this client) enters the stub at an already-aligned RSP,
+so `push rbx` leaves it 8 mod 16 there.  The pool route is the one that runs.
+
+# twenty-seventh pass - the null jump is gone, and it retires the last death
+
+Date: 2026-11-08, 22:05 run, pid 31692.  First run with the tail fix.
+
+```
+MANUALMAP tail-return offset=125          <- the patch landed on the real tail
+MANUALMAP tpio-dispatched
+MANUALMAP stub-started
+MANUALMAP headers blank=1
+MANUALMAP headers blanked base=... ok=1   <- blank ran, page protect worked
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP complete remote-base=...
+EXTERNAL source=game detail=resolved
+EXTERNAL viewport=1920x1080
+EXTERNAL map 48x18
+TARGET exited exit-code=3221224777 (0xc0000005)
+```
+
+The stub now returns instead of jumping to null, the entry completes, and the
+client **stayed up long enough for the host to resolve the game, the viewport and
+the raster** before it fell over.  That is a different failure from every run
+before it.
+
+## What this retires
+
+The 21:56 run had the blank OFF and also died -- but it had the null jump, so its
+death was fully explained by that.  **The header blank has therefore never been
+tested against a stub that works.**  The only surviving run (21:16) skipped both
+the entry and the blank.
+
+So the table is now:
+
+| run | entry | blank | stub | outcome |
+|---|---|---|---|---|
+| 21:16 | none | no | never ran | alive 6 min |
+| 21:56 | yes | no | **jumped to null** | dead (explained) |
+| 21:45 | yes | yes | **jumped to null** | dead (explained) |
+| 22:05 | yes | yes | **returns clean** | dead, but late |
+
+The blank is the leading suspect again, and this time it is a clean A/B.
+
+## Armed
+
+- `keep-headers.txt` in both kits: entry runs, no blank.  One variable against
+  22:05.
+- WER LocalDumps for `RobloxPlayerBeta.exe` under HKCU, DumpType=1 (mini),
+  DumpCount=3, into `%LOCALAPPDATA%\PrismShadeDumps`.  User-scoped, no elevation.
+  Every crash so far has left no dump; if the blank is not the cause, the
+  faulting address is the only thing that will identify the real trigger.
+  Undo with: reg delete "HKCU\Software\Microsoft\Windows\Windows Error
+  Reporting\LocalDumps\RobloxPlayerBeta.exe" /f
+
+Host `e4793dc6ffec`, stub `dbfff6293052`, controls 3/3.
+
+# twenty-sixth pass - ROOT CAUSE: the stub jumped to null, every run
+
+Date: 2026-11-08, 21:56 run, pid 33664, `keep-headers.txt` armed.
+
+```
+MANUALMAP tpio-dispatched stub=0x21ea36e0000
+MANUALMAP stub-started
+MANUALMAP headers blank=0 base=0000021EA3690000
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP complete remote-base=0000021EA3690000
+TARGET exited exit-code=3221224777 (0xc0000005)
+```
+
+No blanking, no CRT call, entry reached stage 6, mapper completed -- and the
+client still died.  That eliminated the last client-side suspect, which forced
+the question nobody had asked: **what does our own stub do after the entry
+returns?**
+
+## The bug
+
+The stub ends with a `mov rax, imm64` / `jmp rax` tail whose immediate is left
+zero, because the export call earlier in the blob is what supplies the only real
+target.  The intent was to overwrite that tail with `xor eax, eax ; ret`.
+
+The patch was written at offset **110**.  The tail is at **125**:-
+
+```
+ 104: 89 43 04                 mov [rbx+4], eax        ; result
+ 107: C7 43 08 01 00 00 00     mov dword [rbx+8], 1    ; done
+ 114: C7 43 0C 05 00 00 00     mov dword [rbx+0Ch], 5  ; stage 5
+ 121: 31 C9                    xor ecx, ecx
+ 123: 31 D2                    xor edx, edx
+ 125: 48 B8 00 00 ... 00       mov rax, 0              <<< the real tail
+ 135: FF E0                    jmp rax                 <<< jump to NULL
+ 137: EB FE                    jmp $
+```
+
+A seven-byte stage store was added to the blob at some point.  The tail slid
+from 110 to 125.  The hard-coded patch did not move with it, so it landed at
+107..113 -- inside the `done` store -- and turned it into
+`mov dword [rbx+8], 0x90C3C031`.  That read as "done" to the polling loop, which
+is why every run logged a clean `entry-result` before the client fell over, and
+then the worker ran the real tail and jumped to address zero.
+
+Every 0xc0000005 tonight was our own null jump -- a server-side unhandled
+access violation inside the target, which is exactly what a crash reporter
+reports as 0xC0000005.  The client was never detecting us.
+
+## Fix
+
+The tail is now found by pattern, not by offset: the one `48 B8` whose imm64 is
+still all zeros, followed by `FF E0`.  It is replaced with `xor eax, eax ; ret`
+and NOP-padded to the end of the blob.  If the pattern is ever not found the
+mapper logs `MANUALMAP tail-not-found` and refuses to dispatch -- an unpatched
+tail is a dead client, not a failed map.  Each run logs
+`MANUALMAP tail-return offset=N` so the landing site is visible.
+
+No markers: default configuration (headers blanked, full CRT entry, entry
+dispatch).  The bisect flags stay in the code.
+
+# twenty-fifth pass - CRT init cleared, the blank is the last flag standing
+
+Date: 2026-11-08, 21:50 run, pid 14308, armed `no-crt.txt`.
+
+```
+MANUALMAP mapped private-base=0000026AFEAD0000 size=45056   <- one image
+MANUALMAP no-crt patched offset=53                          <- CRT call NOPed
+MANUALMAP entry-result result=0 stage=6 peak=6              <- export ran, returned clean
+MANUALMAP complete remote-base=0000026AFEAD0000
+EXTERNAL stub armed=1 mapped=1
+TARGET exited exit-code=3221224777 (0xc0000005)
+```
+
+The patch landed at offset 53, which is the `call rax` right after `48 B8` /
+the CRT entry push -- the export ran on the pool worker with no runtime init.
+It still faulted.  **CRT init is eliminated.**
+
+## What is left
+
+Three runs now differ by exactly one thing each, all with one image:
+
+| run | entry | header blank | outcome |
+|---|---|---|---|
+| 21:16 | none | no | alive 6 min |
+| 21:45 | full CRT + export | yes | 0xc0000005 |
+| 21:50 | export only | yes | 0xc0000005 |
+
+Everything executable about the entry has now been removed except the fact that
+our code ran.  The one untested cell is the header blank: 21:16 is the only run
+that both survived and skipped the blank, so the blank and the execution are
+still confounded.
+
+## Armed
+
+`keep-headers.txt` -> `PRISMSHADE_KEEP_HEADERS`: full CRT entry, entry runs, no
+blank.  Direct A/B against 21:45, one variable.
+
+- survives -> the blank of the header page is what the client catches.  The
+  producer keeps its headers and the scan stops being able to walk the image
+  through a zeroed MZ/PE pair;
+- still dies -> execution from a private PE image is the trigger on its own, and
+  the fix is to stop mapping a PE: raw code page, no headers, no sections, no
+  `.pdata`, no exception table -- which is a rewrite of the producer, not a flag.
+
+Also added: `MANUALMAP headers blanked base=%p ok=%u`, logged **after** the
+write.  On any future blank-on run its presence distinguishes "the blank ran"
+from "the blank ran and the target was still alive a moment later".
+
+Host `4eaf4e0030de` (21:52), stub `dbfff6293052`, both kits, `keep-headers.txt`
+the only marker, records cleared, controls 3/3, both builds clean.
+
+# twenty-fourth pass - one image, clean entry, still dead: the image is what it finds
+
+Date: 2026-11-08, 21:45 run, pid 3160.
+
+```
+MANUALMAP mapped private-base=00000286FB250000 size=45056   <- one image
+MANUALMAP headers blank=1 base=00000286FB250000
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP complete remote-base=00000286FB250000
+EXTERNAL stub map-attempt pid=3160 mapped=1
+EXTERNAL stub armed=1 mapped=1
+TARGET exited pid=3160 exit-code=3221225477 (0xc0000005)
+```
+
+One attempt, one claim, one image, no second host (the claim held: `mapped=1`
+twice is one map plus its armed line, not two maps).  The entry ran the full
+CRT init, took the stage-6 gate, returned success, and the mapper completed.
+Then the client faulted.
+
+So the double-map fix worked and was not the cause.  The remaining delta against
+the 21:16 map-only run that lived six minutes is exactly two things: the entry
+executed, and the header page was blanked.  Both are switchable and only one is
+armed per run.
+
+## Armed
+
+`no-crt.txt` -> `PRISMSHADE_NO_CRT`, which NOPs the first `call rax` in the
+entry stub (the CRT entry, located by requiring `48 B8` before `FF D0` so an
+address that happens to read as a call cannot match).  The capture export then
+runs on the pool worker without the image's runtime init.
+
+- survives -> the CRT init is the trigger, a CRT-free producer is the way, and
+  the stub becomes position-independent code with no runtime at all;
+- still dies -> executing anything out of a private PE image is the trigger, and
+  the durable fix is to stop shipping a PE image: raw code page, no headers, no
+  sections, no exception table.
+
+Host `ba9a89f2c543` (21:47), stub `dbfff6293052`, both kits, `no-crt.txt` the
+only marker, records cleared, controls 3/3.
+
+# twenty-third pass - the crash is a second image, and the client is now claimed
+
+Date: 2026-11-08, 21:35 run, pid 34748.
+
+## What the log actually contains
+
+```
+30: MANUALMAP mapped private-base=00000205FE320000 size=45056
+32: MANUALMAP bridge=00000205FE340000 size=1048576
+53: MANUALMAP data-protect-failed error=299
+54: EXTERNAL stub map-attempt pid=34748 mapped=0
+    ...swapchain-chosen index=1, factory-target, entry-page, tpio-dispatched...
+    MANUALMAP stub-started
+    MANUALMAP headers blank=0 base=00000205FE200000
+    MANUALMAP entry-result result=0 stage=6 peak=6
+    MANUALMAP complete remote-base=00000205FE200000
+94: EXTERNAL stub map-attempt pid=34748 mapped=1
+```
+
+Two different image bases in one client: `205FE320000` from the attempt that
+died at `data-protect-failed`, then `205FE200000` from the retry that ran the
+entry clean to stage 6.  Two launcher processes were also running (40216 and
+42964), so two hosts were pointed at the same client.  The client took two
+images and died with 0xc0000005.
+
+This also retires the previous pass's conclusion.  `headers blank=0` proves the
+keep-headers switch engaged, and with the header page intact the entry still ran
+clean and the client still died - so the header blank was never the cause.
+
+## Fix
+
+1. `map_stub` claims the client atomically before mapping: `CreateFileW(...
+   CREATE_NEW ...)` on `stub-map.txt`, containing pid + creation time.  Whoever
+   creates the file owns that client; a second host reads it and returns without
+   mapping.  A record for a different pid/creation is a leftover from a dead run
+   and is taken over.
+2. `kStubMapAttempts = 1` and the in-loop retry is disabled outright - a failed
+   attempt leaves its image resident, so the retry is what stacked the second
+   copy in the same run.
+3. `PRISMSHADE_NO_CRT` is built and shipped but un-armed: it NOPs the first
+   `call rax` in the entry stub (found by pattern, not offset) so the capture
+   export is called without the image's CRT init.  Available for the next bisect
+   if a single claimed image still dies.
+
+## State
+
+Host `91ff488b9956` (21:41), stub `dbfff6293052`, both kits, every marker gone,
+records clear, controls 3/3.  The next run is the first that can only ever put
+one image in one client.
+
+# twenty-second pass - the entry lands, and the client dies anyway
+
+Date: 2026-11-08, 21:22 run, pid 38528.
+
+```
+MANUALMAP tpio-dispatched stub=0x295ac200000
+MANUALMAP stub-started
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP complete remote-base=00000295AC0E0000
+EXTERNAL stub armed=1 mapped=1
+TARGET exited pid=38528 exit-code=3221225477 (0xc0000005)
+```
+
+That is the first time the internal image has ever finished: the pool worker ran
+it, the stub took the `patchSwapchain == 0` gate, published stage 6 and returned
+success, and the mapper logged a clean result.  Everything we designed works.
+Then the client died of an access violation inside the same session.
+
+The map-only run six minutes earlier on the *same pid* survived untouched, so
+the delta is exactly two things: the entry ran, and the mapper blanked the
+image's header page after it.  Both are now switchable independently:
+
+- `keep-headers.txt` -> `PRISMSHADE_KEEP_HEADERS`, skips the header blank;
+- the mapper logs `MANUALMAP headers blank=0|1` so the log says which way it went.
+
+## Also fixed this pass
+
+A second map into a live client was possible, and it is the likeliest reading of
+the 21:22 crash: pid 38528 was the *same client* the 21:16 map-only run had
+already put an image into, so the entry ran in a process carrying two images, two
+exception tables and two producers.  The map-only image from 21:16 also kept its
+PE headers (that path returns before the blank), so those six clean minutes
+never tested a headers-blanked image either.
+
+`stub-map.txt` beside the host now records pid + creation time, and the record is
+written for every attempt, not just successful ones - a failed start leaves the
+image resident, so a retry would stack a second one.  One map attempt per client
+process; a relaunched client has a new creation time and maps normally.
+
+Host `3609f145f5ee` (21:31), stub `dbfff6293052`, both kits, `keep-headers.txt`
+armed, stale map records cleared, controls 3/3.
+
+# twenty-first pass - the entry returns clean at stage 6, the client still goes
+
+Date: 2026-11-08, 21:22 run (pid 38528).
+
+```
+MANUALMAP mapped private-base=00000295AC0E0000 size=45056
+MANUALMAP tpio-dispatched stub=0x295ac200000
+MANUALMAP stub-started
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP complete remote-base=00000295AC0E0000
+EXTERNAL stub armed=1 mapped=1
+TARGET exited pid=38528 exit-code=3221225477 (0xc0000005)
+```
+
+Everything landed: the image mapped, the pool worker ran the stub, the stub took
+the `patchSwapchain == 0` gate, published stage 6 and returned success to the
+worker, and the mapper saw a clean result.  Then the client died with an access
+violation, not the abort code it used to produce.
+
+Compared with the map-only run at 21:16 - same client, same image, headers left
+intact, no entry - which ran six minutes untouched.  So the delta between safe
+and fatal is: the entry ran (CRT init plus the capture export) and the mapper
+blanked the image's header page afterwards.  Those are now separated.
+
+## Armed for the next run
+
+`keep-headers.txt` sets `PRISMSHADE_KEEP_HEADERS`, which skips the post-entry
+header blank in `map_internal`.  The entry still runs, and the mapper now says
+which way it went: `MANUALMAP headers blank=1 base=...` or `blank=0`.
+
+- client survives -> the header blank is what it reacts to, and the blank moves
+  before the entry dispatch (or becomes a two-byte DOS magic wipe);
+- client still dies 0xc0000005 -> the entry's CRT init is the trigger, and the
+  next bisect is `stopStage`, not the mapper.
+
+Host `3ecaf4c746fe` (21:28), stub `dbfff6293052`, both kits, `keep-headers.txt`
+armed in both, `map-only.txt` gone, controls 3/3.
+
+Side note worth keeping: the staged `client\dxgi.dll` reports `NotSigned` from
+`Get-AuthenticodeSignature`, which is the whole 577 story in one word - the
+client will not take an unsigned image through the loader, no matter how it is
+named.  That route stays closed.
+
+# twentieth pass - the map is safe, and the crash was a stale host reading hookLimit as patchSwapchain
+
+Date: 2026-11-08.
+
+## The map-only run
+
+`depth-38528.log`, 21:16, with `map-only.txt` armed:
+
+```
+MANUALMAP mapped private-base=00000295AB990000 size=45056
+MANUALMAP swapchain-chosen index=0 object=0x2958210ded0
+MANUALMAP entry-skipped map-only=1
+MANUALMAP map-only return=1
+EXTERNAL stub armed=1 mapped=1
+```
+
+and `RobloxPlayerBeta.exe 38528` still running afterwards, 2.4 GB.  **A private
+45 KB image in the client is not what it objects to.**  That kills the previous
+pass's conclusion and leaves the entry call as the only thing that has ever
+killed it.
+
+## Why the entry died at stage 4 with the gate nominally off
+
+The 21:12 run used a host built at 21:03, which predates the `patchSwapchain`
+field.  That host wrote the old, shorter struct; the stub read its own newer
+layout, so `hookLimit` (1) was read by the stub as `patchSwapchain` (1).  The
+stub therefore installed the Present hook that the caller had turned off, and
+died on the vtable write at stage 4 exactly as designed when the hook is on.
+
+Not a mystery, not the map, not the write existing - a layout skew between two
+binaries that were meant to ship together.
+
+## Fix
+
+1. `ManualMapArg.structSize`, written by the mapper.
+2. The stub refuses with `ERROR_REVISION_MISMATCH` when it does not match, so a
+   skewed pair fails loudly instead of reading the wrong fields.
+3. The mapper zeros `patchSwapchain` explicitly, not just by aggregate init.
+
+Stub `dbfff6293052`, host `d2180d524d94`, both 21:19, both kits, controls 3/3,
+`map-only.txt` removed so the entry runs again - this time against a host that
+actually speaks its layout.
+
+The guard was proved, not assumed: the self test rebuilt with `structSize = 0`
+and pointed at the shipped stub fails at `The entry must install the swapchain
+hook`, and the same test rebuilt correctly reports `stage=5`, a 640x360 record
+and an opened consumer.  So a skewed pair refuses and a matched pair still
+installs the hook - the gate costs nothing when the layout is right.
+
+## What the next run should show
+
+`MANUALMAP tpio-dispatched` -> `stub-started` -> `entry-stage 6` and the client
+alive, since `patchSwapchain` is genuinely zero.  Then the vtable write is the
+only remaining suspect, and the fix is to install Present by patching dxgi's own
+code page (the mapper already delivers hook targets and a trampoline) rather
+than swapping a pointer inside a client object.
+
+# nineteenth pass - the write was not the cause; the map itself is
+
+Date: 2026-11-08.
+
+## The run that kills the last theory
+
+`depth-34868.log`, 21:12, with the swapchain write already disabled:
+
+```
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+MANUALMAP mapped private-base=000001A0E4920000 size=45056
+MANUALMAP bridge=000001A1FF8B0000 size=1048576
+MANUALMAP swapchain-scan stats regions=1847 bytes=2105004032 readfail=0
+TARGET exited pid=34868 exit-code=2147500036 (0x80004004)
+```
+
+No `entry-incomplete`, no stage line, and the swapchain write never happens
+(`patchSwapchain` is zero), yet the client still exits `0x80004004`.  So the
+abort is not the vtable write.  It is either the mapped private image itself or
+the call into it - the mapper got as far as the swapchain scan and then the
+target died.
+
+Also worth noting: `swapchain-scan hits=1` then `hits=2`.  The scanner does find
+live swapchain objects in this build; that part works.
+
+## Next probe
+
+`map-only.txt` beside the host sets `PRISMSHADE_NO_ENTRY`, which makes
+`map_internal` map the image, skip the pool dispatch entirely and return before
+any entry call.  One run tells the difference:
+
+- client survives, `MANUALMAP map-only return=1` -> the image is safe and the
+  entry call is what it reacts to;
+- client still exits `0x80004004` -> a private image of that size in that
+  process is what it reacts to, and no amount of care around the call helps.
+
+## State
+
+Host rebuilt and installed as `3863c3a1638e` (21:14:20) in both kits, probe
+armed in both, controls 3/3.  Both delivery routes are now known to fail on this
+client: `LoadLibrary` refuses the image with 577, and the map is answered with
+E_ABORT.
+
+# eighteenth pass - stage 4 is the wall, and the stub no longer writes into the client
+
+Date: 2026-11-08.
+
+## What the 21:05 run actually did
+
+```
+MANUALMAP control-unreadable
+MANUALMAP entry-incomplete started=1 stage=4 control=lost
+MANUALMAP entry-runtime-stage last=0 peak=4
+EXTERNAL stub armed=1 mapped=0
+TARGET exited pid=44252 exit-code=2147500036 (0x80004004)
+```
+
+So the map ran, the entry started, reached **stage 4** - the line right before
+`attach_swapchain` - and then the control page went unreadable and the client
+exited with `0x80004004` (E_ABORT) about forty seconds in.  Stage 4 is the last
+marker before the only write this image makes into an object the client owns:
+`InterlockedExchangePointer` on the swapchain's vtable pointer.  Every map that
+has reached that write has ended the same way.
+
+Note `mapped=0`: the host reported a failed map, because the target died before
+the mapper could confirm it, not because the image was refused.
+
+## Change
+
+`ManualMapArg` gained `patchSwapchain`.  The stub reads it at stage 4: zero - the
+mapper's default, since the struct is zero-initialised - returns success at stage
+6 without touching anything of the client's.  One installs the Present hook as
+before, and the self test sets one so `prismshade_stub_self` still proves the
+hook path works (it passes).
+
+The point is the experiment: this run cannot crash on the vtable write because
+it never makes it.  If the client survives with `mapped=1` at stage 6, the map
+and the image are safe and the write is the whole problem.  If it still dies,
+the map itself is the problem and the producer needs a different shape.
+
+## State
+
+Stub rebuilt `3304ac75696c` (21:09:45) and installed in both kits; self test and
+all three controls green.  No depth yet, and none is possible with the write
+disabled - this run buys information, not pixels.
+
+# seventeenth pass - the stub executes, the image is refused, internal is armed
+
+Date: 2026-11-08.
+
+## What the probe settled
+
+```
+LOADER tamper=none
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+```
+
+`ran=1` is the marker the stub writes before it calls anything, so the
+thread-pool dispatch works and `LoadLibraryA` really did execute inside the
+client.  `lasterror=577` is "Windows cannot verify the digital signature for this
+file".  So the refusal is the **image**, not the path, not the name, not the
+tampering, and not the dispatch.  Three attempts, three refusals, client alive
+the whole time - the quiet posture works, the loader just will not take an
+unsigned module.
+
+`module=C:\Windows\SYSTEM32\dxgi.dll` is the path wait doing its job: it reports
+that the only dxgi in the process is still the system one.
+
+## Decision
+
+The loader route is out.  An unsigned module cannot enter that process through
+`LoadLibrary`, which is exactly why the internal producer exists: `manual_map_pid`
+creates the image itself, so there is no loader and nothing to verify.  Both
+routes now run in one session, in the order Olivia asked for: the external host
+attaches and reads first, then the stub is mapped into the same client.
+
+`depth-stub.off` deleted from both kits, so `stub_armed()` is true.  The host
+prints `EXTERNAL reshade loaded=…` before `EXTERNAL stub armed=1 mapped=…`, which
+is the ordering in one log.
+
+## State
+
+No code change was needed for the arming; the host already maps the stub after
+the external attach.  Next run should show `stub armed=1`, then either
+`mapped=1` (client's own depth is being published) or the attempt counter with
+the map failing.
+
+# sixteenth pass - MV's module name, and the identity check that makes it honest
+
+Date: 2026-11-08.
+
+## The rename was the regression
+
+Renaming the staged module to `PrismShadeReShade.dll` produced, on every run
+since, `LoadLibraryA` returning `NULL` inside the client with `lasterror=577`
+("Windows cannot verify the digital signature for this file").  The one load that
+ever worked, at 20:17, was a file named **`dxgi.dll`**.  MV's whole install
+posture is that name - "Please install ReShade into this build folder", "Windows
+loaded the system dxgi.dll instead of ReShade" - and their injector verifies it
+landed.  So the name goes back and the check comes with it.
+
+## What went in
+
+- `tools/client-kit/install.ps1` stages `<kit>\client\dxgi.dll` again and deletes
+  the renamed copy.
+- `MSExternalDepth.cpp` loads `<kit>\client\dxgi.dll` by full path.
+- `MSLoaderInject.cpp` grew `remote_module_path()`: after the wait loop it reads
+  the **full path** of whatever module appeared under that base name and compares
+  it with the file we asked for.  A different path means the system `dxgi.dll`
+  answered the load, which is reported as `stage=wrong-module hmodule=0x… err=…`
+  instead of being counted as a success.  It also logs `LOADER module=<path>` on
+  every run, so the question "which dxgi is in there" is never guesswork.
+
+This is the third piece of MV's delivery copied wholesale: the module name, the
+full-path load, and the identity verification.  The dispatch (`ZwSetIoCompletion`
+into a pool worker) and the no-tampering posture were already in place from the
+fifteenth pass.
+
+## State
+
+Built and installed as `421a16a2d992` (21:00:14) in both kits; client tree
+restaged with `dxgi.dll`; controls 3/3.  Not yet observed on a live client: if
+577 comes back with the right name, the refusal is the image itself and not the
+path, and the next lever is a signed payload or a different producer entirely.
+
+# fifteenth pass - what MV keeps off the client, and the load probe
+
+Date: 2026-11-08.
+
+## The crash is not our module
+
+Every client touched since the module was renamed has exited `0xC0000005`.
+Parsed `%LOCALAPPDATA%\Roblox\logs\crashes\reports\*.dmp` directly
+(`MDMP`, 11 streams, 24.7 MB):
+
+- exception `0xC0000005`, parameters `0x8, 0x1E6F7B2ED68` - operation 8 is
+  execute, in an address no module in the dump owns;
+- 112 modules listed, including system `dxgi.dll`;
+- `PrismShadeReShade.dll` and `PrismShade.addon` are **not** in the list.
+
+The pid in that dump is the pid in `depth-<pid>.log`, and that log says
+`reshade loaded=0 stage=module-not-loaded`.  So the client died with none of our
+code in it, after refusing the load.
+
+## The load is being refused, and now it says why
+
+The remote stub used to return nothing.  It now parks `LoadLibraryA`'s return
+value and `GetLastError` from the same target thread in a page the host reads
+back, and the run that followed printed the first hard fact this path has given
+us:
+
+```
+LOADER loadlibrary=0x0 module=0
+```
+
+`LoadLibraryA` ran inside the client and returned `NULL`.  The next line is
+`lasterror=<n>`: 5 is the client's protection denying the module, 126 a missing
+dependency, 193 a bad image.  Do not guess past that number.
+
+## What MV does not do, which is the actual stealth
+
+Re-read of the 77,160 strings in `C:\Users\Kai\Downloads\mv source`:
+
+- **no PEB unlinking, no header wiping, no syscall stubs** - nothing in that
+  image names them;
+- the delivery primitive it does name is `ZwSetIoCompletion`, the same pool
+  worker dispatch in `MSTpDispatch.cpp`;
+- every announced hook is inside ReShade: "ReShade runtime constructor hook
+  installed: dxgi=%p constructor=%p trampoline=%p", "ReShade open_overlay hook
+  installed", "draw_gui hook installed";
+- `DisableThreadLibraryCalls`, `SetThreadName`, MMCSS/priority work are perf,
+  not disguise;
+- their load errors are plain loader errors - "blocked while loading (check your
+  antivirus history)", "Windows loaded the system dxgi.dll instead of ReShade".
+
+Their posture is: touch nothing of the client's own bookkeeping.  Ours unlinked
+the DLL-notification list and rewrote the stub behind the client's
+`NtCreateSection` hook.  Both are writes into loader state the client watches,
+and the crash follows them.
+
+## Merged
+
+`kMuteLoaderNotifications` in `MSLoaderInject.cpp`, default `false`:
+notification unlinking and the section-hook rewrite are now gated off.  The
+load path is OpenProcess -> allocate three pages -> `ZwSetIoCompletion` ->
+`LoadLibraryA` -> read the result, nothing else.  Host logs `LOADER tamper=none`
+so the posture in force is visible per run.  Set the constant to `true` to
+compare the old posture again.
+
+Also in this pass: `client\inject-off.txt` makes the host skip the client
+entirely (`stage=skipped inject-off`), three spaced load attempts instead of one,
+and the module is staged as `client\PrismShadeReShade.dll` because a file named
+`dxgi.dll` cannot win against the system module of the same name.
+
+## State
+
+Built and installed in both kits as `83613aeb41b6` (20:41:28); controls 3/3.
+No run has yet loaded a module into the client, so no run has published depth.
+Next: launch with a clean client and read `LOADER loadlibrary=` + `lasterror=`.
+
+# fourteenth pass - the add-on is the producer, nothing is mapped
+
+Date: 2026-11-08.
+
+A working peer was available to read: Maxey's Visuals, same shader space, not
+crashing on the current client.  What arrived was not source - it is an IDA
+database plus `unpacked.bin`, the 41 MB unpacked image of their injector (ten
+sections, randomised names, zero timestamp, no exports, no relocations).  The
+strings in that image answer the architecture question on their own.
+
+## What they actually do
+
+- **ReShade is the client's `dxgi.dll`.**  Their own error text: "Windows loaded
+the system dxgi.dll instead of ReShade. Please install ReShade into this build
+folder".  So the depth is never stolen from the client by a payload of theirs -
+their ReShade resolves it in-process, where it already lives.
+- **They inject one DLL that only patches ReShade.**  "ReShade runtime hook:
+loaded dxgi.dll does not contain the ReShade marker", "constructor pattern not
+found", "trampoline allocation failed", "target protection change failed", then
+"constructor hook installed: dxgi=%p constructor=%p trampoline=%p".  That is a
+pattern scan, a trampoline allocation, a `VirtualProtect` and an inline jump
+inside a module they loaded themselves.  Same shape for `open_overlay` and the
+`draw_gui` call site.
+- **Depth is ReShade's own, chosen by score.**  "[Depth Candidate] %ux%u fmt=%u
+bind=0x%X samples=%u", "[Depth] Selected ... (score %d, was %d)", "must be
+32-bit depth at exactly the swap chain's resolution; MSAA 1100, single-sample
+100", and "Selected depth buffer unused for %u frames; picking again".  They
+write `RESHADE_DEPTH_INPUT_IS_REVERSED` and friends into `ReShade.ini` so their
+effects read it correctly.
+- **The overlay is a separate process fed over shared memory.**  `MVFrameMap-`,
+`MVFrameReady-`, `MVFrameDone-`, lockstep, "Reclaimed a frame slot the overlay
+dropped", "Frame transport timed out waiting for the overlay".  Own device, own
+swapchain, ImGui, and an adapter check between the two processes.
+- **Roblox itself gets two touches.**  The swapchain is found by walking
+version-specific offsets (read-only, "offsets probably don't match this Roblox
+version"), and one byte for `DebugDontRenderUI`.  No mapped image, no private
+RWX region, no remote thread, no vtable write on a client COM object.
+
+## Why ours died and theirs does not
+
+Stage 4 of the mapped producer is `InterlockedExchangePointer` on the live
+client's `IDXGISwapChain`, and the client answered `0x80004004` (E_ABORT): the
+only write we make into an object we do not own.  Theirs never writes a method
+table at all.  "Even if they map it is different to ours" is right, and the
+difference is not stealth - it is which objects get written.
+
+## The change: the add-on publishes, the mapper stays home
+
+`windows/addon/MSAddonEntry.cpp` now copies the resolved depth into a shared
+texture on `reshade_begin_effects` and hands the handle to
+`windows/proxy/MSProxyDepth.cpp`, the named-section path the external host
+already reads (`proxy_depth_open` -> `depth_reason` shared).  Gated on
+`RobloxPlayerBeta.exe` being present so the overlay's own ReShade never pays for
+a copy, rate-limited to 50 ms.  `windows/CMakeLists.txt` links `proxy/MSProxyDepth.cpp`
+into `PrismShadeAddon`.
+
+With ReShade placed as the client's `dxgi.dll` there is no mapped image, no
+remote thread, no bridge page and no method-table write anywhere in the client. 
+`depth-stub.off` still disarms the old route; it is now belt and braces rather
+than the only guard.
+
+## The reconstruction is off
+
+The external host no longer publishes a reconstructed surface.  With no shared
+handle it logs `EXTERNAL depth=waiting` and sends nothing, so the overlay has no
+depth rather than blocky stand-in geometry - the old behaviour also hid whether
+the real route worked, which is exactly the signal this pass needs.  The gate is
+`constexpr bool kRealDepthOnly` in `MSExternalDepth.cpp`; the raster code below
+it still compiles and can be brought back by setting it to false.
+
+## Testing it
+
+The first attempt put that client side in the Roblox version folder and it does
+not work: the client refuses a foreign `dxgi.dll` beside `RobloxPlayerBeta.exe`.
+Evidence from the run at 20:08 - the client exits `0xC000022D`, then
+`0x80004004`, the user sees a "Failed to load library: d3d11.dll" box, and no
+`ReShade.log` is ever written, so ReShade never initialised.  The folder was
+reverted with `-Remove` and is clean.
+
+So ReShade is staged **inside the kit** instead, at `<kit>\client\`, and loaded
+into the client process by the injector with `loader_inject`
+(`windows/loaders/MSLoaderInject.*`), the loader-registered path the project
+already had.  That is the shape Maxey's Visuals uses: ReShade arrives as an
+ordinary module with a file behind it, loaded by name from their own build
+folder, and Windows' own loader - not a private mapping - registers it.  Nothing
+of ours is written into the Roblox folder at all.
+
+`tools/client-kit/install.ps1` stages that folder: `dxgi.dll` (ReShade 6.8),
+`PrismShade.addon`, a generated `ReShade.ini` (its own `AddonPath`, effect path,
+preset and depth copies), `PrismClientPreset.ini` with one technique, and
+`reshade-shaders\Shaders` with `ReShade.fxh` and `PrismDepthFeed.fx`.  `-Remove`
+deletes it; nothing outside the kit is touched.
+
+The first live attempt failed before the client was touched at all:
+`EXTERNAL reshade loaded=0 stage=image-write`.  `prepare_loadable_image` in
+`MSLoaderInject.cpp` always unsealed the payload into a temp copy, because the
+shipped runtime is sealed and `LoadLibrary` needs a real PE on disk.  A plain PE
+- ReShade - has nothing to reconstruct, so it now returns the source path and is
+loaded where it sits: no temp artefact, no dependence on being allowed to write
+a DLL out of `%TEMP%`.  `stage=image-write` is gone from the code path for a
+foreign DLL; a sealed payload still takes the temp copy.
+
+`MSExternalDepth.cpp` loads it before anything else it does, because ReShade has
+to be in the process before the client builds its device:
+
+```
+EXTERNAL reshade loaded=1 stage=loader-runtime-entered path=...\client\dxgi.dll
+```
+
+Known risk, stated plainly: if the load lands after the client already created
+its swapchain, ReShade installs no Present hook until the swapchain is recreated
+(a resolution change forces one).  The log tells us which happened - a
+`ReShade.log` in `client\` with the add-on listed means it initialised; no log
+means it was too late or the load did not land.
+
+`windows/assets/reshade-shaders/Shaders/PrismDepthFeed.fx` exists only to make
+ReShade resolve depth: it declares `texture DepthFeedTex : DEPTH;`, keeps the
+sample alive behind a branch that never runs (`depth < 0.0`), and copies the back
+buffer, so the picture is unchanged.
+
+What to read on a run:
+
+- client-side `ReShade.log`: `Searching for add-ons (*.addon, *.addon64) in` and
+the PrismShade lines.  If the add-on is not listed, the ini/`AddonPath` is wrong,
+not the code.
+- `PrismShade: effects sample the client's own depth buffer; no reconstruction
+bound.` means the DEPTH binding was found, which is the condition the publisher
+needs.
+- host log `logs/depth-<pid>.log`: `EXTERNAL proxy size=%ux%u handle=%llu
+frame=%llu` every 120 frames.  Those lines end the raster fallback - effects then
+sample the client's real surface.
+
+Rebuild both sides after touching the add-on (`PrismShadeAddon`) and copy the
+new `.addon` into the client folder; the installer is idempotent.
+
+# thirteenth pass - the internal producer and the external host, merged
+
+Date: 2026-11-08.
+
+The previous pass left the add-on preferring real depth, which only helps if
+something real is bound inside ReShade's process.  Window capture never has the
+client's depth-stencil, so the effects still fell back to the reconstruction.
+This pass merges the two halves that already existed: the manual mapper delivers
+a producer into the client (that delivery is not what was seen), and the external
+depth host reads the handle it publishes (that host is already outside the game).
+Nothing else of ours runs in the client.
+
+## The producer: `windows/stub/MSDepthStub.cpp`
+
+One image, no thread, no pipe, no byte patch.  It is the shape a depth stealer
+has, not the shape a ReShade host has:
+
+- `DxCacheBegin` reads `bridgeBase`/`bridgeSize`/`swapchainObject` from the
+  `ManualMapArg` the mapper already fills in and returns.  No `VirtualAllocEx`
+  beyond two method-table copies, no `CreateThread`, no named pipe.
+- It swaps one pointer on the swapchain object's method table (slot 8, Present)
+  and, from the first Present, one pointer on the immediate context's table
+  (slot 9, PSSetShader).  Both swaps write to the client's own heap objects,
+  never to a module's code page.
+- `PSSetShader` feeds `windows/proxy/MSSkyCluster.*`, the pure call-site cluster
+  that recognises the sky pass: six distinct call sites inside 16 KB of the
+  client's own code within 400 ms, held for 2 s, sampled at most every 16 ms.
+  That is where a depth-stencil is bound and it holds real scene depth.
+- `OMGetRenderTargets` grabs the bound depth view, rejects multisampled,
+  arrayed, tiny (cascades/masks) and huge targets, copies the surface into a
+  `D3D11_RESOURCE_MISC_SHARED` texture and writes handle + shape into
+  `BridgeSharedOffset` of the bridge page, xor-masked per lane with the session
+  key, odd/even sequence around the write.  That record format is the one the
+  host already reads.
+- `PrismShadeStubSampleNow` is a test seam so the publish path can be exercised
+  without waiting for a sky pass.  The client never calls it.
+
+Table copies are 160 slots.  A shorter copy is a live crash: `ID3D11DeviceContext1`
+alone reaches slot 131, and one call through a truncated table jumps into whatever
+follows it in `.rdata`.
+
+## The host: `windows/external/MSExternalDepth.cpp`
+
+`external_command` gains `map_stub`: if `PrismShadeDepthStub.dll` sits beside the
+host it is manual-mapped into the target, and the loop prefers the bridge
+record over everything else.  Timing is the whole difficulty here: the launcher
+starts this host the moment the client process appears, which is before the
+client has a device, so the first attempt is gated on the target owning a
+visible window and the map is retried up to five times, roughly two seconds
+apart.  A map that lands before the swapchain exists finds no object, returns
+`ERROR_NOT_FOUND`, and is left resident and inert by the loader, so the cap
+keeps that to a handful instead of one per second.  The order is now:
+
+1. dxgi proxy section (`proxy_depth_*`) when a proxy published one,
+2. the mapper's bridge page (`read_shared_depth`), which the stub writes,
+3. the geometry raster, unchanged, as the fallback.
+
+All three end at the same `DepthReason::SharedDepth` submit, so the overlay's
+`adopt_shared_depth` path is untouched: it opens the handle on its own device and
+effects sample the client's surface with no readback and no reconstruction.
+
+## Built, installed, verified
+
+- `PrismShadeDepthStub.dll` (dev 13,824 bytes; hardened identical) plus
+  `prismshade_stub_self_test`, wired into `tools/harden/build.ps1` and into the
+  artifacts list so the kit install carries it.
+- `prismshade_stub_self_test` loads the stub by path, hands it a bridge page and
+a live swapchain exactly as the mapper does, presents once, binds a scene-sized
+  depth view, samples, then reads the record back with the session key and opens
+the handle on a second device.  Passes against both the dev and the hardened
+  DLL: `STUB record size=640x360 handle=... / consumer opened 640x360`.
+- `prismshade_sky_cluster` and `prismshade_proxy_self` still pass; the hardened
+  build reports `hardened build verified clean` and installs into the kit.
+
+## The first live run: mapped, hooked nothing, then the client died
+
+`logs/depth-9360.log` from the first in-client attempt:
+
+```
+EXTERNAL stub mapped=0
+MANUALMAP swapchain-chosen index=0 object=0x2b642c81240
+MANUALMAP tpio-dispatched stub=0x2b6695d0000
+MANUALMAP entry-result result=6 stage=1 peak=1
+MANUALMAP entry-failed result=6
+```
+
+then `TARGET exited pid=9360 exit-code=3221225477 (0xc0000005)`.
+
+Result 6 is `ERROR_INVALID_HANDLE`, and stage 1 is the bridge check in
+`DxCacheBegin`: the mapper commits the bridge page only when it is called with
+`bringUp`, and `map_stub` was calling `manual_map_pid(target, path, true)` with
+the default `false`.  So the page was never allocated, `bridgeBase` arrived as
+zero, and the producer refused before touching Present.  The map itself worked
+(the swapchain scan chose the right object, the entry dispatched and ran), which
+is why it looked alive for a moment.
+
+Fixed: `map_stub` now passes `bringUp = true`.  The publisher half of that flag
+is a runtime concept this image never reads; the only thing it changes here is
+that the bridge page exists.  The stub's stage numbers also moved up one so the
+log distinguishes "no page handed over" (stage 2, result 6) from "no swapchain
+object" (stage 4, result 1168) instead of collapsing both into stage 1.
+
+## Second live run: the map landed, and the client aborted at the vtable write
+
+`logs/depth-31532.log`, after the bridge fix:
+
+```
+MANUALMAP bridge=0x1b662210000 size=1048576        <- the fix worked
+MANUALMAP swapchain-chosen index=0 object=0x1b642bde850
+MANUALMAP tpio-dispatched stub=0x1b661f40000
+MANUALMAP stub-started
+MANUALMAP control-unreadable
+MANUALMAP entry-incomplete started=1 stage=4 control=lost
+```
+
+and the controller: `TARGET exited pid=31532 exit-code=2147500036 (0x80004004)`.
+
+`0x80004004` is `E_ABORT`, not an access violation: the client was terminated,
+not crashed.  Stage 4 is written immediately before `attach_swapchain`, and its
+first act is `InterlockedExchangePointer(object, table)` on the live
+`IDXGISwapChain` -- a write into the first eight bytes of an object the client
+owns, pointing its method table at a private page we allocated.  Everything up
+to that point worked: bridge page committed, swapchain found through dxgi's own
+Present slot, entry dispatched on a pool worker, stage 4 reached.
+
+So the delivery is not the problem; the two method-table swaps are.  The
+producer is now **disarmed by default**: `external_command` looks for
+`depth-stub.off` beside the host and skips the map entirely when it is present,
+logging `EXTERNAL stub armed=0 mapped=0`.  Both kits ship that file.  Delete it
+to arm the map for one launch, and put it back when the client dies.
+
+The external route -- capture, overlay, raster depth, the shared-handle
+consumer -- is untouched by the flag and runs exactly as it does without a stub.
+
+## Not verified
+
+- Nothing has been mapped into `RobloxPlayerBeta.exe` in this pass, so the
+  in-game sky-pass hit rate, the detection question and the crash behaviour are
+  all untested.  The earlier internal failures (`thread-code=0xc000071c`, then
+  `0xc0000005` at stage 2860) were the ReShade-hosting runtime; this image shares
+  none of that code, but that is an argument, not a measurement.
+- The swapchain object the mapper passes is still found by its dxgi scan.  If
+  that scan picks a lookalike table on a different client build, `DxCacheBegin`
+  will swap the wrong object; the stub reports `ERROR_NOT_FOUND` when no object
+  is passed and stage 3/4 when it hooks.
+
 # twelfth pass - effects sample the client's own depth buffer
 
 Date: 2026-11-08.

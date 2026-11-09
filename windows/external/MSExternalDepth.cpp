@@ -3,7 +3,9 @@
 #include "MSDepthRaster.h"
 #include "MSExternalReader.h"
 #include "MSExternalScene.h"
+#include "../proxy/MSProxyDepth.h"
 #include "../transport/MSWindowsPipe.h"
+#include "../loaders/MSLoaderInject.h"
 #include "../loaders/MSManualMap.h"
 
 #include <algorithm>
@@ -13,6 +15,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <thread>
@@ -440,6 +444,152 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
    return true;
 }
 
+// The launcher starts this host the moment the client process appears, which is
+// before the client has created its device -- and a swapchain object is what the
+// map needs.  A window is the external signal that the device exists, so the
+// producer is only delivered once one is on screen.
+struct WindowProbe {
+   DWORD pid = 0;
+   bool ready = false;
+};
+
+BOOL CALLBACK window_probe(HWND window, LPARAM param)
+{
+   auto *probe = reinterpret_cast<WindowProbe *>(param);
+   DWORD owner = 0;
+   GetWindowThreadProcessId(window, &owner);
+   if (owner != probe->pid || !IsWindowVisible(window)) return TRUE;
+   RECT client{};
+   if (!GetClientRect(window, &client)) return TRUE;
+   if (client.right - client.left < 32 || client.bottom - client.top < 32) return TRUE;
+   probe->ready = true;
+   return FALSE;
+}
+
+bool client_window_ready(std::uint32_t pid)
+{
+   WindowProbe probe;
+   probe.pid = pid;
+   EnumWindows(window_probe, reinterpret_cast<LPARAM>(&probe));
+   return probe.ready;
+}
+
+// The merge: the manual mapper delivers the tiny producer, and this host reads
+// the handle it leaves behind.  The stub ships beside this executable, so a kit
+// that has it gets the client's own depth; a kit without it falls back to the
+// raster exactly as before.
+// 0 when the process is gone or unqueryable; the caller treats that as unknown.
+std::uint64_t target_creation(std::uint32_t pid)
+{
+   HANDLE query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+   if (query == nullptr) return 0;
+   FILETIME created{}, exited{}, kernel{}, user{};
+   const bool read = GetProcessTimes(query, &created, &exited, &kernel, &user) != 0;
+   CloseHandle(query);
+   if (!read) return 0;
+   std::uint64_t value = 0;
+   std::memcpy(&value, &created, sizeof(value));
+   return value;
+}
+
+bool map_stub(std::uint32_t target)
+{
+   wchar_t path[MAX_PATH]{};
+   if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return false;
+   std::filesystem::path beside(path);
+   beside = beside.parent_path() / L"PrismShadeDepthStub.dll";
+   std::error_code missing;
+   if (!std::filesystem::is_regular_file(beside, missing)) return false;
+
+   // One image per client, ever, and claimed atomically before the map.  Two
+   // launcher windows are enough to put two images in one client - pid 34748 at
+   // 21:35 took a second map while the first was still resident - and two copies
+   // are two exception tables and two producers in one process.  CREATE_NEW is
+   // the lock: whoever creates the record owns this client.
+   // Shared location, not the kit folder: two hosts started from two copies of
+   // the kit contend for the same file or they both map.  Keyed by pid so the
+   // records of different clients never collide.
+   wchar_t tempPath[MAX_PATH]{};
+   const DWORD tempLength = GetTempPathW(MAX_PATH, tempPath);
+   const std::filesystem::path record = tempLength > 0
+      ? std::filesystem::path(tempPath) / (L"prismshade-stub-" + std::to_wstring(target) + L".map")
+      : beside.parent_path() / L"stub-map.txt";
+   const std::uint64_t creation = target_creation(target);
+   if (creation != 0) {
+      HANDLE claim = CreateFileW(record.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+         CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (claim == INVALID_HANDLE_VALUE) {
+         std::ifstream in(record);
+         unsigned long long recordedPid = 0;
+         unsigned long long recordedCreation = 0;
+         if (in >> recordedPid >> recordedCreation && recordedPid == target
+            && recordedCreation == creation) {
+            std::printf("EXTERNAL stub already-mapped pid=%u creation=%llu\n", target,
+               static_cast<unsigned long long>(creation));
+            std::fflush(stdout);
+            return true;
+         }
+         // A record for some other client is a leftover from a run that ended;
+         // this client has never been mapped, so the claim is taken over.
+         std::error_code ignored;
+         std::filesystem::remove(record, ignored);
+         claim = CreateFileW(record.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+            CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      }
+      if (claim != INVALID_HANDLE_VALUE) {
+         char line[64]{};
+         const int length = std::snprintf(line, sizeof(line), "%llu %llu\n",
+            static_cast<unsigned long long>(target),
+            static_cast<unsigned long long>(creation));
+         DWORD wrote = 0;
+         if (length > 0) WriteFile(claim, line, static_cast<DWORD>(length), &wrote, nullptr);
+         CloseHandle(claim);
+      }
+   }
+   // map-only.txt beside the host maps the image and never calls into it, which
+   // is how a fatal map is told apart from a fatal entry call.
+   if (std::filesystem::exists(beside.parent_path() / L"map-only.txt"))
+      SetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", L"1");
+   // keep-headers.txt leaves the mapped image's PE header page intact, the one
+   // write the mapper still makes after the entry has returned.
+   if (std::filesystem::exists(beside.parent_path() / L"keep-headers.txt"))
+      SetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", L"1");
+   // no-crt.txt skips the image's CRT entry and calls the capture export
+   // directly.  Every run that ran the CRT init died; the one that never called
+   // into the image at all survived six minutes.
+   if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
+      SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
+
+   // bringUp=true is what makes the mapper commit the bridge page; the stub
+   // reads it in DxCacheBegin and refuses with ERROR_INVALID_HANDLE without it.
+   // The publisher half of bringUp is a runtime concept, unused by this image.
+   const bool mapped = manual_map_pid(target, beside, true, 0, true);
+   std::printf("EXTERNAL stub map-attempt pid=%u mapped=%u\n", target, mapped ? 1U : 0U);
+   std::fflush(stdout);
+   return mapped;
+}
+
+// One attempt, no retry.  The retry existed for an image mapped before the
+// swapchain appeared, but a failed attempt leaves its image resident, so a
+// retry stacks a second copy in the same client - two exception tables and two
+// producers, which is what pid 34748 had when it died at 21:35.  A client gets
+// exactly one map attempt, ever; a relaunch is a new process.
+constexpr unsigned kStubMapAttempts = 1;
+
+// The internal producer is the half that takes the client down, so it is armed
+// explicitly: a `depth-stub.off` file beside this host leaves the map out of
+// the session and the external route runs exactly as it does without the stub.
+// Deleting that file arms the map for the next launch.
+bool stub_armed()
+{
+   wchar_t path[MAX_PATH]{};
+   if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return true;
+   std::filesystem::path beside(path);
+   beside = beside.parent_path() / L"depth-stub.off";
+   std::error_code missing;
+   return !std::filesystem::is_regular_file(beside, missing);
+}
+
 }
 
 int external_command(int count, wchar_t **arguments)
@@ -488,6 +638,60 @@ int external_command(int count, wchar_t **arguments)
    }
    std::printf("EXTERNAL server pipe=%ls\n", depth_pipe(target).c_str());
 
+   // A map attempted before the client has a swapchain leaves an inert image
+   // behind with nothing hooked, so it waits for the window and then retries a
+   // bounded number of times instead of deciding on one early look.
+   // ReShade is the depth source, and it is loaded from the kit as an ordinary
+   // loader-registered module.  It has to be in the process before the client
+   // builds its device, which is why this runs before anything else the host
+   // does.  Nothing is written into the client's own folder: a foreign dxgi.dll
+   // there makes the client fail to load d3d11.dll and exit.
+   std::wstring reshadeStage = L"file-missing";
+   bool reshadeLoaded = false;
+   std::filesystem::path reshadePath;
+   {
+      wchar_t module[MAX_PATH]{};
+      const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
+      if (length != 0 && length < MAX_PATH) {
+         reshadePath = std::filesystem::path(module).parent_path() / L"client" / L"dxgi.dll";
+      }
+   }
+   // Every attempt that touches the client has ended with the client gone, so
+   // leave a way to run the overlay without loading anything into it.
+   const auto clientDir = reshadePath.empty() ? std::filesystem::path() : reshadePath.parent_path();
+   const bool injectOff = !clientDir.empty()
+      && std::filesystem::exists(clientDir / "inject-off.txt");
+   if (injectOff) {
+      reshadeStage = L"skipped inject-off";
+      reshadeLoaded = false;
+   } else if (!reshadePath.empty() && std::filesystem::exists(reshadePath)) {
+      // The load has been refused on a freshly started client and accepted on
+      // one that had been up for a while, so give it a few spaced attempts
+      // instead of one shot at the worst possible moment.
+      for (int attempt = 0; attempt < 3 && !reshadeLoaded; ++attempt) {
+         reshadeStage.clear();
+         reshadeLoaded = loader_inject(target, reshadePath, &reshadeStage);
+         // The loader only names a stage when it fails, so an empty tag on
+         // success used to print as "missing" and read like a failure.
+         if (reshadeLoaded) reshadeStage = L"ok";
+         else if (attempt < 2) Sleep(3000);
+      }
+   }
+   std::printf("EXTERNAL reshade loaded=%u stage=%ls path=%ls\n", reshadeLoaded ? 1U : 0U,
+      reshadeStage.c_str(), reshadePath.c_str());
+   std::fflush(stdout);
+
+   const bool stubArmed = stub_armed();
+   bool stubMapped = stubArmed && client_window_ready(target) && map_stub(target);
+   // The retry loop below existed to catch an image mapped before the client's
+   // swapchain appeared.  A claimed client is mapped at most once, so a retry is
+   // a no-op at best and a second image at worst - and a second image is what
+   // pid 34748 died of at 21:35.
+   unsigned stubAttempts = stubArmed ? kStubMapAttempts : 0U;
+   std::printf("EXTERNAL stub armed=%u mapped=%u\n", stubArmed ? 1U : 0U,
+      stubMapped ? 1U : 0U);
+   std::fflush(stdout);
+
    ExternalScene scene;
    std::wstring sceneStage;
    bool liveScene = scene.open(reader, &sceneStage);
@@ -516,6 +720,42 @@ int external_command(int count, wchar_t **arguments)
       // Real depth first: when the client published a shared surface, forward
       // its handle and skip the raster entirely.  The reconstruction is the
       // fallback for a client with no in-process producer, not the plan.
+      // The dxgi proxy route publishes its handle through a named section, not
+      // the injector's bridge page, because a proxy has no injector to write
+      // one.  From this point on the handoff is identical: the overlay opens
+      // the handle on its own device and effects sample the client's surface.
+      if (stubArmed && !stubMapped && stubAttempts < kStubMapAttempts && index % 60 == 0) {
+         ++stubAttempts;
+         stubMapped = client_window_ready(target) && map_stub(target);
+         if (stubMapped || stubAttempts >= kStubMapAttempts) {
+            std::printf("EXTERNAL stub mapped=%u attempts=%u\n", stubMapped ? 1U : 0U,
+               stubAttempts);
+            std::fflush(stdout);
+         }
+      }
+      static bool proxyOpen = false;
+      if (!proxyOpen) proxyOpen = proxy_depth_open(target);
+      ProxyDepthRecord proxied{};
+      if (proxyOpen && proxy_depth_read(proxied)) {
+         DepthHeader header{};
+         header.process = target;
+         header.reason = DepthReason::SharedDepth;
+         header.frame = proxied.frame;
+         header.capturedMilliseconds = proxied.writtenMilliseconds;
+         header.width = proxied.width;
+         header.height = proxied.height;
+         header.samples = 1;
+         header.drawVertices = proxied.handle;
+         std::vector<float> none;
+         server.submit(header, none);
+         if (dumpPoints && index % 120 == 0)
+            std::printf("EXTERNAL proxy size=%ux%u handle=%llu frame=%llu\n", proxied.width,
+               proxied.height, static_cast<unsigned long long>(proxied.handle),
+               static_cast<unsigned long long>(proxied.frame));
+         std::this_thread::sleep_for(std::chrono::milliseconds(4));
+         continue;
+      }
+
       static SharedDepthRecord shared{};
       DepthHeader sharedHeader{};
       if (read_shared_depth(shared, target, sharedHeader)) {
@@ -525,6 +765,23 @@ int external_command(int count, wchar_t **arguments)
             std::printf("EXTERNAL shared size=%ux%u handle=%llu\n", sharedHeader.width,
                sharedHeader.height, static_cast<unsigned long long>(sharedHeader.drawVertices));
          std::this_thread::sleep_for(std::chrono::milliseconds(4));
+         continue;
+      }
+      // Real depth only.  When no shared surface has been published there is
+      // nothing honest to send, and the reconstruction painted invented
+      // geometry over a real frame - which also hid whether the new route was
+      // working at all.  Set this to false to bring the raster back.
+      constexpr bool kRealDepthOnly = true;
+      if (kRealDepthOnly) {
+         if (index % 120 == 0) {
+            std::printf("EXTERNAL depth=waiting source=%s\n", liveScene ? "game" : "no-scene");
+            std::fflush(stdout);
+         }
+         if (!reader.alive()) {
+            std::printf("EXTERNAL target exited at frame=%llu\n", frame);
+            break;
+         }
+         Sleep(33);
          continue;
       }
       const auto frameStart = std::chrono::steady_clock::now();

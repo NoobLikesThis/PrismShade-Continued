@@ -4,6 +4,12 @@
 
 #include "MSMenu.h"
 #include "MSReShadeImGuiAbi.h"
+#include "../proxy/MSProxyDepth.h"
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <d3d11.h>
 
 // What ReShade shows for the add-on on its Add-ons page.
 extern "C" {
@@ -75,6 +81,61 @@ void consider_depth_texture(reshade::api::effect_runtime *runtime,
    if (bound.handle != 0) probe->view = bound;
 }
 
+// Named lookups first: the shipped effect library's depth textures are known by
+// name, and a direct find does not depend on the enumeration callback running
+// for every loaded effect.  Enumeration is the fallback for a renamed effect.
+reshade::api::resource_view named_depth(reshade::api::effect_runtime *runtime)
+{
+   static const char *const effects[] = {"DisplayDepth.fx", "SuperDepth3D.fx", "Depth_Cues.fx"};
+   static const char *const variables[] = {"DepthBuffer", "DEPTH", "Depth"};
+   for (const char *effect : effects) {
+      for (const char *variable : variables) {
+         const auto handle = runtime->find_texture_variable(effect, variable);
+         if (handle.handle == 0) continue;
+         reshade::api::resource_view bound{};
+         runtime->get_texture_binding(handle, &bound, nullptr);
+         if (bound.handle != 0) return bound;
+      }
+   }
+   return {};
+}
+
+// Publishes the client's own depth for the external host.  When ReShade is the
+// client's dxgi.dll, this add-on runs inside the client and the surface it
+// samples is already resolved there, so the whole in-client footprint is a
+// texture copy: no mapped image, no remote thread, no code patch, no
+// method-table write.  Gated to the game process so the overlay's own ReShade
+// never pays for the copy, and rate-limited because the host reads at frame
+// pace and a copy per effect pass would be waste.
+constexpr unsigned long long kPublishIntervalMs = 50;
+
+void publish_real_depth(reshade::api::effect_runtime *runtime, reshade::api::resource_view view)
+{
+   static const bool in_client = GetModuleHandleW(L"RobloxPlayerBeta.exe") != nullptr;
+   if (!in_client || view.handle == 0) return;
+
+   static unsigned long long last = 0;
+   const unsigned long long now = GetTickCount64();
+   if (last != 0 && now - last < kPublishIntervalMs) return;
+
+   reshade::api::device *device = runtime->get_device();
+   if (device == nullptr) return;
+   reshade::api::command_queue *queue = runtime->get_command_queue();
+   if (queue == nullptr) return;
+   const reshade::api::resource surface = device->get_resource_from_view(view);
+   if (surface.handle == 0) return;
+
+   auto *native_device = reinterpret_cast<ID3D11Device *>(device->get_native());
+   auto *native_commands = reinterpret_cast<ID3D11DeviceContext *>(queue->get_native());
+   auto *native_surface = reinterpret_cast<ID3D11Texture2D *>(surface.handle);
+   if (native_device == nullptr || native_commands == nullptr || native_surface == nullptr) return;
+
+   static unsigned long long frame = 0;
+   if (prismshade::windows::proxy_depth_capture(native_device, native_commands, native_surface, ++frame)) {
+      last = now;
+   }
+}
+
 void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::command_list *,
    reshade::api::resource_view, reshade::api::resource_view)
 {
@@ -83,10 +144,16 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
    static bool logged_missing = false;
 
    // Real depth first, always.  Overwriting this is what produced blocky depth:
-   // the effects then sampled a regenerated surface instead of the client's own.
-   RealDepthProbe real;
-   runtime->enumerate_texture_variables(nullptr, consider_depth_texture, &real);
-   if (real.view.handle != 0) {
+   // the effects then sampled a regenerated surface instead of the one ReShade
+   // resolved for them.
+   reshade::api::resource_view real = named_depth(runtime);
+   if (real.handle == 0) {
+      RealDepthProbe enumerated;
+      runtime->enumerate_texture_variables(nullptr, consider_depth_texture, &enumerated);
+      real = enumerated.view;
+   }
+   if (real.handle != 0) {
+      publish_real_depth(runtime, real);
       if (!logged_real) {
          logged_real = true;
          reshade::log::message(reshade::log::level::info,

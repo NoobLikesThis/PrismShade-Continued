@@ -10,6 +10,7 @@
 #include "../external/MSExternalReader.h"
 #include "MSManualMap.h"
 #include "MSLoaderInject.h"
+#include "../transport/MSDepthPacket.h"
 #include "MSOffsetDump.h"
 
 #include <tlhelp32.h>
@@ -105,7 +106,10 @@ int prismshade::windows::manual_command(int count, wchar_t **arguments)
    std::printf("LOAD stage=manual-map action=start pid=%lu\n", target);
    // manual_map_pid opens the target through NtOpenProcess with the minimal
    // injection mask; no CREATE_THREAD, no DUP_HANDLE, no long-lived handle.
-   const bool ok = manual_map_pid(target, path, true);
+   // bringUp commits the bridge page the stub publishes depth through.  Without
+   // it the stub reaches stage 2 and refuses with ERROR_INVALID_HANDLE, which is
+   // exactly what a live run reported as "mapped but no depth".
+   const bool ok = manual_map_pid(target, path, true, 0, true);
    std::printf("LOAD stage=manual-map result=%u\n", ok ? 1U : 0U);
    return ok ? 0 : 1;
 }
@@ -213,6 +217,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
          "  probe <PID> [samples]      read rate and module base, read-only\n"
          "  start|stop <PID> <dll>     controller for the hook path\n"
          "  manual|loader <PID> <dll>  delivery experiments\n"
+         "  watch <PID> [seconds]      stage + published depth of a mapped stub\n"
          "  dump <pid> [outdir]        offsets dump\n", stderr);
       return 2;
    }
@@ -423,6 +428,80 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
 
 
 #ifndef PRISMSHADE_CONTROLLER
+// Live read of what the mapped stub is doing: its progress word and the depth
+// record it publishes into the bridge page.  Read-only, so a client can be
+// watched after `manual` without anything else being attached to it.
+static int watch_command(int count, wchar_t **arguments)
+{
+   if (count < 3) {
+      std::fputs("usage: prismshade-injector.exe watch <x64 PID> [seconds]\n", stderr);
+      return 2;
+   }
+   wchar_t *end = nullptr;
+   const unsigned long long parsed = wcstoull(arguments[2], &end, 10);
+   if (*arguments[2] == L'\0' || *end != L'\0' || parsed == 0 || parsed > MAXDWORD) return 2;
+   const DWORD target = static_cast<DWORD>(parsed);
+   const unsigned seconds = count > 3
+      ? static_cast<unsigned>(wcstoul(arguments[3], nullptr, 10)) : 10U;
+   Handle process(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target));
+   if (!process) {
+      std::fprintf(stderr, "watch: open failed error=%lu\n", GetLastError());
+      return 1;
+   }
+   const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000ULL;
+   DWORD lastStage = 0xFFFFFFFF;
+   std::uint64_t lastSequence = 0;
+   unsigned published = 0;
+   while (GetTickCount64() < deadline) {
+      DWORD exitCode = 0;
+      if (!GetExitCodeProcess(process.get(), &exitCode) || exitCode != STILL_ACTIVE) {
+         std::printf("WATCH exited code=0x%08lx published=%u\n",
+            static_cast<unsigned long>(exitCode), published);
+         return 1;
+      }
+      std::uintptr_t stageAddress = 0;
+      if (manual_map_progress_address(target, &stageAddress) && stageAddress != 0) {
+         DWORD stage = 0;
+         SIZE_T got = 0;
+         if (ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(stageAddress),
+                &stage, sizeof(stage), &got) && got == sizeof(stage) && stage != lastStage) {
+            std::printf("WATCH stage=%lu\n", static_cast<unsigned long>(stage));
+            std::fflush(stdout);
+            lastStage = stage;
+         }
+      }
+      std::uintptr_t bridge = 0;
+      DWORD bridgeBytes = 0;
+      if (manual_map_bridge_address(target, &bridge, &bridgeBytes) && bridge != 0
+          && bridgeBytes > BridgeSharedOffset + sizeof(BridgeSharedDepth)) {
+         std::uint64_t key = 0;
+         BridgeSharedDepth record{};
+         SIZE_T keyGot = 0;
+         SIZE_T recordGot = 0;
+         if (ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(bridge + BridgeKeyOffset),
+                &key, sizeof(key), &keyGot) && keyGot == sizeof(key)
+             && ReadProcessMemory(process.get(),
+                reinterpret_cast<LPCVOID>(bridge + BridgeSharedOffset),
+                &record, sizeof(record), &recordGot) && recordGot == sizeof(record)
+             && record.sequence != 0 && (record.sequence & 1U) == 0
+             && record.sequence != lastSequence) {
+            lastSequence = record.sequence;
+            ++published;
+            std::printf("WATCH depth seq=%llu %ux%u format=%u\n",
+               static_cast<unsigned long long>(record.sequence),
+               bridge_field32(record.width, key, BridgeLaneSharedWidth),
+               bridge_field32(record.height, key, BridgeLaneSharedHeight),
+               bridge_field32(record.format, key, BridgeLaneSharedFormat));
+            std::fflush(stdout);
+         }
+      }
+      Sleep(200);
+   }
+   std::printf("WATCH done published=%u stage=%lu\n", published,
+      static_cast<unsigned long>(lastStage));
+   return 0;
+}
+
 int wmain(int count, wchar_t **arguments)
 {
    // Offsets harvested from a live client: `dump <pid> [outdir]`.  Read-only,
@@ -461,6 +540,8 @@ int wmain(int count, wchar_t **arguments)
       return loader_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"probe") == 0)
       return probe_command(count, arguments);
+   if (count >= 2 && wcscmp(arguments[1], L"watch") == 0)
+      return watch_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"external") == 0)
       return external_command(count, arguments);
    return runtime_command(count, arguments);

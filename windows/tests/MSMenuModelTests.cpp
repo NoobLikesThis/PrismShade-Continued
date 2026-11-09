@@ -650,11 +650,12 @@ static void test_depth_source()
    require(depth_notice(DepthSource::validated).find("available") != std::string::npos,
       "future validated depth has a status");
    using prismshade::windows::overlay_depth_status;
-   require(overlay_depth_status(true, false, true) == DepthSource::candidate, "streamed depth reaches the capture path");
-   require(overlay_depth_status(false, true, false) == DepthSource::preview, "preview has synthetic depth");
-   require(overlay_depth_status(false, false, true) == DepthSource::candidate, "fresh hook depth is only a candidate");
-   require(overlay_depth_status(false, false, false) == DepthSource::none, "stale depth is unavailable");
-   require(overlay_depth_status(true, false, false) == DepthSource::none, "stale capture depth is unavailable");
+   require(overlay_depth_status(true, false, true, false) == DepthSource::candidate, "streamed depth reaches the capture path");
+   require(overlay_depth_status(false, true, false, false) == DepthSource::preview, "preview has synthetic depth");
+   require(overlay_depth_status(false, false, true, false) == DepthSource::candidate, "fresh hook depth is only a candidate");
+   require(overlay_depth_status(false, false, true, true) == DepthSource::validated, "a checked scene-depth grid is validated");
+   require(overlay_depth_status(false, false, false, false) == DepthSource::none, "stale depth is unavailable");
+   require(overlay_depth_status(true, false, false, false) == DepthSource::none, "stale capture depth is unavailable");
 }
 
 static void write_file(const std::filesystem::path &path, const char *text)

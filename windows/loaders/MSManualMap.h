@@ -40,9 +40,12 @@ struct ManualMapArg {
    DWORD64 trampolineBase; // RWX page within rel32 range of hookTargets[0] (0 = none)
    DWORD   trampolineSize; // bytes committed at trampolineBase
    DWORD64 swapchainObject; // live IDXGISwapChain found externally (0 = none)
+   DWORD   patchSwapchain; // 1 = install the Present hook; 0 = map only, touch nothing
    DWORD   hookLimit;      // how many of the five sites to hook (0 = none)
    DWORD   stopStage;      // bring-up bisect: capture_start returns after this step (0 = run it all)
    DWORD   bodyStage;      // detour bisect: 1 = stamp+original, 2 = +COM, 3 = +readback, 4 = full
+   DWORD   structSize;     // sizeof(ManualMapArg) from the mapper; 0 = host built before this field
+   DWORD   sampleOnPresent; // 1 = score depth candidates every Present, not only at the sky pass
 };
 
 // Exported from PrismShadeRuntime.dll
