@@ -921,9 +921,15 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
       gContext->CopyResource(gShared, depth);
    }
    if (gStage != nullptr) *gStage = 85;
+   // The frame number has to advance on every publish, not only on Present.  The
+   // entry-patch route installs no Present detour, so gFrame stayed 0 for the whole
+   // 18:15 session: real depth went out on the pipe (connected=1, 346 submits,
+   // handle 1073757250) and the overlay dropped every packet because
+   // header.frame was never greater than the last one it took.
+   const std::uint64_t publishedFrame =
+      gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
    publish_record(gHandle, source.Width, source.Height,
-      static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT),
-      gFrame.load(std::memory_order_relaxed));
+      static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT), publishedFrame);
    gSelectedMissed = 0;
    copyBusy.clear(std::memory_order_release);
    return true;

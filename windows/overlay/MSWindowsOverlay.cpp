@@ -760,6 +760,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                liveTarget = other;
             }
          }
+         // The window the session was started on can stop being reported by
+         // process_window during a fullscreen or device transition while the pid is
+         // untouched.  Keep using it if Windows still says it belongs to this client:
+         // the 18:15 run lost its window at 5.2 s, went to bounds 0,0,0,0, and never
+         // came back even though the client lived another 50 s.
+         if (liveTarget == nullptr && targetWindow != nullptr && IsWindow(targetWindow)) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(targetWindow, &owner);
+            if (owner == targetPid) {
+               liveTarget = targetWindow;
+               std::fprintf(log, "TARGET kept last window pid=%lu window=%p\n", targetPid,
+                  static_cast<void *>(liveTarget));
+               std::fflush(log);
+            }
+         }
+         if (liveTarget == nullptr) {
+            static ULONGLONG noWindowLoggedAt = 0;
+            const ULONGLONG nowTick = GetTickCount64();
+            if (nowTick - noWindowLoggedAt > 2000) {
+               noWindowLoggedAt = nowTick;
+               std::fprintf(log, "TARGET no-window pid=%lu capture-idle\n", targetPid);
+               std::fflush(log);
+            }
+         }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
