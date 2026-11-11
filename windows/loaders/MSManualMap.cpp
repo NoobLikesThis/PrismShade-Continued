@@ -3489,9 +3489,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    if (mappedNow) apply_section_protections(process, remoteBytes, ntv);
 
    // Hyperion's YARA pass walks executable allocations of 0xA000 bytes or more.  The
-   // image is allocated read-write; only the code section is made executable, so what
-   // matters is the executable region, not SizeOfImage.  Measure it after the section
-   // protections land so a run can say whether this image sits inside that window.
+   // image is allocated read-write and only the code section is made executable, so
+   // what matters is the executable region, not SizeOfImage.  Measured after the
+   // section protections land, so a run can say whether this image sits in that window.
    {
       MEMORY_BASIC_INFORMATION info{};
       DWORD64 execBytes = 0;
@@ -3508,12 +3508,12 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          }
          offset += info.RegionSize;
       }
-      log("MANUALMAP exec-region bytes=%llu widest=%llu floor=40960 %s
-",
+      log("MANUALMAP exec-region bytes=%llu widest=%llu floor=40960 %s\x0a",
          static_cast<unsigned long long>(execBytes),
          static_cast<unsigned long long>(widest),
          widest < 40960 ? "under" : "OVER");
    }
+
 
    // -- 8. start the entry ------------------------------------------------
    // A borrowed target thread kills this target: guarded runs died within
