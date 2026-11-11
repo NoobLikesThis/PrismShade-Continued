@@ -1010,9 +1010,19 @@ int external_command(int count, wchar_t **arguments)
       if (sharedState > 0) {
          std::vector<float> none;
          server.submit(sharedHeader, none);
-         if (dumpPoints && index % 120 == 0)
-            std::printf("EXTERNAL shared size=%ux%u handle=%llu\n", sharedHeader.width,
-               sharedHeader.height, static_cast<unsigned long long>(sharedHeader.drawVertices));
+         // Unconditional: this is the line that proves real depth is flowing, and
+         // it used to be hidden behind the point dump.  The 16:16 run took this
+         // branch 3481 times, wrote nothing about it, and the only visible number
+         // (coverage 0.0%) described a raster this path never touches - which read
+         // as "nothing works" when the client's own surface was on the wire.
+         if (index % 120 == 0) {
+            std::printf("EXTERNAL shared %ux%u handle=%llu frame=%llu sent=%llu connected=%u reads=%lu\n",
+               sharedHeader.width, sharedHeader.height,
+               static_cast<unsigned long long>(sharedHeader.drawVertices),
+               static_cast<unsigned long long>(sharedHeader.frame),
+               server.sent(), server.connected() ? 1U : 0U, sharedReads);
+            std::fflush(stdout);
+         }
          std::this_thread::sleep_for(std::chrono::milliseconds(4));
          continue;
       }
