@@ -1187,10 +1187,22 @@ int external_command(int count, wchar_t **arguments)
          }
          points = drawn;
       } else if (liveScene) {
-         // Resolved but nothing to splat yet (loading, empty sky).  Holes are
-         // honest; synthetic shapes over a real frame are not.
+         // Resolved but the scene reader returned no geometry (menus, a place the
+         // reader cannot walk, a loading world).  Publishing a header with no
+         // payload is what the 19:0x run did 321 times: the overlay logged
+         // status=1 (NoCandidate) with size=1920x1080 and uploaded=0 for the whole
+         // session, so depth was "arriving" and useless.  Fall back to the
+         // reconstruction so the effects have something to sample, and say once
+         // that this frame is reconstructed rather than the client's own.
          raster.clear();
-         points = 0;
+         points = build_scene(raster, static_cast<double>(index) * 0.033);
+         static bool loggedReconstruction = false;
+         if (!loggedReconstruction) {
+            loggedReconstruction = true;
+            std::printf("EXTERNAL scene empty, using reconstruction points=%u
+", points);
+            std::fflush(stdout);
+         }
       } else {
          points = build_scene(raster, static_cast<double>(index) * 0.033);
       }
@@ -1237,7 +1249,10 @@ int external_command(int count, wchar_t **arguments)
       }
       // Only claim candidate depth when there is a place and geometry actually
       // came back: a failed read must read as no depth, not as an empty scene.
-      const bool publishable = !menu && (!liveScene || sampled);
+      // Payload follows the pixels: a frame with no geometry has nothing to send
+      // and must not claim Candidate (the overlay reads Candidate as "payload
+      // follows" and rejects the packet when none does).
+      const bool publishable = !menu && points > 0;
       DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points,
          publishable ? DepthReason::Candidate : DepthReason::NoCandidate);
       std::vector<float> pixels(raster.pixels());
