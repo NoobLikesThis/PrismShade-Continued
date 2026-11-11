@@ -18,6 +18,14 @@ static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 // which is the double load.
 static SUPERVISOR: AtomicBool = AtomicBool::new(false);
 
+// Which log the running host writes, and whether this spawn asked for the
+// in-process route.  Both are needed after the host exits: a patched session that
+// loses the client has to leave the next launch on the safe path by itself, because
+// the operator should not have to remember that a flag file is the thing that
+// crashes it.
+static LAST_LOG: Mutex<Option<PathBuf>> = Mutex::new(None);
+static PATCH_ARMED: AtomicBool = AtomicBool::new(false);
+
 // Keeps a depth host running for as long as the session needs one.  The host
 // exits by itself when the game closes, so the supervisor waits for the next
 // client rather than dying with the first session.
@@ -69,8 +77,56 @@ fn child_running() -> bool {
    let alive = matches!(guard.as_mut().map(|child| child.try_wait()), Some(Ok(None)));
    if !alive {
       guard.take();
+      disarm_after_loss();
    }
    alive
+}
+
+// A patched session that loses the client takes the opt-in with it.  The route maps
+// the stub into the game and the game has died inside the first second of every run
+// that reached the entry patch, so the marker cannot be left standing: the next
+// launch would crash again without anybody asking for it.  Reads the host's own log
+// rather than guessing from the exit code, and leaves the evidence beside it.
+fn disarm_after_loss() {
+   if !PATCH_ARMED.swap(false, Ordering::SeqCst) {
+      return;
+   }
+   let log = match LAST_LOG.lock() {
+      Ok(mut guard) => guard.take(),
+      Err(poisoned) => poisoned.into_inner().take(),
+   };
+   let Some(log) = log else { return };
+   let text = std::fs::read_to_string(&log).unwrap_or_default();
+   // A session that published frames is a live route, not a loss; only a client
+   // that vanished before a single frame is the crash this removes the marker for.
+   if text.contains("frames=0") || text.contains("client-gone") {
+      let kit = match log.parent().and_then(|logs| logs.parent()) {
+         Some(kit) => kit.to_path_buf(),
+         None => return,
+      };
+      let marker = kit.join("client").join("prismshade-real-depth.flag");
+      let _ = std::fs::remove_file(&marker);
+      let _ = std::fs::remove_file(kit.join("client").join("prismshade-client-patch.flag"));
+      let why = text
+         .lines()
+         .rev()
+         .find(|line| line.contains("client-gone") || line.contains("result frames="))
+         .unwrap_or("client lost before the first frame");
+      let _ = std::fs::write(
+         kit.join("logs").join("real-depth-disarmed.txt"),
+         format!(
+            "the in-process route lost the client, so the opt-in was removed
+{}
+run enable-real-depth.cmd to try it again
+",
+            why.trim()
+         ),
+      );
+      record(
+         &kit,
+         "real depth is off: the client died on the in-process route, marker removed",
+      );
+   }
 }
 
 fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
@@ -107,11 +163,17 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // variable, so the real-buffer route needs a switch a double-click can set.
    let opt_in_file = kit_dir.join("client").join("prismshade-real-depth.flag");
    let client_flag = kit_dir.join("client").join("prismshade-client-patch.flag");
-   if std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some() || opt_in_file.exists() {
-      let _ = std::fs::write(&client_flag, b"1
-");
+   let wants_patch = std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some()
+      || opt_in_file.exists();
+   if wants_patch {
+      let _ = std::fs::write(&client_flag, b"1");
    } else {
       let _ = std::fs::remove_file(&client_flag);
+   }
+
+   PATCH_ARMED.store(wants_patch, Ordering::SeqCst);
+   if let Ok(mut guard) = LAST_LOG.lock() {
+      *guard = Some(logs.join(format!("depth-{pid}.log")));
    }
 
    let mut command = Command::new(&executable);
