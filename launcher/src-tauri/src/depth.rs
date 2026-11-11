@@ -89,7 +89,8 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // session started from the GUI therefore took the old route and reported no
    // depth while the very same host patched fine when the test script wrote this
    // file.  kit_dir is the host's current_dir below, so the flag lands where the
-   // host looks for it.
+   // host looks for it.  This one stays unconditional: it only changes which route
+   // the host takes against an already-unpatched client.
    let _ = std::fs::write(kit_dir.join("prismshade-om-patch.flag"), b"1\n");
    // Real client depth, not the reconstructed stand-in.  The host only maps the
    // stub when this file exists, so a session started from the GUI used to fall
