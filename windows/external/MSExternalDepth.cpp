@@ -1199,8 +1199,7 @@ int external_command(int count, wchar_t **arguments)
          static bool loggedReconstruction = false;
          if (!loggedReconstruction) {
             loggedReconstruction = true;
-            std::printf("EXTERNAL scene empty, using reconstruction points=%u
-", points);
+            std::printf("EXTERNAL scene empty, using reconstruction points=%u\x0a", points);
             std::fflush(stdout);
          }
       } else {
