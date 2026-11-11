@@ -103,8 +103,11 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // when the operator asks for the real-buffer route, and a stale one from an older
    // launch is removed so it cannot resurrect the patch silently.
    let _ = std::fs::create_dir_all(kit_dir.join("client"));
+   // The GUI is how this is normally started and it cannot pass an environment
+   // variable, so the real-buffer route needs a switch a double-click can set.
+   let opt_in_file = kit_dir.join("client").join("prismshade-real-depth.flag");
    let client_flag = kit_dir.join("client").join("prismshade-client-patch.flag");
-   if std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some() {
+   if std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some() || opt_in_file.exists() {
       let _ = std::fs::write(&client_flag, b"1
 ");
    } else {
