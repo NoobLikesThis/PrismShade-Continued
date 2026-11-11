@@ -178,6 +178,15 @@ if(WIN32)
       # and is a structural tell on its own (the YARA set in the current
       # Hyperion build carries mod_has_* / m-* rules aimed at exactly this).
       target_link_options(PrismShadeDepthStub PRIVATE "/MANIFEST:NO")
+
+# Hyperion's YARA pass only inspects executable allocations of 0xA000 bytes or
+# more (learned from the reversals.space post).  This image was 0xD000 purely
+# from per-section page rounding - the sections themselves total 0x7EE4 - so the
+# read-only ones are merged into .text and the image drops under the floor.
+if (MSVC)
+   target_link_options(PrismShadeDepthStub PRIVATE /MERGE:.rdata=.text /MERGE:.pdata=.text /MERGE:.data=.text /SECTION:.text,RWE /OPT:REF /OPT:ICF)
+endif()
+
    endif()
    target_compile_features(PrismShadeDepthStub PRIVATE cxx_std_17)
    target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi)
