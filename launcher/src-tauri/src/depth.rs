@@ -96,8 +96,19 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // back to the raster; the operator wants the game's own buffer and accepts
    // that the client's guard may end the process while that route is being
    // worked on.  Written every spawn so it cannot be lost between sessions.
+   // In-process patching is opt-in from here on.  Every session that mapped the stub
+   // into the client ended with Roblox gone - 9 s, 12 s, 28 s, 59 s across runs - and a
+   // client that stops existing is worse than synthetic depth.  The flag is written only
+   // when the operator asks for the real-buffer route, and a stale one from an older
+   // launch is removed so it cannot resurrect the patch silently.
    let _ = std::fs::create_dir_all(kit_dir.join("client"));
-   let _ = std::fs::write(kit_dir.join("client").join("prismshade-client-patch.flag"), b"1\n");
+   let client_flag = kit_dir.join("client").join("prismshade-client-patch.flag");
+   if std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some() {
+      let _ = std::fs::write(&client_flag, b"1
+");
+   } else {
+      let _ = std::fs::remove_file(&client_flag);
+   }
 
    let mut command = Command::new(&executable);
    command

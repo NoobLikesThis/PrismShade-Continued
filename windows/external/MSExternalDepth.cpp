@@ -1030,7 +1030,11 @@ int external_command(int count, wchar_t **arguments)
       // nothing honest to send, and the reconstruction painted invented
       // geometry over a real frame - which also hid whether the new route was
       // working at all.  Set this to false to bring the raster back.
-      constexpr bool kRealDepthOnly = true;
+      // Real depth only when the client is actually carrying a producer.  With the
+      // in-process patch opt-in, an unpatched client publishes no shared surface at
+      // all, and refusing the raster then means no depth ever - so the fallback
+      // follows what is really there instead of a constant.
+      const bool kRealDepthOnly = stubMapped;
       if (kRealDepthOnly) {
          if (index % 120 == 0) {
             std::printf("EXTERNAL depth=waiting source=%s\n", liveScene ? "game" : "no-scene");
