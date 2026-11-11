@@ -1015,6 +1015,34 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
 void apply_section_protections(HANDLE process, std::uint8_t *base, const IMAGE_NT_HEADERS64 &nt)
 {
    const auto *section = IMAGE_FIRST_SECTION(&nt);
+
+   // Hyperion's YARA pass walks executable allocations of 0xA000 bytes or more.  The
+   // image is allocated read-write and only the code section is made executable, so
+   // what matters is nothing like SizeOfImage - it is the size of the executable
+   // region.  Measure it here so a run can say whether the image is inside the
+   // scanner's window instead of a guess from the PE header.
+   {
+      MEMORY_BASIC_INFORMATION info{};
+      DWORD64 execBytes = 0;
+      DWORD64 widest = 0;
+      DWORD64 offset = 0;
+      while (offset < imageSize) {
+         auto *cursor = static_cast<std::uint8_t *>(remoteBase) + offset;
+         if (VirtualQueryEx(process, cursor, &info, sizeof(info)) != sizeof(info)) break;
+         const DWORD exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY;
+         if ((info.Protect & exec) != 0) {
+            execBytes += info.RegionSize;
+            if (info.RegionSize > widest) widest = info.RegionSize;
+         }
+         offset += info.RegionSize;
+      }
+      log("MANUALMAP exec-region bytes=%llu widest=%llu floor=40960 %s
+",
+         static_cast<unsigned long long>(execBytes),
+         static_cast<unsigned long long>(widest),
+         widest < 40960 ? "under" : "OVER");
+   }
    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++section) {
       const DWORD vsize = section->Misc.VirtualSize ? section->Misc.VirtualSize : section->SizeOfRawData;
       if (!vsize) continue;

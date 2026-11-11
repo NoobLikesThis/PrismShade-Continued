@@ -185,7 +185,7 @@ if(WIN32)
 # from per-section page rounding - the sections themselves total 0x7EE4 - so the
 # read-only ones are merged into .text and the image drops under the floor.
 if (MSVC)
-   target_link_options(PrismShadeDepthStub PRIVATE /MERGE:.rdata=.text /MERGE:.pdata=.text /MERGE:.data=.text /SECTION:.text,RWE /OPT:REF /OPT:ICF)
+   target_link_options(PrismShadeDepthStub PRIVATE /MERGE:.rdata=.text /MERGE:.pdata=.text /OPT:REF /OPT:ICF)
 endif()
 
    endif()
