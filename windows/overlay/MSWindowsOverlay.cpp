@@ -735,6 +735,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // dies and process_window answers null for ever.  Adopt the new client
          // instead of collapsing to bounds 0,0,0,0 and staying black.
          if (liveTarget == nullptr) {
+            // Same client, new window: a mode switch or device reset rebuilds it,
+            // and the rebuilt window can be missed by both the visible-window rule
+            // and the image name.  The pid is still the best evidence, so try it
+            // before assuming the process is gone.  The 16:16 run answered null
+            // here for the whole session and left the panel at 0,0,0,0.
+            liveTarget = window_for_pid_any(targetPid);
+            if (liveTarget != nullptr) {
+               std::fprintf(log, "TARGET rewound pid=%lu window=%p\n", targetPid,
+                  static_cast<void *>(liveTarget));
+               std::fflush(log);
+               targetWindow = liveTarget;
+            }
+         }
+         if (liveTarget == nullptr) {
             DWORD adopted = 0;
             const HWND other = any_client_window(&adopted);
             if (other != nullptr && adopted != 0) {

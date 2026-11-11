@@ -929,6 +929,12 @@ int external_command(int count, wchar_t **arguments)
 
    unsigned long long frame = 0;
    unsigned points = 0;
+   // Attempts versus successes for the client's own published surface.  The
+   // 16:16 run read samples=109 with coverage 0.0% and no shared frame, and from
+   // the log alone there was no way to tell "the stub never published" from
+   // "this host never looked".
+   unsigned long sharedReads = 0;
+   unsigned long sharedOk = 0;
    std::int64_t reportedPlace = -1;
    double frameMsSum = 0.0;
    unsigned frameMsCount = 0;
@@ -995,6 +1001,8 @@ int external_command(int count, wchar_t **arguments)
       // and a host that faults here dies silently with the pipe closing - exactly
       // the 07:16 symptom.  A caught fault names itself instead.
       const int sharedState = read_shared_depth_guarded(target, &shared, &sharedHeader);
+      ++sharedReads;
+      if (sharedState > 0) ++sharedOk;
       if (sharedState < 0) {
          std::printf("EXTERNAL fault=read_shared_depth\n");
          std::fflush(stdout);
@@ -1233,9 +1241,10 @@ int external_command(int count, wchar_t **arguments)
          std::chrono::steady_clock::now() - frameStart).count();
       ++frameMsCount;
       if (index % 30 == 0) {
-         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u place=%lld cpu-ms=%.2f read-ms=%.2f splat-ms=%.2f parts=%u anchored=%u hits=%u range=%llu begin=%llx\n",
+         std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u shared=%lu/%lu place=%lld cpu-ms=%.2f read-ms=%.2f splat-ms=%.2f parts=%u anchored=%u hits=%u range=%llu begin=%llx\n",
             frame, liveScene ? "game" : "test", points, server.sent(),
             server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U,
+            sharedOk, sharedReads,
             static_cast<long long>(reportedPlace),
             static_cast<double>(frameMsSum) / static_cast<double>(frameMsCount == 0 ? 1 : frameMsCount),
             sampleMs, splatMs, scene.last_parts(), scene.last_anchored(), scene.last_hits(),

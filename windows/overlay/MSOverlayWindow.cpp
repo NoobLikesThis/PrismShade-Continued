@@ -46,6 +46,28 @@ HWND process_window(DWORD pid)
    return search.selected;
 }
 
+HWND window_for_pid_any(DWORD pid)
+{
+   struct Search { DWORD pid; unsigned long long area; HWND window; } search{pid, 0, nullptr};
+   EnumWindows([](HWND window, LPARAM data) -> BOOL {
+      auto *search = reinterpret_cast<Search *>(data);
+      DWORD owner = 0;
+      GetWindowThreadProcessId(window, &owner);
+      if (owner != search->pid || GetWindow(window, GW_OWNER) != nullptr) return TRUE;
+      if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return TRUE;
+      RECT client{};
+      if (!GetClientRect(window, &client)) return TRUE;
+      if (client.right - client.left < 32 || client.bottom - client.top < 32) return TRUE;
+      const auto area = static_cast<std::uint64_t>(client.right) * static_cast<std::uint64_t>(client.bottom);
+      if (area > search->area) {
+         search->area = area;
+         search->window = window;
+      }
+      return TRUE;
+   }, reinterpret_cast<LPARAM>(&search));
+   return search.window;
+}
+
 HWND any_client_window(DWORD *pidOut)
 {
    struct Search { DWORD pid; unsigned long long area; HWND window; } search{0, 0, nullptr};

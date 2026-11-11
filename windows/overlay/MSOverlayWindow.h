@@ -15,6 +15,12 @@ HWND process_window(DWORD pid);
 // panel used to sit at 0,0,0,0 for the rest of the session instead of following
 // the new process.
 HWND any_client_window(DWORD *pidOut);
+// The largest window owned by this pid, whether or not it is on screen and
+// without any name rule.  A client that is still the same process can rebuild
+// its window on a mode switch, and the rebuilt one is then not found by either
+// process_window (not visible yet) or any_client_window (image renamed).  The
+// pid is the strongest available evidence and is what this uses.
+HWND window_for_pid_any(DWORD pid);
 bool target_client_bounds(HWND target, RECT &bounds);
 // The window's visible frame, which is what window capture delivers: DWM's
 // extended frame bounds, or the window rectangle where DWM does not answer.
