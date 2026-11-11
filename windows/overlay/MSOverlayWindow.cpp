@@ -1,5 +1,8 @@
 #include "MSOverlayWindow.h"
 
+#include <filesystem>
+#include <string>
+
 #include <dwmapi.h>
 
 namespace prismshade::windows {
@@ -41,6 +44,54 @@ HWND process_window(DWORD pid)
    WindowSearch search{pid};
    EnumWindows(find_window, reinterpret_cast<LPARAM>(&search));
    return search.selected;
+}
+
+HWND any_client_window(DWORD *pidOut)
+{
+   struct Search { DWORD pid; unsigned long long area; HWND window; } search{0, 0, nullptr};
+   EnumWindows([](HWND window, LPARAM data) -> BOOL {
+      auto *search = reinterpret_cast<Search *>(data);
+      if (!IsWindowVisible(window) || GetWindow(window, GW_OWNER) != nullptr) return TRUE;
+      if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return TRUE;
+      DWORD owner = 0;
+      GetWindowThreadProcessId(window, &owner);
+      if (owner == 0 || owner == GetCurrentProcessId()) return TRUE;
+      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, owner);
+      if (process == nullptr) return TRUE;
+      wchar_t path[512]{};
+      DWORD size = static_cast<DWORD>(std::size(path));
+      const BOOL named = QueryFullProcessImageNameW(process, 0, path, &size);
+      CloseHandle(process);
+      if (!named) return TRUE;
+      std::wstring image(path);
+      const auto slash = image.find_last_of(L"\\/");
+      const std::wstring folder = slash != std::wstring::npos ? image.substr(0, slash) : std::wstring();
+      if (slash != std::wstring::npos) image.erase(0, slash + 1);
+      // Named or renamed client.  Matching only "RobloxPlayerBeta.exe" missed the
+      // install in Downloads\WEAO-LIVE-..., which is why the retarget never fired
+      // and the panel sat at bounds 0,0,0,0 while the game was still running.  The
+      // controller already accepts a renamed image by the library beside it; this
+      // applies the same rule.
+      bool isClient = _wcsicmp(image.c_str(), L"RobloxPlayerBeta.exe") == 0;
+      if (!isClient && !folder.empty()) {
+         std::error_code ec;
+         isClient = std::filesystem::exists(
+            std::filesystem::path(folder) / L"RobloxPlayerBeta.dll", ec);
+      }
+      if (!isClient) return TRUE;
+      RECT client{};
+      if (!GetClientRect(window, &client) || client.right <= 0 || client.bottom <= 0) return TRUE;
+      const auto area = static_cast<unsigned long long>(client.right)
+         * static_cast<unsigned long long>(client.bottom);
+      if (area > search->area) {
+         search->area = area;
+         search->window = window;
+         search->pid = owner;
+      }
+      return TRUE;
+   }, reinterpret_cast<LPARAM>(&search));
+   if (pidOut != nullptr) *pidOut = search.pid;
+   return search.window;
 }
 
 bool target_client_bounds(HWND target, RECT &bounds)

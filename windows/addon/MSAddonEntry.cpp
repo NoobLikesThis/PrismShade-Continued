@@ -111,7 +111,13 @@ constexpr unsigned long long kPublishIntervalMs = 50;
 
 void publish_real_depth(reshade::api::effect_runtime *runtime, reshade::api::resource_view view)
 {
-   static const bool in_client = GetModuleHandleW(L"RobloxPlayerBeta.exe") != nullptr;
+   // The client's own library is the reliable marker: the exe name varies with
+   // bootstrappers and renames, the library is always beside and inside it.
+   // eurotrucks2.exe is deliberately NOT a marker - that name belongs to the
+   // overlay, not to the game, so matching it here would let the add-on publish
+   // from the wrong process.
+   static const bool in_client = GetModuleHandleW(L"RobloxPlayerBeta.exe") != nullptr
+      || GetModuleHandleW(L"RobloxPlayerBeta.dll") != nullptr;
    if (!in_client || view.handle == 0) return;
 
    static unsigned long long last = 0;

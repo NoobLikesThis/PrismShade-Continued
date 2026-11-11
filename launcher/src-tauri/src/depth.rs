@@ -12,21 +12,36 @@ const POLL: Duration = Duration::from_millis(500);
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
+// One supervisor, ever.  Every Start used to stop the old thread and spawn a
+// new one, and the new thread could look at a host that had not been reaped
+// yet, spawn its own, and leave the first one orphaned in the same client -
+// which is the double load.
+static SUPERVISOR: AtomicBool = AtomicBool::new(false);
 
 // Keeps a depth host running for as long as the session needs one.  The host
 // exits by itself when the game closes, so the supervisor waits for the next
 // client rather than dying with the first session.
 pub fn start(kit_dir: PathBuf) {
-   stop();
+   if SUPERVISOR.swap(true, Ordering::SeqCst) {
+      return;
+   }
    STOPPING.store(false, Ordering::SeqCst);
-   let _ = std::thread::Builder::new()
+   let spawned = std::thread::Builder::new()
       .name("prismshade-depth".into())
       .spawn(move || supervise(&kit_dir));
+   if spawned.is_err() {
+      SUPERVISOR.store(false, Ordering::SeqCst);
+   }
 }
 
 pub fn stop() {
    STOPPING.store(true, Ordering::SeqCst);
    stop_child();
+}
+
+// Called by the supervisor as it leaves, so a later Start can begin again.
+fn release() {
+   SUPERVISOR.store(false, Ordering::SeqCst);
 }
 
 fn supervise(kit_dir: &Path) {
@@ -42,6 +57,7 @@ fn supervise(kit_dir: &Path) {
       std::thread::sleep(POLL);
    }
    stop_child();
+   release();
 }
 
 // A finished host is reaped here so the next client gets a fresh one.
@@ -68,12 +84,38 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let file = std::fs::File::create(logs.join(format!("depth-{pid}.log")))
       .map_err(|error| format!("could not write the depth log: {error}"))?;
 
+   // The entry-patch route is chosen by a flag file the host reads from its own
+   // working directory, and the interactive launcher had no way to write one.  A
+   // session started from the GUI therefore took the old route and reported no
+   // depth while the very same host patched fine when the test script wrote this
+   // file.  kit_dir is the host's current_dir below, so the flag lands where the
+   // host looks for it.
+   let _ = std::fs::write(kit_dir.join("prismshade-om-patch.flag"), b"1\n");
+   // Real client depth, not the reconstructed stand-in.  The host only maps the
+   // stub when this file exists, so a session started from the GUI used to fall
+   // back to the raster; the operator wants the game's own buffer and accepts
+   // that the client's guard may end the process while that route is being
+   // worked on.  Written every spawn so it cannot be lost between sessions.
+   let _ = std::fs::create_dir_all(kit_dir.join("client"));
+   let _ = std::fs::write(kit_dir.join("client").join("prismshade-client-patch.flag"), b"1\n");
+
    let mut command = Command::new(&executable);
    command
       .current_dir(kit_dir)
       .arg("external")
       .arg(pid.to_string())
       .arg("0")
+      // Body stage 23 is the capture route: the depth view arrives on the
+      // client's own OMSetRenderTargets, the shared surface is created and its
+      // handle published, and nothing is asked of the immediate context.  The
+      // swapchain clone is installed from this process, so the client's table
+      // write and the Present entry both come from outside it.
+      // 24, not 23: stage 23 is the capture-proof seam - it creates the shared
+      // surface and publishes its handle but deliberately skips the blit, so the
+      // overlay opens a surface that was never filled and shows nothing.  24 runs
+      // the same copy the internal build does and publishes real depth.
+      .env("PRISMSHADE_BODY_STAGE", "24")
+      .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));
@@ -84,7 +126,21 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       command.creation_flags(CREATE_NO_WINDOW);
    }
 
-   let child = command.spawn().map_err(|error| format!("could not start {HOST}: {error}"))?;
+   let child = command.spawn().map_err(|error| {
+      // 740 is ERROR_ELEVATION_REQUIRED: the host asks for administrator and this
+      // process does not have it.  It is a different failure from "the exe is
+      // missing" and the launcher now carries the same manifest, so if it ever
+      // shows up the build is wrong and the message says which one it is.
+      let hint = if error.raw_os_error() == Some(740) {
+         " (the depth host needs administrator; the launcher must run elevated)"
+      } else {
+         ""
+      };
+      let message = format!("could not start {HOST}: {error}{hint}");
+      record(kit_dir, &message);
+      std::eprintln!("{message}");
+      message
+   })?;
    let mut guard = CHILD.lock().map_err(|_| "the depth host lock is poisoned".to_string())?;
    *guard = Some(child);
    Ok(())

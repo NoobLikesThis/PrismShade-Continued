@@ -676,6 +676,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
+         // ReShade cannot live in the client (unsigned image, error 577), so it
+         // runs here, in the overlay's own process, and hooks this window's
+         // swapchain.  The add-on binds the depth the renderer publishes through
+         // PrismShadeOverlayDepthView, which is exported for exactly this.
+         static bool reshadeLoadTried = false;
+         if (!reshadeLoadTried) {
+            reshadeLoadTried = true;
+            wchar_t exePath[MAX_PATH]{};
+            const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+            if (exeLength > 0 && exeLength < MAX_PATH) {
+               std::filesystem::path beside(exePath);
+               beside.replace_filename(L"prismshade-reshade.dll");
+               if (std::filesystem::exists(beside)) {
+                  const HMODULE reshade = LoadLibraryW(beside.c_str());
+                  std::fprintf(log, "RESHADE overlay-process load=%u path=%ls err=%lu\n",
+                     reshade != nullptr ? 1U : 0U, beside.c_str(),
+                     reshade != nullptr ? 0UL : GetLastError());
+               } else {
+                  std::fputs("RESHADE overlay-process: prismshade-reshade.dll is not beside overlay.exe\n", log);
+               }
+               std::fflush(log);
+            }
+         }
          if (!renderer->initialize(window, adapter) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
@@ -707,7 +730,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
       if (windowCapture) {
-         const HWND liveTarget = process_window(targetPid);
+         HWND liveTarget = process_window(targetPid);
+         // Joining a place starts a fresh client process on this build, so the tracked pid
+         // dies and process_window answers null for ever.  Adopt the new client
+         // instead of collapsing to bounds 0,0,0,0 and staying black.
+         if (liveTarget == nullptr) {
+            DWORD adopted = 0;
+            const HWND other = any_client_window(&adopted);
+            if (other != nullptr && adopted != 0) {
+               std::fprintf(log, "TARGET retarget old=%lu new=%lu window=%p\n",
+                  targetPid, adopted, static_cast<void *>(other));
+               std::fflush(log);
+               targetPid = adopted;
+               targetWindow = other;
+               liveTarget = other;
+            }
+         }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);

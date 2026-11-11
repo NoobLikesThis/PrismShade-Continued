@@ -12,3 +12,7 @@ tools/build/
 
 # Dumper output: per client build, regenerate with tools/build/dumper
 windows/generated/
+logs/
+depth-dump.bmp
+depth-dump.png
+soak-final.log

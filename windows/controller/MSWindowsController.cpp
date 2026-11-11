@@ -35,6 +35,12 @@ static std::mutex controlLock;
 // (ADR 0038). --hook-capture keeps the loader path for a client that accepts
 // it; fixtures always use the loader, since the controls exercise it.
 static bool hookCapture = false;
+// Every adopted client joins this job.  The job is created with
+// KILL_ON_JOB_CLOSE, so the moment this controller process ends - Quit, the
+// console closing, a crash, a taskkill - Windows closes the handle and the
+// client goes with it.  Closing PrismShade used to leave an untethered client
+// running with a flipped context table and no owner.
+static Handle killJob;
 static NOTIFYICONDATAW tray{};
 static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -121,6 +127,9 @@ struct Session {
    bool started = false;
    bool manualDelivery = false;
    DWORD failure = 0;
+   // Set when the client keeps its process handle but loses every window.  The
+   // half-dead state that used to need a manual taskkill starts here.
+   ULONGLONG windowlessSince = 0;
 };
 
 struct RendererProcess {
@@ -154,12 +163,24 @@ static void collect_renderers()
 static bool identify(Session &session, DWORD pid)
 {
    session.pid = pid;
-   session.target.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+   // PROCESS_SET_QUOTA is what AssignProcessToJobObject needs; PROCESS_TERMINATE
+   // is what the job needs to end an adopted client.
+   session.target.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+      | PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid));
    if (!session.target) { session.failure = GetLastError(); return false; }
    if (!same_account(session.target.get())) { session.failure = ERROR_ACCESS_DENIED; return false; }
    FILETIME created{}, exited{}, kernel{}, user{};
    if (!GetProcessTimes(session.target.get(), &created, &exited, &kernel, &user)) { session.failure = GetLastError(); return false; }
    std::memcpy(&session.creation, &created, sizeof(session.creation));
+   // A client that is already inside a job Windows will not nest keeps running
+   // and is reported once, rather than silently pretending the adoption worked.
+   if (killJob) {
+      if (AssignProcessToJobObject(killJob.get(), session.target.get()))
+         std::printf("TARGET kill-on-exit pid=%lu\n", pid);
+      else
+         std::fprintf(stderr, "STATUS Failed: kill-on-exit adoption target=%lu code=%lu\n",
+            pid, GetLastError());
+   }
    return true;
 }
 
@@ -298,7 +319,48 @@ static void finish(Session &session)
          std::fprintf(stderr, "ERROR capture stop failed target=%lu; see loader output\n", session.pid);
    }
    session.started = false;
+   // The job object only fires when this process's handle table closes, and the
+   // controller deliberately keeps running between sessions - so a hung client
+   // outlived it.  Ask first, kill only if asking fails: a hard TerminateProcess
+   // leaves the client's single-instance state pointing at a window that no
+   // longer exists, and the NEXT launch then dies at SingleInstanceGuard with
+   // 0x80070578 Invalid window handle.  WM_CLOSE lets it clear that record.
+   if (session.target && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0) {
+      if (HWND window = process_window(session.pid)) {
+         PostMessageW(window, WM_CLOSE, 0, 0);
+         std::printf("TARGET close-request pid=%lu window=%p\n", session.pid,
+            static_cast<void *>(window));
+         WaitForSingleObject(session.target.get(), 10000);
+      }
+      if (WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0) {
+         const BOOL killed = TerminateProcess(session.target.get(), static_cast<UINT>(-2));
+         std::printf("TARGET force-quit pid=%lu ok=%u code=%lu\n", session.pid,
+            killed ? 1U : 0U, killed ? 0UL : GetLastError());
+         if (killed) WaitForSingleObject(session.target.get(), 3000);
+      }
+   }
+}
 
+// A client that answers a null message within 300 ms is alive.  Its top-level
+// window can be missing for a moment while Roblox rebuilds the swapchain, and
+// treating that gap as death is what terminated pid 65560 on 06:32.
+static bool process_responding(DWORD pid)
+{
+   struct Probe { DWORD pid; bool found; } probe{pid, false};
+   EnumWindows([](HWND window, LPARAM data) -> BOOL {
+      auto probe = reinterpret_cast<Probe *>(data);
+      DWORD owner = 0;
+      GetWindowThreadProcessId(window, &owner);
+      if (owner != probe->pid) return TRUE;
+      DWORD_PTR result = 0;
+      if (SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300,
+             &result) != 0) {
+         probe->found = true;
+         return FALSE;
+      }
+      return TRUE;
+   }, reinterpret_cast<LPARAM>(&probe));
+   return probe.found;
 }
 
 static void close_registered(ProcessIdentity renderer)
@@ -395,6 +457,18 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
    DWORD lastForeground = 0;
    std::uint64_t focusSequence = 0;
    ControlStage selection = ControlStage::Waiting;
+   // Created before the first client is adopted, and never closed on purpose:
+   // its closure is the signal that takes the client down with this process.
+   if (!killJob) {
+      killJob.reset(CreateJobObjectW(nullptr, nullptr));
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if (!killJob || !SetInformationJobObject(killJob.get(),
+             JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+         std::fprintf(stderr, "STATUS Failed: kill-on-exit job code=%lu\n", GetLastError());
+         killJob.reset();
+      } else std::puts("STATUS kill-on-exit armed: closing PrismShade ends the client");
+   }
    const bool windowCapture = fixture == 0 && !hookCapture;
    std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
       : windowCapture ? "MODE Window capture: the Roblox window is captured from outside; nothing is loaded into Roblox."
@@ -434,6 +508,27 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
             iterator = sessions.erase(iterator);
             if (sessions.empty()) std::puts("STATUS Waiting for Roblox");
          } else {
+            // A client that still holds a live process handle but has had no
+            // window for a long time is the state this kit used to leave behind.
+            // Twenty seconds was the old bar and it fired on a working client:
+            // Roblox drops its top-level window for a moment while it rebuilds
+            // the swapchain, the watchdog read that as gone, and pid 65560 was
+            // terminated by this very line - the "crash" in the 06:32 log.
+            // Two minutes, and only when the process also stops answering: a
+            // client that is still pumping messages is alive and none of this
+            // process's business.
+            const HWND liveWindow = process_window(session.pid);
+            if (liveWindow != nullptr) {
+               session.windowlessSince = 0;
+            } else if (session.windowlessSince == 0) {
+               session.windowlessSince = GetTickCount64();
+            } else if (GetTickCount64() - session.windowlessSince > 120000
+                       && !process_responding(session.pid)) {
+               session.windowlessSince = 0;
+               const BOOL killed = TerminateProcess(session.target.get(), static_cast<UINT>(-2));
+               std::printf("TARGET watchdog-quit pid=%lu windowless=120s unresponsive=1 ok=%u code=%lu\n",
+                  session.pid, killed ? 1U : 0U, killed ? 0UL : GetLastError());
+            }
             ++iterator;
          }
       }

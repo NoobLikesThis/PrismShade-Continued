@@ -53,6 +53,18 @@ constexpr std::size_t BridgePayloadOffset = 4096;
 // reader can tell "the detour never ran" from "it ran and something later
 // failed" even after the target is gone.
 constexpr std::size_t BridgeMarkerOffset = 0x3F8;
+// Where the runtime publishes the address of its Present entry so the host can
+// write the dispatch table itself, from outside the process.  Nothing in the
+// client's memory is allocated or protected to make that happen.
+constexpr std::size_t BridgeDetourOffset = 0x300;
+
+// Capture request: {contextObject, hookEntry, armed}.  The runtime resolves the
+// immediate context once, publishes it here with the entry that captures a bound
+// depth view, and arms the flag.  The host clones that object's method table and
+// writes slot 33 from outside, so the client's own table is never written by the
+// image.  The view then arrives as an argument to OMSetRenderTargets instead of
+// being asked of the context, which is the call that ended every sampler hand.
+constexpr std::size_t BridgeCaptureOffset = 0x330;
 
 
 // Per-session key slot.  The injector writes a fresh 64-bit key here when it
@@ -73,6 +85,37 @@ struct BridgeSharedDepth {
    std::uint32_t reserved;
 };
 constexpr std::size_t BridgeSharedOffset = 0x380;
+
+// Trampoline handoff.  The runtime resolves the entry, reads its prologue and
+// publishes what it decoded; the host copies the bytes, rebases the RIP-relative
+// operands, writes the image into the page it allocated, promotes it and flips
+// the entry.  No page of the client's is written by injected code and nothing is
+// relocated in-process.  Every live run that reached the copy/relocate step died
+// with the entry never patched, and the run parked immediately before it stayed
+// up for three seconds, so the whole patch is built on the outside.
+struct BridgeRelayImage {
+   volatile std::uint64_t sequence;   // odd while the record is being written
+   std::uint64_t trampoline;          // page the host allocated for this
+   std::uint64_t entry;               // entry the runtime resolved
+   std::uint64_t detour;              // absolute jump target for the entry
+   std::uint32_t bytes;               // bytes stolen from the entry
+   std::uint32_t steps;               // decoded instructions, in order
+};
+// One decoded instruction of the stolen prologue.  The host needs the length and
+// the immediate size to find a RIP-relative displacement, and nothing else.
+struct BridgeRelayStep {
+   std::uint32_t offset;
+   std::uint8_t length;
+   std::uint8_t immediateBytes;
+   std::uint8_t ripRelative;
+   std::uint8_t reserved;
+};
+constexpr std::size_t BridgeRelayOffset = 0x400;
+constexpr std::size_t BridgeRelayStepsOffset = 0x440;
+constexpr std::size_t BridgeRelaySteps = 8;
+// Host acknowledgement: the even sequence it completed, so the runtime can log
+// that the entry is live rather than guess from a stage word.
+constexpr std::size_t BridgeRelayAckOffset = 0x4C0;
 
 
 // Frame records are stored under this mask, not in the clear: a scan of the

@@ -164,20 +164,20 @@ fn start_session(app: AppHandle) -> Result<(), String> {
       return Err("The kit is incomplete. Extract the whole kit into one folder.".to_string());
    }
 
+   // The overlay reads depth from the host on the window-capture path, so the
+   // supervisor starts before the early return below.  It used to start after
+   // the watcher, which meant a controller that was already running - the
+   // normal case when the console is left open between sessions - skipped it
+   // entirely and every session came up with no depth host at all.
+   depth::start(dir.clone());
+
    if processes::snapshot(status.overlay_name.as_deref().unwrap_or("overlay.exe")).injector {
       return Ok(());
    }
 
    let settings = load_settings(&app)?;
-   let started = control::start_watcher(&dir, settings.hook_capture);
 
-   // The overlay reads depth from the host on the window-capture path, so the
-   // host comes up with the session that needs it.
-   if started.is_ok() {
-      depth::start(dir.clone());
-   }
-
-   started
+   control::start_watcher(&dir, settings.hook_capture)
 }
 
 #[tauri::command]

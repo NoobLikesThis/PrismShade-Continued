@@ -349,6 +349,13 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       if (!succeeded(device_->CreateShaderResourceView(opened.Get(), &description, view.GetAddressOf()))) {
          // A depth format that is not a single 32-bit channel cannot be sampled
          // as float; report it rather than binding a view that reads garbage.
+         // "opened but unviewable" is a producer bug (BindFlags), so name it.
+         static bool loggedOnce = false;
+         if (!loggedOnce) {
+            loggedOnce = true;
+            std::fprintf(stderr, "DEPTH adopt view-failed format=%u bind=%u misc=%u\n",
+               static_cast<unsigned>(source.Format), source.BindFlags, source.MiscFlags);
+         }
          return false;
       }
       sharedDepth_ = opened;

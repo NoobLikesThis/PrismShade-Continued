@@ -10,6 +10,11 @@ constexpr DWORD OverlayExtendedStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_
    | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
 
 HWND process_window(DWORD pid);
+// The largest main window belonging to any live Roblox client.  Joining a place
+// can start a fresh client process, and the old pid's window is then gone: the
+// panel used to sit at 0,0,0,0 for the rest of the session instead of following
+// the new process.
+HWND any_client_window(DWORD *pidOut);
 bool target_client_bounds(HWND target, RECT &bounds);
 // The window's visible frame, which is what window capture delivers: DWM's
 // extended frame bounds, or the window rectangle where DWM does not answer.

@@ -7,16 +7,20 @@
 namespace prismshade::windows {
 namespace {
 
-// windows/generated/offsets.h for client build version-f0ea5da9412f4e35.
-constexpr std::uintptr_t kVisualEnginePointer = 0x8942e38;
-constexpr std::uintptr_t kFakeDataModelPointer = 0x8eb6960;
+// windows/generated/offsets.h for client build version-4ea8e85481e34f46.
+constexpr std::uintptr_t kVisualEnginePointer = 0x8a11808;
+constexpr std::uintptr_t kFakeDataModelPointer = 0x8f8e968;
 constexpr std::uintptr_t kFakeDataModelRealDataModel = 0x1f8;
-constexpr std::uintptr_t kDataModelWorkspace = 0x148;
-constexpr std::uintptr_t kDataModelPlaceId = 0x180;
+constexpr std::uintptr_t kDataModelWorkspace = 0x168;
+constexpr std::uintptr_t kDataModelPlaceId = 0x1a0;
 constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;
 constexpr std::uintptr_t kVisualEngineDimensions = 0xb10;
 constexpr std::uintptr_t kWorkspaceWorld = 0x3f8;
 constexpr std::uintptr_t kWorldPrimitives = 0x2a0;
+// Primitive CFrame and Position did not resolve on this build even with a place
+// loaded, so the previous build's rows are carried and the dumper's "properties
+// still hidden" count is the signal to re-run it from inside a live place.  Only
+// the raster fallback reads these; the shared-surface route takes real depth.
 constexpr std::uintptr_t kPrimitivePosition = 0xd4;
 constexpr std::uintptr_t kPrimitiveSize = 0x1c4;
 constexpr std::uintptr_t kPrimitiveCFrame = 0xb0;

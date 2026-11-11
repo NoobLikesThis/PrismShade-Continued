@@ -121,7 +121,16 @@ int main(int argc, char **argv)
    // The live host leaves this zero so the image touches nothing of the client's;
    // the self-test is here to prove the hook works, so it asks for it.
    argument.patchSwapchain = 1;
+   // The stub reads the page protection and refuses to write read-only code, the
+   // same way it refuses inside a guarded client.  The mapper flips this page
+   // before entry, so the self-test does the same and then proves the patch.
+   DWORD presentOldProtect = 0;
+   require(VirtualProtect(present, 8, PAGE_EXECUTE_READWRITE, &presentOldProtect) != 0,
+      "Present must be made writable before the entry reads its protection");
    const DWORD entry = begin(&argument);
+   if (entry != ERROR_SUCCESS) {
+      std::printf("STUB entry failed stage=%lu\n", static_cast<unsigned long>(argument.stage));
+   }
    require(entry == ERROR_SUCCESS, "The entry must install the swapchain hook");
    std::printf("STUB entry ok stage=%lu\n", static_cast<unsigned long>(argument.stage));
 
@@ -176,6 +185,29 @@ int main(int argc, char **argv)
    require(openedDescription.Width == width && openedDescription.Height == height,
       "The consumer's texture must match the record");
    std::printf("STUB consumer opened %ux%u\n", openedDescription.Width, openedDescription.Height);
+
+   // The trampoline seam: a real entry must build, an unreadable one must refuse
+   // with stage 67 and no crash.  This is the guard the 22:55 crash needed.
+   using Probe = int(WINAPI *)(void *, void *, unsigned long, unsigned long *);
+   const auto probe = reinterpret_cast<Probe>(reinterpret_cast<void *>(
+      GetProcAddress(stub, "PrismShadeStubTrampolineProbe")));
+   require(probe != nullptr, "The stub must export the trampoline probe");
+   auto *trampolinePage = static_cast<unsigned char *>(VirtualAlloc(nullptr, 65536,
+      MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+   require(trampolinePage != nullptr, "A probe page must be allocatable");
+   void **contextTable = *reinterpret_cast<void ***>(context);
+   require(contextTable != nullptr && contextTable[33] != nullptr,
+      "The context must expose OMSetRenderTargets");
+   unsigned long probeStage = 0;
+   require(probe(contextTable[33], trampolinePage, 65536, &probeStage) == 1,
+      "A real OMSetRenderTargets entry must build a trampoline");
+   auto *dead = static_cast<unsigned char *>(VirtualAlloc(nullptr, 4096,
+      MEM_RESERVE, PAGE_NOACCESS));
+   require(dead != nullptr, "An unreadable page must be reservable");
+   probeStage = 0;
+   require(probe(dead, trampolinePage, 65536, &probeStage) == 0 && probeStage == 67,
+      "An unreadable entry must refuse with stage 67 instead of faulting");
+   std::printf("STUB trampoline probe: real=built unreadable=refused stage=%lu\n", probeStage);
 
    std::printf("Manual-map depth stub controls passed\n");
    return 0;

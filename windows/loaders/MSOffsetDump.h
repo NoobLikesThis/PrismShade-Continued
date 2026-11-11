@@ -40,13 +40,20 @@ struct OffsetDump {
 
 // Read-only discovery; writes offsets.json, offsets.h and a copy of the kit's
 // binaries into outDirectory.  Nothing is mapped and no target page is written.
+// `shipKit` copies the kit beside the offsets so the folder is self-contained.
+// The per-build cache the runtime fills passes false: it only ever reads back
+// offsets.json.
 bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
-   std::wstring *error);
+   std::wstring *error, bool shipKit = true);
 
 bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstring *error);
 
 // True when the dump records this exact client build (PE identity), which is
 // what makes the RVAs in it usable.
 bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid);
+
+// PE identity of the client image running in `pid`, which is what a dump is
+// keyed by.  Lets the runtime name a cache entry before it has read one.
+bool client_build_identity(std::uint32_t pid, std::uint64_t *size, std::uint32_t *stamp);
 
 } // namespace prismshade::windows

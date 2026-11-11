@@ -2,6 +2,7 @@
 #include "MSSeal.h"
 #include "MSOffsetDump.h"
 #include "MSTpDispatch.h"
+#include "../transport/MSDepthPacket.h"
 #include "../platform/MSStringObf.h"
 #include "MSNtSyscall.h"
 
@@ -13,6 +14,7 @@
 #include <map>
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <cwchar>
 #include <cstdio>
@@ -164,7 +166,170 @@ bool read_remote(HANDLE process, const void *source, void *destination, SIZE_T s
 }
 
 bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection,
-                    DWORD *previous = nullptr)
+   DWORD *previous = nullptr);
+
+// The runtime no longer copies its trampoline image into the page: a memcpy from
+// injected code into that page is the one step that ended every live OM run, and
+// a client parked immediately before it (stage 117) survives three seconds.
+// It publishes the finished image instead, and this performs the write, the
+// promote and the entry flip from outside the process - the same operations this
+// host already applies to the Present page, where the client never notices.
+static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t trampolineBase,
+   std::uint64_t *doneSequence)
+{
+   if (process == nullptr || bridge == 0 || doneSequence == nullptr) return false;
+   BridgeRelayImage record{};
+   const bool recordRead = read_remote(process,
+      reinterpret_cast<const void *>(bridge + BridgeRelayOffset), &record, sizeof(record));
+   // A handoff that is never completed is invisible from the log otherwise: the
+   // runtime has already parked its stage word and nothing else would print.
+   // Three lines are enough to tell a stale record from a wrong address.
+   static int relayProbes = 0;
+   if (relayProbes < 3) {
+      ++relayProbes;
+      log("MANUALMAP om relay probe read=%u bridge=%llx seq=%llu bytes=%lu steps=%lu tramp=%llx want=%llx\n",
+         recordRead ? 1U : 0U, static_cast<unsigned long long>(bridge),
+         static_cast<unsigned long long>(record.sequence),
+         static_cast<unsigned long>(record.bytes),
+         static_cast<unsigned long>(record.steps),
+         static_cast<unsigned long long>(record.trampoline),
+         static_cast<unsigned long long>(trampolineBase));
+   }
+   if (!recordRead) return false;
+   // Odd while the runtime is writing, unchanged once it has been completed.
+   if (record.sequence == 0 || (record.sequence & 1U) != 0) return false;
+   if (record.sequence == *doneSequence) return false;
+   *doneSequence = record.sequence;
+   if (record.bytes == 0 || record.bytes > 30 || record.steps == 0
+       || record.steps > BridgeRelaySteps) {
+      log("MANUALMAP om relay: refusing bytes=%lu steps=%lu\n",
+         static_cast<unsigned long>(record.bytes),
+         static_cast<unsigned long>(record.steps));
+      return false;
+   }
+   // The record has to name the page this host allocated and the entry the
+   // runtime actually resolved; anything else is a stale record from a previous
+   // map in the same process and must not be written.
+   // Anywhere inside the page this host committed, not only its first slot: the
+   // Present hook claims a trampoline slot before the OM route runs, so an exact
+   // match against the page base refused every live handoff while the bench -
+   // which installs a single detour - matched.
+   const std::uint64_t trampolineEnd = trampolineBase + 0x8000ULL;
+   if (record.trampoline < trampolineBase || record.trampoline >= trampolineEnd
+       || (record.trampoline & 63U) != 0 || record.entry == 0 || record.detour == 0) {
+      log("MANUALMAP om relay: refusing record tramp=%llx want=%llx entry=%llx detour=%llx\n",
+         static_cast<unsigned long long>(record.trampoline),
+         static_cast<unsigned long long>(trampolineBase),
+         static_cast<unsigned long long>(record.entry),
+         static_cast<unsigned long long>(record.detour));
+      return false;
+   }
+   BridgeRelayStep steps[BridgeRelaySteps]{};
+   if (!read_remote(process, reinterpret_cast<const void *>(bridge + BridgeRelayStepsOffset),
+          steps, record.steps * sizeof(BridgeRelayStep))) {
+      log("MANUALMAP om relay: step read failed steps=%lu\n",
+         static_cast<unsigned long>(record.steps));
+      return false;
+   }
+   // The client only reported what it decoded.  The prologue bytes are read here,
+   // the RIP-relative operands are rebased here against the address the code will
+   // actually live at, and the image is written here - no page of the client's is
+   // written by injected code and nothing is relocated inside the process.
+   unsigned char image[64]{};
+   if (!read_remote(process,
+          reinterpret_cast<const void *>(static_cast<std::uintptr_t>(record.entry)),
+          image, record.bytes)) {
+      log("MANUALMAP om relay: prologue read failed bytes=%lu\n",
+         static_cast<unsigned long>(record.bytes));
+      return false;
+   }
+   const std::intptr_t entryAddress = static_cast<std::intptr_t>(record.entry);
+   const std::intptr_t tramp = static_cast<std::intptr_t>(record.trampoline);
+   for (std::uint32_t index = 0; index < record.steps; ++index) {
+      const BridgeRelayStep &step = steps[index];
+      if (step.ripRelative == 0) continue;
+      const std::size_t span = step.offset + step.length;
+      if (step.length == 0 || span > record.bytes
+          || span < static_cast<std::size_t>(step.immediateBytes) + 4) {
+         log("MANUALMAP om relay: step out of range offset=%lu length=%lu\n",
+            static_cast<unsigned long>(step.offset),
+            static_cast<unsigned long>(step.length));
+         return false;
+      }
+      const std::size_t at = span - step.immediateBytes - 4;
+      std::int32_t displacement = 0;
+      std::memcpy(&displacement, image + at, 4);
+      const std::intptr_t oldNext = entryAddress + static_cast<std::intptr_t>(span);
+      const std::intptr_t newNext = tramp + static_cast<std::intptr_t>(span);
+      const std::intptr_t rebased = (oldNext + displacement) - newNext;
+      if (rebased < INT32_MIN || rebased > INT32_MAX) {
+         log("MANUALMAP om relay: displacement out of range offset=%lu\n",
+            static_cast<unsigned long>(step.offset));
+         return false;
+      }
+      const std::int32_t value = static_cast<std::int32_t>(rebased);
+      std::memcpy(image + at, &value, 4);
+   }
+   // mov rax, entry + stolen; jmp rax - the way back into the displaced prologue.
+   unsigned char back[12] = {0x48, 0xB8};
+   const std::uint64_t resume = record.entry + record.bytes;
+   std::memcpy(back + 2, &resume, sizeof(resume));
+   back[10] = 0xFF;
+   back[11] = 0xE0;
+   if (record.bytes + sizeof(back) > sizeof(image)) {
+      log("MANUALMAP om relay: image overflow bytes=%lu\n",
+         static_cast<unsigned long>(record.bytes));
+      return false;
+   }
+   std::memcpy(image + record.bytes, back, sizeof(back));
+   const std::size_t imageBytes = record.bytes + sizeof(back);
+   auto *trampoline = reinterpret_cast<void *>(static_cast<std::uintptr_t>(record.trampoline));
+   // The page is shared by every patch in a group and the first one left it
+   // execute-read, so it is re-opened for each write rather than once per run.
+   DWORD previous = 0;
+   if (!protect_remote(process, trampoline, imageBytes, PAGE_EXECUTE_READWRITE, &previous)) {
+      log("MANUALMAP om relay: trampoline protect failed\n");
+      return false;
+   }
+   if (!write_remote(process, trampoline, image, imageBytes)) {
+      log("MANUALMAP om relay: trampoline write failed\n");
+      return false;
+   }
+   if (!protect_remote(process, trampoline, imageBytes, PAGE_EXECUTE_READ, &previous)) {
+      log("MANUALMAP om relay: promote failed\n");
+      return false;
+   }
+   // mov rax, detour; jmp rax.  The eight-byte target lands first and the two
+   // openers last, so a thread decoding mid-write reads the original prologue.
+   unsigned char patch[12] = {0x48, 0xB8};
+   const std::uint64_t target = record.detour;
+   std::memcpy(patch + 2, &target, sizeof(target));
+   patch[10] = 0xFF;
+   patch[11] = 0xE0;
+   auto *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(record.entry));
+   if (!protect_remote(process, entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &previous)) {
+      log("MANUALMAP om relay: entry protect failed\n");
+      return false;
+   }
+   const bool tail = write_remote(process, static_cast<unsigned char *>(entry) + 2, patch + 2, 10);
+   const bool head = tail && write_remote(process, entry, patch, 2);
+   protect_remote(process, entry, sizeof(patch), previous);
+   if (!head) {
+      log("MANUALMAP om relay: entry write failed\n");
+      return false;
+   }
+   const std::uint64_t ack = record.sequence;
+   write_remote(process, reinterpret_cast<void *>(bridge + BridgeRelayAckOffset),
+      &ack, sizeof(ack));
+   log("MANUALMAP om relay: trampoline bytes=%lu promoted entry-flip=1 detour=%llx tramp=%llx\n",
+      static_cast<unsigned long>(imageBytes),
+      static_cast<unsigned long long>(record.detour),
+      static_cast<unsigned long long>(record.trampoline));
+   return true;
+}
+
+bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection,
+                    DWORD *previous)
 {
    void *base = address;
    SIZE_T region = size;
@@ -396,6 +561,457 @@ DWORD section_prot(DWORD characteristics)
    return PAGE_NOACCESS;
 }
 
+// Flips a page of the target's own image to PAGE_EXECUTE_READWRITE from outside
+// the process.  A guarded client ends the thread on the first protection call
+// made from injected code (measured: stage 48, exit 0xc0000005, no byte landed),
+// so the injected image only ever reads protection and the change happens here.
+// The window is region-clamped: a fixed window ran off the end of dxgi's image
+// and failed with ERROR_INVALID_ADDRESS (487), leaving the patch site read-only.
+void make_code_writable(HANDLE process, DWORD64 address, const char *what)
+{
+   if (address == 0) return;
+   const DWORD64 targetBase = address & ~static_cast<DWORD64>(0xFFF);
+   DWORD64 protectBase = targetBase;
+   DWORD64 protectSize = 0x1000;
+   MEMORY_BASIC_INFORMATION region{};
+   if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(targetBase), &region,
+          sizeof(region)) == sizeof(region)) {
+      const DWORD64 regionBase = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 regionEnd = regionBase + region.RegionSize;
+      protectBase = targetBase > regionBase + 0x40000 ? targetBase - 0x40000 : regionBase;
+      protectSize = regionEnd > protectBase ? regionEnd - protectBase : 0x1000;
+      if (protectSize > 0xC0000) protectSize = 0xC0000;
+   }
+   DWORD oldProtect = 0;
+   if (VirtualProtectEx(process,
+          reinterpret_cast<void *>(static_cast<std::uintptr_t>(protectBase)),
+          static_cast<SIZE_T>(protectSize), PAGE_EXECUTE_READWRITE, &oldProtect))
+      log("MANUALMAP %s writable old=0x%lx\n", what, static_cast<unsigned long>(oldProtect));
+   else
+      log("MANUALMAP %s protect-failed error=%lu\n", what, GetLastError());
+}
+
+// A code cave: a run of padding inside an executable section of a module the
+// client already has loaded.  The entry the chain calls has to read as a normal
+// image page at query time - MEM_IMAGE, executable - and a private page does not,
+// which is what every one of our kills had in common.
+bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *moduleBase)
+{
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
+   if (snapshot == INVALID_HANDLE_VALUE) return false;
+   MODULEENTRY32 module{};
+   module.dwSize = sizeof(module);
+   bool found = false;
+   DWORD64 caveAddress = 0;
+   DWORD64 caveModule = 0;
+   if (Module32First(snapshot, &module) != FALSE) {
+      do {
+         const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(module.modBaseAddr);
+         const DWORD64 moduleBytes = static_cast<DWORD64>(module.modBaseSize);
+         const DWORD64 span = moduleBytes > 0x800000 ? 0x800000 : moduleBytes;
+         if (base == 0 || span < 1024) continue;
+         std::vector<std::uint8_t> image(static_cast<std::size_t>(span));
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), image.data(),
+                image.size(), &got) || got < 1024)
+            continue;
+         std::size_t run = 0;
+         for (std::size_t i = 0; i < static_cast<std::size_t>(got); ++i) {
+            const std::uint8_t byte = image[i];
+            if (byte == 0x90 || byte == 0xCC) {
+               ++run;
+            } else {
+               run = 0;
+               continue;
+            }
+            if (run < 32) continue;
+            const DWORD64 candidate = static_cast<DWORD64>(base) + i + 1 - run;
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(candidate), &info, sizeof(info))
+                == sizeof(info)
+                && info.Type == MEM_IMAGE
+                && (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0) {
+               found = true;
+               caveAddress = candidate;
+               caveModule = static_cast<DWORD64>(base);
+               break;
+            }
+         }
+      } while (!found && Module32Next(snapshot, &module) != FALSE);
+   }
+   CloseHandle(snapshot);
+   if (!found) return false;
+   *address = caveAddress;
+   if (moduleBase != nullptr) *moduleBase = caveModule;
+   return true;
+}
+
+// Writes `mov rax, detour; jmp rax` into a cave, then puts the page's protection
+// back and flushes, so the entry the chain calls lives in image code and reads as
+// image code.
+bool install_cave_thunk(HANDLE process, DWORD pid, DWORD64 detour, DWORD64 *thunk, DWORD64 *cave)
+{
+   DWORD64 found = 0;
+   DWORD64 moduleBase = 0;
+   if (!find_code_cave(process, pid, &found, &moduleBase)) return false;
+   std::uint8_t code[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+   std::memcpy(code + 2, &detour, sizeof(detour));
+   DWORD oldProtect = 0;
+   if (!VirtualProtectEx(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(found)),
+          sizeof(code), PAGE_EXECUTE_READWRITE, &oldProtect))
+      return false;
+   const bool written = WriteProcessMemory(process,
+      reinterpret_cast<void *>(static_cast<std::uintptr_t>(found)), code, sizeof(code), nullptr) != FALSE;
+   DWORD restored = 0;
+   VirtualProtectEx(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(found)),
+      sizeof(code), oldProtect, &restored);
+   FlushInstructionCache(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(found)),
+      sizeof(code));
+   if (!written) return false;
+   if (thunk != nullptr) *thunk = found;
+   if (cave != nullptr) *cave = moduleBase;
+   return true;
+}
+
+// ── capture slot, installed from outside ─────────────────────────────────────
+// The runtime publishes the immediate context it resolved, the entry that takes a
+// bound depth view from OMSetRenderTargets, and a ready flag.  Every write that
+// changes the client happens here: the clone, the patched slot, the object's
+// vptr.  The context came from the client's own GetDevice/GetImmediateContext, so
+// there is no guessing about which object it is, but the slot is still checked to
+// be image code before the flip - a table that is not a device context is refused
+// rather than redirected.
+// A flag file beside this executable, because the depth host is spawned by the
+// launcher and a launcher that builds its own environment never forwards a
+// variable the operator set in the shell.  A file cannot be dropped that way.
+static bool flag_file_present(const wchar_t *name)
+{
+   wchar_t path[MAX_PATH]{};
+   const DWORD got = GetModuleFileNameW(nullptr, path, MAX_PATH);
+   if (got == 0 || got >= MAX_PATH) return false;
+   std::size_t length = 0;
+   while (length + 1 < static_cast<std::size_t>(MAX_PATH) && path[length] != L'\0') ++length;
+   // Cut back to the directory the executable sits in.
+   while (length > 0 && path[length - 1] != L'\\') --length;
+   if (length == 0) return false;
+   for (std::size_t i = 0; name[i] != L'\0' && length + 1 < static_cast<std::size_t>(MAX_PATH); ++i)
+      path[length++] = name[i];
+   path[length] = L'\0';
+   return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+// Suspend, write, resume.  Borrowed from the reference kit: it resolves
+// NtSuspendProcess/NtResumeProcess at init and brackets every write with them.  A
+// vptr the client can rewrite between two of our polls is a race we cannot win by
+// polling faster; it is a race that stops existing while the client is not running.
+// Failures are not fatal - a client that refuses to be suspended still gets the
+// write, it just keeps the old race - so every call is best-effort and logged once.
+namespace {
+using NtProcessFn = LONG(NTAPI *)(HANDLE);
+
+struct ProcessSuspension {
+   HANDLE process = nullptr;
+   NtProcessFn resume = nullptr;
+   bool suspended = false;
+
+   explicit ProcessSuspension(HANDLE target) : process(target)
+   {
+      static NtProcessFn suspend = [] () -> NtProcessFn {
+         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+         return ntdll == nullptr ? nullptr
+            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtSuspendProcess"));
+      }();
+      resume = [] () -> NtProcessFn {
+         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+         return ntdll == nullptr ? nullptr
+            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtResumeProcess"));
+      }();
+      if (process != nullptr && suspend != nullptr && resume != nullptr) {
+         suspended = suspend(process) == 0;
+      }
+   }
+
+   ~ProcessSuspension()
+   {
+      if (suspended && resume != nullptr) resume(process);
+   }
+};
+
+// Pinning the page the vptr points at is the belt to the suspension's braces: a
+// locked page cannot be trimmed out and refilled from the client's own file image
+// while we are between writes.
+void lock_remote_page(HANDLE process, const void *address)
+{
+   using NtLockFn = LONG(NTAPI *)(PVOID *, PSIZE_T, ULONG, PULONG);
+   static NtLockFn lock = [] () -> NtLockFn {
+      HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+      return ntdll == nullptr ? nullptr
+         : reinterpret_cast<NtLockFn>(GetProcAddress(ntdll, "NtLockVirtualMemory"));
+   }();
+   if (lock == nullptr || process == nullptr || address == nullptr) return;
+   PVOID base = const_cast<void *>(address);
+   SIZE_T size = 0x1000;
+   ULONG old = 0;
+   // The handle has to be the target process, and NtLockVirtualMemory works on the
+   // caller's own address space only - so this is a no-op across processes unless
+   // the page happens to be ours.  Kept as evidence rather than as protection.
+   (void)lock(&base, &size, 0, &old);
+}
+}
+
+bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
+{
+   if (process == nullptr || bridgeBase == 0) return false;
+   // Offsets come from MSDepthPacket.h; the host links the transport anyway, and
+   // these two are the only ones that never change shape.
+   constexpr std::size_t kCaptureOffset = 0x330;
+   constexpr std::size_t kOMSetSlot = 33;
+   constexpr std::size_t kCloneEntries = 160;
+
+   DWORD64 context = 0;
+   DWORD64 hook = 0;
+   DWORD64 hookUav = 0;
+   DWORD64 hookShader = 0;
+   DWORD64 hookClear = 0;
+   // Ten seconds, not three: the request is published from the client's own
+   // Present, and a client that is unfocused or still loading can take several
+   // seconds to reach its next frame.
+   for (int tick = 0; tick < 100; ++tick) {
+      DWORD64 request[6]{};
+      if (ReadProcessMemory(process,
+             reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(bridgeBase) + kCaptureOffset),
+             request, sizeof(request), nullptr)
+          && request[0] != 0 && request[1] != 0 && request[2] == 1) {
+         context = request[0];
+         hook = request[1];
+         hookUav = request[3];
+         hookShader = request[4];
+         hookClear = request[5];
+         break;
+      }
+      Sleep(100);
+   }
+   if (context == 0 || hook == 0) {
+      log("MANUALMAP capture no-request\n");
+      return false;
+   }
+   // A switch the stub can see: this image cannot read the host's folder, so the
+   // word travels in the bridge page.  With it set the slot is still installed
+   // and not sampled, which separates "the copy kills" from "the install kills".
+   {
+      DWORD64 sampleOff = flag_file_present(L"prismshade-no-sample.flag") ? 1 : 0;
+      // 0x3D0, not 0x350.  The capture request occupies 0x330..0x35F and its
+      // slot 4 (the PSSetShader entry) sits on 0x350, so the no-sample switch read
+      // a live function pointer as "do not sample": om33=32132, held=2674,
+      // samples=0 — the same class of collision as the bare-hook word.
+      WriteProcessMemory(process,
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase) + 0x3D0),
+         &sampleOff, sizeof(sampleOff), nullptr);
+      if (sampleOff != 0) log("MANUALMAP no-sample armed\n");
+      // Bare hook: the entry is called and does nothing beyond the client's own
+      // call, so a run with the flip on and this set isolates the flip itself.
+      DWORD64 hookBare = flag_file_present(L"prismshade-hook-bare.flag") ? 1 : 0;
+      // 0x3E8, not 0x358.  The capture request starts at 0x330 and its slot 5
+      // (the ClearDepthStencilView entry) lands on 0x358, so the bare-hook switch
+      // shared a word with a live function pointer.  The stub read the pointer as
+      // "bare hook on" and returned from every OM call before sampling: om33=20850,
+      // held=1040, samples=0, stage 103, for the whole 06:44 session.
+      WriteProcessMemory(process,
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase) + 0x3E8),
+         &hookBare, sizeof(hookBare), nullptr);
+      if (hookBare != 0) log("MANUALMAP hook-bare armed\n");
+      // Inline entry patch: the stub patches the real OMSetRenderTargets entry and
+      // keeps its displaced bytes in the mapper's trampoline page, so no vtable
+      // of the client's is touched at all.
+      DWORD64 inlineOm = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
+      WriteProcessMemory(process,
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase) + 0x360),
+         &inlineOm, sizeof(inlineOm), nullptr);
+      if (inlineOm != 0) log("MANUALMAP inline-om armed\n");
+   }
+
+   void *table = nullptr;
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(context)),
+          &table, sizeof(table), nullptr) || table == nullptr) {
+      log("MANUALMAP capture context-read-failed error=%lu\n", GetLastError());
+      return false;
+   }
+   DWORD64 original[kCloneEntries]{};
+   if (!ReadProcessMemory(process, table, original, sizeof(original), nullptr)
+       || original[kOMSetSlot] == 0) {
+      log("MANUALMAP capture table-read-failed error=%lu\n", GetLastError());
+      return false;
+   }
+   MEMORY_BASIC_INFORMATION info{};
+   if (VirtualQueryEx(process,
+          reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(original[kOMSetSlot])),
+          &info, sizeof(info)) != sizeof(info)
+       || info.Type != MEM_IMAGE) {
+      log("MANUALMAP capture slot-not-image type=%lu\n",
+         static_cast<unsigned long>(info.Type));
+      return false;
+   }
+
+   // Probe-only: the request was read, the context and its slot were validated,
+   // and nothing is written anywhere.  The no-flip run still took the client
+   // down, so the next question is whether any of this host's writes does it or
+   // whether the stub's own attach is enough on its own.
+   if (flag_file_present(L"prismshade-no-thunks.flag")) {
+      log("MANUALMAP capture probe-only context=0x%llx slot=0x%llx no-writes\n",
+         static_cast<unsigned long long>(context),
+         static_cast<unsigned long long>(original[kOMSetSlot]));
+      return true;
+   }
+   // Entry-patch route: the stub patches the client's own OMSetRenderTargets
+   // entry and keeps the displaced bytes in the trampoline page delivered below.
+   // Nothing of the client's table is cloned and no vptr is written - that flip
+   // is the single write every dead session has in common, and the 06:32 run
+   // proved a flipped context whose slots are still never called (om33=0 for 40
+   // seconds while Present counted 257): the client dispatches its draw slots
+   // from a cached pointer, so the clone buys nothing and the flip costs a
+   // destabiised window.  The stub asks for this route by writing the flag file
+   // the launcher drops in the kit folder.
+   if (flag_file_present(L"prismshade-om-patch.flag")) {
+      log("MANUALMAP capture entry-patch route: no clone, no vptr flip slot=0x%llx\n",
+         static_cast<unsigned long long>(original[kOMSetSlot]));
+      return true;
+   }
+   DWORD64 thunk = 0;
+   DWORD64 cave = 0;
+   // No code-cave write at all: the clone slot points straight at the stub's own
+   // entry, which lives in the manually mapped image - private memory, not a
+   // signed module's section.  This is the default now: a cave thunk is a byte
+   // range written inside a loaded module's .text, and that is the last thing
+   // this route still did to an image a client can hash.  Caves stay available
+   // behind the flag for comparing the two.
+   // Measured, not preferred: the direct-entry build produced zero detour
+   // entries and no depth at all on a live client, while the cave build published
+   // frames 415..625 at 1920x1080 from the same slots.  A call through a vtable
+   // into the manually mapped image evidently does not survive this client, so
+   // the cave is the default again and direct entry stays behind its flag.
+   const bool directEntry = flag_file_present(L"prismshade-direct-thunk.flag");
+   if (directEntry) {
+      thunk = hook;
+      log("MANUALMAP capture direct-entry slot=0x%llx no-cave\n",
+         static_cast<unsigned long long>(hook));
+   } else if (!install_cave_thunk(process, pid, hook, &thunk, &cave)) {
+      log("MANUALMAP capture cave-missing\n");
+      return false;
+   }
+   // The UAV variant gets its own cave: two thunks, two sites, same clone.
+   DWORD64 thunkUav = 0;
+   DWORD64 caveUav = 0;
+   if (hookUav != 0) {
+      if (directEntry) thunkUav = hookUav;
+      else install_cave_thunk(process, pid, hookUav, &thunkUav, &caveUav);
+   }
+   // PSSetShader (slot 9): the detour point the reference external uses.  It fires
+   // mid-frame, where a depth view really is bound - this client passes nullptr to
+   // OMSetRenderTargets almost every call, so the OM slots alone publish nothing.
+   constexpr std::size_t kSetShaderSlot = 9;
+   DWORD64 thunk9 = 0;
+   if (hookShader != 0) {
+      if (directEntry) thunk9 = hookShader;
+      else install_cave_thunk(process, pid, hookShader, &thunk9, nullptr);
+   }
+   log("MANUALMAP capture slot9 hook=0x%llx thunk=0x%llx\n",
+      static_cast<unsigned long long>(hookShader),
+      static_cast<unsigned long long>(thunk9));
+   // Slot 53: the clear detour.  On the entry route this fires once a frame and
+   // is handed the depth view directly, so it is the view source that does not
+   // depend on the OM slots ever seeing a non-null target.
+   constexpr std::size_t kClearSlot = 53;
+   DWORD64 thunkClear = 0;
+   if (hookClear != 0) {
+      if (directEntry) thunkClear = hookClear;
+      else install_cave_thunk(process, pid, hookClear, &thunkClear, nullptr);
+   }
+   log("MANUALMAP capture slot53 hook=0x%llx thunk=0x%llx\n",
+      static_cast<unsigned long long>(hookClear),
+      static_cast<unsigned long long>(thunkClear));
+   // Same shape as the swapchain clone: the qword under the vptr (RTTI/COL) is
+   // preserved, the copy sits one qword in, and one slot is exchanged.
+   DWORD64 column = 0;
+   ReadProcessMemory(process,
+      reinterpret_cast<LPCVOID>(reinterpret_cast<std::uintptr_t>(table) - 8),
+      &column, sizeof(column), nullptr);
+   auto *clone = static_cast<DWORD64 *>(VirtualAllocEx(process, nullptr,
+      sizeof(DWORD64) * (1 + kCloneEntries), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   if (clone == nullptr) {
+      log("MANUALMAP capture alloc-failed error=%lu\n", GetLastError());
+      return false;
+   }
+   std::vector<DWORD64> staged(1 + kCloneEntries, 0);
+   staged[0] = column;
+   std::memcpy(staged.data() + 1, original, sizeof(original));
+   staged[1 + kOMSetSlot] = thunk;
+   if (thunkUav != 0) staged[1 + 34] = thunkUav;
+   if (thunk9 != 0) staged[1 + kSetShaderSlot] = thunk9;
+   if (thunkClear != 0) staged[1 + kClearSlot] = thunkClear;
+   if (!WriteProcessMemory(process, clone, staged.data(),
+          staged.size() * sizeof(DWORD64), nullptr)) {
+      log("MANUALMAP capture clone-write-failed error=%lu\n", GetLastError());
+      VirtualFreeEx(process, clone, 0, MEM_RELEASE);
+      return false;
+   }
+   void *redirected = reinterpret_cast<void *>(clone + 1);
+   // Bisect, one run: the clone and both thunks are built, and the context's own
+   // vptr is left alone.  If the client survives this, the death is that single
+   // pointer write and not anything the thunks do; if it dies anyway, the flip
+   // is innocent and the capture has to come off the context vtable entirely.
+   wchar_t noFlipText[8]{};
+   const bool noFlip = (GetEnvironmentVariableW(L"PRISMSHADE_NO_FLIP", noFlipText, 8) > 0
+      && noFlipText[0] == L'1') || flag_file_present(L"prismshade-no-flip.flag");
+   if (noFlip) {
+      log("MANUALMAP capture clone-only context=0x%llx clone=0x%llx thunk=0x%llx thunk34=0x%llx no-flip\n",
+         static_cast<unsigned long long>(context),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(clone)),
+         static_cast<unsigned long long>(thunk),
+         static_cast<unsigned long long>(thunkUav));
+      return true;
+   }
+   {
+      // The flip itself is the single write this client has ended sessions over.
+      // Freeze it, write, thaw: while it is suspended the client cannot restore its
+      // table, cannot dispatch through the old one, and cannot observe the change
+      // mid-instruction.
+      ProcessSuspension freeze(process);
+      if (!freeze.suspended) log("MANUALMAP capture flip-unsuspended\n");
+      if (!WriteProcessMemory(process,
+             reinterpret_cast<void *>(static_cast<std::uintptr_t>(context)),
+             &redirected, sizeof(redirected), nullptr)) {
+         log("MANUALMAP capture flip-failed error=%lu\n", GetLastError());
+         VirtualFreeEx(process, clone, 0, MEM_RELEASE);
+         return false;
+      }
+      lock_remote_page(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(context)));
+   }
+   // Publish where the flip went so the reader can prove, every other second,
+   // that the client has not put its own table back.  A clone that installs and
+   // is never called and a clone the client quietly reverts look identical from
+   // a counter that stays at zero.
+   {
+      const DWORD64 expect = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(redirected));
+      WriteProcessMemory(process,
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase) + 0x3B0),
+         &expect, sizeof(expect), nullptr);
+      DWORD64 observed = 0;
+      ReadProcessMemory(process, reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(context)),
+         &observed, sizeof(observed), nullptr);
+      log("MANUALMAP capture flip-verify vptr=0x%llx expected=0x%llx match=%d\n",
+         static_cast<unsigned long long>(observed),
+         static_cast<unsigned long long>(expect), observed == expect ? 1 : 0);
+   }
+   log("MANUALMAP capture live context=0x%llx table=0x%llx clone=0x%llx thunk=0x%llx thunk34=0x%llx module=0x%llx\n",
+      static_cast<unsigned long long>(context),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(table)),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(clone)),
+      static_cast<unsigned long long>(thunk),
+      static_cast<unsigned long long>(thunkUav),
+      static_cast<unsigned long long>(cave));
+   return true;
+}
+
 void apply_section_protections(HANDLE process, std::uint8_t *base, const IMAGE_NT_HEADERS64 &nt)
 {
    const auto *section = IMAGE_FIRST_SECTION(&nt);
@@ -519,6 +1135,11 @@ static bool g_presentHeadMeasured = false;
 // that chain is already known, so the later scan does not have to re-derive it.
 static DWORD64 g_chainObject = 0;
 static std::size_t g_scanTables = 0;
+// Swapchain candidate objects, carried from the scan helper's caller to the
+// mode-20 installer.  The installer has to try each of them until frames come
+// through the new entry, and the two live in different blocks.
+static DWORD64 g_candidateObjects[8]{};
+static std::size_t g_candidateCount = 0;
 static std::size_t g_scanSlots = 0;
 static std::size_t g_scanMatched = 0;
 
@@ -1625,7 +2246,7 @@ bool json_hex(const std::string &text, const char *key, std::uint64_t *out)
 // through MSOffsetDump.h.  Everything they use stays in the unnamed namespace
 // above, which is visible here for unqualified lookup.
 bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
-   std::wstring *error)
+   std::wstring *error, bool shipKit)
 {
    const auto fail = [error](const wchar_t *text) {
       if (error != nullptr) *error = text;
@@ -1771,9 +2392,11 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    if (!write_text_file(outDirectory / L"offsets.h", header))
       return fail(L"offsets.h could not be written");
 
-   // Ship the kit next to the offsets so the folder is self-contained.
+   // Ship the kit next to the offsets so the folder is self-contained.  A cache
+   // entry the runtime fills per build is read back as offsets.json alone, so the
+   // 100-plus MB of binaries beside it would be pure waste.
    wchar_t modulePath[MAX_PATH]{};
-   if (GetModuleFileNameW(nullptr, modulePath, MAX_PATH) != 0) {
+   if (shipKit && GetModuleFileNameW(nullptr, modulePath, MAX_PATH) != 0) {
       const std::filesystem::path source = std::filesystem::path(modulePath).parent_path();
       const std::filesystem::path target = outDirectory / L"bin";
       std::filesystem::create_directories(target, ignored);
@@ -1850,6 +2473,23 @@ bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid)
    if (!image_identity(process.get(), client->base, &stamp, &imageSize)) return false;
    if (imageSize != 0 && dump.clientSize != static_cast<std::uint64_t>(imageSize)) return false;
    if (dump.clientTimestamp != 0 && dump.clientTimestamp != stamp) return false;
+   return true;
+}
+
+bool client_build_identity(std::uint32_t pid, std::uint64_t *size, std::uint32_t *stamp)
+{
+   Handle process(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid));
+   if (!process) return false;
+   ModuleRange ranges[192]{};
+   const std::size_t count = module_ranges(pid, ranges, 192);
+   const ModuleRange *client = client_range(ranges, count);
+   if (client == nullptr) return false;
+   std::uint32_t localStamp = 0;
+   std::uint32_t localSize = 0;
+   if (!image_identity(process.get(), client->base, &localStamp, &localSize)) return false;
+   if (localSize == 0) return false;
+   if (size != nullptr) *size = localSize;
+   if (stamp != nullptr) *stamp = localStamp;
    return true;
 }
 
@@ -2200,6 +2840,93 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
          if (!write_remote(process, bridge + 0x3F0, &bridgeKey, sizeof(bridgeKey)))
             log("MANUALMAP bridge-key-write-failed\n");
+         // The entry-patch switch has to be in the page before the stub's thread
+         // exists: the stub reads it in run_init, and the later write in the
+         // post-map block was losing that race (bench stage 78 = gate refused).
+         {
+            wchar_t stageText[8]{};
+            const DWORD stageGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE",
+               stageText, 8);
+            const long stageSel = stageGot > 0 ? _wtol(stageText) : 0;
+            if (stageSel == 23 || stageSel == 24) {
+               // Default is the clone+cave route: not one byte of the client's code
+               // is patched, which is the shape the reference external uses and the
+               // only one that survives a section-integrity scan.  The prologue
+               // route stays as an opt-in for comparing the two.
+               DWORD64 wantInline = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
+               if (!write_remote(process, bridge + 0x360, &wantInline, sizeof(wantInline)))
+                  log("MANUALMAP route early-write-failed\n");
+               else
+                  log("MANUALMAP route early-write inline=%llu\n",
+                     static_cast<unsigned long long>(wantInline));
+               // Bisect: build the trampoline but arm no debug register, so a
+               // death after stage 61 is the Dr1 arm and nothing else.
+               if (flag_file_present(L"prismshade-om-buildonly.flag")) {
+                  DWORD64 buildOnly = 1;
+                  if (!write_remote(process, bridge + 0x368, &buildOnly, sizeof(buildOnly)))
+                     log("MANUALMAP om-buildonly-write-failed\n");
+                  else
+                     log("MANUALMAP om build-only: Dr1 will not be armed\n");
+               }
+               // Stop-early bisect: 1 = map and enter only, 2 = attach the context
+               // and stop.  Written before dispatch, like the inline word.
+               DWORD64 early = 0;
+               if (flag_file_present(L"prismshade-stop-after-map.flag")) early = 1;
+               else if (flag_file_present(L"prismshade-stop-after-attach.flag")) early = 2;
+               else if (flag_file_present(L"prismshade-stop-after-publish.flag")) early = 3;
+               else if (flag_file_present(L"prismshade-decode-only.flag")) early = 4;
+               // Inline write-patch route: trampoline plus a five-byte jump in the
+               // entry, and no debug register anywhere.  This is the mechanism the
+               // Present hook already proves on this image, pointed at the OM
+               // entry; the Dr1 arm it replaces is what ended the 16:55 client.
+               if (flag_file_present(L"prismshade-om-patch.flag")) {
+                  DWORD64 omPatch = 1;
+                  if (!write_remote(process, bridge + 0x390, &omPatch, sizeof(omPatch)))
+                     log("MANUALMAP om-patch-write-failed\n");
+                  else
+                     log("MANUALMAP om patch: entry will be patched, no Dr1\n");
+               }
+                // Bisect: stop right before the trampoline copy, so a survivor
+                // proves the copy is the kill and a death puts it earlier.
+                if (flag_file_present(L"prismshade-om-stop-before-copy.flag")) {
+                   DWORD64 noCopy = 1;
+                   if (!write_remote(process, bridge + 0x3B0, &noCopy, sizeof(noCopy)))
+                      log("MANUALMAP om-stop-copy-write-failed\n");
+                   else
+                      log("MANUALMAP om patch: parked before the trampoline copy\n");
+                }
+                // Bisect: park the patch immediately before it flips the entry's
+                // page, so a death with this flag up can only belong to the build.
+                if (flag_file_present(L"prismshade-om-stop-before-write.flag")) {
+                   DWORD64 parked = 1;
+                   if (!write_remote(process, bridge + 0x3A0, &parked, sizeof(parked)))
+                      log("MANUALMAP om-stop-write-failed\n");
+                   else
+                      log("MANUALMAP om patch: parked before the page flip\n");
+                }
+               // No-trampoline route: Dr1 only, the detour calls the real entry
+               // with the breakpoint cleared for its own thread.
+               if (flag_file_present(L"prismshade-om-notrampoline.flag")) {
+                  DWORD64 noTramp = 1;
+                  if (!write_remote(process, bridge + 0x380, &noTramp, sizeof(noTramp)))
+                     log("MANUALMAP om-notrampoline-write-failed\n");
+                  else
+                     log("MANUALMAP om no-trampoline: nothing of dxgi is copied\n");
+               }
+               if (early != 0) {
+                  if (!write_remote(process, bridge + 0x370, &early, sizeof(early)))
+                     log("MANUALMAP stop-early-write-failed\n");
+                  else if (early == 1)
+                     log("MANUALMAP stop-early=map: the stub will not touch the client\n");
+                  else if (early == 2)
+                     log("MANUALMAP stop-early=attach: the stub stops after the context\n");
+                  else if (early == 3)
+                     log("MANUALMAP stop-early=publish: the stub stops before the entry patch\n");
+                  else
+                     log("MANUALMAP stop-early=decode: the prologue is read, nothing copied\n");
+               }
+            }
+         }
          log("MANUALMAP bridge=%p size=%lu\n", bridge, static_cast<unsigned long>(kBridgeBytes));
       } else {
          log("MANUALMAP bridge-alloc-failed error=%lu\n", GetLastError());
@@ -2270,8 +2997,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       wchar_t bodyText[16]{};
       const DWORD bodyGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE", bodyText, 16);
       // 9 is the stub's dry run: decode and range-check the patch, write nothing.
-      if (bodyGot > 0 && bodyGot < 16 && bodyText[0] >= L'1' && bodyText[0] <= L'9')
-         argument.bodyStage = static_cast<DWORD>(bodyText[0] - L'0');
+      // 1..24, not 1..15.  The upper bound was written when the body stages
+      // stopped at 9, and it silently discarded every external stage: 24 became
+      // 4, the stub's sampling gate (`>= 23 && <= 24`) never opened, and the
+      // 06:53 run counted om33=39986 with samples=0 and ok=0 for the whole
+      // session.  The launcher has been asking for 24 all along.
+      if (bodyGot > 0 && bodyGot <= 24 && bodyText[0] >= L'1' && bodyText[0] <= L'9')
+         // The whole string, not its first digit: mode 18 was arriving as 1 and
+         // the stub silently fell through to the inline path.
+         argument.bodyStage = static_cast<DWORD>(_wtoi(bodyText));
    }
    argument.ntStub = 0;
    {
@@ -2351,12 +3085,36 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    if (start && argument.hookTargets[0] != 0) {
       const DWORD64 present = argument.hookTargets[0];
       const DWORD64 anchor = present & ~static_cast<DWORD64>(0xFFFF);
+      // The OM entry patch takes an absolute jump, so its trampoline needs no
+      // proximity to dxgi at all.  The walk below exists only for Present's
+      // five-byte rel32 form.  Worse, a page placed against dxgi's image base is
+      // the one every live run has died writing a prologue into - see the note in
+      // build_call_trampoline - so the absolute route asks for an ordinary
+      // allocation with no address hint and takes whatever the target hands back.
+      const bool absoluteOnly = (argument.bodyStage == 23 || argument.bodyStage == 24)
+         && flag_file_present(L"prismshade-om-patch.flag");
+      if (absoluteOnly) {
+         // Writable only.  The runtime fills this page and then promotes it to
+         // execute-read itself, so a fresh RWX allocation never exists inside a
+         // guarded client.  That allocation shape is the one thing every death on
+         // the OM route has in common with the bench, where it is harmless.
+         // 0x8000, not 0x10000.  Hyperion's YARA pass walks executable
+         // allocations with a 0xA000 (40960 byte) floor, so a 64 KiB page is
+         // scanned and a 32 KiB one is not.  The relay needs 128 bytes per patch
+         // and three patches total, so this page is still mostly room.
+         auto *page = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x8000,
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+         if (page != nullptr) {
+            argument.trampolineBase = reinterpret_cast<DWORD64>(page);
+            argument.trampolineSize = 0x8000;
+         }
+      }
       for (DWORD64 step = 0x10000; step < 0x40000000ULL && argument.trampolineBase == 0;
            step += 0x10000) {
          for (int direction = 0; direction < 2 && argument.trampolineBase == 0; ++direction) {
             const DWORD64 candidate = direction == 0 ? anchor + step : anchor - step;
             auto *page = static_cast<std::uint8_t *>(VirtualAllocEx(process,
-               reinterpret_cast<void *>(static_cast<std::uintptr_t>(candidate)), 0x10000,
+               reinterpret_cast<void *>(static_cast<std::uintptr_t>(candidate)), 0x8000,
                MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
             if (page == nullptr) continue;
             const DWORD64 placed = reinterpret_cast<DWORD64>(page);
@@ -2372,36 +3130,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       log("MANUALMAP trampoline=0x%llx size=%lu\n",
          static_cast<unsigned long long>(argument.trampolineBase),
          static_cast<unsigned long>(argument.trampolineSize));
-      // The inline detour writes twelve bytes into Present's own code page.  The
-      // protection is flipped here, by a process that already holds VM rights,
-      // so the injected image never has to call a memory API of its own.
-      // A window around Present, not just its first page: DXGI can move the
-      // live entry to another function in the same image after the first frame,
-      // and the rebind patches that one too.  The window is prepared here so the
-      // injected image never calls a protection API.
-      // Protect only what is actually mapped around Present.  A fixed window ran
-      // off the end of dxgi's image on the live client and failed with
-      // ERROR_INVALID_ADDRESS (487), leaving the patch site read-only.
-      const DWORD64 presentBase = static_cast<DWORD64>(present) & ~static_cast<DWORD64>(0xFFF);
-      DWORD64 protectBase = presentBase;
-      DWORD64 protectSize = 0x1000;
-      MEMORY_BASIC_INFORMATION presentRegion{};
-      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(presentBase), &presentRegion,
-             sizeof(presentRegion)) == sizeof(presentRegion)) {
-         const DWORD64 regionBase = reinterpret_cast<DWORD64>(presentRegion.BaseAddress);
-         const DWORD64 regionEnd = regionBase + presentRegion.RegionSize;
-         protectBase = presentBase > regionBase + 0x40000 ? presentBase - 0x40000 : regionBase;
-         protectSize = regionEnd > protectBase ? regionEnd - protectBase : 0x1000;
-         if (protectSize > 0xC0000) protectSize = 0xC0000;
-      }
-      DWORD presentOldProtect = 0;
-      if (VirtualProtectEx(process,
-             reinterpret_cast<void *>(static_cast<std::uintptr_t>(protectBase)),
-             static_cast<SIZE_T>(protectSize), PAGE_EXECUTE_READWRITE, &presentOldProtect))
-         log("MANUALMAP present-page writable old=0x%lx\n",
-            static_cast<unsigned long>(presentOldProtect));
-      else
-         log("MANUALMAP present-page protect-failed error=%lu\n", GetLastError());
+      // The inline detour writes five bytes into a code page of the client's
+      // own image, and the page is flipped here rather than from inside.
+      make_code_writable(process, static_cast<DWORD64>(present), "present-page");
    }
    // External probe for the vtable-swap route.  Read-only; the client keeps
    // rendering and nothing of ours is mapped when this runs.
@@ -2449,14 +3180,33 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             static_cast<unsigned long long>(swapchainHits[i]),
             static_cast<unsigned long long>(slotHits[i]),
             static_cast<unsigned long long>(refHits[i]));
+      g_candidateCount = 0;
+      for (std::size_t i = 0; i < hitCount && i < 8; ++i)
+         g_candidateObjects[g_candidateCount++] = swapchainHits[i];
       // Only the swapchain's own table points slot 8 at dxgi!Present; the others
       // are lookalike methods whose bytes happen to start the same way.
-      // Only a table whose Present slot is dxgi!Present belongs to a swapchain.
-      // Swapping any other object's table kills the client before the detour
-      // runs, which is indistinguishable from detection until this is enforced.
       std::size_t chosen = hitCount;
       for (std::size_t i = 0; i < hitCount; ++i)
          if (slotHits[i] == argument.hookTargets[0]) { chosen = i; break; }
+      // A failed local probe leaves hookTargets[0] at zero, and then nothing
+      // can ever match Present: that run chose index 2 with object 0x0 and
+      // the stub refused it at stage 3 with 1168.  The scan still knows
+      // which table is a swapchain, because its slot 8 lands inside dxgi's
+      // own image where no lookalike table points.  Adopt that entry as
+      // Present so the route completes instead of dying on a silent probe.
+      if (chosen == hitCount && argument.hookTargets[0] == 0 && dxgiBase != 0) {
+         for (std::size_t i = 0; i < hitCount; ++i) {
+            const DWORD64 slot = slotHits[i];
+            if (slot >= static_cast<DWORD64>(dxgiBase)
+                && slot < static_cast<DWORD64>(dxgiBase) + dxgiSpan) {
+               chosen = i;
+               argument.hookTargets[0] = slot;
+               log("MANUALMAP present-from-candidate slot=0x%llx\n",
+                  static_cast<unsigned long long>(slot));
+               break;
+            }
+         }
+      }
       wchar_t indexText[8]{};
       if (GetEnvironmentVariableW(L"PRISMSHADE_SWAPCHAIN_INDEX", indexText, 8) > 0
           && indexText[0] >= L'0' && indexText[0] < L'0' + 8)
@@ -2470,6 +3220,12 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       log("MANUALMAP swapchain-chosen index=%zu object=0x%llx reshade=%u\n", chosen,
          static_cast<unsigned long long>(argument.swapchainObject),
          remote_module_base(targetPid, L"ReShade64.dll") != 0 ? 1U : 0U);
+      // The chain calls whatever its slot 8 holds, and that is the entry the stub
+      // patches - not necessarily the export resolved above.  Leaving that page
+      // read-only is what the stub refused at stage 63 with protection 0x80.
+      if (chosen < hitCount) {
+         make_code_writable(process, slotHits[chosen], "chain-present-page");
+      }
       // The scan only sees a table whose Present slot lands in dxgi, and on a
       // hidden or freshly presented swapchain that table is not always present.
       // An operator who already knows the object - from an offset dump, or from
@@ -3134,21 +3890,28 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // seconds so the next run pins the moment of death.
    if (payload != nullptr) {
       DWORD watched = 0xFFFFFFFF;
-      for (int tick = 0; tick < 30; ++tick) {
+      std::uint64_t relayDone = 0;
+      for (int tick = 0; tick < 300; ++tick) {
          DWORD runtimeNow = 0;
          if (ReadProcessMemory(process,
                 reinterpret_cast<const std::uint8_t *>(payload) + offsetof(ManualMapArg, stage),
                 &runtimeNow, sizeof(runtimeNow), nullptr) && runtimeNow != watched) {
-            log("MANUALMAP watch t=%dms stage=%lu\n", tick * 100,
+            log("MANUALMAP watch t=%dms stage=%lu\n", tick * 10,
                static_cast<unsigned long>(runtimeNow));
             watched = runtimeNow;
          }
          if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
-            log("MANUALMAP watch client-gone t=%dms stage=%lu\n", tick * 100,
+            log("MANUALMAP watch client-gone t=%dms stage=%lu\n", tick * 10,
                static_cast<unsigned long>(watched));
             break;
          }
-         Sleep(100);
+         // The OM route publishes its trampoline image rather than copying it;
+         // completing that handoff is this host's job, on the same thread that
+         // is already sampling the stage word.
+         if (argument.bridgeBase != 0)
+            complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
+               &relayDone);
+         Sleep(10);
       }
    }
 
@@ -3161,6 +3924,342 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    log("MANUALMAP entry-result result=%lu stage=%lu peak=%lu\n",
       static_cast<unsigned long>(entryResult), static_cast<unsigned long>(finalStage),
       static_cast<unsigned long>(maxRuntimeStage));
+   // The detours keep their own counts: a patch that is installed but never called
+   // and a detour that is called without a depth view need different fixes.
+   if (argument.bridgeBase != 0) {
+      std::uint64_t counters[6]{};
+      if (read_remote(process, reinterpret_cast<const void *>(
+             static_cast<std::uintptr_t>(argument.bridgeBase) + 0x5A0),
+             counters, sizeof(counters))) {
+         log("MANUALMAP detour-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu\n",
+            static_cast<unsigned long long>(counters[0]),
+            static_cast<unsigned long long>(counters[1]),
+            static_cast<unsigned long long>(counters[2]),
+            static_cast<unsigned long long>(counters[3]),
+            static_cast<unsigned long long>(counters[4]),
+            static_cast<unsigned long long>(counters[5]));
+      }
+   }
+   // The stub parks its last memory-API refusal in the arg page's reserved word.
+   // A failing protect inside a guarded client is worth one line.
+   if (payload != nullptr) {
+      DWORD64 stubLastError = 0;
+      if (ReadProcessMemory(process,
+             reinterpret_cast<const std::uint8_t *>(payload) + offsetof(ManualMapArg, eventHandle),
+             &stubLastError, sizeof(stubLastError), nullptr)
+          && stubLastError != 0) {
+         log("MANUALMAP stub-memory-error=%llu stage=%lu\n",
+            static_cast<unsigned long long>(stubLastError),
+            static_cast<unsigned long>(finalStage));
+      }
+   }
+
+   // Table swap, host side.  The runtime published its Present entry; the copy of
+   // the object's method table, the patched slot and the object's pointer are all
+   // written from here, so no memory API runs inside the client and no code page
+   // is touched anywhere.  This is the shape the reference external uses.
+   // bodyStage 18 is the runtime's own external-swap mode.  It travels in the
+   // argument page rather than an environment variable: the client was launched
+   // long before this process existed, so it never inherits our environment and
+   // an env-selected mode silently fell through to the inline path.
+   // Bisect: the stub still maps, arms and acquires the context; the table clone
+   // and its cave thunk are not written at all.  The probe-only run published a
+   // viewport and then died, so this removes the last two writes this host makes
+   // into the client and leaves only the stub's own bring-up.
+   const bool cloneSkipped = flag_file_present(L"prismshade-no-clone.flag");
+   if (cloneSkipped)
+      log("MANUALMAP clone-skipped object=0x%llx no-writes\n",
+         static_cast<unsigned long long>(argument.swapchainObject));
+   // With the clone skipped the capture can still be installed: the stub now
+   // publishes its request from run_init on our own thread, so nothing here needs
+   // a Present hook to exist first.  That is the depth route with no swapchain
+   // write anywhere - the experiment this bisect was built to reach.
+   // The inline-entry route patches OMSetRenderTargets' own prologue inside
+   // d3d11's .text - three altered function entries in image code.  A client that
+   // hashes its loaded sections sees that and ends the process seconds later,
+   // which is the late death the logs show: a clean three seconds, then gone.
+   // The reference external never writes a prologue.  It clones the method table
+   // into a private page, points one slot at a thunk that lives in a code cave of
+   // an already-loaded module, and flips the object's vptr from outside.  That is
+   // install_context_capture, so it is the default now; the prologue route stays
+   // available behind prismshade-inline-om.flag for comparing the two.
+   const bool inlineOm = (argument.bodyStage == 23 || argument.bodyStage == 24)
+      && flag_file_present(L"prismshade-inline-om.flag");
+   if (inlineOm) {
+      log("MANUALMAP inline-om route: capture install skipped, entry patched by the stub\n");
+      // The word lived inside install_context_capture, which this route skips, so
+      // the stub never saw it and patched nothing.  It is written here instead.
+      if (argument.bridgeBase != 0) {
+         DWORD64 wantInline = 1;
+         const BOOL wrote = WriteProcessMemory(process,
+            reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase) + 0x360),
+            &wantInline, sizeof(wantInline), nullptr);
+         log("MANUALMAP inline-om word written=%d error=%lu\n",
+            wrote ? 1 : 0, wrote ? 0UL : GetLastError());
+      }
+   }
+   if (entryResult == ERROR_SUCCESS && start && cloneSkipped && !inlineOm
+       && (argument.bodyStage == 23 || argument.bodyStage == 24)) {
+      if (!install_context_capture(process, targetPid, argument.bridgeBase))
+         log("MANUALMAP capture not-installed\n");
+   }
+   // The clone exists to carry a table copy for the flip route.  On the inline
+   // route nothing reads it, and every live run still allocated it and wrote a
+   // thunk into it - a write into the client nothing needs.
+   if (entryResult == ERROR_SUCCESS && start && argument.swapchainObject != 0
+       && !cloneSkipped && !inlineOm
+       && (argument.bodyStage == 18 || argument.bodyStage == 19
+           || argument.bodyStage == 20 || argument.bodyStage == 21
+          || argument.bodyStage == 22 || argument.bodyStage == 23
+          || argument.bodyStage == 24)) {
+      {
+         DWORD64 detour = 0;
+         const auto bridgeAddress = reinterpret_cast<LPCVOID>(
+            static_cast<std::uintptr_t>(argument.bridgeBase) + 0x300);
+         if (argument.bridgeBase != 0
+             && ReadProcessMemory(process, bridgeAddress, &detour, sizeof(detour), nullptr)
+             && detour != 0) {
+            void *table = nullptr;
+            if (ReadProcessMemory(process,
+                   reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(argument.swapchainObject)),
+                   &table, sizeof(table), nullptr) && table != nullptr) {
+               constexpr std::size_t kEntries = 64;   // Present is slot 8; 64 covers IDXGISwapChain
+               DWORD64 entries[kEntries]{};
+               if (argument.bodyStage >= 20) {
+                  // Reference shape: the entry the chain calls lives in a code cave
+                  // inside a loaded module (image code, RX), the clone is a plain
+                  // data page, and the object's vptr is pointed one qword in so the
+                  // RTTI/COL slot below it is preserved byte for byte.
+                  DWORD64 thunk = 0;
+                  DWORD64 caveBase = 0;
+                  if (!install_cave_thunk(process, targetPid, detour, &thunk, &caveBase)) {
+                     log("MANUALMAP slot-patch cave-missing\n");
+                  } else {
+                     log("MANUALMAP col-clone cave=0x%llx module=0x%llx thunk=0x%llx\n",
+                        static_cast<unsigned long long>(thunk),
+                        static_cast<unsigned long long>(caveBase),
+                        static_cast<unsigned long long>(thunk));
+                     // A table can carry dxgi!Present in slot 8 and still belong
+                     // to an object the client never calls through, so the pick
+                     // is a coin flip per boot.  Flip each candidate and watch
+                     // the marker: the first one that receives frames is the
+                     // real chain, and every dead one is put back untouched.
+                     std::size_t probeCount = 0;
+                     DWORD64 probeOrder[8]{};
+                     for (std::size_t i = 0; i < g_candidateCount && i < 8; ++i)
+                        probeOrder[probeCount++] = g_candidateObjects[i];
+                     if (probeCount == 0 && argument.swapchainObject != 0)
+                        probeOrder[probeCount++] = argument.swapchainObject;
+                     bool livePicked = false;
+                     for (std::size_t pick = 0; pick < probeCount; ++pick) {
+                     void *probeTable = nullptr;
+                     if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(
+                            static_cast<std::uintptr_t>(probeOrder[pick])),
+                            &probeTable, sizeof(probeTable), nullptr)
+                         || probeTable == nullptr)
+                        continue;
+                     DWORD64 column = 0;
+                     const DWORD64 vptr = static_cast<DWORD64>(
+                        reinterpret_cast<std::uintptr_t>(probeTable));
+                     ReadProcessMemory(process, reinterpret_cast<LPCVOID>(
+                        static_cast<std::uintptr_t>(vptr - 8)), &column, sizeof(column), nullptr);
+                     constexpr std::size_t kCloneEntries = 64;
+                     DWORD64 original[kCloneEntries]{};
+                     log("MANUALMAP col-clone reading vptr=0x%llx\n",
+                        static_cast<unsigned long long>(vptr));
+                     if (ReadProcessMemory(process, probeTable, original, sizeof(original), nullptr)) {
+                        auto *clone = static_cast<DWORD64 *>(VirtualAllocEx(process, nullptr,
+                           sizeof(DWORD64) + sizeof(original), MEM_COMMIT | MEM_RESERVE,
+                           PAGE_READWRITE));
+                        log("MANUALMAP col-clone alloc=0x%llx\n",
+                           static_cast<unsigned long long>(
+                              reinterpret_cast<std::uintptr_t>(clone)));
+                        // The clone is built in local memory and written in one
+                        // call: `clone` is a remote address and must never be
+                        // dereferenced here.
+                        std::vector<DWORD64> staged(1 + kCloneEntries, 0);
+                        staged[0] = column;                      // the qword below the vptr
+                        std::memcpy(staged.data() + 1, original, sizeof(original));
+                        staged[1 + 8] = thunk;                   // Present, now image code
+                        if (clone != nullptr
+                            && WriteProcessMemory(process, clone, staged.data(),
+                                  staged.size() * sizeof(DWORD64), nullptr)) {
+                           auto *redirected = reinterpret_cast<void *>(clone + 1);
+                           // The object's own first qword is the vptr to replace;
+                           // `table` is that vptr's value, and writing there would
+                           // scribble on dxgi's table instead of redirecting.
+                           if (WriteProcessMemory(process,
+                                  reinterpret_cast<void *>(
+                                     static_cast<std::uintptr_t>(probeOrder[pick])),
+                                  &redirected, sizeof(redirected), nullptr)) {
+                              log("MANUALMAP col-clone object=0x%llx vptr=0x%llx clone=0x%llx cave=0x%llx thunk=0x%llx module=0x%llx\n",
+                                 static_cast<unsigned long long>(probeOrder[pick]),
+                                 static_cast<unsigned long long>(vptr),
+                                 static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(clone)),
+                                 static_cast<unsigned long long>(thunk),
+                                 static_cast<unsigned long long>(thunk),
+                                 static_cast<unsigned long long>(caveBase));
+                              // Did the frames actually come through the new
+                              // entry?  The marker is bumped before any work, so
+                              // a flat counter means the chain never called it.
+                              DWORD64 seen = 0;
+                              DWORD stageSeen = finalStage;
+                              for (int tick = 0; tick < 30; ++tick) {
+                                 DWORD64 now = 0;
+                                 DWORD runtimeStage = 0;
+                                 if (payload != nullptr
+                                     && ReadProcessMemory(process,
+                                           reinterpret_cast<const std::uint8_t *>(payload)
+                                              + offsetof(ManualMapArg, stage),
+                                           &runtimeStage, sizeof(runtimeStage), nullptr)
+                                     && runtimeStage != stageSeen) {
+                                    stageSeen = runtimeStage;
+                                    log("MANUALMAP detour-stage=%lu t=%dms\n",
+                                       static_cast<unsigned long>(runtimeStage), tick * 100);
+                                 }
+                                 if (argument.bridgeBase != 0
+                                     && ReadProcessMemory(process,
+                                           reinterpret_cast<LPCVOID>(
+                                              static_cast<std::uintptr_t>(argument.bridgeBase)
+                                              + 0x3F8),
+                                           &now, sizeof(now), nullptr)
+                                     && now != seen) {
+                                    seen = now;
+                                    log("MANUALMAP detour-entries=%llu t=%dms\n",
+                                       static_cast<unsigned long long>(now), tick * 100);
+                                 }
+                                 Sleep(100);
+                              }
+                              if (seen == 0) {
+                                 // A flat marker is not proof of a dead candidate:
+                                 // an unfocused or still-loading client presents
+                                 // nothing, and every candidate reads flat.  The
+                                 // table itself still says which object is the
+                                 // chain - slot 8 pointing at dxgi!Present - so
+                                 // that one is kept and the marker decides once
+                                 // frames come back.  Reverting it here is what
+                                 // left the last boot with no detour at all.
+                                 const bool structural = original[8] == argument.hookTargets[0];
+                                 if (structural) {
+                                    argument.swapchainObject = probeOrder[pick];
+                                    livePicked = true;
+                                    log("MANUALMAP col-clone kept index=%zu object=0x%llx reason=structural\n",
+                                       pick,
+                                       static_cast<unsigned long long>(probeOrder[pick]));
+                                    // Keeping the clone skips the live branch below,
+                                    // and the capture slot lives there.  Without
+                                    // this the session keeps its detour and never
+                                    // installs the slot that feeds depth - which is
+                                    // exactly how the 31144 run ended at stage 8.
+                                    if (argument.bodyStage >= 23 && argument.bodyStage <= 24
+                                        && !inlineOm) {
+                                       if (!install_context_capture(process, targetPid,
+                                              argument.bridgeBase))
+                                          log("MANUALMAP capture not-installed\n");
+                                    }
+                                    break;
+                                 }
+                                 // Nothing called the new entry, so this was
+                                 // never the presenting chain: restore the
+                                 // object's own table and drop the clone.
+                                 const DWORD64 restoredVptr = vptr;
+                                 WriteProcessMemory(process,
+                                    reinterpret_cast<void *>(
+                                       static_cast<std::uintptr_t>(probeOrder[pick])),
+                                    &restoredVptr, sizeof(restoredVptr), nullptr);
+                                 if (clone != nullptr)
+                                    VirtualFreeEx(process, clone, 0, MEM_RELEASE);
+                                 log("MANUALMAP col-clone dead index=%zu object=0x%llx\n",
+                                    pick,
+                                    static_cast<unsigned long long>(probeOrder[pick]));
+                              } else {
+                                 argument.swapchainObject = probeOrder[pick];
+                                 livePicked = true;
+                                 log("MANUALMAP col-clone live index=%zu object=0x%llx entries=%llu\n",
+                                    pick,
+                                    static_cast<unsigned long long>(probeOrder[pick]),
+                                    static_cast<unsigned long long>(seen));
+                                 // Frames are coming through the clone, so the
+                                 // capture slot goes on next: same clone shape,
+                                 // same cave tactic, on the immediate context the
+                                 // runtime resolved for itself.
+                                 // Only the capture modes ask for it: 20/21/22 keep
+                                 // the shape they were measured with, so a
+                                 // regression here cannot be confused with one
+                                 // there.
+                                 if (argument.bodyStage >= 23 && argument.bodyStage <= 24
+                                     && !inlineOm) {
+                                    if (!install_context_capture(process, targetPid,
+                                           argument.bridgeBase))
+                                       log("MANUALMAP capture not-installed\n");
+                                 }
+                              }
+                           } else {
+                              log("MANUALMAP col-clone flip-failed error=%lu\n", GetLastError());
+                           }
+                        } else {
+                           log("MANUALMAP col-clone alloc-failed error=%lu\n", GetLastError());
+                        }
+                     } else {
+                        log("MANUALMAP col-clone read-failed error=%lu\n", GetLastError());
+                     }
+                     if (livePicked) break;
+                     }
+                     if (!livePicked)
+                        log("MANUALMAP col-clone no-live-candidate tried=%zu\n", probeCount);
+                  }
+               } else if (argument.bodyStage == 19) {
+                  // In-place slot patch.  The object's own pointer stays exactly
+                  // as the client set it, so a check on the pointer sees nothing;
+                  // only one entry of the module's table changes, and that page's
+                  // protection is flipped from outside, never from in-image code.
+                  auto *slot = reinterpret_cast<void *>(
+                     static_cast<std::uintptr_t>(reinterpret_cast<std::uintptr_t>(table))
+                     + 8 * sizeof(void *));
+                  DWORD oldProtect = 0;
+                  if (VirtualProtectEx(process, slot, sizeof(void *), PAGE_READWRITE, &oldProtect)
+                      && WriteProcessMemory(process, slot, &detour, sizeof(detour), nullptr)) {
+                     DWORD restored = 0;
+                     VirtualProtectEx(process, slot, sizeof(void *), oldProtect, &restored);
+                     log("MANUALMAP slot-patch table=0x%llx slot=0x%llx detour=0x%llx old=0x%lx\n",
+                        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(table)),
+                        static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(slot)),
+                        static_cast<unsigned long long>(detour),
+                        static_cast<unsigned long>(oldProtect));
+                  } else {
+                     log("MANUALMAP slot-patch failed error=%lu\n", GetLastError());
+                  }
+               } else if (ReadProcessMemory(process, table, entries, sizeof(entries), nullptr)) {
+                  entries[8] = detour;
+                  auto *copy = static_cast<DWORD64 *>(VirtualAllocEx(process, nullptr,
+                     sizeof(entries), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+                  if (copy != nullptr
+                      && WriteProcessMemory(process, copy, entries, sizeof(entries), nullptr)) {
+                     if (WriteProcessMemory(process,
+                            reinterpret_cast<void *>(
+                               static_cast<std::uintptr_t>(argument.swapchainObject)),
+                            &copy, sizeof(copy), nullptr))
+                        log("MANUALMAP table-swap object=0x%llx table=0x%llx copy=0x%llx slot8=0x%llx\n",
+                           static_cast<unsigned long long>(argument.swapchainObject),
+                           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(table)),
+                           static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(copy)),
+                           static_cast<unsigned long long>(detour));
+                     else
+                        log("MANUALMAP table-swap flip-failed error=%lu\n", GetLastError());
+                  } else {
+                     log("MANUALMAP table-swap write-failed error=%lu\n", GetLastError());
+                  }
+               } else {
+                  log("MANUALMAP table-swap read-failed error=%lu\n", GetLastError());
+               }
+            } else {
+               log("MANUALMAP table-swap object-unreadable error=%lu\n", GetLastError());
+            }
+         } else {
+            log("MANUALMAP table-swap no-detour\n");
+         }
+      }
+   }
 
    // Nothing reads the stub, argument or control page after this point - but
    // the thread-pool dispatch leaves a worker parked on the stub's final

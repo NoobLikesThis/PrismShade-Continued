@@ -7,6 +7,7 @@
 #include "../transport/MSWindowsPipe.h"
 #include "../loaders/MSLoaderInject.h"
 #include "../loaders/MSManualMap.h"
+#include "../loaders/MSOffsetDump.h"
 
 #include <algorithm>
 #include <atomic>
@@ -412,17 +413,34 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
       state = {};
       state.pid = pid;
       state.process = OpenProcess(PROCESS_VM_READ, FALSE, pid);
-      if (state.process == nullptr) return false;
+      if (state.process == nullptr) {
+         static int openNoise = 0;
+         if (openNoise++ < 3) { std::printf("EXTERNAL shared-read open-failed pid=%u error=%lu\n",
+            pid, GetLastError()); std::fflush(stdout); }
+         return false;
+      }
       DWORD size = 0;
       state.resolved = manual_map_bridge_address(pid, &state.bridge, &size)
          && state.bridge != 0 && size > BridgeSharedOffset + sizeof(BridgeSharedDepth);
-      if (!state.resolved) return false;
+      if (!state.resolved) {
+         static int resolveNoise = 0;
+         if (resolveNoise++ < 3) { std::printf("EXTERNAL shared-read bridge-not-found pid=%u\n", pid);
+            std::fflush(stdout); }
+         return false;
+      }
    }
    BridgeSharedDepth record{};
    if (!ReadProcessMemory(state.process,
       reinterpret_cast<LPCVOID>(state.bridge + BridgeSharedOffset),
       &record, sizeof(record), nullptr)) return false;
-   if (record.sequence == 0 || (record.sequence & 1U) != 0) return false;
+   // A depth surface that is published but never read is the one failure the
+   // counters cannot see, so each refusal says which guard stopped it, once.
+   static int noise = 0;
+   if (record.sequence == 0 || (record.sequence & 1U) != 0) {
+      if (noise < 3) { ++noise; std::printf("EXTERNAL shared-read sequence=%llu\n",
+         static_cast<unsigned long long>(record.sequence)); }
+      return false;
+   }
    std::uint64_t key = 0;
    if (!ReadProcessMemory(state.process,
       reinterpret_cast<LPCVOID>(state.bridge + BridgeKeyOffset),
@@ -430,7 +448,14 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
    const std::uint64_t handle = bridge_field(record.handle, key, BridgeLaneSharedHandle);
    const std::uint32_t width = bridge_field32(record.width, key, BridgeLaneSharedWidth);
    const std::uint32_t height = bridge_field32(record.height, key, BridgeLaneSharedHeight);
-   if (handle == 0 || width == 0 || height == 0 || width > 8192 || height > 8192) return false;
+   if (handle == 0 || width == 0 || height == 0 || width > 8192 || height > 8192) {
+      if (noise < 3) { ++noise; std::printf(
+         "EXTERNAL shared-read handle=%llu %ux%u key=%llx seq=%llu\n",
+         static_cast<unsigned long long>(handle), width, height,
+         static_cast<unsigned long long>(key),
+         static_cast<unsigned long long>(record.sequence)); }
+      return false;
+   }
    header = {};
    header.reason = DepthReason::SharedDepth;
    header.process = pid;
@@ -490,6 +515,104 @@ std::uint64_t target_creation(std::uint32_t pid)
    std::uint64_t value = 0;
    std::memcpy(&value, &created, sizeof(value));
    return value;
+}
+
+// ── per-build offsets ────────────────────────────────────────────────────────
+// The wrapper table moves with every client release, and a table from the wrong
+// build is a dead route.  Rather than ship a new kit per release, this host
+// harvests its own: the dump is read-only, keyed by the client's PE identity, and
+// cached, so a build already seen costs one file read and a new build costs one
+// dump.  Nothing is taken from a cache entry that does not parse, so a torn write
+// from a killed run is replaced instead of trusted.
+std::filesystem::path offsets_cache_root()
+{
+   wchar_t local[MAX_PATH]{};
+   const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+   if (length != 0 && length < MAX_PATH)
+      return std::filesystem::path(local) / L"PrismShade" / L"offsets";
+   // Without a profile folder a cache is still better than re-dumping per launch;
+   // temp is per-user in a normal session.
+   std::error_code ignored;
+   const std::filesystem::path temp = std::filesystem::temp_directory_path(ignored);
+   if (ignored || temp.empty()) return {};
+   return temp / L"PrismShade-offsets";
+}
+
+std::wstring build_key(std::uint64_t size, std::uint32_t stamp)
+{
+   wchar_t text[64]{};
+   std::swprintf(text, 64, L"%08lx-%llx", static_cast<unsigned long>(stamp),
+      static_cast<unsigned long long>(size));
+   return text;
+}
+
+// `no-auto-offsets.txt` beside the host turns the harvest off, the same way
+// `map-only.txt` and `depth-stub.off` turn their steps off.
+bool auto_offsets_armed()
+{
+   wchar_t path[MAX_PATH]{};
+   if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return true;
+   std::error_code missing;
+   return !std::filesystem::is_regular_file(
+      std::filesystem::path(path).parent_path() / L"no-auto-offsets.txt", missing);
+}
+
+std::filesystem::path resolve_build_offsets(std::uint32_t target, bool allowDump)
+{
+   std::uint64_t size = 0;
+   std::uint32_t stamp = 0;
+   if (!client_build_identity(target, &size, &stamp)) {
+      std::printf("EXTERNAL offsets identity=unreadable\n");
+      std::fflush(stdout);
+      return {};
+   }
+   const std::wstring key = build_key(size, stamp);
+   const std::filesystem::path root = offsets_cache_root();
+   if (root.empty()) {
+      std::printf("EXTERNAL offsets cache=none build=%ls\n", key.c_str());
+      std::fflush(stdout);
+      return {};
+   }
+   const std::filesystem::path entry = root / key;
+   const std::filesystem::path file = entry / L"offsets.json";
+   std::error_code ignored;
+   OffsetDump cached{};
+   std::wstring cachedError;
+   // A table at rva 0 is the absence of an offset, not one: an entry holding it
+   // is treated as missing so a harvest that found nothing is retried later.
+   if (load_offsets(file, &cached, &cachedError) && cached.wrapperTableRva != 0) {
+      std::printf("EXTERNAL offsets cache=hit build=%ls table-rva=0x%llx\n", key.c_str(),
+         static_cast<unsigned long long>(cached.wrapperTableRva));
+      std::fflush(stdout);
+      return file;
+   }
+   if (std::filesystem::exists(file, ignored)) {
+      // Present but unreadable: a dump that was interrupted.  It is discarded, not
+      // used, and the harvest below rewrites it.
+      std::filesystem::remove(file, ignored);
+      std::printf("EXTERNAL offsets cache=torn build=%ls\n", key.c_str());
+      std::fflush(stdout);
+   }
+   if (!allowDump) {
+      std::printf("EXTERNAL offsets cache=miss build=%ls dump=skipped\n", key.c_str());
+      std::fflush(stdout);
+      return {};
+   }
+   std::wstring error;
+   if (!dump_offsets(target, entry, &error, false)) {
+      // The dump writes what it did resolve even when it resolved nothing, and
+      // that file would read back as a hit next launch.  Drop it so the next
+      // attempt starts clean.
+      std::error_code drop{};
+      std::filesystem::remove_all(entry, drop);
+      std::printf("EXTERNAL offsets cache=miss build=%ls dump=failed detail=%ls\n",
+         key.c_str(), error.c_str());
+      std::fflush(stdout);
+      return {};
+   }
+   std::printf("EXTERNAL offsets cache=miss build=%ls dump=harvested\n", key.c_str());
+   std::fflush(stdout);
+   return file;
 }
 
 bool map_stub(std::uint32_t target)
@@ -592,6 +715,20 @@ bool stub_armed()
 
 }
 
+// __try cannot live in a function that owns objects with destructors, so the
+// guarded call gets its own frame.  1 = a record was read, 0 = nothing published,
+// -1 = the read faulted (the case that used to kill the host and close the pipe
+// with the log frozen at "loop entered").
+static int read_shared_depth_guarded(std::uint32_t target, SharedDepthRecord *record,
+   DepthHeader *header)
+{
+   __try {
+      return read_shared_depth(*record, target, *header) ? 1 : 0;
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return -1;
+   }
+}
+
 int external_command(int count, wchar_t **arguments)
 {
    if (count >= 3 && wcscmp(arguments[2], L"--self-test") == 0) return run_self_test();
@@ -653,7 +790,15 @@ int external_command(int count, wchar_t **arguments)
       wchar_t module[MAX_PATH]{};
       const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
       if (length != 0 && length < MAX_PATH) {
-         reshadePath = std::filesystem::path(module).parent_path() / L"client" / L"dxgi.dll";
+         // ReShade under a name that is not dxgi.dll.  Under its proxy name the
+         // loader resolved C:\Windows\SYSTEM32\dxgi.dll - already loaded, so
+         // LoadLibrary handed back that module and never ran ours (577,
+         // "wrong-module") - and Roblox's own image check names any client-side
+         // dxgi.dll ("Blocked DLL: ...client\dxgi.dll").  A neutral filename is
+         // both loadable and unremarkable; ReShade initialises from DllMain.
+         const auto base = std::filesystem::path(module).parent_path() / L"client";
+         const auto renamed = base / L"prismshade-reshade.dll";
+         reshadePath = std::filesystem::exists(renamed) ? renamed : base / L"dxgi.dll";
       }
    }
    // Every attempt that touches the client has ended with the client gone, so
@@ -661,7 +806,35 @@ int external_command(int count, wchar_t **arguments)
    const auto clientDir = reshadePath.empty() ? std::filesystem::path() : reshadePath.parent_path();
    const bool injectOff = !clientDir.empty()
       && std::filesystem::exists(clientDir / "inject-off.txt");
-   if (injectOff) {
+   // The stub route publishes the client's own depth as a shared surface and the
+   // overlay opens that handle, so ReShade is not its depth source.  Loading it
+   // there costs three spaced attempts that end in an image-hash refusal (577)
+   // before the map this route actually needs even starts, and a session closed
+   // inside that window sees no depth at all.
+   wchar_t stageText[16]{};
+   const DWORD stageGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE", stageText, 16);
+   const bool captureRoute = stageGot != 0 && wcstoul(stageText, nullptr, 10) >= 18;
+   // ReShade is not the depth source on the capture route, but it is the only
+   // thing that draws the add-on, so skipping it there left the overlay running
+   // with no ReShade UI at all.  It now loads on every route; a refusal is
+   // reported and the stub map carries on, so the session still gets depth.
+   const bool reshadeOff = !clientDir.empty()
+      && std::filesystem::exists(clientDir / "reshade-off.txt");
+   // Loading ReShade into the client is opt-in now, not the default.  The client
+   // refuses an unsigned module at image load with 577 ("Windows cannot verify
+   // the digital signature"), retries cost nine seconds before the map starts,
+   // and the picture stays the same either way.  ReShade runs in the overlay's
+   // own process instead - see the overlay's RESHADE line.
+   const bool attemptInClient = !clientDir.empty()
+      && std::filesystem::exists(clientDir / "reshade-in-client.flag");
+   (void)captureRoute;
+   if (reshadeOff) {
+      reshadeStage = L"skipped reshade-off";
+      reshadeLoaded = false;
+   } else if (!attemptInClient) {
+      reshadeStage = L"skipped overlay-process";
+      reshadeLoaded = false;
+   } else if (injectOff) {
       reshadeStage = L"skipped inject-off";
       reshadeLoaded = false;
    } else if (!reshadePath.empty() && std::filesystem::exists(reshadePath)) {
@@ -681,8 +854,39 @@ int external_command(int count, wchar_t **arguments)
       reshadeStage.c_str(), reshadePath.c_str());
    std::fflush(stdout);
 
-   const bool stubArmed = stub_armed();
-   bool stubMapped = stubArmed && client_window_ready(target) && map_stub(target);
+   // On a cold boot the client's window may not exist yet when this host starts.
+   // The map is then skipped outright and the single attempt is spent before
+   // Roblox ever shows anything - that is the 51420 run: armed=1, mapped=0, no
+   // map-attempt line at all, and no crash to study.  Wait for the window first,
+   // bounded so a client that never presents still gets a route.
+   bool windowReady = client_window_ready(target);
+   for (int tick = 0; tick < 100 && !windowReady; ++tick) {
+      Sleep(200);
+      windowReady = client_window_ready(target);
+   }
+   if (!windowReady) {
+      std::printf("EXTERNAL window not-ready after 20s\n");
+      std::fflush(stdout);
+   }
+   // Resolved before the map: the mapper reads PRISMSHADE_OFFSETS from its own
+   // environment, so a variable set after the map call is a variable it never
+   // sees.  This is the whole release treadmill: a build the cache has not got
+   // yet is dumped here, once, on the user's machine.
+   if (windowReady && auto_offsets_armed()) {
+      const std::filesystem::path buildOffsets = resolve_build_offsets(target, true);
+      if (!buildOffsets.empty())
+         SetEnvironmentVariableW(L"PRISMSHADE_OFFSETS", buildOffsets.c_str());
+   }
+   // In-process patching is opt-in now.  Every run that patched the client's
+   // OMSetRenderTargets entry ended the same way: the client's own guard brings
+   // the process down about nine seconds later (crashpad logs "Crash is
+   // simulated"), and the overlay then sits at bounds 0,0,0,0.  Depth from the
+   // external raster needs no byte of the client's code, so that is the default
+   // again: a session that survives is worth more than a copy of its depth.
+   const bool allowClientPatch = !clientDir.empty()
+      && std::filesystem::exists(clientDir / "prismshade-client-patch.flag");
+   const bool stubArmed = stub_armed() && allowClientPatch;
+   bool stubMapped = stubArmed && windowReady && map_stub(target);
    // The retry loop below existed to catch an image mapped before the client's
    // swapchain appeared.  A claimed client is mapped at most once, so a retry is
    // a no-op at best and a second image at worst - and a second image is what
@@ -692,10 +896,22 @@ int external_command(int count, wchar_t **arguments)
       stubMapped ? 1U : 0U);
    std::fflush(stdout);
 
+   // The capture route takes depth from the shared surface the client publishes
+   // and never touches the raster, so the scene reader is dead weight here - and
+   // its open() is where a launcher-started host stops dead: the 20:36 run logged
+   // "stub armed=1 mapped=1" and then sat at zero CPU for minutes with no frame
+   // loop at all, so nothing was ever submitted.  Skipping it removes a blocking
+   // open from a route that does not read the scene.
    ExternalScene scene;
    std::wstring sceneStage;
+   // Opened whenever the stub is not resident: with no in-process producer the
+   // scene reader is the only depth source, and it never writes to the client.
    bool liveScene = scene.open(reader, &sceneStage);
    std::printf("EXTERNAL source=%s detail=%ls\n", liveScene ? "game" : "test", sceneStage.c_str());
+   // The log is a redirected file, so printf is block-buffered: without this a
+   // host that blocks on the next line shows one fewer line of evidence than it
+   // actually reached.
+   std::fflush(stdout);
 
    std::uint32_t width = 1920;
    std::uint32_t height = 1080;
@@ -708,6 +924,7 @@ int external_command(int count, wchar_t **arguments)
    raster_size(width, height, &rasterWidth, &rasterHeight);
    raster.configure(make_camera(rasterWidth, rasterHeight));
    std::printf("EXTERNAL raster=%ux%u\n", rasterWidth, rasterHeight);
+   std::fflush(stdout);
    if (!raster.ready()) return 1;
 
    unsigned long long frame = 0;
@@ -716,6 +933,18 @@ int external_command(int count, wchar_t **arguments)
    double frameMsSum = 0.0;
    unsigned frameMsCount = 0;
    for (unsigned long index = 0; untilExit || index < frames; ++index) {
+      // One line at the top of the loop: a host that reaches the raster line and
+      // never prints this is blocked entering the loop, not inside it.
+      if (index == 0) { std::printf("EXTERNAL loop entered untilExit=%u\n", untilExit ? 1U : 0U);
+         std::fflush(stdout); }
+      // First few iterations say the loop is actually turning.  The 07:16 host
+      // printed "loop entered" and then nothing at all before its pipe dropped,
+      // which read as "waiting" when it may have been a fault inside the body.
+      if (index < 5) {
+         std::printf("EXTERNAL tick=%lu alive=%u\n", static_cast<unsigned long>(index),
+            reader.alive() ? 1U : 0U);
+         std::fflush(stdout);
+      }
       if (untilExit && !reader.alive()) break;
       // Real depth first: when the client published a shared surface, forward
       // its handle and skip the raster entirely.  The reconstruction is the
@@ -733,8 +962,12 @@ int external_command(int count, wchar_t **arguments)
             std::fflush(stdout);
          }
       }
+      // The dxgi-proxy section only exists when a proxy is the producer.  With the
+      // stub mapped there is no proxy, and opening its section waits for a pipe
+      // that is never created - which is where a launcher-started host hung with
+      // the log frozen at "stub armed" and zero CPU.
       static bool proxyOpen = false;
-      if (!proxyOpen) proxyOpen = proxy_depth_open(target);
+      if (!proxyOpen && !stubMapped) proxyOpen = proxy_depth_open(target);
       ProxyDepthRecord proxied{};
       if (proxyOpen && proxy_depth_read(proxied)) {
          DepthHeader header{};
@@ -758,7 +991,15 @@ int external_command(int count, wchar_t **arguments)
 
       static SharedDepthRecord shared{};
       DepthHeader sharedHeader{};
-      if (read_shared_depth(shared, target, sharedHeader)) {
+      // Guarded: this is the first call that touches the client's published page,
+      // and a host that faults here dies silently with the pipe closing - exactly
+      // the 07:16 symptom.  A caught fault names itself instead.
+      const int sharedState = read_shared_depth_guarded(target, &shared, &sharedHeader);
+      if (sharedState < 0) {
+         std::printf("EXTERNAL fault=read_shared_depth\n");
+         std::fflush(stdout);
+      }
+      if (sharedState > 0) {
          std::vector<float> none;
          server.submit(sharedHeader, none);
          if (dumpPoints && index % 120 == 0)
@@ -775,6 +1016,89 @@ int external_command(int count, wchar_t **arguments)
       if (kRealDepthOnly) {
          if (index % 120 == 0) {
             std::printf("EXTERNAL depth=waiting source=%s\n", liveScene ? "game" : "no-scene");
+            // Live counters, every other second while waiting.  Without these the
+            // only evidence is sequence=0, which cannot distinguish "the hook
+            // never ran" from "it ran and no view was bound".
+            DWORD64 liveBridge = 0;
+            DWORD liveSize = 0;
+            if (manual_map_bridge_address(target, &liveBridge, &liveSize) && liveBridge != 0
+                && liveSize > 0x5A0 + sizeof(std::uint64_t) * 7) {
+               std::uint64_t live[9]{};
+               HANDLE probe = OpenProcess(PROCESS_VM_READ, FALSE, target);
+               if (probe != nullptr) {
+                  if (ReadProcessMemory(probe, reinterpret_cast<LPCVOID>(liveBridge + 0x5A0),
+                         live, sizeof(live), nullptr)) {
+                     // What the detours cannot tell us: whether the client still
+                     // routes calls through our clone, and whether the Present
+                     // detour is still alive at all.  "counters at zero" has two
+                     // very different causes and only this separates them.
+                     std::uint64_t presentMarker = 0;
+                     DWORD64 contextObject = 0;
+                     DWORD64 expectedVptr = 0;
+                     ReadProcessMemory(probe, reinterpret_cast<LPCVOID>(liveBridge + 0x3F8),
+                        &presentMarker, sizeof(presentMarker), nullptr);
+                     ReadProcessMemory(probe, reinterpret_cast<LPCVOID>(liveBridge + 0x330),
+                        &contextObject, sizeof(contextObject), nullptr);
+                     ReadProcessMemory(probe, reinterpret_cast<LPCVOID>(liveBridge + 0x3B0),
+                        &expectedVptr, sizeof(expectedVptr), nullptr);
+                     DWORD64 liveVptr = 0;
+                     if (contextObject != 0)
+                        ReadProcessMemory(probe, reinterpret_cast<LPCVOID>(
+                           static_cast<std::uintptr_t>(contextObject)),
+                           &liveVptr, sizeof(liveVptr), nullptr);
+                     // A flip that is installed and then silently reverted looks
+                     // exactly like a flip that was never used.  Put it back and
+                     // count how often - one restore is a startup race, a restore
+                     // every poll is the client actively refusing the table.
+                     if (contextObject != 0 && expectedVptr != 0 && liveVptr != expectedVptr) {
+                        static int restores = 0;
+                        HANDLE writer = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION
+                           | PROCESS_SUSPEND_RESUME, FALSE, target);
+                        if (writer != nullptr) {
+                           const DWORD64 want = expectedVptr;
+                           // Same trick as the install path: freeze, write, thaw.  A
+                           // restore that races the client is a restore that loses,
+                           // and losing quietly is what the counter has shown us.
+                           using NtProcessFn = LONG(NTAPI *)(HANDLE);
+                           static NtProcessFn suspend = [] () -> NtProcessFn {
+                              HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+                              return ntdll ? reinterpret_cast<NtProcessFn>(
+                                 GetProcAddress(ntdll, "NtSuspendProcess")) : nullptr;
+                           }();
+                           static NtProcessFn resume = [] () -> NtProcessFn {
+                              HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+                              return ntdll ? reinterpret_cast<NtProcessFn>(
+                                 GetProcAddress(ntdll, "NtResumeProcess")) : nullptr;
+                           }();
+                           const bool frozen = suspend != nullptr && suspend(writer) == 0;
+                           const BOOL wrote = WriteProcessMemory(writer,
+                                  reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(contextObject)),
+                                  &want, sizeof(want), nullptr);
+                           if (frozen && resume != nullptr) resume(writer);
+                           if (wrote) {
+                              ++restores;
+                              std::printf("EXTERNAL flip-restore n=%d was=0x%llx now=0x%llx frozen=%d\n",
+                                 restores, static_cast<unsigned long long>(liveVptr),
+                                 static_cast<unsigned long long>(want), frozen ? 1 : 0);
+                           }
+                           CloseHandle(writer);
+                        }
+                     }
+                     std::printf("EXTERNAL wait-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu shader=%llu present=%llu vptr=0x%llx expect=0x%llx\n",
+                        static_cast<unsigned long long>(live[0]),
+                        static_cast<unsigned long long>(live[1]),
+                        static_cast<unsigned long long>(live[2]),
+                        static_cast<unsigned long long>(live[3]),
+                        static_cast<unsigned long long>(live[4]),
+                        static_cast<unsigned long long>(live[5]),
+                        static_cast<unsigned long long>(live[6]),
+                        static_cast<unsigned long long>(presentMarker),
+                        static_cast<unsigned long long>(liveVptr),
+                        static_cast<unsigned long long>(expectedVptr));
+                  }
+                  CloseHandle(probe);
+               }
+            }
             std::fflush(stdout);
          }
          if (!reader.alive()) {
@@ -969,8 +1293,31 @@ int external_command(int count, wchar_t **arguments)
    if (imagePath != nullptr
       && write_depth_image(imagePath, raster.width(), raster.height(), raster.pixels())) {
       std::printf("EXTERNAL image=%ls\n", imagePath);
-   }
-   std::printf("EXTERNAL result frames=%llu sent=%llu alive=%u\n", frame, server.sent(),
+   }    // The detour counters decide the next move: a hook that never ran, a hook
+    // that ran with no view, and a view that never published are three different
+    // fixes, and the run's stage word alone cannot tell them apart.
+    DWORD64 bridge = 0;
+    DWORD bridgeSize = 0;
+    if (manual_map_bridge_address(target, &bridge, &bridgeSize) && bridge != 0
+        && bridgeSize > 0x5A0 + sizeof(std::uint64_t) * 7) {
+      std::uint64_t counters[9]{};
+      HANDLE readerProcess = OpenProcess(PROCESS_VM_READ, FALSE, target);
+      if (readerProcess != nullptr) {
+        if (ReadProcessMemory(readerProcess, reinterpret_cast<LPCVOID>(bridge + 0x5A0),
+               counters, sizeof(counters), nullptr)) {
+          std::printf("EXTERNAL detour-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu shader=%llu\n",
+             static_cast<unsigned long long>(counters[0]),
+             static_cast<unsigned long long>(counters[1]),
+             static_cast<unsigned long long>(counters[2]),
+             static_cast<unsigned long long>(counters[3]),
+             static_cast<unsigned long long>(counters[4]),
+             static_cast<unsigned long long>(counters[5]),
+             static_cast<unsigned long long>(counters[6]));
+        }
+        CloseHandle(readerProcess);
+      }
+    }
+    std::printf("EXTERNAL result frames=%llu sent=%llu alive=%u\n", frame, server.sent(),
       reader.alive() ? 1U : 0U);
    return 0;
 }

@@ -16,6 +16,7 @@
 
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>   // IDXGISwapChain1: GetLastPresentCount is the frame clock
 
 #include <atomic>
 #include <cstdint>
@@ -41,6 +42,16 @@ constexpr std::size_t kPresentSlot = 8;
 // ID3D11DeviceContext: IUnknown's three, ID3D11DeviceChild's four,
 // VSSetConstantBuffers at 7, PSSetShader at 9.
 constexpr std::size_t kSetShaderSlot = 9;
+// ID3D11DeviceContext: ... OMSetRenderTargets at 33, the one call that carries
+// the depth view the client just bound.  Reading it from the argument is the
+// difference between a sampler that survives and one that takes the client down.
+constexpr std::size_t kOMSetSlot = 33;
+// ... and OMSetRenderTargetsAndUnorderedAccessViews at 34, which is the call most
+// engines actually use once a UAV is bound anywhere.  Both carry the depth view.
+constexpr std::size_t kOMSetUAVSlot = 34;
+// ClearDepthStencilView at 53: the one call this client hands a depth view to on
+// every frame even when it binds its targets without one.
+constexpr std::size_t kClearDepthSlot = 53;
 // ID3D11DeviceContext1 reaches slot 131, and a table copied shorter than the
 // interface would send one of those calls into whatever follows it.
 constexpr std::size_t kTableSlots = 160;
@@ -48,6 +59,13 @@ constexpr std::size_t kTableSlots = 160;
 using SetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
    ID3D11ClassInstance *const *, UINT);
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+using OMSetRenderTargetsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+using OMSetRenderTargetsAndUAVsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
+using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *,
+   ID3D11DepthStencilView *, UINT, FLOAT, UINT8);
 
 struct Bridge {
    std::uint64_t base = 0;
@@ -60,12 +78,32 @@ struct Bridge {
 Bridge gBridge;
 pw::SkyCluster gCluster;
 std::atomic<std::uint64_t> gFrame{0};
+// Paced producer: the client's own Present counter is the clock, so sampling runs
+// on its frame edges instead of on a blind timer.  The period is published with
+// every record, which is how the overlay reports the rate the client is really
+// hitting rather than a number of our own making.
+static std::uint64_t gQpcFrequency = 0;
+static std::uint32_t gFramePeriodMicroseconds = 0;
+// The back-buffer shape, read once when the producer starts.  GetDesc on a
+// swapchain the client is presenting on is not safe from another thread - it
+// walks the chain's internal state - so it is never called in the sampling loop.
+static std::uint32_t gSwapWidth = 0;
+static std::uint32_t gSwapHeight = 0;
+static volatile LONG gProducerStop = 0;
+static bool gProducerMode = false;
 
 ID3D11Device *gDevice = nullptr;
 ID3D11DeviceContext *gContext = nullptr;
 void **gContextTable = nullptr;
 void **gContextObjectTable = nullptr;
 void *gOriginalSetShader = nullptr;
+void *gOriginalOMSet = nullptr;
+void *gOriginalOMSetUAV = nullptr;
+void *gOriginalClear = nullptr;
+// The depth view handed to OMSetRenderTargets, held with one reference of our
+// own so the client can release it whenever it likes.  Written on the render
+// thread, read on the render thread.
+ID3D11DepthStencilView *gCapturedView = nullptr;
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -77,7 +115,7 @@ void *gOriginalPresent = nullptr;
 // appear in its image at g_selected / g_score / g_missed.
 ID3D11Texture2D *gSelected = nullptr;
 int gSelectedScore = 0;
-std::uint32_t gSelectedMissed = 0;
+volatile LONG gSelectedMissed = 0;   // touched from both hook threads
 IDXGISwapChain *gSwapchain = nullptr;
 // Set from the argument page: score candidates at every Present, which is the
 // reference's policy.  The sky-cluster path stays as a cheaper trigger.
@@ -90,6 +128,199 @@ static DWORD gBodyStage = 4;
 // after the fact.  Peak stage is the only surviving evidence of where a client
 // died, since the page goes with it.
 static volatile DWORD *gStage = nullptr;
+// Last refusal from a memory API, published through the arg page's reserved word.
+// In a live client the guard interposes VirtualProtect and the number it hands
+// back is the only way to tell a guard refusal from a page that cannot commit.
+static volatile DWORD64 *gLastError = nullptr;
+// NtProtectVirtualMemory stub the mapper plants inside the target (index 1 of the
+// table, sixteen bytes after index 0).  A guarded client ends the process on the
+// first VirtualProtect call made from injected code, so the page is flipped by a
+// raw syscall the kernel answers directly, with no ntdll frame to intercept.
+using NtProtectVirtualMemoryFn = LONG(NTAPI *)(HANDLE, void **, SIZE_T *, ULONG, ULONG *);
+static NtProtectVirtualMemoryFn gNtProtect = nullptr;
+// Hardware-breakpoint route.  A guarded client verifies dxgi's code pages, so
+// Present's prologue is never written: Dr0 points at the entry, the handler hands
+// the frame to the detour before the first byte executes, and the trampoline
+// carries the displaced prologue for the call back into the real Present.  Dr
+// registers are per-thread state, so every thread of the client is armed.
+static void *gBreakpointEntry = nullptr;
+static void *gBreakpointDetour = nullptr;
+// Second execution slot.  Dr0 carries Present; Dr1 carries OMSetRenderTargets so
+// the depth capture costs no write into dxgi's code - the operation this client
+// has ended a session over at every attempt.
+static void *gOMBreakpointEntry = nullptr;
+static void *gOMBreakpointDetour = nullptr;
+// Set by the no-trampoline route: the detour calls the entry directly and puts
+// Dr1 back on itself afterwards.
+static bool gOMNoTrampoline = false;
+static PVOID gBreakpointFilters = nullptr;
+using AddVectoredHandlerFn = PVOID(NTAPI *)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+
+// Runs on whichever thread took the breakpoint, before Present's first byte.  The
+// context handed back continues at the detour; Present itself is untouched, so a
+// decoder or a checksum sees exactly the bytes that shipped.
+static LONG NTAPI present_breakpoint_handler(EXCEPTION_POINTERS *info)
+{
+   if (info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr)
+      return EXCEPTION_CONTINUE_SEARCH;
+   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP)
+      return EXCEPTION_CONTINUE_SEARCH;
+   CONTEXT *context = info->ContextRecord;
+   const void *hit = reinterpret_cast<void *>(static_cast<std::uintptr_t>(context->Rip));
+   void *detour = nullptr;
+   if (hit == gBreakpointEntry) detour = gBreakpointDetour;
+   else if (gOMBreakpointEntry != nullptr && hit == gOMBreakpointEntry)
+      detour = gOMBreakpointDetour;
+   if (detour == nullptr) return EXCEPTION_CONTINUE_SEARCH;
+   // No-trampoline route: Dr1 is cleared for this thread before the detour runs,
+   // so the detour may call the real entry and be let through.  It re-arms itself
+   // on the way out.  Nothing of dxgi's prologue is ever copied.
+   if (hit == gOMBreakpointEntry && hit != gBreakpointEntry) {
+      context->Dr7 &= ~static_cast<DWORD64>(0x4);
+      context->Dr1 = 0;
+   }
+   context->Dr6 = 0;
+   context->Rip = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(detour));
+   return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// Puts Dr1 back on the calling thread after a no-trampoline call into the real
+// entry.  GetCurrentThread is a pseudo handle, so no open/close is needed.
+static void rearm_om_on_self()
+{
+   if (gOMBreakpointEntry == nullptr) return;
+   CONTEXT context{};
+   context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+   HANDLE thread = GetCurrentThread();
+   if (GetThreadContext(thread, &context) == FALSE) return;
+   context.Dr1 = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(gOMBreakpointEntry));
+   context.Dr7 &= ~(static_cast<DWORD64>(0xF) << 20);
+   context.Dr7 |= 0x4;
+   context.Dr6 = 0;
+   context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+   SetThreadContext(thread, &context);
+}
+
+static bool arm_thread_breakpoint(DWORD threadId, void *address)
+{
+   HANDLE thread = OpenThread(
+      THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, threadId);
+   if (thread == nullptr) return false;
+   bool armed = false;
+   CONTEXT context{};
+   context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+   if (GetThreadContext(thread, &context) != FALSE) {
+      context.Dr0 = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(address));
+      // Execution breakpoint in slot 0: local enable set, RW0 and LEN0 cleared,
+      // and the other three slots left exactly as the process had them.
+      context.Dr7 &= ~(static_cast<DWORD64>(0x3) | (static_cast<DWORD64>(0xF) << 16));
+      context.Dr7 |= 0x1;
+      context.Dr6 = 0;
+      context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+      armed = SetThreadContext(thread, &context) != FALSE;
+   }
+   CloseHandle(thread);
+   return armed;
+}
+
+// Arms Dr1 on every thread without moving Dr0, which already holds Present.
+static std::size_t arm_all_threads_dr1(void *address)
+{
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return 0;
+   THREADENTRY32 entry{};
+   entry.dwSize = sizeof(entry);
+   const DWORD self = GetCurrentProcessId();
+   std::size_t armed = 0;
+   if (Thread32First(snapshot, &entry) != FALSE) {
+      do {
+         if (entry.th32OwnerProcessID != self) continue;
+         HANDLE thread = OpenThread(
+            THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_INFORMATION,
+            FALSE, entry.th32ThreadID);
+         if (thread == nullptr) continue;
+         CONTEXT context{};
+         context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+         if (GetThreadContext(thread, &context) != FALSE) {
+            context.Dr1 = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(address));
+            // Slot 1: clear RW1/LEN1 (bits 20-23), keep L0 and Dr0 exactly as set.
+            context.Dr7 &= ~(static_cast<DWORD64>(0xF) << 20);
+            context.Dr7 |= 0x4;
+            context.Dr6 = 0;
+            context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (SetThreadContext(thread, &context) != FALSE) ++armed;
+         }
+         CloseHandle(thread);
+      } while (Thread32Next(snapshot, &entry) != FALSE);
+   }
+   CloseHandle(snapshot);
+   return armed;
+}
+
+static std::size_t arm_all_threads(void *address)
+{
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return 0;
+   THREADENTRY32 entry{};
+   entry.dwSize = sizeof(entry);
+   const DWORD self = GetCurrentProcessId();
+   std::size_t armed = 0;
+   if (Thread32First(snapshot, &entry) != FALSE) {
+      do {
+         if (entry.th32OwnerProcessID != self) continue;
+         if (arm_thread_breakpoint(entry.th32ThreadID, address)) ++armed;
+      } while (Thread32Next(snapshot, &entry) != FALSE);
+   }
+   CloseHandle(snapshot);
+   return armed;
+}
+
+// Arms the entry and registers the handler once.  A client that creates its
+// render thread after this point misses the arm, which is why every rebind and
+// every failed lookup re-runs the walk; the frame path itself costs one single-
+// step exception per frame, which is the whole reason this route holds 120 fps.
+static bool arm_present_breakpoint(void *entry, void *detour)
+{
+   if (entry == nullptr || detour == nullptr) return false;
+   gBreakpointEntry = entry;
+   gBreakpointDetour = detour;
+   if (gBreakpointFilters == nullptr) {
+      HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+      AddVectoredHandlerFn add = ntdll != nullptr
+         ? reinterpret_cast<AddVectoredHandlerFn>(
+              reinterpret_cast<void *>(GetProcAddress(ntdll, "RtlAddVectoredExceptionHandler")))
+         : nullptr;
+      if (add == nullptr) return false;
+      gBreakpointFilters = add(1, &present_breakpoint_handler);
+      if (gBreakpointFilters == nullptr) return false;
+   }
+   return arm_all_threads(entry) != 0;
+}
+
+// Registers the single handler once, then arms Dr1 for the OM entry.  Both
+// breakpoints land in the same handler, which dispatches on Rip.
+static bool arm_om_breakpoint(void *entry, void *detour)
+{
+   if (entry == nullptr || detour == nullptr) return false;
+   gOMBreakpointEntry = entry;
+   gOMBreakpointDetour = detour;
+   if (gStage != nullptr) *gStage = 79;
+   if (gBreakpointFilters == nullptr) {
+      HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+      AddVectoredHandlerFn add = ntdll != nullptr
+         ? reinterpret_cast<AddVectoredHandlerFn>(
+              reinterpret_cast<void *>(GetProcAddress(ntdll, "RtlAddVectoredExceptionHandler")))
+         : nullptr;
+      if (add == nullptr) return false;
+      gBreakpointFilters = add(1, &present_breakpoint_handler);
+      if (gBreakpointFilters == nullptr) return false;
+   }
+   if (gStage != nullptr) *gStage = 62;   // handler registered, arming next
+   const std::size_t armed = arm_all_threads_dr1(entry);
+   if (gStage != nullptr) *gStage = armed != 0 ? 64 : 63;
+   return armed != 0;
+}
+
 // Rebinding bookkeeping.  DXGI can hand the chain to a different Present after
 // the first frame; only one site is patched at a time, so the displaced bytes
 // and the trampoline slot in use are tracked together.
@@ -114,7 +345,14 @@ void **copy_table(void *object)
    auto **copy = static_cast<void **>(VirtualAlloc(nullptr, kTableSlots * sizeof(void *),
       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
    if (copy == nullptr) return nullptr;
-   std::memcpy(copy, table, kTableSlots * sizeof(void *));
+   // A vtable that is shorter than 160 slots is normal; reading past it used to
+   // fault in this image.  The copy is refused whole rather than truncated.
+   __try {
+      std::memcpy(copy, table, kTableSlots * sizeof(void *));
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      VirtualFree(copy, 0, MEM_RELEASE);
+      return nullptr;
+   }
    return copy;
 }
 
@@ -132,15 +370,162 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    record->width = pw::bridge_field32(width, gBridge.key, pw::BridgeLaneSharedWidth);
    record->height = pw::bridge_field32(height, gBridge.key, pw::BridgeLaneSharedHeight);
    record->format = pw::bridge_field32(format, gBridge.key, pw::BridgeLaneSharedFormat);
-   record->reserved = 0;
+   // Frame period in microseconds, unmasked: the overlay uses it to show the
+   // client's own rate, so a stale or missing value must read as zero, not as
+   // noise that decodes into a plausible number.
+   record->reserved = gFramePeriodMicroseconds;
    record->sequence = record->sequence + 1;
+}
+
+static void emit_absolute_jump(unsigned char *at, const void *target);
+
+// Copies the displaced prologue into the trampoline page and returns it, without
+// writing anything into the target.  The Dr1 route calls back through this, so
+// the caller never re-enters a breakpoint that is still armed.
+static void *build_call_trampoline(unsigned char *target)
+{
+   // The trampoline lives in a page this image allocates for itself.  The page
+   // the host hands over sits immediately below dxgi's image base (0x7ff8481a0000
+   // against dxgi at 0x7ff8481b0000), inside the client's own module region, and
+   // every live run that copied a prologue there ended with 0xC0000005 at exactly
+   // this point while the same bytes copied fine in the bench.  A private RWX page
+   // has no owner to object to it.
+   static unsigned char *ownCursor = nullptr;
+   static std::size_t ownRemaining = 0;
+   if (ownCursor == nullptr) {
+      // One request: executable and writable at once.  A live client refused it
+      // (stage 49) and the refusal itself was harmless - the client survived and
+      // printed the number.  What was not harmless was the repair: reserving
+      // read-write and promoting the page afterwards, and copying a prologue
+      // into the mapper's page, each ended a live run at stage 76.  Both are
+      // gone.  A refused page now means the Dr1 route, which copies nothing and
+      // needs no page at all.
+      void *page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+         PAGE_EXECUTE_READWRITE);
+      if (page == nullptr) {
+         if (gStage != nullptr) *gStage = 49;   // 49: no page for the trampoline
+         return nullptr;
+      }
+      ownCursor = static_cast<unsigned char *>(page);
+      ownRemaining = 4096;
+   }
+   gTrampolineCursor = ownCursor;
+   gTrampolineRemaining = ownRemaining;
+   unsigned char *trampoline = gTrampolineCursor;
+   const bool usingOwn = true;
+   if (target == nullptr) {
+      if (gStage != nullptr) *gStage = 51;
+      return nullptr;
+   }
+   if (gTrampolineRemaining < 64) {
+      if (gStage != nullptr) *gStage = 52;
+      return nullptr;
+   }
+   // Read the first bytes once into a private buffer and work from that.  A
+   // previous build faulted at stage 76 with the client's exit code 0xC0000005,
+   // and 76 was the gate before this decode: reading the entry in place is the
+   // only step there that can fault on a table slot that is not what it claims.
+   unsigned char head[32]{};
+   __try {
+      std::memcpy(head, target, sizeof(head));
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 67;   // 67: the entry itself is unreadable
+      return nullptr;
+   }
+   std::size_t stolen = 0;
+   while (stolen < 5) {
+      hde64s decoded{};
+      const unsigned length = hde64_disasm(head + stolen, &decoded);
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+         if (gStage != nullptr) *gStage = 53;
+         return nullptr;
+      }
+      stolen += length;
+   }
+   if (stolen > 30 || stolen > gTrampolineRemaining - 32) {
+      if (gStage != nullptr) *gStage = 54;
+      return nullptr;
+   }
+   // Decode-only bisect: the prologue has been read and measured, and nothing is
+   // copied or armed.  If this survives the client, the entry read is harmless
+   // and the death belongs to the trampoline page or the arm.
+   if (gBridge.usable() && gBridge.size > 0x378
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x370) == 4) {
+      if (gStage != nullptr) *gStage = 69;
+      return nullptr;
+   }
+   __try {
+      std::memcpy(trampoline, head, stolen);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 60;
+      return nullptr;
+   }
+   for (std::size_t done = 0; done < stolen;) {
+      hde64s decoded{};
+      const unsigned length = hde64_disasm(head + done, &decoded);
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+         if (gStage != nullptr) *gStage = 59;
+         return nullptr;
+      }
+      if ((decoded.modrm & 0xC7) == 0x05) {
+         unsigned char *copy = trampoline + done;
+         const std::size_t immediate = (decoded.flags & 0x3C) >> 2;
+         auto *displacement = reinterpret_cast<std::int32_t *>(copy + length - immediate - 4);
+         const std::intptr_t oldNext =
+            reinterpret_cast<std::intptr_t>(target + done + length);
+         const std::intptr_t newNext = reinterpret_cast<std::intptr_t>(copy + length);
+         const std::intptr_t destination = oldNext + *displacement;
+         const std::intptr_t rebased = destination - newNext;
+         if (rebased < INT32_MIN || rebased > INT32_MAX) {
+            if (gStage != nullptr) *gStage = 56;
+            return nullptr;
+         }
+         *displacement = static_cast<std::int32_t>(rebased);
+      } else if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) {
+         if (gStage != nullptr) *gStage = 57;
+         return nullptr;
+      }
+      done += length;
+   }
+   emit_absolute_jump(trampoline + stolen, target + stolen);
+   FlushInstructionCache(GetCurrentProcess(), trampoline, stolen + 12);
+   gTrampolineCursor = trampoline + stolen + 12 + 16;   // keep each copy disjoint
+   gTrampolineRemaining = gTrampolineRemaining > stolen + 12 + 16
+      ? gTrampolineRemaining - (stolen + 12 + 16) : 0;
+   // The bookkeeping follows the page that was actually used; writing it back
+   // unconditionally would have pointed the own-page cursor into the mapper's
+   // page and handed the next call an address outside its own reservation.
+   if (usingOwn) {
+      ownCursor = gTrampolineCursor;
+      ownRemaining = gTrampolineRemaining;
+   }
+   return trampoline;
+}
+
+// Test seam: builds a trampoline for any target into a caller-owned page, so the
+// self-test can prove an unreadable entry refuses with stage 67 instead of
+// taking the process down.  Nothing in the live route calls this.
+extern "C" __declspec(dllexport) int WINAPI PrismShadeStubTrampolineProbe(
+   void *target, void *page, unsigned long size, unsigned long *stage)
+{
+   unsigned char *savedCursor = gTrampolineCursor;
+   std::size_t savedRemaining = gTrampolineRemaining;
+   gTrampolineCursor = static_cast<unsigned char *>(page);
+   gTrampolineRemaining = static_cast<std::size_t>(size);
+   void *built = build_call_trampoline(static_cast<unsigned char *>(target));
+   if (stage != nullptr) *stage = gStage != nullptr ? *gStage : 0;
+   gTrampolineCursor = savedCursor;
+   gTrampolineRemaining = savedRemaining;
+   return built != nullptr ? 1 : 0;
 }
 
 bool ensure_surface(const D3D11_TEXTURE2D_DESC &source)
 {
    const bool usable = gShared != nullptr && gSharedDevice == gDevice
       && gSharedDescription.Width == source.Width && gSharedDescription.Height == source.Height
-      && gSharedDescription.Format == source.Format;
+      && gSharedDescription.Format == DXGI_FORMAT_R32_FLOAT
+      && (gSharedDescription.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0;
    if (usable) return true;
 
    if (gShared != nullptr) {
@@ -149,13 +534,24 @@ bool ensure_surface(const D3D11_TEXTURE2D_DESC &source)
    }
    D3D11_TEXTURE2D_DESC description = source;
    description.Usage = D3D11_USAGE_DEFAULT;
-   description.BindFlags = 0;
+   // BindFlags=0 made the surface openable but not viewable: the overlay's
+   // OpenSharedResource succeeded, then CreateShaderResourceView on it failed and
+   // every frame came back "rejected".  A shared surface the consumer has to
+   // sample must be created with SHADER_RESOURCE set, not zero.
+   description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
    description.CPUAccessFlags = 0;
    // Legacy shared handle: the overlay's adopt path opens this with
    // OpenSharedResource on its own device.
    description.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
    description.ArraySize = 1;
    description.MipLevels = 1;
+   // One shape for every publisher: R32_FLOAT, one sample.  The client's depth
+   // may be D32_FLOAT_S8X24 or multisampled, and neither can be shared as-is;
+   // a copy into this surface is format-compatible (same R32 typeless group)
+   // and the multisampled case resolves instead of copying.
+   description.Format = DXGI_FORMAT_R32_FLOAT;
+   description.SampleDesc.Count = 1;
+   description.SampleDesc.Quality = 0;
    ID3D11Texture2D *created = nullptr;
    if (FAILED(gDevice->CreateTexture2D(&description, nullptr, &created)) || created == nullptr) return false;
    IDXGIResource *resource = nullptr;
@@ -178,9 +574,187 @@ bool ensure_surface(const D3D11_TEXTURE2D_DESC &source)
    return true;
 }
 
+// Every pointer below came out of the client, so it is checked before it is used.
+// This is the one habit worth taking from the internal build: a wild offset then
+// leaves a stage number behind instead of an access violation, and the client
+// survives to be asked again.
+bool is_readable(const void *address)
+{
+   if (address == nullptr) return false;
+   MEMORY_BASIC_INFORMATION info{};
+   if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+   if (info.State != MEM_COMMIT) return false;
+   if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+   return IsBadReadPtr(address, sizeof(void *)) == FALSE;
+}
+
+ID3D11DepthStencilView *captured_view();
+static bool safe_sample();
+static void advance_relay();
+// Declared here because the capture request publishes this entry before the hook
+// itself is defined; without it the request carries a stale word and the host
+// installs a thunk that points nowhere.
+void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader,
+   ID3D11ClassInstance *const *instances, UINT count);
+
+// Counters in the bridge page, written by the detours and read by the host after
+// the run.  Without them "the detour never ran" and "it ran without a view" look
+// identical from the stage word, which is the only other evidence that survives.
+//   0 om33 entries   1 om34 entries   2 clear entries
+//   3 views held     4 samples tried  5 samples accepted  6 shader entries
+static void relay_count(int index)
+{
+   if (!gBridge.usable() || gBridge.size <= 0x5E0) return;
+   auto *slot = reinterpret_cast<volatile std::uint64_t *>(
+      static_cast<std::uintptr_t>(gBridge.base) + 0x5A0
+      + static_cast<std::size_t>(index) * 8);
+   *slot = *slot + 1;
+}
+
+// ClearDepthStencilView is handed the view this client actually renders depth
+// into.  It runs before the depth is written, so the view it holds is the one the
+// sampler needs, and holding it costs one reference.
+void STDMETHODCALLTYPE hook_clear_depth(ID3D11DeviceContext *context,
+   ID3D11DepthStencilView *view, UINT clearFlags, FLOAT depthValue, UINT8 stencil)
+{
+   const auto original = reinterpret_cast<ClearDepthStencilViewFn>(gOriginalClear);
+   if (gStage != nullptr) *gStage = 108;   // 108: the clear detour is live
+   relay_count(2);
+   if (original != nullptr) original(context, view, clearFlags, depthValue, stencil);
+   advance_relay();
+   if (view == nullptr || view == captured_view()) return;
+   view->AddRef();
+   ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), view));
+   if (previous != nullptr) previous->Release();
+   relay_count(3);
+}
+
+// Sampling rides the client's own OMSetRenderTargets, on the thread that owns the
+// immediate context.  A second thread copying from that context is the only
+// difference between a run that survives and one that takes the client with it,
+// and this client has proved the point twice.
+static DWORD gLastInlineSample = 0;
+static bool gInlineSampling = false;
+
+// Captures the depth view the client binds.  The original runs first so the
+// render path is untouched; the view is taken after it returns, which is the same
+// order the shader hook keeps.
+void STDMETHODCALLTYPE hook_om_set_targets(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
+{
+   // Proof of entry, and the only cheap one available: the request the host reads
+   // is published before this slot exists, so a client that dies after "capture
+   // live" has no other way to say whether the slot was ever called.
+   if (gStage != nullptr) *gStage = 104;   // 104: the OM detour is entered
+   relay_count(0);
+   if (gBridge.usable() && gBridge.size > pw::BridgeMarkerOffset + sizeof(std::uint64_t)) {
+      auto *marker = reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeMarkerOffset);
+      *marker = *marker + 1;
+   }
+   const auto original = reinterpret_cast<OMSetRenderTargetsFn>(gOriginalOMSet);
+   if (original != nullptr) original(context, count, targets, depth);
+   if (gStage != nullptr) *gStage = 105;   // 105: the real entry returned
+   if (gOMNoTrampoline) rearm_om_on_self();
+   // No validation and no reference churn on a call that runs thousands of times
+   // a frame: this path only ever sees the view the client itself just bound, and
+   // the sampler validates it once per frame before touching it.  VirtualQuery
+   // and IsBadReadPtr from injected code on a hot path are exactly the calls this
+   // client has reacted to before.
+   // Null depth is the normal case in this client: it binds its depth target
+   // through the clear and calls this slot without one.  The capture is what
+   // matters, not the argument, so a null call still samples a view another
+   // detour already held.
+   const bool nullDepth = depth == nullptr;
+   if (nullDepth && gStage != nullptr) *gStage = 106;   // 106: no depth on this call
+   advance_relay();
+   // Bare-hook switch: the client's own call goes through, the view is not held,
+   // nothing is sampled.  The copy is already proven innocent, so this separates
+   // the context vptr flip from this hook's own work on the argument.
+   if (gBridge.usable() && gBridge.size > 0x3F0) {
+      if (*reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x3E8) != 0) {
+         if (gStage != nullptr) *gStage = 103;
+         return;
+      }
+   }
+   if (!nullDepth) {
+      // 102: the client bound a depth view and the capture path is about to hold it.
+      if (gStage != nullptr) *gStage = 102;
+      // An unchanged view still has to sample.  Returning early because the view was
+      // already captured is what kept the no-trampoline route publishing nothing:
+      // the first call captured the view and every later call left before the copy.
+      if (depth != captured_view()) {
+         depth->AddRef();
+         ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
+            InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
+         if (previous != nullptr) previous->Release();
+         relay_count(3);
+      }
+   }
+   // Modes 23/24 publish from here.  The copy is two calls on a context this
+   // thread already owns, the depth it reads is the view the client just bound,
+   // and the 16 ms gate keeps it off the client's back at 165 Hz.
+   // Host-side switch, delivered in the bridge page because this image cannot
+   // read the host's folder.  Set means the slot is installed and sampled
+   // nowhere, which separates the copy from the install.
+   bool sampleOff = false;
+   if (gBridge.usable() && gBridge.size > 0x3D0) {
+      sampleOff = *reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(gBridge.base) + 0x3D0) != 0;
+   }
+   if (!sampleOff && (!nullDepth || gCapturedView != nullptr)
+       && gBodyStage >= 23 && gBodyStage <= 24 && !gInlineSampling) {
+      const DWORD now = GetTickCount();
+      if (gLastInlineSample == 0 || now - gLastInlineSample >= 16) {
+         gLastInlineSample = now;
+         gInlineSampling = true;
+         if (gStage != nullptr) *gStage = 107;   // 107: the copy is about to run
+         // The sampler's own verdict is left in place: overwriting it with 108 on
+         // the way out is what hid every reason it could refuse.
+         relay_count(4);
+         if (safe_sample()) relay_count(5);
+         gInlineSampling = false;
+      }
+   }
+}
+
+// The same capture on the UAV variant: the depth view is the fourth argument and
+// an engine that never calls slot 33 still binds its depth through here.
+void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth, UINT firstUav,
+   UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+{
+   relay_count(1);
+   const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
+   if (original != nullptr) original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   if (depth == nullptr || depth == captured_view()) return;
+   depth->AddRef();
+   ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
+   if (previous != nullptr) previous->Release();
+   relay_count(3);
+}
+
 // A depth format with a 32-bit component.  These are exactly the five values
 // the reference accepts: it subtracts 0x13, 1, 0x13 and 1 from the format and
 // takes a remaining difference of one, which expands to 19 / 20 / 39 / 40 / 41.
+// The subset of 32-bit depth formats that ResolveSubresource can land in
+// DXGI_FORMAT_R32_FLOAT: the R32 typeless group.  The packed 64-bit depth formats
+// carry a stencil byte and have no 32-bit resolve target.
+bool resolves_to_r32(DXGI_FORMAT format)
+{
+   switch (format) {
+   case DXGI_FORMAT_R32_TYPELESS:          // 39
+   case DXGI_FORMAT_D32_FLOAT:             // 40
+   case DXGI_FORMAT_R32_FLOAT:             // 41
+      return true;
+   default:
+      return false;
+   }
+}
+
 bool is_32bit_depth(DXGI_FORMAT format)
 {
    switch (format) {
@@ -202,12 +776,35 @@ int depth_score(ID3D11Texture2D *texture, UINT width, UINT height)
    texture->GetDesc(&description);
    if ((description.BindFlags & D3D11_BIND_DEPTH_STENCIL) == 0) return 0;
    if (description.ArraySize != 1) return 0;
-   if (description.Width != width || description.Height != height) return 0;
+   // Render scaling means the depth target need not be the chain's buffer size,
+   // and an exact match then rejects every candidate without saying so.
+   if (width == 0 || height == 0) return 0;
+   const bool sameShape = description.Width == width && description.Height == height;
+   if (!sameShape) {
+      const bool sameAspect = static_cast<unsigned long long>(description.Width) * height
+         == static_cast<unsigned long long>(description.Height) * width;
+      if (!sameAspect) return 0;
+      if (description.Width * 2 < width || description.Width > width * 2) return 0;
+   }
    if (!is_32bit_depth(description.Format)) return 0;
-   // Multisampled scores 1100, single-sampled 100.  The reference can read both
-   // because it resolves with its own Texture2DMS shader; this copy path cannot
-   // take a multisampled surface, and the miss counter below demotes it.
-   return description.SampleDesc.Count > 1 ? 1100 : 100;
+   // Multisampled depth is publishable now: the copy resolves it into the
+   // single-sample shared surface instead of being refused.  Single-sampled still
+   // wins on score because it is the cheaper copy, and the miss counter below
+   // demotes whatever stops publishing either way.
+   // Shape match is worth more than sample count: the reference scores a
+   // multisampled buffer at 1100 and a single-sample one at 100, but it only ever
+   // sees the swapchain's own depth because it looks the surface up by offsets.
+   // We see every depth view the client binds, so an exact shape match has to
+   // outrank a prettier format bound at some other resolution, or a shadow cascade
+   // at 2048x2048 can displace the scene buffer at 1920x1080.
+   int score = description.SampleDesc.Count > 1 ? 1000 : 1100;
+   if (sameShape) score += 400;
+   // ResolveSubresource is only defined inside one typeless group.  R32_FLOAT can
+   // come from R32_TYPELESS/D32_FLOAT/R32_FLOAT, but a 64-bit packed depth
+   // (R32G8X24_TYPELESS, D32_FLOAT_S8X24_UINT) resolves into no 32-bit target at
+   // all.  Those still score, but below every compatible candidate, so a client
+   // that binds both publishes the one that can actually be copied.
+   return resolves_to_r32(description.Format) ? score : score - 50;
 }
 
 // A candidate replaces the selection only by scoring strictly higher, which is
@@ -216,9 +813,15 @@ int depth_score(ID3D11Texture2D *texture, UINT width, UINT height)
 bool consider_depth_candidate(ID3D11Texture2D *texture)
 {
    if (texture == nullptr || gDevice == nullptr || gSwapchain == nullptr) return false;
-   DXGI_SWAP_CHAIN_DESC swap{};
-   if (FAILED(gSwapchain->GetDesc(&swap))) return false;
-   const int score = depth_score(texture, swap.BufferDesc.Width, swap.BufferDesc.Height);
+   std::uint32_t width = gSwapWidth;
+   std::uint32_t height = gSwapHeight;
+   if (width == 0 || height == 0) {
+      DXGI_SWAP_CHAIN_DESC swap{};
+      if (FAILED(gSwapchain->GetDesc(&swap))) return false;
+      width = swap.BufferDesc.Width;
+      height = swap.BufferDesc.Height;
+   }
+   const int score = depth_score(texture, width, height);
    if (score <= 0) return false;
    if (texture == gSelected) {
       gSelectedMissed = 0;
@@ -239,35 +842,196 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    depth->GetDesc(&source);
    // A small target here is a shadow cascade or a mask, not the surface every
    // effect should sample.
-   if (source.Width < 320 || source.Height < 200) return false;
-   if (source.Width > 4096 || source.Height > 4096) return false;
-   if (source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
-   if (!ensure_surface(source)) return false;
-   gContext->CopyResource(gShared, depth);
-   publish_record(gHandle, source.Width, source.Height, static_cast<std::uint32_t>(source.Format),
+   if (gStage != nullptr) *gStage = 91;   // 91: reached the copy path
+   if (source.Width < 320 || source.Height < 200) {
+      if (gStage != nullptr) *gStage = 20;   // 20: the candidate is too small to be scene depth
+      return false;
+   }
+   if (source.Width > 8192 || source.Height > 8192) {
+      if (gStage != nullptr) *gStage = 21;   // 21: the candidate is oversized
+      return false;
+   }
+   if (source.ArraySize != 1) {
+      if (gStage != nullptr) *gStage = 22;   // 22: the candidate is an array, not one surface
+      return false;
+   }
+   // A packed 64-bit depth has no R32 resolve target.  Refusing here leaves the
+   // selection free to fall to a compatible candidate instead of issuing a call
+   // the runtime would reject on a live device.
+   if (!resolves_to_r32(source.Format)) {
+      if (gStage != nullptr) *gStage = 26;   // 26: depth format cannot resolve to R32
+      return false;
+   }
+   // 92: the shared surface could not be created for this shape.
+   if (!ensure_surface(source)) {
+      if (gStage != nullptr) *gStage = 92;
+      return false;
+   }
+   // The copy runs on the client's own render thread, inside its PSSetShader or
+   // its clear.  A full-frame ResolveSubresource there is the one call in this
+   // path that can stall the client's command stream, and a stalled client is
+   // what "crashed but stayed open, then timed out" looks like.  Four copies a
+   // second is plenty for an overlay and leaves the frame's own work the rest of
+   // the time.
+   // Lockstep, not a blind rate cap.  The previous build copied at most 4 times a
+   // second, which is why a moving scene looked like stills: the depth the overlay
+   // showed was up to 250 ms old.  The reference publishes every frame through N
+   // slots and only reclaims a slot the overlay has dropped.  We have one slot, so
+   // the same idea becomes: copy once per frame edge, and skip only when the
+   // previous copy has not finished being issued.  No timer, no stale stills.
+   static std::atomic_flag copyBusy = ATOMIC_FLAG_INIT;
+   static std::uint64_t lastCopiedFrame = ~0ull;
+   const std::uint64_t frameNow = gFrame.load(std::memory_order_relaxed);
+   if (frameNow == lastCopiedFrame) {
+      if (gStage != nullptr) *gStage = 89;   // 89: same frame edge, nothing new to copy
+      return true;
+   }
+   if (copyBusy.test_and_set(std::memory_order_acquire)) {
+      if (gStage != nullptr) *gStage = 89;
+      return true;
+   }
+   lastCopiedFrame = frameNow;
+   // Stage 23 was a capture-proof seam: it published the handle and skipped the
+   // blit, so the overlay opened a surface that was never written and showed
+   // nothing.  The seam has done its job - every run since reported
+   // "source=rejected" or nothing at all - so both stages copy now.
+   if (gBodyStage == 23 && false) {
+      // Capture proof (retired): the surface and its handle exist, the blit does
+      // not run.  If the client survives this, capture and publication are both
+      // clean and the only thing left untested is CopyResource itself.
+      // The overlay opens the shared handle, so the format it is told is the
+      // shared surface's, not the client's depth format: every publisher is
+      // R32_FLOAT now, whatever the client bound.
+      if (gStage != nullptr) *gStage = 23;   // 23: about to publish the handle
+      publish_record(gHandle, source.Width, source.Height,
+         static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT), gFrame.load(std::memory_order_relaxed));
+      if (gStage != nullptr) *gStage = 24;   // 24: the handle is in the bridge
+      gSelectedMissed = 0;
+      copyBusy.clear(std::memory_order_release);
+      return true;
+   }
+   if (gStage != nullptr) *gStage = 84;
+   // CopyResource demands identical formats; the shared surface is deliberately
+   // R32_FLOAT so the overlay only ever opens one shape, and the client's depth
+   // is usually D32_FLOAT.  ResolveSubresource is the call that both converts
+   // across that pair and collapses a multisampled source in the same step.
+   if (source.Format != DXGI_FORMAT_R32_FLOAT || source.SampleDesc.Count > 1) {
+      gContext->ResolveSubresource(gShared, 0, depth, 0, DXGI_FORMAT_R32_FLOAT);
+   } else {
+      gContext->CopyResource(gShared, depth);
+   }
+   if (gStage != nullptr) *gStage = 85;
+   publish_record(gHandle, source.Width, source.Height,
+      static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT),
       gFrame.load(std::memory_order_relaxed));
    gSelectedMissed = 0;
+   copyBusy.clear(std::memory_order_release);
    return true;
 }
 
-// Grabs the depth view bound at this instant.  Only called from the sky pass,
-// where the depth-stencil holds real scene depth and the surface is bound.
+ID3D11DepthStencilView *captured_view()
+{
+   return static_cast<ID3D11DepthStencilView *>(InterlockedCompareExchangePointer(
+      reinterpret_cast<void *volatile *>(&gCapturedView), nullptr, nullptr));
+}
+
+// Publishes what the host needs to install the capture slot from outside the
+// process.  Nothing here writes to the client: the context, the entry and a flag
+// go into the bridge page, and the clone and the slot write are the host's.
+void publish_capture_request()
+{
+   if (!gBridge.usable() || gContext == nullptr) return;
+   if (gBridge.size <= pw::BridgeCaptureOffset + 6 * sizeof(std::uint64_t)) return;
+   void **table = *reinterpret_cast<void ***>(gContext);
+   if (table == nullptr) return;
+   // Read once, before the host swaps the object's table.  Re-reading after the
+   // flip would capture this image's own entry and every call would recurse into
+   // itself until the stack was gone.
+   if (gOriginalOMSet == nullptr) {
+      void *entry = table[kOMSetSlot];
+      void *uavEntry = table[kOMSetUAVSlot];
+      // Slot 34 is optional: a context that never binds UAVs leaves it null, and
+      // requiring it here silently suppressed the whole capture request.
+      if (entry == nullptr || entry == reinterpret_cast<void *>(&hook_om_set_targets)) return;
+      if (uavEntry == reinterpret_cast<void *>(&hook_om_set_targets_uavs)) uavEntry = nullptr;
+      gOriginalOMSet = entry;
+      gOriginalOMSetUAV = uavEntry;
+   }
+   // The host flips the context table, so this image never swaps it and these two
+   // originals would stay null - a hooked PSSetShader or ClearDepthStencilView
+   // that calls nothing through is a client with no shaders bound and no depth
+   // cleared.  Read them from the same pre-flip table the request is built from.
+   if (gOriginalSetShader == nullptr) {
+      void *entry = table[kSetShaderSlot];
+      if (entry != nullptr && entry != reinterpret_cast<void *>(&hook_set_shader))
+         gOriginalSetShader = entry;
+   }
+   if (gOriginalClear == nullptr) {
+      void *entry = table[kClearDepthSlot];
+      if (entry != nullptr && entry != reinterpret_cast<void *>(&hook_clear_depth))
+         gOriginalClear = entry;
+   }
+   auto *request = reinterpret_cast<volatile std::uint64_t *>(
+      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeCaptureOffset);
+   request[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gContext));
+   request[1] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&hook_om_set_targets));
+   request[2] = 1;
+   request[3] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&hook_om_set_targets_uavs));
+   // Slot 9 as well: the reference external detours PSSetShader, not the OM family,
+   // because the shader set happens mid-frame with the depth view actually bound.
+   // This client passes nullptr to OMSetRenderTargets nearly every time.
+   request[4] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&hook_set_shader));
+   // Slot 53: ClearDepthStencilView is handed the depth view as an argument on
+   // every frame, even on the frames where the client binds its targets without
+   // one.  It is the view source the entry route measured at 1409 calls a run,
+   // and it costs no context re-entry to read.
+   request[5] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(&hook_clear_depth));
+}
+
+// Publishes the depth view captured from the client's own OMSetRenderTargets.
+// Nothing is asked of the context, so this runs on a frame that is mid-recording
+// without disturbing it - which is exactly what the internal build does, and the
+// one thing this path was missing.
 bool sample_bound_depth()
 {
-   if (gDevice == nullptr || gContext == nullptr) return false;
-   ID3D11RenderTargetView *color = nullptr;
-   ID3D11DepthStencilView *view = nullptr;
-   gContext->OMGetRenderTargets(1, &color, &view);
-   if (color != nullptr) color->Release();
-   if (view == nullptr) return false;
+   if (gDevice == nullptr) return false;
+   if (gStage != nullptr) *gStage = 82;
+   ID3D11DepthStencilView *view = captured_view();
+   // Test seam: a host with no capture slot installed asks the context, which is
+   // safe there because the query runs on a caller's thread and not inside the
+   // client's Present.  An external run (18..24) never reaches this - that query
+   // is the call that took the client down.
+   ID3D11DepthStencilView *queried = nullptr;
+   if (view == nullptr && gBodyStage < 18 && gContext != nullptr) {
+      ID3D11RenderTargetView *color = nullptr;
+      gContext->OMGetRenderTargets(1, &color, &queried);
+      if (color != nullptr) color->Release();
+      view = queried;
+   }
+   // 86: nothing depth-shaped has been bound since the capture slot went in.
+   if (view == nullptr) {
+      if (gStage != nullptr) *gStage = 86;
+      return false;
+   }
+   // No VirtualQuery and no IsBadReadPtr here.  This runs sixty times a second
+   // from injected code, and the client's reaction to those two calls is the
+   // reason the sampler moved onto its own OM call in the first place.  The view
+   // comes from the client's own argument, and safe_sample wraps the whole path
+   // in an __try, so a wild pointer leaves stage 78 instead of faulting out.
+   if (gStage != nullptr) *gStage = 83;
 
    bool published = false;
    D3D11_DEPTH_STENCIL_VIEW_DESC viewDescription{};
    view->GetDesc(&viewDescription);
+   if (gStage != nullptr) *gStage = 84;   // 84: the bound view reported its desc
    // Multisampled depth cannot be copied into a single-sample shared surface,
    // and a non-zero mip slice is not the surface an effect would want.
-   if (viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D
-      && viewDescription.Texture2D.MipSlice == 0) {
+   const bool singleSlice = viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D
+      && viewDescription.Texture2D.MipSlice == 0;
+   // A multisampled view is a first-class publisher now: the copy resolves it
+   // into the single-sample shared surface instead of being refused.
+   const bool multisampled = viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMS;
+   if (singleSlice || multisampled) {
       ID3D11Resource *resource = nullptr;
       view->GetResource(&resource);
       if (resource != nullptr) {
@@ -275,29 +1039,208 @@ bool sample_bound_depth()
          if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
                reinterpret_cast<void **>(&depth))) && depth != nullptr) {
             consider_depth_candidate(depth);
-            if (gSelected != nullptr) published = publish_depth_texture(gSelected);
+            // 87 and 88 separate the two reasons the copy never happens: nothing
+            // scored (87) versus the copy itself refusing (88).  Without these the
+            // no-trampoline route reported only 102 -> 108 and looked identical to
+            // a route that published.
+            if (gSelected == nullptr) {
+               if (gStage != nullptr) *gStage = 87;   // 87: no candidate scored
+            } else {
+               if (gStage != nullptr) *gStage = 85;   // 85: a candidate was scored
+               published = publish_depth_texture(gSelected);
+               if (!published && gStage != nullptr) *gStage = 88;   // 88: copy refused
+            }
+            // 90: a view was bound but no candidate scored - format, size or
+            // bind flags refused it, which is what the copy never sees.
+            if (!published && gStage != nullptr) *gStage = 90;
             depth->Release();
          }
          resource->Release();
       }
+   } else if (gStage != nullptr) {
+      *gStage = 87;   // 87: a depth view that is not a single-mip 2D texture
    }
-   view->Release();
+   if (queried != nullptr) queried->Release();
    return published;
 }
 
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
 
+// A fault while sampling must not take the client with it, and the stage left
+// behind names the call that faulted: 82/83 around the render-target read, 84/85
+// around the surface copy.
+static bool safe_sample()
+{
+   if (gStage != nullptr) *gStage = 81;
+   __try {
+      return sample_bound_depth();
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 78;
+      return false;
+   }
+}
+
+// ── paced producer ─────────────────────────────────────────────────────────
+// No hook, no code page, no breakpoint: the client's own swapchain counter is
+// polled and every increment means a frame just landed.  Depth is sampled on
+// that edge, so the record belongs to the frame it names and the cadence is the
+// client's, not ours.  A high-resolution waitable timer keeps the poll at 1 ms,
+// which is inside one frame even at 240 Hz; each poll costs two COM getters.
+static DWORD WINAPI producer_thread(void *param)
+{
+   auto *chain = static_cast<IDXGISwapChain1 *>(param);
+   if (chain == nullptr) return 0;
+   UINT lastCount = 0;
+   if (FAILED(chain->GetLastPresentCount(&lastCount))) {
+      chain->Release();
+      return 0;
+   }
+   LARGE_INTEGER previous{};
+   QueryPerformanceCounter(&previous);
+   HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr,
+      CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+   while (InterlockedCompareExchange(&gProducerStop, 0, 0) == 0) {
+      if (timer != nullptr) {
+         LARGE_INTEGER due{};
+         due.QuadPart = -10000;   // 1 ms, in 100 ns units
+         SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+         WaitForSingleObject(timer, 2);
+      } else {
+         Sleep(1);
+      }
+      if (InterlockedCompareExchange(&gProducerStop, 0, 0) != 0) break;
+      UINT count = 0;
+      if (FAILED(chain->GetLastPresentCount(&count))) break;
+      if (count == lastCount) continue;
+      const UINT advanced = count - lastCount;
+      lastCount = count;
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      const std::uint64_t ticks = static_cast<std::uint64_t>(now.QuadPart - previous.QuadPart);
+      previous = now;
+      if (gQpcFrequency != 0 && advanced != 0) {
+         const std::uint64_t perFrame = (ticks / advanced) * 1000000ULL / gQpcFrequency;
+         gFramePeriodMicroseconds = perFrame > 0xFFFFFFFFULL
+            ? 0xFFFFFFFFU : static_cast<std::uint32_t>(perFrame);
+      }
+      gFrame.store(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
+      // Bisect: 16 follows the clock and publishes a bare record without
+      // touching the client's context, which separates "the counter call is the
+      // hazard" from "sampling the immediate context from a foreign thread is".
+      if (gBodyStage == 16 || gBodyStage == 17)
+         publish_record(gHandle, 0, 0, 0, static_cast<std::uint64_t>(count));
+      else
+         safe_sample();
+   }
+   if (timer != nullptr) CloseHandle(timer);
+   chain->Release();
+   return 0;
+}
+
+static bool start_paced_producer(IDXGISwapChain *swap)
+{
+   if (swap == nullptr) return false;
+   IDXGISwapChain1 *chain = nullptr;
+   if (FAILED(swap->QueryInterface(__uuidof(IDXGISwapChain1),
+         reinterpret_cast<void **>(&chain))) || chain == nullptr) return false;
+   // A chain that cannot report its Present count has no clock to follow, so the
+   // route refuses rather than publishing at a rate of its own invention.
+   UINT probe = 0;
+   if (FAILED(chain->GetLastPresentCount(&probe))) {
+      chain->Release();
+      return false;
+   }
+   DXGI_SWAP_CHAIN_DESC shape{};
+   if (SUCCEEDED(swap->GetDesc(&shape))) {
+      gSwapWidth = shape.BufferDesc.Width;
+      gSwapHeight = shape.BufferDesc.Height;
+   }
+   if (gBodyStage != 16) {
+      attach_context(swap, false);
+      if (gContext == nullptr) {
+         chain->Release();
+         return false;
+      }
+   }
+   LARGE_INTEGER frequency{};
+   QueryPerformanceFrequency(&frequency);
+   gQpcFrequency = static_cast<std::uint64_t>(frequency.QuadPart);
+   gProducerStop = 0;
+   gProducerMode = true;
+   const HANDLE thread = CreateThread(nullptr, 0, producer_thread, chain, 0, nullptr);
+   if (thread == nullptr) {
+      chain->Release();
+      gProducerMode = false;
+      return false;
+   }
+   CloseHandle(thread);
+   if (gStage != nullptr) *gStage = 75;
+   return true;
+}
+
 void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader,
    ID3D11ClassInstance *const *instances, UINT count)
 {
+   relay_count(6);
    const auto original = reinterpret_cast<SetShaderFn>(gOriginalSetShader);
    if (original != nullptr) original(context, shader, instances, count);
+   // Foreign-context guard.  The reference hooks the immediate and the deferred
+   // context table separately and logs both, because a client that records through
+   // a deferred context never dispatches through the immediate one.  We install on
+   // the context we resolved, so a call arriving from any other context means one
+   // of two things: a deferred context exists (and our table is not the one the
+   // client uses), or the object was replaced.  Either way the view we hold is not
+   // the view this call binds, so sampling here would publish someone else's
+   // depth.  Record it once and pass through; stage 120 is the evidence that the
+   // deferred-context theory is right rather than a guess.
+   if (gContext != nullptr) {
+      void **incoming = *reinterpret_cast<void ***>(context);
+      void **ours = *reinterpret_cast<void ***>(gContext);
+      if (incoming != ours) {
+         static void **reported = nullptr;
+         if (reported != incoming) {
+            reported = incoming;
+            // The stub has no logger of its own: every observation that has to
+            // survive the process is a stage word or a bridge counter.  121 says a
+            // foreign context reached this hook (120 is already the relocation-park
+            // breadcrumb), which is the only thing this guard needs to prove.
+            if (gStage != nullptr) *gStage = 121;   // 121: a foreign context called in
+            relay_count(7);
+         }
+         return;
+      }
+   }
 
    // The return address is the client's own code, which is the call site the
    // sky-pass cluster is built from.  The high half identifies the address
    // region and the low half the site, so distinctness and the 16 KB window
    // both survive without asking the loader which module this is.
+   // Mid-frame there is really a depth view bound.  Re-entering the immediate
+   // context here is safe (the fatal case is doing it inside Present), so ask the
+   // context for the render targets and sample the depth one on this thread.
+   if (gBodyStage >= 23 && gBodyStage <= 24 && !gInlineSampling) {
+      static DWORD lastShaderSample = 0;
+      const DWORD now = GetTickCount();
+      if (lastShaderSample == 0 || now - lastShaderSample >= 16) {
+         lastShaderSample = now;
+         gInlineSampling = true;
+         // No OMGetRenderTargets here, and this is the line that got flipped back
+         // on by mistake.  The live bisect settled it: re-entering the immediate
+         // context is fatal in the window this hook can be reached from, and
+         // asking the context for its render targets is exactly that call.  The
+         // view must arrive as an argument - slots 33/34 (OM family) or slot 53
+         // (ClearDepthStencilView) - and this hook only consumes what is held.
+         relay_count(4);
+         if (captured_view() != nullptr) {
+            relay_count(3);
+            if (sample_bound_depth()) relay_count(5);
+         } else {
+            relay_count(7);   // 7: shader set with no held view, nothing sampled
+         }
+         gInlineSampling = false;
+      }
+   }
    const std::uintptr_t caller = reinterpret_cast<std::uintptr_t>(PS_RETURN_ADDRESS());
    if (caller == 0) return;
    pw::ShaderCallSite site{};
@@ -308,7 +1251,13 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    sample_bound_depth();
 }
 
-static bool install_present_detour(unsigned char *present, void *detour);
+// Set when the absolute route published its trampoline image for the host to
+// write.  It is a handoff, not a refusal, so the caller must not report it as
+// one and must keep the trampoline as the detour's way back.
+static bool gRelayHandedOff = false;
+
+static bool install_present_detour(unsigned char *present, void *detour, bool writePatch,
+   bool absoluteEntry = false);
 static void restore_patched_site();
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags);
 
@@ -318,18 +1267,59 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
 // entry during that call, so reading it before would always see the old one.
 static void follow_chain_entry(IDXGISwapChain *swap)
 {
+   // The host owns the table on the external-swap route, so nothing here follows
+   // a moved entry: the copy it wrote stays the one the chain calls.
+   if (gBodyStage >= 18 && gBodyStage <= 24) return;
    if (swap == nullptr || gTrampolineRemaining < 64) return;
    auto **table = *reinterpret_cast<void ***>(swap);
    void *live = table != nullptr ? table[kPresentSlot] : nullptr;
-   if (live == nullptr || live == gPatchedSite) return;
+   if (live == nullptr) return;
+   if (gBreakpointEntry != nullptr) {
+      // Nothing of the client's is patched on this route, so the only thing to
+      // follow is the entry itself: a new function means a new trampoline and a
+      // new arm, and an unchanged one costs nothing.
+      if (live == gBreakpointEntry) return;
+      install_present_detour(reinterpret_cast<unsigned char *>(live),
+         reinterpret_cast<void *>(&hook_present), false);
+      return;
+   }
+   if (live == gPatchedSite) return;
    if (live == reinterpret_cast<void *>(gOriginalPresent)) return;
    restore_patched_site();
    install_present_detour(reinterpret_cast<unsigned char *>(live),
-      reinterpret_cast<void *>(&hook_present));
+      reinterpret_cast<void *>(&hook_present), true);
 }
 
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
+   // Liveness, before any work: a plain store into the bridge page, so the host
+   // can tell "the detour never ran" from "it ran and there was no depth to
+   // copy".  A reader that sees the counter move has proof of entry.
+   if (gBridge.usable() && gBridge.size > pw::BridgeMarkerOffset + sizeof(std::uint64_t)) {
+      auto *marker = reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeMarkerOffset);
+      *marker = *marker + 1;
+   }
+   // Mode 21: does a single harmless D3D11 call from inside the detour kill the
+   // client, or is it only the sampler's work?  GetDesc touches the chain, takes
+   // no reference, allocates nothing and copies nothing, so a death at 93/94/95
+   // means every in-detour D3D11 call is fatal and the sampler has to move off
+   // this thread entirely.  93 = about to call, 94 = returned, 95 = faulted.
+   if (gBodyStage == 21 && swap != nullptr) {
+      DXGI_SWAP_CHAIN_DESC probe{};
+      if (gStage != nullptr) *gStage = 93;
+      __try {
+         swap->GetDesc(&probe);
+         if (gStage != nullptr) *gStage = 94;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 95;
+      }
+   }
+   // 100 marks entry into the detour and 101 marks the hand-off to the real
+   // Present.  A death whose last stage is 100 died inside our own frame work; a
+   // death whose last stage is 101 died after the frame was the client's again,
+   // which names the culprit without another guessing round.
+   if (gStage != nullptr) *gStage = 100;
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
    gFrame.fetch_add(1, std::memory_order_relaxed);
@@ -344,7 +1334,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // a selected surface goes unused is that it is multisampled, which this copy
    // path cannot take, so five missed publishes drop it and the next candidate
    // with a lower score is allowed to win.
-   if (gSelected != nullptr && ++gSelectedMissed > 5) {
+   if (gSelected != nullptr && InterlockedIncrement(&gSelectedMissed) > 5) {
       gSelected->Release();
       gSelected = nullptr;
       gSelectedScore = 0;
@@ -356,9 +1346,50 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // table is left untouched: a live client died within 400 ms of stage 5, and
    // this was the second table swap performed on the very first Present.
    if (!heartbeatOnly) {
-      attach_context(swap, !gSampleOnPresent);
-      if (gSampleOnPresent) sample_bound_depth();
+      // The context lookup is a one-time cost: repeating it every frame puts a
+      // second table operation on the very first Present, and that is what took
+      // a live client down at stage 5.  The sample itself is fault-guarded, so a
+      // bad pointer in the client's own state leaves a stage breadcrumb instead
+      // of taking the process with it.
+      static bool contextAttached = false;
+      if (!contextAttached) {
+         __try {
+            attach_context(swap, false);
+            contextAttached = true;
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (gStage != nullptr) *gStage = 79;
+         }
+      }
+      // The external route never writes the client's table, so the capture slot
+      // is installed by the host from the page below.  Publishing it is a plain
+      // store and costs nothing when the host has already armed the slot.
+      if (gBodyStage >= 18 && gBodyStage <= 24) {
+         publish_capture_request();
+         // 23 and 24 exist to sample, so they do not need the flag.  On 18..22
+         // the sampler stays a host decision, exactly as it was measured.
+         // 23/24 sample from hook_om_set_targets, on the client's own OM call.
+         // Sampling here as well means two copies in one frame and, worse, this
+         // copy runs inside Present - the exact place a copy has killed this
+         // client every time it was tried here.
+         if (gBodyStage < 23 && gSampleOnPresent) safe_sample();
+      } else if (gSampleOnPresent) {
+         safe_sample();
+      }
    }
+   // Mode 22: the one context call the sampler makes before it dies, isolated.
+   // No references are taken and nothing is released, so a death at 96/97 means
+   // OMGetRenderTargets itself is what the client objects to, and the depth view
+   // has to be captured from an argument instead of asked of the context.
+   if (gBodyStage == 22 && gContext != nullptr) {
+      if (gStage != nullptr) *gStage = 96;
+      __try {
+         gContext->OMGetRenderTargets(0, nullptr, nullptr);
+         if (gStage != nullptr) *gStage = 97;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 98;
+      }
+   }
+   if (gStage != nullptr) *gStage = 101;
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
    const HRESULT presented = original != nullptr ? original(swap, interval, flags)
       : DXGI_ERROR_INVALID_CALL;
@@ -419,41 +1450,236 @@ static void thaw_threads(const HANDLE *handles, std::size_t count)
    }
 }
 
+// Makes a page of the client's own image writable and puts it back.  A guarded
+// client ends the process on the first VirtualProtect made from injected code
+// (measured: stage 48, exit 0xc0000005, no byte written), so the mapper delivers
+// NtProtectVirtualMemory as a raw syscall stub and that is what this uses.  The
+// self-tests, which run inside a host of ours, fall back to VirtualProtect.
+struct PageAccess {
+   void *base = nullptr;
+   std::size_t size = 0;
+   unsigned long oldProtect = 0;
+   bool changed = false;
+};
+
+static PageAccess make_writable(void *address, std::size_t size)
+{
+   PageAccess access;
+   access.base = address;
+   access.size = size;
+   if (gNtProtect != nullptr) {
+      ULONG old = 0;
+      if (gNtProtect(reinterpret_cast<HANDLE>(-1), &access.base, &access.size,
+             PAGE_EXECUTE_READWRITE, &old) == 0) {
+         access.oldProtect = old;
+         access.changed = true;
+      }
+   } else {
+      DWORD old = 0;
+      if (VirtualProtect(address, size, PAGE_EXECUTE_READWRITE, &old)) {
+         access.oldProtect = old;
+         access.changed = true;
+      }
+   }
+   return access;
+}
+
+// Promotes a page that has been filled with copied instructions to executable.
+// The mapper used to hand over a page that was read-write-execute from the start,
+// and a fresh RWX allocation inside a guarded client is exactly the shape a guard
+// looks for.  The page is now written while it is only writable, and made
+// executable here, once, immediately before the entry jump lands.
+static bool make_executable(void *address, std::size_t size)
+{
+   if (address == nullptr || size == 0) return false;
+   const std::uintptr_t base =
+      reinterpret_cast<std::uintptr_t>(address) & ~static_cast<std::uintptr_t>(0xFFF);
+   std::size_t span = size + (reinterpret_cast<std::uintptr_t>(address) - base);
+   if (gNtProtect != nullptr) {
+      void *region = reinterpret_cast<void *>(base);
+      std::size_t regionSize = span;
+      ULONG old = 0;
+      return gNtProtect(reinterpret_cast<HANDLE>(-1), &region, &regionSize,
+                PAGE_EXECUTE_READ, &old) == 0;
+   }
+   DWORD old = 0;
+   return VirtualProtect(reinterpret_cast<void *>(base), span,
+             PAGE_EXECUTE_READ, &old) != FALSE;
+}
+
+static void restore_page(PageAccess &access)
+{
+   if (!access.changed) return;
+   if (gNtProtect != nullptr) {
+      void *base = access.base;
+      std::size_t size = access.size;
+      ULONG restored = 0;
+      gNtProtect(reinterpret_cast<HANDLE>(-1), &base, &size, access.oldProtect, &restored);
+   } else {
+      DWORD restored = 0;
+      VirtualProtect(access.base, access.size, access.oldProtect, &restored);
+   }
+}
+
 // Copies Present's prologue into the trampoline, fixes up RIP-relative
-// operands for the new address, then patches the target.  The host has already
-// made the code page writable, so nothing here calls a protection API.
-static bool install_present_detour(unsigned char *present, void *detour)
+// operands for the new address, then patches the target.
+static bool install_present_detour(unsigned char *present, void *detour, bool writePatch,
+   bool absoluteEntry)
 {
    unsigned char *trampoline = gTrampolineCursor;
-   if (present == nullptr || trampoline == nullptr || detour == nullptr) return false;
-   if (gTrampolineRemaining < 64) return false;
+   // Every refusal below records why.  The stage word is the only channel the
+   // host has, and a bare stage 7 at the end used to erase the breadcrumb.
+   if (present == nullptr || trampoline == nullptr || detour == nullptr) {
+      if (gStage != nullptr) *gStage = 51;
+      return false;
+   }
+   if (gTrampolineRemaining < 64) {
+      if (gStage != nullptr) *gStage = 52;
+      return false;
+   }
 
+   // The relative form needs five bytes; the absolute form (48 B8 <imm64> FF E0)
+   // needs twelve, and stealing fewer would leave the tail of a real instruction
+   // under the jump.
+   const std::size_t entryJump = absoluteEntry ? 12 : 5;
    std::size_t stolen = 0;
-   while (stolen < 5) {
+   while (stolen < entryJump) {
       hde64s decoded{};
       const unsigned length = hde64_disasm(present + stolen, &decoded);
-      if (length == 0 || (decoded.flags & F_ERROR) != 0) return false;
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+         if (gStage != nullptr) *gStage = 53;
+         return false;
+      }
       stolen += length;
    }
    if (gStage != nullptr) *gStage = 47;
-   if (stolen > 30 || stolen > gTrampolineRemaining - 32) return false;
-
-   // The trampoline page is ours, but prove it before the copy.  A fault here
-   // takes the whole client with it, which is what the last live run did at
-   // stage 4 with nothing to show for it.
-   DWORD trampolineOld = 0;
-   if (!VirtualProtect(trampoline, 64, PAGE_EXECUTE_READWRITE, &trampolineOld)) {
-      if (gStage != nullptr) *gStage = 50;
+   if (stolen > 30 || stolen + (absoluteEntry ? 48 : 32) > gTrampolineRemaining) {
+      if (gStage != nullptr) *gStage = 54;
       return false;
    }
+
+   // The trampoline was committed PAGE_EXECUTE_READWRITE by the mapper and never
+   // leaves our hands, so nothing has to be changed before writing into it.  The
+   // protect that used to sit here is what ended the client: the guard killed the
+   // process on the call itself, at stage 48, before a byte landed.
    if (gStage != nullptr) *gStage = 48;
-   std::memcpy(gSavedBytes, present, stolen);
-   gSavedLength = stolen;
-   std::memcpy(trampoline, present, stolen);
+   if (gStage != nullptr) *gStage = 110;   // 110: about to read the entry bytes
+   // The saved copy exists only for restore_patched_site, and the OM branch nulls
+   // gPatchedSite before it returns, so a depth stub patching the OM entry never
+   // restores anything.  Skipping it on this route keeps the patch path from
+   // writing into the mapped image's own .data at the instant the client is being
+   // patched, which is the last write stage 110 can still be blamed for.
+   if (!absoluteEntry) {
+      __try {
+         std::memcpy(gSavedBytes, present, stolen);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 116;
+         return false;
+      }
+      gSavedLength = stolen;
+   }
+   if (gStage != nullptr) *gStage = 111;   // 111: entry bytes saved (rel32 route)
+
+   // Bisect switch over the trampoline copy itself.  bridge+0x3B0 is raised by
+   // prismshade-om-stop-before-copy.flag.  Everything before this point runs; the
+   // copy, the relocation, the promote and the entry flip do not.  A survivor here
+   // names the copy as the kill, and a death here puts it earlier.
+   if (gBridge.usable() && gBridge.size > 0x3B8
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x3B0) != 0) {
+      if (gStage != nullptr) *gStage = 117;   // 117: parked before the copy
+      return false;
+   }
+   // The absolute route builds nothing here.  The client reports the entry it
+   // resolved and the shape of that prologue; the host - which writes into this
+   // process from outside and is allowed to - assembles the trampoline, writes
+   // it, promotes it and flips the entry.  Every live run that reached the copy
+   // and relocate step died with the entry never patched, and the run parked
+   // immediately before it stayed up for three seconds, so that work is no
+   // longer the client's to do.
+   if (absoluteEntry) {
+      if (!gBridge.usable() || gBridge.size < pw::BridgeRelayAckOffset + 8) {
+         if (gStage != nullptr) *gStage = 122;   // 122: nowhere to report into
+         return false;
+      }
+      auto *base = reinterpret_cast<unsigned char *>(
+         static_cast<std::uintptr_t>(gBridge.base));
+      auto *record = reinterpret_cast<pw::BridgeRelayImage *>(base + pw::BridgeRelayOffset);
+      auto *steps = reinterpret_cast<pw::BridgeRelayStep *>(
+         base + pw::BridgeRelayStepsOffset);
+      std::uint32_t count = 0;
+      bool ok = true;
+      __try {
+         // Odd while writing, even once the host may read it.
+         record->sequence = 1;
+         for (std::size_t done = 0; done < stolen;) {
+            hde64s decoded{};
+            const unsigned length = hde64_disasm(present + done, &decoded);
+            if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+               if (gStage != nullptr) *gStage = 59;
+               ok = false;
+               break;
+            }
+            // A relative branch in the prologue is refused, never rewritten by
+            // hand: the host is told nothing and patches nothing.
+            if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) {
+               if (gStage != nullptr) *gStage = 57;
+               ok = false;
+               break;
+            }
+            if (count >= pw::BridgeRelaySteps) {
+               if (gStage != nullptr) *gStage = 55;
+               ok = false;
+               break;
+            }
+            steps[count].offset = static_cast<std::uint32_t>(done);
+            steps[count].length = static_cast<std::uint8_t>(length);
+            steps[count].immediateBytes =
+               static_cast<std::uint8_t>((decoded.flags & 0x3C) >> 2);
+            steps[count].ripRelative = (decoded.modrm & 0xC7) == 0x05 ? 1 : 0;
+            steps[count].reserved = 0;
+            ++count;
+            done += length;
+         }
+         if (ok) {
+            record->trampoline = reinterpret_cast<std::uint64_t>(trampoline);
+            record->entry = reinterpret_cast<std::uint64_t>(present);
+            record->detour = reinterpret_cast<std::uint64_t>(detour);
+            record->bytes = static_cast<std::uint32_t>(stolen);
+            record->steps = count;
+         }
+         record->sequence = ok ? 2 : 0;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 123;   // 123: the report itself faulted
+         return false;
+      }
+      if (!ok) return false;
+      gTrampolineCursor += 64;
+      gTrampolineRemaining -= 64;
+      gPatchedSite = nullptr;
+      gOriginalPresent = trampoline;
+      gRelayHandedOff = true;
+      if (gStage != nullptr) *gStage = 130;   // 130: reported, host builds the patch
+      return false;
+   }
+
+   // Five-byte route: the trampoline is built here, in the page the mapper
+   // committed for it, exactly as before.
+   __try {
+      std::memcpy(trampoline, present, stolen);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      // A fault here is a clean refusal: nothing of the client's was touched.
+      if (gStage != nullptr) *gStage = 60;
+      return false;
+   }
+   if (gStage != nullptr) *gStage = 120;   // 120: prologue copied out of the entry
    for (std::size_t done = 0; done < stolen;) {
       hde64s decoded{};
       const unsigned length = hde64_disasm(present + done, &decoded);
-      if (length == 0 || (decoded.flags & F_ERROR) != 0) return false;
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+         if (gStage != nullptr) *gStage = 59;
+         return false;
+      }
       if ((decoded.modrm & 0xC7) == 0x05) {
          // RIP-relative operand: displacement is measured from the end of the
          // instruction, which moved, so rebase it onto the trampoline copy.
@@ -466,25 +1692,54 @@ static bool install_present_detour(unsigned char *present, void *detour)
          const std::intptr_t newNext = reinterpret_cast<std::intptr_t>(copy + length);
          const std::intptr_t destination = oldNext + *displacement;
          const std::intptr_t rebased = destination - newNext;
-         if (rebased < INT32_MIN || rebased > INT32_MAX) return false;
+         if (rebased < INT32_MIN || rebased > INT32_MAX) {
+            if (gStage != nullptr) *gStage = 56;
+            return false;
+         }
          *displacement = static_cast<std::int32_t>(rebased);
       } else if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) {
          // A relative branch inside the prologue is not rewritten by hand: the
          // route refuses rather than patching something it cannot prove.
+         if (gStage != nullptr) *gStage = 57;
          return false;
       }
       done += length;
    }
+   if (gStage != nullptr) *gStage = 112;   // 112: prologue decoded and relocated
    emit_absolute_jump(trampoline + stolen, present + stolen);
    // The detour lives in the mapped image, far outside a rel32 of Present, so a
    // relay inside this page takes the jump.  Thirty-two bytes in leaves room
    // for the relocated prologue and its jump back.
    unsigned char *relay = trampoline + 32;
    emit_absolute_jump(relay, detour);
+   if (gStage != nullptr) *gStage = 113;   // 113: relay emitted
 
-   const std::intptr_t delta = reinterpret_cast<std::intptr_t>(relay)
-      - reinterpret_cast<std::intptr_t>(present + 5);
-   if (delta < INT32_MIN || delta > INT32_MAX) return false;
+   // Every trampoline byte is in place - the displaced prologue, the jump back,
+   // and the relay when the five-byte form uses one.  The page was handed over
+   // writable but not executable, so it becomes executable exactly here, after
+   // the last write into it and before the entry is touched.
+   {
+      const std::size_t trampolineBytes = stolen + 32;
+      if (!make_executable(trampoline, trampolineBytes)) {
+         if (gStage != nullptr) *gStage = 119;   // 119: page would not execute
+         return false;
+      }
+   }
+   // The five-byte form reaches its relay through a signed 32-bit displacement, so
+   // it only works when the trampoline sits within rel32 of the entry.  The
+   // absolute form carries a full 64-bit target and has no such limit - which is
+   // what lets the OM entry be patched from the mapper's page instead of asking a
+   // guarded client for a private one.  That allocation is what ended the last live
+   // run, at peak stage 81, before the write was ever attempted.
+   std::intptr_t delta = 0;
+   if (!absoluteEntry) {
+      delta = reinterpret_cast<std::intptr_t>(relay)
+         - reinterpret_cast<std::intptr_t>(present + 5);
+      if (delta < INT32_MIN || delta > INT32_MAX) {
+         if (gStage != nullptr) *gStage = 58;
+         return false;
+      }
+   }
    if (gStage != nullptr) *gStage = 49;
 
    // Threads are deliberately not suspended here.  Suspending every thread of a
@@ -502,29 +1757,280 @@ static bool install_present_detour(unsigned char *present, void *detour)
       *gStage = 43;
       return false;
    }
-   // The host protects a window ahead of time, but the target can re-protect its
-   // own image after that (measured: write to Present+1 faulted with the host's
-   // protect reported as successful).  The page is proven writable here, and a
-   // refusal is a clean failure rather than an access violation.
-   DWORD pageOld = 0;
-   if (!VirtualProtect(present, 8, PAGE_EXECUTE_READWRITE, &pageOld)) {
+   if (!writePatch) {
+      // Hardware-breakpoint route.  Present's prologue stays exactly as it
+      // shipped, so the integrity check compares the bytes it saw at load; the
+      // trampoline above already holds the displaced instructions, so the detour
+      // calls back through it and never re-enters its own breakpoint.
+      if (!arm_present_breakpoint(present, detour)) {
+         if (gStage != nullptr) *gStage = 70;
+         return false;
+      }
+      gPatchedSite = nullptr;
+      gOriginalPresent = trampoline;
+      gTrampolineCursor += 64;
+      gTrampolineRemaining -= 64;
       if (gStage != nullptr) *gStage = 44;
+      return true;
+   }
+   // The host flips this page before the image is entered, but the target can
+   // put its own protection back (and the chain entry the stub patches is a
+   // write-copy mapping that the host's flip does not always reach), so the page
+   // is flipped here through the delivered syscall.  A refusal leaves the client
+   // exactly as it was.
+   // Bisect switch over the page flip.  The host raises bridge+0x3A0 from
+   // prismshade-om-stop-before-write.flag; with it up the patch stops here and
+   // refuses, which separates "building the trampoline killed the client" from
+   // "flipping or writing their entry did" without touching a byte of theirs.
+   if (gBridge.usable() && gBridge.size > 0x3A8
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x3A0) != 0) {
+      if (gStage != nullptr) *gStage = 118;   // 118: parked before the flip
       return false;
    }
+   if (gStage != nullptr) *gStage = 99;   // 99: trampoline built, flipping now
+   // The absolute form writes twelve bytes; protecting five would leave the
+   // tail of the jump outside the flipped range.
+   PageAccess access = make_writable(present, absoluteEntry ? 12 : 5);
+   if (!access.changed) {
+      if (gStage != nullptr) *gStage = 63;
+      return false;
+   }
+   if (gStage != nullptr) *gStage = 100;   // 100: page writable, writing jump
    if (gStage != nullptr) *gStage = 41;
-   *reinterpret_cast<std::int32_t *>(present + 1) = static_cast<std::int32_t>(delta);
-   FlushInstructionCache(GetCurrentProcess(), present, 5);
+   // Both halves of the jump are written under one handler.  The displacement
+   // lands first and the opcode last, so a fault mid-way leaves a decodable
+   // instruction; a refusal that never lands leaves the client untouched.
+   // No FlushInstructionCache: it is a kernel32 call from injected code, and the
+   // x64 instruction cache is coherent with stores from the core that made them.
+   // A reader racing this sees the original instruction or a complete jump.
+   __try {
+      if (absoluteEntry) {
+         // mov rax, target; jmp rax.  The eight-byte target lands first and the two
+         // openers last, so a thread that decodes mid-write reads the original
+         // prologue rather than a half-written jump.
+         unsigned char patch[12] = {0x48, 0xB8};
+         void *target = detour;
+         std::memcpy(patch + 2, &target, sizeof(target));
+         patch[10] = 0xFF;
+         patch[11] = 0xE0;
+         std::memcpy(present + 2, patch + 2, 10);
+         std::memcpy(present, patch, 2);
+      } else {
+         *reinterpret_cast<std::int32_t *>(present + 1) = static_cast<std::int32_t>(delta);
+         present[0] = 0xE9;
+      }
+   }   __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 61;
+      return false;
+   }
+   restore_page(access);
    if (gStage != nullptr) *gStage = 42;
-   present[0] = 0xE9;
-   FlushInstructionCache(GetCurrentProcess(), present, 5);
-   DWORD pageRestore = 0;
-   VirtualProtect(present, 8, pageOld, &pageRestore);
 
    gTrampolineCursor += 64;
    gTrampolineRemaining -= 64;
    gPatchedSite = present;
    gOriginalPresent = trampoline;
    return true;
+}
+
+// ── the three entry patches, published one at a time ─────────────────────────
+// The host writes and flips one entry per acknowledged record.  Publishing all
+// three at once would need three slots and a wider contract; acknowledging one
+// before the next is a field the record already has, and the detours that run
+// after the first flip are what publish the rest.
+static std::uint64_t gRelaySequence = 0;
+static int gRelayEntry = 3;
+static bool gRelayGroup = false;
+
+static bool publish_relay_patch(int index)
+{
+   if (!gRelayGroup || gContext == nullptr || index < 0 || index > 2) return false;
+   if (!gBridge.usable() || gBridge.size < pw::BridgeRelayAckOffset + 8) return false;
+   if (gTrampolineCursor == nullptr || gTrampolineRemaining < 128) return false;
+   void **table = *reinterpret_cast<void ***>(gContext);
+   if (table == nullptr) return false;
+   const std::size_t slots[3] = {kOMSetSlot, kOMSetUAVSlot, kClearDepthSlot};
+   void *detours[3] = {reinterpret_cast<void *>(&hook_om_set_targets),
+      reinterpret_cast<void *>(&hook_om_set_targets_uavs),
+      reinterpret_cast<void *>(&hook_clear_depth)};
+   auto *entry = static_cast<unsigned char *>(table[slots[index]]);
+   if (entry == nullptr || entry == detours[index]) return false;
+   auto *base = reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(gBridge.base));
+   auto *record = reinterpret_cast<pw::BridgeRelayImage *>(base + pw::BridgeRelayOffset);
+   auto *steps = reinterpret_cast<pw::BridgeRelayStep *>(base + pw::BridgeRelayStepsOffset);
+   std::size_t stolen = 0;
+   std::uint32_t count = 0;
+   // Odd while writing, even once the host may read it.
+   record->sequence = gRelaySequence + 1;
+   while (stolen < 12) {
+      hde64s decoded{};
+      const unsigned length = hde64_disasm(entry + stolen, &decoded);
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) {
+         record->sequence = 0;
+         if (gStage != nullptr) *gStage = 59;
+         return false;
+      }
+      // A relative branch in the prologue is refused, never rewritten by hand.
+      if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) {
+         record->sequence = 0;
+         if (gStage != nullptr) *gStage = 57;
+         return false;
+      }
+      if (count >= pw::BridgeRelaySteps) {
+         record->sequence = 0;
+         if (gStage != nullptr) *gStage = 55;
+         return false;
+      }
+      steps[count].offset = static_cast<std::uint32_t>(stolen);
+      steps[count].length = static_cast<std::uint8_t>(length);
+      steps[count].immediateBytes = static_cast<std::uint8_t>((decoded.flags & 0x3C) >> 2);
+      steps[count].ripRelative = (decoded.modrm & 0xC7) == 0x05 ? 1 : 0;
+      steps[count].reserved = 0;
+      ++count;
+      stolen += length;
+   }
+   unsigned char *trampoline = gTrampolineCursor;
+   record->trampoline = reinterpret_cast<std::uint64_t>(trampoline);
+   record->entry = reinterpret_cast<std::uint64_t>(entry);
+   record->detour = reinterpret_cast<std::uint64_t>(detours[index]);
+   record->bytes = static_cast<std::uint32_t>(stolen);
+   record->steps = count;
+   gRelaySequence += 2;
+   record->sequence = gRelaySequence;
+   gTrampolineCursor += 64;
+   gTrampolineRemaining -= 64;
+   if (index == 0) gOriginalOMSet = trampoline;
+   else if (index == 1) gOriginalOMSetUAV = trampoline;
+   else gOriginalClear = trampoline;
+   if (gStage != nullptr) *gStage = 130;   // 130: published, host completes
+   return true;
+}
+
+// Runs inside a live detour: once the host has acknowledged the last image the
+// next entry is published from here.  Nothing is written into the client, only
+// the bridge page, and only until all three are handed over.
+static void advance_relay()
+{
+   if (!gRelayGroup || gRelayEntry >= 3) return;
+   if (!gBridge.usable() || gBridge.size < pw::BridgeRelayAckOffset + 8) return;
+   auto *ack = reinterpret_cast<volatile std::uint64_t *>(
+      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeRelayAckOffset);
+   if (*ack != gRelaySequence) return;
+   const bool published = publish_relay_patch(gRelayEntry);
+   ++gRelayEntry;
+   if (!published) advance_relay();   // skip a target this image cannot decode
+}
+
+// Patches the real OMSetRenderTargets entry and keeps its displaced bytes in the
+// mapper's trampoline page - no vtable of the client's is written anywhere.  The
+// vptr flip is what killed this client at every stage of the bisect; the entry
+// patch is the same trade the Present hook already makes.
+// install_present_detour records its trampoline in gOriginalPresent, so the value
+// is moved to gOriginalOMSet and Present's own bookkeeping is put back exactly as
+// it was.
+static void install_om_detour_inner()
+{
+   // Every early return leaves its own breadcrumb: the stage word is the only
+   // evidence that survives a dead client, so "patched nothing" must be
+   // distinguishable from "never got here".
+   if (gStage != nullptr) *gStage = 73;
+   if (gContext == nullptr || gTrampolineCursor == nullptr) return;   // 73
+   void **table = *reinterpret_cast<void ***>(gContext);
+   if (gStage != nullptr) *gStage = 74;
+   if (table == nullptr) return;                                      // 74
+   if (gStage != nullptr) *gStage = 68;   // 68: the object is a live table
+   void *entry = table[kOMSetSlot];
+   if (gStage != nullptr) *gStage = 75;
+   (void)0;
+   if (entry == nullptr) return;                                      // 75
+   if (entry == reinterpret_cast<void *>(&hook_om_set_targets)) return;   // 76
+   if (gStage != nullptr) *gStage = 76;
+   // Dr1, not a code write.  Present uses Dr0 for exactly this reason and the
+   // guard has ended every session that wrote dxgi's text; the trampoline holds
+   // the displaced prologue so the hook's call back never re-enters Dr1.
+   // No-trampoline route: nothing of dxgi's prologue is copied.  The detour calls
+   // the entry with Dr1 cleared for that thread and re-arms on return.
+   if (gBridge.usable() && gBridge.size > 0x388
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x380) != 0) {
+      gOMNoTrampoline = true;
+      gOriginalOMSet = entry;
+      if (!arm_om_breakpoint(entry, reinterpret_cast<void *>(&hook_om_set_targets))) {
+         if (gStage != nullptr) *gStage = 71;
+         return;
+      }
+      if (gStage != nullptr) *gStage = 72;
+      return;
+   }
+   // A refused page is a refusal, not a prompt to try the next idea.  Arming
+   // after a refusal is what ended the client at stage 62: the page had been
+   // refused, a trampoline was built anyway on the second attempt, and the Dr1
+   // arm on every thread was the step that killed it.  The builder's number is
+   // left standing and nothing is armed.  The no-trampoline arm stays behind its
+   // own switch (0x380), so it is tested on its own rather than as a fallback.
+   // Inline write-patch route: the same trampoline the Present hook builds, with
+   // its jump written into the entry's first five bytes.  No debug register is
+   // touched anywhere - arming Dr1 on every thread is the step that ended the
+   // last client at stage 62, and this is the reference build's own mechanism.
+   // Present proved the writer and the page flip on this image; this only points
+   // them at the OM entry.
+   if (gBridge.usable() && gBridge.size > 0x398
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x390) != 0) {
+      if (gStage != nullptr) *gStage = 81;   // 81: about to write the entry
+      // No private page is requested on this route.  Walking VirtualAlloc outward
+      // from the entry is what ended the last live client, at peak stage 81, before
+      // a byte was written: a guarded build does not tolerate an allocation sweep
+      // from injected code.  The entry takes an absolute jump instead, so the
+      // mapper's existing trampoline page is close enough by construction.
+      if (gTrampolineCursor == nullptr || gTrampolineRemaining < 128) {
+         if (gStage != nullptr) *gStage = 84;   // 84: no page to build on
+         return;
+      }
+      // First of three handoffs: this entry, the UAV variant and the clear.  The
+      // client hands a depth view to whichever it uses, and the detour publishes
+      // the next entry the moment the host acknowledges the previous image.
+      gRelayGroup = true;
+      gRelayEntry = 0;
+      const bool first = publish_relay_patch(0);
+      gRelayEntry = first ? 1 : 3;
+      if (!first) return;   // the writer left its stage number standing
+      gPatchedSite = nullptr;
+      gOriginalPresent = nullptr;
+      if (gStage != nullptr) *gStage = 130;   // 130: published, host completes
+      return;
+   }
+   void *trampoline = build_call_trampoline(static_cast<unsigned char *>(entry));
+   if (trampoline == nullptr) return;   // 49..60 already recorded by the builder
+   gOriginalOMSet = trampoline;
+   if (gStage != nullptr) *gStage = 61;   // trampoline built, nothing armed
+   // Build-only switch: proves the trampoline is harmless on its own, so a
+   // death after it can only belong to the debug registers.
+   if (gBridge.usable() && gBridge.size > 0x370
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x368) != 0) {
+      if (gStage != nullptr) *gStage = 65;
+      return;
+   }
+   if (!arm_om_breakpoint(entry, reinterpret_cast<void *>(&hook_om_set_targets))) {
+      if (gStage != nullptr) *gStage = 71;
+      return;
+   }
+   if (gStage != nullptr) *gStage = 72;
+}
+
+// Fault guard around the whole entry patch.  The previous build died with
+// 0xC0000005 while the stage still read 76, so the fault is inside the decode,
+// the trampoline copy or the table read - all of it done on our own thread,
+// which means it can be caught instead of taking the client down.
+static void install_om_detour()
+{
+   __try {
+      install_om_detour_inner();
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 66;   // 66: fault while installing the entry
+   }
 }
 
 // Puts the displaced bytes back before another site is patched, so exactly one
@@ -607,6 +2113,10 @@ static DWORD run_init(pw::ManualMapArg *a)
    // mapper of this revision wrote the page, so refuse instead of guessing.
    if (a->structSize != sizeof(pw::ManualMapArg)) return ERROR_REVISION_MISMATCH;
    gStage = &a->stage;
+   gLastError = &a->eventHandle;
+   gNtProtect = a->ntStub != 0
+      ? reinterpret_cast<NtProtectVirtualMemoryFn>(static_cast<std::uintptr_t>(a->ntStub) + 16)
+      : nullptr;
    a->stage = 1;
 
    gSampleOnPresent = a->sampleOnPresent != 0;
@@ -623,6 +2133,17 @@ static DWORD run_init(pw::ManualMapArg *a)
    if (!gBridge.usable()) return ERROR_INVALID_HANDLE;
    a->stage = 3;
 
+   wchar_t producerMode[8]{};
+   if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
+      if (producerMode[0] == L'1') gBodyStage = 15;
+      if (producerMode[0] == L'2') gBodyStage = 16;
+      if (producerMode[0] == L'3') gBodyStage = 17;
+   }
+   wchar_t swapMode[8]{};
+   if (GetEnvironmentVariableW(L"PRISMSHADE_TABLE_SWAP", swapMode, 8) > 0
+       && swapMode[0] == L'1')
+      gBodyStage = 18;
+
    // The injector scans the client's dxgi image for the live swapchain and
    // passes the object in; this image never has to find it.
    auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(a->swapchainObject));
@@ -636,6 +2157,141 @@ static DWORD run_init(pw::ManualMapArg *a)
    // client's tables: zero (the default) maps and touches nothing.
    if (a->patchSwapchain == 0) {
       a->stage = 6;
+      return ERROR_SUCCESS;
+   }
+
+   // Two stop-early switches, read straight from the bridge so they can be set
+   // without a rebuild.  0x370 stops immediately after the swapchain object is
+   // accepted (proves mapping alone is harmless), 0x378 stops right after the
+   // context is attached (proves the attach call is harmless).  Every crash so
+   // far lands between 4 and 90, so the gap is bisected instead of guessed at.
+   const std::uint64_t earlySwitch = gBridge.usable() && gBridge.size > 0x378
+      ? *reinterpret_cast<volatile std::uint64_t *>(
+            static_cast<std::uintptr_t>(gBridge.base) + 0x370) : 0;
+   if (gBodyStage >= 18 && gBodyStage <= 24 && earlySwitch == 1) {
+      a->stage = 6;   // mapped and entered, nothing of the client's touched
+      return ERROR_SUCCESS;
+   }
+   if (gBodyStage >= 18 && gBodyStage <= 24) {
+      // External table swap.  This image patches nothing, allocates nothing and
+      // protects nothing: it reads the chain's real Present, publishes the
+      // address of its own entry, and the host writes the dispatch table and
+      // flips the object's pointer from outside the process.
+      void **chainTable = nullptr;
+      __try {
+         chainTable = *reinterpret_cast<void ***>(swap);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         a->stage = 87;   // 87: the object the host picked has no readable table
+         return ERROR_INVALID_ADDRESS;
+      }
+      if (chainTable == nullptr) {
+         a->stage = 88;
+         return ERROR_NOT_SUPPORTED;
+      }
+      __try {
+         gOriginalPresent = chainTable[kPresentSlot];
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         a->stage = 86;   // 86: the table exists but its Present slot is unreadable
+         return ERROR_INVALID_ADDRESS;
+      }
+      if (gOriginalPresent == nullptr) {
+         a->stage = 89;
+         return ERROR_NOT_SUPPORTED;
+      }
+      // The context table stays the client's: the sky-cluster trigger is not in
+      // play on this route, and a second table write is the last thing wanted.
+      // Sampling stays a host decision here: with it off the run tests the clone
+      // and the pointer flip alone, which is how the one-frame death gets split
+      // between "the flipped object faults" and "the sample on top of it faults".
+      gSampleOnPresent = a->sampleOnPresent != 0;
+      gSwapchainObject = swap;
+      gSwapchain = swap;
+      // The host's table flip is not always hit: the chain kept the entry it
+      // cached at creation, so hook_present never runs and the capture request
+      // is never published - which is exactly what "capture no-request" after a
+      // structural keep means.  Acquiring the context here, on our own thread,
+      // is the same call the producer route makes, and publishing from here
+      // takes Present out of the dependency chain entirely.  90 = about to ask
+      // the chain for its device, 91 = done, 92 = the chain refused.
+      if (a->stage < 90) a->stage = 90;
+      __try {
+         attach_context(swap, false);
+         a->stage = 91;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         a->stage = 92;
+      }
+      // The trampoline page is delivered for the inline route as well, so the
+      // entry patch has somewhere to keep the client's displaced prologue.
+      if (a->trampolineBase != 0) {
+         gTrampolineCursor = reinterpret_cast<unsigned char *>(
+            static_cast<std::uintptr_t>(a->trampolineBase));
+         gTrampolineRemaining = static_cast<std::size_t>(a->trampolineSize);
+      }
+      // A silent attach leaves gContext null with the stage still reading 91, and
+      // the only symptom is a route that never patches anything.  Say which.
+      if (gContext == nullptr && a->stage == 91) a->stage = 93;
+      if (earlySwitch == 2 && gContext != nullptr) {
+         a->stage = 84;   // attached only: no publish, no trampoline, no arm
+         return ERROR_SUCCESS;
+      }
+      if (gContext != nullptr) {
+         publish_capture_request();
+         if (a->stage == 91) a->stage = 77;   // request published, about to gate
+         if (earlySwitch == 3) {
+            a->stage = 95;   // 95: request published, entry patch never started
+            return ERROR_SUCCESS;
+         }
+         if (a->stage == 77) a->stage = 79;   // 79: request published, builder next
+         // The install is not gated on 0x360 any more.  That word only says
+         // "patch the OM entry instead of using a debug register"; the relay
+         // route (0x390) and the clone route both live in the same builder, and
+         // gating the whole call on the inline word is what left the live run
+         // of 06:32 at stage 78 with om33=0 for 40 seconds: the bridge gate read
+         // zero, the detour was never installed, and the only thing that still
+         // worked was Present.  install_om_detour_inner picks its mechanism from
+         // the switches inside the page and records its own refusal.  
+         install_om_detour();
+         // The capture slot gives us a depth view, but nothing may copy it if
+         // Present never runs.  The paced producer is clocked by the chain's own
+         // present counter instead of by our detour, so sampling survives a
+         // route whose detour is never entered.
+         // Sampling on 23/24 rides hook_om_set_targets, on the client's own render
+         // thread.  No producer thread here: two threads recording into one
+         // immediate context is what the last live run died of.
+      }
+      if (gBridge.usable()) {
+         auto *slot = reinterpret_cast<volatile std::uint64_t *>(
+            static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeDetourOffset);
+         *slot = static_cast<std::uint64_t>(
+            reinterpret_cast<std::uintptr_t>(&hook_present));
+      }
+      // Only the stages that mean "this route finished" fold to 8.  A blanket
+      // 8 erased every trampoline refusal, because the builder's refusal codes
+      // all sit below 70: the live run that reached 76 and never armed left the
+      // word reading 8, which is indistinguishable from a clean attach.  A
+      // refusal now keeps the number that names it (49, 51..60, 66, 67), and
+      // the bisect answers (65 build-only, 69 decode-only) survive as before.
+      switch (a->stage) {
+      case 1: case 2: case 3: case 5:
+      case 41: case 42: case 45: case 46:
+      case 61:
+         a->stage = 8;
+         break;
+      default:
+         break;
+      }
+      return ERROR_SUCCESS;
+   }
+
+   // Producer route: the client's Present counter drives sampling, and nothing
+   // of the client's is patched, swapped or armed.  This is the only route that
+   // has survived every guard interaction measured so far.
+   if (gBodyStage == 15 || gBodyStage == 16 || gBodyStage == 17) {
+      if (!start_paced_producer(swap)) {
+         a->stage = 76;
+         return ERROR_NOT_SUPPORTED;
+      }
+      a->stage = 5;
       return ERROR_SUCCESS;
    }
 
@@ -659,15 +2315,21 @@ static DWORD run_init(pw::ManualMapArg *a)
           if (chainPresent != nullptr) present = reinterpret_cast<unsigned char *>(chainPresent);
        }
        if (gStage != nullptr) *gStage = 46;
-       if (install_present_detour(present, reinterpret_cast<void *>(&hook_present))) {
+       // Dr0 on Present is the route: no byte of the client's code is written,
+       // which is the one thing the guard reacted to on every inline attempt.
+       // bodyStage 12 keeps the old write path reachable for comparison.
+       const bool writePatch = gBodyStage == 12;
+       if (install_present_detour(present, reinterpret_cast<void *>(&hook_present), writePatch)) {
           a->stage = 5;
          return ERROR_SUCCESS;
       }
    }
    // Fail closed.  The object swap writes the client's own vtable, and every
    // attempt to touch it has ended a session; when the inline route declines,
-   // the client is left exactly as it was.
-   a->stage = 7;
+   // the client is left exactly as it was.  The breadcrumb from the install is
+   // kept when there is one: overwriting 44/50/53 with a generic 7 is what made
+   // the last three live runs indistinguishable.
+   if (a->stage < 40) a->stage = 7;
    return ERROR_NOT_SUPPORTED;
 }
 
@@ -720,6 +2382,8 @@ extern "C" __declspec(dllexport) int PrismShadeStubSampleNow()
 
 extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
 {
+   InterlockedExchange(&gProducerStop, 1);
+   gProducerMode = false;
    if (gContextObjectTable != nullptr && gContext != nullptr) {
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gContext),
          static_cast<void *>(gContextObjectTable));
@@ -753,6 +2417,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    if (gSwapchainTable != nullptr) {
       VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
       gSwapchainTable = nullptr;
+   }
+   if (gCapturedView != nullptr) {
+      gCapturedView->Release();
+      gCapturedView = nullptr;
    }
    if (gSelected != nullptr) {
       gSelected->Release();

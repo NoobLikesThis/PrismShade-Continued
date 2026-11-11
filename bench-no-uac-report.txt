@@ -1,0 +1,344 @@
+PrismShade no-UAC bench 
+started 10/11/2026 15:51:02.46 
+ 
+================================================================ 
+mode full 
+================================================================ 
+BENCH target pid=52480 patch=1 seconds=12
+TARGET swapchain-section=Local\PrismShadeBenchSwapchain-52480 object=0x187253ea320
+TARGET color-view=ok
+TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
+TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
+TARGET ready pid=52480 size=640x360 depth=D32_FLOAT
+BENCH swapchain-object=0x187253ea320
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x139
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1cf
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19a
+DEBUG ssn name=NtTerminateThread ssn=0x53
+MANUALMAP mapped private-base=00000187249D0000 size=61440
+MANUALMAP pdata fn=0x7ff84e0982c0 table=0x187249da000 count=95
+MANUALMAP inline-om armed before stub dispatch
+MANUALMAP bridge=00000187ADB20000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x187249e1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+DEBUG hook[0] local=00007FF8481B2A20 owner=dxgi.dll remoteBase=00007FF8481B0000 addr=00007FF8481B2A20
+DEBUG hook[1] local=00007FF84638A540 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A540
+DEBUG hook[2] local=00007FF84638A5A0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A5A0
+DEBUG hook[3] local=00007FF846385BC0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF846385BC0
+DEBUG hook[4] local=00007FF84638A1B0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A1B0
+MANUALMAP present-derived 0x7ff8481b2a20 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=b4776111 remote-size=1236992 local-stamp=b4776111 local-size=1236992 present-rva=0x2a20
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff8481b2a20 draw=0x7ff84638a540 drawidx=0x7ff84638a5a0
+MANUALMAP trampoline=0x7ff8481a0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ff8481b2a20 draw=0x7ff84638a540 dxgi=0x7ff8481b0000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan stats regions=115 bytes=34521088 readfail=0 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan hits=4 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan detail tables=159 slots=44 matched=4
+MANUALMAP swapchain-candidate[0]=0x292d0ff880 slot8=0x7ff8481b2a20 ref=140704339175904
+MANUALMAP swapchain-candidate[1]=0x292d0ff888 slot8=0x7ff8481b2a20 ref=178083984
+MANUALMAP swapchain-candidate[2]=0x18722cf5ad0 slot8=0x7ff8481e5320 ref=140704339173776
+MANUALMAP swapchain-candidate[3]=0x187253ea320 slot8=0x7ff8481b2a20 ref=140704339175592
+MANUALMAP swapchain-chosen index=0 object=0x292d0ff880 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP swapchain-supplied object=0x187253ea320
+MANUALMAP factory-target address=0x7ff8482005d0
+MANUALMAP tail-wait sleep=0x7ff84d281980 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
+MANUALMAP entry-bytes 40 53 48 83 ec 30 48 8b
+MANUALMAP entry-addr base=0x187249d0000 entry=0x187249d3c30 rva=0x4e70
+MANUALMAP tpio-dispatched stub=0x187249f0000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=00000187249D0000
+MANUALMAP headers blanked base=00000187249D0000 ok=1
+MANUALMAP watch t=0ms stage=62
+MANUALMAP watch t=100ms stage=24
+MANUALMAP entry-result result=0 stage=24 peak=62
+MANUALMAP inline-om route: capture install skipped, entry patched by the stub
+MANUALMAP inline-om word written=1 error=0
+MANUALMAP complete remote-base=00000187249D0000
+BENCH map=1
+BENCH t=0ms stage=24
+BENCH depth t=0ms seq=2 640x360 format=41 handle=2147489538
+TARGET alive t=10s frames=1651 slot8=00007FF8481B2A20
+BENCH survived 12s stage=24 depth-records=1
+bench exit=0 
+ 
+================================================================ 
+mode buildonly 
+================================================================ 
+BENCH target pid=61276 patch=1 seconds=12
+TARGET swapchain-section=Local\PrismShadeBenchSwapchain-61276 object=0x179633a2d00
+TARGET color-view=ok
+TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
+TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
+TARGET ready pid=61276 size=640x360 depth=D32_FLOAT
+BENCH swapchain-object=0x179633a2d00
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x139
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1cf
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19a
+DEBUG ssn name=NtTerminateThread ssn=0x53
+MANUALMAP mapped private-base=00000179627E0000 size=61440
+MANUALMAP pdata fn=0x7ff84e0982c0 table=0x179627ea000 count=95
+MANUALMAP inline-om armed before stub dispatch
+MANUALMAP om build-only: Dr1 will not be armed
+MANUALMAP bridge=00000179ABB10000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x179627f1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+DEBUG hook[0] local=00007FF8481B2A20 owner=dxgi.dll remoteBase=00007FF8481B0000 addr=00007FF8481B2A20
+DEBUG hook[1] local=00007FF84638A540 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A540
+DEBUG hook[2] local=00007FF84638A5A0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A5A0
+DEBUG hook[3] local=00007FF846385BC0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF846385BC0
+DEBUG hook[4] local=00007FF84638A1B0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A1B0
+MANUALMAP present-derived 0x7ff8481b2a20 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=b4776111 remote-size=1236992 local-stamp=b4776111 local-size=1236992 present-rva=0x2a20
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff8481b2a20 draw=0x7ff84638a540 drawidx=0x7ff84638a5a0
+MANUALMAP trampoline=0x7ff8481a0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ff8481b2a20 draw=0x7ff84638a540 dxgi=0x7ff8481b0000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan stats regions=115 bytes=34377728 readfail=0 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan hits=4 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan detail tables=149 slots=43 matched=4
+MANUALMAP swapchain-candidate[0]=0xeaa6ff850 slot8=0x7ff8481b2a20 ref=140704339175904
+MANUALMAP swapchain-candidate[1]=0xeaa6ff858 slot8=0x7ff8481b2a20 ref=178100656
+MANUALMAP swapchain-candidate[2]=0x17960c5acc0 slot8=0x7ff8481e5320 ref=140704339173776
+MANUALMAP swapchain-candidate[3]=0x179633a2d00 slot8=0x7ff8481b2a20 ref=140704339175592
+MANUALMAP swapchain-chosen index=0 object=0xeaa6ff850 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP swapchain-supplied object=0x179633a2d00
+MANUALMAP factory-target address=0x7ff8482005d0
+MANUALMAP tail-wait sleep=0x7ff84d281980 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
+MANUALMAP entry-bytes 40 53 48 83 ec 30 48 8b
+MANUALMAP entry-addr base=0x179627e0000 entry=0x179627e3c30 rva=0x4e70
+MANUALMAP tpio-dispatched stub=0x17962800000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=00000179627E0000
+MANUALMAP headers blanked base=00000179627E0000 ok=1
+MANUALMAP watch t=0ms stage=8
+MANUALMAP entry-result result=0 stage=8 peak=8
+MANUALMAP inline-om route: capture install skipped, entry patched by the stub
+MANUALMAP inline-om word written=1 error=0
+MANUALMAP complete remote-base=00000179627E0000
+BENCH map=1
+BENCH t=0ms stage=8
+TARGET alive t=10s frames=1649 slot8=00007FF8481B2A20
+BENCH survived 12s stage=8 depth-records=0
+bench exit=0 
+ 
+================================================================ 
+mode decode 
+================================================================ 
+BENCH target pid=59592 patch=1 seconds=12
+TARGET swapchain-section=Local\PrismShadeBenchSwapchain-59592 object=0x151c091a330
+TARGET color-view=ok
+TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
+TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
+TARGET ready pid=59592 size=640x360 depth=D32_FLOAT
+BENCH swapchain-object=0x151c091a330
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x139
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1cf
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19a
+DEBUG ssn name=NtTerminateThread ssn=0x53
+MANUALMAP mapped private-base=00000151BFD90000 size=61440
+MANUALMAP pdata fn=0x7ff84e0982c0 table=0x151bfd9a000 count=95
+MANUALMAP inline-om armed before stub dispatch
+MANUALMAP stop-early=decode: the prologue is read, nothing copied
+MANUALMAP bridge=0000015249090000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x151bfda1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+DEBUG hook[0] local=00007FF8481B2A20 owner=dxgi.dll remoteBase=00007FF8481B0000 addr=00007FF8481B2A20
+DEBUG hook[1] local=00007FF84638A540 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A540
+DEBUG hook[2] local=00007FF84638A5A0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A5A0
+DEBUG hook[3] local=00007FF846385BC0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF846385BC0
+DEBUG hook[4] local=00007FF84638A1B0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A1B0
+MANUALMAP present-derived 0x7ff8481b2a20 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=b4776111 remote-size=1236992 local-stamp=b4776111 local-size=1236992 present-rva=0x2a20
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff8481b2a20 draw=0x7ff84638a540 drawidx=0x7ff84638a5a0
+MANUALMAP trampoline=0x7ff8481a0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ff8481b2a20 draw=0x7ff84638a540 dxgi=0x7ff8481b0000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan stats regions=115 bytes=35045376 readfail=0 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan hits=4 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan detail tables=221 slots=90 matched=4
+MANUALMAP swapchain-candidate[0]=0x161c6ff670 slot8=0x7ff8481b2a20 ref=140704339175904
+MANUALMAP swapchain-candidate[1]=0x161c6ff678 slot8=0x7ff8481b2a20 ref=178117265
+MANUALMAP swapchain-candidate[2]=0x151be21ad80 slot8=0x7ff8481e5320 ref=140704339173776
+MANUALMAP swapchain-candidate[3]=0x151c091a330 slot8=0x7ff8481b2a20 ref=140704339175592
+MANUALMAP swapchain-chosen index=0 object=0x161c6ff670 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP swapchain-supplied object=0x151c091a330
+MANUALMAP factory-target address=0x7ff8482005d0
+MANUALMAP tail-wait sleep=0x7ff84d281980 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
+MANUALMAP entry-bytes 40 53 48 83 ec 30 48 8b
+MANUALMAP entry-addr base=0x151bfd90000 entry=0x151bfd93c30 rva=0x4e70
+MANUALMAP tpio-dispatched stub=0x151bfed0000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=00000151BFD90000
+MANUALMAP headers blanked base=00000151BFD90000 ok=1
+MANUALMAP watch t=0ms stage=69
+MANUALMAP entry-result result=0 stage=69 peak=69
+MANUALMAP inline-om route: capture install skipped, entry patched by the stub
+MANUALMAP inline-om word written=1 error=0
+MANUALMAP complete remote-base=00000151BFD90000
+BENCH map=1
+BENCH t=0ms stage=69
+TARGET alive t=10s frames=1649 slot8=00007FF8481B2A20
+BENCH survived 12s stage=69 depth-records=0
+bench exit=0 
+ 
+================================================================ 
+mode notrampoline 
+================================================================ 
+BENCH target pid=36216 patch=1 seconds=12
+TARGET swapchain-section=Local\PrismShadeBenchSwapchain-36216 object=0x2619637d270
+TARGET color-view=ok
+TARGET vtable=00007FF84827A9E0 slot8=00007FF8481B2A20 head=48 89 5c 24 10 48 89 74 24 18 55 57 41 56 48 8d
+TARGET slot8-module=C:\Windows\SYSTEM32\dxgi.dll base=00007FF8481B0000 rva=0x2a20
+TARGET ready pid=36216 size=640x360 depth=D32_FLOAT
+BENCH swapchain-object=0x2619637d270
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x139
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1cf
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19a
+DEBUG ssn name=NtTerminateThread ssn=0x53
+MANUALMAP mapped private-base=0000026197EB0000 size=61440
+MANUALMAP pdata fn=0x7ff84e0982c0 table=0x26197eba000 count=95
+MANUALMAP inline-om armed before stub dispatch
+MANUALMAP om no-trampoline: nothing of dxgi is copied
+MANUALMAP bridge=00000262210F0000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x26197ec1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+DEBUG hook[0] local=00007FF8481B2A20 owner=dxgi.dll remoteBase=00007FF8481B0000 addr=00007FF8481B2A20
+DEBUG hook[1] local=00007FF84638A540 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A540
+DEBUG hook[2] local=00007FF84638A5A0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A5A0
+DEBUG hook[3] local=00007FF846385BC0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF846385BC0
+DEBUG hook[4] local=00007FF84638A1B0 owner=d3d11.dll remoteBase=00007FF846230000 addr=00007FF84638A1B0
+MANUALMAP present-derived 0x7ff8481b2a20 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=b4776111 remote-size=1236992 local-stamp=b4776111 local-size=1236992 present-rva=0x2a20
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff8481b2a20 draw=0x7ff84638a540 drawidx=0x7ff84638a5a0
+MANUALMAP trampoline=0x7ff8481a0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ff8481b2a20 draw=0x7ff84638a540 dxgi=0x7ff8481b0000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan stats regions=115 bytes=34324480 readfail=0 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan hits=4 dxgi=0x7ff8481b0000 span=1236992
+MANUALMAP swapchain-scan detail tables=153 slots=46 matched=4
+MANUALMAP swapchain-candidate[0]=0xf8932ff210 slot8=0x7ff8481b2a20 ref=140704339175904
+MANUALMAP swapchain-candidate[1]=0xf8932ff218 slot8=0x7ff8481b2a20 ref=178134015
+MANUALMAP swapchain-candidate[2]=0x261962dafd0 slot8=0x7ff8481e5320 ref=140704339173776
+MANUALMAP swapchain-candidate[3]=0x2619637d270 slot8=0x7ff8481b2a20 ref=140704339175592
+MANUALMAP swapchain-chosen index=0 object=0xf8932ff210 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP swapchain-supplied object=0x2619637d270
+MANUALMAP factory-target address=0x7ff8482005d0
+MANUALMAP tail-wait sleep=0x7ff84d281980 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
+MANUALMAP entry-bytes 40 53 48 83 ec 30 48 8b
+MANUALMAP entry-addr base=0x26197eb0000 entry=0x26197eb3c30 rva=0x4e70
+MANUALMAP tpio-dispatched stub=0x26197ff0000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=0000026197EB0000
+MANUALMAP headers blanked base=0000026197EB0000 ok=1
+MANUALMAP watch t=0ms stage=62
+MANUALMAP watch t=100ms stage=102
+MANUALMAP watch t=200ms stage=24
+MANUALMAP watch t=300ms stage=102
+MANUALMAP watch t=500ms stage=24
+MANUALMAP watch t=600ms stage=102
+MANUALMAP watch t=1100ms stage=24
+MANUALMAP watch t=1200ms stage=102
+MANUALMAP watch t=1400ms stage=24
+MANUALMAP watch t=1600ms stage=102
+MANUALMAP watch t=1700ms stage=24
+MANUALMAP watch t=1800ms stage=102
+MANUALMAP watch t=1900ms stage=24
+MANUALMAP watch t=2100ms stage=102
+MANUALMAP watch t=2500ms stage=24
+MANUALMAP watch t=2600ms stage=102
+MANUALMAP watch t=2700ms stage=24
+MANUALMAP watch t=2900ms stage=102
+MANUALMAP entry-result result=0 stage=102 peak=62
+MANUALMAP inline-om route: capture install skipped, entry patched by the stub
+MANUALMAP inline-om word written=1 error=0
+MANUALMAP complete remote-base=0000026197EB0000
+BENCH map=1
+BENCH t=0ms stage=102
+BENCH t=531ms stage=24
+BENCH t=1031ms stage=102
+BENCH t=1828ms stage=24
+BENCH t=2093ms stage=102
+BENCH t=4953ms stage=24
+BENCH t=5218ms stage=102
+TARGET alive t=10s frames=1649 slot8=00007FF8481B2A20
+BENCH t=6797ms stage=24
+BENCH t=7297ms stage=102
+BENCH t=9125ms stage=24
+BENCH t=9390ms stage=102
+BENCH survived 12s stage=102 depth-records=0
+bench exit=0 
+ 
+finished 10/11/2026 15:52:09.18 

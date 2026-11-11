@@ -28,9 +28,15 @@ macOS launch behavior does not change.
 Poll Roblox processes and visible windows, retain process handles/creation identity, perform
 one standard loading attempt per session, then launch an owned `overlay.exe` child. Validate
 creation identity again on the actual delivery handle to reject PID reuse. Singleton and
-per-target reservations prevent overlapping controllers. A job object contains only owned
-overlay children. Shutdown requests capture stop and joins workers; no Roblox process is
-terminated or assigned to that job. Failed loading reports its error without a fallback.
+per-target reservations prevent overlapping controllers. Shutdown requests capture stop and
+joins workers. Failed loading reports its error without a fallback.
+
+**Amended for the depth host.** The controller now owns one `KILL_ON_JOB_CLOSE` job that
+the adopted client joins (`TARGET kill-on-exit pid=…`). Closing, crashing or quitting the
+controller therefore ends that client, which the operator asked for by name: a client left
+running with a flipped context table and no owner cannot be cleaned up afterwards, and the
+earlier overlay-only job left exactly that state behind. Adoption is best-effort — a client
+Windows refuses to nest keeps running and the refusal is logged with its error code.
 
 Export single-sample RGBA8/BGRA8 presented color through a shared keyed-mutex texture.
 Metadata uses the existing PSWF frame codec with an additional transport capture timestamp

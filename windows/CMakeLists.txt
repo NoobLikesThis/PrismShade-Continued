@@ -172,6 +172,13 @@ if(WIN32)
          COMPILE_OPTIONS "/W0")
    endif()
    set_target_properties(PrismShadeDepthStub PROPERTIES PREFIX "")
+   if(MSVC)
+      # No embedded manifest in the mapped image.  The linker's default
+      # asInvoker manifest is a .rsrc section that lands in the client's memory
+      # and is a structural tell on its own (the YARA set in the current
+      # Hyperion build carries mod_has_* / m-* rules aimed at exactly this).
+      target_link_options(PrismShadeDepthStub PRIVATE "/MANIFEST:NO")
+   endif()
    target_compile_features(PrismShadeDepthStub PRIVATE cxx_std_17)
    target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi)
    prismshade_windows_warnings(PrismShadeDepthStub)
