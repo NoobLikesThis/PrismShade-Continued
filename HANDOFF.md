@@ -2381,3 +2381,31 @@ What is built and kept:
 If the friend's build works on their client, the difference is in what their
 client validates, not in the mechanism: here the table swap is fatal before any of
 our code runs through it.
+
+## 21:20-21:40 - the write itself, not the table
+
+Three runs that narrow it to one 8-byte store:
+
+| attempt | what was written | result |
+|---|---|---|
+| host flip, 2.5 s after clone | clone address | `EXTERNAL flip … ok=1`, client gone |
+| host flip, no-op flag | the value already there | client gone |
+| inline flip, full 128-entry clone | clone address | `flipped` then client gone |
+
+So it is not the cloned table, not the entry count and not the timing: the store
+into the context object's first qword is what ends the session, and it does so
+before the next call through the table. One caveat on the no-op row: if
+`ReadProcessMemory` had failed, the fallback wrote the clone instead, so that row
+is only conclusive when the read succeeded - worth re-running with the value
+logged before the write.
+
+The producer keeps all three switches:
+`prismshade-flip-inline.flag`, `prismshade-flip-noop.flag`,
+`prismshade-thunk-forward.flag`.
+
+Next: log the value read from the object before the write and compare it with the
+original table address (`vtable=<low32>` in the producer trace). If the qword at
+`object` is already the clone address during a "no-op" run, the object was written
+twice and the last measurement is meaningless; if it is the d3d11 table and the
+write is still fatal, the client is watching writes to that page and the table
+swap is not reachable from here.

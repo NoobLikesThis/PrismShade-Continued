@@ -317,8 +317,16 @@ bool attach(IDXGISwapChain *swap)
    // session, and so does a thread started from this image (it never runs); the
    // one shape left is the object being repointed from outside, a couple of
    // seconds after the clone is in place.
-   write_flip_file();
-   trace_line("flip-deferred");
+   if (flag_present(L"prismshade-flip-inline.flag")) {
+      // Same 8-byte write, from inside the process.  The host-side write and the
+      // write that changes nothing both ended the session; this is the shape the
+      // working version uses, and the full 128-entry clone was never tested with
+      // it.
+      flip_vptr();
+   } else {
+      write_flip_file();
+      trace_line("flip-deferred");
+   }
    trace_line("attached");
    return true;
 }

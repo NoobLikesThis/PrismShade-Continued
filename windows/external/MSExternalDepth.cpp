@@ -651,6 +651,15 @@ std::filesystem::path resolve_build_offsets(std::uint32_t target, bool allowDump
 // vptr at the cloned table, a couple of seconds after the clone is built.  Every
 // inline flip and every thread started from the mapped image ended the session,
 // so the write comes from here instead.
+static bool flag_file_present(const wchar_t *name)
+{
+   wchar_t folder[MAX_PATH]{};
+   wchar_t path[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   swprintf_s(path, L"%ls%ls", folder, name);
+   return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
 static void perform_flip(DWORD pid, unsigned waitMilliseconds)
 {
    wchar_t folder[MAX_PATH]{};
@@ -679,8 +688,17 @@ static void perform_flip(DWORD pid, unsigned waitMilliseconds)
          CloseHandle(process);
          return;
       }
+      // Bisect switch: with the no-op flag the qword is written back with the
+      // value it already holds, under the same protection change.  If that alone
+      // ends the session, the trigger is the write to the object's page and not
+      // the table the object is pointed at.
+      unsigned long long value = clone;
+      if (flag_file_present(L"prismshade-flip-noop.flag")) {
+         if (ReadProcessMemory(process, reinterpret_cast<void *>(object), &value,
+               sizeof(value), nullptr) == FALSE) value = clone;
+      }
       const bool wrote = WriteProcessMemory(process, reinterpret_cast<void *>(object),
-         &clone, sizeof(clone), nullptr) != FALSE;
+         &value, sizeof(value), nullptr) != FALSE;
       DWORD ignored = 0;
       VirtualProtectEx(process, reinterpret_cast<void *>(object), sizeof(void *), old, &ignored);
       CloseHandle(process);
