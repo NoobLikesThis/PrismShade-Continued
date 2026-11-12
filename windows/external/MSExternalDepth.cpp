@@ -24,45 +24,6 @@
 #include <thread>
 #include <vector>
 // The producer goes in through the mapper, carrying a swapchain pointer it was
-// given in %TEMP%; it copies the client's tables and writes no code.
-static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
-{
-   // The module polls %TEMP% for this pid and takes the pointer from the file.
-   // Neither a remote call into the module nor a named section survives the
-   // integrity boundary here: the call came back STATUS_DLL_NOT_FOUND and the
-   // section was invisible to the client.  A file in the user's temp folder is
-   // visible to both and needs no rights on either side.
-   wchar_t attachPath[MAX_PATH]{};
-   {
-      wchar_t folder[MAX_PATH]{};
-      if (GetTempPathW(MAX_PATH, folder) != 0) {
-         swprintf_s(attachPath, L"%lsprismshade-attach-%lu.txt", folder,
-            static_cast<unsigned long>(pid));
-         HANDLE file = CreateFileW(attachPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-         if (file != INVALID_HANDLE_VALUE) {
-            char text[64]{};
-            const int length = std::snprintf(text, sizeof(text), "%llx",
-               static_cast<unsigned long long>(swapchain));
-            DWORD wrote = 0;
-            if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
-            CloseHandle(file);
-         }
-      }
-   }
-   std::printf("EXTERNAL load request=%ls swapchain=0x%llx\x0a", attachPath,
-      static_cast<unsigned long long>(swapchain));
-   // The mapper this project already proved on this client does the delivery.  A
-   // remote LoadLibraryW thread has never once produced a module here - the exit
-   // code is the same constant every run and nothing appears - while the mapper's
-   // own scan found the client's Present and its image work has always landed.
-   // Only the proxy is mapped: it copies the client's own tables and writes no
-   // code, which is what separates this from the stub route that closes the client.
-   const bool mapped = prismshade::windows::manual_map_pid(pid, std::filesystem::path(path), true, 0, true);
-   std::printf("EXTERNAL load mapped=%u request=%ls swapchain=0x%llx\x0a",
-      mapped ? 1U : 0U, attachPath, static_cast<unsigned long long>(swapchain));
-   return mapped;
-}
 
 
 
@@ -726,34 +687,13 @@ bool map_stub(std::uint32_t target)
    if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
       SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
 
-   // bringUp=true is what makes the mapper commit the bridge page; the stub
-   // reads it in DxCacheBegin and refuses with ERROR_INVALID_HANDLE without it.
-   // The publisher half of bringUp is a runtime concept, unused by this image.
-   // Chosen by an environment variable so the map route stays exactly as
-   // measured: a launcher that wants the load route sets the variable.
-   wchar_t *proxy = nullptr;
-   std::size_t proxyLength = 0;
-   if (_wdupenv_s(&proxy, &proxyLength, L"PRISMSHADE_LOAD_PROXY") == 0
-       && proxy != nullptr && *proxy != 0) {
-      std::uint64_t object = 0;
-      if (!manual_map_find_swapchain(target, &object)) {
-         std::printf("EXTERNAL load no-swapchain pid=%u\x0a", target);
-      } else {
-         const bool delivered = load_proxy_module(target, proxy, object);
-         std::printf("EXTERNAL load published pid=%u path=%ls delivered=%u\x0a",
-            target, proxy, delivered ? 1U : 0U);
-         // Never fall through to the stub when the proxy route was chosen.  The
-         // run at 17:52 mapped the stub as well, cloned the client's context and
-         // the client was gone; one image per client is the whole rule here.
-         return false;
-      }
-   }
-   std::free(proxy);
-   proxy = nullptr;
-   const bool mapped = manual_map_pid(target, beside, true, 0, true);
-   std::printf("EXTERNAL stub map-attempt pid=%u mapped=%u\n", target, mapped ? 1U : 0U);
-   std::fflush(stdout);
-   return mapped;
+   // Nothing is delivered into the client.  The game loads ReShade as its own
+   // dxgi proxy with this kit's addon beside it; the addon reads depth through
+   // ReShade's API and publishes the shared record the overlay opens.  No image
+   // is mapped, no thread is created, no byte of the client's code is written.
+   (void)beside;
+   (void)target;
+   return false;
 }
 
 
@@ -950,8 +890,9 @@ int external_command(int count, wchar_t **arguments)
    // again: a session that survives is worth more than a copy of its depth.
    const bool allowClientPatch = !clientDir.empty()
       && std::filesystem::exists(clientDir / "prismshade-client-patch.flag");
-   const bool stubArmed = stub_armed() && allowClientPatch;
-   bool stubMapped = stubArmed && windowReady && map_stub(target);
+   (void)allowClientPatch;
+   const bool stubArmed = false;
+   bool stubMapped = false;
    // The retry loop below existed to catch an image mapped before the client's
    // swapchain appeared.  A claimed client is mapped at most once, so a retry is
    // a no-op at best and a second image at worst - and a second image is what

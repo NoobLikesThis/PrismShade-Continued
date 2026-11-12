@@ -129,6 +129,47 @@ run enable-real-depth.cmd to try it again
    }
 }
 
+// ReShade is the only thing that goes into the client, and it goes in as the
+// game's own dxgi proxy with this kit's addon beside it: ReShade reads the depth
+// buffer through its API, the addon publishes it, and the overlay opens what the
+// addon published.  Nothing is mapped and no thread is created in the game.
+fn deploy_client_folder(kit_dir: &Path) {
+   let source = kit_dir.join("client");
+   if !source.is_dir() {
+      return;
+   }
+   let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
+      return;
+   };
+   let install = crate::roblox::detect(&local);
+   let Some(client) = install.client else {
+      return;
+   };
+   let Some(target) = client.parent() else {
+      return;
+   };
+   if let Err(error) = mirror(&source, target) {
+      record(kit_dir, &format!("could not place ReShade in the client folder: {error}"));
+   } else {
+      let _ = std::fs::remove_file(kit_dir.join("logs").join("depth.txt"));
+   }
+}
+
+fn mirror(from: &Path, to: &Path) -> std::io::Result<()> {
+   std::fs::create_dir_all(to)?;
+   for entry in std::fs::read_dir(from)? {
+      let entry = entry?;
+      let path = entry.path();
+      let dest = to.join(entry.file_name());
+      if path.is_dir() {
+         mirror(&path, &dest)?;
+      } else if entry.file_name() != "ReShade.log" {
+         std::fs::copy(&path, &dest)?;
+      }
+   }
+   Ok(())
+}
+
 fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let executable = kit_dir.join(HOST);
    if !executable.is_file() {
@@ -162,25 +203,10 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // back to the raster; the operator wants the game's own buffer and accepts
    // that the client's guard may end the process while that route is being
    // worked on.  Written every spawn so it cannot be lost between sessions.
-   // In-process patching is opt-in from here on.  Every session that mapped the stub
-   // into the client ended with Roblox gone - 9 s, 12 s, 28 s, 59 s across runs - and a
-   // client that stops existing is worse than synthetic depth.  The flag is written only
-   // when the operator asks for the real-buffer route, and a stale one from an older
-   // launch is removed so it cannot resurrect the patch silently.
-   let _ = std::fs::create_dir_all(kit_dir.join("client"));
-   // The GUI is how this is normally started and it cannot pass an environment
-   // variable, so the real-buffer route needs a switch a double-click can set.
-   let opt_in_file = kit_dir.join("client").join("prismshade-real-depth.flag");
-   let client_flag = kit_dir.join("client").join("prismshade-client-patch.flag");
-   let wants_patch = std::env::var_os("PRISMSHADE_ALLOW_CLIENT_PATCH").is_some()
-      || opt_in_file.exists();
-   if wants_patch {
-      let _ = std::fs::write(&client_flag, b"1");
-   } else {
-      let _ = std::fs::remove_file(&client_flag);
-   }
-
-   PATCH_ARMED.store(wants_patch, Ordering::SeqCst);
+   // Nothing is written into the client any more: the game loads ReShade as
+   // its dxgi proxy and the addon beside it reads depth through ReShade.
+   PATCH_ARMED.store(false, Ordering::SeqCst);
+   deploy_client_folder(kit_dir);
    if let Ok(mut guard) = LAST_LOG.lock() {
       *guard = Some(logs.join(format!("depth-{pid}.log")));
    }
@@ -200,15 +226,6 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // surface and publishes its handle but deliberately skips the blit, so the
       // overlay opens a surface that was never filled and shows nothing.  24 runs
       // the same copy the internal build does and publishes real depth.
-      .env("PRISMSHADE_BODY_STAGE", "24")
-      .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
-      // The real-buffer route is a load, not a map: the client loads the proxy the
-      // kit already ships, and that module captures the depth its own Present sees
-      // and publishes it through the named section the host reads.  No image is
-      // mapped into the client, nothing of its code is written, and a load that
-      // fails leaves the session without depth rather than falling back to a map.
-      .env("PRISMSHADE_LOAD_PROXY",
-         kit_dir.join("dxgi.dll").to_string_lossy().to_string())
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

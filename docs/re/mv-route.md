@@ -215,3 +215,40 @@ Fixes:
 - the host returns after the proxy route, delivered or not
   (`EXTERNAL load published … delivered=0|1`). The stub is never mapped when the
   proxy route was chosen. One image per client, no exceptions.
+
+## MV's method, read off the image
+
+`unpacked.bin` (41 MB, the overlay side) contains no injector at all:
+
+```
+Inject 0   ManualMap 0   LoadLibrary 0   CreateRemoteThread 0   Section 0
+ReShade 30   MVFrameMap-  MVFrameReady-  MVFrameDone-   Depth 9
+No DLL shared block for pid %lu after 5 s.
+ReShade runtime constructor hook installed: dxgi=%p constructor=%p trampoline=%p
+ReShade runtime hook: dxgi.dll is not loaded
+[Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)
+```
+
+So MV never maps anything and never creates a thread in the game. The game loads
+**ReShade** as its dxgi proxy; ReShade loads MV's addon from `AddonPath`; the addon
+reads the depth buffer through ReShade's own API and publishes frames into
+`MVFrameMap-<pid>`; the overlay process opens that mapping and draws. The
+"ReShade runtime constructor hook" lines are the overlay patching **its own**
+ReShade copy so only the overlay opens the menu - nothing to do with the client.
+
+That is the whole route, and this project already has every piece of it: `client/`
+holds ReShade 5.5 MB with `AddonPath=.\`, `PrismShade.addon` next to it, and
+`MSAddonEntry.cpp` picking the depth view through `reshade::api::effect_runtime`.
+
+What changed to match MV exactly:
+
+| removed | why |
+|---|---|
+| `manual_map_pid` delivery, mapper entry fallback, `PRISMSHADE_LOAD_PROXY` | MV maps nothing |
+| stub map + OM clone + `PRISMSHADE_BODY_STAGE` / `PRISMSHADE_PATCH_SWAPCHAIN` | MV writes no client code |
+| proxy producer image | ReShade is the only module in the client |
+
+| added | what it does |
+|---|---|
+| `deploy_client_folder` | mirrors `kit/client` (ReShade dxgi, `ReShade.ini`, the addon, preset, shaders) into the live Roblox version folder at session start, the way MV's installer puts ReShade beside the game |
+| kit root `dxgi.dll` | now ReShade itself, not the proxy |
