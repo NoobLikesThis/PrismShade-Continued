@@ -1069,8 +1069,7 @@ int external_command(int count, wchar_t **arguments)
       // all.  "section missing" is the module never reaching its first capture;
       // "section open" is the capture running and the reader behind it.
       if (index % 120 == 0) {
-         std::printf("EXTERNAL proxy section=%s
-", proxyOpen ? "open" : "missing");
+         std::printf("EXTERNAL proxy section=%s\x0a", proxyOpen ? "open" : "missing");
          std::fflush(stdout);
       }
       ProxyDepthRecord proxied{};
