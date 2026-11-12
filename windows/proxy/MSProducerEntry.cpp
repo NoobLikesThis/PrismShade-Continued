@@ -1,17 +1,19 @@
 // The producer: the module the mapper delivers into the client.
 //
-// What it may not do is what killed every previous build: touching the client's
-// own objects.  Flipping a context's vptr is a write into a heap object the
-// client's integrity check walks, and every run that did it lost the client
-// inside the same second (the last one left "attach: slots setShader=…" in the
-// trace and then nothing).  So nothing here writes a vtable, a vptr or a byte of
-// Roblox's image.  The hooks are inline patches in d3d11.dll and dxgi.dll - code
-// that belongs to Windows, not to the game - installed with the vendored MinHook
-// length decoder.
+// Route history is in HANDOFF.md ("twenty-ninth pass"): vtable writes kill the
+// client, MinHook's thread-suspending enable kills it, hardware breakpoints kill
+// it (writing Dr0/Dr1 on our own thread was enough), and the win32 allocator and
+// VirtualProtect are refused - 1655 on a page being made executable.
 //
-// Depth is read out of the depth view the client itself binds, at Present, on the
-// render thread that owns the context, and published into the named section the
-// external host already opens.
+// So the hook is installed with the ntdll calls underneath those wrappers:
+// NtAllocateVirtualMemory for the trampoline, NtProtectVirtualMemory for the
+// protection change, and one interlocked 8-byte store for the jump itself, so no
+// thread is ever suspended.  Nothing is written into the client's objects and
+// nothing of the client's code is touched; the patch lands in dxgi.dll and
+// d3d11.dll.
+//
+// Entry: /ENTRY:ProducerStartup, static CRT, returns 0.  The host treats any other
+// result as a failed start and unmaps the image.
 
 #include <windows.h>
 #include <d3d11.h>
@@ -25,8 +27,31 @@
 
 namespace {
 
-// Trace by hand: this image is entered through the mapper's /ENTRY call, so no
-// CRT initialiser has run and nothing here may depend on stdio state.
+IDXGISwapChain *gSwap = nullptr;
+ID3D11Device *gDevice = nullptr;
+ID3D11DeviceContext *gContext = nullptr;
+ID3D11Texture2D *gCandidate = nullptr;
+std::uint64_t gFrame = 0;
+unsigned gSwapWidth = 0;
+unsigned gSwapHeight = 0;
+bool gAttached = false;
+
+using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+using OMSetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+using OMSetUavFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
+
+PresentFn gOriginalPresent = nullptr;
+OMSetFn gOriginalOMSet = nullptr;
+OMSetUavFn gOriginalOMSetUav = nullptr;
+
+using NtAllocateFn = LONG(NTAPI *)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
+using NtProtectFn = LONG(NTAPI *)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
+
+NtAllocateFn gNtAllocate = nullptr;
+NtProtectFn gNtProtect = nullptr;
+
 void trace_line(const char *text, unsigned value = 0)
 {
    wchar_t folder[MAX_PATH]{};
@@ -52,40 +77,39 @@ void trace_line(const char *text, unsigned value = 0)
    CloseHandle(file);
 }
 
+// The ntdll calls, resolved once.  These are the functions VirtualAlloc and
+// VirtualProtect sit on top of; the client refuses the wrappers, so the hook
+// installer goes underneath them.
+void load_nt()
+{
+   if (gNtAllocate != nullptr) return;
+   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   if (ntdll == nullptr) return;
+   gNtAllocate = reinterpret_cast<NtAllocateFn>(GetProcAddress(ntdll, "NtAllocateVirtualMemory"));
+   gNtProtect = reinterpret_cast<NtProtectFn>(GetProcAddress(ntdll, "NtProtectVirtualMemory"));
+}
 
-IDXGISwapChain *gSwap = nullptr;
-ID3D11Device *gDevice = nullptr;
-ID3D11DeviceContext *gContext = nullptr;
-ID3D11Texture2D *gCandidate = nullptr;
-ID3D11DepthStencilView *gCandidateView = nullptr;
-std::uint64_t gCandidateFrame = 0;
-std::uint64_t gFrame = 0;
-unsigned gSwapWidth = 0;
-unsigned gSwapHeight = 0;
-bool gAttached = false;
+// Change the protection of one region through ntdll.  Returns false with the NT
+// status in `statusOut` so the trace names the refusal.
+bool protect_region(void *address, SIZE_T size, DWORD protection, DWORD *oldProtection,
+   LONG *statusOut)
+{
+   if (gNtProtect == nullptr) { if (statusOut != nullptr) *statusOut = -1; return false; }
+   void *base = address;
+   SIZE_T length = size;
+   ULONG previous = 0;
+   const LONG status = gNtProtect(GetCurrentProcess(), &base, &length, protection, &previous);
+   if (statusOut != nullptr) *statusOut = status;
+   if (oldProtection != nullptr) *oldProtection = previous;
+   return status >= 0;
+}
 
-using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
-using OMSetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
-   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
-using OMSetUavFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT,
-   ID3D11UnorderedAccessView *const *, const UINT *);
-
-PresentFn gOriginalPresent = nullptr;
-OMSetFn gOriginalOMSet = nullptr;
-OMSetUavFn gOriginalOMSetUav = nullptr;
-
-// Inline hook without stopping a single thread.
-//
-// MinHook's enable step suspends every thread while it patches, and the run that
-// did that ended the client at "hook-om" - traced, not guessed.  Nothing in this
-// client may be suspended, so the patch is written atomically instead: the
-// displaced instructions go to a trampoline, the tail of the overwritten region
-// is written before the head, and the first eight bytes are one interlocked
-// store, so a thread that enters the function either sees the whole hook or none
-// of it.
 bool install_hook(void *target, void *detour, void **trampolineOut)
 {
    if (target == nullptr || detour == nullptr) { trace_line("hook-null"); return false; }
+   load_nt();
+   if (gNtAllocate == nullptr || gNtProtect == nullptr) { trace_line("hook-ntdll-missing"); return false; }
+
    unsigned length = 0;
    hde64s decoded{};
    while (length < 8) {
@@ -96,15 +120,15 @@ bool install_hook(void *target, void *detour, void **trampolineOut)
       if (length > 32) { trace_line("hook-too-long"); return false; }
    }
 
-   // RWX is refused inside this client (the run that asked for it traced
-   // "hook-alloc-failed" with the hook target still untouched), so the page is
-   // taken read-write and only made executable once the trampoline is filled.
-   std::uint8_t *trampoline = static_cast<std::uint8_t *>(VirtualAlloc(nullptr, 4096,
-      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-   if (trampoline == nullptr) {
-      trace_line("hook-alloc-rw-failed", GetLastError());
+   void *trampolineAddress = nullptr;
+   SIZE_T trampolineSize = 4096;
+   const LONG allocateStatus = gNtAllocate(GetCurrentProcess(), &trampolineAddress, 0,
+      &trampolineSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+   if (allocateStatus < 0 || trampolineAddress == nullptr) {
+      trace_line("hook-nt-alloc-failed", static_cast<unsigned>(allocateStatus));
       return false;
    }
+   std::uint8_t *trampoline = static_cast<std::uint8_t *>(trampolineAddress);
    for (unsigned i = 0; i < length; ++i) trampoline[i] =
       static_cast<const std::uint8_t *>(target)[i];
    trampoline[length] = 0xFF;
@@ -112,9 +136,10 @@ bool install_hook(void *target, void *detour, void **trampolineOut)
    *reinterpret_cast<std::uint32_t *>(trampoline + length + 2) = 0;
    *reinterpret_cast<std::uint64_t *>(trampoline + length + 6) =
       reinterpret_cast<std::uint64_t>(target) + length;
-   DWORD trampolineOld = 0;
-   if (!VirtualProtect(trampoline, 4096, PAGE_EXECUTE_READ, &trampolineOld)) {
-      trace_line("hook-trampoline-protect-failed", GetLastError());
+
+   LONG protectStatus = 0;
+   if (!protect_region(trampoline, 4096, PAGE_EXECUTE_READ, nullptr, &protectStatus)) {
+      trace_line("hook-nt-tramp-protect-failed", static_cast<unsigned>(protectStatus));
       return false;
    }
    FlushInstructionCache(GetCurrentProcess(), trampoline, length + 14);
@@ -127,12 +152,11 @@ bool install_hook(void *target, void *detour, void **trampolineOut)
    for (unsigned i = 5; i < length; ++i) patch[i] = 0x90;
 
    DWORD oldProtect = 0;
-   trace_line("hook-length", length);
-   if (!VirtualProtect(target, length, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-      trace_line("hook-protect-failed", GetLastError());
+   if (!protect_region(target, length, PAGE_EXECUTE_READWRITE, &oldProtect, &protectStatus)) {
+      trace_line("hook-nt-target-protect-failed", static_cast<unsigned>(protectStatus));
       return false;
    }
-   // Tail first: those bytes are already behind the jump once the head lands.
+   // Tail first: those bytes are behind the jump once the head lands.
    if (length > 8) {
       std::memcpy(static_cast<std::uint8_t *>(target) + 8, patch + 8, length - 8);
    }
@@ -141,8 +165,11 @@ bool install_hook(void *target, void *detour, void **trampolineOut)
    InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(target),
       static_cast<LONG64>(head));
    FlushInstructionCache(GetCurrentProcess(), target, length);
-   VirtualProtect(target, length, oldProtect, &oldProtect);
+   DWORD ignored = 0;
+   LONG restoreStatus = 0;
+   protect_region(target, length, oldProtect, &ignored, &restoreStatus);
    *trampolineOut = trampoline;
+   trace_line("hook-installed", length);
    return true;
 }
 
@@ -160,14 +187,10 @@ bool usable_depth(ID3D11Texture2D *texture)
    default:
       return false;
    }
-   // MSAA depth cannot be copied as one plane; a single-sample surface is the
-   // one that samples cleanly.  The selector only ever took the latter.
    return desc.SampleDesc.Count == 1;
 }
 
-// Score is unused as a number now - the shape gate above is exact - but the
-// candidate is kept on the view the client binds, so nothing is guessed.
-void consider_depth(ID3D11DepthStencilView *view, std::uint64_t frame)
+void consider_depth(ID3D11DepthStencilView *view)
 {
    if (view == nullptr || gDevice == nullptr) return;
    ID3D11Resource *resource = nullptr;
@@ -181,12 +204,8 @@ void consider_depth(ID3D11DepthStencilView *view, std::uint64_t frame)
             if (gCandidate != nullptr) gCandidate->Release();
             gCandidate = texture;
             texture->AddRef();
-            gCandidateFrame = frame;
-         }
-         if (gCandidateView != view) {
-            if (gCandidateView != nullptr) gCandidateView->Release();
-            gCandidateView = view;
-            view->AddRef();
+            static unsigned reported = 0;
+            if (reported++ < 3) trace_line("depth-view");
          }
       }
       texture->Release();
@@ -194,11 +213,32 @@ void consider_depth(ID3D11DepthStencilView *view, std::uint64_t frame)
    resource->Release();
 }
 
+bool bare_hook()
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   wchar_t path[MAX_PATH]{};
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bare-hook.flag", folder);
+   return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
+   // A run that only forwards answers one question: does the client die because
+   // its Present page changed, or because the detour did something with the
+   // arguments.  With the flag set the detour does nothing at all.
+   if (bare_hook()) {
+      static unsigned bare = 0;
+      if (bare < 5) trace_line("bare-forward", ++bare);
+      if (gOriginalPresent != nullptr) return gOriginalPresent(swap, interval, flags);
+      return S_OK;
+   }
    const std::uint64_t frame = ++gFrame;
    if (gDevice != nullptr && gContext != nullptr && gCandidate != nullptr) {
-      prismshade::windows::proxy_depth_capture(gDevice, gContext, gCandidate, frame);
+      const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
+         gCandidate, frame);
+      static unsigned reported = 0;
+      if (copied && reported++ < 3) trace_line("capture", reported);
    }
    if (gOriginalPresent != nullptr) return gOriginalPresent(swap, interval, flags);
    return S_OK;
@@ -207,7 +247,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
 void STDMETHODCALLTYPE hook_om_set(ID3D11DeviceContext *context, UINT count,
    ID3D11RenderTargetView *const *views, ID3D11DepthStencilView *depth)
 {
-   consider_depth(depth, gFrame);
+   consider_depth(depth);
    if (gOriginalOMSet != nullptr) gOriginalOMSet(context, count, views, depth);
 }
 
@@ -263,7 +303,6 @@ bool attach(IDXGISwapChain *swap)
       trace_line("hook-present-failed");
       return false;
    }
-   trace_line("hook-present");
    if (install_hook(contextTable[33], reinterpret_cast<void *>(&hook_om_set),
          reinterpret_cast<void **>(&gOriginalOMSet))) {
       trace_line("hook-om");
@@ -278,39 +317,20 @@ bool attach(IDXGISwapChain *swap)
 
 }
 
-// The mapper resolves this export and calls it on the thread it hijacked; the
-// image's static CRT has already run, so the calls above are backed by code
-// inside the image.
-// The client terminates itself on a private mapping whose PE headers are still
-// intact (the mapper's own note: 0xc0000141, whatever base the image lands at).
-// The mapper blanks that header page the moment this entry returns, so this
-// entry does no work at all: it starts a thread of its own and returns.  Every
-// earlier build did its attach here and never returned, which left the headers
-// in place for as long as the attach ran - and the attach was where the client
-// died, at stage 4 every time.
-// /ENTRY: this runs with no CRT in front of it, on the thread the mapper
-// hijacked, and it returns zero - the mapper treats a non-zero entry result as a
-// failed start.  The attach itself runs on a thread of its own, because the
-// mapper blanks this image's header page the instant this returns.
+// /ENTRY: no CRT in front of this, and it returns zero.
 extern "C" int __stdcall ProducerStartup()
 {
    trace_line("entry");
    const unsigned long long value = read_handoff();
    trace_line("handoff", static_cast<unsigned>(value & 0xFFFFFFFFu));
    if (value != 0 && !gAttached) {
-      // Synchronous, and only because the worker did not run: the last run's
-      // trace stopped at "thread-started", so a thread whose start address lives
-      // in a private mapping never got scheduled in this client.  Every call
-      // below is a few hundred microseconds, which is the window in which the
-      // header page is still intact; that is the cost of not having a thread.
       gAttached = attach(reinterpret_cast<IDXGISwapChain *>(
          static_cast<std::uintptr_t>(value)));
-      trace_line("attached", gAttached ? 1U : 0U);
+      trace_line("attach-result", gAttached ? 1U : 0U);
    }
    return 0;
 }
 
-// Kept for the mapper's export lookup; same work as the entry.
 extern "C" __declspec(dllexport) unsigned long __stdcall DxCacheStartThread(void *)
 {
    return static_cast<unsigned long>(ProducerStartup());

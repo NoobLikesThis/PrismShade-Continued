@@ -2306,3 +2306,47 @@ newline and breaks the build - use `\x0a` literally or edit with the file tools.
    `N > 0`, `place != 0`) update `docs/re/mv-route.md` with the passing run and
    say so here. Until that log exists the report is: delivery proven, depth not
    published.
+
+## 20:10-21:00 - four more walls, each one measured
+
+Same method: elevated host against a live client, producer trace read afterwards.
+Config switches live in `%TEMP%`: `prismshade-arm-suspend-only.flag`,
+`prismshade-arm-self.flag`, `prismshade-bare-hook.flag`.
+
+| 20:35 | arm every thread with Suspend/Resume only, no debug registers | 96 threads suspended and resumed | **alive**, full run |
+| 20:44 | arm only the thread we already own, write Dr0/Dr1 on it | `hw-armed=1`, then death | **dead** |
+| 20:52 | install hooks through `NtAllocateVirtualMemory` + `NtProtectVirtualMemory` | `hook-installed=10`, `attached`, `attach-result=1` | **dead** |
+| 20:58 | same, but the Present detour only forwards (`bare-hook` flag) | no `bare-forward` line at all | **dead** |
+
+What the four together say:
+
+1. Suspending and resuming the client's threads is **not** what kills it. 96 of
+   them went through suspend/resume in one pass and the client lived.
+2. Writing a debug register - even on the thread already executing our code -
+   **is** fatal. Hardware breakpoints are closed.
+3. The ntdll calls do work where the win32 wrappers were refused: the hook went
+   in (`hook-installed=10`). The trampoline protect that follows still returns
+   0xC0000004 on the second and third site, but Present installed cleanly.
+4. With Present patched and the detour doing nothing but forwarding, the client
+   still dies, and the trace shows the detour never ran. So it is the **patched
+   page**, not the detour's work, that ends the session. The client checks the
+   integrity of executable code it calls.
+
+That closes the last three routes this project had: no vtable writes, no debug
+registers, no code patches - and no replaced DLL in the client folder. What is
+left is out of process (no depth access) or kernel-side, which is a different
+build entirely.
+
+## Next steps, revised
+
+1. **Find out what MV's DLL actually does.** It is the only in-client component
+   known to read depth on a Roblox client. It is not in the material we have, so
+   the useful move is to obtain it (their installer or a running session) and look
+   at its import table, its pages and how it survives Hyperion. Everything above
+   says it cannot be doing what this project tried.
+2. **If a kernel route is on the table**, the depth surface can be read through a
+   signed driver that maps the client's D3D resource - no injection, no patch, no
+   debug register. That is a new component and needs its own delivery story.
+3. The three attempts above should be marked dead in any future run: a patched
+   page, a debug register, and a written vtable are each individually fatal to
+   this client.
