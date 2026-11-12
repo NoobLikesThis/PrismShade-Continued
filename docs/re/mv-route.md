@@ -115,3 +115,27 @@ The producer now behaves the way MV's selector does:
 - `hook_present` copies the selected surface once per Present on the context the
   render thread already owns, and drops a candidate that has gone 240 frames without
   being bound, so a scene change re-selects.
+
+## 17:22 — the run that named it
+
+`%TEMP%\prismshade-proxy.txt` from the 17:18 run held two lines:
+
+```
+attach: slots setShader=0x7ffee0adb0e0 om33=0x7ffee0ad9950 om34=0x7ffee0affe30
+select: 640x360 fmt=40 samples=1 score=1400
+```
+
+That is the whole failure in one pair of lines. The module attached to a
+**640x360** swapchain — Roblox keeps small chains for thumbnails — so the scene's
+1920x1080 depth scored as "same shape?" against a postage stamp, and the only
+surface that ever matched was the little one. The 17:22 run published nothing at
+all: `EXTERNAL proxy section=missing` for every second of it, which means the
+handed-over chain was refused before any capture ran.
+
+Two changes fall out of it:
+
+- the worker refuses a chain smaller than 720p (`worker: handed chain area=…`,
+  `worker: handed chain too small, scanning instead`);
+- with no usable chain from the host it finds one itself
+  (`worker: no section, scanning` → `scan: done scanned=… chain=… area=…`), taking
+  the **largest** chain whose Present slot is live dxgi code.
