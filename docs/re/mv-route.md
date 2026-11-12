@@ -159,3 +159,28 @@ The handoff is a file now, and the producer is gated:
   `RobloxPlayerBeta.exe` is loaded, so the overlay's copy of the module does
   nothing at all;
 - the memory scan is deleted.
+
+## 17:35 — the module was never in the client
+
+The trace that run left behind settles it:
+
+```
+worker: no section, scanning        <- 17:28 leftovers, appended by the same file
+worker: attached by scan chain=00000151218CDF50 area=2073600
+present: hook entered
+present: no candidate yet misses=361
+worker: not a game process, producer stays off
+```
+
+Every line after the scan belongs to the **overlay's** copy. The client wrote
+nothing at all: no `handoff file says`, no `not a game process`, no attach. And
+the host said `EXTERNAL load module=0xc000071c` in every single run this evening —
+the same value in three different processes, which is not a module base. Eleven
+digits of a `LoadLibraryW` that never ran. The producer has never been in the
+client.
+
+Delivery is the mapper's job now. It is the one thing here with a track record:
+`present-discovered slot=0x7ffee3159530 … swapchain=0x2014db58e10` came from it
+tonight, and its image work lands. The proxy it maps only copies the client's own
+tables, which is the difference between it and the stub route that closes the
+client.

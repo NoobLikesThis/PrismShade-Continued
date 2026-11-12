@@ -23,11 +23,8 @@
 #include <string>
 #include <thread>
 #include <vector>
-// Load, don't map.  A module the loader knows about is one every scan can see and
-// no guard has to tolerate: the path is written into the client, LoadLibraryW runs
-// there, and the module is handed the swapchain the mapper's own scanner found.
-// The module publishes into the named section this host already reads, so nothing
-// is written into the client's code and no image page is allocated.
+// The producer goes in through the mapper, carrying a swapchain pointer it was
+// given in %TEMP%; it copies the client's tables and writes no code.
 static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
 {
    // The module polls %TEMP% for this pid and takes the pointer from the file.
@@ -55,45 +52,16 @@ static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swap
    }
    std::printf("EXTERNAL load request=%ls swapchain=0x%llx\x0a", attachPath,
       static_cast<unsigned long long>(swapchain));
-   HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
-      | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
-   if (process == nullptr) {
-      std::printf("EXTERNAL load open-failed pid=%u error=%lu\x0a", pid, GetLastError());
-      return false;
-   }
-   const std::size_t bytes = (std::wcslen(path) + 1) * sizeof(wchar_t);
-   void *remotePath = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-   if (remotePath == nullptr || !WriteProcessMemory(process, remotePath, path, bytes, nullptr)) {
-      std::printf("EXTERNAL load path-write-failed error=%lu\x0a", GetLastError());
-      if (remotePath != nullptr) VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
-      CloseHandle(process);
-      return false;
-   }
-   const auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
-   HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remotePath, 0, nullptr);
-   if (thread == nullptr) {
-      std::printf("EXTERNAL load thread-failed error=%lu\x0a", GetLastError());
-      VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
-      CloseHandle(process);
-      return false;
-   }
-   WaitForSingleObject(thread, 10000);
-   DWORD moduleBase = 0;
-   GetExitCodeThread(thread, &moduleBase);
-   CloseHandle(thread);
-   VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
-   if (moduleBase == 0) {
-      std::printf("EXTERNAL load dll-refused path=%ls\x0a", path);
-      CloseHandle(process);
-      return false;
-   }
-   std::printf("EXTERNAL load module=0x%x swapchain=0x%llx request-set=1\x0a",
-      moduleBase, static_cast<unsigned long long>(swapchain));
-   CloseHandle(process);
-   // The module attaches on its own thread; whether it worked shows up as the
-   // named section carrying a record, which the caller already polls.
-   return true;
+   // The mapper this project already proved on this client does the delivery.  A
+   // remote LoadLibraryW thread has never once produced a module here - the exit
+   // code is the same constant every run and nothing appears - while the mapper's
+   // own scan found the client's Present and its image work has always landed.
+   // Only the proxy is mapped: it copies the client's own tables and writes no
+   // code, which is what separates this from the stub route that closes the client.
+   const bool mapped = prismshade::windows::manual_map_pid(pid, std::filesystem::path(path), true, 0, true);
+   std::printf("EXTERNAL load mapped=%u request=%ls swapchain=0x%llx\x0a",
+      mapped ? 1U : 0U, attachPath, static_cast<unsigned long long>(swapchain));
+   return mapped;
 }
 
 
