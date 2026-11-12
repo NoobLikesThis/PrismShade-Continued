@@ -2350,3 +2350,34 @@ build entirely.
 3. The three attempts above should be marked dead in any future run: a patched
    page, a debug register, and a written vtable are each individually fatal to
    this client.
+
+## 21:00-21:20 - the cloned-vtable mechanism, built and measured
+
+Built exactly as described: a 128-entry copy of the immediate context's table in
+a plain RW page (complete-object-locator qword kept below the vptr), slot 9
+(PSSetShader) pointing at our thunk, and one 8-byte write to repoint the object.
+
+| attempt | result |
+|---|---|
+| flip inline from the entry | `flipped` is the last trace line, client gone |
+| flip from a thread created in the image | thread never runs; `flip-thread=1`, no `flip-thread-alive` |
+| flip from the host, 2.5 s after the clone (`EXTERNAL flip … ok=1`) | client gone; no `thunk-entered` ever |
+
+So on this client the object's vptr cannot be repointed at a private page by any
+of the three routes: inline, thread, or external write. The write itself succeeds
+(ok=1), the object is changed, and the session ends before the next shader call
+reaches the thunk.
+
+What is built and kept:
+
+- `windows/proxy/MSProducerEntry.cpp`: clone in a RW page, 128 entries, thunk in
+  our own code, `write_flip_file()` publishing `%TEMP%\prismshade-flip-<pid>.txt`
+  (`<object> <clone>` hex).
+- `windows/external/MSExternalDepth.cpp`: `perform_flip()` — waits 2.5 s, opens the
+  client, `VirtualProtectEx` + `WriteProcessMemory` on the one qword, restores the
+  protection, prints `EXTERNAL flip object=… clone=… ok=…`.
+- Flags still in play: `prismshade-thunk-forward.flag` (thunk forwards, no copy).
+
+If the friend's build works on their client, the difference is in what their
+client validates, not in the mechanism: here the table swap is fatal before any of
+our code runs through it.

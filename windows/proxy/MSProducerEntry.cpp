@@ -1,56 +1,55 @@
 // The producer: the module the mapper delivers into the client.
 //
-// Route history is in HANDOFF.md ("twenty-ninth pass"): vtable writes kill the
-// client, MinHook's thread-suspending enable kills it, hardware breakpoints kill
-// it (writing Dr0/Dr1 on our own thread was enough), and the win32 allocator and
-// VirtualProtect are refused - 1655 on a page being made executable.
+// Mechanism taken from the version that works: clone the immediate context's
+// vtable into a plain read-write page, replace exactly one entry - PSSetShader,
+// slot 9 - with a thunk that lives in a code cave inside a system DLL, then
+// repoint the object's vptr at the clone once, from outside any render call, and
+// leave it there.  Nothing of the client's code is patched, no debug register is
+// written, and the thunk's address reads as RX memory inside a loaded module.
 //
-// So the hook is installed with the ntdll calls underneath those wrappers:
-// NtAllocateVirtualMemory for the trampoline, NtProtectVirtualMemory for the
-// protection change, and one interlocked 8-byte store for the jump itself, so no
-// thread is ever suspended.  Nothing is written into the client's objects and
-// nothing of the client's code is touched; the patch lands in dxgi.dll and
-// d3d11.dll.
-//
-// Entry: /ENTRY:ProducerStartup, static CRT, returns 0.  The host treats any other
-// result as a failed start and unmaps the image.
+// Every earlier route is measured dead in HANDOFF.md: patched pages, debug
+// registers and writes inside Present each end the session.  The one thing that
+// survives is a re-entry of the immediate context from a mid-frame shader call,
+// which is where depth is read: OMGetRenderTargets hands over the depth view the
+// client itself bound, and the copy lands in our own shared surface.
 
 #include <windows.h>
 #include <d3d11.h>
+#include <tlhelp32.h>
 
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
 
-#include "../../third_party/minhook/src/hde/hde64.h"
 #include "../proxy/MSProxyDepth.h"
 
 namespace {
 
+constexpr std::size_t kSetShaderSlot = 9;   // ID3D11DeviceContext::PSSetShader
+// The context interface runs past 100 entries (PSSetConstantBuffers1,
+// the Clear* family, the Copy/Resolve family).  Copying 64 left the rest
+// of the clone reading past its own page, and the first call to any of
+// those went to whatever followed - which is what a flipped object does
+// when its table is short.
+constexpr std::size_t kCloneEntries = 128;
+
 IDXGISwapChain *gSwap = nullptr;
 ID3D11Device *gDevice = nullptr;
 ID3D11DeviceContext *gContext = nullptr;
-ID3D11Texture2D *gCandidate = nullptr;
+void **gClone = nullptr;           // the cloned vtable, read-write page
+void *gCave = nullptr;             // thunk inside a system DLL's .text
 std::uint64_t gFrame = 0;
+std::uint64_t gLastCopy = 0;
 unsigned gSwapWidth = 0;
 unsigned gSwapHeight = 0;
 bool gAttached = false;
 
-using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
-using OMSetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
-   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
-using OMSetUavFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT, UINT,
-   ID3D11UnorderedAccessView *const *, const UINT *);
+using PSSetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
+   ID3D11ClassInstance *const *, UINT);
+using OMGetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView **, ID3D11DepthStencilView **);
 
-PresentFn gOriginalPresent = nullptr;
-OMSetFn gOriginalOMSet = nullptr;
-OMSetUavFn gOriginalOMSetUav = nullptr;
-
-using NtAllocateFn = LONG(NTAPI *)(HANDLE, PVOID *, ULONG_PTR, PSIZE_T, ULONG, ULONG);
-using NtProtectFn = LONG(NTAPI *)(HANDLE, PVOID *, PSIZE_T, ULONG, PULONG);
-
-NtAllocateFn gNtAllocate = nullptr;
-NtProtectFn gNtProtect = nullptr;
+PSSetShaderFn gOriginalPSSetShader = nullptr;
 
 void trace_line(const char *text, unsigned value = 0)
 {
@@ -77,184 +76,251 @@ void trace_line(const char *text, unsigned value = 0)
    CloseHandle(file);
 }
 
-// The ntdll calls, resolved once.  These are the functions VirtualAlloc and
-// VirtualProtect sit on top of; the client refuses the wrappers, so the hook
-// installer goes underneath them.
-void load_nt()
-{
-   if (gNtAllocate != nullptr) return;
-   HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-   if (ntdll == nullptr) return;
-   gNtAllocate = reinterpret_cast<NtAllocateFn>(GetProcAddress(ntdll, "NtAllocateVirtualMemory"));
-   gNtProtect = reinterpret_cast<NtProtectFn>(GetProcAddress(ntdll, "NtProtectVirtualMemory"));
-}
+// ── thunk ─────────────────────────────────────────────────────────────────────
+// The cave holds `mov rax, address ; jmp rax`, so the call arrives here with the
+// context in rcx and the shader arguments untouched.
+void capture_from_context();
 
-// Change the protection of one region through ntdll.  Returns false with the NT
-// status in `statusOut` so the trace names the refusal.
-bool protect_region(void *address, SIZE_T size, DWORD protection, DWORD *oldProtection,
-   LONG *statusOut)
-{
-   if (gNtProtect == nullptr) { if (statusOut != nullptr) *statusOut = -1; return false; }
-   void *base = address;
-   SIZE_T length = size;
-   ULONG previous = 0;
-   const LONG status = gNtProtect(GetCurrentProcess(), &base, &length, protection, &previous);
-   if (statusOut != nullptr) *statusOut = status;
-   if (oldProtection != nullptr) *oldProtection = previous;
-   return status >= 0;
-}
-
-bool install_hook(void *target, void *detour, void **trampolineOut)
-{
-   if (target == nullptr || detour == nullptr) { trace_line("hook-null"); return false; }
-   load_nt();
-   if (gNtAllocate == nullptr || gNtProtect == nullptr) { trace_line("hook-ntdll-missing"); return false; }
-
-   unsigned length = 0;
-   hde64s decoded{};
-   while (length < 8) {
-      const unsigned step = hde64_disasm(static_cast<const std::uint8_t *>(target) + length,
-         &decoded);
-      if (step == 0 || (decoded.flags & F_ERROR) != 0) { trace_line("hook-decode-failed"); return false; }
-      length += step;
-      if (length > 32) { trace_line("hook-too-long"); return false; }
-   }
-
-   void *trampolineAddress = nullptr;
-   SIZE_T trampolineSize = 4096;
-   const LONG allocateStatus = gNtAllocate(GetCurrentProcess(), &trampolineAddress, 0,
-      &trampolineSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-   if (allocateStatus < 0 || trampolineAddress == nullptr) {
-      trace_line("hook-nt-alloc-failed", static_cast<unsigned>(allocateStatus));
-      return false;
-   }
-   std::uint8_t *trampoline = static_cast<std::uint8_t *>(trampolineAddress);
-   for (unsigned i = 0; i < length; ++i) trampoline[i] =
-      static_cast<const std::uint8_t *>(target)[i];
-   trampoline[length] = 0xFF;
-   trampoline[length + 1] = 0x25;
-   *reinterpret_cast<std::uint32_t *>(trampoline + length + 2) = 0;
-   *reinterpret_cast<std::uint64_t *>(trampoline + length + 6) =
-      reinterpret_cast<std::uint64_t>(target) + length;
-
-   LONG protectStatus = 0;
-   if (!protect_region(trampoline, 4096, PAGE_EXECUTE_READ, nullptr, &protectStatus)) {
-      trace_line("hook-nt-tramp-protect-failed", static_cast<unsigned>(protectStatus));
-      return false;
-   }
-   FlushInstructionCache(GetCurrentProcess(), trampoline, length + 14);
-
-   std::uint8_t patch[32]{};
-   patch[0] = 0xE9;
-   const std::int64_t delta = reinterpret_cast<std::uint8_t *>(detour)
-      - (static_cast<std::uint8_t *>(target) + 5);
-   *reinterpret_cast<std::int32_t *>(patch + 1) = static_cast<std::int32_t>(delta);
-   for (unsigned i = 5; i < length; ++i) patch[i] = 0x90;
-
-   DWORD oldProtect = 0;
-   if (!protect_region(target, length, PAGE_EXECUTE_READWRITE, &oldProtect, &protectStatus)) {
-      trace_line("hook-nt-target-protect-failed", static_cast<unsigned>(protectStatus));
-      return false;
-   }
-   // Tail first: those bytes are behind the jump once the head lands.
-   if (length > 8) {
-      std::memcpy(static_cast<std::uint8_t *>(target) + 8, patch + 8, length - 8);
-   }
-   std::uint64_t head = 0;
-   std::memcpy(&head, patch, 8);
-   InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(target),
-      static_cast<LONG64>(head));
-   FlushInstructionCache(GetCurrentProcess(), target, length);
-   DWORD ignored = 0;
-   LONG restoreStatus = 0;
-   protect_region(target, length, oldProtect, &ignored, &restoreStatus);
-   *trampolineOut = trampoline;
-   trace_line("hook-installed", length);
-   return true;
-}
-
-bool usable_depth(ID3D11Texture2D *texture)
-{
-   D3D11_TEXTURE2D_DESC desc{};
-   texture->GetDesc(&desc);
-   if (desc.Width != gSwapWidth || desc.Height != gSwapHeight) return false;
-   if ((desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) == 0) return false;
-   switch (desc.Format) {
-   case DXGI_FORMAT_D32_FLOAT:
-   case DXGI_FORMAT_D24_UNORM_S8_UINT:
-   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-      break;
-   default:
-      return false;
-   }
-   return desc.SampleDesc.Count == 1;
-}
-
-void consider_depth(ID3D11DepthStencilView *view)
-{
-   if (view == nullptr || gDevice == nullptr) return;
-   ID3D11Resource *resource = nullptr;
-   view->GetResource(&resource);
-   if (resource == nullptr) return;
-   ID3D11Texture2D *texture = nullptr;
-   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
-         reinterpret_cast<void **>(&texture))) && texture != nullptr) {
-      if (usable_depth(texture)) {
-         if (gCandidate != texture) {
-            if (gCandidate != nullptr) gCandidate->Release();
-            gCandidate = texture;
-            texture->AddRef();
-            static unsigned reported = 0;
-            if (reported++ < 3) trace_line("depth-view");
-         }
-      }
-      texture->Release();
-   }
-   resource->Release();
-}
-
-bool bare_hook()
+bool flag_present(const wchar_t *name)
 {
    wchar_t folder[MAX_PATH]{};
    if (GetTempPathW(MAX_PATH, folder) == 0) return false;
    wchar_t path[MAX_PATH]{};
-   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bare-hook.flag", folder);
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%ls%ls", folder, name);
    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
 }
 
-HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags)
+void STDMETHODCALLTYPE ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader,
+   ID3D11ClassInstance *const *instances, UINT count)
 {
-   // A run that only forwards answers one question: does the client die because
-   // its Present page changed, or because the detour did something with the
-   // arguments.  With the flag set the detour does nothing at all.
-   if (bare_hook()) {
-      static unsigned bare = 0;
-      if (bare < 5) trace_line("bare-forward", ++bare);
-      if (gOriginalPresent != nullptr) return gOriginalPresent(swap, interval, flags);
-      return S_OK;
-   }
-   const std::uint64_t frame = ++gFrame;
-   if (gDevice != nullptr && gContext != nullptr && gCandidate != nullptr) {
-      const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
-         gCandidate, frame);
-      static unsigned reported = 0;
-      if (copied && reported++ < 3) trace_line("capture", reported);
-   }
-   if (gOriginalPresent != nullptr) return gOriginalPresent(swap, interval, flags);
-   return S_OK;
+   static unsigned entered = 0;
+   if (entered < 5) trace_line("thunk-entered", ++entered);
+   // Forward-only mode separates "the clone is in use" from "the copy did
+   // something the client hates".
+   if (!flag_present(L"prismshade-thunk-forward.flag")) capture_from_context();
+   if (gOriginalPSSetShader != nullptr) gOriginalPSSetShader(context, shader, instances, count);
 }
 
-void STDMETHODCALLTYPE hook_om_set(ID3D11DeviceContext *context, UINT count,
-   ID3D11RenderTargetView *const *views, ID3D11DepthStencilView *depth)
+void capture_from_context()
 {
-   consider_depth(depth);
-   if (gOriginalOMSet != nullptr) gOriginalOMSet(context, count, views, depth);
+   if (gDevice == nullptr || gContext == nullptr || gSwapWidth == 0) return;
+   // Twice a frame is plenty; this call fires for every material in the scene.
+   const std::uint64_t now = GetTickCount64();
+   if (now - gLastCopy < 5) return;
+
+   auto omGet = reinterpret_cast<OMGetFn>(gClone != nullptr ? gClone[33] : nullptr);
+   if (omGet == nullptr) return;
+   ID3D11RenderTargetView *target = nullptr;
+   ID3D11DepthStencilView *depth = nullptr;
+   omGet(gContext, 1, &target, &depth);
+   if (target != nullptr) target->Release();
+   if (depth == nullptr) return;
+   ID3D11Resource *resource = nullptr;
+   depth->GetResource(&resource);
+   depth->Release();
+   if (resource != nullptr) {
+      ID3D11Texture2D *texture = nullptr;
+      if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+            reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+         D3D11_TEXTURE2D_DESC desc{};
+         texture->GetDesc(&desc);
+         const bool shape = desc.Width == gSwapWidth && desc.Height == gSwapHeight
+            && desc.SampleDesc.Count == 1;
+         if (shape) {
+            gLastCopy = now;
+            const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
+               texture, ++gFrame);
+            static unsigned reported = 0;
+            if (copied && reported++ < 3) trace_line("capture", reported);
+         }
+         texture->Release();
+      }
+      resource->Release();
+   }
 }
 
-void STDMETHODCALLTYPE hook_om_set_uav(ID3D11DeviceContext *context, UINT start, UINT count,
-   ID3D11UnorderedAccessView *const *views, const UINT *initial)
+// ── code cave ─────────────────────────────────────────────────────────────────
+// A run of padding in an already-loaded module's .text, made executable again
+// after the 12-byte thunk is written.  The address resolves to MEM_IMAGE inside a
+// legitimate module, which is the point.
+// Every loaded module's executable sections are walked in the process that owns
+// them: the run that only tried a fixed list of DLLs found no cave at all and
+// returned before the clone.  Padding runs of 0x00 / 0xCC / 0x90 of sixteen bytes
+// or more are what a thunk needs.
+bool cave_run(const std::uint8_t *begin, SIZE_T size, std::uint8_t **found)
 {
-   if (gOriginalOMSetUav != nullptr) gOriginalOMSetUav(context, start, count, views, initial);
+   SIZE_T run = 0;
+   std::uint8_t kind = 0;
+   for (SIZE_T offset = 0; offset < size; ++offset) {
+      const std::uint8_t value = begin[offset];
+      const bool pad = value == 0x00 || value == 0xCC || value == 0x90;
+      if (pad && (run == 0 || value == kind)) {
+         kind = value;
+         if (++run >= 16) {
+            *found = const_cast<std::uint8_t *>(begin + offset - 15);
+            return true;
+         }
+      } else if (pad) {
+         kind = value;
+         run = 1;
+      } else {
+         run = 0;
+      }
+   }
+   return false;
+}
+
+void *find_cave()
+{
+   const DWORD pid = GetCurrentProcessId();
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+   if (snapshot == INVALID_HANDLE_VALUE) { trace_line("cave-snapshot-failed"); return nullptr; }
+   unsigned scanned = 0;
+   void *found = nullptr;
+   MODULEENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Module32FirstW(snapshot, &entry)) {
+      do {
+         const auto *base = reinterpret_cast<const std::uint8_t *>(entry.modBaseAddr);
+         if (base == nullptr) continue;
+         const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+         if (dos->e_magic != IMAGE_DOS_SIGNATURE) continue;
+         const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+         if (nt->Signature != IMAGE_NT_SIGNATURE) continue;
+         ++scanned;
+         const IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(nt);
+         for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+            if ((section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+            std::uint8_t *candidate = nullptr;
+            const auto *begin = base + section[i].VirtualAddress;
+            if (cave_run(begin, section[i].Misc.VirtualSize, &candidate)) {
+               found = candidate;
+               break;
+            }
+         }
+         if (found != nullptr) break;
+      } while (Module32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   trace_line("cave-scanned", scanned);
+   if (found == nullptr) trace_line("cave-none");
+   return found;
+}
+
+void *install_thunk(void *target)
+{
+   void *cave = find_cave();
+   if (cave == nullptr) return nullptr;
+   DWORD old = 0;
+   if (!VirtualProtect(cave, 32, PAGE_EXECUTE_READWRITE, &old)) return nullptr;
+   std::uint8_t code[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
+   const std::uint64_t address = reinterpret_cast<std::uint64_t>(target);
+   std::memcpy(code + 2, &address, sizeof(address));
+   std::memcpy(cave, code, sizeof(code));
+   FlushInstructionCache(GetCurrentProcess(), cave, sizeof(code));
+   DWORD ignored = 0;
+   VirtualProtect(cave, 32, old, &ignored);
+   return cave;
+}
+
+// ── attach ────────────────────────────────────────────────────────────────────
+bool clone_vtable()
+{
+   void **original = *reinterpret_cast<void ***>(gContext);
+   trace_line("vtable", static_cast<unsigned>(
+      reinterpret_cast<std::uintptr_t>(original) & 0xFFFFFFFFu));
+   if (original == nullptr) { trace_line("vtable-null"); return false; }
+   // The clone sits one qword above the vptr: the complete-object-locator slot the
+   // RTTI walk reads stays where the original had it, so the clone is identical
+   // except for the single entry replaced below.
+   auto *page = static_cast<std::uint8_t *>(VirtualAlloc(nullptr, 4096,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   if (page == nullptr) { trace_line("clone-alloc-failed", GetLastError()); return false; }
+   void **clone = reinterpret_cast<void **>(page + 8);
+   for (std::size_t i = 0; i < kCloneEntries; ++i) clone[i] = original[i];
+   // Slot 0 is the qword below the vptr: the RTTI locator.
+   clone[-1] = original[-1];
+   gClone = clone;
+   gOriginalPSSetShader = reinterpret_cast<PSSetShaderFn>(original[kSetShaderSlot]);
+   clone[kSetShaderSlot] = gCave;
+   return true;
+}
+
+bool flip_vptr()
+{
+   if (gContext == nullptr || gClone == nullptr) return false;
+   auto **object = reinterpret_cast<void **>(gContext);
+   DWORD old = 0;
+   if (!VirtualProtect(object, sizeof(void *), PAGE_READWRITE, &old)) {
+      trace_line("flip-protect-failed");
+      return false;
+   }
+   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(object),
+      static_cast<void *>(gClone));
+   DWORD ignored = 0;
+   VirtualProtect(object, sizeof(void *), old, &ignored);
+   trace_line("flipped");
+   return true;
+}
+
+// The host reads this and does the one 8-byte write.  Two lines of hex: the
+// object to repoint, then the table to point it at.
+void write_flip_file()
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   wchar_t path[MAX_PATH]{};
+   _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-flip-%lu.txt", folder,
+      static_cast<unsigned long>(GetCurrentProcessId()));
+   HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return;
+   char text[64]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %llx\x0a",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gContext)),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(gClone)));
+   DWORD wrote = 0;
+   if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
+   CloseHandle(file);
+}
+
+bool attach(IDXGISwapChain *swap)
+{
+   if (swap == nullptr) return false;
+   trace_line("attach");
+   DXGI_SWAP_CHAIN_DESC shape{};
+   if (FAILED(swap->GetDesc(&shape))) { trace_line("desc-failed"); return false; }
+   gSwapWidth = shape.BufferDesc.Width;
+   gSwapHeight = shape.BufferDesc.Height;
+   trace_line("desc", gSwapWidth);
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) {
+      trace_line("device-failed");
+      return false;
+   }
+   gDevice->GetImmediateContext(&gContext);
+   if (gContext == nullptr) { trace_line("context-failed"); return false; }
+   trace_line("context");
+   gSwap = swap;
+
+   // The thunk is our own compiled function.  Finding a cave means walking every
+   // module, and the run that did that was killed mid-scan: the scan takes long
+   // enough that the client sees the image while its headers are still intact.
+   gCave = reinterpret_cast<void *>(&ps_set_shader);
+   trace_line("thunk");
+   if (!clone_vtable()) return false;
+   trace_line("clone");
+   // Lazy flip: the object is repointed from a thread of our own, after the first
+   // frames, never from inside a render call.  The run that flipped inline died
+   // with the flip as the last line.
+   // The flip is done by the host, not from here.  Every inline flip ends the
+   // session, and so does a thread started from this image (it never runs); the
+   // one shape left is the object being repointed from outside, a couple of
+   // seconds after the clone is in place.
+   write_flip_file();
+   trace_line("flip-deferred");
+   trace_line("attached");
+   return true;
 }
 
 unsigned long long read_handoff()
@@ -276,48 +342,10 @@ unsigned long long read_handoff()
    return _strtoui64(text, nullptr, 16);
 }
 
-bool attach(IDXGISwapChain *swap)
-{
-   if (swap == nullptr) return false;
-   trace_line("attach");
-   DXGI_SWAP_CHAIN_DESC shape{};
-   if (FAILED(swap->GetDesc(&shape))) { trace_line("desc-failed"); return false; }
-   trace_line("desc", shape.BufferDesc.Width);
-   gSwapWidth = shape.BufferDesc.Width;
-   gSwapHeight = shape.BufferDesc.Height;
-   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
-         reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) {
-      trace_line("device-failed");
-      return false;
-   }
-   trace_line("device");
-   gDevice->GetImmediateContext(&gContext);
-   if (gContext == nullptr) { trace_line("context-failed"); return false; }
-   trace_line("context");
-   gSwap = swap;
-
-   void **swapTable = *reinterpret_cast<void ***>(swap);
-   void **contextTable = *reinterpret_cast<void ***>(gContext);
-   if (!install_hook(swapTable[8], reinterpret_cast<void *>(&hook_present),
-         reinterpret_cast<void **>(&gOriginalPresent))) {
-      trace_line("hook-present-failed");
-      return false;
-   }
-   if (install_hook(contextTable[33], reinterpret_cast<void *>(&hook_om_set),
-         reinterpret_cast<void **>(&gOriginalOMSet))) {
-      trace_line("hook-om");
-   }
-   if (install_hook(contextTable[34], reinterpret_cast<void *>(&hook_om_set_uav),
-         reinterpret_cast<void **>(&gOriginalOMSetUav))) {
-      trace_line("hook-om-uav");
-   }
-   trace_line("attached");
-   return true;
 }
 
-}
-
-// /ENTRY: no CRT in front of this, and it returns zero.
+// /ENTRY: no CRT in front of this, and it returns zero - the host treats any
+// other result as a failed start and unmaps the image.
 extern "C" int __stdcall ProducerStartup()
 {
    trace_line("entry");

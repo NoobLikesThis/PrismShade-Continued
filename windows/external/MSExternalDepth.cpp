@@ -647,6 +647,51 @@ std::filesystem::path resolve_build_offsets(std::uint32_t target, bool allowDump
 // The producer goes in through the mapper, carrying the swapchain pointer its
 // own scanner found.  This is called from the attach path, before anything
 // else touches the client: a session with a producer has no stub.
+// The one write the producer cannot make for itself: repoint the context object's
+// vptr at the cloned table, a couple of seconds after the clone is built.  Every
+// inline flip and every thread started from the mapped image ended the session,
+// so the write comes from here instead.
+static void perform_flip(DWORD pid, unsigned waitMilliseconds)
+{
+   wchar_t folder[MAX_PATH]{};
+   wchar_t path[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   swprintf_s(path, L"%lsprismshade-flip-%lu.txt", folder,
+      static_cast<unsigned long>(pid));
+   for (unsigned attempt = 0; attempt < 40; ++attempt) {
+      Sleep(waitMilliseconds > 0 ? waitMilliseconds : 250);
+      waitMilliseconds = 250;
+      std::ifstream in(path);
+      if (!in) continue;
+      unsigned long long object = 0;
+      unsigned long long clone = 0;
+      if (!(in >> std::hex >> object >> clone) || object == 0 || clone == 0) continue;
+      HANDLE process = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION
+         | PROCESS_QUERY_INFORMATION, FALSE, pid);
+      if (process == nullptr) {
+         std::printf("EXTERNAL flip no-process error=%lu\x0a", GetLastError());
+         return;
+      }
+      DWORD old = 0;
+      if (!VirtualProtectEx(process, reinterpret_cast<void *>(object), sizeof(void *),
+            PAGE_READWRITE, &old)) {
+         std::printf("EXTERNAL flip protect-failed error=%lu\x0a", GetLastError());
+         CloseHandle(process);
+         return;
+      }
+      const bool wrote = WriteProcessMemory(process, reinterpret_cast<void *>(object),
+         &clone, sizeof(clone), nullptr) != FALSE;
+      DWORD ignored = 0;
+      VirtualProtectEx(process, reinterpret_cast<void *>(object), sizeof(void *), old, &ignored);
+      CloseHandle(process);
+      std::printf("EXTERNAL flip object=0x%llx clone=0x%llx ok=%u\x0a", object, clone,
+         wrote ? 1U : 0U);
+      std::fflush(stdout);
+      return;
+   }
+   std::printf("EXTERNAL flip file-missing pid=%u\x0a", pid);
+}
+
 bool deliver_producer(std::uint32_t target)
 {
    wchar_t *proxy = nullptr;
@@ -666,6 +711,7 @@ bool deliver_producer(std::uint32_t target)
    std::printf("EXTERNAL load producer=%ls delivered=%u swapchain=0x%llx\x0a",
       proxy, delivered ? 1U : 0U, static_cast<unsigned long long>(object));
    std::fflush(stdout);
+   if (delivered) perform_flip(target, 2500);
    std::free(proxy);
    return delivered;
 }
