@@ -28,6 +28,8 @@ HMODULE gRealDxgi = nullptr;
 std::atomic<bool> gStarted{false};
 std::atomic<bool> gAttached{false};
 std::atomic<std::uint64_t> gFrame{0};
+std::atomic<UINT> gSwapWidth{0};
+std::atomic<UINT> gSwapHeight{0};
 
 // The direct PSSetShader/Present slots, flat rather than bound to one capture,
 // because every write happens on the client's render thread and the reader is
@@ -37,6 +39,18 @@ ComPtr<ID3D11DeviceContext> gContext;
 void **gContextTable = nullptr;
 void **gContextObjectTable = nullptr;
 void *gOriginalSetShader = nullptr;
+void *gOriginalOMSet = nullptr;
+void *gOriginalOMSetUAV = nullptr;
+
+// The depth the client actually renders the scene into, chosen the way MV's
+// selector chooses: 32-bit depth that resolves into the shared format, exact
+// swapchain shape worth most, multisampled worth less than single-sample.  The
+// old capture took whatever was bound at the sky pass, which is a shadow cascade
+// as often as not - that is the shallow, wrong-looking map.
+ComPtr<ID3D11Texture2D> gCandidate;
+int gCandidateScore = 0;
+std::uint64_t gCandidateFrame = 0;
+std::uint64_t gSampleFrame = 0;
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -52,6 +66,11 @@ prismshade::windows::SkyCluster gCluster;
 // ID3D11DeviceContext method table: IUnknown's three, ID3D11DeviceChild's four,
 // then VSSetConstantBuffers at 7 and PSSetShader at 9.
 constexpr std::size_t kSetShaderSlot = 9;
+// The OM family carries the depth view the client just bound: 33 is
+// OMSetRenderTargets, 34 is the UAV variant.  Both are exchanged on the same
+// copied table as the shader slot, so no code page is written.
+constexpr std::size_t kOMSetSlot = 33;
+constexpr std::size_t kOMSetUAVSlot = 34;
 // IDXGISwapChain: IUnknown's three, IDXGIObject's four, GetDevice at 7,
 // Present at 8.
 constexpr std::size_t kPresentSlot = 8;
@@ -69,6 +88,11 @@ constexpr std::size_t kTableSlots = 160;
 
 using SetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
    ID3D11ClassInstance *const *, UINT);
+using OMSetRenderTargetsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+using OMSetRenderTargetsAndUAVsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE *)(IDXGIFactory *, IUnknown *,
    DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
@@ -92,6 +116,96 @@ void **copy_table(void *object)
 void **object_table(void *object)
 {
    return *reinterpret_cast<void ***>(object);
+}
+
+// Only formats that resolve into R32_FLOAT can be copied into the shared
+// surface; anything packed with stencil has no 32-bit target at all.
+bool resolves_to_r32(DXGI_FORMAT format)
+{
+   switch (format) {
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT:
+   case DXGI_FORMAT_R32_FLOAT:
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_D16_UNORM:
+   case DXGI_FORMAT_R16_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+// MV's weights: an exact shape match beats a prettier format bound at another
+// resolution, and a single-sample buffer beats a multisampled one because the
+// copy is cheaper.  Zero means "not a depth candidate".
+int depth_score(const D3D11_TEXTURE2D_DESC &description, UINT swapWidth, UINT swapHeight)
+{
+   if (description.Width == 0 || description.Height == 0) return 0;
+   if (description.ArraySize != 1) return 0;
+   if (description.Width < 320 || description.Height < 200) return 0;
+   if (!resolves_to_r32(description.Format)) return 0;
+   const bool sameShape = description.Width == swapWidth && description.Height == swapHeight;
+   if (!sameShape) {
+      const bool sameAspect = static_cast<unsigned long long>(description.Width) * swapHeight
+         == static_cast<unsigned long long>(description.Height) * swapWidth;
+      if (!sameAspect) return 0;
+      if (description.Width * 2 < swapWidth || description.Width > swapWidth * 2) return 0;
+   }
+   int score = description.SampleDesc.Count > 1 ? 900 : 1000;
+   if (sameShape) score += 400;
+   return score;
+}
+
+// The view the client bound this call.  Re-selecting only on a strictly better
+// score keeps a 2048x2048 cascade from displacing the 1920x1080 scene buffer.
+void consider_depth(ID3D11DepthStencilView *view)
+{
+   if (view == nullptr || !gDevice) return;
+   D3D11_DEPTH_STENCIL_VIEW_DESC viewDescription{};
+   view->GetDesc(&viewDescription);
+   if (viewDescription.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D) return;
+   if (viewDescription.Texture2D.MipSlice != 0) return;
+   ComPtr<ID3D11Resource> resource;
+   view->GetResource(resource.GetAddressOf());
+   ComPtr<ID3D11Texture2D> texture;
+   if (!resource || FAILED(resource.As(&texture)) || !texture) return;
+   D3D11_TEXTURE2D_DESC description{};
+   texture->GetDesc(&description);
+   UINT swapWidth = 0;
+   UINT swapHeight = 0;
+   // Shape is recorded when the chain is attached; reading it here would put the
+   // Present path back on a call the render thread already owns.
+   const UINT chainWidth = gSwapWidth.load(std::memory_order_relaxed);
+   const UINT chainHeight = gSwapHeight.load(std::memory_order_relaxed);
+   swapWidth = chainWidth != 0 ? chainWidth : description.Width;
+   swapHeight = chainHeight != 0 ? chainHeight : description.Height;
+   const int score = depth_score(description, swapWidth, swapHeight);
+   if (score == 0) return;
+   if (score > gCandidateScore) {
+      gCandidate = texture;
+      gCandidateScore = score;
+      gCandidateFrame = gFrame.load(std::memory_order_relaxed);
+   }
+}
+
+void STDMETHODCALLTYPE hook_om_set_targets(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
+{
+   const auto original = reinterpret_cast<OMSetRenderTargetsFn>(gOriginalOMSet);
+   if (original != nullptr) original(context, count, targets, depth);
+   consider_depth(depth);
+}
+
+void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth, UINT firstUav,
+   UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+{
+   const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
+   if (original != nullptr) original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   consider_depth(depth);
 }
 
 // Grabs the depth view bound at this instant and publishes it as a shared
@@ -145,15 +259,30 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    site.rva = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(caller)
       - reinterpret_cast<std::uintptr_t>(owner));
    site.milliseconds = GetTickCount64();
-   if (!gCluster.observe(site)) return;
-   sample_bound_depth();
+   // The cluster still rides the shader slot; the capture does not.  Sampling the
+   // bound view here is what published a shadow cascade as depth.
+   (void)gCluster.observe(site);
 }
 
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
-   gFrame.fetch_add(1, std::memory_order_relaxed);
+   const std::uint64_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
+   // One copy per present, on the thread that already owns the context, from the
+   // surface the selector scored - not from whatever the sky pass happened to
+   // bind.  A candidate that has gone unused for a second is dropped so a scene
+   // change re-selects instead of publishing a surface nobody renders into.
+   if (gDevice && gContext && gCandidate && frame != gSampleFrame) {
+      if (frame - gCandidateFrame > 240) {
+         gCandidate.Reset();
+         gCandidateScore = 0;
+      } else {
+         gSampleFrame = frame;
+         prismshade::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(),
+            gCandidate.Get(), frame);
+      }
+   }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
    if (original != nullptr) return original(swap, interval, flags);
    return DXGI_ERROR_INVALID_CALL;
@@ -196,6 +325,11 @@ bool attach_swapchain(IDXGISwapChain *swap)
 
    // Present first: a frame counter has to exist before the first sample.
    if (!gSwapchainObjectTable) {
+      DXGI_SWAP_CHAIN_DESC shape{};
+      if (SUCCEEDED(swap->GetDesc(&shape))) {
+         gSwapWidth = shape.BufferDesc.Width;
+         gSwapHeight = shape.BufferDesc.Height;
+      }
       void **table = copy_table(swap);
       if (table == nullptr) {
          gAttached = false;
@@ -222,6 +356,10 @@ bool attach_swapchain(IDXGISwapChain *swap)
    void **object = object_table(context.Get());
    gOriginalSetShader = object[kSetShaderSlot];
    table[kSetShaderSlot] = reinterpret_cast<void *>(&hook_set_shader);
+   gOriginalOMSet = object[kOMSetSlot];
+   table[kOMSetSlot] = reinterpret_cast<void *>(&hook_om_set_targets);
+   gOriginalOMSetUAV = object[kOMSetUAVSlot];
+   if (gOriginalOMSetUAV != nullptr) table[kOMSetUAVSlot] = reinterpret_cast<void *>(&hook_om_set_targets_uavs);
    InterlockedExchangePointer(reinterpret_cast<void *volatile *>(context.Get()), static_cast<void *>(table));
    gContextTable = table;
    gContextObjectTable = object;

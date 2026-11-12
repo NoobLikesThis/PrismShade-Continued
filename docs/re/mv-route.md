@@ -89,3 +89,29 @@ change and is not reachable while `PRISMSHADE_LOAD_PROXY` is set.
   and the exact thread-start mechanism it uses are still open. The architecture above
   does not depend on them — the parts that matter for depth are the module, the scan
   and the handoff, and all three are named by strings in the image.
+
+## The first live load run: no crash, wrong buffer
+
+The load route ran against a real client and the client survived it. What it fed
+ReShade was not the scene depth, though: shallow, blocky and slow. The cause is in
+the old producer, not in the injection.
+
+- It captured from `hook_set_shader`, gated on the sky cluster. That call site fires
+  on the sky pass, and the depth view bound there is as often a shadow cascade as the
+  scene buffer — a 2048x2048 cascade copied into a 1920x1080 surface is exactly the
+  shallow, misaligned map that came out.
+- It rate-limited to one copy per 50 ms, so the effects sampled a 20 Hz surface under
+  a 165 Hz client. That is the stutter, and the frame number in the record did not
+  advance with the client's own.
+
+The producer now behaves the way MV's selector does:
+
+- `OMSetRenderTargets` and its UAV variant are exchanged on the same copied context
+  table as the shader slot, so the depth view the client binds is seen on every call
+  and no code page is written.
+- `depth_score` is MV's rule: 32-bit depth that resolves into `R32_FLOAT`, exact
+  swapchain shape worth 400, single-sample 1000 against multisampled 900, and a
+  candidate only replaced by a strictly better score.
+- `hook_present` copies the selected surface once per Present on the context the
+  render thread already owns, and drops a candidate that has gone 240 frames without
+  being bound, so a scene change re-selects.
