@@ -1,0 +1,91 @@
+# What MV does, read out of its two databases
+
+Two IDA inputs under `C:\Users\Kai\Downloads\`:
+
+| input | what it is |
+|---|---|
+| `MV 2.7.1 version-f0ea5da9412f4e35\eurotrucks2.exe.i64` | the shipped injector. Two functions, an import table of 24 entries with randomised module-name casing: a packed stub, so its `.i64` carries no code worth reading. |
+| `mv source\unpacked.bin` (+ `.id0/.id1/.id2/.nam/.til`) | the same injector after unpacking: 41 MB x64 PE at `0x140000000`, entry `0x1d21f85`. The `.idb` wrapper is missing so IDA refuses the set as a database; the image itself opens and analyses. |
+
+Everything below comes from the unpacked image: 14,607 ASCII runs, 127 UTF-16 runs,
+its import directory, and the strings that name the transport.
+
+## The route, in order
+
+1. **The injector is its own process.** It opens the game (`Game scheduling boost:
+   OpenProcess failed (%lu)`), and its failures are process-shaped: `MV couldn't open
+   the Roblox process`, `MV couldn't load into Roblox`, `Maxey's Visuals attached to
+   Roblox but can't share pictures with it`.
+2. **A DLL goes into the client.** `No DLL shared block for pid %lu after 5 s` is the
+   injector waiting on a block the injected module publishes. That module is a normal
+   PE: `DLL shared block`, `DLL reported: swap chain has no D3D11 device`.
+3. **The DLL finds the swapchain by per-build offsets.** `[Error] SwapChain not found;
+   offsets probably don't match this Roblox version` and `SwapChain lookup hit invalid
+   memory; offsets don't match this Roblox version` are the scan's two refusals;
+   `[Init] SwapChain not ready yet; retrying` is it waiting for the chain.
+4. **Depth is scored, not assumed.** `[Depth Candidate] %ux%u fmt=%u bind=0x%X
+   samples=%u`, `[Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)`, and the
+   rule in plain text: *must be 32-bit depth at exactly the swap chain's resolution;
+   MSAA 1100, single-sample 100*. `depth_score` in `windows/stub/MSDepthStub.cpp` uses
+   the same weights.
+5. **Depth leaves the client as a shared texture.** `MVFrameMap-`, `MVFrameReady-`,
+   `MVFrameDone-`: a per-target section plus two events. The producer copies into a
+   shared surface, names it, signals ready; the overlay maps it, draws, signals done.
+   Transport is lockstep (`Frame transport timed out waiting for the overlay; lockstep
+   disabled until it reconnects`) and drops are announced (`Reclaimed a frame slot the
+   overlay dropped`).
+6. **ReShade is the depth source, not an accessory.** `ReShade is required before
+   starting the overlay`, `ReShade runtime constructor hook installed: dxgi=%p
+   constructor=%p trampoline=%p`, `Reshade open_overlay hook installed`, and the
+   `RESHADE_DEPTH_INPUT_IS_*` knobs. Their module sits where ReShade's `dxgi` loads,
+   and the texture it publishes is the one ReShade resolved for the DEPTH semantic.
+
+Note what is absent: no image is mapped into the client, no remote code page is
+allocated, and nothing of the game's code is rewritten. The producer is a loaded
+module that exchanges entries on copies of the client's own tables.
+
+## What this repo already had, and what was missing
+
+Already there, in the same shape:
+
+- `windows/proxy/MSDxgiProxy.cpp` — a producer that copies a swapchain's and a device
+  context's method tables, points `Present` and `PSSetShader` at itself, and samples
+  the depth view bound at the sky pass.
+- `windows/proxy/MSProxyDepth.cpp` — the handoff: one shared `R32_FLOAT` texture, a
+  named section per process with an odd/even sequence, a record carrying the handle,
+  shape and frame number.
+- `windows/external/MSExternalDepth.cpp` — the reader: `proxy_depth_open` /
+  `proxy_depth_read` whenever no stub is mapped, plus the pipe the overlay already
+  consumes.
+
+Missing: a way to get that producer *into* the client without mapping an image.
+That is now `PRISMSHADE_LOAD_PROXY`:
+
+```
+host finds the live swapchain   manual_map_find_swapchain -> discover_remote_present
+host writes the DLL path        VirtualAllocEx + WriteProcessMemory
+host starts LoadLibraryW        CreateRemoteThread, waits, takes HMODULE from the exit code
+host calls the attach export    CreateRemoteThread at module-base + export RVA
+module flips its own tables     PrismShadeAttachSwapchain -> attach_swapchain
+host reads the section          proxy_depth_read, exactly as before
+```
+
+The export RVA is read straight out of the DLL file by `export_rva_of`, so the host
+and the module cannot disagree about the entry point. On this build
+`dxgi.dll` exports `PrismShadeAttachSwapchain` at RVA `0x17c0`.
+
+A load attempt never becomes a map: if the swapchain is not found, or the module
+refuses, the host returns without mapping anything and the session runs with the
+reconstructed feed instead. The map route stays available on hosts built before this
+change and is not reachable while `PRISMSHADE_LOAD_PROXY` is set.
+
+## What is still unproven
+
+- The load route has been compiled and the pieces tested in isolation
+  (`proxy_self_test`, `loader_preflight`, `control_tests`), but it has not been run
+  against a live client. The first live run is the proof.
+- The injector's own routine in `unpacked.bin` was not decompiled: IDA's auto-analysis
+  of a 41 MB image did not finish inside the session's budget, so the syscall numbers
+  and the exact thread-start mechanism it uses are still open. The architecture above
+  does not depend on them — the parts that matter for depth are the module, the scan
+  and the handoff, and all three are named by strings in the image.
