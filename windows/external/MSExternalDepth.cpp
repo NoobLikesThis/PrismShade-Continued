@@ -1,3 +1,4 @@
+#include <cwchar>
 #include "MSExternalDepth.h"
 
 #include "MSDepthRaster.h"
@@ -22,6 +23,126 @@
 #include <string>
 #include <thread>
 #include <vector>
+// Reads an export RVA straight out of the DLL on disk.  The load route calls that
+// entry inside the client, and asking the client to resolve a name would mean a
+// second remote call for an address this process can read locally.
+static std::uint32_t export_rva_of(const wchar_t *path, const char *name)
+{
+   std::ifstream file(path, std::ios::binary);
+   if (!file) return 0;
+   std::vector<unsigned char> image((std::istreambuf_iterator<char>(file)),
+      std::istreambuf_iterator<char>());
+   if (image.size() < 0x200) return 0;
+   const auto *base = image.data();
+   const std::uint32_t pe = *reinterpret_cast<const std::uint32_t *>(base + 0x3c);
+   if (static_cast<std::size_t>(pe) + 0x100 > image.size()) return 0;
+   if (*reinterpret_cast<const std::uint32_t *>(base + pe) != 0x4550) return 0;
+   const std::uint16_t sections = *reinterpret_cast<const std::uint16_t *>(base + pe + 6);
+   const std::uint16_t optionalSize = *reinterpret_cast<const std::uint16_t *>(base + pe + 20);
+   const std::uint32_t optional = pe + 24;
+   const std::uint32_t directory = optional + 112;
+   const std::uint32_t exportRva = *reinterpret_cast<const std::uint32_t *>(base + directory);
+   const std::uint32_t exportSize = *reinterpret_cast<const std::uint32_t *>(base + directory + 4);
+   if (exportRva == 0 || exportSize == 0) return 0;
+   const std::uint32_t sectionTable = optional + optionalSize;
+   auto offsetOf = [&](std::uint32_t rva) -> std::uint32_t {
+      for (std::uint16_t i = 0; i < sections; ++i) {
+         const unsigned char *header = base + sectionTable + i * 40u;
+         const std::uint32_t virtualSize = *reinterpret_cast<const std::uint32_t *>(header + 8);
+         const std::uint32_t virtualAddress = *reinterpret_cast<const std::uint32_t *>(header + 12);
+         const std::uint32_t rawSize = *reinterpret_cast<const std::uint32_t *>(header + 16);
+         const std::uint32_t rawPointer = *reinterpret_cast<const std::uint32_t *>(header + 20);
+         const std::uint32_t span = virtualSize > rawSize ? virtualSize : rawSize;
+         if (rva >= virtualAddress && rva < virtualAddress + span)
+            return rawPointer + (rva - virtualAddress);
+      }
+      return 0;
+   };
+   const std::uint32_t exports = offsetOf(exportRva);
+   if (exports == 0) return 0;
+   const std::uint32_t nameCount = *reinterpret_cast<const std::uint32_t *>(base + exports + 24);
+   const std::uint32_t functionCount = *reinterpret_cast<const std::uint32_t *>(base + exports + 20);
+   const std::uint32_t functionsRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 28);
+   const std::uint32_t namesRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 32);
+   const std::uint32_t ordinalsRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 36);
+   const std::uint32_t names = offsetOf(namesRva);
+   const std::uint32_t ordinals = offsetOf(ordinalsRva);
+   const std::uint32_t functions = offsetOf(functionsRva);
+   if (names == 0 || ordinals == 0 || functions == 0) return 0;
+   for (std::uint32_t i = 0; i < nameCount; ++i) {
+      const std::uint32_t nameRva = *reinterpret_cast<const std::uint32_t *>(base + names + i * 4u);
+      const std::uint32_t nameOffset = offsetOf(nameRva);
+      if (nameOffset == 0 || nameOffset >= image.size()) continue;
+      if (std::strcmp(reinterpret_cast<const char *>(base + nameOffset), name) != 0) continue;
+      const std::uint16_t ordinal = *reinterpret_cast<const std::uint16_t *>(base + ordinals + i * 2u);
+      if (ordinal >= functionCount) return 0;
+      return *reinterpret_cast<const std::uint32_t *>(base + functions + ordinal * 4u);
+   }
+   return 0;
+}
+
+// Load, don't map.  A module the loader knows about is one every scan can see and
+// no guard has to tolerate: the path is written into the client, LoadLibraryW runs
+// there, and the module is handed the swapchain the mapper's own scanner found.
+// The module publishes into the named section this host already reads, so nothing
+// is written into the client's code and no image page is allocated.
+static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
+{
+   const std::uint32_t entry = export_rva_of(path, "PrismShadeAttachSwapchain");
+   if (entry == 0) {
+      std::printf("EXTERNAL load export-missing path=%ls\x0a", path);
+      return false;
+   }
+   HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
+      | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+   if (process == nullptr) {
+      std::printf("EXTERNAL load open-failed pid=%u error=%lu\x0a", pid, GetLastError());
+      return false;
+   }
+   const std::size_t bytes = (std::wcslen(path) + 1) * sizeof(wchar_t);
+   void *remotePath = VirtualAllocEx(process, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+   if (remotePath == nullptr || !WriteProcessMemory(process, remotePath, path, bytes, nullptr)) {
+      std::printf("EXTERNAL load path-write-failed error=%lu\x0a", GetLastError());
+      if (remotePath != nullptr) VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+      CloseHandle(process);
+      return false;
+   }
+   const auto loadLibrary = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+      GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
+   HANDLE thread = CreateRemoteThread(process, nullptr, 0, loadLibrary, remotePath, 0, nullptr);
+   if (thread == nullptr) {
+      std::printf("EXTERNAL load thread-failed error=%lu\x0a", GetLastError());
+      VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+      CloseHandle(process);
+      return false;
+   }
+   WaitForSingleObject(thread, 10000);
+   DWORD moduleBase = 0;
+   GetExitCodeThread(thread, &moduleBase);
+   CloseHandle(thread);
+   VirtualFreeEx(process, remotePath, 0, MEM_RELEASE);
+   if (moduleBase == 0) {
+      std::printf("EXTERNAL load dll-refused path=%ls\x0a", path);
+      CloseHandle(process);
+      return false;
+   }
+   const auto attach = reinterpret_cast<LPTHREAD_START_ROUTINE>(
+      static_cast<std::uintptr_t>(moduleBase) + entry);
+   HANDLE attached = CreateRemoteThread(process, nullptr, 0, attach,
+      reinterpret_cast<void *>(static_cast<std::uintptr_t>(swapchain)), 0, nullptr);
+   DWORD attachResult = 0;
+   if (attached != nullptr) {
+      WaitForSingleObject(attached, 10000);
+      GetExitCodeThread(attached, &attachResult);
+      CloseHandle(attached);
+   }
+   std::printf("EXTERNAL load module=0x%x entry=0x%x swapchain=0x%llx attach=%lu\x0a",
+      moduleBase, entry, static_cast<unsigned long long>(swapchain), attachResult);
+   CloseHandle(process);
+   return attachResult != 0;
+}
+
+
 
 namespace prismshade::windows {
 
@@ -686,11 +807,28 @@ bool map_stub(std::uint32_t target)
    // bringUp=true is what makes the mapper commit the bridge page; the stub
    // reads it in DxCacheBegin and refuses with ERROR_INVALID_HANDLE without it.
    // The publisher half of bringUp is a runtime concept, unused by this image.
+   // Chosen by an environment variable so the map route stays exactly as
+   // measured: a launcher that wants the load route sets the variable.
+   wchar_t *proxy = nullptr;
+   std::size_t proxyLength = 0;
+   if (_wdupenv_s(&proxy, &proxyLength, L"PRISMSHADE_LOAD_PROXY") == 0
+       && proxy != nullptr && *proxy != 0) {
+      std::uint64_t object = 0;
+      if (!manual_map_find_swapchain(target, &object)) {
+         std::printf("EXTERNAL load no-swapchain pid=%u\x0a", target);
+      } else if (load_proxy_module(target, proxy, object)) {
+         std::printf("EXTERNAL load published pid=%u path=%ls\x0a", target, proxy);
+         return false;   // no mapping: the loop reads the named section
+      }
+   }
+   std::free(proxy);
+   proxy = nullptr;
    const bool mapped = manual_map_pid(target, beside, true, 0, true);
    std::printf("EXTERNAL stub map-attempt pid=%u mapped=%u\n", target, mapped ? 1U : 0U);
    std::fflush(stdout);
    return mapped;
 }
+
 
 // One attempt, no retry.  The retry existed for an image mapped before the
 // swapchain appeared, but a failed attempt leaves its image resident, so a

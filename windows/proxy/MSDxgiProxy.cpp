@@ -262,6 +262,12 @@ namespace prismshade::windows {
 
 // The entry points exist for the loader and for a test host that loads this
 // module directly; the hooks install themselves from the DXGI calls below.
+bool proxy_attach_swapchain(void *swapchain)
+{
+   if (swapchain == nullptr) return false;
+   return attach_swapchain(static_cast<IDXGISwapChain *>(swapchain));
+}
+
 bool proxy_start(HMODULE self)
 {
    if (gStarted.exchange(true)) return true;
@@ -364,6 +370,14 @@ HRESULT WINAPI proxy_declare_adapter_removal_support()
 // Test seam: runs one sample with whatever depth is bound right now, so the
 // shared-surface handoff can be exercised without a real sky pass.  Exported
 // only for the self-test; the client never calls it.
+// Entry the depth host calls inside the client after LoadLibrary.  Present and
+// the shader slot are exchanged on copies of the client's own tables, so this
+// writes no code page and allocates nothing in an image region.
+__declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
+{
+   return prismshade::windows::proxy_attach_swapchain(swapchain) ? 1 : 0;
+}
+
 __declspec(dllexport) int PrismShadeProxySampleNow()
 {
    return sample_bound_depth() ? 1 : 0;

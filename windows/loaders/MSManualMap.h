@@ -57,6 +57,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *);
 // PROCESS_VM_WRITE; no thread-creation right is needed.
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start);
 
+// Finds the client's live IDXGISwapChain by scanning for a method table whose
+// Present slot is the build's own dxgi code.  The load route needs the object but
+// not a mapping, so this is the scanner without the image work around it.
+bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain);
+
 // Opens the target through NtOpenProcess with the minimal mask and performs the
 // same map. Preferred by the controller: the process handle is created and
 // destroyed inside one call instead of living in the caller.

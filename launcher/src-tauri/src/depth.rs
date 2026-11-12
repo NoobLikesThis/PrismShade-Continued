@@ -202,6 +202,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // the same copy the internal build does and publishes real depth.
       .env("PRISMSHADE_BODY_STAGE", "24")
       .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
+      // The real-buffer route is a load, not a map: the client loads the proxy the
+      // kit already ships, and that module captures the depth its own Present sees
+      // and publishes it through the named section the host reads.  No image is
+      // mapped into the client, nothing of its code is written, and a load that
+      // fails leaves the session without depth rather than falling back to a map.
+      .env("PRISMSHADE_LOAD_PROXY",
+         kit_dir.join("dxgi.dll").to_string_lossy().to_string())
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

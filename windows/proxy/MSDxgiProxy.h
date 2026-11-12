@@ -21,6 +21,11 @@
 
 namespace prismshade::windows {
 
+// Attaches to a swapchain the caller already found.  A proxy loaded at startup
+// sees the client create it; a module loaded into a running client does not, so
+// the host hands the object over and the same table flip runs from here.
+bool proxy_attach_swapchain(void *swapchain);
+
 // Resolves the real dxgi and prepares the forwarding side.  Called from
 // DllMain(PROCESS_ATTACH), where only the loader's own libraries are touched.
 bool proxy_start(HMODULE self);

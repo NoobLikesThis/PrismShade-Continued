@@ -2272,7 +2272,7 @@ static DWORD run_init(pw::ManualMapArg *a)
          if (entryRouteWanted) {
             install_om_detour();
          } else if (a->stage == 79 || a->stage == 77) {
-            a->stage = 111;   // 111: clone route, entry patch not requested
+            a->stage = 112;   // 112: clone route, entry patch not requested
          }
          // The capture slot gives us a depth view, but nothing may copy it if
          // Present never runs.  The paced producer is clocked by the chain's own

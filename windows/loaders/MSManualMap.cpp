@@ -1921,6 +1921,7 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
    return slots[best];
 }
 
+
 bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
 
 {
@@ -4405,3 +4406,23 @@ bool manual_map_progress_address(DWORD pid, std::uintptr_t *address)
 }
 
 } // namespace prismshade::windows
+
+namespace prismshade::windows {
+
+bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain)
+{
+   if (swapchain != nullptr) *swapchain = 0;
+   HANDLE process = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
+   if (process == nullptr) {
+      log("MANUALMAP find-swapchain open-failed error=%lu\x0a", GetLastError());
+      return false;
+   }
+   DWORD64 object = 0;
+   const DWORD64 present = discover_remote_present(process, pid, &object);
+   CloseHandle(process);
+   if (present == 0 || object == 0) return false;
+   if (swapchain != nullptr) *swapchain = object;
+   return true;
+}
+
+}   // namespace prismshade::windows
