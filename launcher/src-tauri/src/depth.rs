@@ -147,7 +147,16 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // file.  kit_dir is the host's current_dir below, so the flag lands where the
    // host looks for it.  This one stays unconditional: it only changes which route
    // the host takes against an already-unpatched client.
-   let _ = std::fs::write(kit_dir.join("prismshade-om-patch.flag"), b"1\n");
+   // The entry-patch route is the one that kills the client: the mapper turns this
+   // flag into bridge word 0x390, the stub writes a 25-byte jump into the client's
+   // own OMSetRenderTargets, and every session that reached it died inside a second
+   // (18:52: client-gone at 590 ms).  The producer that needs no code write is the
+   // clone: install_context_capture copies the context table, points one slot at
+   // this image and flips the object's vptr, which is the same data write the
+   // Present hook already survives.  Removing these flags selects it.
+   for stale in ["prismshade-om-patch.flag", "prismshade-inline-om.flag"] {
+      let _ = std::fs::remove_file(kit_dir.join(stale));
+   }
    // Real client depth, not the reconstructed stand-in.  The host only maps the
    // stub when this file exists, so a session started from the GUI used to fall
    // back to the raster; the operator wants the game's own buffer and accepts
