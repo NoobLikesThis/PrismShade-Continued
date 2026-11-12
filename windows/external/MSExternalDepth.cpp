@@ -1065,6 +1065,14 @@ int external_command(int count, wchar_t **arguments)
       // the log frozen at "stub armed" and zero CPU.
       static bool proxyOpen = false;
       if (!proxyOpen && !stubMapped) proxyOpen = proxy_depth_open(target);
+      // Every second, say whether the loaded module has published anything at
+      // all.  "section missing" is the module never reaching its first capture;
+      // "section open" is the capture running and the reader behind it.
+      if (index % 120 == 0) {
+         std::printf("EXTERNAL proxy section=%s
+", proxyOpen ? "open" : "missing");
+         std::fflush(stdout);
+      }
       ProxyDepthRecord proxied{};
       if (proxyOpen && proxy_depth_read(proxied)) {
          DepthHeader header{};
