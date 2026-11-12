@@ -27,6 +27,33 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
+// The module has no console and the host cannot see its failures, so every step
+// that can refuse writes one line to %TEMP%\prismshade-proxy.txt.  A run that
+// publishes nothing has to say which step it stopped at.
+void trace(const char *line)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring path = std::wstring(folder) + L"prismshade-proxy.txt";
+   HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return;
+   DWORD written = 0;
+   WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+   WriteFile(file, "\r\n", 2, &written, nullptr);
+   CloseHandle(file);
+}
+
+void tracef(const char *format, ...)
+{
+   char buffer[512]{};
+   va_list args;
+   va_start(args, format);
+   vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
+   va_end(args);
+   trace(buffer);
+}
+
 HMODULE gRealDxgi = nullptr;
 std::atomic<bool> gStarted{false};
 std::atomic<bool> gAttached{false};
@@ -221,32 +248,6 @@ void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UI
 bool attach_swapchain(IDXGISwapChain *swap);
 
 
-// The module has no console and the host cannot see its failures, so every step
-// that can refuse writes one line to %TEMP%\prismshade-proxy.txt.  A run that
-// publishes nothing has to say which step it stopped at.
-void trace(const char *line)
-{
-   wchar_t folder[MAX_PATH]{};
-   if (GetTempPathW(MAX_PATH, folder) == 0) return;
-   const std::wstring path = std::wstring(folder) + L"prismshade-proxy.txt";
-   HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
-      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (file == INVALID_HANDLE_VALUE) return;
-   DWORD written = 0;
-   WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
-   WriteFile(file, "\r\n", 2, &written, nullptr);
-   CloseHandle(file);
-}
-
-void tracef(const char *format, ...)
-{
-   char buffer[512]{};
-   va_list args;
-   va_start(args, format);
-   vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
-   va_end(args);
-   trace(buffer);
-}
 
 // The swapchain arrives through a named section, written by the host before this
 // module is loaded.  A remote call into the export means jumping into a module
