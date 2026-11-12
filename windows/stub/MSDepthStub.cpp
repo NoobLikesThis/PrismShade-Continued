@@ -2256,7 +2256,24 @@ static DWORD run_init(pw::ManualMapArg *a)
          // zero, the detour was never installed, and the only thing that still
          // worked was Present.  install_om_detour_inner picks its mechanism from
          // the switches inside the page and records its own refusal.  
-         install_om_detour();
+         // Only a route that asks for it.  Without either switch the capture comes
+         // from the clone the mapper installs on the context table, and arming here
+         // would fall through to the Dr1 arm - the step that ended the 16:55 client -
+         // for a producer that is already running.  Nothing of the client's code is
+         // touched on the clone route, which is the whole point of it.
+         bool entryRouteWanted = false;
+         if (gBridge.usable() && gBridge.size > 0x398) {
+            entryRouteWanted =
+               *reinterpret_cast<volatile std::uint64_t *>(
+                  static_cast<std::uintptr_t>(gBridge.base) + 0x390) != 0
+               || *reinterpret_cast<volatile std::uint64_t *>(
+                  static_cast<std::uintptr_t>(gBridge.base) + 0x380) != 0;
+         }
+         if (entryRouteWanted) {
+            install_om_detour();
+         } else if (a->stage == 79 || a->stage == 77) {
+            a->stage = 111;   // 111: clone route, entry patch not requested
+         }
          // The capture slot gives us a depth view, but nothing may copy it if
          // Present never runs.  The paced producer is clocked by the chain's own
          // present counter instead of by our detour, so sampling survives a
