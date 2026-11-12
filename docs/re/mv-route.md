@@ -252,3 +252,29 @@ What changed to match MV exactly:
 |---|---|
 | `deploy_client_folder` | mirrors `kit/client` (ReShade dxgi, `ReShade.ini`, the addon, preset, shaders) into the live Roblox version folder at session start, the way MV's installer puts ReShade beside the game |
 | kit root `dxgi.dll` | now ReShade itself, not the proxy |
+
+## 18:48 — measured against a live client, and what it says
+
+Three runs, each against a running Roblox client for 150 s, host started with the
+producer armed. Nothing here is an inference.
+
+| run | delivery | client after | depth |
+|---|---|---|---|
+| 18:30 | no producer line at all: the delivery call sat inside `map_stub`, which returns before it when no stub dll is present | alive | `shared=0/1231` |
+| 18:41 | `read-failed path=…\PrismShadeProducer.dll` — the image was in `Release\`, not `artifacts\` | alive | `shared=0/1891` |
+| 18:44 | `mapped private-base=… size=204800`, `entry-result result=1 stage=0`, trace `attach: slots setShader=…` | **gone** | none |
+| 18:48 | `mapped size=196608`, `entry-incomplete started=1 stage=4 control=lost` | **gone** | none |
+
+So the mapper delivers. What it delivers still ends the client:
+
+- the 18:44 image swapped the context's vptr, which is a write into a heap object
+  the client validates - dead inside the same second;
+- the 18:48 image installs MinHook patches in `d3d11.dll`/`dxgi.dll` code and
+  touches no client object at all, and it died at `stage=4`, i.e. while those
+  patches were being placed.
+
+The mechanism is now the right shape (inline hooks in Windows' own modules, depth
+read from the view the client binds, published through the named section the host
+already opens). What is not proven is that the client tolerates it. That is the
+open question and it needs the next run's `stage=` to move past 4 before anything
+can be called working.

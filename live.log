@@ -1,0 +1,80 @@
+EXTERNAL attach ok=1 pid=39712 detail=attached-limited
+MANUALMAP swapchain-scan progress bytes=268500992 regions=140 hits=1
+MANUALMAP swapchain-scan progress bytes=537460736 regions=147 hits=1
+MANUALMAP swapchain-scan progress bytes=805580800 regions=266 hits=2
+MANUALMAP swapchain-scan progress bytes=1074556928 regions=393 hits=2
+MANUALMAP swapchain-scan progress bytes=1342480384 regions=449 hits=2
+MANUALMAP swapchain-scan progress bytes=1611382784 regions=469 hits=2
+MANUALMAP swapchain-scan progress bytes=1879490560 regions=1533 hits=2
+MANUALMAP swapchain-scan stats regions=1612 bytes=1901514752 readfail=0 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP present-discovered slot=0x7ffee3159530 offset=0x19530 swapchain=0x22dc4253010 ref=140732709000496
+MANUALMAP mapped private-base=0000022DE4F40000 size=196608
+MANUALMAP pdata fn=0x7ffee93521e0 table=0x22de4f6a000 count=529
+MANUALMAP bridge=0000022DE4F70000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x22dcf7e1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+MANUALMAP present-derived 0x7ffee3159530 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=a2fd5912 remote-size=1290240 local-stamp=a2fd5912 local-size=1290240 present-rva=0x19530
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffee3159530 draw=0x7ffee0ad4540 drawidx=0x7ffee0ad45a0
+MANUALMAP trampoline=0x7ffee30e0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ffee3159530 draw=0x7ffee0ad4540 dxgi=0x7ffee3140000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan progress bytes=268500992 regions=140 hits=1
+MANUALMAP swapchain-scan progress bytes=537460736 regions=147 hits=1
+MANUALMAP swapchain-scan progress bytes=805392384 regions=252 hits=2
+MANUALMAP swapchain-scan progress bytes=1073844224 regions=387 hits=2
+MANUALMAP swapchain-scan progress bytes=1343012864 regions=445 hits=2
+MANUALMAP swapchain-scan progress bytes=1610997760 regions=464 hits=2
+MANUALMAP swapchain-scan progress bytes=1879216128 regions=1545 hits=2
+MANUALMAP swapchain-scan stats regions=1629 bytes=1908649984 readfail=0 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP swapchain-scan hits=2 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP swapchain-scan detail tables=160 slots=55 matched=2
+MANUALMAP swapchain-candidate[0]=0x22d8070fe70 slot8=0x7ffee3162d10 ref=140732708991424
+MANUALMAP swapchain-candidate[1]=0x22dc4253010 slot8=0x7ffee3159530 ref=140732709000496
+MANUALMAP swapchain-chosen index=1 object=0x22dc4253010 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP factory-target address=0x7ffee318a5f0
+MANUALMAP exec-region bytes=106496 widest=106496 floor=40960 OVER
+MANUALMAP tail-wait sleep=0x7ffee754fe40 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x1a000
+MANUALMAP entry-bytes 48 89 5c 24 08 48 89 7c
+MANUALMAP entry-addr base=0x22de4f40000 entry=0x22de4f41750 rva=0x4690
+MANUALMAP tpio-dispatched stub=0x22de5070000
+MANUALMAP stub-started
+MANUALMAP control-unreadable
+MANUALMAP entry-incomplete started=1 stage=4 control=lost
+MANUALMAP entry-runtime-stage last=0 peak=0
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=0 swapchain=0x22dc4253010
+EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-39712
+EXTERNAL reshade loaded=0 stage=skipped overlay-process path=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\client\dxgi.dll
+EXTERNAL window not-ready after 20s
+EXTERNAL stub armed=0 mapped=0
+EXTERNAL source=test detail=module
+EXTERNAL viewport=1920x1080
+EXTERNAL raster=1920x1080
+EXTERNAL loop entered untilExit=1
+EXTERNAL tick=0 alive=0
+EXTERNAL depth coverage=0.0% near=0.00m far=0.00m
+EXTERNAL map 48x18
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+                                                
+EXTERNAL result frames=0 sent=0 alive=0

@@ -129,46 +129,6 @@ run enable-real-depth.cmd to try it again
    }
 }
 
-// ReShade is the only thing that goes into the client, and it goes in as the
-// game's own dxgi proxy with this kit's addon beside it: ReShade reads the depth
-// buffer through its API, the addon publishes it, and the overlay opens what the
-// addon published.  Nothing is mapped and no thread is created in the game.
-fn deploy_client_folder(kit_dir: &Path) {
-   let source = kit_dir.join("client");
-   if !source.is_dir() {
-      return;
-   }
-   let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-      return;
-   };
-   let install = crate::roblox::detect(&local);
-   let Some(client) = install.client else {
-      return;
-   };
-   let Some(target) = client.parent() else {
-      return;
-   };
-   if let Err(error) = mirror(&source, target) {
-      record(kit_dir, &format!("could not place ReShade in the client folder: {error}"));
-   } else {
-      let _ = std::fs::remove_file(kit_dir.join("logs").join("depth.txt"));
-   }
-}
-
-fn mirror(from: &Path, to: &Path) -> std::io::Result<()> {
-   std::fs::create_dir_all(to)?;
-   for entry in std::fs::read_dir(from)? {
-      let entry = entry?;
-      let path = entry.path();
-      let dest = to.join(entry.file_name());
-      if path.is_dir() {
-         mirror(&path, &dest)?;
-      } else if entry.file_name() != "ReShade.log" {
-         std::fs::copy(&path, &dest)?;
-      }
-   }
-   Ok(())
-}
 
 fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let executable = kit_dir.join(HOST);
@@ -206,7 +166,6 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // Nothing is written into the client any more: the game loads ReShade as
    // its dxgi proxy and the addon beside it reads depth through ReShade.
    PATCH_ARMED.store(false, Ordering::SeqCst);
-   deploy_client_folder(kit_dir);
    if let Ok(mut guard) = LAST_LOG.lock() {
       *guard = Some(logs.join(format!("depth-{pid}.log")));
    }
@@ -226,6 +185,10 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // surface and publishes its handle but deliberately skips the blit, so the
       // overlay opens a surface that was never filled and shows nothing.  24 runs
       // the same copy the internal build does and publishes real depth.
+      // The producer is mapped into the client and told which swapchain the
+      // mapper already found; the client's own folder is never touched.
+      .env("PRISMSHADE_LOAD_PROXY",
+         kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

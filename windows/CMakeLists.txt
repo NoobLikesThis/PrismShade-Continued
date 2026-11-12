@@ -157,7 +157,31 @@ if(WIN32)
    target_compile_features(PrismShadeDxgiProxy PRIVATE cxx_std_17)
    target_link_libraries(PrismShadeDxgiProxy PRIVATE d3d11 dxgi)
    prismshade_windows_warnings(PrismShadeDxgiProxy)
-   prismshade_windows_harden(PrismShadeDxgiProxy)
+   # The producer image the mapper delivers.  Same hook code as the proxy, but
+   # built with the static CRT and entered at ProducerMain: the dynamic-CRT build
+   # died before its first trace line when it was mapped (the host logged
+   # "entry-incomplete started=1 stage=3 control=lost"), because the CRT's own
+   # initialiser runs before any of our code and the mapper needs our entry.
+   add_library(PrismShadeProducer SHARED proxy/MSProxyDepth.cpp
+      proxy/MSSkyCluster.cpp proxy/MSProducerEntry.cpp
+      ../third_party/minhook/src/hook.c ../third_party/minhook/src/buffer.c
+      ../third_party/minhook/src/trampoline.c ../third_party/minhook/src/hde/hde64.c)
+   target_include_directories(PrismShadeProducer PRIVATE ../third_party/minhook/include)
+   if(MSVC)
+      # Vendored length decoder: its warnings are not this project's.
+      set_source_files_properties(../third_party/minhook/src/hook.c
+         ../third_party/minhook/src/buffer.c ../third_party/minhook/src/trampoline.c
+         ../third_party/minhook/src/hde/hde64.c PROPERTIES COMPILE_OPTIONS "/W0")
+   endif()
+   set_target_properties(PrismShadeProducer PROPERTIES PREFIX "" OUTPUT_NAME "PrismShadeProducer")
+   target_compile_features(PrismShadeProducer PRIVATE cxx_std_17)
+   target_link_libraries(PrismShadeProducer PRIVATE d3d11 dxgi)
+   if(MSVC)
+      set_property(TARGET PrismShadeProducer PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
+      target_link_options(PrismShadeProducer PRIVATE "/MANIFEST:NO")
+   endif()
+   prismshade_windows_warnings(PrismShadeProducer)
+   prismshade_windows_harden(PrismShadeProducer)
    # The internal producer the merge runs on: manual-mapped into the client,
    # no thread, no pipe, no code-page patch.  It writes the shared depth handle
    # into the bridge page the external host already reads.

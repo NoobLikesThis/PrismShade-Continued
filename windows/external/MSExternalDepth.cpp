@@ -23,6 +23,31 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// The producer is mapped, and it is told which swapchain the client already has
+// through a file in %TEMP%: a remote LoadLibraryW came back with the same
+// constant code on every run and no module ever appeared, while the mapper has
+// put an image inside this client every time it was asked.
+static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
+{
+   wchar_t attachPath[MAX_PATH]{};
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) != 0) {
+      swprintf_s(attachPath, L"%lsprismshade-attach-%lu.txt", folder,
+         static_cast<unsigned long>(pid));
+      HANDLE file = CreateFileW(attachPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+         char text[64]{};
+         const int length = std::snprintf(text, sizeof(text), "%llx",
+            static_cast<unsigned long long>(swapchain));
+         DWORD wrote = 0;
+         if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
+         CloseHandle(file);
+      }
+   }
+   return prismshade::windows::manual_map_pid(pid, std::filesystem::path(path), true, 0, true);
+}
 // The producer goes in through the mapper, carrying a swapchain pointer it was
 
 
@@ -619,6 +644,32 @@ std::filesystem::path resolve_build_offsets(std::uint32_t target, bool allowDump
    return file;
 }
 
+// The producer goes in through the mapper, carrying the swapchain pointer its
+// own scanner found.  This is called from the attach path, before anything
+// else touches the client: a session with a producer has no stub.
+bool deliver_producer(std::uint32_t target)
+{
+   wchar_t *proxy = nullptr;
+   std::size_t proxyLength = 0;
+   if (_wdupenv_s(&proxy, &proxyLength, L"PRISMSHADE_LOAD_PROXY") != 0
+       || proxy == nullptr || *proxy == 0) {
+      std::free(proxy);
+      return false;
+   }
+   std::uint64_t object = 0;
+   if (!prismshade::windows::manual_map_find_swapchain(target, &object)) {
+      std::printf("EXTERNAL load no-swapchain pid=%u\x0a", target);
+      std::free(proxy);
+      return false;
+   }
+   const bool delivered = load_proxy_module(target, proxy, object);
+   std::printf("EXTERNAL load producer=%ls delivered=%u swapchain=0x%llx\x0a",
+      proxy, delivered ? 1U : 0U, static_cast<unsigned long long>(object));
+   std::fflush(stdout);
+   std::free(proxy);
+   return delivered;
+}
+
 bool map_stub(std::uint32_t target)
 {
    wchar_t path[MAX_PATH]{};
@@ -687,10 +738,11 @@ bool map_stub(std::uint32_t target)
    if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
       SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
 
-   // Nothing is delivered into the client.  The game loads ReShade as its own
-   // dxgi proxy with this kit's addon beside it; the addon reads depth through
-   // ReShade's API and publishes the shared record the overlay opens.  No image
-   // is mapped, no thread is created, no byte of the client's code is written.
+   // One image, mapped, nothing else.  ReShade cannot be a proxy here: the
+   // client validates its own folder and refuses a replaced dxgi.dll outright.
+   // The producer therefore travels the only route that has ever put a module
+   // inside this process - the mapper - and it hooks the client's own D3D
+   // objects in its own copy of their tables, writing no client code.
    (void)beside;
    (void)target;
    return false;
@@ -772,7 +824,9 @@ int external_command(int count, wchar_t **arguments)
       return 1;
    }
    std::printf("EXTERNAL attach ok=1 pid=%lu detail=%ls\n", target, stage.c_str());
+   std::fflush(stdout);
 
+   deliver_producer(target);
    ExternalDepthServer server;
    if (!server.start(target, &stage)) {
       std::printf("EXTERNAL server ok=0 detail=%ls\n", stage.c_str());
