@@ -2731,8 +2731,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    const char *entryName = entryStorage.c_str();
    DWORD entryRva = 0;
    if (!find_export_rva(virt.data(), virt.size(), ntv, entryName, entryRva)) {
-      log("MANUALMAP export-not-found name=%s\n", entryName);
-      return bail();
+      // The depth image exports its runtime; the producer image exports nothing
+      // and does its work from DllMain.  A payload with no runtime export is
+      // entered at its own entry point rather than refused, which keeps one
+      // delivery path for both images.
+      entryRva = ntv.OptionalHeader.AddressOfEntryPoint;
+      log("MANUALMAP export-not-found name=%s using-entry=0x%x\n", entryName,
+         static_cast<unsigned>(entryRva));
+      if (entryRva == 0) return bail();
    }
    const std::uintptr_t remoteEntry = reinterpret_cast<std::uintptr_t>(remoteBase) + entryRva;
 

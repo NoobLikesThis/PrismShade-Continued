@@ -184,3 +184,34 @@ Delivery is the mapper's job now. It is the one thing here with a track record:
 tonight, and its image work lands. The proxy it maps only copies the client's own
 tables, which is the difference between it and the stub route that closes the
 client.
+
+## 17:52 — two images in one client, and the client was gone
+
+The mapper put the producer in: `MANUALMAP mapped private-base=000001CD958E0000
+size=57344`, then `MANUALMAP export-not-found name=DxCacheStartThread` and
+`EXTERNAL load mapped=0`. The proxy has no runtime exports — it works from
+DllMain — and the mapper refuses an image without them.
+
+The refusal was not the end of it. The host fell through to the stub route in the
+same launch, and the rest of the log is that route arming on top of the mapped
+proxy:
+
+```
+MANUALMAP col-clone kept index=1 object=0x1cee443d430 reason=structural
+MANUALMAP capture slot9 hook=0x1cd958e2c90
+MANUALMAP capture live context=… table=0x1cda175c470 clone=0x1cee8050000
+EXTERNAL stub map-attempt pid=47044 mapped=1
+```
+
+Two mapped images, a cloned context table, hooks on slots 9 and 53 — and then
+`wait-counts om33=0 om34=0 … samples=0` for the rest of the log, with the client
+window gone at 12.2 s. That is the shape that closes this client.
+
+Fixes:
+
+- the mapper enters a payload at `AddressOfEntryPoint` when it has no runtime
+  export (`MANUALMAP export-not-found … using-entry=0x…`), so the proxy is one
+  image with one delivery path;
+- the host returns after the proxy route, delivered or not
+  (`EXTERNAL load published … delivered=0|1`). The stub is never mapped when the
+  proxy route was chosen. One image per client, no exceptions.

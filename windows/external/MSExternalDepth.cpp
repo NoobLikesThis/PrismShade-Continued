@@ -738,9 +738,14 @@ bool map_stub(std::uint32_t target)
       std::uint64_t object = 0;
       if (!manual_map_find_swapchain(target, &object)) {
          std::printf("EXTERNAL load no-swapchain pid=%u\x0a", target);
-      } else if (load_proxy_module(target, proxy, object)) {
-         std::printf("EXTERNAL load published pid=%u path=%ls\x0a", target, proxy);
-         return false;   // no mapping: the loop reads the named section
+      } else {
+         const bool delivered = load_proxy_module(target, proxy, object);
+         std::printf("EXTERNAL load published pid=%u path=%ls delivered=%u\x0a",
+            target, proxy, delivered ? 1U : 0U);
+         // Never fall through to the stub when the proxy route was chosen.  The
+         // run at 17:52 mapped the stub as well, cloned the client's context and
+         // the client was gone; one image per client is the whole rule here.
+         return false;
       }
    }
    std::free(proxy);
