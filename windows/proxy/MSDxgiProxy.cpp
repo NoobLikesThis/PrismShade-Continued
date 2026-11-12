@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "MSDxgiProxy.h"
 
 #include "MSSkyCluster.h"
@@ -207,6 +208,58 @@ void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UI
    if (original != nullptr) original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
    consider_depth(depth);
 }
+
+bool attach_swapchain(IDXGISwapChain *swap);
+
+// The swapchain arrives through a named section, written by the host before this
+// module is loaded.  A remote call into the export means jumping into a module
+// whose DllMain may still be running, and the one live attempt came back with
+// STATUS_DLL_NOT_FOUND on the thread - the section needs no call at all.
+namespace {
+
+struct AttachRequest {
+   volatile std::uint64_t magic;      // set last by the host
+   std::uint64_t swapchain;
+   std::uint32_t pid;
+   std::uint32_t reserved;
+};
+
+constexpr std::uint64_t kAttachMagic = 0x50534131;   // "PSA1"
+
+void attach_request_name(wchar_t (&name)[96])
+{
+   const std::uint32_t pid = GetCurrentProcessId();
+   swprintf_s(name, L"Local\\PrismShadeAttachRequest-%u", pid);
+}
+
+DWORD WINAPI attach_worker(void *)
+{
+   const std::uint64_t deadline = GetTickCount64() + 30000;
+   while (GetTickCount64() < deadline) {
+      wchar_t name[96]{};
+      attach_request_name(name);
+      HANDLE section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+      if (section != nullptr) {
+         auto *request = static_cast<const AttachRequest *>(
+            MapViewOfFile(section, FILE_MAP_READ, 0, 0, sizeof(AttachRequest)));
+         if (request != nullptr) {
+            const std::uint64_t magic = request->magic;
+            const std::uint64_t swapchain = request->swapchain;
+            UnmapViewOfFile(request);
+            CloseHandle(section);
+            if (magic == kAttachMagic && swapchain != 0) {
+               if (attach_swapchain(reinterpret_cast<IDXGISwapChain *>(swapchain))) return 0;
+            }
+         } else {
+            CloseHandle(section);
+         }
+      }
+      Sleep(50);
+   }
+   return 0;
+}
+
+}   // namespace
 
 // Grabs the depth view bound at this instant and publishes it as a shared
 // surface.  Returns true when a handle went out.
@@ -531,6 +584,10 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
    if (reason == DLL_PROCESS_ATTACH) {
       DisableThreadLibraryCalls(module);
       prismshade::windows::proxy_start(module);
+      // The host created the request section before loading this module, so the
+      // swapchain it already found is waiting here; no remote call is needed.
+      HANDLE worker = CreateThread(nullptr, 0, attach_worker, nullptr, 0, nullptr);
+      if (worker != nullptr) CloseHandle(worker);
    }
    return TRUE;
 }

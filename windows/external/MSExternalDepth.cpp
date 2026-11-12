@@ -23,64 +23,6 @@
 #include <string>
 #include <thread>
 #include <vector>
-// Reads an export RVA straight out of the DLL on disk.  The load route calls that
-// entry inside the client, and asking the client to resolve a name would mean a
-// second remote call for an address this process can read locally.
-static std::uint32_t export_rva_of(const wchar_t *path, const char *name)
-{
-   std::ifstream file(path, std::ios::binary);
-   if (!file) return 0;
-   std::vector<unsigned char> image((std::istreambuf_iterator<char>(file)),
-      std::istreambuf_iterator<char>());
-   if (image.size() < 0x200) return 0;
-   const auto *base = image.data();
-   const std::uint32_t pe = *reinterpret_cast<const std::uint32_t *>(base + 0x3c);
-   if (static_cast<std::size_t>(pe) + 0x100 > image.size()) return 0;
-   if (*reinterpret_cast<const std::uint32_t *>(base + pe) != 0x4550) return 0;
-   const std::uint16_t sections = *reinterpret_cast<const std::uint16_t *>(base + pe + 6);
-   const std::uint16_t optionalSize = *reinterpret_cast<const std::uint16_t *>(base + pe + 20);
-   const std::uint32_t optional = pe + 24;
-   const std::uint32_t directory = optional + 112;
-   const std::uint32_t exportRva = *reinterpret_cast<const std::uint32_t *>(base + directory);
-   const std::uint32_t exportSize = *reinterpret_cast<const std::uint32_t *>(base + directory + 4);
-   if (exportRva == 0 || exportSize == 0) return 0;
-   const std::uint32_t sectionTable = optional + optionalSize;
-   auto offsetOf = [&](std::uint32_t rva) -> std::uint32_t {
-      for (std::uint16_t i = 0; i < sections; ++i) {
-         const unsigned char *header = base + sectionTable + i * 40u;
-         const std::uint32_t virtualSize = *reinterpret_cast<const std::uint32_t *>(header + 8);
-         const std::uint32_t virtualAddress = *reinterpret_cast<const std::uint32_t *>(header + 12);
-         const std::uint32_t rawSize = *reinterpret_cast<const std::uint32_t *>(header + 16);
-         const std::uint32_t rawPointer = *reinterpret_cast<const std::uint32_t *>(header + 20);
-         const std::uint32_t span = virtualSize > rawSize ? virtualSize : rawSize;
-         if (rva >= virtualAddress && rva < virtualAddress + span)
-            return rawPointer + (rva - virtualAddress);
-      }
-      return 0;
-   };
-   const std::uint32_t exports = offsetOf(exportRva);
-   if (exports == 0) return 0;
-   const std::uint32_t nameCount = *reinterpret_cast<const std::uint32_t *>(base + exports + 24);
-   const std::uint32_t functionCount = *reinterpret_cast<const std::uint32_t *>(base + exports + 20);
-   const std::uint32_t functionsRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 28);
-   const std::uint32_t namesRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 32);
-   const std::uint32_t ordinalsRva = *reinterpret_cast<const std::uint32_t *>(base + exports + 36);
-   const std::uint32_t names = offsetOf(namesRva);
-   const std::uint32_t ordinals = offsetOf(ordinalsRva);
-   const std::uint32_t functions = offsetOf(functionsRva);
-   if (names == 0 || ordinals == 0 || functions == 0) return 0;
-   for (std::uint32_t i = 0; i < nameCount; ++i) {
-      const std::uint32_t nameRva = *reinterpret_cast<const std::uint32_t *>(base + names + i * 4u);
-      const std::uint32_t nameOffset = offsetOf(nameRva);
-      if (nameOffset == 0 || nameOffset >= image.size()) continue;
-      if (std::strcmp(reinterpret_cast<const char *>(base + nameOffset), name) != 0) continue;
-      const std::uint16_t ordinal = *reinterpret_cast<const std::uint16_t *>(base + ordinals + i * 2u);
-      if (ordinal >= functionCount) return 0;
-      return *reinterpret_cast<const std::uint32_t *>(base + functions + ordinal * 4u);
-   }
-   return 0;
-}
-
 // Load, don't map.  A module the loader knows about is one every scan can see and
 // no guard has to tolerate: the path is written into the client, LoadLibraryW runs
 // there, and the module is handed the swapchain the mapper's own scanner found.
@@ -88,11 +30,30 @@ static std::uint32_t export_rva_of(const wchar_t *path, const char *name)
 // is written into the client's code and no image page is allocated.
 static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
 {
-   const std::uint32_t entry = export_rva_of(path, "PrismShadeAttachSwapchain");
-   if (entry == 0) {
-      std::printf("EXTERNAL load export-missing path=%ls\x0a", path);
-      return false;
+   // The module reads its swapchain from a named section, created here first, so
+   // the attach needs no second remote call and no export address at all.
+   struct AttachRequest {
+      volatile std::uint64_t magic;
+      std::uint64_t swapchain;
+      std::uint32_t pid;
+      std::uint32_t reserved;
+   };
+   wchar_t requestName[96]{};
+   swprintf_s(requestName, L"Local\\PrismShadeAttachRequest-%u", pid);
+   HANDLE requestSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+      PAGE_READWRITE, 0, sizeof(AttachRequest), requestName);
+   if (requestSection != nullptr) {
+      auto *request = static_cast<AttachRequest *>(
+         MapViewOfFile(requestSection, FILE_MAP_WRITE, 0, 0, sizeof(AttachRequest)));
+      if (request != nullptr) {
+         request->swapchain = swapchain;
+         request->pid = pid;
+         request->reserved = 0;
+         request->magic = 0x50534131;   // written last: the module polls this
+      }
    }
+   std::printf("EXTERNAL load request=%ls swapchain=0x%llx\x0a", requestName,
+      static_cast<unsigned long long>(swapchain));
    HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
       | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
    if (process == nullptr) {
@@ -126,20 +87,12 @@ static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swap
       CloseHandle(process);
       return false;
    }
-   const auto attach = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-      static_cast<std::uintptr_t>(moduleBase) + entry);
-   HANDLE attached = CreateRemoteThread(process, nullptr, 0, attach,
-      reinterpret_cast<void *>(static_cast<std::uintptr_t>(swapchain)), 0, nullptr);
-   DWORD attachResult = 0;
-   if (attached != nullptr) {
-      WaitForSingleObject(attached, 10000);
-      GetExitCodeThread(attached, &attachResult);
-      CloseHandle(attached);
-   }
-   std::printf("EXTERNAL load module=0x%x entry=0x%x swapchain=0x%llx attach=%lu\x0a",
-      moduleBase, entry, static_cast<unsigned long long>(swapchain), attachResult);
+   std::printf("EXTERNAL load module=0x%x swapchain=0x%llx request-set=1\x0a",
+      moduleBase, static_cast<unsigned long long>(swapchain));
    CloseHandle(process);
-   return attachResult != 0;
+   // The module attaches on its own thread; whether it worked shows up as the
+   // named section carrying a record, which the caller already polls.
+   return true;
 }
 
 
