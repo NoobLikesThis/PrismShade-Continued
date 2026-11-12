@@ -317,7 +317,40 @@ bool attach(IDXGISwapChain *swap)
    // session, and so does a thread started from this image (it never runs); the
    // one shape left is the object being repointed from outside, a couple of
    // seconds after the clone is in place.
-   if (flag_present(L"prismshade-flip-inline.flag")) {
+   if (flag_present(L"prismshade-probe-protect.flag")) {
+      // Nothing written, nothing redirected: one page of a loaded module is made
+      // writable and executable and put back.  If this alone ends the session,
+      // the client watches protection changes; if it survives, the watch is on
+      // what the page holds.
+      HMODULE probeModule = GetModuleHandleW(L"user32.dll");
+      auto *probe = probeModule != nullptr
+         ? reinterpret_cast<std::uint8_t *>(probeModule) + 0x1000 : nullptr;
+      DWORD probeOld = 0;
+      if (probe != nullptr
+          && VirtualProtect(probe, 0x1000, PAGE_EXECUTE_READWRITE, &probeOld)) {
+         trace_line("probe-rwx");
+         DWORD ignored = 0;
+         VirtualProtect(probe, 0x1000, probeOld, &ignored);
+         trace_line("probe-restored");
+      } else {
+         trace_line("probe-failed", GetLastError());
+      }
+   } else if (flag_present(L"prismshade-patch-table.flag")) {
+      // No object write at all: the slot is replaced inside the original table
+      // itself.  Every flip of an object ended the session here, so this asks
+      // whether the table's own page is watched the same way.
+      auto **table = *reinterpret_cast<void ***>(gContext);
+      DWORD tableOld = 0;
+      if (!VirtualProtect(&table[kSetShaderSlot], sizeof(void *), PAGE_READWRITE, &tableOld)) {
+         trace_line("table-protect-failed");
+      } else {
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(
+            &table[kSetShaderSlot]), gCave);
+         DWORD ignored = 0;
+         VirtualProtect(&table[kSetShaderSlot], sizeof(void *), tableOld, &ignored);
+         trace_line("table-patched");
+      }
+   } else if (flag_present(L"prismshade-flip-inline.flag")) {
       // Same 8-byte write, from inside the process.  The host-side write and the
       // write that changes nothing both ended the session; this is the shape the
       // working version uses, and the full 128-entry clone was never tested with

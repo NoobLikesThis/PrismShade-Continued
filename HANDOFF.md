@@ -2409,3 +2409,57 @@ original table address (`vtable=<low32>` in the producer trace). If the qword at
 twice and the last measurement is meaningless; if it is the d3d11 table and the
 write is still fatal, the client is watching writes to that page and the table
 swap is not reachable from here.
+
+## 21:40-22:05 - protection changes are refused, content changes are fatal
+
+Two experiments that finally separate the two suspects:
+
+| run | what it did | result |
+|---|---|---|
+| protection probe | `VirtualProtect` on a user32 `.text` page to RWX, nothing written, restored | **refused with 1655**, client **alive** 45 s |
+| table patch, thunk forwarding only | slot 9 replaced inside the d3d11 table, detour does nothing but forward | `table-patched`, then client **gone**, no `thunk-entered` |
+
+So:
+
+- the win32 protection call is simply **blocked** in this process (1655) - it does
+  not kill anything, it just refuses. That is why every `VirtualProtect`-based
+  trampoline route failed at the page, not at the patch;
+- a **content** change to d3d11's table is fatal within a frame, even when the
+  detour does nothing. The client verifies the D3D interfaces it hands out;
+- writes to the context object's own page are fatal too, whether the value
+  changes or not;
+- debug registers are fatal; threads whose start address lives in the mapped
+  image never run; a replaced `dxgi.dll` in the client folder is refused.
+
+Enterprise WER dumps were enabled for `RobloxPlayerBeta.exe`
+(`out\dumps`, DumpType=2) and a fatal flip produced **no dump and no Application
+Error event**, so the session is being terminated, not faulting: there is no
+exception to analyse, which is consistent with a guard that calls
+`TerminateProcess`.
+
+That means every route that reaches into the client's D3D state is closed at the
+guard, not at the technique:
+
+```
+  code pages (dxgi / d3d11)      fatal on change
+  d3d11 tables (.rdata)          fatal on change
+  context object memory          fatal on write
+  debug registers                fatal on write
+  threads from the mapped image  never scheduled
+  client folder DLLs             refused at load
+  protection changes             blocked (1655), harmless by themselves
+```
+
+Nothing about the friend's described mechanism is missing from the build any
+more: the clone is 128 entries, the thunk is wired to `OMGetRenderTargets` ->
+`DSV` -> `proxy_depth_capture`, the flip exists in inline, threaded and host
+forms. What is missing is a way to make the client accept a changed table, and
+that is not a coding problem at this level - it needs either the friend's actual
+in-client component (to see what makes theirs acceptable to Hyperion: their
+loader may be a driver, or the client they run may be a different build variant)
+or a driver of our own.
+
+Kept switches (all in `%TEMP%`): `prismshade-flip-inline.flag`,
+`prismshade-flip-noop.flag`, `prismshade-patch-table.flag`,
+`prismshade-probe-protect.flag`, `prismshade-thunk-forward.flag`.
+Dump capture: `enable-dumps.ps1` (elevated), analysed with `tools/dumpinfo.py`.
