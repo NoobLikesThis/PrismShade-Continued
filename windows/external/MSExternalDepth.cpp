@@ -30,29 +30,30 @@
 // is written into the client's code and no image page is allocated.
 static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swapchain)
 {
-   // The module reads its swapchain from a named section, created here first, so
-   // the attach needs no second remote call and no export address at all.
-   struct AttachRequest {
-      volatile std::uint64_t magic;
-      std::uint64_t swapchain;
-      std::uint32_t pid;
-      std::uint32_t reserved;
-   };
-   wchar_t requestName[96]{};
-   swprintf_s(requestName, L"Local\\PrismShadeAttachRequest-%u", pid);
-   HANDLE requestSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
-      PAGE_READWRITE, 0, sizeof(AttachRequest), requestName);
-   if (requestSection != nullptr) {
-      auto *request = static_cast<AttachRequest *>(
-         MapViewOfFile(requestSection, FILE_MAP_WRITE, 0, 0, sizeof(AttachRequest)));
-      if (request != nullptr) {
-         request->swapchain = swapchain;
-         request->pid = pid;
-         request->reserved = 0;
-         request->magic = 0x50534131;   // written last: the module polls this
+   // The module polls %TEMP% for this pid and takes the pointer from the file.
+   // Neither a remote call into the module nor a named section survives the
+   // integrity boundary here: the call came back STATUS_DLL_NOT_FOUND and the
+   // section was invisible to the client.  A file in the user's temp folder is
+   // visible to both and needs no rights on either side.
+   wchar_t attachPath[MAX_PATH]{};
+   {
+      wchar_t folder[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) != 0) {
+         swprintf_s(attachPath, L"%lsprismshade-attach-%lu.txt", folder,
+            static_cast<unsigned long>(pid));
+         HANDLE file = CreateFileW(attachPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+         if (file != INVALID_HANDLE_VALUE) {
+            char text[64]{};
+            const int length = std::snprintf(text, sizeof(text), "%llx",
+               static_cast<unsigned long long>(swapchain));
+            DWORD wrote = 0;
+            if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
+            CloseHandle(file);
+         }
       }
    }
-   std::printf("EXTERNAL load request=%ls swapchain=0x%llx\x0a", requestName,
+   std::printf("EXTERNAL load request=%ls swapchain=0x%llx\x0a", attachPath,
       static_cast<unsigned long long>(swapchain));
    HANDLE process = OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
       | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);

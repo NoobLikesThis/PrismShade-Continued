@@ -139,3 +139,23 @@ Two changes fall out of it:
 - with no usable chain from the host it finds one itself
   (`worker: no section, scanning` → `scan: done scanned=… chain=… area=…`), taking
   the **largest** chain whose Present slot is live dxgi code.
+
+## 17:28 — the scan that faulted inside the overlay
+
+That run logged a fault per candidate, all in `dxgi.dll+0x1d11` / `+0x1d61`, and
+none of them killed anything only because the overlay's handler caught them. The
+module is also the overlay's own `dxgi`, so the memory scan ran in the wrong
+process: it hunted for swapchains in an address space whose contents it had no
+business reading.
+
+The handoff is a file now, and the producer is gated:
+
+- the host writes `%TEMP%\prismshade-attach-<pid>.txt` with the chain pointer in
+  hex; neither a remote call (which came back `STATUS_DLL_NOT_FOUND`) nor a named
+  section (invisible to the client) survives here, and a temp file does;
+- the module polls that file for its own pid, validates the chain's area and refuses
+  anything under 720p;
+- the worker returns immediately unless `RobloxPlayerBeta.dll` or
+  `RobloxPlayerBeta.exe` is loaded, so the overlay's copy of the module does
+  nothing at all;
+- the memory scan is deleted.

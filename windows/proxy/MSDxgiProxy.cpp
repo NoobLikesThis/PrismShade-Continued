@@ -273,107 +273,44 @@ void attach_request_name(wchar_t (&name)[96])
    swprintf_s(name, L"Local\\PrismShadeAttachRequest-%u", pid);
 }
 
-// The host's section is the first choice; this is the fallback that needs no
-// host at all.  The last attempt attached a 640x360 chain - Roblox keeps small
-// ones for thumbnails - and every depth view it bound scored as an exact shape
-// match at that size, which is why the map was a postage stamp.  The scan looks
-// for chains by their table (Present must be live dxgi code), reads each one's
-// desc and keeps the largest, so the scene chain wins over a thumbnail.
-struct Candidate {
-   IDXGISwapChain *chain = nullptr;
-   unsigned long long area = 0;
-};
-
-bool table_is_dxgi_code(void **table)
-{
-   if (table == nullptr || gRealDxgi == nullptr) return false;
-   MODULEINFO info{};
-   if (!GetModuleInformation(GetCurrentProcess(), gRealDxgi, &info, sizeof(info))) return false;
-   const auto base = reinterpret_cast<std::uintptr_t>(info.lpBaseOfDll);
-   const auto end = base + info.SizeOfImage;
-   const auto present = reinterpret_cast<std::uintptr_t>(table[8]);
-   return present >= base && present < end;
-}
-
-void consider_chain(void *object, Candidate &best)
-{
-   if (object == nullptr) return;
-   __try {
-      auto *chain = static_cast<IDXGISwapChain *>(object);
-      void **table = *reinterpret_cast<void ***>(chain);
-      if (!table_is_dxgi_code(table)) return;
-      DXGI_SWAP_CHAIN_DESC description{};
-      if (FAILED(chain->GetDesc(&description))) return;
-      const unsigned long long area = static_cast<unsigned long long>(description.BufferDesc.Width)
-         * description.BufferDesc.Height;
-      if (area > best.area) {
-         best.chain = chain;
-         best.area = area;
-      }
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-   }
-}
-
-Candidate scan_for_chain()
-{
-   Candidate best;
-   const std::uint64_t deadline = GetTickCount64() + 4000;
-   std::uintptr_t address = 0x10000;
-   SYSTEM_INFO system{};
-   GetSystemInfo(&system);
-   const auto limit = reinterpret_cast<std::uintptr_t>(system.lpMaximumApplicationAddress);
-   std::size_t scanned = 0;
-   while (address < limit && best.chain == nullptr && GetTickCount64() < deadline) {
-      MEMORY_BASIC_INFORMATION info{};
-      if (VirtualQuery(reinterpret_cast<void *>(address), &info, sizeof(info)) == 0) {
-         address += 0x10000;
-         continue;
-      }
-      const auto base = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-      const auto size = static_cast<std::uintptr_t>(info.RegionSize);
-      const DWORD protect = info.Protect & 0xFF;
-      const bool readable = info.State == MEM_COMMIT && (info.Protect & PAGE_GUARD) == 0
-         && (protect == PAGE_READWRITE || protect == PAGE_READONLY || protect == PAGE_WRITECOPY);
-      if (readable && size <= 256ull * 1024 * 1024) {
-         const std::size_t step = sizeof(void *);
-         for (std::uintptr_t at = base; at + step <= base + size; at += step) {
-            ++scanned;
-            consider_chain(*reinterpret_cast<void **>(at), best);
-            if (best.chain != nullptr) break;
-         }
-      }
-      address = base + size;
-   }
-   tracef("scan: done scanned=%llu chain=%p area=%llu",
-      static_cast<unsigned long long>(scanned), static_cast<void *>(best.chain), best.area);
-   return best;
-}
-
 DWORD WINAPI attach_worker(void *)
 {
+   // The host cannot hand an object straight to this module: a remote call into it
+   // came back STATUS_DLL_NOT_FOUND on the thread, and a named section is not
+   // visible across the integrity boundary the launcher's elevation creates.  A
+   // file in %TEMP% is visible to both, so the pointer travels through that.
+   // This module never scans memory for a chain: the scan read pointers it had no
+   // business touching and produced a fault per candidate in the run at 17:28.
+   // Only a game process gets the producer.  This module is also the overlay's own
+   // dxgi, and the 17:28 run showed it hunting for a chain inside the overlay,
+   // where every candidate it read faulted.
+   const bool inGame = GetModuleHandleW(L"RobloxPlayerBeta.dll") != nullptr
+      || GetModuleHandleW(L"RobloxPlayerBeta.exe") != nullptr;
+   if (!inGame) {
+      trace("worker: not a game process, producer stays off");
+      return 0;
+   }
    const std::uint64_t deadline = GetTickCount64() + 30000;
    while (GetTickCount64() < deadline) {
-      wchar_t name[96]{};
-      attach_request_name(name);
-      HANDLE section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
-      if (section != nullptr) {
-         trace("worker: request section found");
-         auto *request = static_cast<const AttachRequest *>(
-            MapViewOfFile(section, FILE_MAP_READ, 0, 0, sizeof(AttachRequest)));
-         if (request != nullptr) {
-            const std::uint64_t magic = request->magic;
-            const std::uint64_t swapchain = request->swapchain;
-            UnmapViewOfFile(request);
-            CloseHandle(section);
-            if (magic == kAttachMagic && swapchain != 0) {
-               tracef("worker: magic ok swapchain=0x%llx", static_cast<unsigned long long>(swapchain));
-               // A chain the host found can still be a thumbnail: the last run
-               // attached 640x360 and every depth view then matched that shape.
-               // Anything smaller than 720p is treated as the wrong chain.
+      wchar_t folder[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) == 0) return 0;
+      wchar_t path[MAX_PATH]{};
+      swprintf_s(path, L"%lsprismshade-attach-%lu.txt", folder,
+         static_cast<unsigned long>(GetCurrentProcessId()));
+      HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+         char text[64]{};
+         DWORD got = 0;
+         if (ReadFile(file, text, sizeof(text) - 1, &got, nullptr) && got > 0) {
+            text[got] = 0;
+            tracef("worker: handoff file says %s", text);
+            const unsigned long long value = _strtoui64(text, nullptr, 16);
+            if (value != 0) {
+               auto *chain = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(value));
                unsigned long long area = 0;
                __try {
                   DXGI_SWAP_CHAIN_DESC description{};
-                  auto *chain = reinterpret_cast<IDXGISwapChain *>(swapchain);
                   if (SUCCEEDED(chain->GetDesc(&description))) {
                      area = static_cast<unsigned long long>(description.BufferDesc.Width)
                         * description.BufferDesc.Height;
@@ -381,38 +318,24 @@ DWORD WINAPI attach_worker(void *)
                } __except (EXCEPTION_EXECUTE_HANDLER) {
                   area = 0;
                }
-               tracef("worker: handed chain area=%llu", area);
-               if (area < 1280ull * 720ull) {
-                  trace("worker: handed chain too small, scanning instead");
-                  break;
+               tracef("worker: handoff chain area=%llu", area);
+               // A thumbnail chain is what the 17:18 run attached; anything under
+               // 720p is refused rather than scored against.
+               if (area >= 1280ull * 720ull && attach_swapchain(chain)) {
+                  trace("worker: attached from handoff");
+                  CloseHandle(file);
+                  return 0;
                }
-               const bool attached = attach_swapchain(reinterpret_cast<IDXGISwapChain *>(swapchain));
-               tracef("worker: attach=%d", attached ? 1 : 0);
-               if (attached) return 0;
-            } else {
-               tracef("worker: magic=%llu swapchain=0x%llx not ready",
-                  static_cast<unsigned long long>(magic),
-                  static_cast<unsigned long long>(swapchain));
             }
-         } else {
-            CloseHandle(section);
          }
+         CloseHandle(file);
       }
-      Sleep(50);
+      Sleep(100);
    }
-   // No section within the window - the handoff is invisible to this process for
-   // whatever reason - so find the chain here instead.  Read-only, bounded to
-   // four seconds, and the largest chain wins.
-   trace("worker: no section, scanning");
-   const Candidate found = scan_for_chain();
-   if (found.chain != nullptr && attach_swapchain(found.chain)) {
-      tracef("worker: attached by scan chain=%p area=%llu", static_cast<void *>(found.chain),
-         found.area);
-      return 0;
-   }
-   trace("worker: scan found nothing attachable");
+   trace("worker: no handoff within 30s");
    return 0;
 }
+
 
 }   // namespace
 
