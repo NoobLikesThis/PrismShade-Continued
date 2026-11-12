@@ -1,3 +1,5 @@
+#include <string>
+#include <cstdarg>
 #include <cstdio>
 #include "MSDxgiProxy.h"
 
@@ -185,7 +187,14 @@ void consider_depth(ID3D11DepthStencilView *view)
    swapHeight = chainHeight != 0 ? chainHeight : description.Height;
    const int score = depth_score(description, swapWidth, swapHeight);
    if (score == 0) return;
+   static bool selectionTraced = false;
    if (score > gCandidateScore) {
+      if (!selectionTraced) {
+         selectionTraced = true;
+         tracef("select: %ux%u fmt=%u samples=%u score=%d", description.Width,
+            description.Height, static_cast<unsigned>(description.Format),
+            description.SampleDesc.Count, score);
+      }
       gCandidate = texture;
       gCandidateScore = score;
       gCandidateFrame = gFrame.load(std::memory_order_relaxed);
@@ -210,6 +219,34 @@ void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UI
 }
 
 bool attach_swapchain(IDXGISwapChain *swap);
+
+
+// The module has no console and the host cannot see its failures, so every step
+// that can refuse writes one line to %TEMP%\prismshade-proxy.txt.  A run that
+// publishes nothing has to say which step it stopped at.
+void trace(const char *line)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring path = std::wstring(folder) + L"prismshade-proxy.txt";
+   HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return;
+   DWORD written = 0;
+   WriteFile(file, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+   WriteFile(file, "\r\n", 2, &written, nullptr);
+   CloseHandle(file);
+}
+
+void tracef(const char *format, ...)
+{
+   char buffer[512]{};
+   va_list args;
+   va_start(args, format);
+   vsnprintf_s(buffer, sizeof(buffer), _TRUNCATE, format, args);
+   va_end(args);
+   trace(buffer);
+}
 
 // The swapchain arrives through a named section, written by the host before this
 // module is loaded.  A remote call into the export means jumping into a module
@@ -240,6 +277,7 @@ DWORD WINAPI attach_worker(void *)
       attach_request_name(name);
       HANDLE section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
       if (section != nullptr) {
+         trace("worker: request section found");
          auto *request = static_cast<const AttachRequest *>(
             MapViewOfFile(section, FILE_MAP_READ, 0, 0, sizeof(AttachRequest)));
          if (request != nullptr) {
@@ -248,7 +286,14 @@ DWORD WINAPI attach_worker(void *)
             UnmapViewOfFile(request);
             CloseHandle(section);
             if (magic == kAttachMagic && swapchain != 0) {
-               if (attach_swapchain(reinterpret_cast<IDXGISwapChain *>(swapchain))) return 0;
+               tracef("worker: magic ok swapchain=0x%llx", static_cast<unsigned long long>(swapchain));
+               const bool attached = attach_swapchain(reinterpret_cast<IDXGISwapChain *>(swapchain));
+               tracef("worker: attach=%d", attached ? 1 : 0);
+               if (attached) return 0;
+            } else {
+               tracef("worker: magic=%llu swapchain=0x%llx not ready",
+                  static_cast<unsigned long long>(magic),
+                  static_cast<unsigned long long>(swapchain));
             }
          } else {
             CloseHandle(section);
@@ -321,19 +366,31 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
 {
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
+   static bool presentTraced = false;
+   if (!presentTraced) {
+      presentTraced = true;
+      trace("present: hook entered");
+   }
    const std::uint64_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
    // One copy per present, on the thread that already owns the context, from the
    // surface the selector scored - not from whatever the sky pass happened to
    // bind.  A candidate that has gone unused for a second is dropped so a scene
    // change re-selects instead of publishing a surface nobody renders into.
+   static unsigned candidateMisses = 0;
+   if (!gCandidate && (candidateMisses++ % 120u) == 0u) {
+      tracef("present: no candidate yet misses=%u", candidateMisses);
+   }
    if (gDevice && gContext && gCandidate && frame != gSampleFrame) {
       if (frame - gCandidateFrame > 240) {
          gCandidate.Reset();
          gCandidateScore = 0;
       } else {
          gSampleFrame = frame;
-         prismshade::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(),
-            gCandidate.Get(), frame);
+         const bool captured = prismshade::windows::proxy_depth_capture(gDevice.Get(),
+            gContext.Get(), gCandidate.Get(), frame);
+         static unsigned captures = 0;
+         if (captures++ < 3) tracef("present: capture=%d frame=%llu score=%d",
+            captured ? 1 : 0, static_cast<unsigned long long>(frame), gCandidateScore);
       }
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
@@ -396,6 +453,7 @@ bool attach_swapchain(IDXGISwapChain *swap)
    }
 
    ComPtr<ID3D11Device> device;
+   if (SUCCEEDED(swap->GetDesc(nullptr))) trace("attach: chain readable");
    if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
          reinterpret_cast<void **>(device.GetAddressOf()))) || !device) {
       return true;
@@ -405,8 +463,12 @@ bool attach_swapchain(IDXGISwapChain *swap)
    if (!context) return true;
 
    void **table = copy_table(context.Get());
-   if (table == nullptr) return true;
+   if (table == nullptr) { trace("attach: table copy failed"); return true; }
    void **object = object_table(context.Get());
+   tracef("attach: slots setShader=0x%llx om33=0x%llx om34=0x%llx",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kSetShaderSlot])),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kOMSetSlot])),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kOMSetUAVSlot])));
    gOriginalSetShader = object[kSetShaderSlot];
    table[kSetShaderSlot] = reinterpret_cast<void *>(&hook_set_shader);
    gOriginalOMSet = object[kOMSetSlot];
