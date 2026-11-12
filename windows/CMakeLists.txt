@@ -164,9 +164,8 @@ if(WIN32)
    # initialiser runs before any of our code and the mapper needs our entry.
    add_library(PrismShadeProducer SHARED proxy/MSProxyDepth.cpp
       proxy/MSSkyCluster.cpp proxy/MSProducerEntry.cpp
-      ../third_party/minhook/src/hook.c ../third_party/minhook/src/buffer.c
-      ../third_party/minhook/src/trampoline.c ../third_party/minhook/src/hde/hde64.c)
-   target_include_directories(PrismShadeProducer PRIVATE ../third_party/minhook/include)
+      ../third_party/minhook/src/hde/hde64.c)
+   target_include_directories(PrismShadeProducer PRIVATE ../third_party/minhook/src/hde)
    if(MSVC)
       # Vendored length decoder: its warnings are not this project's.
       set_source_files_properties(../third_party/minhook/src/hook.c
@@ -178,7 +177,10 @@ if(WIN32)
    target_link_libraries(PrismShadeProducer PRIVATE d3d11 dxgi)
    if(MSVC)
       set_property(TARGET PrismShadeProducer PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded")
-      target_link_options(PrismShadeProducer PRIVATE "/MANIFEST:NO")
+      target_link_options(PrismShadeProducer PRIVATE "/MANIFEST:NO" "/ENTRY:ProducerStartup")
+      # /ENTRY drops the CRT's default libraries; the static runtime is
+      # still what this image is built against.
+      target_link_libraries(PrismShadeProducer PRIVATE libcmt libvcruntime libucrt)
    endif()
    prismshade_windows_warnings(PrismShadeProducer)
    prismshade_windows_harden(PrismShadeProducer)

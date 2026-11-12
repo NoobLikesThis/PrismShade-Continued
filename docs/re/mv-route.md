@@ -278,3 +278,37 @@ read from the view the client binds, published through the named section the hos
 already opens). What is not proven is that the client tolerates it. That is the
 open question and it needs the next run's `stage=` to move past 4 before anything
 can be called working.
+
+## 19:54–20:05 — the delivery route is finally stable; the hook is what the client refuses
+
+Five more measured runs, same method (host started elevated against a live client,
+150 s where the client lived that long):
+
+| run | trace | client |
+|---|---|---|
+| 19:41 | `entry`, `handoff`, `thread-started` — a thread whose start address is in a private mapping never ran | alive |
+| 19:47 | `entry … attach hook-present hook-om` then nothing: MinHook's enable suspends every thread, and the process died at that exact line | **gone** |
+| 19:54 | `entry … hook-present-failed` — RWX allocation refused | alive, 150 s |
+| 20:00 | `hook-length=10`, `hook-present`, `hook-trampoline-protect-failed=1655` | **gone** |
+
+What is now proven:
+
+- The mapper delivers: `delivered=1`, `entry-result result=0`, headers blanked,
+  and the client survives a full 150 s run with the producer resident.
+- The attach reaches `GetDesc` (1920), `GetDevice`, `GetImmediateContext` on the
+  live client — no client object is written and nothing dies at that stage.
+- The entry must return zero and must not create a worker thread; both were
+  measured, not assumed.
+
+What is still not working:
+
+- Installing an inline hook inside the client. `VirtualAlloc(RWX)` is refused,
+  and making a read-write page executable afterwards fails with 1655, so the
+  client is refusing the trampoline page itself rather than the patch.
+- MinHook's enable (which suspends every thread) ends the process, so the
+  hook-install path cannot use thread suspension either.
+
+The next experiment is therefore the only one left that writes no executable
+memory: hardware breakpoints (DR0–DR3, execute) on `ID3D11DeviceContext::`
+`OMSetRenderTargets` and `Present`, handled through a vectored exception handler
+that reads `r9` (the depth view) without touching a single page.
