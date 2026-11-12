@@ -2098,3 +2098,211 @@ reused block rather than at our freshly protected page. Next things to check, in
 The engine source is reproducible from this document plus the pattern
 (`mov rax,detour; jmp rax`, hde64 length walk, RW->RX page) — it was reverted to
 MinHook because --manual-self-test must stay at 0.
+
+# twenty-ninth pass - 2026-11-12 evening - the MV route, measured against a live client
+
+Read this section first if the question is "does depth work". It does not. What
+follows is exactly what does, what does not, and the numbers behind both.
+
+## The gate
+
+Depth inside the client for two minutes without the client dying. Nothing in this
+session passed it. Every claim below is a line from a log produced by a run
+against a live `RobloxPlayerBeta.exe`.
+
+## What the MV material contains, and what it does not
+
+`C:\Users\Kai\Downloads\mv source`:
+
+- `unpacked.bin` (41 MB) is the **external overlay only**. Counts inside it:
+  `Inject 0, ManualMap 0, LoadLibrary 0, CreateRemoteThread 0, Section 0`. There
+  is no injector in that image and no game-side module.
+- Its game side is a DLL it expects to be injected separately. The overlay's own
+  strings say so: `Not connected to Roblox (is MV injected?).`, `DLL in Roblox is
+  from a different MV build.`, `No DLL shared block for pid %lu after 5 s.`,
+  and the section names `MVFrameMap-`, `MVFrameReady-`, `MVFrameDone-`.
+- Its depth path is ReShade: 30 `ReShade` strings, `ReShade runtime constructor
+  hook installed …`, `[Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)`.
+  So MV's in-game DLL finds a ReShade runtime in the client and reads depth
+  through `reshade::api::effect_runtime`.
+- The IDA database for `eurotrucks2.exe` has nothing usable in it (two functions).
+- `out/re/mvsrc/attachfile.py` and `mapproxy.py` in this repo are scripts for the
+  routes that were removed. They are not part of the shipping path.
+
+Consequences already applied to the tree: manual-map delivery, mapper entry
+fallback, `PRISMSHADE_LOAD_PROXY` as a LoadLibrary flag, the stub map, the OM
+clone, `PRISMSHADE_BODY_STAGE`, `PRISMSHADE_PATCH_SWAPCHAIN` and
+`deploy_client_folder` are all gone or repurposed. **No file is ever written into
+the client's folder.** A replaced `dxgi.dll` there makes the client fail at
+`Failed to load library: d3d11.dll` and exit; that was seen live tonight and every
+copied file has been removed (`AppSettings.xml COPYRIGHT.txt ExtraContent
+PlatformContent RobloxCrashHandler.exe RobloxPlayerBeta.dll RobloxPlayerBeta.exe
+WebView2Loader.dll WebView2RuntimeInstaller content shaders ssl` is the whole
+stock folder).
+
+## The client
+
+- Runs from a portable folder: `C:\Users\Kai\Downloads\WEAO-LIVE-WindowsPlayer-version-4ea8e85481e34f46`.
+  Not `%LOCALAPPDATA%\Roblox\Versions`. Any deploy logic that assumed AppData
+  writes into a folder the client never reads.
+- `RobloxPlayerBeta.exe` (145 MB) carries Hyperion (`Hyperion` x8); the DLL is clean.
+- It validates its own folder and refuses replaced system DLLs.
+- The mapper's own note still holds: a private mapping with intact DOS/PE headers
+  gets the client to terminate itself with `0xc0000141`. The mapper blanks the
+  header page after the entry returns, and that blanking is what makes a resident
+  image survivable.
+
+## The delivery route that does work
+
+Single image, mapped, nothing else:
+
+```
+launcher (or host directly)
+  PRISMSHADE_LOAD_PROXY = <kit>\PrismShadeProducer.dll
+host: deliver_producer(pid)  ->  manual_map_find_swapchain  ->  manual_map_pid
+      writes %TEMP%\prismshade-attach-<pid>.txt with the swapchain pointer
+producer entry (ProducerStartup, /ENTRY, static CRT)
+      reads that file, attaches: GetDesc -> GetDevice -> GetImmediateContext
+      installs inline hooks in dxgi Present + context OMSetRenderTargets
+      publishes depth through Local\PrismShadeProxyDepth-<pid>
+host: reads that section, forwards the shared handle on the depth pipe
+```
+
+Measured, in order:
+
+| time | delivery | producer trace | client |
+|---|---|---|---|
+| 18:30 | no producer line: the call sat inside `map_stub`, which returns early | - | alive, `shared=0/1231` |
+| 18:41 | `read-failed path=…\PrismShadeProducer.dll` (image was in `Release\`) | - | alive, `shared=0/1891` |
+| 18:44 | `mapped size=204800`, `entry-result result=1 stage=0` | `attach: slots setShader=…` then stop | **dead** |
+| 18:48 | `mapped size=196608`, `entry-incomplete stage=4 control=lost` | - | **dead** |
+| 19:41 | `delivered=1`, header blanked | `entry handoff thread-started` then stop | alive 150 s |
+| 19:47 | `delivered=1` | `hook-present hook-om` then stop (MinHook enable suspends threads) | **dead** |
+| 19:54 | `delivered=1`, `entry-result result=0`, headers blanked | `hook-present-failed` (RWX alloc refused) | alive 150 s |
+| 20:00 | `delivered=1` | `hook-length=10 hook-present hook-trampoline-protect-failed=1655` | **dead** |
+
+Everything that makes the 19:54 and later runs survive came from the traces
+above, not from theory:
+
+1. **The entry must return 0.** The host logs `entry-failed result=%lu` for any
+   non-zero entry result and then tears the image down. A DLL whose
+   `AddressOfEntryPoint` is `_DllMainCRTStartup` returns 1. Fix: `/ENTRY:ProducerStartup`
+   returning `0`, with `libcmt libvcruntime libucrt` linked explicitly because
+   `/ENTRY` drops the CRT's default libs.
+2. **The entry must not create a worker thread.** Trace stopped at
+   `thread-started`: a thread whose start address lives in a private mapping never
+   got scheduled in this client. The attach now runs inside the entry.
+3. **The header page must be blanked, and the mapper only does that after the
+   entry returns**, which is why the attach has to be short.
+4. **The client survives with the producer resident.** `delivered=1`,
+   `entry-result result=0`, `headers blanked ok=1`, `alive=1` at 150 s.
+
+## Where it dies now, and exactly why
+
+Installing the hook. Three independent walls, each one traced:
+
+- `VirtualAlloc(…, PAGE_EXECUTE_READWRITE)` returns null inside the client
+  (`hook-alloc-failed`).
+- `VirtualAlloc(PAGE_READWRITE)` succeeds, the trampoline is written, then
+  `VirtualProtect(page, 4096, PAGE_EXECUTE_READ, …)` fails with **1655**
+  (`hook-trampoline-protect-failed=1655`).
+- MinHook's `MH_EnableHook` suspends every thread while patching, and the process
+  dies at that line (`hook-om` is the last trace).
+
+MinHook is no longer used for installing; the vendored `hde64` decoder is used
+only to size the displaced prologue. The current installer
+(`install_hook` in `windows/proxy/MSProducerEntry.cpp`) copies the displaced bytes
+into a trampoline and writes an 8-byte atomic jump at the target - tail first, head
+interlocked - so no thread is ever suspended. It gets as far as the trampoline page
+and is refused there.
+
+## Files that matter right now
+
+| path | what it is now |
+|---|---|
+| `windows/proxy/MSProducerEntry.cpp` | the producer. `/ENTRY:ProducerStartup`, static CRT, no CRT in front of the entry, attaches inside the entry, traces every step to `%TEMP%\prismshade-producer-<pid>.txt` |
+| `windows/proxy/MSProxyDepth.cpp/.h` | named section `Local\PrismShadeProxyDepth-<pid>`, `proxy_depth_capture`, odd/even sequence record |
+| `windows/external/MSExternalDepth.cpp` | `deliver_producer()` on the attach path, `load_proxy_module()`, handoff file, `EXTERNAL load producer=… delivered=…` |
+| `windows/loaders/MSManualMap.cpp` | mapper. `manual_map_find_swapchain`, `entry-result`, header blanking, `PRISMSHADE_KEEP_HEADERS` to disable blanking |
+| `launcher/src-tauri/src/depth.rs` | sets `PRISMSHADE_LOAD_PROXY` to `kit\PrismShadeProducer.dll`; no deploy into the client |
+| `windows/CMakeLists.txt` | `PrismShadeProducer` target: `/MANIFEST:NO`, `/ENTRY:ProducerStartup`, `MSVC_RUNTIME_LIBRARY=MultiThreaded`, `hde64.c`, minhook sources at `/W0` |
+| `docs/re/mv-route.md` | the same run table plus the MV string evidence |
+
+Artifacts: `windows/build-msvc/artifacts/PrismShadeProducer.dll` (must be copied
+from `windows/build-msvc/Release/` after a build - the target does not honour the
+artifacts output dir), `prismshade-injector.exe`, `overlay.exe`.
+## Build and run
+
+```bash
+cd /c/Users/Kai/Windows-prism-shade
+cmake --build windows/build-msvc --config Release
+cp -f windows/build-msvc/Release/PrismShadeProducer.dll windows/build-msvc/artifacts/
+cp -f windows/build-msvc/artifacts/prismshade-injector.exe out/launcher/target/release/
+cp -f windows/build-msvc/artifacts/PrismShadeProducer.dll out/launcher/target/release/
+
+# live measurement, elevated (the host manifest requires admin)
+D="/c/Users/Kai/Downloads/WEAO-LIVE-WindowsPlayer-version-4ea8e85481e34f46"
+cd "$D" && cmd //c start "" RobloxPlayerBeta.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File \
+  "C:\Users\Kai\Windows-prism-shade\run-live.ps1" -ClientPid <pid> -Seconds 150
+```
+
+Read, in this order: `%TEMP%\prismshade-producer-<pid>.txt`, then `live.log`
+(`EXTERNAL load producer=… delivered=…`, `MANUALMAP entry-result`,
+`EXTERNAL proxy section=`, `EXTERNAL frame=… shared=N`).
+
+`live.log`, `live.log.err` and `run-live.ps1` are working files in the repo root;
+`run-live.ps1` is the harness and should stay. Everything the host prints is
+ASCII: `\x0a` in a `printf` written through a Python heredoc collapses to a real
+newline and breaks the build - use `\x0a` literally or edit with the file tools.
+
+## Known dead ends - do not re-run these
+
+- Replacing `dxgi.dll` or anything else in the client folder: the client fails
+  with `Failed to load library: d3d11.dll` and exits.
+- Swapping a context's vptr: a heap-object write, and the client dies inside the
+  second (18:44 trace).
+- MinHook `MH_EnableHook` in this client: thread suspension kills it (19:47).
+- `VirtualAlloc` with `PAGE_EXECUTE_READWRITE`: refused (19:54).
+- A worker thread started from the mapped image: never scheduled (19:41).
+- `LoadLibraryW` from a remote thread: returned `module=0xc000071c` on every run
+  and no module ever appeared.
+- Deploying into `%LOCALAPPDATA%\Roblox\Versions`: this client does not run from
+  there.
+- A non-zero entry result: the host treats it as a failed start and unmaps.
+
+## Next steps, in order
+
+1. **Hardware breakpoints.** The only route that writes no executable memory and
+   allocates no executable page. Concretely:
+   - `AddVectoredExceptionHandler` first; the handler clears `Dr6` and sets
+     `EFlags.TF` so the instruction completes before re-arming.
+   - Per thread: `OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+     THREAD_SET_CONTEXT)`, `SuspendThread`, `GetThreadContext`,
+     `Dr0 = OMSetRenderTargets`, `Dr7 = 0x1` (L0, execute, len 1),
+     `SetThreadContext`, `ResumeThread`. Same for `Present` on `Dr1`, `Dr7 |= 0x4`.
+   - x64 `OMSetRenderTargets(this, NumViews, ppRTVs, pDSV)`:
+     `rcx = this`, `rdx = NumViews`, `r8 = ppRTVs`, `r9 = pDSV`. `pDSV` is the
+     depth view. `GetResource` + `QueryInterface(ID3D11Texture2D)` + the existing
+     shape gate (swap size, `D32_FLOAT`/`D24S8`, `SampleDesc.Count == 1`).
+   - Copy at the next `Present` trap with `proxy_depth_capture`, exactly as now.
+   - New threads need arming: enumerate on every `Present` when the thread id is
+     new, or breakpoint `CreateThread` as well.
+   - Cost: a hardware breakpoint is per-thread and lost on thread exit, so the
+     arming pass has to be cheap and idempotent.
+2. **Test the 1655 boundary.** If the refusal is on *new* executable pages only,
+   a trampoline inside the producer's own mapped image may be permitted: that
+   page is already executable, the mapper owns the view, and `VirtualProtect` on
+   it is not a fresh allocation. One run answers it, and if it works the existing
+   `install_hook` works unchanged with the trampoline taken from image slack.
+3. **Launcher exe is stale.** An elevated launcher holds
+   `out/launcher/target/release/prismshade-windows-launcher.exe` open, so
+   `cargo build` dies at the final copy with "failed to remove file". Terminate
+   that pid with elevation, rebuild with
+   `cargo build --release --features custom-protocol --target-dir ../../out/launcher/target`,
+   then run the GUI once and confirm it reaches
+   `EXTERNAL load producer=… delivered=1`.
+4. **Only after a 2-minute pass** (client alive the whole run, `shared=N` with
+   `N > 0`, `place != 0`) update `docs/re/mv-route.md` with the passing run and
+   say so here. Until that log exists the report is: delivery proven, depth not
+   published.
