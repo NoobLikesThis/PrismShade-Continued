@@ -116,6 +116,12 @@ constexpr std::size_t BridgeRelaySteps = 8;
 // Host acknowledgement: the even sequence it completed, so the runtime can log
 // that the entry is live rather than guess from a stage word.
 constexpr std::size_t BridgeRelayAckOffset = 0x4C0;
+// Second relay slot: the mid-frame entry (the context's OMSetRenderTargets) needs
+// its own record, steps and acknowledgement, because the Present record is
+// completed and acknowledged by the time the depth view exists.
+constexpr std::size_t BridgeRelay2Offset = 0x4C8;
+constexpr std::size_t BridgeRelay2StepsOffset = 0x508;
+constexpr std::size_t BridgeRelay2AckOffset = 0x548;
 
 
 // Frame records are stored under this mask, not in the clear: a scan of the

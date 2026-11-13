@@ -175,12 +175,13 @@ bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection
 // promote and the entry flip from outside the process - the same operations this
 // host already applies to the Present page, where the client never notices.
 static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t trampolineBase,
-   std::uint64_t *doneSequence)
+   std::uint64_t *doneSequence, std::size_t recordAt = BridgeRelayOffset,
+   std::size_t stepsAt = BridgeRelayStepsOffset, std::size_t ackAt = BridgeRelayAckOffset)
 {
    if (process == nullptr || bridge == 0 || doneSequence == nullptr) return false;
    BridgeRelayImage record{};
    const bool recordRead = read_remote(process,
-      reinterpret_cast<const void *>(bridge + BridgeRelayOffset), &record, sizeof(record));
+      reinterpret_cast<const void *>(bridge + recordAt), &record, sizeof(record));
    // A handoff that is never completed is invisible from the log otherwise: the
    // runtime has already parked its stage word and nothing else would print.
    // Three lines are enough to tell a stale record from a wrong address.
@@ -225,7 +226,7 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       return false;
    }
    BridgeRelayStep steps[BridgeRelaySteps]{};
-   if (!read_remote(process, reinterpret_cast<const void *>(bridge + BridgeRelayStepsOffset),
+   if (!read_remote(process, reinterpret_cast<const void *>(bridge + stepsAt),
           steps, record.steps * sizeof(BridgeRelayStep))) {
       log("MANUALMAP om relay: step read failed steps=%lu\n",
          static_cast<unsigned long>(record.steps));
@@ -319,8 +320,7 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       return false;
    }
    const std::uint64_t ack = record.sequence;
-   write_remote(process, reinterpret_cast<void *>(bridge + BridgeRelayAckOffset),
-      &ack, sizeof(ack));
+   write_remote(process, reinterpret_cast<void *>(bridge + ackAt), &ack, sizeof(ack));
    log("MANUALMAP om relay: trampoline bytes=%lu promoted entry-flip=1 detour=%llx tramp=%llx\n",
       static_cast<unsigned long>(imageBytes),
       static_cast<unsigned long long>(record.detour),
@@ -3963,6 +3963,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    if (payload != nullptr) {
       DWORD watched = 0xFFFFFFFF;
       std::uint64_t relayDone = 0;
+   std::uint64_t relay2Done = 0;
       for (int tick = 0; tick < 300; ++tick) {
          DWORD runtimeNow = 0;
          if (ReadProcessMemory(process,
@@ -3980,9 +3981,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          // The OM route publishes its trampoline image rather than copying it;
          // completing that handoff is this host's job, on the same thread that
          // is already sampling the stage word.
-         if (argument.bridgeBase != 0)
+         if (argument.bridgeBase != 0) {
             complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
                &relayDone);
+            // The mid-frame entry is published from inside the client only after
+            // the context exists, so it arrives after the Present record.
+            complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
+               &relay2Done, BridgeRelay2Offset, BridgeRelay2StepsOffset,
+               BridgeRelay2AckOffset);
+         }
          Sleep(10);
       }
    }

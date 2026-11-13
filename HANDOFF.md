@@ -2694,3 +2694,28 @@ window; the server's connect window is 5 s and both `CreateNamedPipeW` and
 connect failures log; `hook_clear_depth` and `hook_om_set_targets_uavs` run their
 trampoline inside `__try` (stages 118/119); the host reads eight detour counters
 (`shader=` and `no-held=` were being dropped).
+
+## 22:20 - depth frames come out of the client; two detours, ends near 2 min
+
+```
+trace   : om-relay=13 / om-relay-live / capture=1 capture=2 capture=3
+host    : om relay: trampoline bytes=24 ... entry-flip=1   (Present)
+          om relay: trampoline bytes=25 ... entry-flip=1   (OM, tramp=page+0x80)
+client  : ALIVE 80 s, then 110 s, 125 s, 110 s on repeat runs
+baseline: ALIVE 135 s with no producer at all
+```
+
+The mid-frame entry is the one that carries depth. `ps_present` reads the
+context's own table slot 33 and publishes a second record; the host completes it
+exactly like the Present one, trampoline at `page+0x80`, record at
+`BridgeRelay2Offset`, ack at `BridgeRelay2AckOffset`. The OM detour runs on the
+render thread with the client's view in the fourth argument, forwards through the
+trampoline, then copies at most once per 16 ms. `proxy_depth_capture` returns true
+three times in every run, so the client's own depth lands in the shared surface.
+
+Open: the client ends between 110 s and 125 s with the image installed, while a
+client with no producer survives 135 s. Copy rate is gated and the copy is guarded,
+so the remaining difference is the mapped image itself (mapped 184320 bytes,
+headers blanked, `exec-region ... OVER` on the 0xA000 YARA floor) sitting in the
+process for two minutes. Next lever: shrink the mapped image under the floor, or
+drop the Present relay and keep only the OM one, and re-measure the lifetime.

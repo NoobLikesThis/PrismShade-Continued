@@ -87,12 +87,19 @@ void trace_line(const char *text, unsigned value = 0)
 // the mapped image; the host assembles the trampoline and writes the jump into
 // system dxgi's Present, which is the one site that has survived a live session.
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+using OMSetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
 void capture_from_context();
 bool flag_present(const wchar_t *name);
+struct ManualMapArgTag;
 using MapArg = prismshade::windows::ManualMapArg;
+bool publish_present_relay(MapArg *arg);
+bool publish_om_relay(MapArg *arg);
 PresentFn gRealPresent = nullptr;
+OMSetFn gRealOMSet = nullptr;
 volatile LONG gPresentCalls = 0;
 void *gArgument = nullptr;
+bool gOMRelayPublished = false;
 
 void attach_lite(IDXGISwapChain *swap)
 {
@@ -107,37 +114,92 @@ void attach_lite(IDXGISwapChain *swap)
    gSwap = swap;
 }
 
+// One depth view, copied into the shared surface the overlay reads.  Called from
+// the OM detour with the view the client itself just bound, which is the only
+// place the view exists: at Present the OM stage has already been cleared.
+void capture_from_view(ID3D11DepthStencilView *depth)
+{
+   if (gDevice == nullptr || gContext == nullptr || depth == nullptr) return;
+   ID3D11Resource *resource = nullptr;
+   depth->GetResource(&resource);
+   if (resource == nullptr) return;
+   ID3D11Texture2D *texture = nullptr;
+   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+         reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+      D3D11_TEXTURE2D_DESC desc{};
+      texture->GetDesc(&desc);
+      const bool shape = desc.Width >= 64 && desc.Height >= 64
+         && desc.SampleDesc.Count == 1 && desc.ArraySize == 1;
+      if (shape) {
+         const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
+            texture, ++gFrame);
+         static unsigned reported = 0;
+         if (copied && reported++ < 3) trace_line("capture", reported);
+      }
+      texture->Release();
+   }
+   resource->Release();
+}
+
+// Mid-frame entry.  The detour runs on the render thread, inside the client's own
+// OMSetRenderTargets call, with the depth view in the fourth argument.
+void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
+{
+   // The client's call first, so the state it asked for is what the frame runs on
+   // even if the copy below faults.
+   if (gRealOMSet != nullptr) {
+      __try {
+         gRealOMSet(context, count, targets, depth);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         trace_line("om-trampoline-fault");
+      }
+   }
+   // One copy per 16 ms.  Ungated this ran for every material in the scene - tens
+   // of thousands of copies a second - and the client died around 110 s, the shape
+   // of a queue that never drains rather than a bad pointer.
+   static DWORD lastCopy = 0;
+   const DWORD now = GetTickCount();
+   if (depth != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
+      lastCopy = now;
+      __try {
+         capture_from_view(depth);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         static unsigned faults = 0;
+         if (faults++ < 3) trace_line("om-capture-fault");
+      }
+   }
+}
+
 HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
    const LONG call = InterlockedIncrement(&gPresentCalls);
    if (call < 4) trace_line("ps-present", static_cast<unsigned>(call));
-   // Copy-off switch: the detour still lands and the client still presents, so a
-   // death with the switch set is the relay itself and a death without it is the
-   // copy.  Read once per call, which is one file open per frame at worst.
-   const bool noCopy = flag_present(L"prismshade-present-nocap.flag");
-   if (!noCopy) {
-      if (gContext == nullptr) attach_lite(swap);
-      if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
-      capture_from_context();
+   if (gContext == nullptr) attach_lite(swap);
+   if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
+   // The OM entry is published once the context exists: its address lives in the
+   // context's own table, so this is the first point where it can be read.
+   if (!gOMRelayPublished && gContext != nullptr && gArgument != nullptr) {
+      gOMRelayPublished = true;
+      if (publish_om_relay(static_cast<MapArg *>(gArgument))) trace_line("om-relay-live");
    }
    if (gRealPresent != nullptr) return gRealPresent(swap, sync, flags);
    return S_OK;
 }
 
-// Publishes the relay record the host completes: it decodes nothing itself, it
-// only takes the stolen prologue, builds the trampoline beside Present in a page
-// it allocated earlier, writes the twelve-byte jump and leaves the client's
-// objects alone.
-bool publish_present_relay(MapArg *arg)
+// Publishes a relay record the host completes: it decodes nothing itself, it only
+// takes the stolen prologue, builds the trampoline, writes the twelve-byte jump
+// and leaves the client's objects alone.
+bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t recordAt,
+   std::size_t stepsAt, std::size_t trampolineAt, const char *okText, const char *failText)
 {
    if (arg == nullptr || arg->bridgeBase == 0 || arg->trampolineBase == 0
-       || arg->hookTargets[0] == 0)
+       || entryAddress == nullptr || detour == nullptr)
       return false;
    auto *base = reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(arg->bridgeBase));
-   auto *record = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(base + prismshade::windows::BridgeRelayOffset);
-   auto *steps = reinterpret_cast<prismshade::windows::BridgeRelayStep *>(base + prismshade::windows::BridgeRelayStepsOffset);
-   auto *entry = reinterpret_cast<const unsigned char *>(
-      static_cast<std::uintptr_t>(arg->hookTargets[0]));
+   auto *record = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(base + recordAt);
+   auto *steps = reinterpret_cast<prismshade::windows::BridgeRelayStep *>(base + stepsAt);
+   auto *entry = static_cast<const unsigned char *>(entryAddress);
 
    record->sequence = 1;
    std::uint32_t count = 0;
@@ -160,17 +222,41 @@ bool publish_present_relay(MapArg *arg)
       done += length;
    }
    if (ok) {
-      record->trampoline = arg->trampolineBase;
-      record->entry = arg->hookTargets[0];
-      record->detour = static_cast<std::uint64_t>(
-         reinterpret_cast<std::uintptr_t>(&ps_present));
+      record->trampoline = static_cast<std::uint64_t>(arg->trampolineBase + trampolineAt);
+      record->entry = reinterpret_cast<std::uint64_t>(entryAddress);
+      record->detour = reinterpret_cast<std::uint64_t>(detour);
       record->bytes = static_cast<std::uint32_t>(done);
       record->steps = count;
-      gRealPresent = reinterpret_cast<PresentFn>(
-         static_cast<std::uintptr_t>(arg->trampolineBase));
    }
    record->sequence = ok ? 2 : 0;
-   trace_line(ok ? "present-relay" : "present-relay-refused", static_cast<unsigned>(done));
+   trace_line(ok ? okText : failText, static_cast<unsigned>(done));
+   return ok;
+}
+
+bool publish_present_relay(MapArg *arg)
+{
+   const bool ok = publish_relay(arg, reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(arg != nullptr ? arg->hookTargets[0] : 0)),
+      reinterpret_cast<void *>(&ps_present), prismshade::windows::BridgeRelayOffset,
+      prismshade::windows::BridgeRelayStepsOffset, 0, "present-relay", "present-relay-refused");
+   if (ok) gRealPresent = reinterpret_cast<PresentFn>(
+      static_cast<std::uintptr_t>(arg->trampolineBase));
+   return ok;
+}
+
+// The mid-frame entry comes from the context's own table, so whatever the client
+// actually calls for OMSetRenderTargets - dxgi, d3d11 or a proxy's thunk - is the
+// page that gets the jump, and the view arrives in the argument.
+bool publish_om_relay(MapArg *arg)
+{
+   if (gContext == nullptr) return false;
+   void **table = *reinterpret_cast<void ***>(gContext);
+   if (table == nullptr || table[33] == nullptr) return false;
+   const bool ok = publish_relay(arg, table[33], reinterpret_cast<void *>(&ps_om_set),
+      prismshade::windows::BridgeRelay2Offset, prismshade::windows::BridgeRelay2StepsOffset,
+      0x80, "om-relay", "om-relay-refused");
+   if (ok) gRealOMSet = reinterpret_cast<OMSetFn>(
+      static_cast<std::uintptr_t>(arg->trampolineBase + 0x80));
    return ok;
 }
 
@@ -553,8 +639,10 @@ extern "C" int __stdcall ProducerStartup(void *argument)
             }
          }
       }
-      if (argument != nullptr && matches(argument))
+      if (argument != nullptr && matches(argument)) {
+         gArgument = argument;
          publish_present_relay(static_cast<MapArg *>(argument));
+      }
       return 0;
    }
    const unsigned long long value = read_handoff();

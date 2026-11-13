@@ -46,7 +46,7 @@ if ($NoProducer) {
    $env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
 }
 $env:PRISMSHADE_FEED_ONLY = '1'
-$hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-e.exe') `
+$hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-g.exe') `
    -ArgumentList @('external', "$($proc.Id)", '0') -RedirectStandardOutput $log `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id) client=$($proc.Id)"
