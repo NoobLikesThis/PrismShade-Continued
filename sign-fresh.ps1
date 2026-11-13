@@ -11,7 +11,7 @@ $pfx = 'C:\Users\Kai\Windows-prism-shade\build-signing.pfx'
 $pw = ConvertTo-SecureString -String 'prismshade' -Force -AsPlainText
 Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $pw | Out-Null
 Write-Output "cert=$($cert.Thumbprint)"
-foreach ($f in @('ps-host-b.exe','ps-host.exe','PrismShadeDepthStub.dll','windows\build-msvc\artifacts\prismshade-injector.exe')) {
+foreach ($f in @('ps-host-c.exe','ps-host-b.exe','ps-host.exe','PrismShadeDepthStub.dll','windows\build-msvc\artifacts\prismshade-injector.exe')) {
    $p = Join-Path 'C:\Users\Kai\Windows-prism-shade' $f
    if (Test-Path $p) { $r = Set-AuthenticodeSignature -FilePath $p -Certificate $cert -HashAlgorithm SHA256; Write-Output ("{0} {1}" -f $f, $r.Status) }
 }

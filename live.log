@@ -1,72 +1,61 @@
-EXTERNAL attach ok=1 pid=47492 detail=attached-limited
-EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-47492
-EXTERNAL reshade loaded=0 stage=wrong-module hmodule=0x0 err=577 path=C:\Users\Kai\Windows-prism-shade\client\dxgi.dll
-EXTERNAL offsets cache=hit build=024d48af-94c2000 table-rva=0x8267e40
-EXTERNAL stub armed=1 mapped=0
-EXTERNAL source=game detail=resolved
-EXTERNAL viewport=1920x1080
-EXTERNAL raster=1920x1080
-EXTERNAL loop entered untilExit=1
-EXTERNAL tick=0 alive=1
-MANUALMAP mapped private-base=00000239EEB60000 size=53248
-MANUALMAP pdata fn=0x7ffee93521e0 table=0x239eeb61040 count=71
-MANUALMAP bridge=00000239EEB80000 size=1048576
-MANUALMAP nt-stub delivered=1 address=0x239eeb71000
+EXTERNAL attach ok=1 pid=41040 detail=attached-limited
+MANUALMAP swapchain-scan progress bytes=268558336 regions=132 hits=0
+MANUALMAP swapchain-scan progress bytes=537518080 regions=142 hits=0
+MANUALMAP swapchain-scan progress bytes=805715968 regions=191 hits=0
+MANUALMAP swapchain-scan progress bytes=1074749440 regions=431 hits=2
+MANUALMAP swapchain-scan progress bytes=1342529536 regions=466 hits=2
+MANUALMAP swapchain-scan progress bytes=1610674176 regions=484 hits=2
+MANUALMAP swapchain-scan stats regions=1650 bytes=1878106112 readfail=0 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP present-discovered slot=0x7ffee3159530 offset=0x19530 swapchain=0x2a450663410 ref=140732709000496
+MANUALMAP mapped private-base=000002A453AB0000 size=180224
+MANUALMAP pdata fn=0x7ffee93521e0 table=0x2a453ad6000 count=397
+MANUALMAP bridge=000002A453AF0000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x2a453ae1000
 MANUALMAP present-signature 48 89 5c 24 10 48 89 74
 MANUALMAP present-derived 0x7ffee3159530 build-match=1
 MANUALMAP present-head 48 89 5c 24 10 48 89 74
 MANUALMAP dxgi-build remote-stamp=a2fd5912 remote-size=1290240 local-stamp=a2fd5912 local-size=1290240 present-rva=0x19530
 MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffee3159530 draw=0x7ffee0ad4540 drawidx=0x7ffee0ad45a0
-MANUALMAP offsets loaded=1 build-match=1 table-rva=0x8267e40 field=0x260
 MANUALMAP trampoline=0x7ffee30e0000 size=65536
 MANUALMAP present-page writable old=0x20
 MANUALMAP swapchain-targets present=0x7ffee3159530 draw=0x7ffee0ad4540 dxgi=0x7ffee3140000
 MANUALMAP swapchain-present-scan slots=0
-MANUALMAP swapchain-scan progress bytes=269037568 regions=130 hits=0
-MANUALMAP swapchain-scan progress bytes=537145344 regions=157 hits=0
-MANUALMAP swapchain-scan progress bytes=805380096 regions=292 hits=1
-MANUALMAP swapchain-scan progress bytes=1074540544 regions=298 hits=1
-MANUALMAP swapchain-scan progress bytes=1342627840 regions=494 hits=1
-MANUALMAP swapchain-scan progress bytes=1611378688 regions=530 hits=2
-MANUALMAP swapchain-scan progress bytes=1879318528 regions=1621 hits=2
-MANUALMAP swapchain-scan stats regions=1708 bytes=1909800960 readfail=0 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP swapchain-scan progress bytes=268558336 regions=132 hits=0
+MANUALMAP swapchain-scan progress bytes=537518080 regions=142 hits=0
+MANUALMAP swapchain-scan progress bytes=805715968 regions=191 hits=0
+MANUALMAP swapchain-scan progress bytes=1073889280 regions=435 hits=2
+MANUALMAP swapchain-scan progress bytes=1342717952 regions=470 hits=2
+MANUALMAP swapchain-scan progress bytes=1610862592 regions=488 hits=2
+MANUALMAP swapchain-scan progress bytes=1879252992 regions=1597 hits=2
+MANUALMAP swapchain-scan stats regions=1679 bytes=1895018496 readfail=0 dxgi=0x7ffee3140000 span=1290240
 MANUALMAP swapchain-scan hits=2 dxgi=0x7ffee3140000 span=1290240
-MANUALMAP swapchain-scan detail tables=170 slots=54 matched=2
-MANUALMAP swapchain-candidate[0]=0x239c3be0640 slot8=0x7ffee3159530 ref=140732709000496
-MANUALMAP swapchain-candidate[1]=0x239ee9a2290 slot8=0x7ffee3162d10 ref=140732708991424
-MANUALMAP swapchain-chosen index=0 object=0x239c3be0640 reshade=0
+MANUALMAP swapchain-scan detail tables=137 slots=50 matched=2
+MANUALMAP swapchain-candidate[0]=0x2a34d33a090 slot8=0x7ffee3162d10 ref=140732708991424
+MANUALMAP swapchain-candidate[1]=0x2a450663410 slot8=0x7ffee3159530 ref=140732709000496
+MANUALMAP swapchain-chosen index=1 object=0x2a450663410 reshade=0
 MANUALMAP chain-present-page writable old=0x80
 MANUALMAP factory-target address=0x7ffee318a5f0
-MANUALMAP exec-region bytes=24576 widest=24576 floor=40960 under
+MANUALMAP exec-region bytes=98304 widest=98304 floor=40960 OVER
 MANUALMAP tail-wait sleep=0x7ffee754fe40 room=131
 MANUALMAP stub-image entry=0 blob-at=16
-MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
-MANUALMAP entry-bytes 48 89 5c 24 08 48 89 74
-MANUALMAP entry-addr base=0x239eeb60000 entry=0x239eeb64ec0 rva=0x5f20
-MANUALMAP tpio-dispatched stub=0x239eec80000
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x17000
+MANUALMAP entry-bytes 33 c9 e9 09 00 00 00 cc
+MANUALMAP entry-addr base=0x2a453ab0000 entry=0x2a453ab2150 rva=0x2160
+MANUALMAP tpio-dispatched stub=0x2a453bf0000
 MANUALMAP stub-started
-MANUALMAP headers blank=1 base=00000239EEB60000
-MANUALMAP headers blanked base=00000239EEB60000 ok=1
-MANUALMAP watch t=0ms stage=112
-MANUALMAP om relay probe read=1 bridge=239eeb80000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
-MANUALMAP om relay probe read=1 bridge=239eeb80000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
-MANUALMAP om relay probe read=1 bridge=239eeb80000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
-MANUALMAP entry-result result=0 stage=112 peak=112
-MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0
-MANUALMAP table-swap object=0x239c3be0640 table=0x7ffee320d688 copy=0x239eeca0000 slot8=0x239eeb62a04
-MANUALMAP complete remote-base=00000239EEB60000
-EXTERNAL stub map-attempt pid=47492 mapped=1
-EXTERNAL stub mapped=1 attempts=1
-EXTERNAL proxy section=missing
-EXTERNAL shared-read sequence=0
-EXTERNAL depth=waiting source=game
-EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x239eea70890 expect=0x0
-EXTERNAL tick=1 alive=1
-EXTERNAL shared-read sequence=0
-EXTERNAL tick=2 alive=1
-EXTERNAL shared-read sequence=0
-EXTERNAL tick=3 alive=1
-EXTERNAL tick=4 alive=1
+MANUALMAP control-unreadable
+MANUALMAP entry-incomplete started=1 stage=4 control=lost
+MANUALMAP entry-runtime-stage last=0 peak=0
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=0 swapchain=0x2a450663410
+EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-41040
+EXTERNAL reshade loaded=0 stage=ntdll path=C:\Users\Kai\Windows-prism-shade\client\dxgi.dll
+EXTERNAL window not-ready after 20s
+EXTERNAL stub armed=0 mapped=0
+EXTERNAL source=test detail=module
+EXTERNAL viewport=1920x1080
+EXTERNAL raster=1920x1080
+EXTERNAL loop entered untilExit=1
+EXTERNAL tick=0 alive=0
 EXTERNAL depth coverage=0.0% near=0.00m far=0.00m
 EXTERNAL map 48x18
                                                 

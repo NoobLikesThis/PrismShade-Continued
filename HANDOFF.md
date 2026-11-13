@@ -2600,3 +2600,34 @@ What survives, measured repeatedly today:
 
 The only hook site that has ever survived is the one the *host* writes into
 system dxgi, and no capture path currently attached to it publishes depth.
+
+## 18:50 - present feeder built; argument plumbing still zeroes it
+
+New in the producer (`windows/proxy/MSProducerEntry.cpp`), gated by
+`%TEMP%\prismshade-present-feed.flag`:
+
+- `ps_present` - a Present-compatible detour that lives in the mapped image,
+  attaches device/context lazily and calls the host trampoline as the original.
+- `publish_present_relay` - decodes the real `dxgi!Present` prologue with hde64 and
+  publishes the same `BridgeRelayImage` the OM route uses, so the host builds the
+  trampoline and writes the twelve-byte jump. No client object, table or page is
+  touched by the image.
+- Feeder mode returns before the clone/flip, so a bad argument leaves the client
+  untouched instead of killing it.
+
+The mapper now also writes `%TEMP%\prismshade-maparg-<pid>.txt` with the payload
+address, because the dispatch stub does not put it in RCX for this entry.
+
+Measured:
+
+```
+producer trace: entry / present-arg-size (0) / present-expected-size=448
+%TEMP%\prismshade-maparg-41040.txt = 2a453ae0000   (written, address present)
+host: present-discovered slot=0x7ffee3159530 offset=0x19530 swapchain=0x2a450663410
+client: GONE
+```
+
+So the file arrives with a plausible payload address, but `structSize` at that
+address still reads zero when the image runs: either the argument is written to a
+different page than the one published, or the image runs before the mapper has
+written it. That is the one open item; everything else on the feeder is in place.

@@ -22,6 +22,9 @@
 #include <cwchar>
 
 #include "../proxy/MSProxyDepth.h"
+#include "../transport/MSDepthPacket.h"
+#include "../loaders/MSManualMap.h"
+#include "hde64.h"
 
 namespace {
 
@@ -75,6 +78,91 @@ void trace_line(const char *text, unsigned value = 0)
    DWORD wrote = 0;
    WriteFile(file, line, static_cast<DWORD>(n), &wrote, nullptr);
    CloseHandle(file);
+}
+
+
+// ── present feeder ───────────────────────────────────────────────────────────
+// MV's client half is a depth feeder: nothing of the game's is repointed, and the
+// only page written is the host's own trampoline.  The detour body lives here, in
+// the mapped image; the host assembles the trampoline and writes the jump into
+// system dxgi's Present, which is the one site that has survived a live session.
+using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+void capture_from_context();
+using MapArg = prismshade::windows::ManualMapArg;
+PresentFn gRealPresent = nullptr;
+volatile LONG gPresentCalls = 0;
+void *gArgument = nullptr;
+
+void attach_lite(IDXGISwapChain *swap)
+{
+   if (swap == nullptr) return;
+   DXGI_SWAP_CHAIN_DESC shape{};
+   if (FAILED(swap->GetDesc(&shape))) return;
+   gSwapWidth = shape.BufferDesc.Width;
+   gSwapHeight = shape.BufferDesc.Height;
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) return;
+   gDevice->GetImmediateContext(&gContext);
+   gSwap = swap;
+}
+
+HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags)
+{
+   InterlockedIncrement(&gPresentCalls);
+   if (gContext == nullptr) attach_lite(swap);
+   capture_from_context();
+   if (gRealPresent != nullptr) return gRealPresent(swap, sync, flags);
+   return S_OK;
+}
+
+// Publishes the relay record the host completes: it decodes nothing itself, it
+// only takes the stolen prologue, builds the trampoline beside Present in a page
+// it allocated earlier, writes the twelve-byte jump and leaves the client's
+// objects alone.
+bool publish_present_relay(MapArg *arg)
+{
+   if (arg == nullptr || arg->bridgeBase == 0 || arg->trampolineBase == 0
+       || arg->hookTargets[0] == 0)
+      return false;
+   auto *base = reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(arg->bridgeBase));
+   auto *record = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(base + prismshade::windows::BridgeRelayOffset);
+   auto *steps = reinterpret_cast<prismshade::windows::BridgeRelayStep *>(base + prismshade::windows::BridgeRelayStepsOffset);
+   auto *entry = reinterpret_cast<const unsigned char *>(
+      static_cast<std::uintptr_t>(arg->hookTargets[0]));
+
+   record->sequence = 1;
+   std::uint32_t count = 0;
+   std::size_t done = 0;
+   bool ok = true;
+   // Twelve bytes: the host writes `mov rax, detour ; jmp rax` and replays what it
+   // takes, so the target needs at least that much room in whole instructions.
+   while (done < 12) {
+      hde64s decoded{};
+      const unsigned length = hde64_disasm(entry + done, &decoded);
+      if (length == 0 || (decoded.flags & F_ERROR) != 0) { ok = false; break; }
+      if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) { ok = false; break; }
+      if (count >= prismshade::windows::BridgeRelaySteps || done + length > 30) { ok = false; break; }
+      steps[count].offset = static_cast<std::uint32_t>(done);
+      steps[count].length = static_cast<std::uint8_t>(length);
+      steps[count].immediateBytes = static_cast<std::uint8_t>((decoded.flags & 0x3C) >> 2);
+      steps[count].ripRelative = (decoded.modrm & 0xC7) == 0x05 ? 1 : 0;
+      steps[count].reserved = 0;
+      ++count;
+      done += length;
+   }
+   if (ok) {
+      record->trampoline = arg->trampolineBase;
+      record->entry = arg->hookTargets[0];
+      record->detour = static_cast<std::uint64_t>(
+         reinterpret_cast<std::uintptr_t>(&ps_present));
+      record->bytes = static_cast<std::uint32_t>(done);
+      record->steps = count;
+      gRealPresent = reinterpret_cast<PresentFn>(
+         static_cast<std::uintptr_t>(arg->trampolineBase));
+   }
+   record->sequence = ok ? 2 : 0;
+   trace_line(ok ? "present-relay" : "present-relay-refused", static_cast<unsigned>(done));
+   return ok;
 }
 
 // ── thunk ─────────────────────────────────────────────────────────────────────
@@ -393,9 +481,44 @@ unsigned long long read_handoff()
 
 // /ENTRY: no CRT in front of this, and it returns zero - the host treats any
 // other result as a failed start and unmaps the image.
-extern "C" int __stdcall ProducerStartup()
+extern "C" int __stdcall ProducerStartup(void *argument)
 {
    trace_line("entry");
+   gArgument = argument;
+   // Feeder mode: publish the Present relay and stop.  No clone, no flip, no
+   // write anywhere in the client - the host owns the trampoline and the jump.
+   if (flag_present(L"prismshade-present-feed.flag")) {
+      auto *arg = static_cast<MapArg *>(argument);
+      // Never fall through to the clone/flip in feeder mode: an argument this
+      // image cannot read must leave the client untouched, not kill it.
+      if (argument == nullptr) {
+         // The dispatch stub does not put the payload in RCX on this entry, so the
+         // address comes from the file the mapper writes for this pid.
+         wchar_t folder[MAX_PATH]{};
+         if (GetTempPathW(MAX_PATH, folder) != 0) {
+            wchar_t file[MAX_PATH]{};
+            _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-maparg-%lu.txt", folder,
+               static_cast<unsigned long>(GetCurrentProcessId()));
+            HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (in != INVALID_HANDLE_VALUE) {
+               char text[40]{};
+               DWORD read = 0;
+               if (ReadFile(in, text, sizeof(text) - 1, &read, nullptr) && read > 0) {
+                  text[read] = 0;
+                  argument = reinterpret_cast<void *>(
+                     static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16)));
+               }
+               CloseHandle(in);
+            }
+         }
+      }
+      trace_line("present-arg-size", argument != nullptr ? arg->structSize : 0U);
+      trace_line("present-expected-size", static_cast<unsigned>(sizeof(MapArg)));
+      if (argument != nullptr && arg->structSize == sizeof(MapArg))
+         publish_present_relay(arg);
+      return 0;
+   }
    const unsigned long long value = read_handoff();
    trace_line("handoff", static_cast<unsigned>(value & 0xFFFFFFFFu));
    if (value != 0 && !gAttached) {
@@ -408,5 +531,5 @@ extern "C" int __stdcall ProducerStartup()
 
 extern "C" __declspec(dllexport) unsigned long __stdcall DxCacheStartThread(void *)
 {
-   return static_cast<unsigned long>(ProducerStartup());
+   return static_cast<unsigned long>(ProducerStartup(nullptr));
 }

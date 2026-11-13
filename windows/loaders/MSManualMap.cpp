@@ -3442,6 +3442,27 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       log("MANUALMAP data-protect-failed error=%lu\n", GetLastError());
       return bail();
    }
+   // The entry this image exports takes no parameter on the dispatch path, so the
+   // argument address also goes to a file beside the handoff.  The runtime reads
+   // it the same way it reads the swapchain: by pid, before it touches anything.
+   {
+      wchar_t folder[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) != 0) {
+         wchar_t file[MAX_PATH]{};
+         _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-maparg-%lu.txt", folder,
+            static_cast<unsigned long>(targetPid));
+         HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+         if (out != INVALID_HANDLE_VALUE) {
+            char text[40]{};
+            const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx",
+               static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(payload)));
+            DWORD wrote = 0;
+            if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+            CloseHandle(out);
+         }
+      }
+   }
    if (!write_remote(process, payload, &argument, sizeof(argument))) {
       log("MANUALMAP payload-write-failed error=%lu\n", GetLastError());
       return bail();

@@ -7,7 +7,7 @@ $env:PRISMSHADE_PATCH_SWAPCHAIN = "1"
 $env:PRISMSHADE_SAMPLE_ON_PRESENT = "1"
 $log = 'C:\Users\Kai\Windows-prism-shade\live.log'
 if (Test-Path $log) { Remove-Item $log -Force }
-$p = Start-Process -FilePath 'C:\Users\Kai\Windows-prism-shade\ps-host-b.exe' `
+$p = Start-Process -FilePath 'C:\Users\Kai\Windows-prism-shade\ps-host-c.exe' `
    -ArgumentList @('external', "$ClientPid", '0') -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($p.Id) client=$ClientPid stage=$Stage"
 Start-Sleep -Seconds $Seconds
