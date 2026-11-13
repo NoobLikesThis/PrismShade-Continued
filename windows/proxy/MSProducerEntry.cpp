@@ -88,6 +88,7 @@ void trace_line(const char *text, unsigned value = 0)
 // system dxgi's Present, which is the one site that has survived a live session.
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 void capture_from_context();
+bool flag_present(const wchar_t *name);
 using MapArg = prismshade::windows::ManualMapArg;
 PresentFn gRealPresent = nullptr;
 volatile LONG gPresentCalls = 0;
@@ -108,9 +109,17 @@ void attach_lite(IDXGISwapChain *swap)
 
 HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
-   InterlockedIncrement(&gPresentCalls);
-   if (gContext == nullptr) attach_lite(swap);
-   capture_from_context();
+   const LONG call = InterlockedIncrement(&gPresentCalls);
+   if (call < 4) trace_line("ps-present", static_cast<unsigned>(call));
+   // Copy-off switch: the detour still lands and the client still presents, so a
+   // death with the switch set is the relay itself and a death without it is the
+   // copy.  Read once per call, which is one file open per frame at worst.
+   const bool noCopy = flag_present(L"prismshade-present-nocap.flag");
+   if (!noCopy) {
+      if (gContext == nullptr) attach_lite(swap);
+      if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
+      capture_from_context();
+   }
    if (gRealPresent != nullptr) return gRealPresent(swap, sync, flags);
    return S_OK;
 }
@@ -196,26 +205,38 @@ void capture_from_context()
    const std::uint64_t now = GetTickCount64();
    if (now - gLastCopy < 5) return;
 
-   auto omGet = reinterpret_cast<OMGetFn>(gClone != nullptr ? gClone[33] : nullptr);
-   if (omGet == nullptr) return;
+   // The call goes through the interface, not a hand-picked slot.  Slot 33 is
+   // OMSetRenderTargets - reading it as the getter handed a garbage view pointer
+   // to the setter, which is what ended every capture run at the first Present.
    ID3D11RenderTargetView *target = nullptr;
    ID3D11DepthStencilView *depth = nullptr;
-   omGet(gContext, 1, &target, &depth);
+   static unsigned omTraces = 0;
+   if (omTraces < 3) { ++omTraces; trace_line("ps-om"); }
+   gContext->OMGetRenderTargets(1, &target, &depth);
+   static unsigned gotTraces = 0;
+   if (gotTraces < 3) {
+      ++gotTraces;
+      trace_line("ps-got", (target != nullptr ? 1U : 0U) + (depth != nullptr ? 2U : 0U));
+   }
    if (target != nullptr) target->Release();
    if (depth == nullptr) return;
    ID3D11Resource *resource = nullptr;
    depth->GetResource(&resource);
    depth->Release();
    if (resource != nullptr) {
+      if (gotTraces <= 3) trace_line("ps-res");
       ID3D11Texture2D *texture = nullptr;
       if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
             reinterpret_cast<void **>(&texture))) && texture != nullptr) {
          D3D11_TEXTURE2D_DESC desc{};
          texture->GetDesc(&desc);
+         if (gotTraces <= 3) trace_line("ps-desc", desc.Width);
          const bool shape = desc.Width == gSwapWidth && desc.Height == gSwapHeight
             && desc.SampleDesc.Count == 1;
          if (shape) {
             gLastCopy = now;
+            static unsigned copyTraces = 0;
+            if (copyTraces < 3) { ++copyTraces; trace_line("ps-copy"); }
             const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
                texture, ++gFrame);
             static unsigned reported = 0;
@@ -491,9 +512,27 @@ extern "C" int __stdcall ProducerStartup(void *argument)
       auto *arg = static_cast<MapArg *>(argument);
       // Never fall through to the clone/flip in feeder mode: an argument this
       // image cannot read must leave the client untouched, not kill it.
-      if (argument == nullptr) {
-         // The dispatch stub does not put the payload in RCX on this entry, so the
-         // address comes from the file the mapper writes for this pid.
+      // The loader calls this entry too, with the module handle in the argument
+      // slot, so a readable pointer is not the same thing as our page: the size
+      // word and the image base have to both name this image before anything is
+      // published.  Anything else falls back to the address file.
+      // A mapped image is not registered with the loader, so GetModuleHandleW
+      // names the client's own module here and any image-base comparison is false
+      // by construction.  The size word plus a bridge page the mapper only writes
+      // for this image is what a real argument page has.
+      const auto matches = [](void *candidate) {
+         const auto *probe = static_cast<const MapArg *>(candidate);
+         if (candidate == nullptr) return false;
+         __try {
+            return probe->structSize == sizeof(MapArg) && probe->bridgeBase != 0
+               && probe->trampolineBase != 0;
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+         }
+      };
+      trace_line("present-arg-size", matches(argument) ? arg->structSize : 0U);
+      trace_line("present-expected-size", static_cast<unsigned>(sizeof(MapArg)));
+      if (!matches(argument)) {
          wchar_t folder[MAX_PATH]{};
          if (GetTempPathW(MAX_PATH, folder) != 0) {
             wchar_t file[MAX_PATH]{};
@@ -506,17 +545,16 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                DWORD read = 0;
                if (ReadFile(in, text, sizeof(text) - 1, &read, nullptr) && read > 0) {
                   text[read] = 0;
-                  argument = reinterpret_cast<void *>(
+                  void *fromFile = reinterpret_cast<void *>(
                      static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16)));
+                  if (matches(fromFile)) argument = fromFile;
                }
                CloseHandle(in);
             }
          }
       }
-      trace_line("present-arg-size", argument != nullptr ? arg->structSize : 0U);
-      trace_line("present-expected-size", static_cast<unsigned>(sizeof(MapArg)));
-      if (argument != nullptr && arg->structSize == sizeof(MapArg))
-         publish_present_relay(arg);
+      if (argument != nullptr && matches(argument))
+         publish_present_relay(static_cast<MapArg *>(argument));
       return 0;
    }
    const unsigned long long value = read_handoff();

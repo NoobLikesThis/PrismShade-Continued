@@ -20,3 +20,12 @@ DEBUG hook[1] local=00007FF860263540 owner=d3d11.dll remoteBase=00007FF860110000
 DEBUG hook[2] local=00007FF8602635A0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602635A0
 DEBUG hook[3] local=00007FF86025EBC0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF86025EBC0
 DEBUG hook[4] local=00007FF8602631B0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602631B0
+LOADER tamper=none
+LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+LOADER tamper=none
+LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+LOADER tamper=none
+LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
+LOADER ans=0x0 lasterror=577 ran=1 module=0

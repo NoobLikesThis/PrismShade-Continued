@@ -117,6 +117,8 @@ void ExternalDepthServer::run()
    std::vector<float> pixels;
    const std::wstring name = depth_pipe(target_);
 
+   unsigned createFailures = 0;
+   unsigned connectFailures = 0;
    while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
       HANDLE pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED
          | FILE_FLAG_FIRST_PIPE_INSTANCE,
@@ -124,14 +126,29 @@ void ExternalDepthServer::run()
          1, 65536, 0, 0, nullptr);
       if (pipe == INVALID_HANDLE_VALUE) {
          // Another server still owns the name, usually the previous instance
-         // tearing down; retry rather than treating it as fatal.
+         // tearing down; retry rather than treating it as fatal.  The error is
+         // kept: ERROR_ACCESS_DENIED and ERROR_PIPE_BUSY read identically from a
+         // silent retry, and that silence hid a name held by the previous run.
+         const DWORD failure = GetLastError();
+         if (createFailures++ < 3)
+            std::printf("EXTERNAL depth pipe create-failed error=%lu\n",
+               static_cast<unsigned long>(failure));
          WaitForSingleObject(stop_, 250);
          continue;
       }
-      if (!pipe_connect(pipe, stop_, 500)) {
+      createFailures = 0;
+      // The reader is the overlay, which is started after this server and can
+      // take seconds to reach its depth worker; 500 ms closed the window before
+      // the client ever knocked.  Five seconds covers a slow overlay start and the
+      // reconnect after a dropped frame, and the loop repeats if it still misses.
+      if (!pipe_connect(pipe, stop_, 5000)) {
+         if (connectFailures++ < 3)
+            std::printf("EXTERNAL depth pipe connect-timeout pid=%u\n",
+               static_cast<unsigned>(target_));
          CloseHandle(pipe);
          continue;
       }
+      connectFailures = 0;
       connected_ = true;
 
       bool failed = false;

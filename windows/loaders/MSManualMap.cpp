@@ -684,6 +684,13 @@ bool install_cave_thunk(HANDLE process, DWORD pid, DWORD64 detour, DWORD64 *thun
 // A flag file beside this executable, because the depth host is spawned by the
 // launcher and a launcher that builds its own environment never forwards a
 // variable the operator set in the shell.  A file cannot be dropped that way.
+static bool env_flag(const wchar_t *name)
+{
+   wchar_t text[8]{};
+   const DWORD got = GetEnvironmentVariableW(name, text, 8);
+   return got > 0 && text[0] != L'0' && text[0] != L'\0';
+}
+
 static bool flag_file_present(const wchar_t *name)
 {
    wchar_t path[MAX_PATH]{};
@@ -3090,6 +3097,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // the self-tests map into a host of ours where bringUp stays off.  Without it
    // the runtime falls back to an in-target allocation that fails, and start
    // returns 102 (atomic present hook: no trampoline).
+   // Feed mode: the detour publishes from inside, the host completes only the
+   // trampoline and the jump.  No swapchain scan, no pre-emptive protect, and the
+   // trampoline is an absolute-jump page so nothing has to sit near dxgi.
+   const bool feedOnly = env_flag(L"PRISMSHADE_FEED_ONLY");
    if (start && argument.hookTargets[0] != 0) {
       const DWORD64 present = argument.hookTargets[0];
       const DWORD64 anchor = present & ~static_cast<DWORD64>(0xFFFF);
@@ -3099,8 +3110,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // the one every live run has died writing a prologue into - see the note in
       // build_call_trampoline - so the absolute route asks for an ordinary
       // allocation with no address hint and takes whatever the target hands back.
-      const bool absoluteOnly = (argument.bodyStage == 23 || argument.bodyStage == 24)
-         && flag_file_present(L"prismshade-om-patch.flag");
+      const bool absoluteOnly = feedOnly
+         || ((argument.bodyStage == 23 || argument.bodyStage == 24)
+             && flag_file_present(L"prismshade-om-patch.flag"));
       if (absoluteOnly) {
          // Writable only.  The runtime fills this page and then promotes it to
          // execute-read itself, so a fresh RWX allocation never exists inside a
@@ -3139,12 +3151,16 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          static_cast<unsigned long long>(argument.trampolineBase),
          static_cast<unsigned long>(argument.trampolineSize));
       // The inline detour writes five bytes into a code page of the client's
-      // own image, and the page is flipped here rather than from inside.
-      make_code_writable(process, static_cast<DWORD64>(present), "present-page");
+      // own image, and the page is flipped here rather than from inside.  In feed
+      // mode the relay completion does its own protect around the twelve bytes it
+      // writes, so this pre-emptive flip is skipped: it is a second protection
+      // change on a watched code page for nothing.
+      if (!feedOnly)
+         make_code_writable(process, static_cast<DWORD64>(present), "present-page");
    }
    // External probe for the vtable-swap route.  Read-only; the client keeps
    // rendering and nothing of ours is mapped when this runs.
-   {
+   if (!feedOnly) {
       const std::uintptr_t dxgiBase = remote_module_base(targetPid, L"dxgi.dll");
       DWORD64 dxgiSpan = 0x1000000;
       std::uint8_t dosHeader[0x40]{};
@@ -3983,17 +3999,23 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // The detours keep their own counts: a patch that is installed but never called
    // and a detour that is called without a depth view need different fixes.
    if (argument.bridgeBase != 0) {
-      std::uint64_t counters[6]{};
+      // The stub publishes eight slots: three detour entries, views held, samples
+      // tried, samples accepted, shader entries and no-held-view shader sets.
+      // Reading six dropped exactly the two that separate "the shader hook never
+      // ran" from "it ran without a view to sample".
+      std::uint64_t counters[8]{};
       if (read_remote(process, reinterpret_cast<const void *>(
              static_cast<std::uintptr_t>(argument.bridgeBase) + 0x5A0),
              counters, sizeof(counters))) {
-         log("MANUALMAP detour-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu\n",
+         log("MANUALMAP detour-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu shader=%llu no-held=%llu\n",
             static_cast<unsigned long long>(counters[0]),
             static_cast<unsigned long long>(counters[1]),
             static_cast<unsigned long long>(counters[2]),
             static_cast<unsigned long long>(counters[3]),
             static_cast<unsigned long long>(counters[4]),
-            static_cast<unsigned long long>(counters[5]));
+            static_cast<unsigned long long>(counters[5]),
+            static_cast<unsigned long long>(counters[6]),
+            static_cast<unsigned long long>(counters[7]));
       }
    }
    // The stub parks its last memory-API refusal in the arg page's reserved word.

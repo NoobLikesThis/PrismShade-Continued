@@ -620,8 +620,22 @@ void STDMETHODCALLTYPE hook_clear_depth(ID3D11DeviceContext *context,
    const auto original = reinterpret_cast<ClearDepthStencilViewFn>(gOriginalClear);
    if (gStage != nullptr) *gStage = 108;   // 108: the clear detour is live
    relay_count(2);
-   if (original != nullptr) original(context, view, clearFlags, depthValue, stencil);
-   advance_relay();
+   // The trampoline is the client's own prologue replayed; a bad steal, a
+   // relative branch that no longer reaches, or a trampoline page that lost its
+   // protection faults on the first call.  Unguarded, that exception walks out of
+   // the render thread and ends the session, and the stage left at 108 reads the
+   // same as a healthy clear.  Guarded, a fault costs one line in the log and the
+   // detour is still entered on the next frame.
+   bool returned = false;
+   if (original != nullptr) {
+      __try {
+         original(context, view, clearFlags, depthValue, stencil);
+         returned = true;
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 118;   // 118: clear trampoline faulted
+      }
+   }
+   if (returned) advance_relay();
    if (view == nullptr || view == captured_view()) return;
    view->AddRef();
    ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
@@ -728,7 +742,15 @@ void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UI
 {
    relay_count(1);
    const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
-   if (original != nullptr) original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   // Same guard as the clear detour: this slot is the second relay entry the host
+   // patches, and an unhandled fault in its trampoline takes the client with it.
+   if (original != nullptr) {
+      __try {
+         original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 119;   // 119: OM-UAV trampoline faulted
+      }
+   }
    if (depth == nullptr || depth == captured_view()) return;
    depth->AddRef();
    ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(

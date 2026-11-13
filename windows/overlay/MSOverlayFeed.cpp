@@ -63,10 +63,30 @@ void OverlayFeed::receive_color()
 void OverlayFeed::receive_depth()
 {
    std::vector<float> pixels;
+   const std::wstring name = depth_pipe(process_);
+   unsigned openFailures = 0;
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
-      Handle pipe(CreateFileW(depth_pipe(process_).c_str(), GENERIC_READ, 0, nullptr,
+      Handle pipe(CreateFileW(name.c_str(), GENERIC_READ, 0, nullptr,
          OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-      if (!pipe) { depthError_ = GetLastError(); WaitForSingleObject(stopped_.get(), 100); continue; }
+      if (!pipe) {
+         depthError_ = GetLastError();
+         // The server holds the name for a 500 ms connect window and then the
+         // instance goes away, so every open in that gap returns ERROR_PIPE_BUSY.
+         // Sleeping on it without WaitNamedPipe walks past window after window;
+         // the call parks until an instance is listening, then the open lands.
+         if (depthError_ == ERROR_PIPE_BUSY) {
+            if (!WaitNamedPipeW(name.c_str(), 500)
+                && WaitForSingleObject(stopped_.get(), 10) == WAIT_OBJECT_0)
+               break;
+            continue;
+         }
+         if (openFailures++ < 3 && log_)
+            std::fprintf(log_, "depth pipe open failed error=%lu\n",
+               static_cast<unsigned long>(depthError_.load()));
+         WaitForSingleObject(stopped_.get(), 100);
+         continue;
+      }
+      openFailures = 0;
       depthError_ = ERROR_SUCCESS;
       std::uint64_t lastFrame = 0;
       while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {

@@ -2657,3 +2657,40 @@ Next: publish the payload address through a channel the image can reach before i
 starts - the bridge page the mapper already commits (`bridgeBase` is in the argument
 the image cannot read, so the address has to travel by name) - or have the host call
 the feeder export after the map completes rather than relying on the entry.
+
+## 21:40 - feeder installs and survives; depth view is not bound at Present
+
+```
+client  : ALIVE 75 s with the Present detour live and ps-present firing
+relay   : present-relay=12, host "om relay: trampoline bytes=24 promoted entry-flip=1"
+trace   : ps-present / ps-context=1 / ps-om / ps-got   (ps-got = 0: no target, no depth)
+client  : ALIVE 45 s with the copy switch off and the same detour in place
+```
+
+Two real faults found and fixed on the way:
+
+1. `capture_from_context` read vtable slot 33 as `OMGetRenderTargets`. Slot 33 is
+   `OMSetRenderTargets`; the "getter" call handed `&depth` (a stack slot) to the
+   setter as a view pointer, which is why every capture run ended at the first
+   Present with no further trace. The call now goes through the interface.
+2. The producer's argument check compared `imageBase` against
+   `GetModuleHandleW(nullptr)`. A manually mapped image is never registered, so
+   that comparison is false by construction. Size word plus a live bridge and
+   trampoline page is the check now, and the relay publishes.
+
+Host: `PRISMSHADE_FEED_ONLY=1` skips the swapchain probe and the pre-emptive
+`make_code_writable`, and takes the absolute-jump trampoline page. Fed runs now
+map, publish, complete and leave the client running.
+
+Still missing: at Present the client has already unbound its OM targets, so
+`OMGetRenderTargets` returns null for both views (`ps-got` = 0). The depth view
+only exists mid-frame. Next: a second relay entry on `OMSetRenderTargets`
+(d3d11 slot 33's function, patched with the same trampoline+jump, the argument
+carrying the view) so the copy happens where the view is actually bound.
+
+Also in this pass, from the friend's review: `receive_depth` now calls
+`WaitNamedPipeW` on `ERROR_PIPE_BUSY` instead of sleeping past the connect
+window; the server's connect window is 5 s and both `CreateNamedPipeW` and
+connect failures log; `hook_clear_depth` and `hook_om_set_targets_uavs` run their
+trampoline inside `__try` (stages 118/119); the host reads eight detour counters
+(`shader=` and `no-held=` were being dropped).
