@@ -710,6 +710,24 @@ static void perform_flip(DWORD pid, unsigned waitMilliseconds)
    std::printf("EXTERNAL flip file-missing pid=%u\x0a", pid);
 }
 
+// The producer signals a named event from inside the shader detour.  Waiting on it
+// answers the one question a trace file cannot when the session ends in the same
+// frame: did our code ever run through the patched table.
+static HANDLE create_hit_event(DWORD pid)
+{
+   wchar_t name[64]{};
+   swprintf_s(name, L"Local\\PrismShadeHit-%lu", static_cast<unsigned long>(pid));
+   return CreateEventW(nullptr, TRUE, FALSE, name);
+}
+
+static void report_hit_handle(HANDLE hit, const char *tag)
+{
+   if (hit == nullptr) { std::printf("EXTERNAL hit%s no-event\x0a", tag); return; }
+   const DWORD state = WaitForSingleObject(hit, 0);
+   std::printf("EXTERNAL hit%s=%u\x0a", tag, state == WAIT_OBJECT_0 ? 1U : 0U);
+   std::fflush(stdout);
+}
+
 bool deliver_producer(std::uint32_t target)
 {
    wchar_t *proxy = nullptr;
@@ -725,11 +743,22 @@ bool deliver_producer(std::uint32_t target)
       std::free(proxy);
       return false;
    }
+   HANDLE hit = create_hit_event(target);
    const bool delivered = load_proxy_module(target, proxy, object);
    std::printf("EXTERNAL load producer=%ls delivered=%u swapchain=0x%llx\x0a",
       proxy, delivered ? 1U : 0U, static_cast<unsigned long long>(object));
    std::fflush(stdout);
-   if (delivered) perform_flip(target, 2500);
+   if (delivered) {
+      // The hit is sampled first: the session can end inside the same frame the
+      // patched table is first used, and a wait that starts after a 2.5 s flip
+      // delay has no event left to open.
+      Sleep(1500);
+      report_hit_handle(hit, "");
+      perform_flip(target, 0);
+      Sleep(1500);
+      report_hit_handle(hit, "-later");
+      if (hit != nullptr) CloseHandle(hit);
+   }
    std::free(proxy);
    return delivered;
 }

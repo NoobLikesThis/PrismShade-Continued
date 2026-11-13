@@ -43,6 +43,7 @@ std::uint64_t gLastCopy = 0;
 unsigned gSwapWidth = 0;
 unsigned gSwapHeight = 0;
 bool gAttached = false;
+HANDLE gHit = nullptr;
 
 using PSSetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
    ID3D11ClassInstance *const *, UINT);
@@ -93,8 +94,7 @@ bool flag_present(const wchar_t *name)
 void STDMETHODCALLTYPE ps_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader,
    ID3D11ClassInstance *const *instances, UINT count)
 {
-   static unsigned entered = 0;
-   if (entered < 5) trace_line("thunk-entered", ++entered);
+   if (gHit != nullptr) SetEvent(gHit);
    // Forward-only mode separates "the clone is in use" from "the copy did
    // something the client hates".
    if (!flag_present(L"prismshade-thunk-forward.flag")) capture_from_context();
@@ -308,6 +308,12 @@ bool attach(IDXGISwapChain *swap)
    // enough that the client sees the image while its headers are still intact.
    gCave = reinterpret_cast<void *>(&ps_set_shader);
    trace_line("thunk");
+   // Named for the host: it waits on this instead of reading a trace file, so a
+   // hit is visible even if the session ends in the same frame.
+   wchar_t hitName[64]{};
+   _snwprintf_s(hitName, _TRUNCATE, L"Local\\PrismShadeHit-%lu",
+      static_cast<unsigned long>(GetCurrentProcessId()));
+   gHit = CreateEventW(nullptr, TRUE, FALSE, hitName);
    if (!clone_vtable()) return false;
    trace_line("clone");
    // Lazy flip: the object is repointed from a thread of our own, after the first
