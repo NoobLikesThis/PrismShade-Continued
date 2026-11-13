@@ -2631,3 +2631,29 @@ So the file arrives with a plausible payload address, but `structSize` at that
 address still reads zero when the image runs: either the argument is written to a
 different page than the one published, or the image runs before the mapper has
 written it. That is the one open item; everything else on the feeder is in place.
+
+## 19:05 - feeder publish never reached: entry-incomplete, control lost
+
+```
+producer trace: entry / present-arg-size (0) / present-expected-size=448 / entry
+maparg file   : 1b032060000
+host          : MANUALMAP nt-stub delivered=1 address=0x1b032061000
+                MANUALMAP entry-incomplete started=1 stage=4 control=lost
+                MANUALMAP entry-runtime-stage last=0 peak=0
+                EXTERNAL load producer=... delivered=0
+client        : GONE
+```
+
+So the published address is the payload page the mapper allocated (`payload`), the
+image reads `structSize` as zero there, and the entry now also fails to complete:
+`control=lost` means the mapper's control block was gone before the entry reported.
+The feeder path returns before the clone, so nothing was written into the client by
+this image - the loss is in the entry handshake, not in the feeder.
+
+Reverted the 200 ms spin that preceded this (it made the incomplete-entry failure
+worse without changing `structSize`).
+
+Next: publish the payload address through a channel the image can reach before it
+starts - the bridge page the mapper already commits (`bridgeBase` is in the argument
+the image cannot read, so the address has to travel by name) - or have the host call
+the feeder export after the map completes rather than relying on the entry.

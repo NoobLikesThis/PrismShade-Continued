@@ -1,5 +1,5 @@
 DEBUG ssn name=NtOpenProcess ssn=0x26
-DEBUG ssn name=NtOpenThread ssn=0x139
+DEBUG ssn name=NtOpenThread ssn=0x13a
 DEBUG ssn name=NtClose ssn=0xf
 DEBUG ssn name=NtCreateSection ssn=0x4a
 DEBUG ssn name=NtMapViewOfSection ssn=0x28
@@ -10,13 +10,13 @@ DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
 DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
 DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
 DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
-DEBUG ssn name=NtSuspendThread ssn=0x1cf
+DEBUG ssn name=NtSuspendThread ssn=0x1d0
 DEBUG ssn name=NtResumeThread ssn=0x52
 DEBUG ssn name=NtGetContextThread ssn=0xfb
-DEBUG ssn name=NtSetContextThread ssn=0x19a
+DEBUG ssn name=NtSetContextThread ssn=0x19b
 DEBUG ssn name=NtTerminateThread ssn=0x53
-DEBUG hook[0] local=00007FFEE3159530 owner=dxgi.dll remoteBase=00007FFEE3140000 addr=00007FFEE3159530
-DEBUG hook[1] local=00007FFEE0AD4540 owner=d3d11.dll remoteBase=00007FFEE0980000 addr=00007FFEE0AD4540
-DEBUG hook[2] local=00007FFEE0AD45A0 owner=d3d11.dll remoteBase=00007FFEE0980000 addr=00007FFEE0AD45A0
-DEBUG hook[3] local=00007FFEE0ACFBC0 owner=d3d11.dll remoteBase=00007FFEE0980000 addr=00007FFEE0ACFBC0
-DEBUG hook[4] local=00007FFEE0AD41B0 owner=d3d11.dll remoteBase=00007FFEE0980000 addr=00007FFEE0AD41B0
+DEBUG hook[0] local=00007FF863AA84C0 owner=dxgi.dll remoteBase=00007FF863AA0000 addr=00007FF863AA84C0
+DEBUG hook[1] local=00007FF860263540 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF860263540
+DEBUG hook[2] local=00007FF8602635A0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602635A0
+DEBUG hook[3] local=00007FF86025EBC0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF86025EBC0
+DEBUG hook[4] local=00007FF8602631B0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602631B0
