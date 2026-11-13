@@ -312,3 +312,90 @@ The next experiment is therefore the only one left that writes no executable
 memory: hardware breakpoints (DR0–DR3, execute) on `ID3D11DeviceContext::`
 `OMSetRenderTargets` and `Present`, handled through a vectored exception handler
 that reads `r9` (the depth view) without touching a single page.
+
+# MV's client side, read from the IDA database
+
+Source given: `C:\Users\Kai\Downloads\mv source` - `unpacked.bin` plus its `.id0/.id1/.id2/.nam`.
+No `.c`/`.h`; the "source" is the unpacked image and its IDA database. Everything
+below is from strings in that image, which is enough to settle the design.
+
+## It is a ReShade client, not a D3D hook of its own
+
+```
+ReShade.ini
+ReShade runtime hook: dxgi.dll is not loaded
+ReShade runtime hook: loaded dxgi.dll does not contain the ReShade marker
+ReShade runtime hook: constructor pattern not found
+ReShade runtime constructor hook installed: dxgi=%p constructor=%p trampoline=%p
+ReShade open_overlay hook installed: target=%p trampoline=%p
+draw_gui hook installed: target=%p trampoline=%p
+Post-effects hook: %s (real Present=%p)
+[Depth Candidate] %ux%u fmt=%u bind=0x%X samples=%u
+[Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)
+Texture2D<float> depthTex : register(t1);
+Texture2DMS<float> depthTex : register(t1);
+CXXXXXXXXXXXXXXXXMVX:depth-copy:dPreprocessorDefi...
+```
+
+- `dxgi.dll` is ReShade, loaded as an ordinary module by MV's loader. Their own error
+  text says so: "Windows loaded the system dxgi.dll instead of ReShade."
+- Their DLL finds the ReShade runtime by pattern-scanning that module's code
+  (constructor, `open_overlay`, `draw_gui`) and hooks *those pages* - inside
+  dxgi.dll, never inside Roblox's image or its D3D objects.
+- Depth is ReShade's: it enumerates depth buffers through ReShade's device
+  (`[Depth Candidate]` lines are scored by resolution/format/bind/samples, the same
+  rules ReShade uses), then runs its own pass string `MV:depth-copy` and samples
+  `depthTex : register(t1)` in a pixel shader.
+- Frames leave through `CreateFileMappingA`/`MapViewOfFile` on
+  `MVFrameMap-`, `MVFrameReady-`, `MVFrameDone-` - three named sections, a lockstep
+  handshake, "Frame transport timed out waiting for the overlay".
+- Menu work is ReShade's ImGui: they hook `open_overlay` and `draw_gui` so their
+  menu is the only one that opens and draws inside ReShade's frame.
+
+None of it writes to the game's swapchain, device, context, method tables or code.
+That is why a live client survives it, and why every variant of ours that touched
+those died: our route and theirs were never the same route.
+
+## What this maps to in this tree
+
+Already present, same shape:
+
+| MV | here |
+| --- | --- |
+| ReShade as `dxgi.dll`, loaded by their loader | `out/launcher-kit/client/dxgi.dll` (ReShade 6.8), loaded by `loader_inject` |
+| own add-on publishing depth | `PrismShade.addon` -> `windows/addon/MSAddonEntry.cpp` -> `proxy_depth_capture` |
+| depth pass sampling `DEPTH` | `windows/assets/reshade-shaders/Shaders/PrismDepthFeed.fx` |
+| sections + ready/done handshake | `Local\PrismShadeProxyDepth-<pid>`, `EXTERNAL proxy size=... handle=...` |
+| menu inside ReShade | our overlay draws its own window instead |
+
+So the reverse-engineering answer is: **the working version is ReShade as the
+client's dxgi.dll with an add-on that reads depth through ReShade's device.** The
+add-on, the shader, the kit and the transport all exist here already.
+
+## The one thing still missing: when ReShade arrives
+
+Measured tonight, `early-launch.ps1` (client created with `CREATE_SUSPENDED`,
+then `prismshade-injector.exe loader <pid> ...\client\dxgi.dll`, then resume):
+
+```
+suspended pid=36928
+LOAD stage=loader result=0 stage=ntdll
+loader exit=1
+resumed
+alive=True
+```
+
+`stage=ntdll` is `remote_module_base(pid, L"ntdll.dll") == 0`: a process suspended at
+creation has not built the module list our loader reads, so the loader cannot even
+find kernel32 to call `LoadLibraryA` from. The client survives; the load never ran.
+
+ReShade loaded into an already-running client cannot hook anything, because the
+client's DXGI imports were bound to `C:\Windows\System32\dxgi.dll` at load time.
+ReShade writes no `ReShade.log` in the kit folder for that reason - it never
+initialises, so the add-on is never called and no depth is published.
+
+The next step is early-bird: create suspended, queue an APC carrying
+`LoadLibraryA(path)` on the initial thread, resume. The APC runs inside the
+client's own loader initialisation, so ReShade is in the module list as `dxgi.dll`
+before the client resolves DXGI - which is the only state in which a proxy can
+work.
