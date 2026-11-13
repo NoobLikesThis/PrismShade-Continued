@@ -1,23 +1,26 @@
-EXTERNAL attach ok=1 pid=12588 detail=attached-limited
-MANUALMAP swapchain-scan progress bytes=268546048 regions=116 hits=0
-MANUALMAP swapchain-scan progress bytes=537669632 regions=300 hits=0
-MANUALMAP swapchain-scan progress bytes=806039552 regions=371 hits=0
-MANUALMAP swapchain-scan progress bytes=1074671616 regions=374 hits=0
-MANUALMAP swapchain-scan progress bytes=1342517248 regions=384 hits=0
-MANUALMAP swapchain-scan progress bytes=1610854400 regions=468 hits=1
-MANUALMAP swapchain-scan progress bytes=1879355392 regions=1759 hits=1
-MANUALMAP swapchain-scan stats regions=1940 bytes=1941004288 readfail=0 dxgi=0x7ff863aa0000 span=1323008
-MANUALMAP present-discovered slot=0x7ff863aa84c0 offset=0x84c0 swapchain=0x1596e8afc30 ref=140704801571144
-MANUALMAP mapped private-base=0000015814010000 size=184320
-MANUALMAP pdata fn=0x7ff869b30a90 table=0x15814037000 count=404
-MANUALMAP bridge=0000015817780000 size=1048576
-MANUALMAP nt-stub delivered=1 address=0x15814161000
+EXTERNAL attach ok=1 pid=49564 detail=attached-limited
+MANUALMAP swapchain-scan progress bytes=268644352 regions=206 hits=0
+MANUALMAP swapchain-scan progress bytes=537309184 regions=227 hits=0
+MANUALMAP swapchain-scan progress bytes=806137856 regions=229 hits=0
+MANUALMAP swapchain-scan progress bytes=1074573312 regions=229 hits=0
+MANUALMAP swapchain-scan progress bytes=1342943232 regions=230 hits=0
+MANUALMAP swapchain-scan progress bytes=1611288576 regions=337 hits=1
+MANUALMAP swapchain-scan progress bytes=1879457792 regions=394 hits=1
+MANUALMAP swapchain-scan progress bytes=2147631104 regions=557 hits=1
+MANUALMAP swapchain-scan progress bytes=2416844800 regions=623 hits=1
+MANUALMAP swapchain-scan progress bytes=2684993536 regions=642 hits=1
+MANUALMAP swapchain-scan stats regions=2308 bytes=2913468416 readfail=0 dxgi=0x7ff863aa0000 span=1323008
+MANUALMAP present-discovered slot=0x7ff863aa84c0 offset=0x84c0 swapchain=0x2205bef7c50 ref=140704801571144
+MANUALMAP mapped private-base=00000227101E0000 size=184320
+MANUALMAP pdata fn=0x7ff869b30a90 table=0x22710207000 count=404
+MANUALMAP bridge=0000022710220000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x22710211000
 MANUALMAP present-signature 48 89 5c 24 10 48 89 74
 MANUALMAP present-derived 0x7ff863aa84c0 build-match=1
 MANUALMAP present-head 48 89 5c 24 10 48 89 74
 MANUALMAP dxgi-build remote-stamp=a95b76fb remote-size=1323008 local-stamp=a95b76fb local-size=1323008 present-rva=0x84c0
 MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff863aa84c0 draw=0x7ff860263540 drawidx=0x7ff8602635a0
-MANUALMAP trampoline=0x15817880000 size=32768
+MANUALMAP trampoline=0x22710320000 size=32768
 MANUALMAP factory-target address=0x7ff863ab03e0
 MANUALMAP om entry=0x7ff860268950 seeded=1
 MANUALMAP exec-region bytes=98304 widest=98304 floor=40960 OVER
@@ -25,21 +28,26 @@ MANUALMAP tail-wait sleep=0x7ff869070e50 room=131
 MANUALMAP stub-image entry=0 blob-at=16
 MANUALMAP entry-page protect=0x20 state=0x1000 size=0x17000
 MANUALMAP entry-bytes 33 c9 e9 09 00 00 00 cc
-MANUALMAP entry-addr base=0x15814010000 entry=0x158140126e0 rva=0x26f0
-MANUALMAP tpio-dispatched stub=0x15817890000
+MANUALMAP entry-addr base=0x227101e0000 entry=0x227101e26e0 rva=0x26f0
+MANUALMAP tpio-dispatched stub=0x22710330000
 MANUALMAP stub-started
-MANUALMAP headers blank=1 base=0000015814010000
-MANUALMAP headers blanked base=0000015814010000 ok=1
+MANUALMAP headers blank=1 base=00000227101E0000
+MANUALMAP headers blanked base=00000227101E0000 ok=1
 MANUALMAP watch t=0ms stage=0
-MANUALMAP om relay probe read=1 bridge=15817780000 seq=2 bytes=13 steps=8 tramp=158178800c0 want=15817880000
-MANUALMAP om relay: trampoline bytes=25 promoted entry-flip=1 detour=15814012120 tramp=158178800c0
-MANUALMAP om relay probe read=1 bridge=15817780000 seq=2 bytes=13 steps=8 tramp=15817880080 want=15817880000
-MANUALMAP om relay: trampoline bytes=25 promoted entry-flip=1 detour=15814012010 tramp=15817880080
-MANUALMAP om relay probe read=1 bridge=15817780000 seq=2 bytes=13 steps=8 tramp=158178800c0 want=15817880000
+MANUALMAP om relay probe read=1 bridge=22710220000 seq=2 bytes=13 steps=8 tramp=227103200c0 want=22710320000
+MANUALMAP om relay: trampoline bytes=25 promoted entry-flip=1 detour=227101e2120 tramp=227103200c0
+MANUALMAP om relay probe read=1 bridge=22710220000 seq=2 bytes=13 steps=8 tramp=22710320080 want=22710320000
+MANUALMAP om relay: trampoline bytes=25 promoted entry-flip=1 detour=227101e2010 tramp=22710320080
+MANUALMAP om relay probe read=1 bridge=22710220000 seq=2 bytes=13 steps=8 tramp=227103200c0 want=22710320000
 MANUALMAP entry-result result=0 stage=0 peak=0
 MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 no-held=0
-MANUALMAP complete remote-base=0000015814010000
-EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x1596e8afc30
+MANUALMAP complete remote-base=00000227101E0000
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x2205bef7c50
 EXTERNAL hit=0
-EXTERNAL flip file-missing pid=12588
+EXTERNAL flip file-missing pid=49564
 EXTERNAL hit-later=0
+EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-49564
+EXTERNAL depth pipe connect-timeout pid=49564
+EXTERNAL depth pipe connect-timeout pid=49564
+EXTERNAL depth pipe connect-timeout pid=49564
+EXTERNAL reshade loaded=0 stage=wrong-module hmodule=0x0 err=577 path=C:\Users\Kai\Windows-prism-shade\client\dxgi.dll

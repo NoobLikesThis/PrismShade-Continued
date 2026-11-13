@@ -2778,3 +2778,23 @@ depth view is ever bound, so there is nothing for the detour to copy. Every prev
 Next: join a place before measuring depth. Then the same trace either shows
 `capture=1` or the slot-33 argument is still null and the entry to patch is
 ClearDepthStencilView (stage 108 in the stub) instead.
+
+## 23:55 - in a place: OM traffic but no depth, and the session ends
+
+```
+run      : attach to a client already in a place (23:10, pid 49564)
+install  : slot 33 only (Present untouched), relays completed on page+0x80
+traffic  : om-enter 1..3, heartbeats to 41 700, then the trace stops
+copy     : zero captures - slot 33 carried depth == nullptr in a place too
+crash    : client ended after ~41.7k OM calls; process lingers, as Olivia said
+```
+
+So in a live place the OM entry still has no depth view on it, and the session
+still ends. Change for the next attempt: install ClearDepthStencilView (d3d11 slot
+53) instead - that is the call this client hands a depth view to, and the stub's
+own counters agree (`clear` was the only detour that ever held a view). The clear
+record lives at `BridgeClearOffset` 0x200, steps 0x240, ack 0x2C0, trampoline page
++0xE0, entry seeded by the host from its own device's slot 53.
+
+Only that one page is patched by default now; the OM relay is behind
+`prismshade-om-relay.flag`. Fewer patched pages, longer sessions.

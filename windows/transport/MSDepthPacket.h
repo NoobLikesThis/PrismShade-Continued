@@ -122,6 +122,11 @@ constexpr std::size_t BridgeRelayAckOffset = 0x4C0;
 constexpr std::size_t BridgeRelay2Offset = 0x4C8;
 constexpr std::size_t BridgeRelay2StepsOffset = 0x508;
 constexpr std::size_t BridgeRelay2AckOffset = 0x548;
+// Third slot: ClearDepthStencilView, which is the call this client hands a depth
+// view to.  Record and steps live in the band below the first record.
+constexpr std::size_t BridgeClearOffset = 0x200;
+constexpr std::size_t BridgeClearStepsOffset = 0x240;
+constexpr std::size_t BridgeClearAckOffset = 0x2C0;
 
 
 // Frame records are stored under this mask, not in the clear: a scan of the

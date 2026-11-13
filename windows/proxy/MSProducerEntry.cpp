@@ -104,7 +104,7 @@ void STDMETHODCALLTYPE ps_om_set_uav(ID3D11DeviceContext *, UINT,
 void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *, UINT,
    ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
 bool publish_om_relay(MapArg *arg);
-bool publish_om_uav_relay(MapArg *arg);
+bool publish_clear_relay(MapArg *arg);
 PresentFn gRealPresent = nullptr;
 OMSetFn gRealOMSet = nullptr;
 volatile LONG gPresentCalls = 0;
@@ -298,19 +298,57 @@ bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t re
    return ok;
 }
 
-bool publish_om_uav_relay(MapArg *arg)
+// ClearDepthStencilView is the call this client actually hands a depth view to:
+// slot 33's depth argument is null in a live place and slot 34 is never called.
+// The view arrives as the second argument, before the clear, so it is the one the
+// frame is about to render into.
+using ClearFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11DepthStencilView *,
+   UINT, FLOAT, UINT8);
+ClearFn gRealClear = nullptr;
+
+void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *view,
+   UINT clearFlags, FLOAT depthValue, UINT8 stencil)
+{
+   {
+      static unsigned enters = 0;
+      ++enters;
+      if (enters < 4) trace_line("clear-enter", enters);
+      if (enters % 300 == 0) trace_line("clear-heartbeat", enters);
+   }
+   if (gRealClear != nullptr) {
+      __try {
+         gRealClear(context, view, clearFlags, depthValue, stencil);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         trace_line("clear-trampoline-fault");
+      }
+   }
+   if (flag_present(L"prismshade-present-nocap.flag")) return;
+   static DWORD lastCopy = 0;
+   const DWORD now = GetTickCount();
+   if (view != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
+      lastCopy = now;
+      __try {
+         capture_from_view(view);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         static unsigned faults = 0;
+         if (faults++ < 3) trace_line("clear-capture-fault");
+      }
+   }
+}
+
+bool publish_clear_relay(MapArg *arg)
 {
    auto *bridgeBase = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(arg->bridgeBase));
    auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
-      bridgeBase + prismshade::windows::BridgeRelayOffset);
+      bridgeBase + prismshade::windows::BridgeClearOffset);
    void *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(preset->entry));
-   if (entry == nullptr) { trace_line("om-uav-entry-missing"); return false; }
-   const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_om_set_uav),
-      prismshade::windows::BridgeRelayOffset, prismshade::windows::BridgeRelayStepsOffset,
-      0xC0, "om-uav-relay", "om-uav-relay-refused");
-   if (ok) gRealOMSetUAV = reinterpret_cast<OMUavFn>(
-      static_cast<std::uintptr_t>(arg->trampolineBase + 0xC0));
+   if (entry == nullptr) { trace_line("clear-entry-missing"); return false; }
+   const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_clear_depth),
+      prismshade::windows::BridgeClearOffset, prismshade::windows::BridgeClearStepsOffset,
+      0xE0, "clear-relay", "clear-relay-refused");
+   if (ok) gRealClear = reinterpret_cast<ClearFn>(
+      static_cast<std::uintptr_t>(arg->trampolineBase + 0xE0));
    return ok;
 }
 
@@ -732,10 +770,12 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          // Feed mode installs the mid-frame entry only.  Present is not touched:
          // a detour there ends the client within three frames even when it does
          // nothing but forward.
-         if (!flag_present(L"prismshade-no-om-relay.flag")) {
+         // One patch by default: the clear entry, which is where a depth view is
+         // actually handed over.  The OM entries stay available behind a flag, and
+         // the fewer code pages touched the longer the session lasts.
+         publish_clear_relay(static_cast<MapArg *>(argument));
+         if (flag_present(L"prismshade-om-relay.flag"))
             publish_om_relay(static_cast<MapArg *>(argument));
-            publish_om_uav_relay(static_cast<MapArg *>(argument));
-         }
       }
       return 0;
    }

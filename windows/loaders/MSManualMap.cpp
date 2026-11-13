@@ -3486,6 +3486,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    if (feedOnly && argument.bridgeBase != 0) {
       std::uint64_t omEntry = 0;
       std::uint64_t omUavEntry = 0;
+      std::uint64_t clearEntry = 0;
       HMODULE localD3d11 = LoadLibraryW(PS_OBF_WIDE("d3d11.dll").c_str());
       if (localD3d11 != nullptr) {
          using CreateDevice_t = HRESULT (WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE,
@@ -3505,12 +3506,16 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                ? reinterpret_cast<DWORD64>(table[33]) : 0;
             const DWORD64 slotUav = table != nullptr
                ? reinterpret_cast<DWORD64>(table[34]) : 0;
+            const DWORD64 slotClear = table != nullptr
+               ? reinterpret_cast<DWORD64>(table[53]) : 0;
             const DWORD64 localBase = reinterpret_cast<DWORD64>(localD3d11);
             const DWORD64 clientD3d11 = remote_module_base(targetPid, L"d3d11.dll");
             if (slot > localBase && clientD3d11 != 0)
                omEntry = clientD3d11 + (slot - localBase);
             if (slotUav > localBase && clientD3d11 != 0)
                omUavEntry = clientD3d11 + (slotUav - localBase);
+            if (slotClear > localBase && clientD3d11 != 0)
+               clearEntry = clientD3d11 + (slotClear - localBase);
             context->Release();
             device->Release();
          }
@@ -4017,6 +4022,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       DWORD watched = 0xFFFFFFFF;
       std::uint64_t relayDone = 0;
    std::uint64_t relay2Done = 0;
+   std::uint64_t clearDone = 0;
       for (int tick = 0; tick < 300; ++tick) {
          DWORD runtimeNow = 0;
          if (ReadProcessMemory(process,
@@ -4042,6 +4048,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
                &relay2Done, BridgeRelay2Offset, BridgeRelay2StepsOffset,
                BridgeRelay2AckOffset);
+            complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
+               &clearDone, BridgeClearOffset, BridgeClearStepsOffset,
+               BridgeClearAckOffset);
          }
          Sleep(10);
       }
