@@ -2562,3 +2562,41 @@ Drive the stub's entry to the OM install: the relay record is what the host is
 waiting for, and the stage word from the mapped runtime says which step it stopped
 at. `PRISMSHADE_BODY_STAGE=24` is delivered; the missing piece is inside the
 runtime's bring-up, not the mapper.
+
+## 18:10-18:20 - the stage word, and the two capture sites that both kill
+
+Stage word from the mapped stub (`watch`) explained the silence: `stage=6`, which
+is `patchSwapchain == 0 -> return` before anything of the client's is touched.
+The mapper defaults `argument.patchSwapchain = 0`; it is switched on with
+`PRISMSHADE_PATCH_SWAPCHAIN=1`.
+
+With it on, and `prismshade-om-patch.flag` beside the host (the mapper's
+`flag_file_present` reads beside the executable, *not* `%TEMP%`):
+
+```
+MANUALMAP om patch: entry will be patched, no Dr1
+MANUALMAP om relay probe ... seq=2 bytes=13 steps=8
+MANUALMAP om relay: trampoline bytes=25 promoted entry-flip=1 detour=0x263fa652760
+MANUALMAP entry-result result=0 stage=0 peak=130
+client: GONE
+```
+
+So the relay path completes and the entry flip lands - and that is the 34060
+shape exactly: the client dies with the OM entry patched.
+
+Clone route instead (no flag): `stage=112`, `vptr` published, and the client is
+gone as well. Present-sample stage 18 with the swapchain patch on: `stage=112`,
+`expect=0x0`, client gone.
+
+What survives, measured repeatedly today:
+
+| inside the client | result |
+| --- | --- |
+| image mapped, `patchSwapchain=0` (stage 6) | alive 2 min |
+| mapped ReShade + host-written dxgi Present/draw hooks | alive 30 s+ |
+| OM entry flip (host-promoted trampoline) | dead |
+| context clone route | dead |
+| Present sample with either route armed | dead |
+
+The only hook site that has ever survived is the one the *host* writes into
+system dxgi, and no capture path currently attached to it publishes depth.
