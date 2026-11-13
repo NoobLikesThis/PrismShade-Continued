@@ -5,6 +5,7 @@
 #include "MSMenu.h"
 #include "MSReShadeImGuiAbi.h"
 #include "../proxy/MSProxyDepth.h"
+#include "MSDepthVerify.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -135,6 +136,19 @@ void publish_real_depth(reshade::api::effect_runtime *runtime, reshade::api::res
    auto *native_commands = reinterpret_cast<ID3D11DeviceContext *>(queue->get_native());
    auto *native_surface = reinterpret_cast<ID3D11Texture2D *>(surface.handle);
    if (native_device == nullptr || native_commands == nullptr || native_surface == nullptr) return;
+
+   // Nothing is published until the surface passes the scene test: a cleared
+   // depth buffer is finite, well-formed and useless, and the host cannot tell
+   // it apart from a real one once it is in the shared section.
+   if (!prismshade::windows::verify_scene_depth(native_device, native_commands, native_surface)) {
+      static bool logged_empty = false;
+      if (!logged_empty) {
+         logged_empty = true;
+         reshade::log::message(reshade::log::level::info,
+            "PrismShade: depth surface chosen but no scene depth in it yet; not publishing.");
+      }
+      return;
+   }
 
    static unsigned long long frame = 0;
    if (prismshade::windows::proxy_depth_capture(native_device, native_commands, native_surface, ++frame)) {
