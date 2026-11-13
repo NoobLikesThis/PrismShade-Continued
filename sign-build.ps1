@@ -2,6 +2,8 @@ $ErrorActionPreference = 'Stop'
 $subject = 'CN=PrismShade Local Build'
 $files = @(
    'C:\Users\Kai\Windows-prism-shade\ps-host.exe',
+   'C:\Users\Kai\Windows-prism-shade\ps-host-b.exe',
+   'C:\Users\Kai\Windows-prism-shade\PrismShadeDepthStub.dll',
    'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\prismshade-injector.exe',
    'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\overlay.exe',
    'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll',

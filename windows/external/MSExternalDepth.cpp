@@ -833,12 +833,15 @@ bool map_stub(std::uint32_t target)
 
    // One image, mapped, nothing else.  ReShade cannot be a proxy here: the
    // client validates its own folder and refuses a replaced dxgi.dll outright.
-   // The producer therefore travels the only route that has ever put a module
-   // inside this process - the mapper - and it hooks the client's own D3D
-   // objects in its own copy of their tables, writing no client code.
-   (void)beside;
-   (void)target;
-   return false;
+   // The stub therefore travels the only route that has ever put a module inside
+   // this process - the mapper - and it samples the client's own OM calls in its
+   // own copy of the tables.  The tail was cut when the ReShade route landed; it
+   // is restored because the stub is the only producer that ever published real
+   // depth here (session 34060: om33=12798 samples=109 ok=109 sent=3481).
+   const bool mapped = manual_map_pid(target, beside, true, 0, true);
+   std::printf("EXTERNAL stub map-attempt pid=%u mapped=%u\x0a", target, mapped ? 1U : 0U);
+   std::fflush(stdout);
+   return mapped;
 }
 
 
@@ -1038,13 +1041,22 @@ int external_command(int count, wchar_t **arguments)
    const bool allowClientPatch = !clientDir.empty()
       && std::filesystem::exists(clientDir / "prismshade-client-patch.flag");
    (void)allowClientPatch;
-   const bool stubArmed = false;
+   // Armed by environment, not compiled off: the OM-sample route is the one that
+   // reads the client's depth without writing a single client page, and a
+   // measurement needs it switchable per run rather than per build.
+   const bool stubArmed = [] {
+      wchar_t text[8]{};
+      const DWORD got = GetEnvironmentVariableW(L"PRISMSHADE_ARM_STUB", text, 8);
+      return got > 0 && text[0] == L'1';
+   }();
    bool stubMapped = false;
    // The retry loop below existed to catch an image mapped before the client's
    // swapchain appeared.  A claimed client is mapped at most once, so a retry is
    // a no-op at best and a second image at worst - and a second image is what
    // pid 34748 died of at 21:35.
-   unsigned stubAttempts = stubArmed ? kStubMapAttempts : 0U;
+   // Zero when armed: initialising to the limit meant the map block below,
+   // which only runs while attempts < limit, never ran at all.
+   unsigned stubAttempts = 0U;
    std::printf("EXTERNAL stub armed=%u mapped=%u\n", stubArmed ? 1U : 0U,
       stubMapped ? 1U : 0U);
    std::fflush(stdout);

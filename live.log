@@ -1,1 +1,109 @@
-EXTERNAL attach ok=1 pid=23224 detail=attached-limited
+EXTERNAL attach ok=1 pid=24848 detail=attached-limited
+EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-24848
+EXTERNAL reshade loaded=0 stage=wrong-module hmodule=0x0 err=577 path=C:\Users\Kai\Windows-prism-shade\client\dxgi.dll
+EXTERNAL offsets cache=hit build=024d48af-94c2000 table-rva=0x8267e40
+EXTERNAL stub armed=1 mapped=0
+EXTERNAL source=game detail=resolved
+EXTERNAL viewport=1920x1080
+EXTERNAL raster=1920x1080
+EXTERNAL loop entered untilExit=1
+EXTERNAL tick=0 alive=1
+MANUALMAP mapped private-base=0000023AFFBD0000 size=53248
+MANUALMAP pdata fn=0x7ffee93521e0 table=0x23affbd1040 count=71
+MANUALMAP route early-write inline=0
+MANUALMAP bridge=0000023AFFBF0000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x23affbe1000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+MANUALMAP present-derived 0x7ffee3159530 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=a2fd5912 remote-size=1290240 local-stamp=a2fd5912 local-size=1290240 present-rva=0x19530
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffee3159530 draw=0x7ffee0ad4540 drawidx=0x7ffee0ad45a0
+MANUALMAP offsets loaded=1 build-match=1 table-rva=0x8267e40 field=0x260
+MANUALMAP trampoline=0x7ffee30e0000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ffee3159530 draw=0x7ffee0ad4540 dxgi=0x7ffee3140000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan progress bytes=268738560 regions=318 hits=1
+MANUALMAP swapchain-scan progress bytes=537657344 regions=341 hits=1
+MANUALMAP swapchain-scan progress bytes=805367808 regions=423 hits=1
+MANUALMAP swapchain-scan progress bytes=1074606080 regions=453 hits=2
+MANUALMAP swapchain-scan progress bytes=1342189568 regions=463 hits=2
+MANUALMAP swapchain-scan progress bytes=1611411456 regions=505 hits=2
+MANUALMAP swapchain-scan progress bytes=1879097344 regions=1583 hits=2
+MANUALMAP swapchain-scan stats regions=1759 bytes=1936453632 readfail=0 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP swapchain-scan hits=2 dxgi=0x7ffee3140000 span=1290240
+MANUALMAP swapchain-scan detail tables=161 slots=54 matched=2
+MANUALMAP swapchain-candidate[0]=0x23981565df0 slot8=0x7ffee3159530 ref=140732709000496
+MANUALMAP swapchain-candidate[1]=0x239bc29b570 slot8=0x7ffee3162d10 ref=140732708991424
+MANUALMAP swapchain-chosen index=0 object=0x23981565df0 reshade=0
+MANUALMAP chain-present-page writable old=0x80
+MANUALMAP factory-target address=0x7ffee318a5f0
+MANUALMAP exec-region bytes=24576 widest=24576 floor=40960 under
+MANUALMAP tail-wait sleep=0x7ffee754fe40 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x3000
+MANUALMAP entry-bytes 48 89 5c 24 08 48 89 74
+MANUALMAP entry-addr base=0x23affbd0000 entry=0x23affbd4ec0 rva=0x5f20
+MANUALMAP tpio-dispatched stub=0x23affcf0000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=0000023AFFBD0000
+MANUALMAP headers blanked base=0000023AFFBD0000 ok=1
+MANUALMAP watch t=0ms stage=6
+MANUALMAP om relay probe read=1 bridge=23affbf0000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
+MANUALMAP om relay probe read=1 bridge=23affbf0000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
+MANUALMAP om relay probe read=1 bridge=23affbf0000 seq=0 bytes=0 steps=0 tramp=0 want=7ffee30e0000
+MANUALMAP entry-result result=0 stage=6 peak=6
+MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0
+MANUALMAP table-swap no-detour
+MANUALMAP complete remote-base=0000023AFFBD0000
+EXTERNAL stub map-attempt pid=24848 mapped=1
+EXTERNAL stub mapped=1 attempts=1
+EXTERNAL proxy section=missing
+EXTERNAL shared-read sequence=0
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL tick=1 alive=1
+EXTERNAL shared-read sequence=0
+EXTERNAL tick=2 alive=1
+EXTERNAL shared-read sequence=0
+EXTERNAL tick=3 alive=1
+EXTERNAL tick=4 alive=1
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0
+EXTERNAL proxy section=missing
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0 vptr=0x0 expect=0x0

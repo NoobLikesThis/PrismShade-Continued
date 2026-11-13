@@ -7,7 +7,7 @@ if ($LoadProducer) {
 }
 $log = 'C:\Users\Kai\Windows-prism-shade\live.log'
 if (Test-Path $log) { Remove-Item $log -Force }
-$p = Start-Process -FilePath 'C:\Users\Kai\Windows-prism-shade\ps-host.exe' `
+$p = Start-Process -FilePath 'C:\Users\Kai\Windows-prism-shade\ps-host-b.exe' `
    -ArgumentList @('external', "$ClientPid", '0') -RedirectStandardOutput $log -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($p.Id) client=$ClientPid"
 Start-Sleep -Seconds $Seconds

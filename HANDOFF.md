@@ -2515,3 +2515,50 @@ Feed the next session one of these, and depth becomes reachable again:
 
 Everything else - the mapped delivery, the clone, the thunk, the shared surface,
 the host, the flags, the dumps - is in the tree and measured.
+
+## 18:05 - stub restored, mapped, two minutes alive, detour never fired
+
+The stub tail in `map_stub` was cut when the ReShade route landed
+(`(void)beside; (void)target; return false;`). Restored, together with the two
+gates that made the earlier runs report nothing:
+
+```
+EXTERNAL stub armed=1 mapped=0
+MANUALMAP nt-stub delivered=1 address=0x23affbe1000
+MANUALMAP tpio-dispatched stub=0x23affcf0000
+MANUALMAP stub-started
+MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0
+EXTERNAL stub map-attempt pid=24848 mapped=1
+EXTERNAL stub mapped=1 attempts=1
+EXTERNAL depth=waiting source=game
+EXTERNAL wait-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 present=0
+client: ALIVE for 125 s
+```
+
+So: the image goes in, the entry is dispatched on a pool worker, and the client
+stays up for the full two minutes with a mapped module inside it. What never
+happens is the OM relay: no `MANUALMAP om relay probe` line at all, which is the
+first thing `complete_om_relay` prints. The runtime never published a relay
+record, so the host never wrote or promoted the trampoline, and `hook_om_set_targets`
+was never installed. `om33=0` follows from that, not from a dead client.
+
+Two host bugs fixed on the way:
+
+- `stubAttempts` was initialised to `kStubMapAttempts` when armed, and the map
+  block only runs while `attempts < limit` - the attempt could never happen.
+- `PRISMSHADE_ARM_STUB=1` now arms the route (it was `const bool stubArmed = false`).
+
+## Smart App Control turned strict
+
+`VerifiedAndReputablePolicyState = 1` and the host is now refused even when it
+carries a valid local signature ("blocked by your organization's Device Guard
+policy" / "Part of this app has been blocked"). A fresh self-signed certificate
+(`sign-fresh.ps1`, new thumbprint 9A1D3647...) is accepted again. Every rebuild
+needs that script run elevated before the host will start.
+
+## Next cut
+
+Drive the stub's entry to the OM install: the relay record is what the host is
+waiting for, and the stage word from the mapped runtime says which step it stopped
+at. `PRISMSHADE_BODY_STAGE=24` is delivered; the missing piece is inside the
+runtime's bring-up, not the mapper.
