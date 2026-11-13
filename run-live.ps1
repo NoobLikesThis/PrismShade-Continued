@@ -1,6 +1,10 @@
-param([int]$ClientPid, [int]$Seconds = 150)
+param([int]$ClientPid, [int]$Seconds = 150, [switch]$LoadProducer)
 $ErrorActionPreference = 'Stop'
-$env:PRISMSHADE_LOAD_PROXY = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll'
+if ($LoadProducer) {
+   $env:PRISMSHADE_LOAD_PROXY = 'C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll'
+} else {
+   Remove-Item Env:PRISMSHADE_LOAD_PROXY -ErrorAction SilentlyContinue
+}
 $log = 'C:\Users\Kai\Windows-prism-shade\live.log'
 if (Test-Path $log) { Remove-Item $log -Force }
 $p = Start-Process -FilePath 'C:\Users\Kai\Windows-prism-shade\ps-host.exe' `

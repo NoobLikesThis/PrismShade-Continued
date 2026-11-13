@@ -399,3 +399,45 @@ The next step is early-bird: create suspended, queue an APC carrying
 client's own loader initialisation, so ReShade is in the module list as `dxgi.dll`
 before the client resolves DXGI - which is the only state in which a proxy can
 work.
+
+## Correction, measured: it is boot-then-load, and the loader refuses at 577
+
+MV is started after the client is already up. Loaded that way, ReShade cannot be
+brought in with `LoadLibrary`:
+
+```
+EXTERNAL reshade loaded=0 stage=skipped overlay-process ...   (flag was in the wrong dir)
+LOADER tamper=none
+LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+client: alive
+```
+
+577 is the image-hash refusal: the client's process rejects an unsigned module at
+load. So no loader-based route can put ReShade in after boot, and the early-bird
+plan is dead - it was solving the wrong problem.
+
+A manual map is not refused. `prismshade-injector.exe manual 23224 client\dxgi.dll`:
+
+```
+MANUALMAP mapped private-base=000002090BFD0000 size=5881856
+MANUALMAP pdata fn=0x7ffee93521e0 table=0x2090c4ac000 count=14599
+MANUALMAP present-derived 0x7ffee3159530 build-match=1
+MANUALMAP dxgi-build remote-stamp=a2fd5912 remote-size=1290240 local-stamp=a2fd5912 present-rva=0x19530
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffee3159530 draw=0x7ffee0ad4540
+MANUALMAP swapchain-scan detail tables=143 slots=55 matched=2
+MANUALMAP swapchain-chosen index=1 object=0x20262c58620 reshade=0
+MANUALMAP entry-result result=1 stage=0 peak=0
+MANUALMAP entry-failed result=1
+client: alive, no WER event
+```
+
+ReShade's image went in, its DllMain entry ran, the system dxgi Present/draw hooks
+resolved against a matching build, and the client survived all of it. What did not
+happen is ReShade initialising: no `ReShade.log` anywhere. A manually mapped image
+has no file behind it for `GetModuleFileName`, so ReShade cannot resolve its own
+directory and bails before it hooks anything.
+
+That is the next cut: register the mapped image with its real path in the module
+list (the mapper already registers a name), or patch the path lookup, so ReShade's
+DllMain sees a module it can work from.
