@@ -441,3 +441,46 @@ directory and bails before it hooks anything.
 That is the next cut: register the mapped image with its real path in the module
 list (the mapper already registers a name), or patch the path lookup, so ReShade's
 DllMain sees a module it can work from.
+
+## The split, corrected: ReShade lives in the overlay
+
+MV boots ReShade inside **its own overlay process**, not inside Roblox. The client
+side only produces depth; the overlay's ReShade is handed that depth and its effects
+sample it. That reassigns every string that looked like an in-client ReShade hook:
+
+| MV string | where it actually runs |
+| --- | --- |
+| `ReShade runtime constructor hook installed` | overlay process, on the ReShade it hosts |
+| `ReShade open_overlay hook` / `draw_gui hook` | overlay process, its own menu |
+| `Post-effects hook: ... real Present=%p` | overlay process, its own swapchain |
+| `[Depth Candidate] ... [Depth] Selected` | whoever owns the device the depth came from |
+| `MVFrameMap- / -Ready- / -Done-` | transport between the two |
+
+That is why nothing in the client ever needed a ReShade module name: the client
+half is a **depth feeder**, and the 577 refusal we measured (`LoadLibrary` of a
+dxgi.dll into the booted client) is not a problem MV has to solve at all.
+
+### What this tree already has on the overlay side
+
+- `overlay.exe` hosts ReShade (`ReShade.ini`, `PrismShade.addon` in the kit).
+- `PrismShade.addon` -> `bind_overlay_depth` already prefers a real depth binding
+  and falls back to `PrismShadeOverlayDepthView` exported by
+  `windows/overlay/MSOverlayRender.cpp` - i.e. "overlay owns the depth, ReShade
+  samples it" is already the implemented shape.
+- `MSDepthVerify.h` gates publication on the surface actually holding scene depth.
+
+### What is missing
+
+Only the feeder: something inside the client that hands the real depth surface to
+the overlay. Every capture site tried so far writes into the client's own objects
+(context clone, OM entry flip, swapchain table) and the client terminates on each
+one. The single site that has survived a live session is the *host-written code
+patch in system dxgi's Present* (`make_code_writable(present, "present-page")`,
+already in the mapper, client lived through it in the ReShade map run).
+
+So the feeder to build is: host installs a Present detour whose detour body lives
+in our mapped image (no client table, no client code, no object page touched), the
+body does read-only `OMGetRenderTargets` + one `CopyResource` into a
+`D3D11_RESOURCE_MISC_SHARED` surface, publishes the handle through
+`Local\PrismShadeProxyDepth-<pid>`, and the overlay hands it to its ReShade as the
+`DEPTH` binding.
