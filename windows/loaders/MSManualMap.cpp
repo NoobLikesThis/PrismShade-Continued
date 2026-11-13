@@ -3479,6 +3479,59 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          }
       }
    }
+   // Feed mode: the mid-frame entry is d3d11's OMSetRenderTargets.  The host's own
+   // device supplies the vtable slot, the module build supplies the rest, and the
+   // record is seeded here so the image only has to decode the prologue - a device
+   // created inside the client deadlocks its entry.
+   if (feedOnly && argument.bridgeBase != 0) {
+      std::uint64_t omEntry = 0;
+      std::uint64_t omUavEntry = 0;
+      HMODULE localD3d11 = LoadLibraryW(PS_OBF_WIDE("d3d11.dll").c_str());
+      if (localD3d11 != nullptr) {
+         using CreateDevice_t = HRESULT (WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE,
+            UINT, const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
+            D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+         const auto createDevice = reinterpret_cast<CreateDevice_t>(
+            GetProcAddress(localD3d11, PS_OBF("D3D11CreateDevice").c_str()));
+         ID3D11Device *device = nullptr;
+         ID3D11DeviceContext *context = nullptr;
+         D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+         if (createDevice != nullptr
+             && SUCCEEDED(createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                   nullptr, 0, D3D11_SDK_VERSION, &device, &level, &context))
+             && context != nullptr) {
+            void **table = *reinterpret_cast<void ***>(context);
+            const DWORD64 slot = table != nullptr
+               ? reinterpret_cast<DWORD64>(table[33]) : 0;
+            const DWORD64 slotUav = table != nullptr
+               ? reinterpret_cast<DWORD64>(table[34]) : 0;
+            const DWORD64 localBase = reinterpret_cast<DWORD64>(localD3d11);
+            const DWORD64 clientD3d11 = remote_module_base(targetPid, L"d3d11.dll");
+            if (slot > localBase && clientD3d11 != 0)
+               omEntry = clientD3d11 + (slot - localBase);
+            if (slotUav > localBase && clientD3d11 != 0)
+               omUavEntry = clientD3d11 + (slotUav - localBase);
+            context->Release();
+            device->Release();
+         }
+      }
+      BridgeRelayImage seeded{};
+      seeded.sequence = 1;
+      seeded.entry = omEntry;
+      if (omEntry != 0)
+         write_remote(process, reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(argument.bridgeBase) + BridgeRelay2Offset),
+            &seeded, sizeof(seeded));
+      BridgeRelayImage seededUav{};
+      seededUav.sequence = 1;
+      seededUav.entry = omUavEntry;
+      if (omUavEntry != 0)
+         write_remote(process, reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(argument.bridgeBase) + BridgeRelayOffset),
+            &seededUav, sizeof(seededUav));
+      log("MANUALMAP om entry=0x%llx seeded=%u\n",
+         static_cast<unsigned long long>(omEntry), omEntry != 0 ? 1U : 0U);
+   }
    if (!write_remote(process, payload, &argument, sizeof(argument))) {
       log("MANUALMAP payload-write-failed error=%lu\n", GetLastError());
       return bail();

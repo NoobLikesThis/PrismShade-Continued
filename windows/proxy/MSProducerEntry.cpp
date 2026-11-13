@@ -89,12 +89,22 @@ void trace_line(const char *text, unsigned value = 0)
 using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
 using OMSetFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
    ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+using OMUavFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
 void capture_from_context();
 bool flag_present(const wchar_t *name);
 struct ManualMapArgTag;
 using MapArg = prismshade::windows::ManualMapArg;
 bool publish_present_relay(MapArg *arg);
+bool publish_om_uav_relay(MapArg *arg);
+void STDMETHODCALLTYPE ps_om_set_uav(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
+void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
 bool publish_om_relay(MapArg *arg);
+bool publish_om_uav_relay(MapArg *arg);
 PresentFn gRealPresent = nullptr;
 OMSetFn gRealOMSet = nullptr;
 volatile LONG gPresentCalls = 0;
@@ -146,6 +156,14 @@ void capture_from_view(ID3D11DepthStencilView *depth)
 void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
    ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth)
 {
+   {
+      static unsigned enters = 0;
+      ++enters;
+      if (enters < 4) trace_line("om-enter", enters);
+      // Liveness for this install: the entry fires or the client is gone.  No
+      // Present patch, so this count is the only heartbeat available.
+      if (enters % 300 == 0) trace_line("om-heartbeat", enters);
+   }
    // The client's call first, so the state it asked for is what the frame runs on
    // even if the copy below faults.
    if (gRealOMSet != nullptr) {
@@ -199,6 +217,41 @@ HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags
    return S_OK;
 }
 
+// The UAV variant is the slot this client actually binds depth through in most
+// frames, so both entries are installed; whichever fires feeds the view.
+using OMUavCall = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+   ID3D11UnorderedAccessView *const *, const UINT *);
+OMUavCall gRealOMSetUAV = nullptr;
+void STDMETHODCALLTYPE ps_om_set_uav(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth, UINT firstUav,
+   UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+{
+   {
+      static unsigned enters = 0;
+      if (enters < 3) { ++enters; trace_line("om-uav-enter", enters); }
+   }
+   if (gRealOMSetUAV != nullptr) {
+      __try {
+         gRealOMSetUAV(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         trace_line("om-uav-trampoline-fault");
+      }
+   }
+   if (flag_present(L"prismshade-present-nocap.flag")) return;
+   static DWORD lastCopy = 0;
+   const DWORD now = GetTickCount();
+   if (depth != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
+      lastCopy = now;
+      __try {
+         capture_from_view(depth);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         static unsigned faults = 0;
+         if (faults++ < 3) trace_line("om-uav-capture-fault");
+      }
+   }
+}
+
 // Publishes a relay record the host completes: it decodes nothing itself, it only
 // takes the stolen prologue, builds the trampoline, writes the twelve-byte jump
 // and leaves the client's objects alone.
@@ -245,6 +298,22 @@ bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t re
    return ok;
 }
 
+bool publish_om_uav_relay(MapArg *arg)
+{
+   auto *bridgeBase = reinterpret_cast<unsigned char *>(
+      static_cast<std::uintptr_t>(arg->bridgeBase));
+   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+      bridgeBase + prismshade::windows::BridgeRelayOffset);
+   void *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(preset->entry));
+   if (entry == nullptr) { trace_line("om-uav-entry-missing"); return false; }
+   const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_om_set_uav),
+      prismshade::windows::BridgeRelayOffset, prismshade::windows::BridgeRelayStepsOffset,
+      0xC0, "om-uav-relay", "om-uav-relay-refused");
+   if (ok) gRealOMSetUAV = reinterpret_cast<OMUavFn>(
+      static_cast<std::uintptr_t>(arg->trampolineBase + 0xC0));
+   return ok;
+}
+
 bool publish_present_relay(MapArg *arg)
 {
    const bool ok = publish_relay(arg, reinterpret_cast<void *>(
@@ -256,15 +325,22 @@ bool publish_present_relay(MapArg *arg)
    return ok;
 }
 
-// The mid-frame entry comes from the context's own table, so whatever the client
-// actually calls for OMSetRenderTargets - dxgi, d3d11 or a proxy's thunk - is the
-// page that gets the jump, and the view arrives in the argument.
+// The mid-frame entry is d3d11's own OMSetRenderTargets, resolved by the host as
+// client d3d11 base + the slot-33 RVA of its own device.  Nothing in dxgi is
+// touched and no hook is needed to learn the address.
 bool publish_om_relay(MapArg *arg)
 {
-   if (gContext == nullptr) return false;
-   void **table = *reinterpret_cast<void ***>(gContext);
-   if (table == nullptr || table[33] == nullptr) return false;
-   const bool ok = publish_relay(arg, table[33], reinterpret_cast<void *>(&ps_om_set),
+   // A device created here deadlocks the entry inside the guarded client (measured:
+   // entry-timeout after 30 s, stage 3), so the address comes from the host, which
+   // learned it from its own d3d11 device and the module's RVA.  The record is
+   // written before the stub dispatches, so it is already there.
+   auto *bridgeBase = reinterpret_cast<unsigned char *>(
+      static_cast<std::uintptr_t>(arg->bridgeBase));
+   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+      bridgeBase + prismshade::windows::BridgeRelay2Offset);
+   void *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(preset->entry));
+   if (entry == nullptr) { trace_line("om-entry-missing"); return false; }
+   const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_om_set),
       prismshade::windows::BridgeRelay2Offset, prismshade::windows::BridgeRelay2StepsOffset,
       0x80, "om-relay", "om-relay-refused");
    if (ok) gRealOMSet = reinterpret_cast<OMSetFn>(
@@ -653,7 +729,13 @@ extern "C" int __stdcall ProducerStartup(void *argument)
       }
       if (argument != nullptr && matches(argument)) {
          gArgument = argument;
-         publish_present_relay(static_cast<MapArg *>(argument));
+         // Feed mode installs the mid-frame entry only.  Present is not touched:
+         // a detour there ends the client within three frames even when it does
+         // nothing but forward.
+         if (!flag_present(L"prismshade-no-om-relay.flag")) {
+            publish_om_relay(static_cast<MapArg *>(argument));
+            publish_om_uav_relay(static_cast<MapArg *>(argument));
+         }
       }
       return 0;
    }

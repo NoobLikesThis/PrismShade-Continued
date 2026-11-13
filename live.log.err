@@ -24,3 +24,6 @@ LOADER tamper=none
 LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
 LOADER ans=0x0 lasterror=577 ran=1 module=0
 LOADER tamper=none
+LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
+LOADER ans=0x0 lasterror=577 ran=1 module=0
+LOADER tamper=none

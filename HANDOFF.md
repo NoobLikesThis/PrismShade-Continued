@@ -2752,3 +2752,29 @@ Switches left in for the next pass: `prismshade-present-bare.flag`,
 Next: stop writing Present's code. Either swap the swapchain object's Present slot
 (slot 8) from the host, or capture the device context from the OM detour path
 without any Present patch at all.
+
+## 23:40 - depth-only install holds; the client has no depth because it is in the menu
+
+```
+install : d3d11 OMSetRenderTargets (slot 33) patched, Present untouched
+relays  : om-relay=13 (slot 33) and om-uav-relay=13 (slot 34) both completed
+entry   : 0x7ff860268950 seeded from the host's own d3d11 vtable slot 33 + RVA
+traffic : 55 500 OM calls in 60 s, 185 heartbeats, last one at the end of the run
+copy    : zero captures - every slot-33 call carried depth == nullptr
+slot 34 : never entered; om-uav-enter never printed
+```
+
+So the install that was killing everything is now the one that survives: no byte of
+`dxgi!Present` is written, one d3d11 entry is patched, and the client keeps
+presenting for the whole run. A device created inside the client to learn that
+address deadlocks its entry (entry-timeout 30 s, stage 3), which is why the address
+comes from the host.
+
+Depth is null for a plain reason: the client sits at the menu. The host's own reader
+says so in the same runs - `place=0 detail=menu, no scene depth`. No scene means no
+depth view is ever bound, so there is nothing for the detour to copy. Every previous
+"depth never came" conclusion from a menu-only client is uninformative.
+
+Next: join a place before measuring depth. Then the same trace either shows
+`capture=1` or the slot-33 argument is still null and the entry to patch is
+ClearDepthStencilView (stage 108 in the stub) instead.
