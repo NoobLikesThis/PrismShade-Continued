@@ -158,6 +158,10 @@ void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
    // One copy per 16 ms.  Ungated this ran for every material in the scene - tens
    // of thousands of copies a second - and the client died around 110 s, the shape
    // of a queue that never drains rather than a bad pointer.
+   // Copy-off switch for the bisect: the relay still lands and the client still
+   // presents, so a death with the switch set is the jump and a death without it
+   // is the copy.
+   if (flag_present(L"prismshade-present-nocap.flag")) return;
    static DWORD lastCopy = 0;
    const DWORD now = GetTickCount();
    if (depth != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
@@ -175,11 +179,19 @@ HRESULT STDMETHODCALLTYPE ps_present(IDXGISwapChain *swap, UINT sync, UINT flags
 {
    const LONG call = InterlockedIncrement(&gPresentCalls);
    if (call < 4) trace_line("ps-present", static_cast<unsigned>(call));
-   if (gContext == nullptr) attach_lite(swap);
-   if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
+   // Heartbeat: the trace stops where the client stops presenting.  Process
+   // liveness is useless here - the client can sit in its own corpse for a minute.
+   if (call % 300 == 0) trace_line("ps-heartbeat", static_cast<unsigned>(call));
+   // Bare switch: forward only.  GetDevice/GetImmediateContext run inside Present
+   // in every run so far, and this separates the jump from those two calls.
+   if (!flag_present(L"prismshade-present-bare.flag")) {
+      if (gContext == nullptr) attach_lite(swap);
+      if (call < 4) trace_line("ps-context", gContext != nullptr ? 1U : 0U);
+   }
    // The OM entry is published once the context exists: its address lives in the
    // context's own table, so this is the first point where it can be read.
-   if (!gOMRelayPublished && gContext != nullptr && gArgument != nullptr) {
+   if (!gOMRelayPublished && gContext != nullptr && gArgument != nullptr
+       && !flag_present(L"prismshade-no-om-relay.flag")) {
       gOMRelayPublished = true;
       if (publish_om_relay(static_cast<MapArg *>(gArgument))) trace_line("om-relay-live");
    }

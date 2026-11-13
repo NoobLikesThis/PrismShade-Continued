@@ -2719,3 +2719,36 @@ so the remaining difference is the mapped image itself (mapped 184320 bytes,
 headers blanked, `exec-region ... OVER` on the 0xA000 YARA floor) sitting in the
 process for two minutes. Next lever: shrink the mapped image under the floor, or
 drop the Present relay and keep only the OM one, and re-measure the lifetime.
+
+## 22:50 - corrected liveness: the client was a corpse, Present patch dies in 3 frames
+
+Olivia: the client always crashed uncleanly inside 10 s and the process then sat
+until ~120 s. Every "alive 75 s / 110 s" number in this log was the corpse, not a
+surviving client. Re-measured with per-second window and responsiveness polling,
+plus in-image heartbeats (`ps-heartbeat` every 300 presents, `om-heartbeat` every
+60 copies). A live client presents hundreds of times a minute; none of these runs
+printed one.
+
+```
+run                                   presents seen   heartbeat
+bare forward, no OM relay, no copy    3               none
+Present relay + OM relay, no copy     3               none
+Present relay + OM relay + copy       3               none (capture=1..3)
+map only, no producer                 -               135 s process life
+```
+
+So the death is the twelve-byte jump into dxgi!Present, not the depth copy, not the
+OM relay and not the context calls: a detour whose body only forwards through the
+trampoline still ends the session within about three frames.
+
+Depth path itself is sound up to that point - `capture=1..3` means
+`proxy_depth_capture` returned true and the client's own depth reached the shared
+surface three times before the entry patch was executed.
+
+Switches left in for the next pass: `prismshade-present-bare.flag`,
+`prismshade-no-om-relay.flag`, `prismshade-present-nocap.flag`, all read from
+%TEMP%, `run-feeder.ps1 -Bare -NoOm -NoCopy`.
+
+Next: stop writing Present's code. Either swap the swapchain object's Present slot
+(slot 8) from the host, or capture the device context from the OM detour path
+without any Present patch at all.

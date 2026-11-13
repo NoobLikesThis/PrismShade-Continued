@@ -5,7 +5,9 @@ param(
    [string]$Client = 'C:\Users\Kai\Downloads\WEAO-LIVE-WindowsPlayer-version-4ea8e85481e34f46\RobloxPlayerBeta.exe',
    [int]$Seconds = 90,
    [switch]$NoProducer,
-   [switch]$NoCopy
+   [switch]$NoCopy,
+   [switch]$NoOm,
+   [switch]$Bare
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
@@ -23,6 +25,12 @@ Set-Content -Path (Join-Path $temp 'prismshade-present-feed.flag') -Value '1' -N
 $noCapFlag = Join-Path $temp 'prismshade-present-nocap.flag'
 if ($NoCopy) { Set-Content -Path $noCapFlag -Value '1' -NoNewline }
 else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
+$bareFlag = Join-Path $temp 'prismshade-present-bare.flag'
+if ($Bare) { Set-Content -Path $bareFlag -Value '1' -NoNewline }
+else { Remove-Item $bareFlag -Force -ErrorAction SilentlyContinue }
+$noOmFlag = Join-Path $temp 'prismshade-no-om-relay.flag'
+if ($NoOm) { Set-Content -Path $noOmFlag -Value '1' -NoNewline }
+else { Remove-Item $noOmFlag -Force -ErrorAction SilentlyContinue }
 
 $log = Join-Path $root 'live.log'
 Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
@@ -51,15 +59,25 @@ $hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-g.exe') `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id) client=$($proc.Id)"
 
-for ($i = 0; $i -lt $Seconds; $i += 5) {
-   Start-Sleep -Seconds 5
-   if ($proc.HasExited) {
-      Write-Output "client GONE at $($i + 5)s"
-      if ($i -ge 120) { break } else { break }
-   }
+# A crashed client can sit in its own corpse for a minute or more before the
+# process goes away, so process liveness alone measures nothing.  Poll every
+# second and report when the window goes and when the process stops responding.
+$windowGone = -1
+$stalled = -1
+$exitedAt = -1
+for ($i = 1; $i -le $Seconds; ++$i) {
+   Start-Sleep -Seconds 1
+   $proc.Refresh()
+   if ($proc.HasExited) { $exitedAt = $i; break }
+   if ($windowGone -lt 0 -and $proc.MainWindowHandle -eq 0) { $windowGone = $i }
+   if ($stalled -lt 0 -and -not $proc.Responding) { $stalled = $i }
 }
 $clientAlive = -not $proc.HasExited
+Write-Output "WINDOW_GONE=$windowGone STALLED=$stalled EXITED=$exitedAt"
 Write-Output "CLIENT_ALIVE=$clientAlive after ${Seconds}s"
+$crashes = Get-WinEvent -FilterHashtable @{LogName='Application'; Id=1000} -MaxEvents 3 -ErrorAction SilentlyContinue |
+   Where-Object { $_.Message -match 'RobloxPlayerBeta' }
+foreach ($entry in $crashes) { Write-Output ("WER " + ($entry.Message -split "`n" | Select-Object -First 6 -join ' | ')) }
 if (-not $hostProc.HasExited) { $hostProc.Kill(); Write-Output 'host killed' }
 else { Write-Output "host exited code=$($hostProc.ExitCode)" }
 

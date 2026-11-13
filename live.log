@@ -1,70 +1,43 @@
-EXTERNAL attach ok=1 pid=19460 detail=attached-limited
-EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-19460
-EXTERNAL depth pipe connect-timeout pid=19460
-EXTERNAL depth pipe connect-timeout pid=19460
-EXTERNAL depth pipe connect-timeout pid=19460
-EXTERNAL reshade loaded=0 stage=wrong-module hmodule=0x0 err=577 path=C:\Users\Kai\Windows-prism-shade\client\dxgi.dll
-EXTERNAL offsets cache=hit build=024d48af-94c2000 table-rva=0x8267e40
-EXTERNAL stub armed=0 mapped=0
-EXTERNAL source=game detail=resolved
-EXTERNAL viewport=1920x1080
-EXTERNAL raster=1920x1080
-EXTERNAL loop entered untilExit=1
-EXTERNAL tick=0 alive=1
-EXTERNAL proxy section=missing
-EXTERNAL shared-read bridge-not-found pid=19460
-EXTERNAL place=0 detail=menu, no scene depth
-EXTERNAL frame=1 source=game points=0 sent=0 connected=0 alive=1 shared=0/1 place=0 cpu-ms=38.67 read-ms=0.05 splat-ms=34.03 parts=45 anchored=25 hits=0 range=45 begin=2a7a0ed0400
-EXTERNAL tick=1 alive=1
-EXTERNAL shared-read bridge-not-found pid=19460
-EXTERNAL tick=2 alive=1
-EXTERNAL shared-read bridge-not-found pid=19460
-EXTERNAL tick=3 alive=1
-EXTERNAL tick=4 alive=1
-EXTERNAL frame=31 source=game points=0 sent=0 connected=0 alive=1 shared=0/31 place=0 cpu-ms=39.91 read-ms=0.08 splat-ms=49.47 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=61 source=game points=0 sent=0 connected=0 alive=1 shared=0/61 place=0 cpu-ms=39.85 read-ms=0.03 splat-ms=33.89 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=91 source=game points=0 sent=0 connected=0 alive=1 shared=0/91 place=0 cpu-ms=41.58 read-ms=0.04 splat-ms=42.39 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=121 source=game points=0 sent=0 connected=0 alive=1 shared=0/121 place=0 cpu-ms=40.04 read-ms=0.03 splat-ms=36.29 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=151 source=game points=0 sent=0 connected=0 alive=1 shared=0/151 place=0 cpu-ms=40.42 read-ms=0.03 splat-ms=42.30 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=181 source=game points=0 sent=0 connected=0 alive=1 shared=0/181 place=0 cpu-ms=39.82 read-ms=0.04 splat-ms=34.01 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=211 source=game points=0 sent=0 connected=0 alive=1 shared=0/211 place=0 cpu-ms=40.04 read-ms=0.06 splat-ms=34.71 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=241 source=game points=0 sent=0 connected=0 alive=1 shared=0/241 place=0 cpu-ms=40.83 read-ms=0.04 splat-ms=36.65 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=271 source=game points=0 sent=0 connected=0 alive=1 shared=0/271 place=0 cpu-ms=41.48 read-ms=0.03 splat-ms=38.50 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=301 source=game points=0 sent=0 connected=0 alive=1 shared=0/301 place=0 cpu-ms=41.07 read-ms=0.06 splat-ms=36.81 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=331 source=game points=0 sent=0 connected=0 alive=1 shared=0/331 place=0 cpu-ms=40.20 read-ms=0.04 splat-ms=35.77 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=361 source=game points=0 sent=0 connected=0 alive=1 shared=0/361 place=0 cpu-ms=41.46 read-ms=0.03 splat-ms=34.95 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=391 source=game points=0 sent=0 connected=0 alive=1 shared=0/391 place=0 cpu-ms=39.48 read-ms=0.03 splat-ms=36.74 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=421 source=game points=0 sent=0 connected=0 alive=1 shared=0/421 place=0 cpu-ms=40.35 read-ms=0.05 splat-ms=35.66 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=451 source=game points=0 sent=0 connected=0 alive=1 shared=0/451 place=0 cpu-ms=40.37 read-ms=0.03 splat-ms=37.31 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=481 source=game points=0 sent=0 connected=0 alive=1 shared=0/481 place=0 cpu-ms=40.55 read-ms=0.08 splat-ms=34.54 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=511 source=game points=0 sent=0 connected=0 alive=1 shared=0/511 place=0 cpu-ms=39.46 read-ms=0.04 splat-ms=35.06 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=541 source=game points=0 sent=0 connected=0 alive=1 shared=0/541 place=0 cpu-ms=39.67 read-ms=0.04 splat-ms=35.70 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=571 source=game points=0 sent=0 connected=0 alive=1 shared=0/571 place=0 cpu-ms=39.63 read-ms=0.04 splat-ms=37.79 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=601 source=game points=0 sent=0 connected=0 alive=1 shared=0/601 place=0 cpu-ms=40.20 read-ms=0.05 splat-ms=36.20 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=631 source=game points=0 sent=0 connected=0 alive=1 shared=0/631 place=0 cpu-ms=40.19 read-ms=0.04 splat-ms=35.57 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=661 source=game points=0 sent=0 connected=0 alive=1 shared=0/661 place=0 cpu-ms=40.64 read-ms=0.07 splat-ms=38.97 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=691 source=game points=0 sent=0 connected=0 alive=1 shared=0/691 place=0 cpu-ms=41.49 read-ms=0.04 splat-ms=36.07 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=721 source=game points=0 sent=0 connected=0 alive=1 shared=0/721 place=0 cpu-ms=41.10 read-ms=0.03 splat-ms=38.11 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=751 source=game points=0 sent=0 connected=0 alive=1 shared=0/751 place=0 cpu-ms=39.75 read-ms=0.05 splat-ms=35.68 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=781 source=game points=0 sent=0 connected=0 alive=1 shared=0/781 place=0 cpu-ms=40.38 read-ms=0.03 splat-ms=43.66 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=811 source=game points=0 sent=0 connected=0 alive=1 shared=0/811 place=0 cpu-ms=41.03 read-ms=0.05 splat-ms=34.86 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=841 source=game points=0 sent=0 connected=0 alive=1 shared=0/841 place=0 cpu-ms=40.97 read-ms=0.14 splat-ms=35.43 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=871 source=game points=0 sent=0 connected=0 alive=1 shared=0/871 place=0 cpu-ms=40.45 read-ms=0.05 splat-ms=35.47 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=901 source=game points=0 sent=0 connected=0 alive=1 shared=0/901 place=0 cpu-ms=39.98 read-ms=0.04 splat-ms=36.78 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=931 source=game points=0 sent=0 connected=0 alive=1 shared=0/931 place=0 cpu-ms=40.74 read-ms=0.04 splat-ms=34.20 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=961 source=game points=0 sent=0 connected=0 alive=1 shared=0/961 place=0 cpu-ms=40.24 read-ms=0.03 splat-ms=37.05 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=991 source=game points=0 sent=0 connected=0 alive=1 shared=0/991 place=0 cpu-ms=40.17 read-ms=0.04 splat-ms=37.14 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=1021 source=game points=0 sent=0 connected=0 alive=1 shared=0/1021 place=0 cpu-ms=39.49 read-ms=0.04 splat-ms=36.45 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=1051 source=game points=0 sent=0 connected=0 alive=1 shared=0/1051 place=0 cpu-ms=40.69 read-ms=0.04 splat-ms=36.99 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL proxy section=missing
-EXTERNAL frame=1081 source=game points=0 sent=0 connected=0 alive=1 shared=0/1081 place=0 cpu-ms=40.02 read-ms=0.03 splat-ms=35.32 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=1111 source=game points=0 sent=0 connected=0 alive=1 shared=0/1111 place=0 cpu-ms=41.60 read-ms=0.06 splat-ms=36.83 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
-EXTERNAL frame=1141 source=game points=0 sent=0 connected=0 alive=1 shared=0/1141 place=0 cpu-ms=39.67 read-ms=0.04 splat-ms=34.27 parts=45 anchored=0 hits=25 range=45 begin=2a7a0ed0400
+EXTERNAL attach ok=1 pid=43052 detail=attached-limited
+MANUALMAP swapchain-scan progress bytes=269279232 regions=119 hits=0
+MANUALMAP swapchain-scan progress bytes=537714688 regions=119 hits=0
+MANUALMAP swapchain-scan progress bytes=805531648 regions=224 hits=0
+MANUALMAP swapchain-scan progress bytes=1074626560 regions=459 hits=1
+MANUALMAP swapchain-scan progress bytes=1342201856 regions=474 hits=1
+MANUALMAP swapchain-scan progress bytes=1611407360 regions=513 hits=1
+MANUALMAP swapchain-scan progress bytes=1879646208 regions=2540 hits=1
+MANUALMAP swapchain-scan stats regions=2556 bytes=1885343744 readfail=0 dxgi=0x7ff863aa0000 span=1323008
+MANUALMAP present-discovered slot=0x7ff863aa84c0 offset=0x84c0 swapchain=0x2014f1c5360 ref=140704801571144
+MANUALMAP mapped private-base=00000201FFEF0000 size=184320
+MANUALMAP pdata fn=0x7ff869b30a90 table=0x201fff17000 count=403
+MANUALMAP bridge=0000020808FD0000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x201f8411000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+MANUALMAP present-derived 0x7ff863aa84c0 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=a95b76fb remote-size=1323008 local-stamp=a95b76fb local-size=1323008 present-rva=0x84c0
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ff863aa84c0 draw=0x7ff860263540 drawidx=0x7ff8602635a0
+MANUALMAP trampoline=0x201fff20000 size=32768
+MANUALMAP factory-target address=0x7ff863ab03e0
+MANUALMAP exec-region bytes=98304 widest=98304 floor=40960 OVER
+MANUALMAP tail-wait sleep=0x7ff869070e50 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x17000
+MANUALMAP entry-bytes 33 c9 e9 09 00 00 00 cc
+MANUALMAP entry-addr base=0x201ffef0000 entry=0x201ffef2720 rva=0x2730
+MANUALMAP tpio-dispatched stub=0x201fff30000
+MANUALMAP stub-started
+MANUALMAP headers blank=1 base=00000201FFEF0000
+MANUALMAP headers blanked base=00000201FFEF0000 ok=1
+MANUALMAP watch t=0ms stage=0
+MANUALMAP om relay probe read=1 bridge=20808fd0000 seq=2 bytes=12 steps=4 tramp=201fff20000 want=201fff20000
+MANUALMAP om relay: trampoline bytes=24 promoted entry-flip=1 detour=201ffef20b0 tramp=201fff20000
+MANUALMAP om relay probe read=1 bridge=20808fd0000 seq=0 bytes=0 steps=0 tramp=0 want=201fff20000
+MANUALMAP om relay probe read=1 bridge=20808fd0000 seq=2 bytes=12 steps=4 tramp=201fff20000 want=201fff20000
+MANUALMAP entry-result result=0 stage=0 peak=0
+MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 no-held=0
+MANUALMAP complete remote-base=00000201FFEF0000
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x2014f1c5360
+EXTERNAL hit=0
+EXTERNAL flip file-missing pid=43052
+EXTERNAL hit-later=0
