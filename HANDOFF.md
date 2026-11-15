@@ -2889,3 +2889,27 @@ forwarded.
 Note for the overlay side: the host still prints `depth coverage=0.0%`. The frame on
 disk proves the client side produces depth; the reader in the host has not been
 matched to the typeless format yet.
+
+## 15 Nov - the probe is the killer, not the hook
+
+```
+silent detour (forward only, no trace, no copy)   gone at 115 s
+object vtable swap, probed at map time            gone at 3-5 s
+object vtable swap, deferred 25 s                 alive 240 s, no install
+```
+
+Two separate causes, both measured:
+
+1. A patched d3d11 code page ends the session around two minutes even when the
+   detour forwards and does nothing else. Bare mapping survives 220 s.
+2. Reaching through the swapchain for its device *from our own thread* ends the
+   session in seconds if the renderer is still coming up. Deferring the probe stops
+   the killing, but the deferred probe then never returns - `install_vptr_clear` is
+   called at 25 s and nothing is traced after it, so `swap->GetDevice` /
+   `GetImmediateContext` blocks off-thread while the client renders.
+
+Next step is now obvious: the host already finds the swapchain by scanning for a
+table whose Present slot lands in dxgi. The same scan for a table whose slot 33 and
+slot 53 match the host's own context can hand the producer a context OBJECT, and the
+producer then only writes that object's vtable pointer - no COM call, no module
+memory, nothing to block.

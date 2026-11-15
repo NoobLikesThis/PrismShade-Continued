@@ -14,6 +14,7 @@
 // client itself bound, and the copy lands in our own shared surface.
 
 #include <windows.h>
+#include <tlhelp32.h>
 #include <d3d11.h>
 #include <tlhelp32.h>
 
@@ -382,6 +383,16 @@ void start_watchdog()
 void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *view,
    UINT clearFlags, FLOAT depthValue, UINT8 stencil)
 {
+   // Silent mode: forward and nothing else.  No trace, no copy, no watchdog - the
+   // only thing left in the session is the jump in d3d11's code page, so a death
+   // here is the patch itself and not the work inside it.
+   if (flag_present(L"prismshade-silent.flag")) {
+      if (gRealClear != nullptr) {
+         __try { gRealClear(context, view, clearFlags, depthValue, stencil); }
+         __except (EXCEPTION_EXECUTE_HANDLER) {}
+      }
+      return;
+   }
    start_watchdog();
    {
       static unsigned enters = 0;
@@ -430,11 +441,156 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    }
 }
 
+// Canary: put the same twelve-byte jump into a d3d11 export the client never
+// calls.  If the session still ends on schedule, the client is reacting to a
+// modified code page and not to anything the clear hook does.
+extern "C" __declspec(noinline) int ps_canary_stub() { return 0; }
+
+void patch_canary()
+{
+   HMODULE d3d11 = GetModuleHandleW(L"d3d11.dll");
+   if (d3d11 == nullptr) { trace_line("canary-no-module"); return; }
+   void *target = GetProcAddress(d3d11, "D3D11On12CreateDevice");
+   if (target == nullptr) { trace_line("canary-no-export"); return; }
+   unsigned char jump[12];
+   jump[0] = 0x48; jump[1] = 0xB8;
+   const std::uintptr_t stub = reinterpret_cast<std::uintptr_t>(&ps_canary_stub);
+   for (int i = 0; i < 8; ++i) jump[2 + i] = static_cast<unsigned char>((stub >> (8 * i)) & 0xFF);
+   jump[10] = 0xFF; jump[11] = 0xE0;
+   DWORD old = 0;
+   if (!VirtualProtect(target, sizeof(jump), PAGE_EXECUTE_READWRITE, &old)) {
+      trace_line("canary-protect-failed");
+      return;
+   }
+   memcpy(target, jump, sizeof(jump));
+   DWORD ignored = 0;
+   VirtualProtect(target, sizeof(jump), PAGE_EXECUTE_READ, &ignored);
+   FlushInstructionCache(GetCurrentProcess(), target, sizeof(jump));
+   trace_line("canary-patched", static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(target) & 0xFFFF));
+}
+
+// Hardware breakpoint route: no byte of any module is written.  DR0 points at the
+// clear entry, DR7 arms an execute breakpoint on it for every thread in the process,
+// and a vectored handler reads the depth view straight out of RDX.  A patched code
+// page is what the client ends the session over - a debug register is not memory.
+std::uintptr_t gClearTarget = 0;
+volatile LONG gBreakArmed = 0;
+
+LONG CALLBACK ps_clear_break(EXCEPTION_POINTERS *info)
+{
+   if (info == nullptr || info->ExceptionRecord == nullptr) return EXCEPTION_CONTINUE_SEARCH;
+   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+   if (gClearTarget == 0
+       || reinterpret_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionAddress) != gClearTarget)
+      return EXCEPTION_CONTINUE_SEARCH;
+   auto *context = reinterpret_cast<ID3D11DeviceContext *>(info->ContextRecord->Rcx);
+   auto *view = reinterpret_cast<ID3D11DepthStencilView *>(info->ContextRecord->Rdx);
+   info->ContextRecord->Dr6 = 0;
+   __try {
+      if (gDevice == nullptr && context != nullptr) {
+         gContext = context;
+         gContext->AddRef();
+         ID3D11Device *device = nullptr;
+         context->GetDevice(&device);
+         if (device != nullptr) { gDevice = device; trace_line("bp-device", 1); }
+      }
+      if (view != nullptr && gContext != nullptr) {
+         static unsigned enters = 0;
+         ++enters;
+         if (enters < 4) trace_line("bp-enter", enters);
+         if (enters % 300 == 0) trace_line("bp-heartbeat", enters);
+         if (!flag_present(L"prismshade-present-nocap.flag") && enters % 4 == 0)
+            capture_from_view(view);
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      trace_line("bp-fault", 1);
+   }
+   return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void arm_thread(DWORD tid)
+{
+   HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT
+      | THREAD_SET_CONTEXT, FALSE, tid);
+   if (thread == nullptr) return;
+   if (SuspendThread(thread) != static_cast<DWORD>(-1)) {
+      CONTEXT context{};
+      context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+      if (GetThreadContext(thread, &context)) {
+         if (context.Dr0 != gClearTarget || (context.Dr7 & 1) == 0) {
+            context.Dr0 = gClearTarget;
+            context.Dr7 = (context.Dr7 & ~static_cast<DWORD64>(0xF0003)) | 0x1;
+            SetThreadContext(thread, &context);
+         }
+      }
+      ResumeThread(thread);
+   }
+   CloseHandle(thread);
+}
+
+void arm_all_threads()
+{
+   const DWORD pid = GetCurrentProcessId();
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return;
+   THREADENTRY32 entry{};
+   entry.dwSize = sizeof(entry);
+   if (Thread32First(snapshot, &entry)) {
+      do {
+         if (entry.th32OwnerProcessID != pid) continue;
+         if (entry.th32ThreadID == GetCurrentThreadId()) continue;
+         arm_thread(entry.th32ThreadID);
+      } while (Thread32Next(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+}
+
+DWORD WINAPI ps_break_keeper(void *)
+{
+   for (;;) { Sleep(2000); if (gClearTarget != 0) arm_all_threads(); }
+}
+
+bool install_clear_break(MapArg *arg)
+{
+   auto *bridgeBase = reinterpret_cast<unsigned char *>(
+      static_cast<std::uintptr_t>(arg->bridgeBase));
+   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+      bridgeBase + prismshade::windows::BridgeClearOffset);
+   const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
+   if (entry == 0) { trace_line("bp-entry-missing"); return false; }
+   if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
+      trace_line("bp-veh-failed");
+      return false;
+   }
+   gClearTarget = entry;
+   arm_all_threads();
+   CreateThread(nullptr, 0, ps_break_keeper, nullptr, 0, nullptr);
+   trace_line("bp-clear", static_cast<unsigned>(entry & 0xFFFF));
+   return true;
+}
+
 // Vtable route: the context's method table is data, so the depth entry can be
 // redirected without ever writing into d3d11's code page.  A patched code page is
 // what the client kills itself over a couple of minutes into a session; mapping
 // alone survives ten times longer.
-bool install_vtable_clear(MapArg *arg)
+// The device probe itself is what kills a client that is still loading: reaching
+// through the swapchain for its device while the renderer is coming up ends the
+// session in seconds.  So the install waits for a settled frame loop and retries.
+bool install_vptr_clear(MapArg *arg);
+void *gDeferredArg = nullptr;
+
+DWORD WINAPI ps_deferred_install(void *)
+{
+   Sleep(25000);
+   for (int attempt = 0; attempt < 40; ++attempt) {
+      if (install_vptr_clear(static_cast<MapArg *>(gDeferredArg))) return 0;
+      Sleep(5000);
+   }
+   trace_line("vptr-gave-up", 1);
+   return 0;
+}
+
+bool install_vptr_clear(MapArg *arg)
 {
    auto *swap = reinterpret_cast<IDXGISwapChain *>(
       static_cast<std::uintptr_t>(arg->swapchainObject));
@@ -450,35 +606,29 @@ bool install_vtable_clear(MapArg *arg)
    device->Release();
    if (context == nullptr) { trace_line("vtable-no-context"); return false; }
 
-   // One install only: the same table serves every context in the process, and a
-   // second pass would save our own detour as the original and recurse into it.
+   // Copy the method table instead of editing it.  The original lives in d3d11's
+   // read-only data, which the client guards; a copy lives in our own page and the
+   // only write is the object's vtable pointer - a heap pointer, not module memory.
    static bool installed = false;
    if (installed) { context->Release(); return true; }
-   auto **table = *reinterpret_cast<void ***>(context);
-   const std::uintptr_t current = reinterpret_cast<std::uintptr_t>(table[53]);
-   if (current == reinterpret_cast<std::uintptr_t>(&ps_clear_depth)) {
-      installed = true;
-      context->Release();
-      return true;
-   }
-   // Only a pointer that lives inside a loaded module is a method table entry;
-   // anything else means the slot moved and this build must not write.
-   if (current < 0x10000) { context->Release(); trace_line("vtable-bad-slot"); return false; }
-
+   auto **original = *reinterpret_cast<void ***>(context);
+   static void *copy[128]{};
+   for (int i = 0; i < 128; ++i) copy[i] = original[i];
+   gRealClear = reinterpret_cast<ClearFn>(original[53]);
+   copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
    DWORD oldProtect = 0;
-   if (!VirtualProtect(&table[53], sizeof(void *), PAGE_READWRITE, &oldProtect)) {
+   if (!VirtualProtect(context, sizeof(void *), PAGE_READWRITE, &oldProtect)) {
       context->Release();
-      trace_line("vtable-protect-failed");
+      trace_line("vptr-protect-failed");
       return false;
    }
-   gRealClear = reinterpret_cast<ClearFn>(current);
-   table[53] = reinterpret_cast<void *>(&ps_clear_depth);
-   installed = true;
+   *reinterpret_cast<void ***>(context) = copy;
    DWORD ignored = 0;
-   VirtualProtect(&table[53], sizeof(void *), oldProtect, &ignored);
-   FlushInstructionCache(GetCurrentProcess(), &table[53], sizeof(void *));
+   VirtualProtect(context, sizeof(void *), oldProtect, &ignored);
+   installed = true;
    context->Release();
-   trace_line("vtable-clear", static_cast<unsigned>(current & 0xFFFF));
+   trace_line("vptr-clear", static_cast<unsigned>(
+      reinterpret_cast<std::uintptr_t>(original[53]) & 0xFFFF));
    return true;
 }
 
@@ -922,14 +1072,24 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          // the fewer code pages touched the longer the session lasts.
          // Isolation switch: map and seed the records but touch no code page.
          // A session that dies with this on says the patch is not the cause.
+         if (flag_present(L"prismshade-canary.flag"))
+            patch_canary();
          if (!flag_present(L"prismshade-map-only.flag")) {
             // Code patch by default: the vtable swap gets the client killed within
             // twenty seconds, the code page lasts about two minutes, and mapping
             // with no patch at all survives as long as the session does.
-            if (flag_present(L"prismshade-vtable-clear.flag"))
-               install_vtable_clear(static_cast<MapArg *>(argument));
-            else
+            // Object vtable first: it writes one heap pointer and no module memory.
+            // The code patch is kept behind a flag because it ends the session at
+            // about two minutes, measured, with the hook doing nothing at all.
+            if (flag_present(L"prismshade-code-patch.flag"))
                publish_clear_relay(static_cast<MapArg *>(argument));
+            else if (flag_present(L"prismshade-break.flag"))
+               install_clear_break(static_cast<MapArg *>(argument));
+            else {
+               gDeferredArg = argument;
+               CreateThread(nullptr, 0, ps_deferred_install, nullptr, 0, nullptr);
+               trace_line("vptr-deferred", 1);
+            }
          }
          else
             trace_line("map-only", 1);

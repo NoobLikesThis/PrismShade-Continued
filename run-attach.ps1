@@ -3,7 +3,9 @@ param(
    [int]$Seconds = 90,
    [switch]$NoCopy,
    [switch]$MapOnly,
-   [switch]$Launch
+   [switch]$Launch,
+   [switch]$Silent,
+   [switch]$Canary
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
@@ -39,6 +41,10 @@ else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
 Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
+if ($Canary) { Set-Content -Path (Join-Path $temp 'prismshade-canary.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-canary.flag') -Force -ErrorAction SilentlyContinue }
+if ($Silent) { Set-Content -Path (Join-Path $temp 'prismshade-silent.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-silent.flag') -Force -ErrorAction SilentlyContinue }
 if ($MapOnly) { Set-Content -Path (Join-Path $temp 'prismshade-map-only.flag') -Value '1' -NoNewline }
 else { Remove-Item (Join-Path $temp 'prismshade-map-only.flag') -Force -ErrorAction SilentlyContinue }
 
