@@ -2844,3 +2844,27 @@ context it is handed (`clear-device`), which is the only entry point that runs.
 Not proven: pixel content. `capture=` says the copy call succeeded; nothing yet reads
 the produced block back and compares it to the view. Session length is still 20-70 s
 on some launches with the entry patched.
+
+## 15 Nov - what actually kills the client, measured
+
+Five sessions, same place, same host, one variable each:
+
+```
+map only, no patch      alive 220 s, 1171 frames, no crash record
+code patch + no copy    alive 100 s, 1200 clear calls
+code patch + copy       alive 116 s, 900 clear calls, depth captured
+vtable swap             gone at 21 s of client life, twice
+once patched, second attach   self-jumping trampoline (fixed: entry-already-patched)
+```
+
+No WER 1000, no crash dump in out\dumps, no Crashpad report: the process is not
+faulting, it is being terminated. `WINDIR` dump policy is already set for this exe and
+still nothing lands, which is what a terminated process looks like.
+
+Reading: touching module memory at all is what ends the session. Mapping and running
+threads inside the client survive; the moment a d3d11 page or a d3d11 vtable entry is
+changed the client goes, sooner for the vtable. Capture work is not the trigger - the
+no-copy run lasted as long as the copy run.
+
+Default is back to the code patch (two minutes of depth) with the vtable behind
+`prismshade-vtable-clear.flag`. Stable-without-depth is `-MapOnly`.

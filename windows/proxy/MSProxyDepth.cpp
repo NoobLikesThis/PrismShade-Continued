@@ -93,6 +93,10 @@ void proxy_depth_section_name(std::uint32_t pid, wchar_t (&name)[96])
 #endif
 }
 
+// Written by the render thread just before each risky call and read by the
+// producer's watchdog: when the render thread hangs, the last value names the call.
+volatile LONG gCaptureStage = 0;
+
 bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *depth, std::uint64_t frame)
 {
@@ -105,9 +109,12 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    const bool usable = gShared && gProducerDevice.Get() == device
       && gSharedDescriptor.Width == source.Width && gSharedDescriptor.Height == source.Height
       && gSharedDescriptor.Format == source.Format;
-   if (!usable && !create_surface(device, source)) return false;
+   gCaptureStage = usable ? 1 : 2;
+   if (!usable && !create_surface(device, source)) { gCaptureStage = 3; return false; }
 
+   gCaptureStage = 4;
    context->CopyResource(gShared.Get(), depth);
+   gCaptureStage = 5;
    ProxyDepthRecord record{};
    record.handle = gHandle;
    record.frame = frame;

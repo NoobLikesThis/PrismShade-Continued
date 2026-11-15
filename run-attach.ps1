@@ -1,15 +1,29 @@
 # Attach the feeder host to an already-running client without killing or relaunching it.
 param(
    [int]$Seconds = 90,
-   [switch]$NoCopy
+   [switch]$NoCopy,
+   [switch]$MapOnly,
+   [switch]$Launch
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
 $temp = [System.IO.Path]::GetTempPath()
 
-$client = Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue |
-   Sort-Object StartTime | Select-Object -First 1
-if (-not $client) { Write-Output 'no client running'; exit 1 }
+if ($Launch) {
+   # Own the process handle: ExitCode is only readable while the object that
+   # started it is alive, and a client that dies silently still owes an exit code.
+   Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue | Stop-Process -Force
+   Start-Sleep -Seconds 3
+   Start-Process 'roblox://experiences/start?placeId=920587237'
+   $deadline = (Get-Date).AddSeconds(45)
+   while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Seconds 2
+      $client = Get-Process RobloxPlayerBeta -ErrorAction SilentlyContinue |
+         Sort-Object StartTime | Select-Object -First 1
+      if ($client) { break }
+   }
+   Start-Sleep -Seconds 20
+}
 $pidTarget = $client.Id
 Write-Output "attach pid=$pidTarget started=$($client.StartTime)"
 
@@ -25,6 +39,8 @@ else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
 Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
+if ($MapOnly) { Set-Content -Path (Join-Path $temp 'prismshade-map-only.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-map-only.flag') -Force -ErrorAction SilentlyContinue }
 
 $log = Join-Path $root 'live.log'
 Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
@@ -42,6 +58,12 @@ for ($i = 1; $i -le $Seconds; ++$i) {
    if ($client.HasExited) { Write-Output "client EXIT at ${i}s"; break }
 }
 Write-Output "client_alive=$(-not $client.HasExited)"
+if ($client.HasExited) {
+   try {
+      $code = $client.ExitCode
+      Write-Output ("client_exit=" + $code + " hex=0x" + ('{0:X8}' -f $code))
+   } catch { Write-Output ("client_exit=unavailable " + $_.Exception.Message) }
+}
 
 Get-Content (Join-Path $temp "prismshade-producer-$pidTarget.txt") -ErrorAction SilentlyContinue |
    Select-Object -Last 25 | ForEach-Object { "TRACE $_" }

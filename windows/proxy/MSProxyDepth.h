@@ -41,6 +41,8 @@ void proxy_depth_section_name(std::uint32_t pid, wchar_t (&name)[96]);
 // record naming it.  The texture is created on first use and again whenever the
 // surface's shape changes.  Returns false on any failure, which leaves the
 // previous record untouched.
+extern volatile LONG gCaptureStage;
+
 bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *depth, std::uint64_t frame);
 

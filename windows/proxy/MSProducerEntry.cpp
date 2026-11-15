@@ -336,16 +336,50 @@ using ClearFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11DepthSten
    UINT, FLOAT, UINT8);
 ClearFn gRealClear = nullptr;
 
+// The render thread stamps the stage it is in; the watchdog keeps writing it out.
+// When the client hangs mid-call, the render thread stops advancing and this is
+// the only evidence left - the process stays alive, audio keeps playing.
+volatile LONG gClearStage = 0;
+volatile LONG gClearEnters = 0;
+
+DWORD WINAPI ps_clear_watchdog(void *)
+{
+   unsigned lastEnters = 0;
+   for (;;) {
+      Sleep(1000);
+      const unsigned enters = static_cast<unsigned>(gClearEnters);
+      if (enters == lastEnters && enters != 0) {
+         trace_line("watch-stalled", enters);
+         trace_line("watch-stage", static_cast<unsigned>(gClearStage));
+         trace_line("watch-capture", static_cast<unsigned>(
+            prismshade::windows::gCaptureStage));
+      }
+      lastEnters = enters;
+   }
+}
+
+void start_watchdog()
+{
+   static bool started = false;
+   if (started) return;
+   started = true;
+   CreateThread(nullptr, 0, ps_clear_watchdog, nullptr, 0, nullptr);
+}
+
 void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *view,
    UINT clearFlags, FLOAT depthValue, UINT8 stencil)
 {
+   start_watchdog();
    {
       static unsigned enters = 0;
       ++enters;
       if (enters < 4) trace_line("clear-enter", enters);
       if (enters % 300 == 0) trace_line("clear-heartbeat", enters);
    }
+   gClearStage = 1;
+   InterlockedIncrement(&gClearEnters);
    if (gRealClear != nullptr) {
+      gClearStage = 2;
       __try {
          gRealClear(context, view, clearFlags, depthValue, stencil);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -373,15 +407,71 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    if (flag_present(L"prismshade-present-nocap.flag")) return;
    static DWORD lastCopy = 0;
    const DWORD now = GetTickCount();
-   if (view != nullptr && (lastCopy == 0 || now - lastCopy >= 16)) {
+   // 60 ms between copies: the overlay draws at its own rate, and a full-res
+   // depth copy every frame is a lot of driver work inside the client's call.
+   if (view != nullptr && (lastCopy == 0 || now - lastCopy >= 60)) {
       lastCopy = now;
+      gClearStage = 3;
       __try {
          capture_from_view(view);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
          static unsigned faults = 0;
          if (faults++ < 3) trace_line("clear-capture-fault");
       }
+      gClearStage = 4;
    }
+}
+
+// Vtable route: the context's method table is data, so the depth entry can be
+// redirected without ever writing into d3d11's code page.  A patched code page is
+// what the client kills itself over a couple of minutes into a session; mapping
+// alone survives ten times longer.
+bool install_vtable_clear(MapArg *arg)
+{
+   auto *swap = reinterpret_cast<IDXGISwapChain *>(
+      static_cast<std::uintptr_t>(arg->swapchainObject));
+   if (swap == nullptr) { trace_line("vtable-no-swapchain"); return false; }
+   ID3D11Device *device = nullptr;
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(&device))) || device == nullptr) {
+      trace_line("vtable-no-device");
+      return false;
+   }
+   ID3D11DeviceContext *context = nullptr;
+   device->GetImmediateContext(&context);
+   device->Release();
+   if (context == nullptr) { trace_line("vtable-no-context"); return false; }
+
+   // One install only: the same table serves every context in the process, and a
+   // second pass would save our own detour as the original and recurse into it.
+   static bool installed = false;
+   if (installed) { context->Release(); return true; }
+   auto **table = *reinterpret_cast<void ***>(context);
+   const std::uintptr_t current = reinterpret_cast<std::uintptr_t>(table[53]);
+   if (current == reinterpret_cast<std::uintptr_t>(&ps_clear_depth)) {
+      installed = true;
+      context->Release();
+      return true;
+   }
+   // Only a pointer that lives inside a loaded module is a method table entry;
+   // anything else means the slot moved and this build must not write.
+   if (current < 0x10000) { context->Release(); trace_line("vtable-bad-slot"); return false; }
+
+   DWORD oldProtect = 0;
+   if (!VirtualProtect(&table[53], sizeof(void *), PAGE_READWRITE, &oldProtect)) {
+      context->Release();
+      trace_line("vtable-protect-failed");
+      return false;
+   }
+   gRealClear = reinterpret_cast<ClearFn>(current);
+   table[53] = reinterpret_cast<void *>(&ps_clear_depth);
+   installed = true;
+   DWORD ignored = 0;
+   VirtualProtect(&table[53], sizeof(void *), oldProtect, &ignored);
+   FlushInstructionCache(GetCurrentProcess(), &table[53], sizeof(void *));
+   context->Release();
+   trace_line("vtable-clear", static_cast<unsigned>(current & 0xFFFF));
+   return true;
 }
 
 bool publish_clear_relay(MapArg *arg)
@@ -822,7 +912,19 @@ extern "C" int __stdcall ProducerStartup(void *argument)
          // One patch by default: the clear entry, which is where a depth view is
          // actually handed over.  The OM entries stay available behind a flag, and
          // the fewer code pages touched the longer the session lasts.
-         publish_clear_relay(static_cast<MapArg *>(argument));
+         // Isolation switch: map and seed the records but touch no code page.
+         // A session that dies with this on says the patch is not the cause.
+         if (!flag_present(L"prismshade-map-only.flag")) {
+            // Code patch by default: the vtable swap gets the client killed within
+            // twenty seconds, the code page lasts about two minutes, and mapping
+            // with no patch at all survives as long as the session does.
+            if (flag_present(L"prismshade-vtable-clear.flag"))
+               install_vtable_clear(static_cast<MapArg *>(argument));
+            else
+               publish_clear_relay(static_cast<MapArg *>(argument));
+         }
+         else
+            trace_line("map-only", 1);
          if (flag_present(L"prismshade-om-relay.flag"))
             publish_om_relay(static_cast<MapArg *>(argument));
       }

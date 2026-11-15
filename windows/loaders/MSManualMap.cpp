@@ -3479,6 +3479,18 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          }
       }
    }
+   // Feed mode needs the live swapchain object too: the vtable route reaches the
+   // device through it, and the scan that would have found it lives in the
+   // non-feed branch above.
+   if (feedOnly && argument.swapchainObject == 0) {
+      DWORD64 chain = 0;
+      const DWORD64 presentSlot = discover_remote_present(process, targetPid, &chain);
+      if (chain != 0 && presentSlot != 0) {
+         argument.swapchainObject = chain;
+         log("MANUALMAP feed-swapchain object=0x%llxXX",
+            static_cast<unsigned long long>(chain));
+      }
+   }
    // Feed mode: the mid-frame entry is d3d11's OMSetRenderTargets.  The host's own
    // device supplies the vtable slot, the module build supplies the rest, and the
    // record is seeded here so the image only has to decode the prologue - a device
