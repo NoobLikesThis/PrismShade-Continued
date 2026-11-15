@@ -479,13 +479,15 @@ volatile LONG gBreakArmed = 0;
 LONG CALLBACK ps_clear_break(EXCEPTION_POINTERS *info)
 {
    if (info == nullptr || info->ExceptionRecord == nullptr) return EXCEPTION_CONTINUE_SEARCH;
-   if (info->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
+   const DWORD code = info->ExceptionRecord->ExceptionCode;
+   const bool guard = code == EXCEPTION_GUARD_PAGE;
+   if (!guard && code != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
    if (gClearTarget == 0
        || reinterpret_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionAddress) != gClearTarget)
       return EXCEPTION_CONTINUE_SEARCH;
    auto *context = reinterpret_cast<ID3D11DeviceContext *>(info->ContextRecord->Rcx);
    auto *view = reinterpret_cast<ID3D11DepthStencilView *>(info->ContextRecord->Rdx);
-   info->ContextRecord->Dr6 = 0;
+   if (!guard) info->ContextRecord->Dr6 = 0;
    __try {
       if (gDevice == nullptr && context != nullptr) {
          gContext = context;
@@ -562,6 +564,55 @@ void WINAPI ps_deferred_break(void *, unsigned char)
    trace_line("break-thread", 1);
    const bool ok = install_clear_break(static_cast<MapArg *>(gDeferredArg));
    trace_line("break-armed", ok ? 1U : 0U);
+}
+
+// Guard route: the bytes never change.  PAGE_GUARD on the page raises a first-chance
+// exception the next time anything there executes, we read the depth view out of the
+// registers, and a timer re-arms the guard.  No thread is ever suspended, which is
+// the thing that ends a session in seconds.
+std::uintptr_t gGuardPage = 0;
+DWORD gGuardOriginal = 0;
+HANDLE gGuardTimer = nullptr;
+
+void CALLBACK ps_guard_rearm(void *, unsigned char)
+{
+   if (gGuardPage == 0) return;
+   DWORD old = 0;
+   VirtualProtect(reinterpret_cast<void *>(gGuardPage), 0x1000,
+      gGuardOriginal | PAGE_GUARD, &old);
+}
+
+void WINAPI ps_guard_install(void *, unsigned char)
+{
+   auto *arg = static_cast<MapArg *>(gDeferredArg);
+   if (arg == nullptr || arg->bridgeBase == 0) return;
+   auto *bridgeBase = reinterpret_cast<unsigned char *>(
+      static_cast<std::uintptr_t>(arg->bridgeBase));
+   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+      bridgeBase + prismshade::windows::BridgeClearOffset);
+   const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
+   if (entry == 0) { trace_line("guard-entry-missing"); return; }
+   if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
+      trace_line("guard-veh-failed");
+      return;
+   }
+   gClearTarget = entry;
+   gGuardPage = entry & ~static_cast<std::uintptr_t>(0xFFF);
+   MEMORY_BASIC_INFORMATION info{};
+   if (VirtualQuery(reinterpret_cast<void *>(gGuardPage), &info, sizeof(info)) == 0) {
+      trace_line("guard-query-failed");
+      return;
+   }
+   gGuardOriginal = info.Protect;
+   DWORD old = 0;
+   if (!VirtualProtect(reinterpret_cast<void *>(gGuardPage), 0x1000,
+         gGuardOriginal | PAGE_GUARD, &old)) {
+      trace_line("guard-protect-failed", static_cast<unsigned>(GetLastError()));
+      return;
+   }
+   CreateTimerQueueTimer(&gGuardTimer, nullptr,
+      reinterpret_cast<WAITORTIMERCALLBACK>(ps_guard_rearm), nullptr, 100, 100, 0);
+   trace_line("guard-clear", static_cast<unsigned>(entry & 0xFFFF));
 }
 
 bool install_clear_break(MapArg *arg)
@@ -1153,12 +1204,13 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                // A thread of our own never starts inside this client, and the entry
                // thread cannot block (the map is only delivered when it returns), so
                // the install rides a system timer-queue thread instead.
-               HANDLE timer = nullptr;
-               const BOOL queued = CreateTimerQueueTimer(&timer, nullptr,
-                  reinterpret_cast<WAITORTIMERCALLBACK>(ps_deferred_break), nullptr,
-                  20000, 0, WT_EXECUTEONLYONCE);
-               trace_line(queued ? "break-timer" : "break-timer-failed",
-                  static_cast<unsigned>(GetLastError()));
+               // PAGE_GUARD on the clear page wedges the client: the page holds hot
+               // neighbours, every execution traps, and re-arming it turns the
+               // renderer into an exception storm.  Off unless asked for by name.
+               if (flag_present(L"prismshade-guard.flag"))
+                  ps_guard_install(nullptr, 0);
+               else
+                  trace_line("hook-off", 1);
             }
          }
          else

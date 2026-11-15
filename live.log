@@ -1,65 +1,61 @@
-EXTERNAL attach ok=1 pid=44276 detail=attached-limited
-MANUALMAP swapchain-scan progress bytes=268615680 regions=141 hits=0
-MANUALMAP swapchain-scan progress bytes=537509888 regions=142 hits=0
-MANUALMAP swapchain-scan progress bytes=805748736 regions=145 hits=0
-MANUALMAP swapchain-scan progress bytes=1074642944 regions=146 hits=0
-MANUALMAP swapchain-scan progress bytes=1342226432 regions=215 hits=1
-MANUALMAP swapchain-scan progress bytes=1611198464 regions=421 hits=1
-MANUALMAP swapchain-scan progress bytes=1879764992 regions=464 hits=1
-MANUALMAP swapchain-scan progress bytes=2147708928 regions=587 hits=1
-MANUALMAP swapchain-scan progress bytes=2416934912 regions=635 hits=1
-MANUALMAP swapchain-scan progress bytes=2684874752 regions=2312 hits=1
-MANUALMAP swapchain-scan stats regions=2446 bytes=2728677376 readfail=0 dxgi=0x7ffb54690000 span=1323008
-MANUALMAP present-discovered slot=0x7ffb546984c0 offset=0x84c0 swapchain=0x2574d35a540 ref=140717430554952
-MANUALMAP mapped private-base=00000258FA6E0000 size=188416
-MANUALMAP pdata fn=0x7ffb5a950a90 table=0x258fa708000 count=414
-MANUALMAP bridge=00000258FBD30000 size=1048576
-MANUALMAP nt-stub delivered=1 address=0x258fa711000
+EXTERNAL attach ok=1 pid=41192 detail=attached-limited
+MANUALMAP swapchain-scan progress bytes=269283328 regions=356 hits=0
+MANUALMAP swapchain-scan progress bytes=537067520 regions=500 hits=0
+MANUALMAP swapchain-scan progress bytes=805404672 regions=524 hits=0
+MANUALMAP swapchain-scan progress bytes=1073840128 regions=524 hits=0
+MANUALMAP swapchain-scan progress bytes=1342210048 regions=525 hits=0
+MANUALMAP swapchain-scan progress bytes=1611366400 regions=530 hits=0
+MANUALMAP swapchain-scan progress bytes=1879224320 regions=676 hits=1
+MANUALMAP swapchain-scan progress bytes=2148524032 regions=709 hits=1
+MANUALMAP swapchain-scan progress bytes=2416500736 regions=734 hits=1
+MANUALMAP swapchain-scan progress bytes=2684354560 regions=1114 hits=1
+MANUALMAP swapchain-scan stats regions=2520 bytes=2788016128 readfail=0 dxgi=0x7ffb54690000 span=1323008
+MANUALMAP present-discovered slot=0x7ffb546984c0 offset=0x84c0 swapchain=0x283ef63f1d0 ref=140717430554952
+MANUALMAP mapped private-base=00000283FF570000 size=188416
+MANUALMAP pdata fn=0x7ffb5a950a90 table=0x283ff598000 count=413
+MANUALMAP bridge=00000283FFB90000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x283ff5a1000
 MANUALMAP present-signature 48 89 5c 24 10 48 89 74
 MANUALMAP present-derived 0x7ffb546984c0 build-match=1
 MANUALMAP present-head 48 89 5c 24 10 48 89 74
 MANUALMAP dxgi-build remote-stamp=a95b76fb remote-size=1323008 local-stamp=a95b76fb local-size=1323008 present-rva=0x84c0
 MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffb546984c0 draw=0x7ffb50a83540 drawidx=0x7ffb50a835a0
-MANUALMAP trampoline=0x258fa720000 size=32768
+MANUALMAP trampoline=0x283ff5b0000 size=32768
 MANUALMAP factory-target address=0x7ffb546a03e0
-MANUALMAP swapchain-scan progress bytes=268615680 regions=141 hits=0
-MANUALMAP swapchain-scan progress bytes=537509888 regions=142 hits=0
-MANUALMAP swapchain-scan progress bytes=805748736 regions=145 hits=0
-MANUALMAP swapchain-scan progress bytes=1074642944 regions=146 hits=0
-MANUALMAP swapchain-scan progress bytes=1342291968 regions=214 hits=1
-MANUALMAP swapchain-scan progress bytes=1611264000 regions=420 hits=1
-MANUALMAP swapchain-scan progress bytes=1879830528 regions=463 hits=1
-MANUALMAP swapchain-scan progress bytes=2148003840 regions=591 hits=1
-MANUALMAP swapchain-scan progress bytes=2416066560 regions=652 hits=1
-MANUALMAP swapchain-scan stats regions=2409 bytes=2608521216 readfail=0 dxgi=0x7ffb54690000 span=1323008
-MANUALMAP present-discovered slot=0x7ffb546984c0 offset=0x84c0 swapchain=0x2574d35a540 ref=140717430554952
-MANUALMAP feed-swapchain object=0x2574d35a540XXMANUALMAP om entry=0x7ffb50a88950 clear=0x7ffb50acbcd0 seeded=1/1
-MANUALMAP context-object 0x6a831fc770 table=0x7ffb50b034f8 clear=0x7ffb50acbcd0
-MANUALMAP context-object 0x6a831fd410 table=0x7ffb50b034f8 clear=0x7ffb50acbcd0
-MANUALMAP context-object 0x6a831fd4f0 table=0x7ffb50b034f8 clear=0x7ffb50acbcd0
-MANUALMAP context-supplied=0x6a831fc770
+MANUALMAP swapchain-scan progress bytes=269283328 regions=356 hits=0
+MANUALMAP swapchain-scan progress bytes=537067520 regions=500 hits=0
+MANUALMAP swapchain-scan progress bytes=805404672 regions=524 hits=0
+MANUALMAP swapchain-scan progress bytes=1073840128 regions=524 hits=0
+MANUALMAP swapchain-scan progress bytes=1342210048 regions=525 hits=0
+MANUALMAP swapchain-scan progress bytes=1611366400 regions=530 hits=0
+MANUALMAP swapchain-scan progress bytes=1879224320 regions=676 hits=1
+MANUALMAP swapchain-scan progress bytes=2147704832 regions=714 hits=1
+MANUALMAP swapchain-scan progress bytes=2416730112 regions=739 hits=1
+MANUALMAP swapchain-scan stats regions=2522 bytes=2671955968 readfail=0 dxgi=0x7ffb54690000 span=1323008
+MANUALMAP present-discovered slot=0x7ffb546984c0 offset=0x84c0 swapchain=0x283ef63f1d0 ref=140717430554952
+MANUALMAP feed-swapchain object=0x283ef63f1d0XXMANUALMAP om entry=0x7ffb50a88950 clear=0x7ffb50acbcd0 seeded=1/1
 MANUALMAP exec-region bytes=102400 widest=102400 floor=40960 OVER
 MANUALMAP tail-wait sleep=0x7ffb59a40e50 room=131
 MANUALMAP stub-image entry=0 blob-at=16
 MANUALMAP entry-page protect=0x20 state=0x1000 size=0x17000
 MANUALMAP entry-bytes 33 c9 e9 09 00 00 00 cc
-MANUALMAP entry-addr base=0x258fa6e0000 entry=0x258fa6e3320 rva=0x3330
-MANUALMAP tpio-dispatched stub=0x258fbe30000
+MANUALMAP entry-addr base=0x283ff570000 entry=0x283ff573280 rva=0x3290
+MANUALMAP tpio-dispatched stub=0x283ff5c0000
 MANUALMAP stub-started
-MANUALMAP headers blank=1 base=00000258FA6E0000
-MANUALMAP headers blanked base=00000258FA6E0000 ok=1
+MANUALMAP headers blank=1 base=00000283FF570000
+MANUALMAP headers blanked base=00000283FF570000 ok=1
 MANUALMAP watch t=0ms stage=0
-MANUALMAP om relay probe read=1 bridge=258fbd30000 seq=1 bytes=0 steps=0 tramp=0 want=258fa720000
-MANUALMAP om relay probe read=1 bridge=258fbd30000 seq=1 bytes=0 steps=0 tramp=0 want=258fa720000
-MANUALMAP om relay probe read=1 bridge=258fbd30000 seq=1 bytes=0 steps=0 tramp=0 want=258fa720000
+MANUALMAP om relay probe read=1 bridge=283ffb90000 seq=1 bytes=0 steps=0 tramp=0 want=283ff5b0000
+MANUALMAP om relay probe read=1 bridge=283ffb90000 seq=1 bytes=0 steps=0 tramp=0 want=283ff5b0000
+MANUALMAP om relay probe read=1 bridge=283ffb90000 seq=1 bytes=0 steps=0 tramp=0 want=283ff5b0000
 MANUALMAP entry-result result=0 stage=0 peak=0
 MANUALMAP detour-counts om33=0 om34=0 clear=0 held=0 samples=0 ok=0 shader=0 no-held=0
-MANUALMAP complete remote-base=00000258FA6E0000
-EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x2574d35a540
+MANUALMAP complete remote-base=00000283FF570000
+EXTERNAL load producer=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\PrismShadeProducer.dll delivered=1 swapchain=0x283ef63f1d0
 EXTERNAL hit=0
-EXTERNAL flip file-missing pid=44276
+EXTERNAL flip file-missing pid=41192
 EXTERNAL hit-later=0
-EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-44276
+EXTERNAL server pipe=\\.\pipe\PrismShadeDepth-41192
 EXTERNAL reshade loaded=0 stage=skipped overlay-process path=C:\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts\client\dxgi.dll
 EXTERNAL offsets cache=hit build=024d48af-94c2000 table-rva=0x8267e40
 EXTERNAL stub armed=0 mapped=0
@@ -71,32 +67,29 @@ EXTERNAL tick=0 alive=1
 EXTERNAL proxy section=missing
 EXTERNAL shared-read sequence=0
 EXTERNAL place=920587237 detail=place loaded
-EXTERNAL frame=1 source=game points=282 sent=0 connected=0 alive=1 shared=0/1 place=920587237 cpu-ms=179.85 read-ms=21.72 splat-ms=151.43 parts=7324 anchored=7199 hits=0 range=7324 begin=25737a000d0
+EXTERNAL frame=1 source=game points=1292 sent=0 connected=0 alive=1 shared=0/1 place=920587237 cpu-ms=121.37 read-ms=8.88 splat-ms=106.07 parts=7071 anchored=6971 hits=0 range=7071 begin=283b41700d0
 EXTERNAL tick=1 alive=1
 EXTERNAL shared-read sequence=0
 EXTERNAL tick=2 alive=1
 EXTERNAL shared-read sequence=0
 EXTERNAL tick=3 alive=1
 EXTERNAL tick=4 alive=1
-EXTERNAL depth pipe connect-timeout pid=44276
-EXTERNAL depth coverage=98.7% near=10.94m far=185.97m
-EXTERNAL map 48x18
-@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
-@@@@@@@@@@@@@@%%%%%%%%%%%%%%%%%%@@@@@@@@@@@@@@@@
-@@@@@@@@@@@@@@%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%@%%%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%%@@@%%%%%%%%%%%%%%%%%%%%%%
-%%%%%%%%%%%%%%%%%%%%%%@@@@@%%%%%%%%%%%%%%%%%%%%%
-#####################@@@@@@#####################
-#######################@@###################### 
-#######################@@####################   
-############################################    
-#############################################   
-############################################### 
-################################################
-################################################
-EXTERNAL result frames=14 sent=0 alive=0
+EXTERNAL depth pipe connect-timeout pid=41192
+EXTERNAL frame=31 source=game points=1292 sent=0 connected=0 alive=1 shared=0/31 place=920587237 cpu-ms=123.94 read-ms=1.51 splat-ms=132.16 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL depth pipe connect-timeout pid=41192
+EXTERNAL frame=61 source=game points=1291 sent=0 connected=0 alive=1 shared=0/61 place=920587237 cpu-ms=132.03 read-ms=0.81 splat-ms=131.11 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL depth pipe connect-timeout pid=41192
+EXTERNAL frame=91 source=game points=1292 sent=0 connected=0 alive=1 shared=0/91 place=920587237 cpu-ms=124.57 read-ms=1.24 splat-ms=111.17 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL proxy section=missing
+EXTERNAL frame=121 source=game points=1291 sent=0 connected=0 alive=1 shared=0/121 place=920587237 cpu-ms=120.54 read-ms=1.46 splat-ms=115.30 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=151 source=game points=1292 sent=0 connected=0 alive=1 shared=0/151 place=920587237 cpu-ms=126.60 read-ms=0.95 splat-ms=115.52 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=181 source=game points=1291 sent=0 connected=0 alive=1 shared=0/181 place=920587237 cpu-ms=117.46 read-ms=0.88 splat-ms=109.97 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=211 source=game points=1291 sent=0 connected=0 alive=1 shared=0/211 place=920587237 cpu-ms=117.14 read-ms=1.00 splat-ms=115.47 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL proxy section=missing
+EXTERNAL frame=241 source=game points=1291 sent=0 connected=0 alive=1 shared=0/241 place=920587237 cpu-ms=118.19 read-ms=0.86 splat-ms=115.55 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=271 source=game points=1291 sent=0 connected=0 alive=1 shared=0/271 place=920587237 cpu-ms=117.35 read-ms=0.79 splat-ms=105.20 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=301 source=game points=1291 sent=0 connected=0 alive=1 shared=0/301 place=920587237 cpu-ms=130.68 read-ms=1.05 splat-ms=116.30 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=331 source=game points=1292 sent=0 connected=0 alive=1 shared=0/331 place=920587237 cpu-ms=135.83 read-ms=1.40 splat-ms=135.37 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL proxy section=missing
+EXTERNAL frame=361 source=game points=1291 sent=0 connected=0 alive=1 shared=0/361 place=920587237 cpu-ms=134.37 read-ms=1.75 splat-ms=148.89 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0
+EXTERNAL frame=391 source=game points=1291 sent=0 connected=0 alive=1 shared=0/391 place=920587237 cpu-ms=127.15 read-ms=0.67 splat-ms=118.11 parts=7071 anchored=0 hits=6971 range=7071 begin=283b41700d0

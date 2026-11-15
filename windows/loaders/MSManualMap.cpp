@@ -3624,7 +3624,12 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // Hand the producer a context object: walking COM for it inside the
       // client is what ends a session in seconds.
       {
-         const DWORD64 clientD3d11 = remote_module_base(targetPid, L"d3d11.dll");
+         // The scan reads gigabytes of the client's heap.  It is off by default: the
+         // sessions that ran it died young even with nothing installed.
+         wchar_t scanMode[8]{};
+         const bool wantScan = GetEnvironmentVariableW(L"PRISMSHADE_SCAN_CONTEXT", scanMode, 8) > 0;
+         const DWORD64 clientD3d11 = wantScan
+            ? remote_module_base(targetPid, L"d3d11.dll") : 0;
          if (clientD3d11 != 0) {
             argument.contextCount = static_cast<DWORD>(scan_context_objects(process,
                // Slot 53 alone identifies a context table; requiring the OM slot as

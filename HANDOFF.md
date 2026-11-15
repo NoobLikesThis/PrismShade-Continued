@@ -2961,3 +2961,23 @@ so that is the way to get deferred work in.
 Next: arm only the thread that actually clears. The VEH can tell us which thread
 first hits the breakpoint - arm one thread at a time, lazily, and never suspend a
 thread that is inside the renderer's wait path.
+
+## 15 Nov - the guard wedged the client; default is now a silent map
+
+```
+PAGE_GUARD on the clear page    client alive but unresponsive (no frames, no input)
+                                the page holds hot neighbours, every exec traps,
+                                and the 100 ms re-arm keeps it trapping
+guard off, hook-off             alive 90 s, 391 frames, host frames advancing
+```
+
+Deferred installs are impossible here (CreateThread returns a live handle whose
+routine never runs; timer callbacks never fire), the client's heap scan is heavy
+enough to end sessions on its own (off by default now, `PRISMSHADE_SCAN_CONTEXT=1`
+turns it back on), and every install that has worked so far costs the session:
+code page ~115 s, vtable swap seconds, guard wedges it.
+
+So the default now maps the producer and installs nothing (`hook-off`). That is the
+only configuration measured to keep the client alive and responsive. The guard route
+is behind `prismshade-guard.flag`, the code patch behind `prismshade-code-patch.flag`,
+the object vtable behind `prismshade-vptr.flag`.
