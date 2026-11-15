@@ -53,7 +53,7 @@ survives two minutes.
    ```
    It attaches to the running `RobloxPlayerBeta`, never launches or kills anything,
    sets `%TEMP%\prismshade-present-feed.flag` + `prismshade-present-bare.flag`, and
-   runs `ps-host-l.exe external <pid> 0` with `PRISMSHADE_LOAD_PRODUCER` and
+   runs `ps-host-m.exe external <pid> 0` with `PRISMSHADE_LOAD_PRODUCER` and
    `PRISMSHADE_FEED_ONLY=1`.
 3. Read `%TEMP%\prismshade-producer-<pid>.txt`:
    * `clear-relay=13` then `clear-enter` → the entry is installed and firing.
@@ -121,7 +121,10 @@ slots in use: `+0x000` Present, `+0x080` slot 33, `+0x0C0` slot 34, `+0x0E0` slo
 ## Honest open questions
 
 1. Does the clear detour get a view and does the copy land? Untested — the build is
-   staged (ps-host-l.exe) but no run has been made against a live place.
+   staged (ps-host-m.exe) but no run has been made against a live place. Note the
+   host that seeded slot 53 was rebuilt after a str_replace silently no-op'd: the
+   previous ps-host-l.exe computed the clear address and never wrote it to the
+   bridge, so a run with it would have logged `clear-entry-missing` and nothing else.
 2. Even with a successful copy, the session still ends inside ~50 s once a code page
    is patched. `exec-region bytes=98304` is over Hyperion's 40960-byte YARA floor, so
    the mapped image is itself a candidate for the sweep. Shrinking the image under

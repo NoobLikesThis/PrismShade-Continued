@@ -32,7 +32,7 @@ Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
 $env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
 $env:PRISMSHADE_FEED_ONLY = '1'
 
-$hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-l.exe') `
+$hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-m.exe') `
    -ArgumentList @('external', "$pidTarget", '0') -RedirectStandardOutput $log `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id)"

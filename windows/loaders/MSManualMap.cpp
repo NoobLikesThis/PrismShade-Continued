@@ -3534,8 +3534,19 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          write_remote(process, reinterpret_cast<void *>(
             static_cast<std::uintptr_t>(argument.bridgeBase) + BridgeRelayOffset),
             &seededUav, sizeof(seededUav));
-      log("MANUALMAP om entry=0x%llx seeded=%u\n",
-         static_cast<unsigned long long>(omEntry), omEntry != 0 ? 1U : 0U);
+      // The clear entry is the one this client hands a depth view to.  Its record
+      // has to exist before dispatch or the image has nothing to decode.
+      BridgeRelayImage seededClear{};
+      seededClear.sequence = 1;
+      seededClear.entry = clearEntry;
+      if (clearEntry != 0)
+         write_remote(process, reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(argument.bridgeBase) + BridgeClearOffset),
+            &seededClear, sizeof(seededClear));
+      log("MANUALMAP om entry=0x%llx clear=0x%llx seeded=%u/%u\n",
+         static_cast<unsigned long long>(omEntry),
+         static_cast<unsigned long long>(clearEntry),
+         omEntry != 0 ? 1U : 0U, clearEntry != 0 ? 1U : 0U);
    }
    if (!write_remote(process, payload, &argument, sizeof(argument))) {
       log("MANUALMAP payload-write-failed error=%lu\n", GetLastError());
