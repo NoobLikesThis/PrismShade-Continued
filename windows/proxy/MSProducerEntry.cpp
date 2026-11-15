@@ -266,6 +266,20 @@ bool publish_relay(MapArg *arg, void *entryAddress, void *detour, std::size_t re
    auto *steps = reinterpret_cast<prismshade::windows::BridgeRelayStep *>(base + stepsAt);
    auto *entry = static_cast<const unsigned char *>(entryAddress);
 
+   // A second attach to the same client would steal our own jump instead of the
+   // client's prologue, build a trampoline that jumps to itself, and take the
+   // session with it.  Our jump starts with `mov rax, imm64`, so two bytes are
+   // enough to know the entry is already ours.
+   __try {
+      if (entry[0] == 0x48 && entry[1] == 0xB8) {
+         record->sequence = 0;
+         trace_line("entry-already-patched");
+         return false;
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      trace_line("entry-unreadable");
+      return false;
+   }
    record->sequence = 1;
    std::uint32_t count = 0;
    std::size_t done = 0;
@@ -322,6 +336,12 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
          trace_line("clear-trampoline-fault");
       }
    }
+   {
+      static unsigned viewTraces = 0;
+      if (view != nullptr && viewTraces < 3) { ++viewTraces; trace_line("clear-view", viewTraces); }
+      static unsigned nullTraces = 0;
+      if (view == nullptr && nullTraces < 3) { ++nullTraces; trace_line("clear-null-view", nullTraces); }
+   }
    if (flag_present(L"prismshade-present-nocap.flag")) return;
    static DWORD lastCopy = 0;
    const DWORD now = GetTickCount();
@@ -346,9 +366,10 @@ bool publish_clear_relay(MapArg *arg)
    if (entry == nullptr) { trace_line("clear-entry-missing"); return false; }
    const bool ok = publish_relay(arg, entry, reinterpret_cast<void *>(&ps_clear_depth),
       prismshade::windows::BridgeClearOffset, prismshade::windows::BridgeClearStepsOffset,
-      0xE0, "clear-relay", "clear-relay-refused");
+      // 64-byte slots: the host refuses anything else, and 0xE0 is only 32-aligned.
+      0x100, "clear-relay", "clear-relay-refused");
    if (ok) gRealClear = reinterpret_cast<ClearFn>(
-      static_cast<std::uintptr_t>(arg->trampolineBase + 0xE0));
+      static_cast<std::uintptr_t>(arg->trampolineBase + 0x100));
    return ok;
 }
 

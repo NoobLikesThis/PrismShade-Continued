@@ -2798,3 +2798,25 @@ record lives at `BridgeClearOffset` 0x200, steps 0x240, ack 0x2C0, trampoline pa
 
 Only that one page is patched by default now; the OM relay is behind
 `prismshade-om-relay.flag`. Fewer patched pages, longer sessions.
+
+## 15 Nov - SAC off; clear detour live; two defects found by running it
+
+```
+SAC        VerifiedAndReputablePolicyState = 0
+attach     artifacts\prismshade-injector.exe external <pid> 0, no renaming, no resign
+clear      clear-relay=12, host "trampoline bytes=24 promoted entry-flip=1"
+           clear-enter 1..3, clear-heartbeat through 2700 in 60 s
+```
+
+1. The clear record asked for trampoline slot `page+0xE0`. The host refuses any
+   trampoline that is not 64-byte aligned and 0xE0 is 32, so every clear record was
+   rejected with `om relay: refusing record`. Slot is `page+0x100` now.
+2. Attaching a second time to the same client steals our own `mov rax, imm64` jump as
+   if it were the client's prologue, builds a trampoline that jumps to itself, and
+   ends the session - that is what the 41.7k-call run died of, not the client
+   detecting the patch. `publish_relay` now refuses an entry that already starts
+   `48 B8` and logs `entry-already-patched`.
+
+Untested after the fix: `clear-view` / `capture=` on a fresh client in a place. The
+client used for the live clear run was already patched by an earlier attach, so a
+new session is required before reading anything into its numbers.

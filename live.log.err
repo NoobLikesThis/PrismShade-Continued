@@ -15,17 +15,8 @@ DEBUG ssn name=NtResumeThread ssn=0x52
 DEBUG ssn name=NtGetContextThread ssn=0xfb
 DEBUG ssn name=NtSetContextThread ssn=0x19b
 DEBUG ssn name=NtTerminateThread ssn=0x53
-DEBUG hook[0] local=00007FF863AA84C0 owner=dxgi.dll remoteBase=00007FF863AA0000 addr=00007FF863AA84C0
-DEBUG hook[1] local=00007FF860263540 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF860263540
-DEBUG hook[2] local=00007FF8602635A0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602635A0
-DEBUG hook[3] local=00007FF86025EBC0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF86025EBC0
-DEBUG hook[4] local=00007FF8602631B0 owner=d3d11.dll remoteBase=00007FF860110000 addr=00007FF8602631B0
-LOADER tamper=none
-LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
-LOADER ans=0x0 lasterror=577 ran=1 module=0
-LOADER tamper=none
-LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
-LOADER ans=0x0 lasterror=577 ran=1 module=0
-LOADER tamper=none
-LOADER module=C:\WINDOWS\SYSTEM32\dxgi.dll
-LOADER ans=0x0 lasterror=577 ran=1 module=0
+DEBUG hook[0] local=00007FFB546984C0 owner=dxgi.dll remoteBase=00007FFB54690000 addr=00007FFB546984C0
+DEBUG hook[1] local=00007FFB50A83540 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A83540
+DEBUG hook[2] local=00007FFB50A835A0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A835A0
+DEBUG hook[3] local=00007FFB50A7EBC0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A7EBC0
+DEBUG hook[4] local=00007FFB50A831B0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A831B0

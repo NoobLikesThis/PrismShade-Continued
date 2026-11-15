@@ -1,6 +1,4 @@
-# Attach to the client Olivia already has in a place.  Nothing is launched and
-# nothing is killed: the pid is the one on screen, and the only files touched are
-# the flags the image reads.
+# Attach the feeder host to an already-running client without killing or relaunching it.
 param(
    [int]$Seconds = 90,
    [switch]$NoCopy
@@ -25,6 +23,7 @@ if ($NoCopy) { Set-Content -Path $noCapFlag -Value '1' -NoNewline }
 else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 # Present must not be patched: that route ends the client in three frames.
 Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
+Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
 
 $log = Join-Path $root 'live.log'
@@ -32,7 +31,8 @@ Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
 $env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
 $env:PRISMSHADE_FEED_ONLY = '1'
 
-$hostProc = Start-Process -FilePath (Join-Path $root 'ps-host-m.exe') `
+$hostPath = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
+$hostProc = Start-Process -FilePath $hostPath `
    -ArgumentList @('external', "$pidTarget", '0') -RedirectStandardOutput $log `
    -RedirectStandardError "$log.err" -PassThru -WindowStyle Hidden
 Write-Output "host pid=$($hostProc.Id)"
@@ -46,7 +46,7 @@ Write-Output "client_alive=$(-not $client.HasExited)"
 Get-Content (Join-Path $temp "prismshade-producer-$pidTarget.txt") -ErrorAction SilentlyContinue |
    Select-Object -Last 25 | ForEach-Object { "TRACE $_" }
 Get-Content $log -ErrorAction SilentlyContinue |
-   Where-Object { $_ -match 'om entry|om relay|entry-result|detour-counts|shared|proxy' } |
+   Where-Object { $_ -match 'om entry|om relay|clear|entry-result|detour-counts|shared|proxy' } |
    Select-Object -First 12 | ForEach-Object { "HOST $_" }
 if (-not $hostProc.HasExited) { $hostProc.Kill(); Write-Output 'host killed' }
 else { Write-Output "host exited code=$($hostProc.ExitCode)" }

@@ -10,10 +10,10 @@ if ($ClientPid -eq 0) {
 }
 Write-Output "dump pid=$ClientPid out=$OutDir"
 Remove-Item $OutDir -Recurse -Force -ErrorAction SilentlyContinue
-$tool = Join-Path $root 'ps-dump-3.exe'
+$tool = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
 $run = Start-Process -FilePath $tool -ArgumentList @('dump', "$ClientPid", $OutDir) `
    -NoNewWindow -Wait -PassThru
 Write-Output "dump exit=$($run.ExitCode)"
 Get-ChildItem $OutDir -ErrorAction SilentlyContinue | ForEach-Object { "FILE $($_.Name) $($_.Length)" }
-$text = Join-Path $OutDir 'offsets.txt'
+$text = Join-Path $OutDir 'offsets.json'
 if (Test-Path $text) { Get-Content $text | ForEach-Object { "DUMP $_" } }
