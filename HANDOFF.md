@@ -2999,3 +2999,20 @@ or five of them is what the client tolerates.
 So patching can deliver depth in bursts, never continuous depth. `-CodePatch
 -RestoreMs N [-IdleMs M -Cycles K]` now drives that budget from the host
 (`PRISMSHADE_RESTORE_MS`, `PRISMSHADE_CYCLE_IDLE_MS`, `PRISMSHADE_CYCLES`).
+
+## 15 Nov - d3d11's rdata is watched as hard as its text
+
+```
+vtable slot 53 swapped, 1 qword in d3d11 rdata    client EXIT at 4 s
+                                                 trace: vtable-slot=13560 then gone
+per-object vtable copy (heap pointer only)        alive, 0 clear calls through it
+```
+
+Swapping the shared method table reaches every context including the cached
+pointers, so the detour would have fired — but the write to that page ends the
+session in seconds, same as an instruction patch.  Every write into d3d11's mapped
+image is fatal; only the map itself is tolerated.
+
+ReShade cannot be dropped into the client folder either.  That leaves the overlay
+side: capture in our own process, no client memory touched.  Route is wired behind
+`prismshade-vtable-slot.flag` and documented here as dead so it is not retried.

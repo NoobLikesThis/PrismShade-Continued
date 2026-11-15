@@ -699,6 +699,40 @@ bool install_vptr_object(MapArg *arg)
    return any;
 }
 
+// Shared-table route: the method table itself lives in d3d11's read-only data, not
+// in its code page.  Swapping the single clear entry there reaches every context at
+// once, including the cached pointers the renderer holds, and writes a qword of
+// data instead of twelve bytes of instructions.
+bool install_vtable_slot(MapArg *arg)
+{
+   bool any = false;
+   for (DWORD index = 0; index < arg->contextCount && index < 8; ++index) {
+      auto *object = reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(arg->contextObjects[index]));
+      if (object == nullptr) continue;
+      auto **table = *reinterpret_cast<void ***>(object);
+      if (table == nullptr) continue;
+      if (table[53] == reinterpret_cast<void *>(&ps_clear_depth)) { any = true; continue; }
+      const auto entry = reinterpret_cast<std::uintptr_t>(table[53]);
+      if (entry < 0x10000) continue;
+      gRealClear = reinterpret_cast<ClearFn>(entry);
+      DWORD old = 0;
+      if (!VirtualProtect(&table[53], sizeof(void *), PAGE_READWRITE, &old)) {
+         trace_line("vtable-slot-protect-failed");
+         continue;
+      }
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&table[53]),
+         reinterpret_cast<void *>(&ps_clear_depth));
+      DWORD ignored = 0;
+      VirtualProtect(&table[53], sizeof(void *), old, &ignored);
+      trace_line("vtable-slot", static_cast<unsigned>(
+         reinterpret_cast<std::uintptr_t>(table) & 0xFFFF));
+      any = true;
+   }
+   if (!any) trace_line("vtable-slot-none");
+   return any;
+}
+
 bool install_vptr_clear(MapArg *arg)
 {
    auto *swap = reinterpret_cast<IDXGISwapChain *>(
@@ -1196,6 +1230,8 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                install_clear_break(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-vptr.flag"))
                install_vptr_object(static_cast<MapArg *>(argument));
+            else if (flag_present(L"prismshade-vtable-slot.flag"))
+               install_vtable_slot(static_cast<MapArg *>(argument));
             else {
                // Hardware breakpoint, armed after the client has settled: no byte
                // of d3d11 changes, no page protection changes, and suspending a

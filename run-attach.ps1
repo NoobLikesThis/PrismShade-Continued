@@ -8,6 +8,8 @@ param(
    [switch]$Canary,
    [int]$RestoreMs = 0,
    [switch]$CodePatch,
+   [switch]$VTableSlot,
+   [switch]$ScanContext,
    [int]$IdleMs = 0,
    [int]$Cycles = 1
 )
@@ -45,6 +47,9 @@ else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
 Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
+if ($ScanContext) { $env:PRISMSHADE_SCAN_CONTEXT = '1' } else { Remove-Item Env:PRISMSHADE_SCAN_CONTEXT -ErrorAction SilentlyContinue }
+if ($VTableSlot) { Set-Content -Path (Join-Path $temp 'prismshade-vtable-slot.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-vtable-slot.flag') -Force -ErrorAction SilentlyContinue }
 if ($CodePatch) { Set-Content -Path (Join-Path $temp 'prismshade-code-patch.flag') -Value '1' -NoNewline }
 else { Remove-Item (Join-Path $temp 'prismshade-code-patch.flag') -Force -ErrorAction SilentlyContinue }
 if ($Canary) { Set-Content -Path (Join-Path $temp 'prismshade-canary.flag') -Value '1' -NoNewline }
