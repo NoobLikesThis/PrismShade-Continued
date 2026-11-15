@@ -1,0 +1,132 @@
+# Handover — PrismShade depth feeder
+
+Written at the point of handover. Everything below is measured on this machine
+unless it says otherwise. `HANDOFF.md` is the append-only run log; this file is the
+state a fresh operator needs before touching anything.
+
+## The goal, as stated
+
+External overlay receives Roblox's real depth from a live client, and the client
+survives two minutes.
+
+## Where it stands
+
+| piece | state |
+| --- | --- |
+| mapper / manual map | works, survives 135 s on its own |
+| bridge page + relay protocol | works, records published and completed by the host |
+| detour body in the mapped image | works, entered on every frame |
+| depth copy (`proxy_depth_capture`) | works when handed a view (proved 3 times) |
+| the view | **not yet captured** — no entry tried so far is handed one |
+| session lifetime | dies within ~50 s once any code page is patched |
+| overlay / ReShade side | already built, reads the shared surface |
+| five review fixes | done, built, in this tree |
+
+## What is proven, and by what
+
+* Patching `dxgi!Present` is fatal regardless of the detour body. A detour that only
+  forwards through its trampoline still shows **three presents and no heartbeat**.
+  Measured with `ps-heartbeat` (every 300 presents) and `om-heartbeat` (every 300
+  entries), plus per-second window/responding polling in `run-feeder.ps1`.
+* `d3d11` slot 33 (`OMSetRenderTargets`), patched alone through the host's
+  trampoline, does **not** kill immediately: 55 500 calls and 185 heartbeats in a
+  menu, 41 700 calls in a place, last heartbeat inside the run.
+* Slot 33 never carries a depth view: `depth == nullptr` on every call, in the menu
+  and in a place. Slot 34 (UAV variant) is never called at all.
+* Slot 53 (`ClearDepthStencilView`) is the call that is handed a depth view on this
+  client — the stub's own counters showed `clear` holding views while `om33/om34`
+  stayed at zero.
+* A `D3D11CreateDevice` inside the client during the map entry **deadlocks the
+  entry** (entry-timeout after 30 s, stage 3). Address discovery must happen in the
+  host, never in the image.
+* Process liveness is meaningless here: a crashed client lingers as a corpse for a
+  minute or more. Only in-image heartbeats and window state mean anything.
+* `DxLayer` (see `docs/re/dxlayer.md`) is Windows Graphics Capture plus its own
+  swapchain and ReShade; it has no depth channel and cannot provide one.
+
+## The next run, exactly
+
+1. Client in a place.
+2. Elevated:
+   ```
+   powershell -File run-attach.ps1 -Seconds 90
+   ```
+   It attaches to the running `RobloxPlayerBeta`, never launches or kills anything,
+   sets `%TEMP%\prismshade-present-feed.flag` + `prismshade-present-bare.flag`, and
+   runs `ps-host-l.exe external <pid> 0` with `PRISMSHADE_LOAD_PRODUCER` and
+   `PRISMSHADE_FEED_ONLY=1`.
+3. Read `%TEMP%\prismshade-producer-<pid>.txt`:
+   * `clear-relay=13` then `clear-enter` → the entry is installed and firing.
+   * `clear-heartbeat=300,600,...` → the client is still running the entry.
+   * `capture=1/2/3` → `proxy_depth_capture` accepted the view: depth is in the
+     shared surface. That is the gate.
+   * `clear-trampoline-fault` → the stolen bytes are wrong for that entry; dump the
+     prologue and re-check the decode.
+
+## Build and stage
+
+```
+cmake --build windows/build-msvc --config Release
+cp windows/build-msvc/Release/PrismShadeProducer.dll windows/build-msvc/artifacts/
+cp windows/build-msvc/artifacts/prismshade-injector.exe ps-host-<letter>.exe
+powershell -File sign-fresh.ps1      # elevated; new cert each time, Root+TrustedPublisher
+```
+
+Rules learned the hard way:
+
+* The host **is** `prismshade-injector.exe`. `ps_map_bench.exe` is not the host; a
+  stale `ps-host-*.exe` runs old code and looks exactly like a flag not working.
+* Smart App Control blocks an unsigned or renamed-without-signing host. New filename
+  + `sign-fresh.ps1` after every host rebuild.
+* One client at a time. A survivor makes the next launch exit during load.
+* `run-feeder.ps1` kills any running client; use `run-attach.ps1` when Olivia is in a
+  place.
+
+## Switches (files in `%TEMP%`, read by the image)
+
+| flag | effect |
+| --- | --- |
+| `prismshade-present-feed.flag` | feeder mode: no clone, no flip, no Present patch |
+| `prismshade-present-bare.flag` | Present detour forwards only (no device/context calls) |
+| `prismshade-present-nocap.flag` | no depth copies, relay still installed |
+| `prismshade-om-relay.flag` | also patch d3d11 slot 33 (off by default) |
+| `prismshade-no-om-relay.flag` | legacy kill switch for the same |
+
+## Where the code sits
+
+```
+windows/proxy/MSProducerEntry.cpp     image entry, relays, detours, capture
+windows/loaders/MSManualMap.cpp       map, seeding, trampoline+jump completion
+windows/transport/MSDepthPacket.h     BridgeRelayImage / steps / record offsets
+windows/proxy/MSProxyDepth.cpp        shared surface + published frame record
+windows/overlay/MSOverlayFeed.cpp     pipe reader (WaitNamedPipe fix)
+windows/external/MSExternalDepth.cpp  depth server (5 s connect window, logged)
+windows/stub/MSDepthStub.cpp          legacy stub hooks (__try fixes), counters
+docs/re/mv-route.md                   MV architecture as established
+docs/re/dxlayer.md                    DxLayer read: colour only, no depth
+```
+
+Bridge page layout (1 MiB, RW):
+
+```
+0x200  clear record      0x240 clear steps     0x2C0 clear ack
+0x400  record (unused now: Present)           0x440 steps   0x4C0 ack
+0x4C8  OM slot-33 record 0x508 steps          0x548 ack
+0x5A0  8 detour counters (read by the host)
+```
+
+Trampoline page is 0x8000 RW allocated by the host, promoted to RX per relay;
+slots in use: `+0x000` Present, `+0x080` slot 33, `+0x0C0` slot 34, `+0x0E0` slot 53.
+
+## Honest open questions
+
+1. Does the clear detour get a view and does the copy land? Untested — the build is
+   staged (ps-host-l.exe) but no run has been made against a live place.
+2. Even with a successful copy, the session still ends inside ~50 s once a code page
+   is patched. `exec-region bytes=98304` is over Hyperion's 40960-byte YARA floor, so
+   the mapped image is itself a candidate for the sweep. Shrinking the image under
+   that floor is the other half of the problem.
+3. If slot 53 also refuses (trampoline fault or no view), the remaining sites in this
+   client are `PSSetShader` (stage 12x in the stub) and `Draw`.
+
+Built by Olivia — https://discord.gg/ojailbreaks
