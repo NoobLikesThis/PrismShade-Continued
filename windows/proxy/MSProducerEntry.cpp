@@ -129,10 +129,17 @@ void attach_lite(IDXGISwapChain *swap)
 // place the view exists: at Present the OM stage has already been cleared.
 void capture_from_view(ID3D11DepthStencilView *depth)
 {
-   if (gDevice == nullptr || gContext == nullptr || depth == nullptr) return;
+   static unsigned noDevice = 0, noResource = 0, noTexture = 0;
+   if (gDevice == nullptr || gContext == nullptr || depth == nullptr) {
+      if (noDevice++ < 3) trace_line("capture-no-device");
+      return;
+   }
    ID3D11Resource *resource = nullptr;
    depth->GetResource(&resource);
-   if (resource == nullptr) return;
+   if (resource == nullptr) {
+      if (noResource++ < 3) trace_line("capture-no-resource");
+      return;
+   }
    ID3D11Texture2D *texture = nullptr;
    if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
          reinterpret_cast<void **>(&texture))) && texture != nullptr) {
@@ -143,10 +150,19 @@ void capture_from_view(ID3D11DepthStencilView *depth)
       if (shape) {
          const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
             texture, ++gFrame);
-         static unsigned reported = 0;
+         static unsigned reported = 0, failed = 0;
          if (copied && reported++ < 3) trace_line("capture", reported);
+         if (!copied && failed++ < 3)
+            trace_line("capture-failed", static_cast<unsigned>(desc.Width) << 16 | desc.Height);
+      } else {
+         static unsigned shapeTraces = 0;
+         if (shapeTraces++ < 3)
+            trace_line("capture-shape", static_cast<unsigned>(desc.Width) << 16
+               | static_cast<unsigned>(desc.Height & 0xFFFF));
       }
       texture->Release();
+   } else if (noTexture++ < 3) {
+      trace_line("capture-no-texture");
    }
    resource->Release();
 }
@@ -334,6 +350,18 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
          gRealClear(context, view, clearFlags, depthValue, stencil);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
          trace_line("clear-trampoline-fault");
+      }
+   }
+   // Present is never patched, so nothing else fills gDevice: the clear call is the
+   // only entry point that runs, and the context it is handed can name the device.
+   if (gDevice == nullptr && gContext == nullptr && context != nullptr) {
+      gContext = context;
+      gContext->AddRef();
+      ID3D11Device *device = nullptr;
+      context->GetDevice(&device);
+      if (device != nullptr) {
+         gDevice = device;
+         trace_line("clear-device", 1);
       }
    }
    {

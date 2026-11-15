@@ -46,7 +46,7 @@ Write-Output "client_alive=$(-not $client.HasExited)"
 Get-Content (Join-Path $temp "prismshade-producer-$pidTarget.txt") -ErrorAction SilentlyContinue |
    Select-Object -Last 25 | ForEach-Object { "TRACE $_" }
 Get-Content $log -ErrorAction SilentlyContinue |
-   Where-Object { $_ -match 'om entry|om relay|clear|entry-result|detour-counts|shared|proxy' } |
-   Select-Object -First 12 | ForEach-Object { "HOST $_" }
+   Where-Object { $_ -match 'EXTERNAL|sequence|proxy|points=' } |
+   Select-Object -Last 14 | ForEach-Object { "HOST $_" }
 if (-not $hostProc.HasExited) { $hostProc.Kill(); Write-Output 'host killed' }
 else { Write-Output "host exited code=$($hostProc.ExitCode)" }

@@ -2820,3 +2820,27 @@ clear      clear-relay=12, host "trampoline bytes=24 promoted entry-flip=1"
 Untested after the fix: `clear-view` / `capture=` on a fresh client in a place. The
 client used for the live clear run was already patched by an earlier attach, so a
 new session is required before reading anything into its numbers.
+
+## 15 Nov - depth captured through the clear entry (SAC off)
+
+Four launches straight into `roblox://experiences/start?placeId=920587237`, one attach
+each, host run from `artifacts\prismshade-injector.exe`.
+
+```
+clear-relay=12                       host: trampoline bytes=24 promoted entry-flip=1
+clear-enter 1..3
+clear-view 1..3                      the fourth argument is a real depth view
+clear-device=1                       device taken from the context, not from Present
+capture=1,2,3                        proxy_depth_capture succeeded three times
+clear-heartbeat 300/600/900          entry alive past 900 calls
+HOST EXTERNAL proxy section=open     shared block created on the producer side
+client_alive=True at 70 s            (two later sessions ended at 21 s and 27 s)
+```
+
+Why it had never worked: Present is never patched, so `gDevice` stayed null and every
+capture returned at the first check. The clear detour now takes the device from the
+context it is handed (`clear-device`), which is the only entry point that runs.
+
+Not proven: pixel content. `capture=` says the copy call succeeded; nothing yet reads
+the produced block back and compares it to the view. Session length is still 20-70 s
+on some launches with the entry patched.
