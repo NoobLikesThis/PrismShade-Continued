@@ -63,6 +63,27 @@ survives two minutes.
    * `clear-trampoline-fault` → the stolen bytes are wrong for that entry; dump the
      prologue and re-check the decode.
 
+## Offsets, and what a re-dump actually gives you
+
+`powershell -File dump-offsets.ps1` runs `dump <pid> offsets-live` against the live
+client. Re-dumped on 15 Nov against the running build:
+
+```
+version-4ea8e85481e34f46   stamp 024d48af   size 0x94c2000
+present_rva 0x84c0         swapchain_vtable_rva 0xd42a0   present_index 8
+wrapper_object 0            <- client was in the menu, no wrapper with an image head
+```
+
+That version and stamp are the same ones the 10 Nov dump recorded, so the client on
+this machine has not moved. If a real update lands, run the dump again and compare
+`client_stamp`; the loader refuses a file whose build does not match anyway.
+
+Note: `dump` used to return failure whenever the wrapper scan came up empty, which a
+menu-only client always does. It now writes the durable core and reports the wrapper
+as a note. That build (`ps-dump-3.exe`) is signed but the application-control policy
+on this machine refuses to start new filenames, so run the dump through any host copy
+that already ran once (`ps-host-m.exe dump <pid> <dir>`).
+
 ## Build and stage
 
 ```
