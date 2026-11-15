@@ -1900,6 +1900,59 @@ static int context_spy_all(HANDLE process, const DWORD64 *objects, std::size_t c
 // the target points at the real table, and its slot 8 begins with dxgi's
 // Present prologue, which is exactly what the scanner matches, so the address
 // comes from the build the client actually runs.
+static DWORD64 scan_context_object(HANDLE process, DWORD64 d3d11Base, DWORD64 span,
+   DWORD64 omSlot, DWORD64 clearSlot)
+{
+   if (process == nullptr || d3d11Base == 0 || clearSlot == 0) return 0;
+   const DWORD64 end = d3d11Base + span;
+   static unsigned char chunk[1 << 20];
+   SYSTEM_INFO system{};
+   GetSystemInfo(&system);
+   DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
+   const DWORD64 ceiling = reinterpret_cast<DWORD64>(system.lpMaximumApplicationAddress);
+   std::size_t scanned = 0;
+   while (address < ceiling && scanned < 6ull * 1024ull * 1024ull * 1024ull) {
+      MEMORY_BASIC_INFORMATION region{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
+          != sizeof(region)) break;
+      const DWORD64 base = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 regionEnd = base + region.RegionSize;
+      const bool readable = region.State == MEM_COMMIT
+         && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED)
+         && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+         && (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!readable) { address = regionEnd > address ? regionEnd : address + 0x1000; continue; }
+      for (DWORD64 offset = 0; offset < region.RegionSize; offset += sizeof(chunk)) {
+         const DWORD64 remaining = region.RegionSize - offset;
+         const SIZE_T want = remaining < sizeof(chunk)
+            ? static_cast<SIZE_T>(remaining) : sizeof(chunk);
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset), chunk,
+                want, &got) || got < 8) continue;
+         scanned += got;
+         for (SIZE_T i = 0; i + 8 <= got; i += 8) {
+            DWORD64 table = 0;
+            std::memcpy(&table, chunk + i, 8);
+            if (table < d3d11Base || table >= end) continue;
+            DWORD64 entries[64]{};
+            SIZE_T read = 0;
+            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(table), entries,
+                   sizeof(entries), &read) || read < sizeof(entries)) continue;
+            if (entries[53] != clearSlot) continue;
+            if (omSlot != 0 && entries[33] != omSlot) continue;
+            log("MANUALMAP context-object 0x%llx table=0x%llx clear=0x%llx\n",
+               static_cast<unsigned long long>(base + offset + i),
+               static_cast<unsigned long long>(table),
+               static_cast<unsigned long long>(entries[53]));
+            return base + offset + i;
+         }
+      }
+      address = regionEnd > address ? regionEnd : address + 0x1000;
+   }
+   return 0;
+}
+
 static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain)
 {
    if (swapchain) *swapchain = 0;
@@ -2952,6 +3005,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.trampolineBase = 0;
    argument.trampolineSize = 0;
    argument.swapchainObject = 0;
+   argument.contextObject = 0;
    // Explicit, not just zero-initialised: the stub reads this straight out of the
    // arg page, and a host built before the field existed left the stub reading
    // whatever occupied those bytes - which is exactly how the 21:12 run reached
@@ -3559,6 +3613,17 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          static_cast<unsigned long long>(omEntry),
          static_cast<unsigned long long>(clearEntry),
          omEntry != 0 ? 1U : 0U, clearEntry != 0 ? 1U : 0U);
+      // Hand the producer a context object: walking COM for it inside the
+      // client is what ends a session in seconds.
+      {
+         const DWORD64 clientD3d11 = remote_module_base(targetPid, L"d3d11.dll");
+         if (clientD3d11 != 0) {
+            argument.contextObject = scan_context_object(process, clientD3d11,
+               0x200000, omEntry, clearEntry);
+            log("MANUALMAP context-supplied=0x%llx\n",
+               static_cast<unsigned long long>(argument.contextObject));
+         }
+      }
    }
    if (!write_remote(process, payload, &argument, sizeof(argument))) {
       log("MANUALMAP payload-write-failed error=%lu\n", GetLastError());

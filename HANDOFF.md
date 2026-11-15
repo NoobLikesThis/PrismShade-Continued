@@ -2913,3 +2913,26 @@ table whose Present slot lands in dxgi. The same scan for a table whose slot 33 
 slot 53 match the host's own context can hand the producer a context OBJECT, and the
 producer then only writes that object's vtable pointer - no COM call, no module
 memory, nothing to block.
+
+## 15 Nov - host-supplied context: no crash, no calls
+
+The host now scans for a heap qword whose table carries our slot 33 and slot 53 and
+passes that object to the producer (`context-object`, `context-supplied`). The
+producer writes only that object's vtable pointer - no COM, no module memory.
+
+```
+vptr-object=48336     installed at map time
+vptr-object=10496     a second object, second table
+client alive, responsive, 240 s
+clear-enter            none
+```
+
+So the crash from the probe is gone and the install no longer kills the session, but
+nothing calls through the copies: the object(s) the scan finds are not the context the
+renderer clears through. Either the renderer holds its own function pointer (many
+engines cache `ClearDepthStencilView` once), or these matches are pointer tables in
+heap structures rather than contexts.
+
+Tightening that is the next move: prove the object by behaviour - install, then check
+`clear-enter` - and walk every match instead of the first, or resolve the context
+through the device the swapchain already names once the session is settled.

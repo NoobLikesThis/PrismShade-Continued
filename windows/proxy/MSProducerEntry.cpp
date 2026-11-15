@@ -590,6 +590,35 @@ DWORD WINAPI ps_deferred_install(void *)
    return 0;
 }
 
+// Host-supplied object: no COM in here at all.  The table is copied into our own
+// page and the only write to client memory is the object's vtable pointer.
+bool install_vptr_object(MapArg *arg)
+{
+   auto *object = reinterpret_cast<void *>(static_cast<std::uintptr_t>(arg->contextObject));
+   if (object == nullptr) { trace_line("vptr-no-object"); return false; }
+   auto **original = *reinterpret_cast<void ***>(object);
+   if (original == nullptr) { trace_line("vptr-no-table"); return false; }
+   static void *copy[128]{};
+   static bool filled = false;
+   if (!filled) {
+      for (int i = 0; i < 128; ++i) copy[i] = original[i];
+      filled = true;
+   }
+   gRealClear = reinterpret_cast<ClearFn>(original[53]);
+   copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
+   DWORD oldProtect = 0;
+   if (!VirtualProtect(object, sizeof(void *), PAGE_READWRITE, &oldProtect)) {
+      trace_line("vptr-object-protect-failed");
+      return false;
+   }
+   *reinterpret_cast<void ***>(object) = copy;
+   DWORD ignored = 0;
+   VirtualProtect(object, sizeof(void *), oldProtect, &ignored);
+   trace_line("vptr-object", static_cast<unsigned>(
+      reinterpret_cast<std::uintptr_t>(original[53]) & 0xFFFF));
+   return true;
+}
+
 bool install_vptr_clear(MapArg *arg)
 {
    auto *swap = reinterpret_cast<IDXGISwapChain *>(
@@ -1085,6 +1114,8 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                publish_clear_relay(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-break.flag"))
                install_clear_break(static_cast<MapArg *>(argument));
+            else if (static_cast<MapArg *>(argument)->contextObject != 0)
+               install_vptr_object(static_cast<MapArg *>(argument));
             else {
                gDeferredArg = argument;
                CreateThread(nullptr, 0, ps_deferred_install, nullptr, 0, nullptr);
