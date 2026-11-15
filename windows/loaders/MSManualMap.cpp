@@ -1900,10 +1900,11 @@ static int context_spy_all(HANDLE process, const DWORD64 *objects, std::size_t c
 // the target points at the real table, and its slot 8 begins with dxgi's
 // Present prologue, which is exactly what the scanner matches, so the address
 // comes from the build the client actually runs.
-static DWORD64 scan_context_object(HANDLE process, DWORD64 d3d11Base, DWORD64 span,
-   DWORD64 omSlot, DWORD64 clearSlot)
+static std::size_t scan_context_objects(HANDLE process, DWORD64 d3d11Base, DWORD64 span,
+   DWORD64 omSlot, DWORD64 clearSlot, DWORD64 *out, std::size_t max)
 {
-   if (process == nullptr || d3d11Base == 0 || clearSlot == 0) return 0;
+   if (process == nullptr || d3d11Base == 0 || clearSlot == 0 || out == nullptr) return 0;
+   std::size_t found = 0;
    const DWORD64 end = d3d11Base + span;
    static unsigned char chunk[1 << 20];
    SYSTEM_INFO system{};
@@ -1939,18 +1940,24 @@ static DWORD64 scan_context_object(HANDLE process, DWORD64 d3d11Base, DWORD64 sp
             SIZE_T read = 0;
             if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(table), entries,
                    sizeof(entries), &read) || read < sizeof(entries)) continue;
-            if (entries[53] != clearSlot) continue;
-            if (omSlot != 0 && entries[33] != omSlot) continue;
+            // Any table whose Draw and Clear both land in d3d11 is a context table
+            // for some device flavour; the exact function addresses differ between
+            // them, so the module range is the test and not an equality.
+            if (entries[53] < d3d11Base || entries[53] >= end) continue;
+            if (entries[13] < d3d11Base || entries[13] >= end) continue;
+            if (omSlot != 0 && entries[13] != omSlot) continue;
             log("MANUALMAP context-object 0x%llx table=0x%llx clear=0x%llx\n",
                static_cast<unsigned long long>(base + offset + i),
                static_cast<unsigned long long>(table),
                static_cast<unsigned long long>(entries[53]));
-            return base + offset + i;
+            out[found++] = base + offset + i;
+            if (found >= max) return found;
+            continue;
          }
       }
       address = regionEnd > address ? regionEnd : address + 0x1000;
    }
-   return 0;
+   return found;
 }
 
 static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain)
@@ -3006,6 +3013,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.trampolineSize = 0;
    argument.swapchainObject = 0;
    argument.contextObject = 0;
+   argument.contextCount = 0;
    // Explicit, not just zero-initialised: the stub reads this straight out of the
    // arg page, and a host built before the field existed left the stub reading
    // whatever occupied those bytes - which is exactly how the 21:12 run reached
@@ -3618,8 +3626,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       {
          const DWORD64 clientD3d11 = remote_module_base(targetPid, L"d3d11.dll");
          if (clientD3d11 != 0) {
-            argument.contextObject = scan_context_object(process, clientD3d11,
-               0x200000, omEntry, clearEntry);
+            argument.contextCount = static_cast<DWORD>(scan_context_objects(process,
+               // Slot 53 alone identifies a context table; requiring the OM slot as
+               // well dropped every real context on this build.
+               clientD3d11, 0x200000,
+               static_cast<DWORD64>(argument.hookTargets[1]),
+               clearEntry, argument.contextObjects, 8));
+            argument.contextObject = argument.contextCount > 0
+               ? argument.contextObjects[0] : 0;
             log("MANUALMAP context-supplied=0x%llx\n",
                static_cast<unsigned long long>(argument.contextObject));
          }

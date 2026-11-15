@@ -46,7 +46,10 @@ struct ManualMapArg {
    DWORD   bodyStage;      // detour bisect: 1 = stamp+original, 2 = +COM, 3 = +readback, 4 = full
    DWORD   structSize;     // sizeof(ManualMapArg) from the mapper; 0 = host built before this field
    DWORD   sampleOnPresent; // 1 = score depth candidates every Present, not only at the sky pass
-   DWORD64 contextObject;  // live ID3D11DeviceContext found by the host (0 = none)
+   DWORD64 contextObject;  // first candidate context object found by the host
+   DWORD   contextCount;   // how many candidates are in contextObjects
+   DWORD   reserved0;      // padding to 8
+   DWORD64 contextObjects[8]; // every candidate, so the runtime can try them all
 };
 
 // Exported from PrismShadeRuntime.dll

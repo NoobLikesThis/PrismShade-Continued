@@ -2936,3 +2936,28 @@ heap structures rather than contexts.
 Tightening that is the next move: prove the object by behaviour - install, then check
 `clear-enter` - and walk every match instead of the first, or resolve the context
 through the device the swapchain already names once the session is settled.
+
+## 15 Nov - 98.7% depth coverage seen, and what kills the arming
+
+```
+break-timer=2            timer queued on a system timer thread
+place loaded             host: frame 1, points 282
+client EXIT at 24 s      ~4 s after the timer fired
+host: depth coverage=98.7% near=10.94m far=185.97m    <-- real world scale
+host: shared-read sequence=0, depth pipe connect-timeout
+```
+
+That coverage line is the first time the host reported depth in metres at world
+scale (10.94 m to 185.97 m, 98.7% coverage) instead of the 13608 m reconstruction
+fallback. It arrived in the same session the timer install ran and then the client
+went, so the arming is what ends it: `arm_all_threads` suspends every thread in the
+process to write DR0, and that is fatal here.
+
+Also learned: a thread of our own never starts inside this client. `CreateThread`
+returns a valid handle and the start routine never runs (no `break-thread` line),
+which is why the deferred probes looked like hangs. Timer-queue callbacks DO run,
+so that is the way to get deferred work in.
+
+Next: arm only the thread that actually clears. The VEH can tell us which thread
+first hits the breakpoint - arm one thread at a time, lazily, and never suspend a
+thread that is inside the renderer's wait path.

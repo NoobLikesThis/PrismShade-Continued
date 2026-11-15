@@ -547,7 +547,21 @@ void arm_all_threads()
 
 DWORD WINAPI ps_break_keeper(void *)
 {
-   for (;;) { Sleep(2000); if (gClearTarget != 0) arm_all_threads(); }
+   trace_line("keeper-thread", 1);
+   for (;;) {
+      if (gClearTarget != 0) arm_all_threads();
+      Sleep(2000);
+   }
+}
+
+bool install_clear_break(MapArg *arg);
+void *gDeferredArg;
+
+void WINAPI ps_deferred_break(void *, unsigned char)
+{
+   trace_line("break-thread", 1);
+   const bool ok = install_clear_break(static_cast<MapArg *>(gDeferredArg));
+   trace_line("break-armed", ok ? 1U : 0U);
 }
 
 bool install_clear_break(MapArg *arg)
@@ -563,9 +577,12 @@ bool install_clear_break(MapArg *arg)
       return false;
    }
    gClearTarget = entry;
-   arm_all_threads();
-   CreateThread(nullptr, 0, ps_break_keeper, nullptr, 0, nullptr);
    trace_line("bp-clear", static_cast<unsigned>(entry & 0xFFFF));
+   arm_all_threads();
+   trace_line("bp-armed", 1);
+   // Arming happens in the keeper: doing it inline can block on the first thread it
+   // suspends, and nothing else on this path would ever run again.
+   CreateThread(nullptr, 0, ps_break_keeper, nullptr, 0, nullptr);
    return true;
 }
 
@@ -577,7 +594,6 @@ bool install_clear_break(MapArg *arg)
 // through the swapchain for its device while the renderer is coming up ends the
 // session in seconds.  So the install waits for a settled frame loop and retries.
 bool install_vptr_clear(MapArg *arg);
-void *gDeferredArg = nullptr;
 
 DWORD WINAPI ps_deferred_install(void *)
 {
@@ -594,29 +610,42 @@ DWORD WINAPI ps_deferred_install(void *)
 // page and the only write to client memory is the object's vtable pointer.
 bool install_vptr_object(MapArg *arg)
 {
-   auto *object = reinterpret_cast<void *>(static_cast<std::uintptr_t>(arg->contextObject));
-   if (object == nullptr) { trace_line("vptr-no-object"); return false; }
-   auto **original = *reinterpret_cast<void ***>(object);
-   if (original == nullptr) { trace_line("vptr-no-table"); return false; }
+   // Every candidate gets the same copy, so whichever object the renderer actually
+   // clears through is the one that starts calling us.  One shared table keeps the
+   // original clear entry in a single place.
    static void *copy[128]{};
    static bool filled = false;
    if (!filled) {
-      for (int i = 0; i < 128; ++i) copy[i] = original[i];
+      for (int i = 0; i < 128; ++i) copy[i] = nullptr;
       filled = true;
    }
-   gRealClear = reinterpret_cast<ClearFn>(original[53]);
-   copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
-   DWORD oldProtect = 0;
-   if (!VirtualProtect(object, sizeof(void *), PAGE_READWRITE, &oldProtect)) {
-      trace_line("vptr-object-protect-failed");
-      return false;
+   bool any = false;
+   for (DWORD index = 0; index < arg->contextCount && index < 8; ++index) {
+      auto *object = reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(arg->contextObjects[index]));
+      if (object == nullptr) continue;
+      auto **original = *reinterpret_cast<void ***>(object);
+      if (original == nullptr) continue;
+      if (original[53] == reinterpret_cast<void *>(&ps_clear_depth)) continue;
+      if (!filled || copy[0] == nullptr) {
+         for (int i = 0; i < 128; ++i) copy[i] = original[i];
+      }
+      gRealClear = reinterpret_cast<ClearFn>(original[53]);
+      copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
+      DWORD oldProtect = 0;
+      if (!VirtualProtect(object, sizeof(void *), PAGE_READWRITE, &oldProtect)) {
+         trace_line("vptr-object-protect-failed");
+         continue;
+      }
+      *reinterpret_cast<void ***>(object) = copy;
+      DWORD ignored = 0;
+      VirtualProtect(object, sizeof(void *), oldProtect, &ignored);
+      trace_line("vptr-object", static_cast<unsigned>(
+         reinterpret_cast<std::uintptr_t>(original[53]) & 0xFFFF));
+      any = true;
    }
-   *reinterpret_cast<void ***>(object) = copy;
-   DWORD ignored = 0;
-   VirtualProtect(object, sizeof(void *), oldProtect, &ignored);
-   trace_line("vptr-object", static_cast<unsigned>(
-      reinterpret_cast<std::uintptr_t>(original[53]) & 0xFFFF));
-   return true;
+   if (!any) trace_line("vptr-no-object");
+   return any;
 }
 
 bool install_vptr_clear(MapArg *arg)
@@ -1114,12 +1143,22 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                publish_clear_relay(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-break.flag"))
                install_clear_break(static_cast<MapArg *>(argument));
-            else if (static_cast<MapArg *>(argument)->contextObject != 0)
+            else if (flag_present(L"prismshade-vptr.flag"))
                install_vptr_object(static_cast<MapArg *>(argument));
             else {
+               // Hardware breakpoint, armed after the client has settled: no byte
+               // of d3d11 changes, no page protection changes, and suspending a
+               // thread during load is what made the immediate install fatal.
                gDeferredArg = argument;
-               CreateThread(nullptr, 0, ps_deferred_install, nullptr, 0, nullptr);
-               trace_line("vptr-deferred", 1);
+               // A thread of our own never starts inside this client, and the entry
+               // thread cannot block (the map is only delivered when it returns), so
+               // the install rides a system timer-queue thread instead.
+               HANDLE timer = nullptr;
+               const BOOL queued = CreateTimerQueueTimer(&timer, nullptr,
+                  reinterpret_cast<WAITORTIMERCALLBACK>(ps_deferred_break), nullptr,
+                  20000, 0, WT_EXECUTEONLYONCE);
+               trace_line(queued ? "break-timer" : "break-timer-failed",
+                  static_cast<unsigned>(GetLastError()));
             }
          }
          else
