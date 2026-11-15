@@ -152,6 +152,19 @@ void capture_from_view(ID3D11DepthStencilView *depth)
             texture, ++gFrame);
          static unsigned reported = 0, failed = 0;
          if (copied && reported++ < 3) trace_line("capture", reported);
+         // One frame on disk, three frames in: something to look at, not a claim.
+         static bool snapDone = false;
+         if (copied && !snapDone && desc.Width >= 640 && desc.Height >= 480) {
+            snapDone = true;
+            wchar_t folder[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, folder) != 0) {
+               wchar_t path[MAX_PATH]{};
+               _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-depth-%lu.raw",
+                  folder, static_cast<unsigned long>(GetCurrentProcessId()));
+               if (prismshade::windows::proxy_depth_snapshot(gContext, texture, path))
+                  trace_line("snapshot", 1);
+            }
+         }
          if (!copied && failed++ < 3)
             trace_line("capture-failed", static_cast<unsigned>(desc.Width) << 16 | desc.Height);
       } else {
@@ -378,14 +391,6 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    }
    gClearStage = 1;
    InterlockedIncrement(&gClearEnters);
-   if (gRealClear != nullptr) {
-      gClearStage = 2;
-      __try {
-         gRealClear(context, view, clearFlags, depthValue, stencil);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         trace_line("clear-trampoline-fault");
-      }
-   }
    // Present is never patched, so nothing else fills gDevice: the clear call is the
    // only entry point that runs, and the context it is handed can name the device.
    if (gDevice == nullptr && gContext == nullptr && context != nullptr) {
@@ -398,27 +403,30 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
          trace_line("clear-device", 1);
       }
    }
-   {
-      static unsigned viewTraces = 0;
-      if (view != nullptr && viewTraces < 3) { ++viewTraces; trace_line("clear-view", viewTraces); }
-      static unsigned nullTraces = 0;
-      if (view == nullptr && nullTraces < 3) { ++nullTraces; trace_line("clear-null-view", nullTraces); }
-   }
-   if (flag_present(L"prismshade-present-nocap.flag")) return;
-   static DWORD lastCopy = 0;
-   const DWORD now = GetTickCount();
-   // 60 ms between copies: the overlay draws at its own rate, and a full-res
-   // depth copy every frame is a lot of driver work inside the client's call.
-   if (view != nullptr && (lastCopy == 0 || now - lastCopy >= 60)) {
-      lastCopy = now;
-      gClearStage = 3;
-      __try {
-         capture_from_view(view);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         static unsigned faults = 0;
-         if (faults++ < 3) trace_line("clear-capture-fault");
+   // Copy first, clear second.  After the clear the view is the cleared surface -
+   // every pixel 1.0 - so a copy taken afterwards can only ever be a blank frame.
+   if (!flag_present(L"prismshade-present-nocap.flag") && view != nullptr) {
+      static DWORD lastCopy = 0;
+      const DWORD now = GetTickCount();
+      if (lastCopy == 0 || now - lastCopy >= 60) {
+         lastCopy = now;
+         gClearStage = 3;
+         __try {
+            capture_from_view(view);
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            static unsigned faults = 0;
+            if (faults++ < 3) trace_line("clear-capture-fault");
+         }
+         gClearStage = 4;
       }
-      gClearStage = 4;
+   }
+   gClearStage = 2;
+   if (gRealClear != nullptr) {
+      __try {
+         gRealClear(context, view, clearFlags, depthValue, stencil);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         trace_line("clear-trampoline-fault");
+      }
    }
 }
 

@@ -2868,3 +2868,24 @@ no-copy run lasted as long as the copy run.
 
 Default is back to the code patch (two minutes of depth) with the vtable behind
 `prismshade-vtable-clear.flag`. Stable-without-depth is `-MapOnly`.
+
+## 15 Nov - the depth frame, on disk and looked at
+
+Snapshot path added (`proxy_depth_snapshot`): one staging read of the captured
+surface, written as header + rows to `%TEMP%\prismshade-depth-<pid>.raw`.
+`tools/depth-png.py` renders it.
+
+```
+out/prismshade-depth.png   1920x1080  fmt 0x27 (R32_TYPELESS)  log scale, near bright
+session pid 25672, place 920587237, 60 ms after the frame's clear
+```
+
+It is a real depth frame: the roof in front is black, the fences and trees behind it
+step away in grey, the sky is white, a character silhouette stands mid-ground. The
+earlier snapshot that came out entirely flat was taken *after* the clear, so it was
+the cleared surface, every pixel 1.0 - the copy now runs before the clear is
+forwarded.
+
+Note for the overlay side: the host still prints `depth coverage=0.0%`. The frame on
+disk proves the client side produces depth; the reader in the host has not been
+matched to the typeless format yet.

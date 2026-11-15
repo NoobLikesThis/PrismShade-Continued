@@ -48,6 +48,10 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
 
 // Reader: maps the section for a target process.  False until the producer
 // exists, which is normal traffic before the first sampled frame.
+// Writes one captured frame as header + rows; used to look at the depth directly.
+bool proxy_depth_snapshot(ID3D11DeviceContext *context, ID3D11Texture2D *depth,
+   const wchar_t *path);
+
 bool proxy_depth_open(std::uint32_t pid);
 void proxy_depth_close();
 // The handle of the surface currently published, so a caller that already

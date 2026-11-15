@@ -126,6 +126,51 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    return publish(record);
 }
 
+// One staging read of the captured surface, written as a raw frame: a small header
+// then the rows.  The overlay keeps running off the shared handle; this exists so a
+// depth frame can be looked at instead of described.
+bool proxy_depth_snapshot(ID3D11DeviceContext *context, ID3D11Texture2D *depth,
+   const wchar_t *path)
+{
+   if (context == nullptr || depth == nullptr || path == nullptr) return false;
+   D3D11_TEXTURE2D_DESC desc{};
+   depth->GetDesc(&desc);
+   D3D11_TEXTURE2D_DESC staging = desc;
+   staging.Usage = D3D11_USAGE_STAGING;
+   staging.BindFlags = 0;
+   staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   staging.MiscFlags = 0;
+   ID3D11Device *device = nullptr;
+   context->GetDevice(&device);
+   if (device == nullptr) return false;
+   ComPtr<ID3D11Texture2D> copy;
+   const HRESULT created = device->CreateTexture2D(&staging, nullptr, copy.GetAddressOf());
+   device->Release();
+   if (FAILED(created)) return false;
+   context->CopyResource(copy.Get(), depth);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+   bool ok = file != INVALID_HANDLE_VALUE;
+   if (ok) {
+      DWORD written = 0;
+      const std::uint32_t header[3] = { desc.Width, desc.Height,
+         static_cast<std::uint32_t>(desc.Format) };
+      ok = WriteFile(file, header, sizeof(header), &written, nullptr) != 0;
+      const std::uint32_t rowBytes = desc.Width * (desc.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+         || desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? 8u : 4u);
+      for (UINT y = 0; ok && y < desc.Height; ++y) {
+         const auto *row = static_cast<const unsigned char *>(mapped.pData)
+            + static_cast<std::size_t>(y) * mapped.RowPitch;
+         ok = WriteFile(file, row, rowBytes, &written, nullptr) != 0;
+      }
+      CloseHandle(file);
+   }
+   context->Unmap(copy.Get(), 0);
+   return ok;
+}
+
 bool proxy_depth_open(std::uint32_t pid)
 {
    if (gReaderView != nullptr) return true;
