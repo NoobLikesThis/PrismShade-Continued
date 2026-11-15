@@ -308,6 +308,8 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    patch[10] = 0xFF;
    patch[11] = 0xE0;
    auto *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(record.entry));
+   unsigned char original[12]{};
+   const bool haveOriginal = read_remote(process, entry, original, sizeof(original));
    if (!protect_remote(process, entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &previous)) {
       log("MANUALMAP om relay: entry protect failed\n");
       return false;
@@ -321,6 +323,47 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    }
    const std::uint64_t ack = record.sequence;
    write_remote(process, reinterpret_cast<void *>(bridge + ackAt), &ack, sizeof(ack));
+   {
+      wchar_t restoreText[16]{};
+      const DWORD holdMs = GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS",
+         restoreText, 16) > 0 ? static_cast<DWORD>(_wtoi(restoreText)) : 0;
+      wchar_t idleText[16]{};
+      const DWORD idleMs = GetEnvironmentVariableW(L"PRISMSHADE_CYCLE_IDLE_MS",
+         idleText, 16) > 0 ? static_cast<DWORD>(_wtoi(idleText)) : 0;
+      wchar_t cycleText[16]{};
+      const DWORD cycles = GetEnvironmentVariableW(L"PRISMSHADE_CYCLES",
+         cycleText, 16) > 0 ? static_cast<DWORD>(_wtoi(cycleText)) : 1;
+      if (holdMs > 0 && haveOriginal) {
+         // The page is clean for most of the session: a brief window every
+         // cycle is enough for a burst of depth frames, and a long-lived patch
+         // is what the client ends the session over.
+         for (DWORD cycle = 1; cycle < cycles; ++cycle) {
+            log("MANUALMAP relay: cycle %lu idle %lu ms\n",
+               static_cast<unsigned long>(cycle),
+               static_cast<unsigned long>(idleMs));
+            Sleep(idleMs);
+            DWORD again = 0;
+            if (!protect_remote(process, entry, sizeof(patch),
+                  PAGE_EXECUTE_READWRITE, &again)) break;
+            const bool tailOn = write_remote(process,
+               static_cast<unsigned char *>(entry) + 2, patch + 2, 10);
+            const bool headOn = tailOn
+               && write_remote(process, entry, patch, 2);
+            protect_remote(process, entry, sizeof(patch), again);
+            log("MANUALMAP relay: cycle %lu patch again yes=%u\n",
+               static_cast<unsigned long>(cycle), headOn ? 1U : 0U);
+            Sleep(holdMs);
+            DWORD off = 0;
+            if (!protect_remote(process, entry, sizeof(original),
+                  PAGE_EXECUTE_READWRITE, &off)) break;
+            const bool putOff = write_remote(process, entry, original,
+               sizeof(original));
+            protect_remote(process, entry, sizeof(original), off);
+            log("MANUALMAP relay: cycle %lu restored yes=%u\n",
+               static_cast<unsigned long>(cycle), putOff ? 1U : 0U);
+         }
+      }
+   }
    log("MANUALMAP om relay: trampoline bytes=%lu promoted entry-flip=1 detour=%llx tramp=%llx\n",
       static_cast<unsigned long>(imageBytes),
       static_cast<unsigned long long>(record.detour),

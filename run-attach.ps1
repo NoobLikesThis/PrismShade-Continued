@@ -5,7 +5,11 @@ param(
    [switch]$MapOnly,
    [switch]$Launch,
    [switch]$Silent,
-   [switch]$Canary
+   [switch]$Canary,
+   [int]$RestoreMs = 0,
+   [switch]$CodePatch,
+   [int]$IdleMs = 0,
+   [int]$Cycles = 1
 )
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\Kai\Windows-prism-shade'
@@ -41,6 +45,8 @@ else { Remove-Item $noCapFlag -Force -ErrorAction SilentlyContinue }
 Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -NoNewline
 Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
+if ($CodePatch) { Set-Content -Path (Join-Path $temp 'prismshade-code-patch.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-code-patch.flag') -Force -ErrorAction SilentlyContinue }
 if ($Canary) { Set-Content -Path (Join-Path $temp 'prismshade-canary.flag') -Value '1' -NoNewline }
 else { Remove-Item (Join-Path $temp 'prismshade-canary.flag') -Force -ErrorAction SilentlyContinue }
 if ($Silent) { Set-Content -Path (Join-Path $temp 'prismshade-silent.flag') -Value '1' -NoNewline }
@@ -52,6 +58,11 @@ $log = Join-Path $root 'live.log'
 Remove-Item $log, "$log.err" -Force -ErrorAction SilentlyContinue
 $env:PRISMSHADE_LOAD_PROXY = Join-Path $root 'windows\build-msvc\artifacts\PrismShadeProducer.dll'
 $env:PRISMSHADE_FEED_ONLY = '1'
+if ($IdleMs -gt 0) { $env:PRISMSHADE_CYCLE_IDLE_MS = "$IdleMs" }
+else { Remove-Item Env:PRISMSHADE_CYCLE_IDLE_MS -ErrorAction SilentlyContinue }
+$env:PRISMSHADE_CYCLES = "$Cycles"
+if ($RestoreMs -gt 0) { $env:PRISMSHADE_RESTORE_MS = "$RestoreMs" }
+else { Remove-Item Env:PRISMSHADE_RESTORE_MS -ErrorAction SilentlyContinue }
 
 $hostPath = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
 $hostProc = Start-Process -FilePath $hostPath `

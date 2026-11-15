@@ -2981,3 +2981,21 @@ So the default now maps the producer and installs nothing (`hook-off`). That is 
 only configuration measured to keep the client alive and responsive. The guard route
 is behind `prismshade-guard.flag`, the code patch behind `prismshade-code-patch.flag`,
 the object vtable behind `prismshade-vptr.flag`.
+
+## 15 Nov - patching measured as a budget, not a state
+
+```
+2 s window, restored at 2 s          alive 258 s  (one touch)
+30 s window, restored at 30 s        dead 116 s   (restore at 30 s did not save it)
+3 s on / 20 s off, repeat            dead 97 s, during the fifth idle
+                                     cycle 1..4 each patched and restored cleanly
+no copy during the window            dead 115 s   (the shared texture is not the cause)
+```
+
+Restoring the original bytes does not undo the exposure: the session ends on the
+history, not on the standing state. Each patch window carries its own risk, and four
+or five of them is what the client tolerates.
+
+So patching can deliver depth in bursts, never continuous depth. `-CodePatch
+-RestoreMs N [-IdleMs M -Cycles K]` now drives that budget from the host
+(`PRISMSHADE_RESTORE_MS`, `PRISMSHADE_CYCLE_IDLE_MS`, `PRISMSHADE_CYCLES`).
