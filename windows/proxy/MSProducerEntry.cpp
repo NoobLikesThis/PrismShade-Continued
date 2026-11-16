@@ -193,6 +193,20 @@ void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
       // Liveness for this install: the entry fires or the client is gone.  No
       // Present patch, so this count is the only heartbeat available.
       if (enters % 300 == 0) trace_line("om-heartbeat", enters);
+   // The device is normally taken at Present, and this route patches no Present
+   // entry: the first OMSetRenderTargets that carries a depth view therefore ran
+   // with no device and traced capture-no-device.  The mapper already found the
+   // client swapchain, so attach from that instead of waiting for a detour that
+   // does not exist here.
+   if (gDevice == nullptr && gArgument != nullptr
+      && static_cast<MapArg *>(gArgument)->swapchainObject != 0) {
+      __try {
+         attach_lite(reinterpret_cast<IDXGISwapChain *>(
+            static_cast<std::uintptr_t>(static_cast<MapArg *>(gArgument)->swapchainObject)));
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         trace_line("om-attach-fault", 1);
+      }
+   }
    }
    // The client's call first, so the state it asked for is what the frame runs on
    // even if the copy below faults.

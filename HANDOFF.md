@@ -3363,3 +3363,27 @@ The launcher now writes `prismshade-om-relay.flag` beside the code-patch flag, s
 both entries are patched inside the same window and the take can come from
 OMSetRenderTargets.  Expect `capture-shape=07800438` and a published 1920x1080
 record instead of a page of `capture-failed=02000200`.
+
+## 2026-11-16 - the OM entry patch is the crash, measured
+
+21:32 run, both relays armed:
+
+    clear-relay=12 / om-relay=13 / om-enter=1..3 / capture-no-device x3
+    MANUALMAP relay: window restored yes=1
+    MANUALMAP relay: cycle 1 patch again yes=1 / cycle 1 restored yes=1
+    MANUALMAP relay: cycle 2 patch again yes=1
+    DEBUG protect addr=...88950 prot=0x40 status=0xc000010a
+    MANUALMAP watch client-gone t=10ms
+
+0xc000010a is STATUS_PROCESS_IS_TERMINATING: by the second cycle the client was
+already going.  ClearDepthStencilView is cold and survives being patched;
+OMSetRenderTargets is called by the render thread thousands of times a second and
+taking it down mid-frame kills the session inside four seconds.  Backed out: the
+launcher now removes `prismshade-om-relay.flag` instead of writing it.
+
+Also fixed while there: `capture-no-device`.  The device is taken at Present, and
+this route patches no Present entry, so the first bound view ran with no device.
+`ps_om_set` now attaches from the swapchain the mapper already found.
+
+Next route for a bound view without a hot patch: the context's own method table,
+written from outside, no code page touched.
