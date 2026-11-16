@@ -572,6 +572,18 @@ int wmain(int count, wchar_t **arguments)
       std::wprintf(L"loadlib ok base=0x%llx", static_cast<unsigned long long>(base));
       return 0;
    }
+   if (count >= 4 && wcscmp(arguments[1], L"mapsection") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      std::uintptr_t base = 0;
+      if (parsed == 0 || parsed > MAXDWORD) return 2;
+      if (!prismshade::windows::manual_map_section(static_cast<DWORD>(parsed),
+            std::filesystem::path(arguments[3]), &base)) {
+         std::fputs("mapsection failed", stderr);
+         return 1;
+      }
+      std::wprintf(L"mapsection ok base=0x%llx", static_cast<unsigned long long>(base));
+      return 0;
+   }
    if (count >= 2 && wcscmp(arguments[1], L"manual") == 0)
       return manual_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"loader") == 0)

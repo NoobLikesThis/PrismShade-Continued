@@ -3175,3 +3175,20 @@ The consequence is the useful part: a section created *outside* the client and t
 mapped in with NtMapViewOfSection never passes through that inspection. That is the
 external unblock - not unhooking their detour (it lives in their own image), but
 never asking their client to create the section at all.
+
+## 16 Nov - mapsection: create on our side, never in the client
+
+```
+injector mapsection <pid> <dll>
+   CreateFileW -> NtCreateSection(SEC_IMAGE) in OUR process
+   -> NtMapViewOfSection(section, client) with ViewUnmap
+
+run   MANUALMAP section create-failed status=0xc00000f4
+      client alive, responding
+```
+
+The failure is local, not theirs: 0xc00000f4 is our own NtCreateSection rejecting the
+arguments, so the client's detour was never reached - which is the whole point of the
+route. Next is the call itself: SECTION_ALL_ACCESS plus PAGE_READONLY is the usual
+mistake here, the mask wants SECTION_MAP_READ | SECTION_QUERY and the image needs an
+explicit zero allocation attributes with SEC_IMAGE.

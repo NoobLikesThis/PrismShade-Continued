@@ -97,4 +97,10 @@ bool manual_map_arm_break(DWORD pid, DWORD waitMs);
 bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    std::uintptr_t *outBase);
 
+// Maps an image section created in THIS process into the client with
+// NtMapViewOfSection.  The client's NtCreateSection detour only inspects creates it
+// performs itself, so nothing here meets it: no LoadLibrary, no create in the target.
+bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
+   std::uintptr_t *outBase);
+
 } // namespace prismshade::windows

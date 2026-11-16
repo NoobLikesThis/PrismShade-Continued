@@ -4877,6 +4877,56 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
       static_cast<unsigned long long>(cave), static_cast<unsigned long long>(result));
    return result != 0;
 }
+namespace {
+using NtCreateSectionFn = LONG(NTAPI *)(HANDLE *, unsigned long, void *, long long *,
+   unsigned long, unsigned long, HANDLE);
+using NtMapViewOfSectionFn = LONG(NTAPI *)(HANDLE, HANDLE, void **, unsigned long,
+   unsigned long, long long *, unsigned long *, unsigned long, unsigned long,
+   unsigned long);
+}
+
+bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
+   std::uintptr_t *outBase)
+{
+   if (pid == 0) return false;
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   auto createSection = reinterpret_cast<NtCreateSectionFn>(
+      GetProcAddress(ntdll, "NtCreateSection"));
+   auto mapView = reinterpret_cast<NtMapViewOfSectionFn>(
+      GetProcAddress(ntdll, "NtMapViewOfSection"));
+   if (createSection == nullptr || mapView == nullptr) return false;
+
+   // The section is ours, made from the file in this process.  SEC_IMAGE makes the
+   // kernel lay the headers and the sections out for a real image.
+   Handle file(CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+   if (!file) { log("MANUALMAP section open-failed err=%lu\n", GetLastError()); return false; }
+
+   HANDLE section = nullptr;
+   const LONG created = createSection(&section, SECTION_ALL_ACCESS, nullptr, nullptr,
+      PAGE_READONLY, 0x00800000 /* SEC_IMAGE */, file.get());
+   if (created < 0 || section == nullptr) {
+      log("MANUALMAP section create-failed status=0x%x\n", static_cast<unsigned>(created));
+      return false;
+   }
+
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION));
+   if (!process) { CloseHandle(section); log("MANUALMAP section open-process-failed\n"); return false; }
+   void *base = nullptr;
+   unsigned long viewSize = 0;
+   const LONG mapped = mapView(section, process.get(), &base, 0, 0, nullptr, &viewSize,
+      2 /* ViewUnmap */, 0, PAGE_READONLY);
+   CloseHandle(section);
+   if (mapped < 0 || base == nullptr) {
+      log("MANUALMAP section map-failed status=0x%x\n", static_cast<unsigned>(mapped));
+      return false;
+   }
+   if (outBase != nullptr) *outBase = reinterpret_cast<std::uintptr_t>(base);
+   log("MANUALMAP section base=0x%llx size=0x%llx\n",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)),
+      static_cast<unsigned long long>(viewSize));
+   return true;
+}
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
 {
    const DWORD pid = GetProcessId(process);
