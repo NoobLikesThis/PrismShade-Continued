@@ -1176,22 +1176,46 @@ int external_command(int count, wchar_t **arguments)
                rawWidth, rawHeight);
          std::fflush(stdout);
       }
+      // One copy per take.  The producer rewrites the section only inside the
+      // armed window, so a still sequence means the bytes already copied are
+      // still the newest frame; copying 8 MB four times a second to prove it
+      // would burn the host for nothing.
+      static std::uint64_t proxySequence = 0;
+      static std::vector<float> proxyPixels;
+      static unsigned long proxyCopies = 0;
+      static unsigned long proxyCopyFailures = 0;
       if (proxyOpen && proxy_depth_read(proxied)) {
-         DepthHeader header{};
-         header.process = target;
-         header.reason = DepthReason::SharedDepth;
-         header.frame = proxied.frame;
-         header.capturedMilliseconds = proxied.writtenMilliseconds;
-         header.width = proxied.width;
-         header.height = proxied.height;
-         header.samples = 1;
-         header.drawVertices = proxied.handle;
-         std::vector<float> none;
-         server.submit(header, none);
-         if (dumpPoints && index % 120 == 0)
-            std::printf("EXTERNAL proxy size=%ux%u handle=%llu frame=%llu\n", proxied.width,
-               proxied.height, static_cast<unsigned long long>(proxied.handle),
-               static_cast<unsigned long long>(proxied.frame));
+         if (proxySequence == 0 || proxied.sequence != proxySequence) {
+            if (proxy_depth_copy(proxyPixels)) {
+               proxySequence = proxied.sequence;
+               ++proxyCopies;
+            } else if (proxyCopyFailures++ < 3) {
+               std::printf("EXTERNAL proxy copy=failed seq=%llu size=%ux%u\x0a",
+                  static_cast<unsigned long long>(proxied.sequence),
+                  proxied.width, proxied.height);
+               std::fflush(stdout);
+            }
+         }
+         static std::uint64_t proxySubmitted = 0;
+         if (proxySubmitted != proxySequence && !proxyPixels.empty()) {
+            DepthHeader header{};
+            header.process = target;
+            header.reason = DepthReason::DepthBytes;
+            header.frame = proxied.frame;
+            header.capturedMilliseconds = proxied.writtenMilliseconds;
+            header.width = proxied.width;
+            header.height = proxied.height;
+            header.samples = 1;
+            header.drawVertices = proxied.handle;
+            server.submit(header, proxyPixels);
+            proxySubmitted = proxySequence;
+            if (index % 120 == 0)
+               std::printf("EXTERNAL proxy-bytes size=%ux%u frame=%llu copies=%lu failures=%lu sent=%llu\n",
+                  proxied.width, proxied.height,
+                  static_cast<unsigned long long>(proxied.frame), proxyCopies,
+                  proxyCopyFailures, server.sent());
+            std::fflush(stdout);
+         }
          std::this_thread::sleep_for(std::chrono::milliseconds(4));
          continue;
       }

@@ -3,6 +3,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 
+#include <cstring>
 #include <cwchar>
 
 namespace prismshade::windows {
@@ -10,76 +11,36 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 
-// One page is plenty: the record is a cache line and the reader maps it once.
-constexpr DWORD kSectionBytes = 4096;
+// The record page, then the frame.
+constexpr SIZE_T kSectionBytes = ProxyDepthPayloadOffset + ProxyDepthPayloadBytes;
 
 HANDLE gProducerSection = nullptr;
 ProxyDepthRecord *gProducerView = nullptr;
 HANDLE gReaderSection = nullptr;
 const ProxyDepthRecord *gReaderView = nullptr;
 
-ComPtr<ID3D11Texture2D> gShared;
-ComPtr<ID3D11Device> gProducerDevice;
 ComPtr<ID3D11Texture2D> gStaging;
 ComPtr<ID3D11Device> gStagingDevice;
 D3D11_TEXTURE2D_DESC gStagingDesc{};
-D3D11_TEXTURE2D_DESC gSharedDescriptor{};
 std::uint64_t gHandle = 0;
 
-bool create_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
+bool ensure_section(std::uint32_t pid)
 {
-   D3D11_TEXTURE2D_DESC description = source;
-   description.Usage = D3D11_USAGE_DEFAULT;
-   description.BindFlags = 0;
-   description.CPUAccessFlags = 0;
-   // Legacy shared handles: the consumer opens this with OpenSharedResource,
-   // which is the call the overlay's adopt path already makes.
-   description.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-   description.ArraySize = 1;
-   description.MipLevels = 1;
-   ComPtr<ID3D11Texture2D> created;
-   if (FAILED(device->CreateTexture2D(&description, nullptr, created.GetAddressOf()))) return false;
-   ComPtr<IDXGIResource> resource;
-   if (FAILED(created.As(&resource))) return false;
-   HANDLE token = nullptr;
-   if (FAILED(resource->GetSharedHandle(&token)) || token == nullptr) return false;
-   gShared = created;
-   gProducerDevice = device;
-   gSharedDescriptor = description;
-   gHandle = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
-   return true;
-}
-
-bool publish(const ProxyDepthRecord &record)
-{
-   if (record.pid == 0 || gHandle == 0) return false;
-   if (gProducerSection == nullptr) {
-      wchar_t name[96]{};
-      proxy_depth_section_name(record.pid, name);
-      gProducerSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-         0, kSectionBytes, name);
-      if (gProducerSection == nullptr) return false;
-      gProducerView = static_cast<ProxyDepthRecord *>(
-         MapViewOfFile(gProducerSection, FILE_MAP_WRITE, 0, 0, kSectionBytes));
-      if (gProducerView == nullptr) {
-         CloseHandle(gProducerSection);
-         gProducerSection = nullptr;
-         return false;
-      }
-      *gProducerView = ProxyDepthRecord{};
+   if (gProducerView != nullptr) return true;
+   if (pid == 0) return false;
+   wchar_t name[96]{};
+   proxy_depth_section_name(pid, name);
+   gProducerSection = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+      0, static_cast<DWORD>(kSectionBytes), name);
+   if (gProducerSection == nullptr) return false;
+   gProducerView = static_cast<ProxyDepthRecord *>(
+      MapViewOfFile(gProducerSection, FILE_MAP_WRITE, 0, 0, kSectionBytes));
+   if (gProducerView == nullptr) {
+      CloseHandle(gProducerSection);
+      gProducerSection = nullptr;
+      return false;
    }
-
-   // Odd sequence while writing: a reader that sees an odd value, or a
-   // different value on both sides of its copy, discards what it read.
-   InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&gProducerView->sequence));
-   gProducerView->handle = record.handle;
-   gProducerView->frame = record.frame;
-   gProducerView->writtenMilliseconds = record.writtenMilliseconds;
-   gProducerView->width = record.width;
-   gProducerView->height = record.height;
-   gProducerView->format = record.format;
-   gProducerView->pid = record.pid;
-   InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&gProducerView->sequence));
+   *gProducerView = ProxyDepthRecord{};
    return true;
 }
 
@@ -108,6 +69,24 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    depth->GetDesc(&source);
    if (source.Width == 0 || source.Height == 0 || source.Width > 4096 || source.Height > 4096) return false;
    if (source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
+   // The clear hands over whatever is bound, and the game clears several small
+   // cascades before it clears the main target.  A take below the window's own
+   // resolution is a cascade or a bloom chain, never the scene depth, and
+   // publishing one would put a shadow map on the wire and call it depth.
+   if (source.Width < 1024) return false;
+   // Four-byte single-channel depth only: the frame travels as R32 floats, and a
+   // packed format would arrive as half a frame or as garbage.
+   if (source.Format != DXGI_FORMAT_D32_FLOAT && source.Format != DXGI_FORMAT_R32_TYPELESS
+      && source.Format != DXGI_FORMAT_R32_FLOAT) {
+      gCaptureStage = 8;
+      return false;
+   }
+   const std::size_t rowBytes = static_cast<std::size_t>(source.Width) * 4U;
+   const std::size_t frameBytes = rowBytes * static_cast<std::size_t>(source.Height);
+   if (frameBytes > ProxyDepthPayloadBytes) {
+      gCaptureStage = 9;
+      return false;
+   }
 
    // CPU take.  A shared texture created on the client's own device outlives the
    // window that made it, and every session that left one behind ended shortly
@@ -140,30 +119,40 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    D3D11_MAPPED_SUBRESOURCE mapped{};
    gCaptureStage = 7;
    if (FAILED(context->Map(gStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
-   std::uint64_t sum = 0;
-   const auto *bytes = static_cast<const unsigned char *>(mapped.pData);
-   const std::size_t takeRows = source.Height < 64 ? source.Height : 64;
-   const std::size_t takeBytes = static_cast<std::size_t>(takeRows) * mapped.RowPitch;
-   for (std::size_t i = 0; i < takeBytes; i += 64) sum += bytes[i];
+   if (!ensure_section(static_cast<std::uint32_t>(GetCurrentProcessId()))) {
+      context->Unmap(gStaging.Get(), 0);
+      gCaptureStage = 10;
+      return false;
+   }
+
+   // The bytes go into the section inside the odd sequence, so a reader either
+   // copies a whole frame or sees the sequence move and skips it.
+   InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&gProducerView->sequence));
+   auto *target = reinterpret_cast<std::uint8_t *>(gProducerView) + ProxyDepthPayloadOffset;
+   const auto *bytes = static_cast<const std::uint8_t *>(mapped.pData);
+   for (UINT row = 0; row < source.Height; ++row) {
+      std::memcpy(target + static_cast<std::size_t>(row) * rowBytes,
+         bytes + static_cast<std::size_t>(row) * mapped.RowPitch, rowBytes);
+   }
    context->Unmap(gStaging.Get(), 0);
    gCaptureStage = 5;
 
-   ProxyDepthRecord record{};
-   // handle carries a marker, not a GPU handle: the frame is bytes in the section,
-   // and the checksum lets a reader tell one take from another.
-   record.handle = 1;
-   record.frame = frame ^ sum ^ (static_cast<std::uint64_t>(source.Width) << 32);
-   record.writtenMilliseconds = GetTickCount64();
-   record.width = source.Width;
-   record.height = source.Height;
-   record.format = static_cast<std::uint32_t>(source.Format);
-   record.pid = GetCurrentProcessId();
-   return publish(record);
+   gProducerView->handle = 1;
+   gProducerView->frame = frame;
+   gProducerView->writtenMilliseconds = GetTickCount64();
+   gProducerView->width = source.Width;
+   gProducerView->height = source.Height;
+   gProducerView->format = static_cast<std::uint32_t>(source.Format);
+   gProducerView->pid = GetCurrentProcessId();
+   gProducerView->rowBytes = static_cast<std::uint32_t>(rowBytes);
+   gProducerView->payloadBytes = static_cast<std::uint32_t>(frameBytes);
+   InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&gProducerView->sequence));
+   gHandle = 1;
+   return true;
 }
 
 // One staging read of the captured surface, written as a raw frame: a small header
-// then the rows.  The overlay keeps running off the shared handle; this exists so a
-// depth frame can be looked at instead of described.
+// then the rows.  It exists so a depth frame can be looked at instead of described.
 bool proxy_depth_snapshot(ID3D11DeviceContext *context, ID3D11Texture2D *depth,
    const wchar_t *path)
 {
@@ -242,8 +231,8 @@ void proxy_depth_close()
       CloseHandle(gProducerSection);
       gProducerSection = nullptr;
    }
-   gShared.Reset();
-   gProducerDevice.Reset();
+   gStaging.Reset();
+   gStagingDevice.Reset();
    gHandle = 0;
 }
 
@@ -276,11 +265,32 @@ bool proxy_depth_read(ProxyDepthRecord &record)
    copy.height = gReaderView->height;
    copy.format = gReaderView->format;
    copy.pid = gReaderView->pid;
+   copy.rowBytes = gReaderView->rowBytes;
+   copy.payloadBytes = gReaderView->payloadBytes;
    const std::uint64_t after = gReaderView->sequence;
    if (before != after) return false;
    if (copy.handle == 0 || copy.width == 0 || copy.height == 0) return false;
    copy.sequence = after;
    record = copy;
+   return true;
+}
+
+bool proxy_depth_copy(std::vector<float> &pixels)
+{
+   if (gReaderView == nullptr) return false;
+   const std::uint64_t before = gReaderView->sequence;
+   if (before == 0 || (before & 1) != 0) return false;
+   const std::uint32_t width = gReaderView->width;
+   const std::uint32_t height = gReaderView->height;
+   const std::uint32_t payload = gReaderView->payloadBytes;
+   if (width == 0 || height == 0) return false;
+   if (payload == 0 || payload > ProxyDepthPayloadBytes) return false;
+   if (static_cast<std::uint64_t>(payload) != static_cast<std::uint64_t>(width) * height * 4U) return false;
+   const auto *source = reinterpret_cast<const std::uint8_t *>(gReaderView) + ProxyDepthPayloadOffset;
+   pixels.resize(static_cast<std::size_t>(width) * height);
+   std::memcpy(pixels.data(), source, payload);
+   const std::uint64_t after = gReaderView->sequence;
+   if (before != after) return false;
    return true;
 }
 

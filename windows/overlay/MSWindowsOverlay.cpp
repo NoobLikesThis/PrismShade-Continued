@@ -859,8 +859,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             depthReady = renderer->upload_depth(depth, pixels);
          }
          if (log) {
-            std::fprintf(log, "DEPTH status=%u frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u\n",
-               static_cast<unsigned int>(depth.reason), static_cast<unsigned long long>(depth.frame),
+            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u\n",
+               static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
+               static_cast<unsigned long long>(depth.frame),
                depth.width, depth.height, depthReady ? 1U : 0U,
                depthReady && renderer->depth_validated() ? 1U : 0U,
                renderer->shared_depth_live() ? 1U : 0U);

@@ -11,7 +11,10 @@ enum class DepthReason : std::uint32_t {
    ReadbackPending = 4, ReadbackFailed = 5, Stopped = 6,
    // A shared GPU texture instead of a pixel payload: the handle is carried in
    // drawVertices and the size in width/height.  Nothing crosses the CPU.
+   // The frame's own bytes, carried in the proxy section and uploaded on the
+   // overlay's own texture.  The client's surface never leaves the client.
    SharedDepth = 7,
+   DepthBytes = 8,
 };
 
 struct DepthHeader {

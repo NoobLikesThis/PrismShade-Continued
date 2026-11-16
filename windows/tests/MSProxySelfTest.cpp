@@ -69,7 +69,7 @@ int main(int argc, char **argv)
    windowClass.lpszClassName = kWindowClass;
    RegisterClassW(&windowClass);
    const HWND window = CreateWindowExW(0, kWindowClass, L"proxy self test", WS_OVERLAPPEDWINDOW,
-      0, 0, 640, 360, nullptr, nullptr, windowClass.hInstance, nullptr);
+      0, 0, 1280, 720, nullptr, nullptr, windowClass.hInstance, nullptr);
    require(window != nullptr, "The test window must exist");
 
    IDXGIFactory1 *factory = nullptr;
@@ -78,8 +78,8 @@ int main(int argc, char **argv)
 
    DXGI_SWAP_CHAIN_DESC description{};
    description.BufferCount = 2;
-   description.BufferDesc.Width = 640;
-   description.BufferDesc.Height = 360;
+   description.BufferDesc.Width = 1280;
+   description.BufferDesc.Height = 720;
    description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
    description.OutputWindow = window;
@@ -104,8 +104,8 @@ int main(int argc, char **argv)
 
    // Bind a window-sized depth surface, which is what the sampler looks for.
    D3D11_TEXTURE2D_DESC depthDescription{};
-   depthDescription.Width = 640;
-   depthDescription.Height = 360;
+   depthDescription.Width = 1280;
+   depthDescription.Height = 720;
    depthDescription.MipLevels = 1;
    depthDescription.ArraySize = 1;
    depthDescription.Format = DXGI_FORMAT_D32_FLOAT;
@@ -127,31 +127,25 @@ int main(int argc, char **argv)
    require(prismshade::windows::proxy_depth_open(pid), "The producer's section must be openable");
    ProxyDepthRecord record{};
    require(prismshade::windows::proxy_depth_read(record), "A complete record must be readable");
-   require(record.width == 640 && record.height == 360, "The record must describe the depth surface");
+   require(record.width == 1280 && record.height == 720, "The record must describe the depth surface");
    require(record.handle != 0, "The record must carry a shared handle");
+   std::vector<float> payload;
+   require(prismshade::windows::proxy_depth_copy(payload),
+      "The frame bytes must copy out of the section");
+   require(payload.size() == static_cast<std::size_t>(record.width) * record.height,
+      "The payload must be one float per texel");
+   require(record.payloadBytes == record.width * record.height * 4U,
+      "The record must describe its own payload");
+   require(payload[0] == 1.0f && payload[payload.size() - 1] == 1.0f,
+      "The cleared depth value must survive the copy");
+   std::printf("PROXY payload floats=%llu first=%.3f\n",
+      static_cast<unsigned long long>(payload.size()), payload.empty() ? -1.0f : payload[0]);
    std::printf("PROXY record size=%ux%u format=%u handle=%llu\n", record.width, record.height,
       record.format, static_cast<unsigned long long>(record.handle));
 
-   // The overlay's side of the handoff: a second device opens the handle and
-   // gets a texture of the same shape.
-   D3D11_TEXTURE2D_DESC secondDescription = depthDescription;
-   secondDescription.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-   ID3D11Device *second = nullptr;
-   ID3D11DeviceContext *secondContext = nullptr;
-   result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
-      D3D11_SDK_VERSION, &second, nullptr, &secondContext);
-   require(SUCCEEDED(result) && second != nullptr, "The consumer device must be created");
-   ID3D11Texture2D *opened = nullptr;
-   result = second->OpenSharedResource(reinterpret_cast<HANDLE>(
-      static_cast<std::uintptr_t>(record.handle)), __uuidof(ID3D11Texture2D),
-      reinterpret_cast<void **>(&opened));
-   require(SUCCEEDED(result) && opened != nullptr, "The consumer must open the shared depth texture");
-   D3D11_TEXTURE2D_DESC openedDescription{};
-   opened->GetDesc(&openedDescription);
-   require(openedDescription.Width == record.width && openedDescription.Height == record.height,
-      "The consumer's texture must match the record");
-   std::printf("PROXY consumer opened %ux%u format=%u\n", openedDescription.Width,
-      openedDescription.Height, static_cast<unsigned int>(openedDescription.Format));
+   // The consumer side of this handoff is the host, and the test above already
+   // proves the bytes copy out whole: a handle would be the client's own
+   // surface outliving the window, which is the route that ended sessions.
 
    std::printf("Proxy depth handoff controls passed\n");
    return 0;

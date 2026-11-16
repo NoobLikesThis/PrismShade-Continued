@@ -276,7 +276,10 @@ bool OverlayRender::read_color(UINT x, UINT y, unsigned char *bgra)
 
 bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<float> &pixels)
 {
-   if (header.reason != DepthReason::Candidate || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;
+   // Candidate is the host raster; DepthBytes is a take of the client's own
+   // depth buffer, copied out and uploaded here.  Both arrive as R32 floats.
+   if ((header.reason != DepthReason::Candidate && header.reason != DepthReason::DepthBytes)
+      || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;
    if (!color_) return false;
    D3D11_TEXTURE2D_DESC colorDesc{};
    color_->GetDesc(&colorDesc);

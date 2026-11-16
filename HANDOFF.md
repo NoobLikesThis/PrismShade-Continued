@@ -3243,3 +3243,28 @@ The mapped image now loses its first page after the entry returns: no MZ, no PE
 signature, no section table, and the page is put back read-only.  That page is what a
 pattern scanner keys on, and nothing in the client reads it once the map is done.
 Delivery stays in-memory and anonymous - the only shape with no file path to attribute.
+
+## 2026-11-16 - the proxy section carries the frame's bytes
+
+The section stopped naming a shared surface and started carrying the take: the
+producer copies the staged depth into the section with rows compacted, the record
+grows `rowBytes` and `payloadBytes`, and `DepthReason::DepthBytes` tells the host
+and the overlay that what follows is a full frame of R32 floats.
+
+Measurements, all on this machine:
+
+- `prismshade_proxy_self_test` against `artifacts/dxgi.dll`: 1280x720 D32 clear
+  -> `PROXY payload floats=921600 first=1.000`, record 1280x720 format=40,
+  `Proxy depth handoff controls passed`.  A cleared depth of 1.0 survives the
+  copy to both first and last texel.
+- Producer gate: four-byte single-channel formats only (D32_FLOAT, R32_TYPELESS,
+  R32_FLOAT); anything else stops at stage 8, and an oversized frame at stage 9.
+  A take below 1024 wide never publishes, so a shadow cascade cannot reach the wire.
+- Host: one copy per new section sequence, resubmitted only when the sequence
+  moved.  Re-sending an unchanged 8 MB frame would move eight megabytes over the
+  pipe to be dropped by its own frame number.
+- Overlay: `upload_depth` accepts `Candidate` and `DepthBytes`; the uploaded R32
+  texture is the frame's own bytes, and the log line now names the reason.
+
+The handle in the record is a marker (1).  No shared GPU texture is created in
+the client on this route, which is the teardown that ended sessions before.

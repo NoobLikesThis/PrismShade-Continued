@@ -33,7 +33,8 @@ std::uint32_t depth_payload_bytes(const DepthHeader &header)
 {
    const bool dimensions = header.width > 0 && header.height > 0
       && header.width <= 4096 && header.height <= 4096;
-   const bool readable = header.reason == DepthReason::Candidate && header.samples == 1 && dimensions;
+   const bool readable = (header.reason == DepthReason::Candidate
+      || header.reason == DepthReason::DepthBytes) && header.samples == 1 && dimensions;
    return readable ? header.width * header.height * 4U : 0;
 }
 
@@ -52,7 +53,8 @@ bool decode_depth(const DepthPacket &packet, DepthHeader &header)
    candidate.capturedMilliseconds = get(packet, 40, 8);
    candidate.drawVertices = get(packet, 48, 8);
    const bool knownReason = candidate.reason <= DepthReason::Stopped
-      || candidate.reason == DepthReason::SharedDepth;
+      || candidate.reason == DepthReason::SharedDepth
+      || candidate.reason == DepthReason::DepthBytes;
    const bool readable = candidate.reason != DepthReason::Candidate || depth_payload_bytes(candidate) != 0;
    const bool dimensions = candidate.width <= 4096 && candidate.height <= 4096;
    if (!knownReason || !readable || !dimensions || candidate.process == 0) return false;
@@ -71,6 +73,7 @@ const char *depth_reason(DepthReason reason)
       case DepthReason::ReadbackFailed: return "Depth readback failed";
       case DepthReason::Stopped: return "Capture stopped";
       case DepthReason::SharedDepth: return "Shared GPU depth surface";
+      case DepthReason::DepthBytes: return "Depth bytes read back on the client";
    }
    return "Unknown depth status";
 }
