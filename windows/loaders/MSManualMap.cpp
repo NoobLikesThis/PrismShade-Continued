@@ -1955,7 +1955,7 @@ static std::size_t scan_context_objects(HANDLE process, DWORD64 d3d11Base, DWORD
    DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
    const DWORD64 ceiling = reinterpret_cast<DWORD64>(system.lpMaximumApplicationAddress);
    std::size_t scanned = 0;
-   while (address < ceiling && scanned < 6ull * 1024ull * 1024ull * 1024ull) {
+   while (address < ceiling && scanned < 12ull * 1024ull * 1024ull * 1024ull) {
       MEMORY_BASIC_INFORMATION region{};
       if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
           != sizeof(region)) break;
@@ -1989,6 +1989,10 @@ static std::size_t scan_context_objects(HANDLE process, DWORD64 d3d11Base, DWORD
             if (entries[53] < d3d11Base || entries[53] >= end) continue;
             if (entries[13] < d3d11Base || entries[13] >= end) continue;
             if (omSlot != 0 && entries[13] != omSlot) continue;
+            // A table that merely *contains* d3d11 pointers is not a context: only
+            // the one whose clear slot is the entry the build resolves is.  Without
+            // this, a wide scan repoints dozens of unrelated objects.
+            if (clearSlot != 0 && entries[53] != clearSlot) continue;
             log("MANUALMAP context-object 0x%llx table=0x%llx clear=0x%llx\n",
                static_cast<unsigned long long>(base + offset + i),
                static_cast<unsigned long long>(table),
@@ -4611,6 +4615,79 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
 }
 
 } // namespace
+
+bool manual_map_rehunt(DWORD pid, DWORD waitMs)
+{
+   if (pid == 0) return false;
+   Handle process(nt::open_process(pid,
+      PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION));
+   if (!process) { log("MANUALMAP rehunt open-failed pid=%lu err=%lu\n", pid, GetLastError()); return false; }
+
+   // The producer publishes its detour when it runs; wait for that before anything.
+   wchar_t name[96]{};
+   swprintf_s(name, L"Local\\PrismShadeRehunt-%lu", static_cast<unsigned long>(pid));
+   HANDLE section = nullptr;
+   for (int attempt = 0; attempt < 40 && section == nullptr; ++attempt) {
+      section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+      if (section == nullptr) Sleep(500);
+   }
+   if (section == nullptr) { log("MANUALMAP rehunt no-section pid=%lu\n", pid); return false; }
+   std::uint64_t record[2]{};
+   const void *view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 4096);
+   if (view == nullptr) { CloseHandle(section); log("MANUALMAP rehunt no-view\n"); return false; }
+   std::memcpy(record, view, sizeof(record));
+   UnmapViewOfFile(view);
+   CloseHandle(section);
+   const DWORD64 entry = record[0];
+   const DWORD64 detour = record[1];
+   if (entry == 0 || detour == 0) {
+      log("MANUALMAP rehunt empty entry=0x%llx detour=0x%llx\n",
+         static_cast<unsigned long long>(entry), static_cast<unsigned long long>(detour));
+      return false;
+   }
+
+   // The renderer context does not exist at map time; by now it should.
+   Sleep(waitMs);
+   const DWORD64 clientD3d11 = remote_module_base(pid, L"d3d11.dll");
+   if (clientD3d11 == 0) { log("MANUALMAP rehunt no-d3d11\n"); return false; }
+   DWORD64 objects[32]{};
+   const std::size_t count = scan_context_objects(process.get(), clientD3d11, 0x200000,
+      0, entry, objects, 32);
+   log("MANUALMAP rehunt objects=%llu detour=0x%llx\n",
+      static_cast<unsigned long long>(count), static_cast<unsigned long long>(detour));
+   if (count == 0) return false;
+
+   DWORD64 table = 0;
+   if (!read_remote(process.get(), reinterpret_cast<const void *>(
+         static_cast<std::uintptr_t>(objects[0])), &table, sizeof(table)) || table == 0) return false;
+   DWORD64 entries[160]{};
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(table), entries,
+         sizeof(entries), &got) || got < 54 * sizeof(DWORD64)) {
+      log("MANUALMAP rehunt table-read-failed\n");
+      return false;
+   }
+   entries[53] = detour;
+   auto *clone = VirtualAllocEx(process.get(), nullptr, 4096, MEM_COMMIT | MEM_RESERVE,
+      PAGE_READWRITE);
+   if (clone == nullptr) { log("MANUALMAP rehunt alloc-failed\n"); return false; }
+   if (!write_remote(process.get(), clone, entries, sizeof(entries))) {
+      log("MANUALMAP rehunt clone-write-failed\n");
+      return false;
+   }
+   const DWORD64 cloneAddress = reinterpret_cast<DWORD64>(clone);
+   std::size_t patched = 0;
+   for (std::size_t i = 0; i < count; ++i) {
+      DWORD old = 0;
+      if (!protect_remote(process.get(), reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(objects[i])), 8, PAGE_READWRITE, &old)) continue;
+      if (write_remote(process.get(), reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(objects[i])), &cloneAddress, 8)) ++patched;
+   }
+   log("MANUALMAP rehunt patched=%llu clone=0x%llx\n",
+      static_cast<unsigned long long>(patched), static_cast<unsigned long long>(cloneAddress));
+   return patched > 0;
+}
 
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
 {

@@ -3016,3 +3016,20 @@ image is fatal; only the map itself is tolerated.
 ReShade cannot be dropped into the client folder either.  That leaves the overlay
 side: capture in our own process, no client memory touched.  Route is wired behind
 `prismshade-vtable-slot.flag` and documented here as dead so it is not retried.
+
+## 16 Nov - rehunt: two bugs, one wall
+
+```
+bug 1  run-attach passed $pid (the shell's own pid) to the rehunt pass.
+       it patched nothing and logged rehunt no-section. fixed: $pidTarget.
+bug 2  the scan accepted any table whose slot 53 and OM slot landed in d3d11.
+       a wide pass then matched 32 unrelated objects (device, factory, queues)
+       and repointed all 32. client gone. fixed: slot 53 must equal the entry
+       the build resolves, not merely fall inside the module.
+```
+
+With the strict filter the candidate set is the three context tables the mapper
+already found — and those are never called. `present=199, clear=0` while their vptr
+provably points at our table means the renderer does not dispatch ClearDepthStencilView
+through the vtable at all. The code patch is the only interception that has ever
+fired on this build, and it ends the session in about two minutes.

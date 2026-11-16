@@ -80,4 +80,10 @@ bool manual_map_progress_address(DWORD pid, std::uintptr_t *address);
 // can read frames with ReadProcessMemory and hold nothing inside the client.
 bool manual_map_bridge_address(DWORD pid, std::uintptr_t *address, DWORD *size);
 
+// Second pass over a client that is already mapped: wait, find the device-context
+// objects again (the renderer creates its own after load), and repoint each one's
+// vptr at a table whose clear slot is the producer's detour.  Only heap pointers are
+// written and this process does the writing, so the client's module stays untouched.
+bool manual_map_rehunt(DWORD pid, DWORD waitMs);
+
 } // namespace prismshade::windows

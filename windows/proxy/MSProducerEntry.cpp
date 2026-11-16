@@ -1305,6 +1305,22 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                preset->entry = entry;
                InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&preset->sequence));
                if (entry != 0) gRealClear = reinterpret_cast<ClearFn>(entry);
+               // The host needs the detour address and cannot find it from outside:
+               // the image is unbacked memory with no module to enumerate.  A named
+               // section carries it, the same way the depth record does.
+               wchar_t name[96]{};
+               _snwprintf_s(name, 96, _TRUNCATE, L"Local\\PrismShadeRehunt-%lu",
+                  static_cast<unsigned long>(GetCurrentProcessId()));
+               HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                  PAGE_READWRITE, 0, 4096, name);
+               if (section != nullptr) {
+                  auto *view = static_cast<std::uint64_t *>(
+                     MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4096));
+                  if (view != nullptr) {
+                     view[0] = entry;
+                     view[1] = reinterpret_cast<std::uint64_t>(&ps_clear_depth);
+                  }
+               }
                trace_line("rehunt-ready", static_cast<unsigned>(entry & 0xFFFF));
             }
             else if (flag_present(L"prismshade-probe.flag"))
