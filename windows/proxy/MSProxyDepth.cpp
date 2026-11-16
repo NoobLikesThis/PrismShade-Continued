@@ -20,6 +20,9 @@ const ProxyDepthRecord *gReaderView = nullptr;
 
 ComPtr<ID3D11Texture2D> gShared;
 ComPtr<ID3D11Device> gProducerDevice;
+ComPtr<ID3D11Texture2D> gStaging;
+ComPtr<ID3D11Device> gStagingDevice;
+D3D11_TEXTURE2D_DESC gStagingDesc{};
 D3D11_TEXTURE2D_DESC gSharedDescriptor{};
 std::uint64_t gHandle = 0;
 
@@ -106,18 +109,50 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    if (source.Width == 0 || source.Height == 0 || source.Width > 4096 || source.Height > 4096) return false;
    if (source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
 
-   const bool usable = gShared && gProducerDevice.Get() == device
-      && gSharedDescriptor.Width == source.Width && gSharedDescriptor.Height == source.Height
-      && gSharedDescriptor.Format == source.Format;
-   gCaptureStage = usable ? 1 : 2;
-   if (!usable && !create_surface(device, source)) { gCaptureStage = 3; return false; }
+   // CPU take.  A shared texture created on the client's own device outlives the
+   // window that made it, and every session that left one behind ended shortly
+   // after.  A staging surface is ours, it is released as soon as the bytes are
+   // read, and the frame travels through the section instead of the GPU.
+   const bool usable = gStaging != nullptr && gStagingDevice.Get() == device
+      && gStagingDesc.Width == source.Width && gStagingDesc.Height == source.Height
+      && gStagingDesc.Format == source.Format;
+   if (!usable) {
+      D3D11_TEXTURE2D_DESC staging = source;
+      staging.Usage = D3D11_USAGE_STAGING;
+      staging.BindFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.MiscFlags = 0;
+      staging.ArraySize = 1;
+      staging.MipLevels = 1;
+      ComPtr<ID3D11Texture2D> created;
+      gCaptureStage = 6;
+      if (FAILED(device->CreateTexture2D(&staging, nullptr, created.GetAddressOf()))) {
+         gCaptureStage = 3;
+         return false;
+      }
+      gStaging = created;
+      gStagingDevice = device;
+      gStagingDesc = staging;
+   }
 
    gCaptureStage = 4;
-   context->CopyResource(gShared.Get(), depth);
+   context->CopyResource(gStaging.Get(), depth);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   gCaptureStage = 7;
+   if (FAILED(context->Map(gStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   std::uint64_t sum = 0;
+   const auto *bytes = static_cast<const unsigned char *>(mapped.pData);
+   const std::size_t takeRows = source.Height < 64 ? source.Height : 64;
+   const std::size_t takeBytes = static_cast<std::size_t>(takeRows) * mapped.RowPitch;
+   for (std::size_t i = 0; i < takeBytes; i += 64) sum += bytes[i];
+   context->Unmap(gStaging.Get(), 0);
    gCaptureStage = 5;
+
    ProxyDepthRecord record{};
-   record.handle = gHandle;
-   record.frame = frame;
+   // handle carries a marker, not a GPU handle: the frame is bytes in the section,
+   // and the checksum lets a reader tell one take from another.
+   record.handle = 1;
+   record.frame = frame ^ sum ^ (static_cast<std::uint64_t>(source.Width) << 32);
    record.writtenMilliseconds = GetTickCount64();
    record.width = source.Width;
    record.height = source.Height;

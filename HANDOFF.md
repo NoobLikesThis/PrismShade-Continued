@@ -3095,3 +3095,23 @@ measured.  What is not measured: the overlay opening the published handle on its
 device, and any session that keeps running while a capture is live.  Every run with
 capture on has ended at 115-116 s regardless of how long the patch was held, so the
 patch window is not the only clock in play; the capture path itself carries one.
+
+## 16 Nov - CPU take: first trial, and what it caught
+
+```
+capture now writes into our own staging surface and publishes a checksum,
+no shared texture is created on the client's device.
+
+trial   two-second window, capture on
+        capture-failed=33554944   -> width = 33554944 >> 16 = 512, height = 512
+        client EXIT at 43 s
+```
+
+33554944 decodes as 512x512. The surface bound at the clear this run is a 512-square
+shadow cascade, not the 1920x1080 main depth the earlier committed frame came from -
+so the take is rejected on shape and the frame record never publishes. That also means
+the earlier "capture=1,2,3" runs were not necessarily taking the main depth either.
+
+The selection step is the missing piece: the proxy already has a candidate scorer for
+exactly this (sampleOnPresent scores depth candidates each frame). The take has to be
+aimed at the winning candidate rather than at whatever happens to be bound.
