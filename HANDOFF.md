@@ -3192,3 +3192,24 @@ arguments, so the client's detour was never reached - which is the whole point o
 route. Next is the call itself: SECTION_ALL_ACCESS plus PAGE_READONLY is the usual
 mistake here, the mask wants SECTION_MAP_READ | SECTION_QUERY and the image needs an
 explicit zero allocation attributes with SEC_IMAGE.
+
+## 16 Nov - mapsection works: image mapped into the client from outside
+
+```
+bug 1  access mask: SECTION_ALL_ACCESS with a file handle -> 0xc00000f4
+       now SECTION_QUERY | SECTION_MAP_READ | SECTION_MAP_EXECUTE
+bug 2  allocation attributes: 0x00800000 is SEC_IMAGE_NO_EXECUTE.
+       SEC_IMAGE is 0x01000000 - that was the whole refusal.
+
+run    MANUALMAP section base=0x7ffb1f750000 size=0x2e000
+       mapsection ok base=0x7ffb1f750000
+       client alive, responding
+```
+
+The client's NtCreateSection detour never ran - the section was created in our own
+process and mapped in with NtMapViewOfSection. No LoadLibrary, no cave, no allocation,
+no create in the target.
+
+Left to do on this route: resolve the import table and call the entry (the manual
+mapper already has both halves; they need to run against the mapped view instead of a
+copy).

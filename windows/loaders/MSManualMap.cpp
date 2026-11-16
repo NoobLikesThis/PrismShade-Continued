@@ -4903,8 +4903,12 @@ bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
    if (!file) { log("MANUALMAP section open-failed err=%lu\n", GetLastError()); return false; }
 
    HANDLE section = nullptr;
-   const LONG created = createSection(&section, SECTION_ALL_ACCESS, nullptr, nullptr,
-      PAGE_READONLY, 0x00800000 /* SEC_IMAGE */, file.get());
+   // An image section wants the map rights, not SECTION_ALL_ACCESS: the wide mask
+   // alongside a file handle is what returned 0xc00000f4.
+   const unsigned long mapRights = 0x0001 /* QUERY */ | 0x0004 /* MAP_READ */
+      | 0x0008 /* MAP_EXECUTE */;
+   const LONG created = createSection(&section, mapRights, nullptr, nullptr,
+      PAGE_READONLY, 0x01000000 /* SEC_IMAGE */, file.get());
    if (created < 0 || section == nullptr) {
       log("MANUALMAP section create-failed status=0x%x\n", static_cast<unsigned>(created));
       return false;
