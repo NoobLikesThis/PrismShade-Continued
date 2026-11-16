@@ -4689,6 +4689,60 @@ bool manual_map_rehunt(DWORD pid, DWORD waitMs)
    return patched > 0;
 }
 
+bool manual_map_arm_break(DWORD pid, DWORD waitMs)
+{
+   if (pid == 0) return false;
+   Handle process(nt::open_process(pid, PROCESS_QUERY_INFORMATION));
+   if (!process) { log("MANUALMAP arm open-failed pid=%lu\n", pid); return false; }
+
+   wchar_t name[96]{};
+   swprintf_s(name, L"Local\\PrismShadeBreak-%lu", static_cast<unsigned long>(pid));
+   HANDLE section = nullptr;
+   for (int attempt = 0; attempt < 60 && section == nullptr; ++attempt) {
+      section = OpenFileMappingW(FILE_MAP_READ, FALSE, name);
+      if (section == nullptr) Sleep(500);
+   }
+   if (section == nullptr) { log("MANUALMAP arm no-section\n"); return false; }
+   std::uint64_t target = 0;
+   const void *view = MapViewOfFile(section, FILE_MAP_READ, 0, 0, 4096);
+   if (view == nullptr) { CloseHandle(section); return false; }
+   std::memcpy(&target, view, sizeof(target));
+   UnmapViewOfFile(view);
+   CloseHandle(section);
+   if (target == 0) { log("MANUALMAP arm empty-target\n"); return false; }
+
+   // The renderer is a thread like any other, but it does not exist at map time.
+   Sleep(waitMs);
+   const DWORD self = GetCurrentProcessId();
+   (void)self;
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return false;
+   THREADENTRY32 entry{};
+   entry.dwSize = sizeof(entry);
+   unsigned armed = 0;
+   if (Thread32First(snapshot, &entry)) {
+      do {
+         if (entry.th32OwnerProcessID != pid) continue;
+         Handle thread(nt::open_thread(entry.th32ThreadID,
+            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT));
+         if (!thread) continue;
+         if (SuspendThread(thread.get()) == static_cast<DWORD>(-1)) continue;
+         CONTEXT context{};
+         context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+         if (GetThreadContext(thread.get(), &context)) {
+            context.Dr0 = target;
+            context.Dr7 = (context.Dr7 & ~static_cast<DWORD64>(0xF0003)) | 0x1;
+            if (SetThreadContext(thread.get(), &context)) ++armed;
+         }
+         ResumeThread(thread.get());
+      } while (Thread32Next(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   log("MANUALMAP arm target=0x%llx threads=%u\n",
+      static_cast<unsigned long long>(target), armed);
+   return armed > 0;
+}
+
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
 {
    const DWORD pid = GetProcessId(process);

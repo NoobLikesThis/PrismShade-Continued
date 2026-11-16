@@ -12,6 +12,7 @@ param(
    [switch]$ScanContext,
    [switch]$Probe,
    [int]$Rehunt = 0,
+   [int]$ArmBreak = 0,
    [int]$IdleMs = 0,
    [int]$Cycles = 1
 )
@@ -50,6 +51,8 @@ Set-Content -Path (Join-Path $temp 'prismshade-present-bare.flag') -Value '1' -N
 Remove-Item (Join-Path $temp 'prismshade-om-relay.flag') -Force -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $temp 'prismshade-no-om-relay.flag') -Force -ErrorAction SilentlyContinue
 if ($ScanContext) { $env:PRISMSHADE_SCAN_CONTEXT = '1' } else { Remove-Item Env:PRISMSHADE_SCAN_CONTEXT -ErrorAction SilentlyContinue }
+if ($ArmBreak -gt 0) { Set-Content -Path (Join-Path $temp 'prismshade-break-late.flag') -Value '1' -NoNewline }
+else { Remove-Item (Join-Path $temp 'prismshade-break-late.flag') -Force -ErrorAction SilentlyContinue }
 if ($Rehunt -gt 0) { Set-Content -Path (Join-Path $temp 'prismshade-rehunt.flag') -Value '1' -NoNewline }
 else { Remove-Item (Join-Path $temp 'prismshade-rehunt.flag') -Force -ErrorAction SilentlyContinue }
 if ($Probe) { Set-Content -Path (Join-Path $temp 'prismshade-probe.flag') -Value '1' -NoNewline }
@@ -85,6 +88,13 @@ if ($Rehunt -gt 0) {
    Start-Process -FilePath $injector -ArgumentList @('rehunt', "$pidTarget", "$Rehunt") `
       -RedirectStandardOutput (Join-Path $root 'rehunt.log') `
       -RedirectStandardError (Join-Path $root 'rehunt.err') -NoNewWindow
+}
+
+if ($ArmBreak -gt 0) {
+   $injector = Join-Path $root 'windows\build-msvc\artifacts\prismshade-injector.exe'
+   Start-Process -FilePath $injector -ArgumentList @('arm', "$pidTarget", "$ArmBreak") `
+      -RedirectStandardOutput (Join-Path $root 'arm.log') `
+      -RedirectStandardError (Join-Path $root 'arm.err') -NoNewWindow
 }
 
 for ($i = 1; $i -le $Seconds; ++$i) {

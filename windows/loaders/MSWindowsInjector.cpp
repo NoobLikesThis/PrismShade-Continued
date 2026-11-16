@@ -545,6 +545,16 @@ int wmain(int count, wchar_t **arguments)
       }
       return prismshade::windows::manual_map_rehunt(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
    }
+   // Arm the producer's hardware breakpoint on a client that is already running.
+   if (count >= 3 && wcscmp(arguments[1], L"arm") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      const DWORD waitMs = count >= 4 ? static_cast<DWORD>(_wtoi(arguments[3])) : 20000;
+      if (parsed == 0 || parsed > MAXDWORD) {
+         std::fputs("usage: prismshade-injector.exe arm <pid> [waitMs]\n", stderr);
+         return 2;
+      }
+      return prismshade::windows::manual_map_arm_break(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
+   }
    if (count >= 2 && wcscmp(arguments[1], L"manual") == 0)
       return manual_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"loader") == 0)

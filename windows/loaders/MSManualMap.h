@@ -86,4 +86,9 @@ bool manual_map_bridge_address(DWORD pid, std::uintptr_t *address, DWORD *size);
 // written and this process does the writing, so the client's module stays untouched.
 bool manual_map_rehunt(DWORD pid, DWORD waitMs);
 
+// Arms an execute breakpoint on the clear entry in every thread of a live client,
+// after the producer has installed its vectored handler.  No byte of any module is
+// written: the only state touched is a debug register in each thread context.
+bool manual_map_arm_break(DWORD pid, DWORD waitMs);
+
 } // namespace prismshade::windows

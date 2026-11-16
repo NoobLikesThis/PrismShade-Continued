@@ -486,7 +486,10 @@ LONG CALLBACK ps_clear_break(EXCEPTION_POINTERS *info)
        || reinterpret_cast<std::uintptr_t>(info->ExceptionRecord->ExceptionAddress) != gClearTarget)
       return EXCEPTION_CONTINUE_SEARCH;
    auto *context = reinterpret_cast<ID3D11DeviceContext *>(info->ContextRecord->Rcx);
-   auto *view = reinterpret_cast<ID3D11DepthStencilView *>(info->ContextRecord->Rdx);
+   // ClearDepthStencilView(this, flags, view, stencil): RCX is the context, EDX the
+   // clear flags, R8 the depth view and R9 the stencil view.  Reading RDX handed the
+   // capture a flags word and every take failed.
+   auto *view = reinterpret_cast<ID3D11DepthStencilView *>(info->ContextRecord->R8);
    if (!guard) info->ContextRecord->Dr6 = 0;
    __try {
       if (gDevice == nullptr && context != nullptr) {
@@ -613,6 +616,34 @@ void WINAPI ps_guard_install(void *, unsigned char)
    CreateTimerQueueTimer(&gGuardTimer, nullptr,
       reinterpret_cast<WAITORTIMERCALLBACK>(ps_guard_rearm), nullptr, 100, 100, 0);
    trace_line("guard-clear", static_cast<unsigned>(entry & 0xFFFF));
+}
+
+// Late arming: the VEH goes in at map time, but nothing touches a thread.  The host
+// arms every thread once the renderer is up, because suspending threads during load is
+// what ended the sessions that tried to arm immediately.
+bool install_clear_break_late(MapArg *arg)
+{
+   auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+      reinterpret_cast<unsigned char *>(static_cast<std::uintptr_t>(arg->bridgeBase))
+      + prismshade::windows::BridgeClearOffset);
+   const std::uintptr_t entry = static_cast<std::uintptr_t>(preset->entry);
+   if (entry == 0) { trace_line("bp-entry-missing"); return false; }
+   if (AddVectoredExceptionHandler(1, ps_clear_break) == nullptr) {
+      trace_line("bp-veh-failed");
+      return false;
+   }
+   gClearTarget = entry;
+   wchar_t name[96]{};
+   _snwprintf_s(name, 96, _TRUNCATE, L"Local\\PrismShadeBreak-%lu",
+      static_cast<unsigned long>(GetCurrentProcessId()));
+   HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+      0, 4096, name);
+   if (section != nullptr) {
+      auto *view = static_cast<std::uint64_t *>(MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4096));
+      if (view != nullptr) view[0] = entry;
+   }
+   trace_line("bp-ready", static_cast<unsigned>(entry & 0xFFFF));
+   return true;
 }
 
 bool install_clear_break(MapArg *arg)
@@ -1288,6 +1319,8 @@ extern "C" int __stdcall ProducerStartup(void *argument)
             // about two minutes, measured, with the hook doing nothing at all.
             if (flag_present(L"prismshade-code-patch.flag"))
                publish_clear_relay(static_cast<MapArg *>(argument));
+            else if (flag_present(L"prismshade-break-late.flag"))
+               install_clear_break_late(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-break.flag"))
                install_clear_break(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-vptr.flag"))

@@ -3033,3 +3033,34 @@ already found — and those are never called. `present=199, clear=0` while their
 provably points at our table means the renderer does not dispatch ClearDepthStencilView
 through the vtable at all. The code patch is the only interception that has ever
 fired on this build, and it ends the session in about two minutes.
+
+## 16 Nov - debug registers are watched as well
+
+```
+bug   ps_clear_break read RDX for the depth view.  ClearDepthStencilView is
+      (this, flags, view, stencil) so the view is R8 and RDX is a flags word -
+      every take from the breakpoint route was a bad pointer. fixed.
+
+run   bp-ready=48336, arm target=0x7ffb50acbcd0 threads=100
+      zero bp-enter, client EXIT at 115 s
+```
+
+Hundred threads armed, no breakpoint ever delivered to the handler, and the session
+ended on the same clock as the code patch and the rdata write. Deferred arming is not
+the problem and neither is the argument: a debug register is watched state on this
+client, and the exception chain does not hand us the trap.
+
+Every install shape now measured:
+
+```
+map only                        survives indefinitely
+heap vptr (object or shared)    survives, zero calls - renderer calls the
+                                resolved function address, not the vtable
+debug register on clear entry   armed, no trap delivered, dead at 115 s
+PAGE_GUARD on the page          wedge
+12-byte code patch              real depth, dead at 115 s
+12-byte patch, 2 s then undo    real depth, alive 258 s
+```
+
+A two second window is the only configuration that has produced real depth and kept
+the session. Anything longer, any repeat, ends it.
