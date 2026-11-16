@@ -216,9 +216,9 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
          kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
       .env("PRISMSHADE_RESTORE_MS", hold.clone())
       .env("PRISMSHADE_CYCLES",
-         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
+         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "12".to_string()))
       .env("PRISMSHADE_CYCLE_IDLE_MS",
-         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "0".to_string()))
+         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));
