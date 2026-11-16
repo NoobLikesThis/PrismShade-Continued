@@ -177,13 +177,15 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    ] {
       let _ = std::fs::remove_file(temp.join(stale));
    }
-   // The shape that produced a real 1920x1080 frame and kept the session up for 116
-   // seconds on 15 Nov: the clear entry patched once and left patched, no restore
-   // window, no cycles.  Every windowed shape measured since then has ended the
-   // client sooner - five windows at 21:41, one twenty second window at 22:15 - and
-   // a window is the only thing the GUI added on top of the standalone host that
-   // worked.  PRISMSHADE_RESTORE_MS is deliberately not passed, so the mapper sees
-   // holdMs = 0 and never touches the page again.
+   // How the crashing actually stopped on 15 Nov and again at 21:03 today: the
+   // clear entry stays patched for one short window and is then put back byte for
+   // byte, so the page is clean for the rest of the session.  Without the restore
+   // the 12-byte jump sits in ClearDepthStencilView for the whole run and the client
+   // ends about ten seconds in (20:49, pid 141416, no `window restored` line at all;
+   // 22:25, pid 146328, same).  One window, never repeated: five windows at 21:41 and
+   // a single twenty second window at 22:15 both ended the session.
+   let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
+      .unwrap_or_else(|_| "2000".to_string());
    let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");
    // The OM entry is NOT armed.  Measured 21:32: patching d3d11s
    // OMSetRenderTargets while it is hot on the render thread took the client down
@@ -218,6 +220,11 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // the same copy the internal build does and publishes real depth.
       // The producer is mapped into the client and told which swapchain the
       // mapper already found; the client's own folder is never touched.
+      .env("PRISMSHADE_RESTORE_MS", hold.clone())
+      .env("PRISMSHADE_CYCLES",
+         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
+      .env("PRISMSHADE_CYCLE_IDLE_MS",
+         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
       .env("PRISMSHADE_LOAD_PROXY",
          kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
       .stdin(Stdio::null())

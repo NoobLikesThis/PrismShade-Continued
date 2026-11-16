@@ -3461,3 +3461,19 @@ same flags, same entry, no restore, and the take is still cascades only.  The
 difference between that run and this one is not in the flags the launcher passes, so
 the next thing worth measuring is the client phase (a fresh launch clears cascades
 before the scene's first bound clear), not another patch shape.
+
+## 2026-11-16 22:37 - what actually stopped the crashing
+
+Olivia's question, and the record answers it: the restore, not the reload.
+
+| run | clear entry | client |
+|---|---|---|
+| 20:49 pid 141416 | 12-byte jump left in place all session | gone at 9.8 s, no `window restored` line |
+| 21:03 | patched, then written back after 2 s | whole session, no crash |
+| 21:41 pid 132000 | five 2 s windows | gone at ~20 s, cycle 5 |
+| 22:15 pid 154768 | one 20 s window | gone at 300 heartbeats |
+| 22:25 pid 146328 | jump left in place all session (pre-GUI shape) | gone at 300 heartbeats |
+
+So: one short window that gets closed.  Patched-and-left and patched-repeatedly both
+end the session; exactly one 2 s window is the only shape that has survived a whole
+run.  Launcher is back on hold=2000 ms, cycles=1, idle=1500 ms.
