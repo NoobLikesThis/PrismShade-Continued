@@ -334,6 +334,20 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       const DWORD cycles = GetEnvironmentVariableW(L"PRISMSHADE_CYCLES",
          cycleText, 16) > 0 ? static_cast<DWORD>(_wtoi(cycleText)) : 1;
       if (holdMs > 0 && haveOriginal) {
+         // The first window is closed here.  The cycle loop below only re-arms for
+         // extra cycles, so with cycles=1 it never ran and the entry stayed patched
+         // for the whole session: measured, client gone about nine seconds in with
+         // the writes still landing.
+         Sleep(holdMs);
+         DWORD windowOff = 0;
+         if (protect_remote(process, entry, sizeof(original), PAGE_EXECUTE_READWRITE,
+               &windowOff)) {
+            const bool windowOffWritten = write_remote(process, entry, original,
+               sizeof(original));
+            protect_remote(process, entry, sizeof(original), windowOff);
+            log("MANUALMAP relay: window restored yes=%u\n",
+               windowOffWritten ? 1U : 0U);
+         }
          // The page is clean for most of the session: a brief window every
          // cycle is enough for a burst of depth frames, and a long-lived patch
          // is what the client ends the session over.

@@ -3301,3 +3301,20 @@ The lookup now repeats every 500 ms for up to sixty seconds and logs
 `EXTERNAL load swapchain-wait attempts=N` while it does.  A session that still ends
 on `no-swapchain` after that line means the client never presented, not that the
 route is broken.
+
+## 2026-11-16 - the first window was never closed
+
+20:49 run, real depth path confirmed: producer trace `clear-relay=12`,
+`clear-enter=1..3`, `capture-shape=1920x1080` (0x07800438), host
+`delivered=1 swapchain=0x1f858a91c50`, and the mapper seeded
+`om entry=... clear=0x7ffb50acbcd0 seeded=1/1`.  It was the new bytes route, not
+the old surface handoff.
+
+The client still went: overlay logged `TARGET no-window pid=141416` at 9.8 s.
+
+Cause: `PRISMSHADE_RESTORE_MS` only ran inside the cycle loop, and `cycles` defaults
+to 1, so the loop body never executed and the 12-byte jump stayed in
+ClearDepthStencilView for the whole session.  The first window is now restored after
+`holdMs`, logged as `MANUALMAP relay: window restored yes=1`.  Extra windows come
+from `PRISMSHADE_LAUNCHER_CYCLES` / `PRISMSHADE_LAUNCHER_IDLE_MS` on the launcher,
+default one window, no repeat.
