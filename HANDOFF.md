@@ -3288,3 +3288,16 @@ on the host, `shared=0/631`.  Two causes, both measured:
 Consequence, stated plainly: outside the patched window the overlay has no depth and
 says so.  It no longer calls a reconstruction scene depth.  Window length is the
 launcher's `PRISMSHADE_LAUNCHER_HOLD_MS`, default 2000.
+
+## 2026-11-16 - the map waits for a swapchain
+
+The 20:42 GUI session died before it started: `EXTERNAL load no-swapchain pid=139060`,
+no scan progress at all, `proxy section=missing` for the whole run, and the overlay
+reported `Capture stopped` / `No scene depth`.  The launcher starts the depth host
+when the client process appears, which is before dxgi is loaded and before any
+swapchain exists, and the host spent its single map attempt there.
+
+The lookup now repeats every 500 ms for up to sixty seconds and logs
+`EXTERNAL load swapchain-wait attempts=N` while it does.  A session that still ends
+on `no-swapchain` after that line means the client never presented, not that the
+route is broken.

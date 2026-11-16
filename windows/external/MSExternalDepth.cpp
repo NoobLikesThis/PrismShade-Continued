@@ -755,8 +755,19 @@ bool deliver_producer(std::uint32_t target)
       return false;
    }
    std::uint64_t object = 0;
-   if (!prismshade::windows::manual_map_find_swapchain(target, &object)) {
-      std::printf("EXTERNAL load no-swapchain pid=%u\x0a", target);
+   // The launcher starts this host the moment the client appears, and dxgi is not
+   // loaded until the renderer builds its device: a single look found no module,
+   // no scan ran at all, and the session published nothing.  Wait for the
+   // swapchain instead of spending the one map attempt on an empty client.
+   bool found = prismshade::windows::manual_map_find_swapchain(target, &object);
+   for (int attempt = 0; attempt < 120 && !found; ++attempt) {
+      Sleep(500);
+      found = prismshade::windows::manual_map_find_swapchain(target, &object);
+      if (!found && attempt % 20 == 19)
+         std::printf("EXTERNAL load swapchain-wait attempts=%d\n", attempt + 1);
+   }
+   if (!found) {
+      std::printf("EXTERNAL load no-swapchain pid=%u\n", target);
       std::free(proxy);
       return false;
    }
