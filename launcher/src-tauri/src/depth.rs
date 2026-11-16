@@ -177,9 +177,11 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    ] {
       let _ = std::fs::remove_file(temp.join(stale));
    }
-   // The clear entry, patched for a two second window and then restored: the one
-   // shape that produced the client's own depth and kept the session up.  The hold
-   // is read here so a longer or shorter window needs no rebuild.
+   // The clear entry, patched once for a window and then restored: the only shape
+   // that has ever produced the client's own depth and kept the session up.  Twenty
+   // seconds, because the scene clear happens at load, not on a timer - a two second
+   // window caught three 512x512 cascades and closed again.  Read here so a longer
+   // or shorter window needs no rebuild.
    let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
       .unwrap_or_else(|_| "2000".to_string());
    let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");

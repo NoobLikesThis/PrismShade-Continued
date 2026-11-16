@@ -3403,3 +3403,29 @@ nothing else.  The clear entry on this build only ever carries 512x512 cascades.
 Decision: cycles back to 1 (one window, the shape that survives).  The bound view is
 the only source of the 1920 take, and reaching it needs the context method table
 written from outside - no code page, no repeat.
+
+## 2026-11-16 22:15 - the method-table route is in the record as fatal; and a 20 s window
+
+Re-read before building it.  docs and HANDOFF already hold four measurements of that
+exact step: vptr flipped inline, from a thread in the image, and from the host after
+the clone - each `ok=1` and each followed by the session ending before any thunk ran.
+A fourth wrote the value that was already there and still ended it.  HANDOFF 21:40-22:05
+puts it in one line: writes to the context object's own page are fatal whether the
+value changes or not.  So the route I named in the last message is dead in our own
+record; it was not a new idea, it was a measured one.
+
+Same section, older entry: the clear entry is the only detour that ever held a real
+depth view, and depth was captured through it on 15 Nov.  So today's 512-only result
+is not "clear never has it" - it is "the window was in the wrong phase".
+
+Tried the obvious consequence: one window, twenty seconds, three capture attempts in
+two seconds and then nothing.  Client gone at 300 heartbeats.
+
+```
+MANUALMAP relay: window restored yes=1
+clear-enter=1..3, capture-failed=33554944 x3 (512x512)
+clear-heartbeat=300
+client: GONE
+```
+
+Default back to two seconds, the shape that has survived a whole session.
