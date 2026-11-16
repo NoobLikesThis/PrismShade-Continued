@@ -699,6 +699,68 @@ bool install_vptr_object(MapArg *arg)
    return any;
 }
 
+// Probe: which of the host's candidates is the context the renderer actually
+// calls through.  PSSetShader fires hundreds of times a frame, so a table copy with
+// slot 9 pointed here turns a silent object into a counted one.  The count lands in
+// %TEMP% so it can be read after the session without a live pipe.
+using SetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
+   ID3D11ClassInstance *const *, UINT);
+SetShaderFn gRealSetShader = nullptr;
+volatile LONG gProbeCalls = 0;
+
+void STDMETHODCALLTYPE ps_probe_set_shader(ID3D11DeviceContext *context,
+   ID3D11PixelShader *shader, ID3D11ClassInstance *const *instances, UINT count)
+{
+   const LONG calls = InterlockedIncrement(&gProbeCalls);
+   if (calls == 1 || (calls % 240) == 0) {
+      wchar_t folder[MAX_PATH]{};
+      wchar_t path[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) != 0
+         && _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-probe-%lu.txt", folder,
+            static_cast<unsigned long>(GetCurrentProcessId())) > 0) {
+         HANDLE file = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+         if (file != INVALID_HANDLE_VALUE) {
+            char text[64]{};
+            const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%ld\n", calls);
+            DWORD wrote = 0;
+            if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
+            CloseHandle(file);
+         }
+      }
+   }
+   if (gRealSetShader != nullptr) gRealSetShader(context, shader, instances, count);
+}
+
+bool install_probe(MapArg *arg)
+{
+   static void *copy[160]{};
+   bool any = false;
+   for (DWORD index = 0; index < arg->contextCount && index < 8; ++index) {
+      auto *object = reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(arg->contextObjects[index]));
+      if (object == nullptr) continue;
+      auto **table = *reinterpret_cast<void ***>(object);
+      if (table == nullptr || table[9] == nullptr) continue;
+      if (table[9] == reinterpret_cast<void *>(&ps_probe_set_shader)) continue;
+      if (copy[0] == nullptr) {
+         for (int i = 0; i < 160; ++i) copy[i] = table[i];
+         gRealSetShader = reinterpret_cast<SetShaderFn>(table[9]);
+         copy[9] = reinterpret_cast<void *>(&ps_probe_set_shader);
+      }
+      DWORD old = 0;
+      if (!VirtualProtect(object, sizeof(void *), PAGE_READWRITE, &old)) continue;
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(object),
+         static_cast<void *>(copy));
+      DWORD ignored = 0;
+      VirtualProtect(object, sizeof(void *), old, &ignored);
+      trace_line("probe-object", static_cast<unsigned>(
+         reinterpret_cast<std::uintptr_t>(object) & 0xFFFF));
+      any = true;
+   }
+   return any;
+}
+
 // Shared-table route: the method table itself lives in d3d11's read-only data, not
 // in its code page.  Swapping the single clear entry there reaches every context at
 // once, including the cached pointers the renderer holds, and writes a qword of
@@ -1230,6 +1292,23 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                install_clear_break(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-vptr.flag"))
                install_vptr_object(static_cast<MapArg *>(argument));
+            else if (flag_present(L"prismshade-rehunt.flag")) {
+               // The host patches the context objects itself, after the renderer has
+               // created them.  All this side does is name its detour and the real
+               // entry in the bridge record, and remember the entry to forward to.
+               auto *preset = reinterpret_cast<prismshade::windows::BridgeRelayImage *>(
+                  reinterpret_cast<unsigned char *>(
+                     static_cast<std::uintptr_t>(static_cast<MapArg *>(argument)->bridgeBase))
+                  + prismshade::windows::BridgeClearOffset);
+               const std::uint64_t entry = preset->entry;
+               preset->detour = reinterpret_cast<std::uint64_t>(&ps_clear_depth);
+               preset->entry = entry;
+               InterlockedIncrement64(reinterpret_cast<volatile LONG64 *>(&preset->sequence));
+               if (entry != 0) gRealClear = reinterpret_cast<ClearFn>(entry);
+               trace_line("rehunt-ready", static_cast<unsigned>(entry & 0xFFFF));
+            }
+            else if (flag_present(L"prismshade-probe.flag"))
+               install_probe(static_cast<MapArg *>(argument));
             else if (flag_present(L"prismshade-vtable-slot.flag"))
                install_vtable_slot(static_cast<MapArg *>(argument));
             else {
