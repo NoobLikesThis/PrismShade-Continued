@@ -3604,7 +3604,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // device supplies the vtable slot, the module build supplies the rest, and the
    // record is seeded here so the image only has to decode the prologue - a device
    // created inside the client deadlocks its entry.
-   if (feedOnly && argument.bridgeBase != 0) {
+   // Seeded on every bridged map, not only the feed route: the clear entry is the
+   // one call this client hands a depth view to, and a session that skipped this
+   // logged clear-entry-missing and published no frame at all.
+   if (argument.bridgeBase != 0) {
       std::uint64_t omEntry = 0;
       std::uint64_t omUavEntry = 0;
       std::uint64_t clearEntry = 0;

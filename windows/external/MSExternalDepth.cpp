@@ -1155,7 +1155,7 @@ int external_command(int count, wchar_t **arguments)
       // that is never created - which is where a launcher-started host hung with
       // the log frozen at "stub armed" and zero CPU.
       static bool proxyOpen = false;
-      if (!proxyOpen && !stubMapped) proxyOpen = proxy_depth_open(target);
+      if (!proxyOpen && !stubMapped && index % 30 == 0) proxyOpen = proxy_depth_open(target);
       // Every second, say whether the loaded module has published anything at
       // all.  "section missing" is the module never reaching its first capture;
       // "section open" is the capture running and the reader behind it.
@@ -1259,7 +1259,10 @@ int external_command(int count, wchar_t **arguments)
       // in-process patch opt-in, an unpatched client publishes no shared surface at
       // all, and refusing the raster then means no depth ever - so the fallback
       // follows what is really there instead of a constant.
-      const bool kRealDepthOnly = stubMapped;
+      // Always.  The reconstruction used to publish whenever no stub was mapped,
+      // which is every proxy session, and those frames overwrote the client's own
+      // take four milliseconds after it landed.  Channel 8 is the only depth.
+      const bool kRealDepthOnly = true;
       if (kRealDepthOnly) {
          if (index % 120 == 0) {
             std::printf("EXTERNAL depth=waiting source=%s\n", liveScene ? "game" : "no-scene");

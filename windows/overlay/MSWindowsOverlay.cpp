@@ -855,8 +855,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u\n", shared,
                   static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height);
             }
-         } else {
+         } else if (depth.reason == DepthReason::DepthBytes) {
             depthReady = renderer->upload_depth(depth, pixels);
+         } else {
+            // A reconstructed frame is not depth.  Dropping it here means a stale
+            // host cannot put an invented surface on the effects after a real take.
+            if (log && depth.reason == DepthReason::Candidate)
+               std::fprintf(log, "DEPTH dropped=external frame=%llu\n",
+                  static_cast<unsigned long long>(depth.frame));
          }
          if (log) {
             std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u\n",

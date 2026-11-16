@@ -3268,3 +3268,23 @@ Measurements, all on this machine:
 
 The handle in the record is a marker (1).  No shared GPU texture is created in
 the client on this route, which is the teardown that ended sessions before.
+
+## 2026-11-16 - external depth off, and the clear record seeded on every map
+
+The 20:25 GUI session published 1,110 frames and every one of them was the
+reconstruction: `DEPTH status=0 reason=Candidate` from frame 1 onward, `source=game`
+on the host, `shared=0/631`.  Two causes, both measured:
+
+- `EXTERNAL proxy section=missing` for the whole session.  The producer's own trace
+  said `clear-entry-missing`: the mapper only seeded the slot-53 record when
+  `PRISMSHADE_FEED_ONLY` was set, and the GUI never sets it.  The seeding block now
+  runs on every bridged map, so the image decodes the entry and publishes.
+- The host published the raster whenever no stub was mapped, which is every proxy
+  session, and those frames overwrote the take four milliseconds after it landed.
+  `kRealDepthOnly` is now always true, the overlay refuses `DepthReason::Candidate`
+  from the feed, and the section open is retried every second instead of once at
+  index 0.
+
+Consequence, stated plainly: outside the patched window the overlay has no depth and
+says so.  It no longer calls a reconstruction scene depth.  Window length is the
+launcher's `PRISMSHADE_LAUNCHER_HOLD_MS`, default 2000.
