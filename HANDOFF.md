@@ -3231,3 +3231,15 @@ Consequence: any route that maps a file - LoadLibrary, section from file, proxy 
 folder - is attributable. The only delivery that leaves no path is an anonymous section
 built from bytes in memory, which is what the manual map already does. mapsection stays
 in the tree as a measured dead end and is not for live use.
+
+## 16 Nov - hardening the in-memory image
+
+```
+map with headers wiped        client alive 120 s, responsive, host frames advancing
+                              trace: hook-off, headers-wiped ok=1
+```
+
+The mapped image now loses its first page after the entry returns: no MZ, no PE
+signature, no section table, and the page is put back read-only.  That page is what a
+pattern scanner keys on, and nothing in the client reads it once the map is done.
+Delivery stays in-memory and anonymous - the only shape with no file path to attribute.
