@@ -158,6 +158,31 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    for stale in ["prismshade-om-patch.flag", "prismshade-inline-om.flag"] {
       let _ = std::fs::remove_file(kit_dir.join(stale));
    }
+   // The producer's route is chosen by flag files in the operator's temp folder,
+   // not by anything beside the kit: the image is mapped into the client and reads
+   // GetTempPathW from there.  A GUI session that writes nothing lands the mapper
+   // and never arms the detour, which reads as "mapped, no depth" - exactly the
+   // difference between a scripted run and a launcher run.
+   let temp = std::env::temp_dir();
+   for stale in [
+      "prismshade-guard.flag",
+      "prismshade-map-only.flag",
+      "prismshade-break.flag",
+      "prismshade-break-late.flag",
+      "prismshade-vptr.flag",
+      "prismshade-probe.flag",
+      "prismshade-rehunt.flag",
+      "prismshade-vtable-slot.flag",
+      "prismshade-silent.flag",
+   ] {
+      let _ = std::fs::remove_file(temp.join(stale));
+   }
+   // The clear entry, patched for a two second window and then restored: the one
+   // shape that produced the client's own depth and kept the session up.  The hold
+   // is read here so a longer or shorter window needs no rebuild.
+   let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
+      .unwrap_or_else(|_| "2000".to_string());
+   let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");
    // Real client depth, not the reconstructed stand-in.  The host only maps the
    // stub when this file exists, so a session started from the GUI used to fall
    // back to the raster; the operator wants the game's own buffer and accepts
@@ -189,6 +214,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // mapper already found; the client's own folder is never touched.
       .env("PRISMSHADE_LOAD_PROXY",
          kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
+      .env("PRISMSHADE_RESTORE_MS", hold.clone())
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));
