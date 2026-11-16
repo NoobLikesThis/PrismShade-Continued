@@ -3064,3 +3064,15 @@ PAGE_GUARD on the page          wedge
 
 A two second window is the only configuration that has produced real depth and kept
 the session. Anything longer, any repeat, ends it.
+
+## 16 Nov - the freeze was the hundred suspensions
+
+```
+arm threads=100 (one pass)   client went non-responding, then faulted
+arm: one thread, chosen by RIP inside d3d11   no mass suspend, no stall
+```
+
+Arming every thread at once stalls a renderer for longer than it can recover from:
+that is the non-responding window Olivia saw, and the fault afterwards is the client
+dying in that stall.  The pass now reads one thread context at a time, keeps the one
+whose RIP is inside d3d11, and arms only that thread.

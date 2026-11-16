@@ -4711,33 +4711,51 @@ bool manual_map_arm_break(DWORD pid, DWORD waitMs)
    CloseHandle(section);
    if (target == 0) { log("MANUALMAP arm empty-target\n"); return false; }
 
-   // The renderer is a thread like any other, but it does not exist at map time.
    Sleep(waitMs);
-   const DWORD self = GetCurrentProcessId();
-   (void)self;
-   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-   if (snapshot == INVALID_HANDLE_VALUE) return false;
-   THREADENTRY32 entry{};
-   entry.dwSize = sizeof(entry);
+
+   // Only threads caught inside d3d11 are armed.  Suspending every thread at once
+   // froze the client until it faulted: a hundred suspensions is a stall the
+   // renderer never recovers from.  One context read per thread is cheap, and the
+   // render thread is the one sitting in the module we are watching.
+   const DWORD64 module = remote_module_base(pid, L"d3d11.dll");
+   if (module == 0) { log("MANUALMAP arm no-d3d11\n"); return false; }
+   const DWORD64 span = remote_image_size(process.get(), module, 0x200000);
    unsigned armed = 0;
-   if (Thread32First(snapshot, &entry)) {
-      do {
-         if (entry.th32OwnerProcessID != pid) continue;
-         Handle thread(nt::open_thread(entry.th32ThreadID,
-            THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT));
-         if (!thread) continue;
-         if (SuspendThread(thread.get()) == static_cast<DWORD>(-1)) continue;
-         CONTEXT context{};
-         context.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-         if (GetThreadContext(thread.get(), &context)) {
-            context.Dr0 = target;
-            context.Dr7 = (context.Dr7 & ~static_cast<DWORD64>(0xF0003)) | 0x1;
-            if (SetThreadContext(thread.get(), &context)) ++armed;
-         }
-         ResumeThread(thread.get());
-      } while (Thread32Next(snapshot, &entry));
+   for (int pass = 0; pass < 20 && armed == 0; ++pass) {
+      HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+      if (snapshot == INVALID_HANDLE_VALUE) return false;
+      THREADENTRY32 entry{};
+      entry.dwSize = sizeof(entry);
+      if (Thread32First(snapshot, &entry)) {
+         do {
+            if (entry.th32OwnerProcessID != pid) continue;
+            Handle thread(nt::open_thread(entry.th32ThreadID,
+               THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT));
+            if (!thread) continue;
+            if (SuspendThread(thread.get()) == static_cast<DWORD>(-1)) continue;
+            CONTEXT context{};
+            context.ContextFlags = CONTEXT_CONTROL | CONTEXT_DEBUG_REGISTERS;
+            bool inside = false;
+            if (GetThreadContext(thread.get(), &context)) {
+               inside = context.Rip >= module && context.Rip < module + span;
+               if (inside) {
+                  context.Dr0 = target;
+                  context.Dr7 = (context.Dr7 & ~static_cast<DWORD64>(0xF0003)) | 0x1;
+                  if (SetThreadContext(thread.get(), &context)) {
+                     ++armed;
+                     log("MANUALMAP arm thread=%lu rip=0x%llx\n",
+                        static_cast<unsigned long>(entry.th32ThreadID),
+                        static_cast<unsigned long long>(context.Rip));
+                  }
+               }
+            }
+            ResumeThread(thread.get());
+            if (inside) break;
+         } while (Thread32Next(snapshot, &entry));
+      }
+      CloseHandle(snapshot);
+      if (armed == 0) Sleep(100);
    }
-   CloseHandle(snapshot);
    log("MANUALMAP arm target=0x%llx threads=%u\n",
       static_cast<unsigned long long>(target), armed);
    return armed > 0;
