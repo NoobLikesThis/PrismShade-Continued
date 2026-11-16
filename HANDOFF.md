@@ -3115,3 +3115,21 @@ the earlier "capture=1,2,3" runs were not necessarily taking the main depth eith
 The selection step is the missing piece: the proxy already has a candidate scorer for
 exactly this (sampleOnPresent scores depth candidates each frame). The take has to be
 aimed at the winning candidate rather than at whatever happens to be bound.
+
+## 16 Nov - LoadLibrary delivery from a cave (landed, first result)
+
+```
+branch backup/pre-loadlib + tag pre-loadlib   manual-map state kept whole
+injector loadlib <pid> <dll>                  ans
+   clears nothing yet, writes a 31-byte stub into a zero page
+   inside winsta.dll's own image, CreateRemoteThread(LoadLibraryW)
+
+run    MANUALMAP loadlib cave=0x7ffb5739c000 module=0xc000071c
+       client stayed alive and responsive throughout
+```
+
+The delivery shape works - the thread ran our stub inside the client and reached
+LoadLibraryW - but the load returned 0xc000071c, so the module itself did not map.
+That status is the next thing to read: it is the loader refusing the image, not the
+cave.  Nothing of ours is on the loader list yet, and the manual map is untouched and
+still the default.

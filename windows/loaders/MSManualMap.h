@@ -91,4 +91,10 @@ bool manual_map_rehunt(DWORD pid, DWORD waitMs);
 // written: the only state touched is a debug register in each thread context.
 bool manual_map_arm_break(DWORD pid, DWORD waitMs);
 
+// Delivers a module with LoadLibraryW run from a cave inside a module the client
+// already maps.  No unbacked image, no page of our own, and the load is a normal
+// loader entry - the shape that survives where a manual map does not.
+bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
+   std::uintptr_t *outBase);
+
 } // namespace prismshade::windows

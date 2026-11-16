@@ -4761,6 +4761,83 @@ bool manual_map_arm_break(DWORD pid, DWORD waitMs)
    return armed > 0;
 }
 
+bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
+   std::uintptr_t *outBase)
+{
+   if (pid == 0) return false;
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
+      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
+   if (!process) { log("MANUALMAP loadlib open-failed pid=%lu err=%lu\n", pid, GetLastError()); return false; }
+
+   const DWORD64 kernel32 = remote_module_base(pid, L"kernel32.dll");
+   const DWORD64 winsta = remote_module_base(pid, L"winsta.dll");
+   if (kernel32 == 0 || winsta == 0) {
+      log("MANUALMAP loadlib module-missing kernel32=0x%llx winsta=0x%llx\n",
+         static_cast<unsigned long long>(kernel32), static_cast<unsigned long long>(winsta));
+      return false;
+   }
+   DWORD64 loadLibrary = 0;
+   if (!remote_export_address(pid, L"kernel32.dll", "LoadLibraryW", &loadLibrary))
+      loadLibrary = 0;
+   if (loadLibrary == 0) { log("MANUALMAP loadlib no-LoadLibraryW\n"); return false; }
+
+   // The cave has to be padding nobody executes: the second page of winsta is
+   // zero in every build seen so far, and a page that is not zero is refused
+   // rather than overwritten.
+   DWORD64 cave = 0;
+   const DWORD64 winstaSpan = remote_image_size(process.get(), winsta, 0x100000);
+   for (DWORD64 step = 0x1000; step < winstaSpan && cave == 0; step += 0x1000) {
+      unsigned char probe[64]{};
+      const DWORD64 candidate = winsta + step;
+      if (!read_remote(process.get(), reinterpret_cast<const void *>(
+            static_cast<std::uintptr_t>(candidate)), probe, sizeof(probe))) continue;
+      bool zero = true;
+      for (unsigned char byte : probe) if (byte != 0) { zero = false; break; }
+      if (zero) cave = candidate;
+   }
+   if (cave == 0) { log("MANUALMAP loadlib no-cave\n"); return false; }
+
+   const std::wstring wide = dllPath.wstring();
+   const std::size_t dataBytes = (wide.size() + 1) * sizeof(wchar_t);
+   auto *data = static_cast<unsigned char *>(VirtualAllocEx(process.get(), nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   if (data == nullptr) { log("MANUALMAP loadlib data-alloc-failed\n"); return false; }
+   if (!write_remote(process.get(), data, wide.c_str(), dataBytes)) return false;
+
+   unsigned char stub[32]{};
+   std::size_t at = 0;
+   stub[at++] = 0x48; stub[at++] = 0x83; stub[at++] = 0xEC; stub[at++] = 0x28;
+   stub[at++] = 0x48; stub[at++] = 0xB9;
+   const DWORD64 dataAddress = reinterpret_cast<DWORD64>(data);
+   std::memcpy(stub + at, &dataAddress, 8); at += 8;
+   stub[at++] = 0x48; stub[at++] = 0xB8;
+   std::memcpy(stub + at, &loadLibrary, 8); at += 8;
+   stub[at++] = 0xFF; stub[at++] = 0xD0;
+   stub[at++] = 0x48; stub[at++] = 0x83; stub[at++] = 0xC4; stub[at++] = 0x28;
+   stub[at++] = 0xC3;
+
+   DWORD old = 0;
+   if (!protect_remote(process.get(), reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(cave)), 0x1000, PAGE_EXECUTE_READWRITE, &old)) {
+      log("MANUALMAP loadlib cave-protect-failed\n"); return false;
+   }
+   if (!write_remote(process.get(), reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(cave)), stub, at)) {
+      log("MANUALMAP loadlib cave-write-failed\n"); return false;
+   }
+
+   Handle thread(CreateRemoteThread(process.get(), nullptr, 0,
+      reinterpret_cast<LPTHREAD_START_ROUTINE>(static_cast<std::uintptr_t>(cave)),
+      nullptr, 0, nullptr));
+   if (!thread) { log("MANUALMAP loadlib thread-failed err=%lu\n", GetLastError()); return false; }
+   WaitForSingleObject(thread.get(), 15000);
+   DWORD result = 0;
+   GetExitCodeThread(thread.get(), &result);
+   if (outBase != nullptr) *outBase = result;
+   log("MANUALMAP loadlib cave=0x%llx module=0x%llx\n",
+      static_cast<unsigned long long>(cave), static_cast<unsigned long long>(result));
+   return result != 0;
+}
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
 {
    const DWORD pid = GetProcessId(process);

@@ -555,6 +555,23 @@ int wmain(int count, wchar_t **arguments)
       }
       return prismshade::windows::manual_map_arm_break(static_cast<DWORD>(parsed), waitMs) ? 0 : 1;
    }
+   // Delivery through LoadLibraryW from a cave in a module the client already
+   // maps: file-backed image, loader entry, no allocation of our own.
+   if (count >= 4 && wcscmp(arguments[1], L"loadlib") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      if (parsed == 0 || parsed > MAXDWORD) {
+         std::fputs("usage: prismshade-injector.exe loadlib <pid> <dll>\n", stderr);
+         return 2;
+      }
+      std::uintptr_t base = 0;
+      if (!prismshade::windows::manual_map_load_library(static_cast<DWORD>(parsed),
+            std::filesystem::path(arguments[3]), &base)) {
+         std::fputs("loadlib failed", stderr);
+         return 1;
+      }
+      std::wprintf(L"loadlib ok base=0x%llx", static_cast<unsigned long long>(base));
+      return 0;
+   }
    if (count >= 2 && wcscmp(arguments[1], L"manual") == 0)
       return manual_command(count, arguments);
    if (count >= 2 && wcscmp(arguments[1], L"loader") == 0)
