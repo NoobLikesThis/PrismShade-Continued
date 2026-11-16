@@ -3133,3 +3133,21 @@ LoadLibraryW - but the load returned 0xc000071c, so the module itself did not ma
 That status is the next thing to read: it is the loader refusing the image, not the
 cave.  Nothing of ours is on the loader list yet, and the manual map is untouched and
 still the default.
+
+## 16 Nov - the loader blocks every module, not just ours
+
+```
+loadlib PrismShadeProducer.dll      module=0xc000071c
+loadlib C:\Windows\System32\version.dll (signed system DLL)  module=0xc000071c
+NtCreateSection export              not a jmp thunk, so no unhook was written
+client                              responsive throughout, no crash
+```
+
+Same status for a Microsoft-signed system library, which rules out "our image is
+malformed": module loads are refused wholesale in this process.  The block is above
+the export we looked at - either deeper into ntdll's loader path or in a driver - and
+a data write from outside does not reach it.
+
+The cave page is consumed after three deliveries (stubs stay), so a fresh client is
+needed for a clean read of the real thunk bytes.  Manual map remains the only working
+delivery and is still the default.

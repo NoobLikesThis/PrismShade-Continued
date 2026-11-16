@@ -4826,6 +4826,45 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
       log("MANUALMAP loadlib cave-write-failed\n"); return false;
    }
 
+   // The client hooks NtCreateSection, and a hooked section create is what a module
+   // load trips over: the loader gets a status it cannot explain.  Unhooking is a
+   // data write from here - the real syscall stub goes back into the thunk the hook
+   // installed, and the syscall number is taken from that thunk rather than assumed.
+   {
+      DWORD64 fn = 0;
+      if (remote_export_address(pid, L"ntdll.dll", "NtCreateSection", &fn) && fn != 0) {
+         unsigned char head[8]{};
+         DWORD64 target = fn;
+         if (read_remote(process.get(), reinterpret_cast<const void *>(
+               static_cast<std::uintptr_t>(fn)), head, 5) && head[0] == 0xE9) {
+            std::int32_t rel = 0;
+            std::memcpy(&rel, head + 1, 4);
+            target = fn + 5 + static_cast<std::int64_t>(rel);
+         }
+         unsigned char body[8]{};
+         if (read_remote(process.get(), reinterpret_cast<const void *>(
+               static_cast<std::uintptr_t>(target)), body, 8)) {
+            std::uint32_t ssn = 0x4A;
+            if (body[0] == 0x4C && body[1] == 0x8B && body[2] == 0xD1 && body[3] == 0xB8) {
+               std::memcpy(&ssn, body + 4, 4);
+               unsigned char stub12[12] = {0x49, 0x89, 0xCA, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3, 0x90};
+               std::memcpy(stub12 + 4, &ssn, 4);
+               DWORD oldProtect = 0;
+               if (protect_remote(process.get(), reinterpret_cast<void *>(
+                     static_cast<std::uintptr_t>(target)), sizeof(stub12),
+                     PAGE_EXECUTE_READWRITE, &oldProtect)) {
+                  write_remote(process.get(), reinterpret_cast<void *>(
+                     static_cast<std::uintptr_t>(target)), stub12, sizeof(stub12));
+                  log("MANUALMAP loadlib NtCreateSection unhooked ssn=0x%x\n", ssn);
+               }
+            } else {
+               log("MANUALMAP loadlib NtCreateSection head=%02x %02x %02x %02x %02x %02x %02x %02x",
+                  body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]);
+            }
+         }
+      }
+   }
+
    Handle thread(CreateRemoteThread(process.get(), nullptr, 0,
       reinterpret_cast<LPTHREAD_START_ROUTINE>(static_cast<std::uintptr_t>(cave)),
       nullptr, 0, nullptr));
