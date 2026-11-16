@@ -3346,3 +3346,20 @@ It re-scores the bound depth every frame and keeps re-picking when the surface s
 being used; persistence comes from sampling continuously, not from holding a patched
 entry.  Our equivalent is the repeated window, and the exact-resolution rule is what
 the 512 cascade gate already enforces at the other end.
+
+## 2026-11-16 - the 1920x1080 take exists, and it comes from a bound view
+
+The operator's depth image matches `%TEMP%` dumps exactly: 1920x1080, fmt 39
+(DXGI_FORMAT_R32_TYPELESS), written 19:05 and 19:08 today by
+`proxy_depth_snapshot`.  The 512x512 dump from yesterday is fmt 44
+(D24_UNORM_S8_UINT) - a cascade, not the scene.
+
+Both dumps come from `capture_from_view`, which runs on the OM entry with the view
+the client bound, and on the clear entry with the view it clears.  The clear entry
+only ever produced cascades in the proxy route; the 1920 take arrives on the bound
+view.  So the search is in the right place and the clear slot was the wrong door.
+
+The launcher now writes `prismshade-om-relay.flag` beside the code-patch flag, so
+both entries are patched inside the same window and the take can come from
+OMSetRenderTargets.  Expect `capture-shape=07800438` and a published 1920x1080
+record instead of a page of `capture-failed=02000200`.

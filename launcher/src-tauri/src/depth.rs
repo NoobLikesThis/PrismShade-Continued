@@ -183,6 +183,11 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
       .unwrap_or_else(|_| "2000".to_string());
    let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");
+   // The scene depth is handed to OMSetRenderTargets, not to the clear: the only
+   // 1920x1080 take this client ever gave up came from a bound view.  The clear
+   // entry sees nothing but 512x512 cascades.  Arm both entries in the same
+   // window so the take can come from whichever call carries the scene surface.
+   let _ = std::fs::write(temp.join("prismshade-om-relay.flag"), b"1");
    // Real client depth, not the reconstructed stand-in.  The host only maps the
    // stub when this file exists, so a session started from the GUI used to fall
    // back to the raster; the operator wants the game's own buffer and accepts
