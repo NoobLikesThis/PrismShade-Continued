@@ -3213,3 +3213,21 @@ no create in the target.
 Left to do on this route: resolve the import table and call the entry (the manual
 mapper already has both halves; they need to run against the mapped view instead of a
 copy).
+
+## 16 Nov - the section route is attributed by file path
+
+```
+dialog on the client's exit:
+  Roblox crashed because of incompatible software:
+  \?\HarddiskVolume3\Users\Kai\Windows-prism-shade\windows\build-msvc\artifacts
+```
+
+That is our own directory. The section create was never inspected, but the section that
+got mapped carries a backing file, and the client resolves it to a path and refuses to
+run with it. So the guard has a second stage we had not seen: not "who created the
+section" but "what file backs the view in my address space".
+
+Consequence: any route that maps a file - LoadLibrary, section from file, proxy DLL in a
+folder - is attributable. The only delivery that leaves no path is an anonymous section
+built from bytes in memory, which is what the manual map already does. mapsection stays
+in the tree as a measured dead end and is not for live use.
