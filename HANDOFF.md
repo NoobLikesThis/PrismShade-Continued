@@ -3151,3 +3151,27 @@ a data write from outside does not reach it.
 The cave page is consumed after three deliveries (stubs stay), so a fresh client is
 needed for a clean read of the real thunk bytes.  Manual map remains the only working
 delivery and is still the default.
+
+## 16 Nov - reversals.space: how the loader block actually works
+
+```
+Hyperion hooks NtCreateSection itself, detour at client base + 0xa911b0
+(slot at +0xf6aab8 holding that pointer). it inspects the create arguments:
+
+  no SEC_IMAGE          jumps straight to the original syscall - untouched
+  SEC_IMAGE (a DLL)     NtQueryObject name -> read DOS+NT headers -> CI query
+                        -> STATUS_INVALID_IMAGE_HASH (0xc0000428) on reject,
+                        client error report at +0x4fbf730
+
+it also clears ProcessInstrumentationCallback before issuing the original
+create, which is why nothing of ours sees the probe.
+```
+
+That reframes our 0xc000071c: the rejection we get is *not* the hash path (that is
+0xc0000428), so it happens before the hash check - most likely the header read or the
+section attributes. Either way the guard sits on the **create**, and only for images.
+
+The consequence is the useful part: a section created *outside* the client and then
+mapped in with NtMapViewOfSection never passes through that inspection. That is the
+external unblock - not unhooking their detour (it lives in their own image), but
+never asking their client to create the section at all.
