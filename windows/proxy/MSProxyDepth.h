@@ -62,5 +62,10 @@ std::uint64_t proxy_depth_handle();
 // sequence moved during the copy, or the shape is nonsense.
 bool proxy_depth_read(ProxyDepthRecord &record);
 
+// Raw view of the section, for saying why a read was rejected: the sequence alone
+// separates "producer has not written yet" from "record was torn mid-copy".
+bool proxy_depth_raw(std::uint64_t *sequence, std::uint64_t *handle,
+   std::uint32_t *width, std::uint32_t *height);
+
 }
 

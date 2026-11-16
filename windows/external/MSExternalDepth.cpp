@@ -1164,6 +1164,18 @@ int external_command(int count, wchar_t **arguments)
          std::fflush(stdout);
       }
       ProxyDepthRecord proxied{};
+      if (proxyOpen && !proxy_depth_read(proxied) && index % 120 == 0) {
+         std::uint64_t rawSequence = 0;
+         std::uint64_t rawHandle = 0;
+         std::uint32_t rawWidth = 0;
+         std::uint32_t rawHeight = 0;
+         if (proxy_depth_raw(&rawSequence, &rawHandle, &rawWidth, &rawHeight))
+            std::printf("EXTERNAL proxy raw seq=%llu handle=%llu size=%ux%u\x0a",
+               static_cast<unsigned long long>(rawSequence),
+               static_cast<unsigned long long>(rawHandle),
+               rawWidth, rawHeight);
+         std::fflush(stdout);
+      }
       if (proxyOpen && proxy_depth_read(proxied)) {
          DepthHeader header{};
          header.process = target;

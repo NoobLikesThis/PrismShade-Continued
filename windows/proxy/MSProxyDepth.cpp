@@ -217,6 +217,17 @@ std::uint64_t proxy_depth_handle()
    return gHandle;
 }
 
+bool proxy_depth_raw(std::uint64_t *sequence, std::uint64_t *handle,
+   std::uint32_t *width, std::uint32_t *height)
+{
+   if (gReaderView == nullptr) return false;
+   if (sequence) *sequence = gReaderView->sequence;
+   if (handle) *handle = gReaderView->handle;
+   if (width) *width = gReaderView->width;
+   if (height) *height = gReaderView->height;
+   return true;
+}
+
 bool proxy_depth_read(ProxyDepthRecord &record)
 {
    if (gReaderView == nullptr) return false;

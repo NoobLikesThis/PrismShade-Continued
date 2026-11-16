@@ -3076,3 +3076,22 @@ Arming every thread at once stalls a renderer for longer than it can recover fro
 that is the non-responding window Olivia saw, and the fault afterwards is the client
 dying in that stall.  The pass now reads one thread context at a time, keeps the one
 whose RIP is inside d3d11, and arms only that thread.
+
+## 16 Nov - what the working window actually gives
+
+```
+run                                  result
+two-second window, capture on        clear-enter 1..3, capture 1..3, snapshot 1
+                                     real depth frame written
+host                                 proxy section=open, record read OK
+                                     (the new raw-dump branch never fires,
+                                      so proxy_depth_read succeeds)
+overlay.exe started beside it        overlay.log empty, adoption unverified
+client                               EXIT at 116 s
+```
+
+The producer publishes, the host reads it, and the frame is real - that part is
+measured.  What is not measured: the overlay opening the published handle on its own
+device, and any session that keeps running while a capture is live.  Every run with
+capture on has ended at 115-116 s regardless of how long the patch was held, so the
+patch window is not the only clock in play; the capture path itself carries one.

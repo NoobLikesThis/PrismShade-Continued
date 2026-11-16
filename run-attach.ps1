@@ -13,6 +13,7 @@ param(
    [switch]$Probe,
    [int]$Rehunt = 0,
    [int]$ArmBreak = 0,
+   [switch]$OverlayRun,
    [int]$IdleMs = 0,
    [int]$Cycles = 1
 )
@@ -95,6 +96,12 @@ if ($ArmBreak -gt 0) {
    Start-Process -FilePath $injector -ArgumentList @('arm', "$pidTarget", "$ArmBreak") `
       -RedirectStandardOutput (Join-Path $root 'arm.log') `
       -RedirectStandardError (Join-Path $root 'arm.err') -NoNewWindow
+}
+
+if ($OverlayRun) {
+   Start-Process -FilePath (Join-Path $root 'windows\build-msvc\artifacts\overlay.exe') `
+      -RedirectStandardOutput (Join-Path $root 'overlay.log') `
+      -RedirectStandardError (Join-Path $root 'overlay.err') -PassThru | Out-Null
 }
 
 for ($i = 1; $i -le $Seconds; ++$i) {
