@@ -3387,3 +3387,19 @@ this route patches no Present entry, so the first bound view ran with no device.
 
 Next route for a bound view without a hot patch: the context's own method table,
 written from outside, no code page touched.
+
+## 2026-11-16 - GUI run 21:40, and the cycles are the killer
+
+Launched the packaged launcher elevated, `startWatcherWithApp` on, client pid 132000.
+
+Stability: five patch windows, every one logged `restored yes=1`, then
+`watch client-gone t=10ms` inside the mapper at roughly twenty seconds.  The single
+window of the 21:03 run survived a whole session; five in a row did not.  Repeating
+the protect/write/protect cycle on one watched entry is enough on its own.
+
+Depth: producer trace `clear-enter=1..3`, `capture-failed=33554944` three times,
+nothing else.  The clear entry on this build only ever carries 512x512 cascades.
+
+Decision: cycles back to 1 (one window, the shape that survives).  The bound view is
+the only source of the 1920 take, and reaching it needs the context method table
+written from outside - no code page, no repeat.
