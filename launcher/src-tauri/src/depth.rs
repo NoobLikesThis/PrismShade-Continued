@@ -177,13 +177,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    ] {
       let _ = std::fs::remove_file(temp.join(stale));
    }
-   // The clear entry, patched once for a window and then restored: the only shape
-   // that has ever produced the client's own depth and kept the session up.  Twenty
-   // seconds, because the scene clear happens at load, not on a timer - a two second
-   // window caught three 512x512 cascades and closed again.  Read here so a longer
-   // or shorter window needs no rebuild.
-   let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
-      .unwrap_or_else(|_| "2000".to_string());
+   // The shape that produced a real 1920x1080 frame and kept the session up for 116
+   // seconds on 15 Nov: the clear entry patched once and left patched, no restore
+   // window, no cycles.  Every windowed shape measured since then has ended the
+   // client sooner - five windows at 21:41, one twenty second window at 22:15 - and
+   // a window is the only thing the GUI added on top of the standalone host that
+   // worked.  PRISMSHADE_RESTORE_MS is deliberately not passed, so the mapper sees
+   // holdMs = 0 and never touches the page again.
    let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");
    // The OM entry is NOT armed.  Measured 21:32: patching d3d11s
    // OMSetRenderTargets while it is hot on the render thread took the client down
@@ -220,11 +220,6 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // mapper already found; the client's own folder is never touched.
       .env("PRISMSHADE_LOAD_PROXY",
          kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
-      .env("PRISMSHADE_RESTORE_MS", hold.clone())
-      .env("PRISMSHADE_CYCLES",
-         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
-      .env("PRISMSHADE_CYCLE_IDLE_MS",
-         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

@@ -3429,3 +3429,35 @@ client: GONE
 ```
 
 Default back to two seconds, the shape that has survived a whole session.
+
+## 2026-11-16 22:25 - the pre-GUI shape, rebuilt into the launcher and run
+
+Olivia asked for the shape that worked earlier today, before the GUI took it over.
+That is the 20:49 shape: host started with PRISMSHADE_LOAD_PROXY only, the
+code-patch flag set, no PRISMSHADE_RESTORE_MS, no cycles, so the clear entry is
+patched once and left patched for the session.
+
+launcher/src-tauri/src/depth.rs now passes exactly that.  The RESTORE_MS, CYCLES and
+CYCLE_IDLE_MS env calls are gone; the mapper sees holdMs = 0 and never writes the
+entry again.
+
+Run 22:28, client pid 146328, launcher 22:25:
+
+```
+EXTERNAL attach ok=1 pid=146328 detail=attached-limited
+MANUALMAP present-discovered slot=0x7ffb546984c0 swapchain=0x1ab42efcee0
+MANUALMAP mapped private-base=000001AB471C0000 size=196608
+MANUALMAP om entry=0x7ffb50a88950 clear=0x7ffb50acbcd0 seeded=1/1
+producer: entry / clear-relay=12 / clear-enter=1..3 / clear-device=1
+          capture-failed=33554944 x3 (512x512) / clear-heartbeat=300
+EXTERNAL result frames=0 sent=0 alive=0
+```
+
+No window was ever restored, as intended.  The client still ended, at 300 heartbeats,
+and the clear entry still only carried 512x512 cascades - not one 1920x1080 view.
+
+So the launcher is back to the 20:49 shape and the 20:49 result does not reproduce:
+same flags, same entry, no restore, and the take is still cascades only.  The
+difference between that run and this one is not in the flags the launcher passes, so
+the next thing worth measuring is the client phase (a fresh launch clears cascades
+before the scene's first bound clear), not another patch shape.
