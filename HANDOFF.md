@@ -3318,3 +3318,31 @@ ClearDepthStencilView for the whole session.  The first window is now restored a
 `holdMs`, logged as `MANUALMAP relay: window restored yes=1`.  Extra windows come
 from `PRISMSHADE_LAUNCHER_CYCLES` / `PRISMSHADE_LAUNCHER_IDLE_MS` on the launcher,
 default one window, no repeat.
+
+## 2026-11-16 - why the take stayed empty, and what MV actually does
+
+21:03 run, no crash, no depth.  Producer trace:
+
+    clear-relay=12 / clear-enter=1..3 / capture-failed=33554944
+
+0x02000200 = 512x512.  Every clear the detour saw inside the two-second window was a
+shadow cascade, so the sub-1024 gate rejected all three and the record was never
+published; the main-target clear happens later than that window.
+
+Fix: the launcher opens twelve windows (2 s each, 1.5 s idle) by default, so a later
+main clear lands in one of them.  `PRISMSHADE_LAUNCHER_CYCLES`,
+`PRISMSHADE_LAUNCHER_IDLE_MS`.
+
+MV, from the unpacked binary the operator supplied (strings only):
+
+    [Depth Candidate] %ux%u fmt=%u bind=0x%X samples=%u
+    [Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)
+    must be 32-bit depth at exactly the swap chain's resolution; MSAA 1100, single-sample 100.
+    [Depth] Selected depth buffer unused for %u frames; picking again.
+    Post-effects hook: %s (real Present=%p) / probe CreateSwapChain
+    Texture2D<float> depthTex : register t1;  PS_OUT { float depth : SV_Depth; }
+
+It re-scores the bound depth every frame and keeps re-picking when the surface stops
+being used; persistence comes from sampling continuously, not from holding a patched
+entry.  Our equivalent is the repeated window, and the exact-resolution rule is what
+the 512 cascade gate already enforces at the other end.
