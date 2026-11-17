@@ -103,7 +103,12 @@ void OverlayFeed::receive_depth()
          pixels.resize(bytes / sizeof(float));
          if (bytes && !pipe_transfer(pipe.get(), pixels.data(), bytes, false, stopped_.get(), 1500)) { depthError_ = GetLastError(); break; }
          const ULONGLONG now = GetTickCount64();
-         if (header.frame <= lastFrame || now < header.capturedMilliseconds || now - header.capturedMilliseconds > 1000) continue;
+         // A byte take is a snapshot of a surface that changes slowly: the
+         // producer publishes once per window, so a one second gate threw away
+         // every frame it ever sent.  Depth bytes stay valid for half a minute;
+         // the frame counter still guards against replays.
+         const ULONGLONG staleMs = header.reason == DepthReason::DepthBytes ? 30000ULL : 1000ULL;
+         if (header.frame <= lastFrame || now < header.capturedMilliseconds || now - header.capturedMilliseconds > staleMs) continue;
          lastFrame = header.frame;
          std::lock_guard<std::mutex> guard(depthLock_);
          depth_ = header;
@@ -131,6 +136,12 @@ bool OverlayFeed::depth(DepthHeader &header, std::vector<float> &pixels)
    std::lock_guard<std::mutex> guard(depthLock_);
    if (!depthAvailable_) return false;
    header = depth_;
+   // Depth bytes are kept: the overlay samples them every frame and the
+   // producer cannot resend once its window closes.
+   if (header.reason == DepthReason::DepthBytes && !pixels_.empty()) {
+      pixels = pixels_;
+      return true;
+   }
    pixels.swap(pixels_);
    depthAvailable_ = false;
    return true;
