@@ -165,6 +165,17 @@ bool read_remote(HANDLE process, const void *source, void *destination, SIZE_T s
    return nt::succeeded(status) && read == size;
 }
 
+namespace {
+
+DWORD gRearmPid = 0;
+void *gRearmEntry = nullptr;
+unsigned char gRearmPatch[12]{};
+unsigned char gRearmOriginal[12]{};
+bool gRearmReady = false;
+DWORD64 gClearSlot = 0;
+
+}
+
 bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection,
    DWORD *previous = nullptr);
 
@@ -320,6 +331,16 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    if (!head) {
       log("MANUALMAP om relay: entry write failed\n");
       return false;
+   }
+   // Kept so the host can open another window without re-mapping anything.
+   if (gClearSlot != 0 && record.entry != gClearSlot) {
+      // present relay: not the entry the re-arm writes
+   } else {
+   gRearmPid = GetProcessId(process);
+   gRearmEntry = entry;
+   std::memcpy(gRearmPatch, patch, sizeof(patch));
+   std::memcpy(gRearmOriginal, original, sizeof(original));
+   gRearmReady = true;
    }
    const std::uint64_t ack = record.sequence;
    write_remote(process, reinterpret_cast<void *>(bridge + ackAt), &ack, sizeof(ack));
@@ -3677,6 +3698,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       BridgeRelayImage seededClear{};
       seededClear.sequence = 1;
       seededClear.entry = clearEntry;
+      gClearSlot = static_cast<DWORD64>(clearEntry);
       if (clearEntry != 0)
          write_remote(process, reinterpret_cast<void *>(
             static_cast<std::uintptr_t>(argument.bridgeBase) + BridgeClearOffset),
@@ -5023,6 +5045,29 @@ bool manual_map_progress_address(DWORD pid, std::uintptr_t *address)
 } // namespace prismshade::windows
 
 namespace prismshade::windows {
+
+bool manual_map_rearm_clear(DWORD pid)
+{
+   if (!gRearmReady || pid == 0 || pid != gRearmPid) return false;
+   HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+      FALSE, pid);
+   if (process == nullptr) {
+      log("MANUALMAP rearm: open failed\n");
+      return false;
+   }
+   DWORD previous = 0;
+   bool ok = protect_remote(process, gRearmEntry, sizeof(gRearmPatch),
+      PAGE_EXECUTE_READWRITE, &previous);
+   if (ok) {
+      const bool tail = write_remote(process,
+         static_cast<unsigned char *>(gRearmEntry) + 2, gRearmPatch + 2, 10);
+      ok = tail && write_remote(process, gRearmEntry, gRearmPatch, 2);
+   }
+   if (ok || previous != 0) protect_remote(process, gRearmEntry, sizeof(gRearmPatch), previous);
+   CloseHandle(process);
+   log("MANUALMAP rearm: clear entry %s\n", ok ? "armed" : "failed");
+   return ok;
+}
 
 bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain)
 {

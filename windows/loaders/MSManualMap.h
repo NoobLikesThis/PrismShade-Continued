@@ -66,6 +66,11 @@ bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start
 // not a mapping, so this is the scanner without the image work around it.
 bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain);
 
+// Re-arm the clear entry that already carries this module.  The producer publishes
+// only while that entry is patched, so a host that sees the section go quiet asks
+// for another window instead of re-mapping an image the client already has.
+bool manual_map_rearm_clear(DWORD pid);
+
 // Opens the target through NtOpenProcess with the minimal mask and performs the
 // same map. Preferred by the controller: the process handle is created and
 // destroyed inside one call instead of living in the caller.

@@ -1259,7 +1259,24 @@ int external_command(int count, wchar_t **arguments)
                   proxyCopyFailures, server.sent(), proxyDelivered ? 1U : 0U);
             std::fflush(stdout);
          }
-         std::this_thread::sleep_for(std::chrono::milliseconds(4));
+         // Staleness is reported, never re-armed.  A second write into an entry
+         // that already carries our jump is what ends the session - five windows
+         // at 21:41, and the re-arm run where `armed=1` was followed by the
+         // producer heartbeat freezing at 300.  One window per client.
+         static std::uint64_t watchedSequence = 0;
+         static ULONGLONG quietSince = GetTickCount64();
+         static bool quietReported = false;
+         const ULONGLONG now = GetTickCount64();
+         if (proxied.sequence != watchedSequence) {
+            watchedSequence = proxied.sequence;
+            quietSince = now;
+            quietReported = false;
+         } else if (!quietReported && now - quietSince > 1500) {
+            quietReported = true;
+            std::printf("EXTERNAL depth stale=1 seq=%llu rearm=disabled\n",
+               static_cast<unsigned long long>(proxied.sequence));
+            std::fflush(stdout);
+         }
          continue;
       }
 

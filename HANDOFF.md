@@ -3551,3 +3551,24 @@ the overlay process.  The overlay then discards it as stale (its own freshness g
 1000 ms and the producer publishes exactly one frame inside the two second window),
 which is where the frame-continuity problem returns - a transport fix cannot make a
 single take fresh.
+
+## 2026-11-17 18:35 - Olivia called it: a second depth write is the crash
+
+Removed the re-arm.  The 17:58 run had `rearm=1 armed=1` three times and the producer
+heartbeat froze at 300 - the second write into a live detour, exactly like the five
+windows at 21:41 and the 20 s window at 22:15.  Staleness is now reported, never
+re-armed: one window per client, full stop.
+
+Live, 18:34, client 23516:
+
+```
+MANUALMAP relay: window restored yes=1      (the only write)
+EXTERNAL proxy-bytes size=1920x1080 frame=24 copies=1
+EXTERNAL depth sent=1 size=1920x1080 bytes=8294400 frame=24
+EXTERNAL depth stale=1 seq=48 rearm=disabled
+alive=1 at 70 s
+```
+
+So: one window, one 1920x1080 take delivered, staleness named out loud, client up.
+Continuity is now a producer problem, not a patch problem - it has to publish more
+frames inside the single window it is given.
