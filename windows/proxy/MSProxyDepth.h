@@ -61,6 +61,11 @@ extern volatile LONG gCaptureStage;
 // Producer: copies `depth` into the section with rows compacted and publishes
 // the record that describes them.  False on any failure, which leaves the
 // previous record untouched.
+// The swap chain size, set from the attach path.  Depth is only the scene when it
+// is the size of the frame being drawn: 1024x1024 shadow cascades pass a 1024 floor
+// and then publish a shadow map as if it were depth.
+void proxy_depth_expect(std::uint32_t width, std::uint32_t height);
+
 bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *depth, std::uint64_t frame);
 

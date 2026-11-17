@@ -3477,3 +3477,40 @@ Olivia's question, and the record answers it: the restore, not the reload.
 So: one short window that gets closed.  Patched-and-left and patched-repeatedly both
 end the session; exactly one 2 s window is the only shape that has survived a whole
 run.  Launcher is back on hold=2000 ms, cycles=1, idle=1500 ms.
+
+## 2026-11-17 17:50 - the right client version, and real scene depth in the section
+
+Olivia's finding: the earlier sessions ran a client build that was not the one he
+meant to run.  On the downloaded player (WEAO-LIVE-WindowsPlayer-2c6fd5e0) the
+clear entry finally hands over the scene view.
+
+Three defects were in the way, each measured:
+
+1. `capture-shape=07800438` on the old code meant the *shape* test refused it -
+   1920x1080 with SampleDesc.Count != 1.  Multisampled depth is now resolved into a
+   single-sample surface on the client device (`ResolveSubresource`, D32 -> R32),
+   and the shape test only refuses a texture array.
+2. A 1024x1024 shadow cascade passed the flat `<1024` cascade filter and tried to
+   publish (`capture-failed=04000400`).  The gate is now the swap chain size, set
+   from `attach_lite` through `proxy_depth_expect`; a cascade cannot pass it.
+3. The host dropped the take when the overlay had not connected yet (17:13 log:
+   `copies=1 sent=0`, overlay connected at t=10484 ms).  The copied bytes are now
+   held and re-offered until a client takes one.
+
+Live, 17:49, client pid 159532, host pid 145100:
+
+```
+producer : capture=1 / capture=2 / capture=3 / clear-heartbeat=1200
+host     : EXTERNAL proxy section=open (184x, none missing)
+section  : seq=64 handle=1 frame=32 w=1920 h=1080 fmt=39 pid=159532
+           row=7680 payload=8294400
+client   : alive
+```
+
+`fmt=39` is DXGI_FORMAT_R32_TYPELESS and the payload is exactly 1920*1080*4 - the
+scene depth the operator's own screenshot showed.  Read straight out of the shared
+section with an independent reader, so this is not the host claiming anything.
+
+Open: the host's own `proxy-bytes` line has not appeared in the log for this run,
+and the overlay was not running in the probe, so the handoff to the overlay is not
+yet proven.  Next: run the same build under the GUI with the overlay up.

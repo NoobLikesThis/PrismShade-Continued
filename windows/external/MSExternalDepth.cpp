@@ -1207,8 +1207,16 @@ int external_command(int count, wchar_t **arguments)
                std::fflush(stdout);
             }
          }
+         // A take can land before the overlay has opened its depth pipe - the
+         // 17:13 run copied one 1920x1080 frame at index 120 with sent=0, and the
+         // overlay only connected at t=10484 ms.  The frame was dropped on the
+         // floor and the producer had closed its window by then, so the session
+         // ended with no depth at all.  Holding the copied bytes and re-offering
+         // them until a client actually takes one costs nothing: the pixels are
+         // already in hand and submit is a no-op when nobody is connected.
          static std::uint64_t proxySubmitted = 0;
-         if (proxySubmitted != proxySequence && !proxyPixels.empty()) {
+         static bool proxyDelivered = false;
+         if (!proxyPixels.empty() && (proxySubmitted != proxySequence || !proxyDelivered)) {
             DepthHeader header{};
             header.process = target;
             header.reason = DepthReason::DepthBytes;
@@ -1220,11 +1228,12 @@ int external_command(int count, wchar_t **arguments)
             header.drawVertices = proxied.handle;
             server.submit(header, proxyPixels);
             proxySubmitted = proxySequence;
+            proxyDelivered = server.sent() != 0;
             if (index % 120 == 0)
-               std::printf("EXTERNAL proxy-bytes size=%ux%u frame=%llu copies=%lu failures=%lu sent=%llu\n",
+               std::printf("EXTERNAL proxy-bytes size=%ux%u frame=%llu copies=%lu failures=%lu sent=%llu delivered=%u\n",
                   proxied.width, proxied.height,
                   static_cast<unsigned long long>(proxied.frame), proxyCopies,
-                  proxyCopyFailures, server.sent());
+                  proxyCopyFailures, server.sent(), proxyDelivered ? 1U : 0U);
             std::fflush(stdout);
          }
          std::this_thread::sleep_for(std::chrono::milliseconds(4));

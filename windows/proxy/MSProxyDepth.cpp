@@ -61,6 +61,16 @@ void proxy_depth_section_name(std::uint32_t pid, wchar_t (&name)[96])
 // producer's watchdog: when the render thread hangs, the last value names the call.
 volatile LONG gCaptureStage = 0;
 
+std::uint32_t gExpectWidth = 0;
+std::uint32_t gExpectHeight = 0;
+
+void proxy_depth_expect(std::uint32_t width, std::uint32_t height)
+{
+   gExpectWidth = width;
+   gExpectHeight = height;
+}
+
+
 bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *depth, std::uint64_t frame)
 {
@@ -68,7 +78,14 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    D3D11_TEXTURE2D_DESC source{};
    depth->GetDesc(&source);
    if (source.Width == 0 || source.Height == 0 || source.Width > 4096 || source.Height > 4096) return false;
-   if (source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
+   // Exact swap chain size only.  The game clears 512 and 1024 shadow cascades
+   // through this same entry; 1024 passes a flat floor and publishes a cascade as
+   // depth, which is the shape captured in the 17:35 run (0x04000400).
+   if (gExpectWidth != 0 && (source.Width != gExpectWidth || source.Height != gExpectHeight)) {
+      gCaptureStage = 13;
+      return false;
+   }
+
    // The clear hands over whatever is bound, and the game clears several small
    // cascades before it clears the main target.  A take below the window's own
    // resolution is a cascade or a bloom chain, never the scene depth, and
@@ -81,6 +98,31 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
       gCaptureStage = 8;
       return false;
    }
+   // The client binds its main depth as multisampled: 1920x1080 with
+   // SampleDesc.Count != 1 is what the trace called capture-shape and the gate
+   // refused, which is why the right client version captured nothing.  Resolve it
+   // into one single-sample surface on the client device, then stage that.
+   ID3D11Texture2D *surface = depth;
+   ComPtr<ID3D11Texture2D> resolved;
+   if (source.SampleDesc.Count != 1 || source.ArraySize != 1) {
+      D3D11_TEXTURE2D_DESC single = source;
+      single.SampleDesc.Count = 1;
+      single.SampleDesc.Quality = 0;
+      single.ArraySize = 1;
+      single.MipLevels = 1;
+      single.Usage = D3D11_USAGE_DEFAULT;
+      single.BindFlags = 0;
+      single.CPUAccessFlags = 0;
+      single.MiscFlags = 0;
+      if (single.Format == DXGI_FORMAT_D32_FLOAT) single.Format = DXGI_FORMAT_R32_FLOAT;
+      gCaptureStage = 12;
+      if (FAILED(device->CreateTexture2D(&single, nullptr, resolved.GetAddressOf()))) return false;
+      // ResolveSubresource needs a typeless or matching format pair; D32 resolves
+      // to R32_FLOAT on every D3D11 driver this client runs on.
+      context->ResolveSubresource(resolved.Get(), 0, depth, 0, single.Format);
+      surface = resolved.Get();
+   }
+
    const std::size_t rowBytes = static_cast<std::size_t>(source.Width) * 4U;
    const std::size_t frameBytes = rowBytes * static_cast<std::size_t>(source.Height);
    if (frameBytes > ProxyDepthPayloadBytes) {
@@ -103,6 +145,8 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
       staging.MiscFlags = 0;
       staging.ArraySize = 1;
       staging.MipLevels = 1;
+      staging.SampleDesc.Count = 1;
+      staging.SampleDesc.Quality = 0;
       ComPtr<ID3D11Texture2D> created;
       gCaptureStage = 6;
       if (FAILED(device->CreateTexture2D(&staging, nullptr, created.GetAddressOf()))) {
@@ -115,7 +159,7 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
    }
 
    gCaptureStage = 4;
-   context->CopyResource(gStaging.Get(), depth);
+   context->CopyResource(gStaging.Get(), surface);
    D3D11_MAPPED_SUBRESOURCE mapped{};
    gCaptureStage = 7;
    if (FAILED(context->Map(gStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;

@@ -119,6 +119,8 @@ void attach_lite(IDXGISwapChain *swap)
    if (FAILED(swap->GetDesc(&shape))) return;
    gSwapWidth = shape.BufferDesc.Width;
    gSwapHeight = shape.BufferDesc.Height;
+   // Every capture is checked against this size; a cascade is not the scene.
+   prismshade::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
    if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
          reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) return;
    gDevice->GetImmediateContext(&gContext);
@@ -146,8 +148,11 @@ void capture_from_view(ID3D11DepthStencilView *depth)
          reinterpret_cast<void **>(&texture))) && texture != nullptr) {
       D3D11_TEXTURE2D_DESC desc{};
       texture->GetDesc(&desc);
-      const bool shape = desc.Width >= 64 && desc.Height >= 64
-         && desc.SampleDesc.Count == 1 && desc.ArraySize == 1;
+      // Multisampled depth is the normal case on this client: 1920x1080 with
+      // SampleDesc.Count != 1 is exactly what the 17:35 trace logged as
+      // capture-shape and dropped here, before proxy_depth_capture could resolve
+      // it.  Only a texture array is refused now.
+      const bool shape = desc.Width >= 64 && desc.Height >= 64 && desc.ArraySize == 1;
       if (shape) {
          const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
             texture, ++gFrame);
