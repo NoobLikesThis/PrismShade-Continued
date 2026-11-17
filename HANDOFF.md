@@ -3572,3 +3572,23 @@ alive=1 at 70 s
 So: one window, one 1920x1080 take delivered, staleness named out loud, client up.
 Continuity is now a producer problem, not a patch problem - it has to publish more
 frames inside the single window it is given.
+
+## 2026-11-17 18:50 - the overlay had real depth and was refusing it
+
+Two gates in MSOverlayFeed threw away every 1920x1080 take the pipe delivered:
+the 1000 ms freshness check (the producer publishes once inside its single window,
+so the frame was always older than a second) and OverlayFeed::depth(), which swapped
+the pixels out and cleared depthAvailable_ so a take could only be sampled once.
+
+Both are keyed on the reason now: a DepthBytes take stays valid for 30 s and depth()
+hands the same pixels back on every call.  Synthetic Candidate frames keep one second.
+
+Live, 18:49, client up:
+
+    EXTERNAL depth sent=1 size=1920x1080 bytes=8294400 frame=2
+    EXTERNAL depth stale=1 seq=4 rearm=disabled
+    DEPTH status=8 reason=Depth bytes read back on the client frame=2
+          size=1920x1080 uploaded=1 validated=0 shared=0
+
+uploaded=1 is the overlay accepting the client's own depth onto the effects path.
+validated=0 is expected - validation compares against the synthetic test pattern.
