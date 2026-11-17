@@ -3514,3 +3514,40 @@ section with an independent reader, so this is not the host claiming anything.
 Open: the host's own `proxy-bytes` line has not appeared in the log for this run,
 and the overlay was not running in the probe, so the handoff to the overlay is not
 yet proven.  Next: run the same build under the GUI with the overlay up.
+
+## 2026-11-17 18:05 - the pipe, found and hooked up
+
+Instrumented both ends instead of guessing: the host now logs `depth pipe connected`,
+`depth sent=`, and `depth send-failed header= payload= error=`; the overlay logs a
+rejected header with its decode result.
+
+First run with the instrumentation, client 147904:
+
+```
+EXTERNAL depth pipe connected pid=147904
+EXTERNAL proxy-bytes size=1920x1080 ... copies=1 sent=0
+EXTERNAL depth send-failed header=0 payload=0 bytes=8294400 error=232
+```
+
+`error=232` is ERROR_NO_DATA - the client end was already closed when the header was
+written.  The cause was in `ExternalDepthServer::run`: the frame is swapped out of
+`pending_` *before* the write, so a failed handshake destroyed the only take the
+producer would ever publish in that window.  Every later connection therefore found
+an empty queue, timed out after 1500 ms (overlay `depth-error=231`), disconnected, and
+the two sides spent the session reconnecting to a pipe with nothing to say.
+
+Fix: on a failed write the take goes back into `pending_` (header and pixels) unless a
+newer one already arrived.  Rebuilt, fresh client 154860:
+
+```
+EXTERNAL depth pipe connected pid=154860
+EXTERNAL depth send-failed header=0 payload=0 bytes=8294400 error=232
+EXTERNAL depth pipe connected pid=154860
+EXTERNAL depth sent=1 size=1920x1080 bytes=8294400 frame=29
+```
+
+So the handshake works and 8 294 400 bytes of the client's own 1920x1080 depth reach
+the overlay process.  The overlay then discards it as stale (its own freshness gate is
+1000 ms and the producer publishes exactly one frame inside the two second window),
+which is where the frame-continuity problem returns - a transport fix cannot make a
+single take fresh.

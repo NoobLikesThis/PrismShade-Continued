@@ -93,7 +93,12 @@ void OverlayFeed::receive_depth()
          DepthPacket packet{};
          if (!pipe_transfer(pipe.get(), packet.data(), static_cast<DWORD>(packet.size()), false, stopped_.get(), 1500)) { depthError_ = GetLastError(); break; }
          DepthHeader header{};
-         if (!decode_depth(packet, header) || header.process != process_) { depthError_ = ERROR_INVALID_DATA; break; }
+         if (!decode_depth(packet, header) || header.process != process_) {
+            depthError_ = ERROR_INVALID_DATA;
+            if (openFailures++ < 3 && log_)
+               std::fprintf(log_, "depth header rejected decode=%u process=%u want=%u\n", decode_depth(packet, header) ? 1U : 0U, header.process, process_);
+            break;
+         }
          const DWORD bytes = depth_payload_bytes(header);
          pixels.resize(bytes / sizeof(float));
          if (bytes && !pipe_transfer(pipe.get(), pixels.data(), bytes, false, stopped_.get(), 1500)) { depthError_ = GetLastError(); break; }

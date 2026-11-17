@@ -144,12 +144,17 @@ void ExternalDepthServer::run()
       if (!pipe_connect(pipe, stop_, 5000)) {
          if (connectFailures++ < 3)
             std::printf("EXTERNAL depth pipe connect-timeout pid=%u\n",
-               static_cast<unsigned>(target_));
+               static_cast<unsigned>(target_));;
          CloseHandle(pipe);
          continue;
       }
       connectFailures = 0;
       connected_ = true;
+      // Evidence for the handoff itself: without this the log says the section is
+      // open and nothing else, so a header that never lands and a header that lands
+      // and is rejected look identical.
+      std::printf("EXTERNAL depth pipe connected pid=%u\n", static_cast<unsigned>(target_));
+      std::fflush(stdout);
 
       bool failed = false;
       while (!failed && WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
@@ -182,10 +187,28 @@ void ExternalDepthServer::run()
             : bytes == 0 || (pixels.size() * sizeof(float) >= bytes
                && pipe_transfer(pipe, pixels.data(), bytes, true, stop_, 1000));
          if (!payloadSent) {
+            std::printf("EXTERNAL depth send-failed header=%u payload=%u bytes=%lu error=%lu\n", headerSent ? 1U : 0U, payloadSent ? 1U : 0U, static_cast<unsigned long>(bytes), static_cast<unsigned long>(GetLastError()));
+            std::fflush(stdout);
+            // The frame was taken out of `pending_` before the write, so a handshake that
+            // fails here would lose it for good: the producer publishes once per
+            // window and the client would then wait on a pipe that never speaks
+            // again.  Put the take back so the next connection gets it.
+            {
+               std::lock_guard<std::mutex> guard(lock_);
+               if (!pending_) {
+                  newest_ = header;
+                  newestPixels_ = pixels;
+                  pending_ = true;
+               }
+            }
             failed = true;
             break;
          }
          ++sent_;
+         if (sent_ <= 2) {
+            std::printf("EXTERNAL depth sent=%llu size=%ux%u bytes=%lu frame=%llu\n", static_cast<unsigned long long>(sent_), header.width, header.height, static_cast<unsigned long>(bytes), static_cast<unsigned long long>(header.frame));
+            std::fflush(stdout);
+         }
       }
 
       connected_ = false;
