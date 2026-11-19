@@ -1,3 +1,86 @@
+# twenty-ninth pass - the pool route ships depth, and the tail was the death
+
+Date: 2026-11-19, bench (`prismshade_map_bench`, no UAC, plain D3D target).
+
+The plan from the morning (`docs/re/2026-11-19-fix-plan.md`) was worked to the
+bottom. What each cell measured, one variable at a time:
+
+| cell | shape | result |
+|---|---|---|
+| map-only | no entry | survived 10 s |
+| entry, return tail, patch off | stage 6, nothing touched | **dead 5.9 s, 0xC0000005** |
+| entry, park tail, patch off | stage 6 | survived the full 40 s target lifetime, clean exit |
+| entry, exit tail | RtlExitUserThread | dead immediately, read at -1 in the loader walk |
+| entry, park tail, patch on | full feed | **relay x2, entry flips, 16-28 depth records, survived** |
+
+## The 5.9 s death, root-caused
+
+The delivery worker returned through the blob tail into the client's pool
+loop, and ~5.9 s later a pool worker executed stack garbage (`0x7FFB00000001`
+one run, `image+0x400` another - the smash source varies). Instruments built
+this pass, all logged live because a mini dump carries neither the bridge nor
+the control page:
+
+- `MANUALMAP pool t= marker=` - the private-pool proof, bridge +0x908: 0
+  fallback, 1 queued, 2 ran. Stage 136 never proves the pool; this does.
+  Every run reads `marker=2 (ran)`.
+- `MANUALMAP control t= started= result= done= stage= tail=` - the blob's
+  control words plus a `0x77777777` breadcrumb the tail stores at control+0x10
+  right before its ret. At fault time: `done=1 stage=5 tail=0x77777777` - the
+  blob completed everything, stores and ret included, at t=0.
+- `MANUALMAP dispatch t= marker=` - one completion, one run; no double post.
+- Target-side handler dump (thread start, rbx page, stack scan): the victim
+  thread's start address is an ntdll pool worker routine and its rbx is the
+  blob's control pointer.
+
+So the blob is clean end to end; the kill is the worker's **resumption** of
+the pool loop after it. ApcContext zero (reference-exact) and self-pointed
+LIST_ENTRYs in the planted TP_DIRECT changed nothing - the return itself is
+the shape that dies. The 17:12 live cell (dead 758 ms) and every 19 Nov
+return-tail cell are the same death.
+
+## What changed
+
+1. **Tail default: park.** `PRISMSHADE_ENTRY_TAIL=r` restores the return for
+   bisecting, `e` the exit. The park costs the pool one worker; the live
+   91-92 s ending is still open (bench cannot reproduce it).
+2. **Timed release is opt-in** (`PRISMSHADE_RELEASE_WORKER`): with the park
+   default, the 5 s SetEvent would wake the worker into the measured death.
+3. **Dr1 OM arm deleted** - `arm_om_breakpoint` and `arm_all_threads_dr1` are
+   gone; the 0x380 route refuses at stage 133 and the mapper says "retired".
+4. **TP_DIRECT planted reference-exact**: ApcContext 0, self-pointed empty
+   lists at +0x10..0x18 and +0x28..0x30.
+5. **Bench verdict fixed**: a clean exit code (the target's own designed
+   timeout) is no longer reported as a death.
+
+## Verified
+
+```
+bench-no-uac.cmd  full         survived, 28 records, format 41
+                  buildonly    survived, 28 records
+                  decode       survived, 27 records
+                  notrampoline survived, 0 records (route retired, stage 133)
+stub_self_test                 exit 0
+```
+
+`BENCH depth t= seq=320 640x360 format=41` - the first real depth stream since
+the 15 Nov clear capture. Rebuild and rerun:
+
+```bash
+cd windows && cmake --build build-msvc --config Release \
+  --target PrismShadeDepthStub prismshade-injector \
+  prismshade_stub_self_test prismshade_map_bench
+./bench-no-uac.cmd
+```
+
+## Open
+
+- The 91-92 s `0xC0000409` live ending (one elevated cell; the release is now
+  opt-in so the hold no longer breaks it).
+- `buildonly`/`decode` bisect flags no longer gate the relay route; vestigial.
+- The pool marker line at +0x908 wants a word in `MSDepthPacket.h` so the
+  offset is named once.
+
 # twenty-eighth pass - the dump names it: RBX and stack alignment
 
 The 20:33 dump finally got read (`tools/dumpinfo.py`):
@@ -3592,3 +3675,121 @@ Live, 18:49, client up:
 
 uploaded=1 is the overlay accepting the client's own depth onto the effects path.
 validated=0 is expected - validation compares against the synthetic test pattern.
+
+## 2026-11-17 19:10 - 60 fps copies measured, and the wall the client puts at ~7 s
+
+The clear entry hands over the client's own persistent scene target, so the take
+no longer has to happen inside the window: the texture is held at the first
+1920x1080 copy and a 16 ms pump re-copies it afterwards, with
+`ID3D11Multithread::SetMultithreadProtected` on the immediate context so a second
+thread may drive it, and one cached resolve target instead of a new 8 MB surface
+per take.
+
+Runs, all client `WEAO-LIVE-WindowsPlayer-2c6fd5e0`, one window, 2000 ms:
+
+| run | pump | result |
+|---|---|---|
+| 18:53 pid 13028 | timer + pool loop, copy @60 Hz | `pump-copies=300`, `pump-faults` 0, client gone at 13 s |
+| 19:01 pid 143256 | timer + pool loop, idle (no copy) | `pump-idle=540`, client gone at 28 s |
+| 19:03 pid 147852 | timer only, copy @60 Hz | `pump-copies=420`, `pump-faults` 0, client gone at 14 s |
+| 18:56 pid 43452 | window only, still loading | `clear-enter` never fired, `detour-counts clear=0`, gone at 18 s |
+| plain client, no attach | - | alive past 40 s |
+
+So the copy path itself is clean and exactly on rate: `pump-ticks` and
+`pump-copies` advance together at 60 per second, `pump-faults` is written once per
+report with no value, and the cached texture survives the window being restored
+byte for byte.  What does not survive is the client: sustained execution out of
+the mapped image ends the session 7-14 s in, whether the executor is a pool
+thread looping or a short timer callback that unwinds between ticks, and whether
+or not a byte is copied.  A single entry call is tolerated; a repeating one is
+not.
+
+That closes the 120 s requirement for every shape tried: one patched window lives
+70 s+ but stops publishing when it is restored, and anything that keeps
+publishing on its own is ended in seconds.
+
+State shipped: the pump is built and staged in all three kits but armed only by
+`%TEMP%\prismshade-pump.flag`; `prismshade-pump-idle.flag` and
+`prismshade-pump-slow.flag` (10 Hz) and `prismshade-pump-loop.flag` (persistent
+pool loop instead of the timer) remain for the next bisect.  The host prints
+`EXTERNAL proxy-rate copies=N per-second=M` once a second.  Default session is
+unchanged: one 2 s window, real 1920x1080 take, overlay uploads it.
+
+Note on the test harness, not the client: `artifacts\overlay.exe` opened alone
+shows "PrismShade controller unavailable" because the app starts `injector.exe`
+as the controller first; the kit pairing is app -> injector.exe -> overlay.exe.
+
+## 20:35 — cave executor: refused by policy, and the death is an exit
+
+Built the last lever: a 35-byte x64 loop (`sub rsp,28h / mov rax,<tick> / call rax /
+mov ecx,8 / mov rax,<Sleep> / call rax / jmp`) assembled into a >=48-byte padding run
+inside a non-Roblox module's executable section, started with `CreateThread` at that
+address, so the thread's Win32 start address reads as MEM_IMAGE.  Armed by
+`prismshade-pump-cave.flag`; it replaces the timer rather than joining it.
+
+Result: `cave-scanned=1`, `pump-cave-protect=1655`. 1655 is ERROR_DYNAMIC_CODE_BLOCKED
+— VirtualProtect cannot make a loaded module's padding executable in this process, so
+an image-backed executor does not exist here at all. No thread was started.
+
+Three measured sessions, same client build 0.748.0.7481526, place 920587237:
+
+| run | executor | work | copies | faults | page protect | session end |
+|-----|----------|------|--------|--------|--------------|-------------|
+| 20:24 | timer 16 ms | full copy | 300 @60/s | 0 | 0x20 RX every sample | client EXIT 15 s, no dump |
+| 20:26 | timer 100 ms | full copy | 60 @10/s | 0 | 0x20 RX every sample | client EXIT 15 s, no dump |
+| 20:31 | timer 16 ms | idle, no copy | 0 | 0 | 0x20 RX every sample | client EXIT 15 s, no dump |
+
+`pump-page=32` is PAGE_EXECUTE_READ: the client never revokes execute rights on the
+mapped image while it is running our code. `mitig-dyncode/extension/signature/imageload`
+all read back as 0, yet the protect call is refused with 1655.
+
+Crashpad records these as session ends (`EnableSessionEndCallback`), no minidump. The
+pump deaths are not crashes: the client ends the session, and the copy workload does not
+change the clock — 60 Hz, 10 Hz and idle all end at ~15 s, with the executor's own trace
+stopping at ~6 s of run time.
+
+The one real crash on disk (17:22, d5c11f66) is a different shape: c0000005 with
+EXCEPTION_PARAMETER1=8, "Attempt to execute non-executable address", IP_ON_HEAP, the
+faulting frame called from ntdll!TppTimerpExecuteCallback. That is the earlier timer
+entry being executed after its page lost execute rights.
+
+Verdict: continuous 60 fps out of the mapped image is closed on this client. The only
+shape that survives a session is the 2 s window, because the guard ends any session
+carrying a second executor within ~15 s regardless of what that executor does, and the
+route that would hide the executor (code cave in a system DLL) is refused by policy.
+Shipped default is unchanged: `prismshade-pump.flag` absent, one 2 s window.
+
+Separate defect found: the host never reaches its frame loop after the map. Both pump
+runs stall inside `load_proxy_module` (last line `MANUALMAP stub-image entry=0 blob-at=16`)
+and log no `EXTERNAL loop entered` / `proxy section` / `proxy-rate` lines, so even the
+60/s the producer held was never forwarded to the overlay. `witness_image` (host-side
+VirtualQueryEx walk of the target's committed executable non-image regions) is wired but
+has not produced a sample yet because of that stall.
+
+## twenty-ninth pass - delivery shapes (19 Nov)
+
+Full table and reasoning: `docs/re/2026-11-19-delivery-shapes.md`.
+
+Ten cells, one delivery shape still unproven and **zero samples in any of them**.
+The entry is a `TP_DIRECT` item on the client's own port (`posted=1 ran=1`), and only
+what it does after that changed:
+
+| entry | ending |
+|-------|--------|
+| `run_init` on worker + park | survived, slot hooks, `flip-verify match=1`, hung later |
+| `run_init` on worker + return | 758 / 874 / 751 / 955 ms, `0xC0000005` |
+| `CreateTimerQueueTimer` entry | 1.85 s; with marker: stage 134 (accepted), callback never ran, 711 ms |
+| hold on named event | **91 s** `0xC0000409` |
+| same, host releases at 5 s | **92 s** `0xC0000409` - hold is innocent |
+| private `CreateThreadpool` | **396 ms** `0xC0000005`, reached stage 91 first |
+
+Stage guards 131/132/133 make the inline Present patch, the RWX trampoline page and
+Dr1 arming impossible on body stage 18-24; the host's table flip is the only write
+left and it does not land.
+
+`capture no-request` in every cell is why samples stay 0: the cell runs the injector,
+not the overlay, so nothing ever asks for a frame.
+
+Next: a marker `run_init` cannot overwrite to prove the private pool ran (delete the
+branch and keep one shape if it did not), then a cell with the overlay up so a capture
+request exists.
