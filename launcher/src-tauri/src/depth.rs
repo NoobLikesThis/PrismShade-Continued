@@ -107,6 +107,9 @@ fn disarm_after_loss() {
       let marker = kit.join("client").join("prismshade-real-depth.flag");
       let _ = std::fs::remove_file(&marker);
       let _ = std::fs::remove_file(kit.join("client").join("prismshade-client-patch.flag"));
+      // The entry-patch opt-in lives beside the host, not in client\: a lost
+      // client takes it with it, the same rule the client-side flags follow.
+      let _ = std::fs::remove_file(kit.join("prismshade-om-patch.flag"));
       let why = text
          .lines()
          .rev()
@@ -141,23 +144,19 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let file = std::fs::File::create(logs.join(format!("depth-{pid}.log")))
       .map_err(|error| format!("could not write the depth log: {error}"))?;
 
-   // The entry-patch route is chosen by a flag file the host reads from its own
-   // working directory, and the interactive launcher had no way to write one.  A
-   // session started from the GUI therefore took the old route and reported no
-   // depth while the very same host patched fine when the test script wrote this
-   // file.  kit_dir is the host's current_dir below, so the flag lands where the
-   // host looks for it.  This one stays unconditional: it only changes which route
-   // the host takes against an already-unpatched client.
-   // The entry-patch route is the one that kills the client: the mapper turns this
-   // flag into bridge word 0x390, the stub writes a 25-byte jump into the client's
-   // own OMSetRenderTargets, and every session that reached it died inside a second
-   // (18:52: client-gone at 590 ms).  The producer that needs no code write is the
-   // clone: install_context_capture copies the context table, points one slot at
-   // this image and flips the object's vptr, which is the same data write the
-   // Present hook already survives.  Removing these flags selects it.
-   for stale in ["prismshade-om-patch.flag", "prismshade-inline-om.flag"] {
-      let _ = std::fs::remove_file(kit_dir.join(stale));
-   }
+   // The entry-patch route is chosen by a flag file beside the host executable
+   // (flag_file_present in the mapper reads its own exe's folder, which is
+   // kit_dir: the spawn below sets current_dir to it).  It turns into bridge
+   // word 0x390, the stub publishes the relay record, and the host completes it
+   // from outside: read the prologue, build the trampoline, flip the entry.
+   // Measured 19 Nov on the bench with this exact shape: relay x2, entry
+   // flips, 212 fresh depth records in 55 s (seq 320 -> 5162), client alive
+   // the whole window.  The inline 5-byte route stays off: the relay is the
+   // shape that both survived and published.
+   // This one is written every spawn so it cannot be lost between sessions.
+   std::fs::write(kit_dir.join("prismshade-om-patch.flag"), b"1")
+      .map_err(|error| format!("could not arm the entry patch: {error}"))?;
+   let _ = std::fs::remove_file(kit_dir.join("prismshade-inline-om.flag"));
    // The producer's route is chosen by flag files in the operator's temp folder,
    // not by anything beside the kit: the image is mapped into the client and reads
    // GetTempPathW from there.  A GUI session that writes nothing lands the mapper
@@ -177,37 +176,39 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    ] {
       let _ = std::fs::remove_file(temp.join(stale));
    }
-   // How the crashing actually stopped on 15 Nov and again at 21:03 today: the
-   // clear entry stays patched for one short window and is then put back byte for
-   // byte, so the page is clean for the rest of the session.  Without the restore
-   // the 12-byte jump sits in ClearDepthStencilView for the whole run and the client
-   // ends about ten seconds in (20:49, pid 141416, no `window restored` line at all;
-   // 22:25, pid 146328, same).  One window, never repeated: five windows at 21:41 and
-   // a single twenty second window at 22:15 both ended the session.
-   let hold = std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS")
-      .unwrap_or_else(|_| "2000".to_string());
-   let _ = std::fs::write(temp.join("prismshade-code-patch.flag"), b"1");
-   // The OM entry is NOT armed.  Measured 21:32: patching d3d11s
-   // OMSetRenderTargets while it is hot on the render thread took the client down
-   // inside four seconds (protect on the second cycle came back 0xc000010a).  The
-   // clear entry is the cold one, so it is the one that gets patched.
-   // Per-frame depth has to come from an entry the client calls every frame.
-   // The clear entry is set up once per render target, so a window on it yields
-   // three takes and then silence.  OMSetRenderTargets runs ~55 500 times a
-   // minute; the 41 700-call death that made this look fatal was our own second
-   // patch landing on our first jump (publish_relay now refuses an entry that
-   // already starts 48 B8), so a single window on it is the untried shape.
-   // Measured 18:40: the OM entry patched on its own ran 24 300 calls with no
-   // copy at all and the client still ended.  A per-frame entry is not available
-   // on this client, so the launcher arms the clear entry only.
-   let _ = std::fs::remove_file(temp.join("prismshade-om-relay.flag"));
-   // stub when this file exists, so a session started from the GUI used to fall
-   // back to the raster; the operator wants the game's own buffer and accepts
-   // that the client's guard may end the process while that route is being
-   // worked on.  Written every spawn so it cannot be lost between sessions.
-   // Nothing is written into the client any more: the game loads ReShade as
-   // its dxgi proxy and the addon beside it reads depth through ReShade.
-   PATCH_ARMED.store(false, Ordering::SeqCst);
+   // Temp-folder bisect flags stay off: the map-only/break shapes are for
+   // reading a failure, not for running.
+   let temp = std::env::temp_dir();
+   for stale in [
+      "prismshade-guard.flag",
+      "prismshade-map-only.flag",
+      "prismshade-break.flag",
+      "prismshade-break-late.flag",
+      "prismshade-vptr.flag",
+      "prismshade-probe.flag",
+      "prismshade-rehunt.flag",
+      "prismshade-vtable-slot.flag",
+      "prismshade-silent.flag",
+   ] {
+      let _ = std::fs::remove_file(temp.join(stale));
+   }
+   // The patch STANDS.  The 2 s restore window that used to run here belonged to
+   // the producer route and its return tail, both retired 19 Nov: with the park
+   // tail the delivery worker never resumes the pool loop, the standing patch
+   // streamed 212 fresh records in 55 s on the bench, and closing the window
+   // after 2 s is what would make the depth go silent again.  No
+   // PRISMSHADE_RESTORE_MS, no cycles, no code-patch flag.
+   // The producer/pipe route (LOAD_PROXY) is retired with it: the stub is the
+   // producer, it publishes the shared surface on the bridge, and the host
+   // forwards the handle to the overlay.
+   // The park tail is the mapper's default since 19 Nov; the return tail (the
+   // shape that put a pool worker into stack garbage ~5.9 s after a clean blob
+   // completion) only comes back with PRISMSHADE_ENTRY_TAIL=r, which nothing
+   // here sets.
+   // ARM_STUB is what actually maps PrismShadeDepthStub.dll beside the host:
+   // without it the external host logs armed=0 and the session falls back to
+   // the raster.
+   PATCH_ARMED.store(true, Ordering::SeqCst);
    if let Ok(mut guard) = LAST_LOG.lock() {
       *guard = Some(logs.join(format!("depth-{pid}.log")));
    }
@@ -218,24 +219,16 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       .arg("external")
       .arg(pid.to_string())
       .arg("0")
-      // Body stage 23 is the capture route: the depth view arrives on the
-      // client's own OMSetRenderTargets, the shared surface is created and its
-      // handle published, and nothing is asked of the immediate context.  The
-      // swapchain clone is installed from this process, so the client's table
-      // write and the Present entry both come from outside it.
-      // 24, not 23: stage 23 is the capture-proof seam - it creates the shared
-      // surface and publishes its handle but deliberately skips the blit, so the
-      // overlay opens a surface that was never filled and shows nothing.  24 runs
-      // the same copy the internal build does and publishes real depth.
-      // The producer is mapped into the client and told which swapchain the
-      // mapper already found; the client's own folder is never touched.
-      .env("PRISMSHADE_RESTORE_MS", hold.clone())
-      .env("PRISMSHADE_CYCLES",
-         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
-      .env("PRISMSHADE_CYCLE_IDLE_MS",
-         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
-      .env("PRISMSHADE_LOAD_PROXY",
-         kit_dir.join("PrismShadeProducer.dll").to_string_lossy().to_string())
+      // Body stage 24, not 23: 23 is the retired capture-proof seam (surface
+      // and handle exist, blit deliberately skipped, overlay shows nothing).
+      // 24 runs the copy and publishes real depth, measured end to end.
+      // PATCH_SWAPCHAIN=1 + the om-patch flag beside the host select the
+      // entry-patch route: the stub publishes the relay record, the host
+      // builds the trampoline and flips the entry from outside, and the
+      // detour samples on the client's own render thread.
+      .env("PRISMSHADE_BODY_STAGE", "24")
+      .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
+      .env("PRISMSHADE_ARM_STUB", "1")
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));
