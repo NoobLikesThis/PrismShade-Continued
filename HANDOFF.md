@@ -1,5 +1,30 @@
 # twenty-ninth pass - the pool route ships depth, and the tail was the death
 
+## Standing ruling - the external raster is out
+
+Olivia, 20:1x: the external raster is **banned from the shipped path**. It is
+unusable, and publishing reconstructed frames hides whether a real route
+works. `kRealDepthOnly` stays hard-coded true in `MSExternalDepth.cpp`; the
+flat-depth env fallback never runs shipped. The report when no real route is
+live is "no depth", never geometry.
+
+## The live freeze, root-caused to the capture's vptr flip
+
+The live runs of 19:5x-20:1x all ended the same way: map + entry clean, the
+delivery worker returning through the image's own compiled export (no hand
+blob anywhere), the capture installed with `flip-verify match=1`, and the
+renderer frozen within ~40 s - `fault n=1 rip=0x0 execute` in ntdll's own pool
+callback machinery (`TpCallbackMayRunLong+0x1a0e` neighborhood), the client
+ghosting while the host kept reading a silent bridge. HANDOFF 21:00-21:20
+measured the same law on the earlier build: the object's vptr cannot be
+repointed at a private page by inline, thread, or host write - the session
+ends before the next call reaches the thunk. `| context clone route | dead |`.
+
+So: `no-capture.txt` beside the host disarms `install_context_capture`. Map +
+entry without the capture is the shape that survives (HANDOFF: map only,
+alive indefinitely). Real depth in-client is an open problem on this client
+until a route exists that writes none of its memory.
+
 Date: 2026-11-19, bench (`prismshade_map_bench`, no UAC, plain D3D target).
 
 The plan from the morning (`docs/re/2026-11-19-fix-plan.md`) was worked to the

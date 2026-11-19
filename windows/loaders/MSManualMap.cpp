@@ -3552,10 +3552,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          auto *ntStubTarget = privateData + 0x1000;
          bool written = true;
          for (std::size_t i = 0; i < ntStubCount && written; ++i) {
-            // Each stub is 16 bytes; the runtime addresses them by index.
+             // Each stub is 16 bytes; the runtime addresses them by index.
             written = write_remote(process, ntStubTarget + i * 16, ntStubSources[i], 16);
          }
-         if (written && protect_remote(process, ntStubTarget, 0x1000, PAGE_EXECUTE_READWRITE)) {
+         // The page sits executable-read at rest: an RWX page standing in the
+         // client is the tripwire the guard's walk answers with a frozen
+         // renderer (~40 s in, the 19:5x live runs).  The stubs are written
+         // once and only executed afterwards.
+         if (written && protect_remote(process, ntStubTarget, 0x1000, PAGE_EXECUTE_READWRITE)
+             && protect_remote(process, ntStubTarget, 0x1000, PAGE_EXECUTE_READ)) {
             argument.ntStub = reinterpret_cast<DWORD64>(ntStubTarget);
          }
       }
@@ -3655,9 +3660,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
            step += 0x10000) {
          for (int direction = 0; direction < 2 && argument.trampolineBase == 0; ++direction) {
             const DWORD64 candidate = direction == 0 ? anchor + step : anchor - step;
+            // Read-write, never RWX at rest.  The trampoline page used to sit
+            // executable-and-writable for the whole session, which the live
+            // client's guard read as a standing tripwire - the ~40 s renderer
+            // freeze with nothing else left standing.  The host flips the
+            // protection around each write it makes and restores it, so the
+            // page only ever needs to be writable, not executable at rest.
             auto *page = static_cast<std::uint8_t *>(VirtualAllocEx(process,
                reinterpret_cast<void *>(static_cast<std::uintptr_t>(candidate)), 0x8000,
-               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+               MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
             if (page == nullptr) continue;
             const DWORD64 placed = reinterpret_cast<DWORD64>(page);
             const DWORD64 distance = placed > present ? placed - present : present - placed;
@@ -4438,29 +4449,43 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // 25-byte wrapper bumps the dispatch page's marker and then jumps to the
       // stub, which is what makes the walk stop at the port that actually ran it.
       std::uintptr_t markedEntry = reinterpret_cast<std::uintptr_t>(ownStub);
-      const auto build_entry_wrapper = [&](HANDLE target, std::uint8_t *stubBase,
+      // The delivery wrapper is five instructions and no hand-rolled blob: bump
+      // the dispatch page's marker so the walk can tell a run from a queue, put
+      // the argument where the export expects it, and jump straight into the
+      // image's own compiled DxCacheStartThread.  That export validates the
+      // argument, queues the bring-up on a thread pool it creates itself, and
+      // returns - a compiled return to the pool worker, not a hand-written
+      // tail.  Every previous ending of the delivery worker was fatal: the
+      // hand blob's return corrupted the client's pool bookkeeping (~5.9 s
+      // deferred, rbx still holding the blob's control pointer), its park hung
+      // the live client, and its exit died in the loader walk.  The compiled
+      // export is the one road where nobody hand-writes a return.
+      const auto build_entry_wrapper = [&](HANDLE target, std::uint8_t *dispatchBase,
                                            std::uint8_t *dispatchPage,
                                            std::uintptr_t *outEntry) {
-         if (stubBase == nullptr || dispatchPage == nullptr || outEntry == nullptr) return false;
+         if (dispatchBase == nullptr || dispatchPage == nullptr || outEntry == nullptr) return false;
          const std::uint64_t markerAddress =
             static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dispatchPage)) + 0x48;
-         const std::uint64_t stubAddress =
-            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stubBase));
-         std::uint8_t wrapper[32]{};
+         const std::uint64_t payloadAddress =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(payload));
+         const std::uintptr_t exportAddress = remoteEntry;
+         std::uint8_t wrapper[40]{};
          std::size_t used = 0;
          wrapper[used++] = 0x48; wrapper[used++] = 0xB8;              // mov rax, marker
          std::memcpy(wrapper + used, &markerAddress, 8); used += 8;
          wrapper[used++] = 0xF0; wrapper[used++] = 0xFF; wrapper[used++] = 0x00; // lock inc [rax]
-         wrapper[used++] = 0x48; wrapper[used++] = 0xB8;              // mov rax, stub
-         std::memcpy(wrapper + used, &stubAddress, 8); used += 8;
+         wrapper[used++] = 0x48; wrapper[used++] = 0xB9;              // mov rcx, payload
+         std::memcpy(wrapper + used, &payloadAddress, 8); used += 8;
+         wrapper[used++] = 0x48; wrapper[used++] = 0xB8;              // mov rax, export
+         std::memcpy(wrapper + used, &exportAddress, 8); used += 8;
          wrapper[used++] = 0xFF; wrapper[used++] = 0xE0;              // jmp rax
          const std::uintptr_t wrapperAddress =
-            reinterpret_cast<std::uintptr_t>(stubBase) + 0x800;
+            reinterpret_cast<std::uintptr_t>(dispatchBase) + 0x800;
          if (!write_remote(target, reinterpret_cast<void *>(wrapperAddress), wrapper, used))
             return false;
          // The page is written once and then read-execute; a stub page that stays
          // RWX is a plain scan answer.
-         protect_remote(target, stubBase, 0x1000, PAGE_EXECUTE_READ);
+         protect_remote(target, dispatchBase, 0x1000, PAGE_EXECUTE_READ);
          *outEntry = wrapperAddress;
          return true;
       };
@@ -4545,9 +4570,11 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    }
 
    // ── 9. wait for entry completion ─────────────────────────────────────────
-   // Completion is polled from the control block in the mapped slack.  The
-   // event is only an accelerator: the loop always requires the stub's `done`
-   // word, so the entry is never abandoned between SetEvent and its own return.
+   // The compiled export returns as soon as the bring-up is queued on the
+   // thread pool it created: the control page's started/done words belong to
+   // the retired hand blob and never move now.  Completion here is the private
+   // pool having taken the work (bridge +0x908: 1 queued, 2 worker entered) -
+   // the stage word then carries the route's own progress under the watch.
    DWORD entryResult = ERROR_UNHANDLED_EXCEPTION;
    bool started = false;
    bool released = false;
@@ -4576,14 +4603,24 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             && liveStage > maxRuntimeStage)
             maxRuntimeStage = liveStage;
       }
-      if (state.started && !started) {
+      // Queued or running counts as started: the compiled export does not
+      // publish the control words its blob predecessor did.
+      std::uint64_t poolState = 0;
+      if (argument.bridgeBase != 0
+          && argument.bridgeSize > 0x908 + sizeof(std::uint64_t)) {
+         read_remote(process, reinterpret_cast<const void *>(
+            static_cast<std::uintptr_t>(argument.bridgeBase) + 0x908),
+            &poolState, sizeof(poolState));
+      }
+      if ((state.started != 0 || poolState >= 1 || lastStage != 0) && !started) {
          started = true;
          startedAt = GetTickCount64();
-         log("MANUALMAP stub-started\n");
+         log("MANUALMAP stub-started pool=%llu stage=%lu\n",
+            static_cast<unsigned long long>(poolState), lastStage);
       }
-      if (state.done) {
+      if (state.done || poolState >= 2) {
          finished = true;
-         entryResult = state.result;
+         entryResult = state.done ? state.result : ERROR_SUCCESS;
          break;
       }
       // A target that exits mid-entry is the one case worth dropping the wait
@@ -5207,7 +5244,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // Depth relink: the capture slot is what turns a live OM call into a depth
    // sample, and every route that lives past its entry needs it - gating it on
    // cloneSkipped meant the relay route never installed one.
-   if (entryResult == ERROR_SUCCESS && start && !inlineOm
+    const bool captureDisarmed = flag_file_present(L"no-capture.txt");
+    if (captureDisarmed) {
+       log("MANUALMAP capture disarmed: the vptr flip is the measured killer on this client\n");
+    } else if (entryResult == ERROR_SUCCESS && start && !inlineOm
        && (argument.bodyStage == 23 || argument.bodyStage == 24)) {
       if (!install_context_capture(process, targetPid, argument.bridgeBase))
          log("MANUALMAP capture not-installed\n");

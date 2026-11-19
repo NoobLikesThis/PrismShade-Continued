@@ -144,18 +144,17 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    let file = std::fs::File::create(logs.join(format!("depth-{pid}.log")))
       .map_err(|error| format!("could not write the depth log: {error}"))?;
 
-   // The entry-patch route is chosen by a flag file beside the host executable
-   // (flag_file_present in the mapper reads its own exe's folder, which is
-   // kit_dir: the spawn below sets current_dir to it).  It turns into bridge
-   // word 0x390, the stub publishes the relay record, and the host completes it
-   // from outside: read the prologue, build the trampoline, flip the entry.
-   // Measured 19 Nov on the bench with this exact shape: relay x2, entry
-   // flips, 212 fresh depth records in 55 s (seq 320 -> 5162), client alive
-   // the whole window.  The inline 5-byte route stays off: the relay is the
-   // shape that both survived and published.
-   // This one is written every spawn so it cannot be lost between sessions.
-   std::fs::write(kit_dir.join("prismshade-om-patch.flag"), b"1")
-      .map_err(|error| format!("could not arm the entry patch: {error}"))?;
+   // The entry-patch route is dead on this client build: both live runs of the
+   // window shape (19:40) died 2.2 s after the FIRST entry flip, before the
+   // clear detour was ever called, with the flip's own protect restore refused
+   // (0xc000010a).  Any entry flip ends the session here.  What survives is the
+   // clone route - the mapper's default for body 18-24 with no flag: the
+   // capture is installed through a copy of the context table (a heap write,
+   // the class the client tolerates) and not one byte of its code is patched.
+   // The bench streamed ~2000 records through that capture.  The flag goes the
+   // way of the route: deleted on every spawn so a stale one cannot re-arm the
+   // flip behind a rebuild.
+   let _ = std::fs::remove_file(kit_dir.join("prismshade-om-patch.flag"));
    let _ = std::fs::remove_file(kit_dir.join("prismshade-inline-om.flag"));
    // The producer's route is chosen by flag files in the operator's temp folder,
    // not by anything beside the kit: the image is mapped into the client and reads
@@ -222,29 +221,14 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // Body stage 24, not 23: 23 is the retired capture-proof seam (surface
       // and handle exist, blit deliberately skipped, overlay shows nothing).
       // 24 runs the copy and publishes real depth, measured end to end.
-      // PATCH_SWAPCHAIN=1 + the om-patch flag beside the host select the
-      // entry-patch route: the stub publishes the relay record, the host
-      // builds the trampoline and flips the entry from outside, and the
-      // detour samples on the client's own render thread.
-      // Window mode: the standing patch ended the live session 1.8 s after the
-      // second relay landed (19:13 GUI run, rip in a freed d3d11 page), while a
-      // 2 s restored window is the measured survivor (real depth, alive 258 s).
-      // With PRISMSHADE_RESTORE_MS on, the mapper arms single-site window mode:
-      // one site (the clear, the one that carries the view), the copy inside
-      // its detour, and the host re-arms the window every cycle - depth bursts
-      // every ~3.5 s for as long as the session lives.
+      // PATCH_SWAPCHAIN=1 lets the host install the capture: the stub publishes
+      // the request, the host clones the context table from outside and flips
+      // the object's pointer - a heap write, no code page of the client's is
+      // ever touched.  No RESTORE_MS: there is no patch to restore on the clone
+      // route; the copy rides the clear detour ungated (see the stub).
       .env("PRISMSHADE_BODY_STAGE", "24")
       .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
       .env("PRISMSHADE_ARM_STUB", "1")
-      .env("PRISMSHADE_RESTORE_MS",
-         std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS").unwrap_or_else(|_| "2000".to_string()))
-      // One mapper cycle: the mapper opens and restores the first window itself,
-      // and the depth host's re-arm clock takes over for the rest of the
-      // session, so the two never double-write the same entry.
-      .env("PRISMSHADE_CYCLES",
-         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
-      .env("PRISMSHADE_CYCLE_IDLE_MS",
-         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

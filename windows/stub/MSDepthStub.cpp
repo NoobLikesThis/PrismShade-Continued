@@ -100,6 +100,9 @@ void *gOriginalSetShader = nullptr;
 void *gOriginalOMSet = nullptr;
 void *gOriginalOMSetUAV = nullptr;
 void *gOriginalClear = nullptr;
+// Set only on the entry-patch (relay) route; the clone route never touches a
+// code page and never sets it.  The clear detour keys its copy gate on this.
+static bool gRelayGroup = false;
 // The depth view handed to OMSetRenderTargets, held with one reference of our
 // own so the client can release it whenever it likes.  Written on the render
 // thread, read on the render thread.
@@ -605,22 +608,17 @@ static void STDMETHODCALLTYPE hook_clear_depth_body(ID3D11DeviceContext *context
       }
    }
    if (returned) advance_relay();
-   // Window mode: the copy runs here, BEFORE the view-capture guard.  The
-   // client clears the same depth view every frame, so the capture block below
-   // exits on its second call and a copy placed after it would publish once and
-   // never again - the one-record window the first bench cell measured.  The
-   // view for the copy comes from the held capture, which the first clear
-   // filled; later clears skip the re-capture and still copy.
-   // The 477 ms death this site once measured was a standing patch and the
-   // return tail, both retired since; the shape that survives the live client
-   // with a copy is one site inside a restored window (2 s: real depth, alive
-   // 258 s), and in that shape slot 9 is never patched, so the clear is the
-   // only place the view can be copied from.  The frame-edge lockstep and the
-   // busy flag inside the copy path keep the client's command stream free
-   // outside the window's two seconds.
-   if (gBridge.usable() && gBridge.size > 0x3B8
-       && *reinterpret_cast<volatile std::uint64_t *>(
-             static_cast<std::uintptr_t>(gBridge.base) + 0x3B8) != 0) {
+   // The copy rides the clear detour on the CLONE route: no code page of the
+   // client's is ever patched there, the capture arrives through the context
+   // table clone the host installs, and the entry-flip route is what ended
+   // every live session that used it (2.2 s after the flip, before the detour
+   // was called once - 19:13 and 19:40 GUI runs).  The bench streamed ~2000
+   // records through exactly this detour on the clone route.
+   // Window mode (bridge 0x3B8) keeps its own gate for the relay route.
+   if ((!gRelayGroup && gBodyStage >= 18 && gBodyStage <= 24)
+       || (gBridge.usable() && gBridge.size > 0x3B8
+          && *reinterpret_cast<volatile std::uint64_t *>(
+                static_cast<std::uintptr_t>(gBridge.base) + 0x3B8) != 0)) {
       sample_bound_depth();
    }
    if (view == nullptr || view == captured_view()) return;
@@ -1043,6 +1041,35 @@ static LONG NTAPI fault_watch_handler(EXCEPTION_POINTERS *info)
    slot[0x778 / 8] = params ? info->ExceptionRecord->ExceptionInformation[1] : 0;
    slot[0x780 / 8] = static_cast<std::uint64_t>(GetCurrentThreadId());
    slot[0x788 / 8] = slot[0x788 / 8] + 1;
+   // The full register set and the top of the faulting stack, at 0x7A0: the
+   // live fault this names executed at 0 with a stack of pool data and no
+   // module frame, and a register snapshot is the only caller chain a
+   // debugger cannot walk out of a corpse.
+   if (gBridge.size >= 0x890) {
+      slot[0x7A0 / 8] = info->ContextRecord->Rax;
+      slot[0x7A8 / 8] = info->ContextRecord->Rcx;
+      slot[0x7B0 / 8] = info->ContextRecord->Rdx;
+      slot[0x7B8 / 8] = info->ContextRecord->Rbx;
+      slot[0x7C0 / 8] = info->ContextRecord->Rsp;
+      slot[0x7C8 / 8] = info->ContextRecord->Rbp;
+      slot[0x7D0 / 8] = info->ContextRecord->Rsi;
+      slot[0x7D8 / 8] = info->ContextRecord->Rdi;
+      slot[0x7E0 / 8] = info->ContextRecord->R12;
+      slot[0x7E8 / 8] = info->ContextRecord->R13;
+      slot[0x7F0 / 8] = info->ContextRecord->R14;
+      slot[0x7F8 / 8] = info->ContextRecord->R15;
+      auto *stack = reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(gBridge.base) + 0x800);
+      const auto *source = reinterpret_cast<const std::uint64_t *>(
+         static_cast<std::uintptr_t>(info->ContextRecord->Rsp));
+      for (int word = 0; word < 16; ++word) {
+         __try {
+            stack[word] = source[word];
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            break;
+         }
+      }
+   }
    return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -1983,7 +2010,6 @@ static bool install_present_detour(unsigned char *present, void *detour, bool wr
 // after the first flip are what publish the rest.
 static std::uint64_t gRelaySequence = 0;
 static int gRelayEntry = 3;
-static bool gRelayGroup = false;
 
 static bool publish_relay_patch(int index)
 {
@@ -2577,6 +2603,13 @@ static HANDLE gReleaseEvent = nullptr;
 
 static PTP_POOL gPrivatePool = nullptr;
 static PTP_WORK gPrivateWork = nullptr;
+// The callback environment that binds the work to OUR pool.  Static: ntdll
+// reads it while the work is queued, so it must outlive the submit.  The
+// previous build created the private pool and then passed a null environment,
+// which hands the work to the process DEFAULT pool - a client thread - and
+// the live client answers that with a frozen renderer.  The bench target's
+// default pool tolerated it, which is why the bench never saw this.
+static TP_CALLBACK_ENVIRON gPrivateEnv;
 
 // The private-pool proof lives outside the stage word: run_init rewrites the
 // stage within microseconds of the worker entering, so 136 alone never proves
@@ -2634,7 +2667,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheStartThread(void *arg)
       if (gPrivatePool != nullptr) {
          SetThreadpoolThreadMaximum(gPrivatePool, 1);
          SetThreadpoolThreadMinimum(gPrivatePool, 1);
-         gPrivateWork = CreateThreadpoolWork(init_pool_entry, a, nullptr);
+InitializeThreadpoolEnvironment(&gPrivateEnv);
+         SetThreadpoolCallbackPool(&gPrivateEnv, gPrivatePool);
+                  gPrivateWork = CreateThreadpoolWork(init_pool_entry, a, &gPrivateEnv);
          if (gPrivateWork != nullptr) set_pool_marker(a, 1);
       }
    }

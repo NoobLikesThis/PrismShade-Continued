@@ -586,6 +586,123 @@ constexpr std::size_t kTpDirectSize = 0x48;
 // duplicates every handle and sorts them by type name; the index is used here for
 // the same reason, because this client will not answer OBJECT_TYPE_INFORMATION on a
 // duplicated handle.
+// One TP_DIRECT the target already owns, for its TP_TASK.Callbacks header.
+// The shape: Callbacks (qword at +0) points into a module range, the lock at
+// +0x20 is zero, the information list at +0x28 is self-pointed or valid, and
+// the callback at +0x38 points into a module.  One word is taken, not a
+// structure cloned.
+// Module-range test for the callbacks-template scan: the session's user
+// modules and their imports live at 64-bit addresses above 4 GB.
+static bool tp_in_module_range(std::uint64_t value)
+{
+   return value >= 0x100000000ULL && value < 0x7FFFFFFFFFFFULL;
+}
+
+static void CALLBACK tp_io_noop(PTP_CALLBACK_INSTANCE, PVOID, PVOID overlapped,
+   ULONG, ULONG_PTR, PTP_IO io)
+{
+   (void)overlapped;
+   (void)io;
+}
+
+// The TP_TASK.Callbacks header the pool expects is a pointer to a static in
+// ntdll, and ntdll's data section sits at the same address in every process
+// of this boot.  A real threadpool IO owned by this process therefore carries
+// the exact word the target's pool wants: find the TP_DIRECT inside it by the
+// callback pointer this call passed, read its +0 word, done.  No guessing, no
+// scan of the target.
+static bool local_callbacks_template(std::uint64_t &callbacks)
+{
+   HANDLE file = CreateFileW(L"\\\\.\\NUL", GENERIC_READ,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OVERLAPPED, nullptr);
+   if (file == INVALID_HANDLE_VALUE) {
+      std::printf("POOL direct template: no local file error=%lu\n", GetLastError());
+      return false;
+   }
+   PTP_IO io = CreateThreadpoolIo(file, &tp_io_noop, nullptr, nullptr);
+   if (io == nullptr) {
+      std::printf("POOL direct template: no local io error=%lu\n", GetLastError());
+      CloseHandle(file);
+      return false;
+   }
+   auto *bytes = static_cast<const std::uint8_t *>(static_cast<const void *>(io));
+   bool found = false;
+   // Win11 puts the task-callbacks pointer at DIRECT+0x08, not +0x00: the
+   // target's own TP_IO reads 1 at +0 (task packed fields), the ntdll static
+   // at +0x08, and a self-pointed information list at +0x28 - the same layout
+   // the planted direct uses.  The static is shared ntdll memory, so its
+   // address is valid in the target verbatim.
+   std::memcpy(&callbacks, bytes + 0x08, sizeof(callbacks));
+   found = tp_in_module_range(callbacks);
+   if (!found) {
+      // Say what the structure actually holds so a miss names itself.
+      std::printf("POOL direct template miss io=%p first:", static_cast<void *>(io));
+      for (std::size_t offset = 0; offset < 0x80; offset += 8) {
+         std::uint64_t value = 0;
+         std::memcpy(&value, bytes + offset, sizeof(value));
+         if (value == 0) continue;
+         std::printf(" +%02zx=%016llx", offset,
+            static_cast<unsigned long long>(value));
+      }
+      std::printf("\n");
+      std::fflush(stdout);
+   }
+   CloseThreadpoolIo(io);
+   CloseHandle(file);
+   return found;
+}
+
+bool find_pool_callbacks_template(HANDLE process, std::uint64_t &callbacks)
+{
+   MEMORY_BASIC_INFORMATION info{};
+   std::uintptr_t cursor = 0x10000;
+   // Bounded: the first 2 GB of committed private RW space is where pool
+   // assets live on every build measured, and the scan stops at the first hit.
+   const std::uintptr_t ceiling = 0x80000000;
+   std::vector<std::uint8_t> buffer(0x40);
+   while (cursor < ceiling) {
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cursor), &info,
+             sizeof(info)) != sizeof(info)) break;
+      const std::uintptr_t next = reinterpret_cast<std::uintptr_t>(info.BaseAddress)
+         + info.RegionSize;
+      const bool readable = info.State == MEM_COMMIT
+         && (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) != 0
+         && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+         && info.Type == MEM_PRIVATE;
+      if (readable && info.RegionSize >= kTpDirectSize) {
+         std::uintptr_t at = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
+         const std::uintptr_t end = next - kTpDirectSize;
+         for (; at < end; at += 8) {
+            SIZE_T got = 0;
+            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(at),
+                   buffer.data(), 0x40, &got) || got != 0x40) break;
+            const auto q = [&](std::size_t offset) {
+               std::uint64_t value = 0;
+               std::memcpy(&value, buffer.data() + offset, sizeof(value));
+               return value;
+            };
+            const std::uint64_t taskCallbacks = q(0x00);
+            const std::uint64_t lock = q(0x20);
+            const std::uint64_t infoFlink = q(0x28);
+            const std::uint64_t infoBlink = q(0x30);
+            const std::uint64_t callback = q(0x38);
+            if (tp_in_module_range(taskCallbacks) && lock == 0
+                && tp_in_module_range(callback)
+                && ((infoFlink == at + 0x28 && infoBlink == at + 0x28)
+                   || (tp_in_module_range(infoFlink)
+                      && tp_in_module_range(infoBlink)))) {
+               callbacks = taskCallbacks;
+               return true;
+            }
+         }
+      }
+      if (next <= cursor) break;
+      cursor = next;
+   }
+   return false;
+}
+
 bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
    std::uint64_t remotePage, std::uint64_t argument)
 {
@@ -654,17 +771,33 @@ bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
 
    std::uint8_t direct[kTpDirectSize]{};
    std::memcpy(direct + kTpDirectCallback, &stub, sizeof(stub));
-   // An empty LIST_ENTRY points at itself; a zeroed one is a null Flink the
-   // pool's post-callback walk follows as if it were an entry.  The crash this
-   // fixes ran six seconds after a clean callback return, in the client's own
-   // pool internals, executing 0x7FFB00000001 off a traversed list - a null
-   // list entry read as a work item.
-   const std::uint64_t self = static_cast<std::uint64_t>(remotePage);
-   std::memcpy(direct + 0x10, &self, sizeof(self));   // Task.ListEntry.Flink
-   std::memcpy(direct + 0x18, &self, sizeof(self));   // Task.ListEntry.Blink
+   // Win11's TP_DIRECT header, read off the target's own TP_IO (+0x00 = the
+   // task's packed fields with the callbacks TAG set to 1 - "no finalizer" -
+   // which the pool's deferred cleanup tests; a zero here is what it
+   // dereferences ~5.9 s after a clean callback return on the bench and as a
+   // frozen renderer on the live client, executing garbage|1), the ntdll
+   // task-callbacks static at +0x08, and a self-pointed information list at
+   // +0x28.  The static is shared ntdll memory, so its address is valid in
+   // the target verbatim.
+   const std::uint64_t taskTag = 1;
+   std::memcpy(direct + 0x00, &taskTag, sizeof(taskTag));
    const std::uint64_t selfInfo = static_cast<std::uint64_t>(remotePage) + 0x28;
+   (void)selfInfo;
    std::memcpy(direct + 0x28, &selfInfo, sizeof(selfInfo));   // IoCompletionInformationList.Flink
    std::memcpy(direct + 0x30, &selfInfo, sizeof(selfInfo));   // IoCompletionInformationList.Blink
+   // The task-callbacks static: taken from this process's own ntdll, whose
+   // data section sits at the same address in the target.
+   {
+      std::uint64_t callbacks = 0;
+      if (local_callbacks_template(callbacks)) {
+         std::memcpy(direct + 0x08, &callbacks, sizeof(callbacks));
+         std::printf("POOL direct callbacks-template=0x%llx (ntdll static, +0x08)\n",
+            static_cast<unsigned long long>(callbacks));
+      } else {
+         std::printf("POOL direct callbacks-template=none (planted zero)\n");
+      }
+      std::fflush(stdout);
+   }
    SIZE_T written = 0;
    if (!WriteProcessMemory(process, reinterpret_cast<LPVOID>(static_cast<ULONG_PTR>(remotePage)),
           direct, sizeof(direct), &written)
