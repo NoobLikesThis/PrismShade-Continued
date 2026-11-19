@@ -7,6 +7,9 @@
 #include "MSNtSyscall.h"
 
 #include <tlhelp32.h>
+// K32GetMappedFileNameW, so the fault path can name a module the snapshot's
+// table missed without carrying an extra import library.
+#include <psapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
@@ -185,6 +188,13 @@ bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection
 // It publishes the finished image instead, and this performs the write, the
 // promote and the entry flip from outside the process - the same operations this
 // host already applies to the Present page, where the client never notices.
+bool install_cave_thunk(HANDLE process, DWORD pid, DWORD64 detour, DWORD64 *thunk,
+   DWORD64 *cave, DWORD64 nearTarget = 0);
+
+// QPC of the most recent entry flip, so the first OM call can be placed either
+// side of it instead of guessed from a stage word.
+static long long gLastFlipQpc = 0;
+
 static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t trampolineBase,
    std::uint64_t *doneSequence, std::size_t recordAt = BridgeRelayOffset,
    std::size_t stepsAt = BridgeRelayStepsOffset, std::size_t ackAt = BridgeRelayAckOffset)
@@ -311,22 +321,130 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       log("MANUALMAP om relay: promote failed\n");
       return false;
    }
-   // mov rax, detour; jmp rax.  The eight-byte target lands first and the two
-   // openers last, so a thread decoding mid-write reads the original prologue.
-   unsigned char patch[12] = {0x48, 0xB8};
-   const std::uint64_t target = record.detour;
-   std::memcpy(patch + 2, &target, sizeof(target));
-   patch[10] = 0xFF;
-   patch[11] = 0xE0;
    auto *entry = reinterpret_cast<void *>(static_cast<std::uintptr_t>(record.entry));
    unsigned char original[12]{};
    const bool haveOriginal = read_remote(process, entry, original, sizeof(original));
+   // CFG: a jump into the mapper's private page is an indirect transfer to an
+   // address the loader never registered.  A thunk inside a loaded module's own
+   // code section is a target CFG accepts, so that is the shipped default.
+   std::uint64_t target = record.detour;
+   // Forward-only cell: the entry keeps its jump, and the jump lands on the
+   // trampoline that holds the displaced prologue instead of on the hook body.
+   // Bytes patched, no stub code run - the one variable that separates "the
+   // client ends on the patch" from "the client ends inside the hook".
+   if (GetEnvironmentVariableW(L"PRISMSHADE_SELF_JUMP", nullptr, 0) != 0) {
+      target = record.trampoline;
+      log("MANUALMAP om relay: self-jump target=0x%llx (prologue only)\n",
+         static_cast<unsigned long long>(target));
+   } else if (GetEnvironmentVariableW(L"PRISMSHADE_PRIVATE_TRAMPOLINE", nullptr, 0) == 0) {
+      // Shipped default: a target inside a loaded module's code section, not the
+      // mapper's private page.  PRISMSHADE_PRIVATE_TRAMPOLINE=1 restores the old
+      // target for A/B.
+      DWORD64 thunk = 0;
+      DWORD64 cave = 0;
+      if (install_cave_thunk(process, GetProcessId(process), record.detour, &thunk, &cave,
+             record.entry)) {
+         target = thunk;
+         log("MANUALMAP om relay: cave thunk=0x%llx cave=0x%llx\n",
+            static_cast<unsigned long long>(thunk),
+            static_cast<unsigned long long>(cave));
+      } else {
+         log("MANUALMAP om relay: cave missing, private trampoline target kept\n");
+      }
+   }
+   // The patch can never be longer than the prologue the trampoline replays.
+   // That image ends with `mov rax, entry + bytes; jmp rax`, so a twelve-byte
+   // absolute jump written over an eleven-byte steal hands the client back the
+   // second byte of the jump itself (FF E0's tail) and leaves its instruction
+   // stream mid-decode: measured, the first OM call after the flip enters at
+   // stage 104, never returns, and ends the client with 0xC0000409.  A five-byte
+   // rel32 jump fits the shortest steal the runtime accepts, so it is preferred;
+   // the absolute form is kept only for a steal that displaced all twelve bytes.
+   unsigned char patch[12] = {0x48, 0xB8};
+   std::size_t patchBytes = sizeof(patch);
+   std::memcpy(patch + 2, &target, sizeof(target));
+   patch[10] = 0xFF;
+   patch[11] = 0xE0;
+   if (record.bytes < sizeof(patch)) {
+      const std::intptr_t relFrom = static_cast<std::intptr_t>(record.entry) + 5;
+      const std::intptr_t relTo = static_cast<std::intptr_t>(target) - relFrom;
+      if (record.bytes < 5 || relTo < INT32_MIN || relTo > INT32_MAX) {
+         log("MANUALMAP om relay: refusing patch bytes=%lu target=%llx rel=%lld\n",
+            static_cast<unsigned long>(record.bytes),
+            static_cast<unsigned long long>(target),
+            static_cast<long long>(relTo));
+         return false;
+      }
+      patch[0] = 0xE9;
+      const std::int32_t displacement = static_cast<std::int32_t>(relTo);
+      std::memcpy(patch + 1, &displacement, sizeof(displacement));
+      patchBytes = 5;
+   }
+   // Bytes 5..11 keep the client's own prologue: a five-byte patch does not
+   // displace them, and the window re-arm writes all twelve, so re-applying the
+   // patch has to leave them untouched instead of zeroing the tail.
+   if (patchBytes < sizeof(patch)) {
+      if (!haveOriginal) {
+         log("MANUALMAP om relay: entry read failed\n");
+         return false;
+      }
+      std::memcpy(patch + patchBytes, original + patchBytes, sizeof(patch) - patchBytes);
+   }
    if (!protect_remote(process, entry, sizeof(patch), PAGE_EXECUTE_READWRITE, &previous)) {
       log("MANUALMAP om relay: entry protect failed\n");
       return false;
    }
-   const bool tail = write_remote(process, static_cast<unsigned char *>(entry) + 2, patch + 2, 10);
-   const bool head = tail && write_remote(process, entry, patch, 2);
+   // Everything after the first byte lands first and the opcode lands last, so a
+   // thread decoding mid-write sees either the original prologue or a complete
+   // jump - never a displaced prologue followed by a stray tail.
+   const bool tail = write_remote(process, static_cast<unsigned char *>(entry) + 1,
+      patch + 1, patchBytes - 1);
+   LARGE_INTEGER flipQpc{};
+   QueryPerformanceCounter(&flipQpc);
+   gLastFlipQpc = static_cast<long long>(flipQpc.QuadPart);
+   // The reader is a different process and never sees gLastFlipQpc: publish the
+   // flip stamp into the bridge so the first-call delta can be computed live.
+   if (bridge != 0) {
+      const std::uint64_t flipStamp = static_cast<std::uint64_t>(flipQpc.QuadPart);
+      write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridge) + 0x740),
+         &flipStamp, sizeof(flipStamp));
+   }
+   const bool head = tail && write_remote(process, entry, patch, 1);
+   {
+      // The replay is the only code the client runs that nobody has looked at.
+      // Read all three sites back from the client: the trampoline page that
+      // replays the displaced prologue, the target the entry now jumps to, and
+      // the entry itself after the flip.  A stolen instruction that cut a
+      // displacement, or a jump-back that lands mid-instruction, shows here.
+      const auto hex = [](const unsigned char *bytes, std::size_t count, char *out) {
+         for (std::size_t i = 0; i < count; ++i) {
+            std::snprintf(out + i * 3, 4, "%02x ", bytes[i]);
+         }
+      };
+      char line[3 * 32 + 1]{};
+      unsigned char readback[32]{};
+      const std::size_t trampBytes = imageBytes < sizeof(readback)
+         ? imageBytes : sizeof(readback);
+      if (read_remote(process, trampoline, readback, trampBytes)) {
+         hex(readback, trampBytes, line);
+         log("MANUALMAP om relay: trampoline-readback %s\n", line);
+      } else {
+         log("MANUALMAP om relay: trampoline-readback failed\n");
+      }
+      if (read_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(target)),
+             readback, sizeof(patch))) {
+         hex(readback, sizeof(patch), line);
+         log("MANUALMAP om relay: target-readback %s\n", line);
+      } else {
+         log("MANUALMAP om relay: target-readback failed\n");
+      }
+      if (read_remote(process, entry, readback, patchBytes)) {
+         hex(readback, patchBytes, line);
+         log("MANUALMAP om relay: entry-readback %s\n", line);
+      } else {
+         log("MANUALMAP om relay: entry-readback failed\n");
+      }
+   }
    protect_remote(process, entry, sizeof(patch), previous);
    if (!head) {
       log("MANUALMAP om relay: entry write failed\n");
@@ -399,8 +517,11 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
          }
       }
    }
-   log("MANUALMAP om relay: trampoline bytes=%lu promoted entry-flip=1 detour=%llx tramp=%llx\n",
+   log("MANUALMAP om relay: trampoline image=%lu stolen=%lu steps=%lu patch=%lu promoted entry-flip=1 detour=%llx tramp=%llx\n",
       static_cast<unsigned long>(imageBytes),
+      static_cast<unsigned long>(record.bytes),
+      static_cast<unsigned long>(record.steps),
+      static_cast<unsigned long>(patchBytes),
       static_cast<unsigned long long>(record.detour),
       static_cast<unsigned long long>(record.trampoline));
    return true;
@@ -600,6 +721,67 @@ void erase_export_directory(std::vector<std::uint8_t> &image, IMAGE_NT_HEADERS64
    dir.Size = 0;
 }
 
+// ── metadata scrub ──────────────────────────────────────────────────────────
+// Once the imports are resolved and the relocations applied the only metadata
+// left is the kind a scanner reads by hand: the debug directory's PDB path, the
+// import descriptors' DLL names, and the relocation blocks.  None of it is used
+// again, and each one names either this project or the build machine.
+void scrub_image_metadata(std::vector<std::uint8_t> &image, IMAGE_NT_HEADERS64 &nt)
+{
+   auto &dirs = nt.OptionalHeader.DataDirectory;
+   const auto zero_range = [&image](DWORD rva, DWORD size) {
+      if (rva == 0 || size == 0 || rva >= image.size()) return false;
+      if (size > image.size() - rva) size = static_cast<DWORD>(image.size() - rva);
+      std::memset(image.data() + rva, 0, size);
+      return true;
+   };
+
+   // CodeView record: the absolute PDB path of the build machine.
+   if (zero_range(dirs[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress,
+          dirs[IMAGE_DIRECTORY_ENTRY_DEBUG].Size)) {
+      dirs[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
+      dirs[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
+   }
+
+   // Import descriptors: each names a DLL in ASCII; every thunk is already bound.
+   const DWORD importRva = dirs[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+   if (importRva != 0 && importRva < image.size()
+      && sizeof(IMAGE_IMPORT_DESCRIPTOR) <= image.size() - importRva) {
+      auto *desc = rva_ptr<IMAGE_IMPORT_DESCRIPTOR>(image.data(), importRva);
+      for (int i = 0; i < 512 && desc->Name != 0; ++i, ++desc) {
+         if (desc->Name >= image.size()) break;
+         char *name = reinterpret_cast<char *>(image.data() + desc->Name);
+         const std::size_t room = image.size() - desc->Name;
+         std::size_t length = 0;
+         while (length < room && length < 0x100 && name[length] != '\0') ++length;
+         if (length != 0 && length < room) std::memset(name, 0, length);
+      }
+   }
+
+   // Relocation blocks: consumed by apply_relocs, dead weight after it.
+   if (zero_range(dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress,
+          dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size)) {
+      dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = 0;
+      dirs[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size = 0;
+   }
+}
+
+// The loader registers a CFG bitmap for an image; a manual map has none, so a
+// call through any guard-checked pointer would be a CFG violation.  Clearing the
+// flags in the image before it lands keeps the entry callable.
+void clear_control_flow_guard(std::vector<std::uint8_t> &image, IMAGE_NT_HEADERS64 &nt)
+{
+   const auto &dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
+   if (dir.VirtualAddress == 0 || dir.VirtualAddress >= image.size()) return;
+   if (dir.Size < offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardFlags) + 4) return;
+   if (sizeof(IMAGE_LOAD_CONFIG_DIRECTORY64) > image.size() - dir.VirtualAddress) return;
+   auto *cfg = rva_ptr<IMAGE_LOAD_CONFIG_DIRECTORY64>(image.data(), dir.VirtualAddress);
+   if (cfg->Size < offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardFlags) + 4) return;
+   cfg->GuardFlags = 0;
+   cfg->GuardCFFunctionTable = 0;
+   cfg->GuardCFFunctionCount = 0;
+}
+
 // ── security cookie ──────────────────────────────────────────────────────────
 void seed_security_cookie(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 &nt,
                           std::uintptr_t remoteBase, std::uintptr_t preferred)
@@ -673,7 +855,8 @@ void make_code_writable(HANDLE process, DWORD64 address, const char *what)
 // client already has loaded.  The entry the chain calls has to read as a normal
 // image page at query time - MEM_IMAGE, executable - and a private page does not,
 // which is what every one of our kills had in common.
-bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *moduleBase)
+bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *moduleBase,
+   DWORD64 nearTarget)
 {
    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid);
    if (snapshot == INVALID_HANDLE_VALUE) return false;
@@ -682,6 +865,16 @@ bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *module
    bool found = false;
    DWORD64 caveAddress = 0;
    DWORD64 caveModule = 0;
+   DWORD64 bestDistance = ~static_cast<DWORD64>(0);
+   // The cave is the jump target of a 5-byte E9, so it has to sit inside rel32 of
+   // the entry: a cave 2 GB away is a cave that cannot be reached.  Rather than
+   // take the first run the snapshot offers, keep the nearest one that qualifies.
+   const auto reachable = [nearTarget](DWORD64 candidate) {
+      if (nearTarget == 0) return true;
+      const long long delta = static_cast<long long>(candidate)
+         - static_cast<long long>(nearTarget);
+      return delta > -0x7FFF0000LL && delta < 0x7FFF0000LL;
+   };
    if (Module32First(snapshot, &module) != FALSE) {
       do {
          const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(module.modBaseAddr);
@@ -702,20 +895,27 @@ bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *module
                run = 0;
                continue;
             }
-            if (run < 32) continue;
+            if (run < 48) continue;
             const DWORD64 candidate = static_cast<DWORD64>(base) + i + 1 - run;
+            if (!reachable(candidate)) { run = 0; continue; }
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(candidate), &info, sizeof(info))
                 == sizeof(info)
                 && info.Type == MEM_IMAGE
                 && (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE)) != 0) {
-               found = true;
-               caveAddress = candidate;
-               caveModule = static_cast<DWORD64>(base);
+               const DWORD64 distance = nearTarget == 0 ? 0
+                  : static_cast<DWORD64>(candidate > nearTarget ? candidate - nearTarget
+                        : nearTarget - candidate);
+               if (distance < bestDistance) {
+                  found = true;
+                  bestDistance = distance;
+                  caveAddress = candidate;
+                  caveModule = static_cast<DWORD64>(base);
+               }
                break;
             }
          }
-      } while (!found && Module32Next(snapshot, &module) != FALSE);
+      } while (Module32Next(snapshot, &module) != FALSE);
    }
    CloseHandle(snapshot);
    if (!found) return false;
@@ -727,11 +927,12 @@ bool find_code_cave(HANDLE process, DWORD pid, DWORD64 *address, DWORD64 *module
 // Writes `mov rax, detour; jmp rax` into a cave, then puts the page's protection
 // back and flushes, so the entry the chain calls lives in image code and reads as
 // image code.
-bool install_cave_thunk(HANDLE process, DWORD pid, DWORD64 detour, DWORD64 *thunk, DWORD64 *cave)
+bool install_cave_thunk(HANDLE process, DWORD pid, DWORD64 detour, DWORD64 *thunk, DWORD64 *cave,
+   DWORD64 nearTarget)
 {
    DWORD64 found = 0;
    DWORD64 moduleBase = 0;
-   if (!find_code_cave(process, pid, &found, &moduleBase)) return false;
+   if (!find_code_cave(process, pid, &found, &moduleBase, nearTarget)) return false;
    std::uint8_t code[12] = {0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xE0};
    std::memcpy(code + 2, &detour, sizeof(detour));
    DWORD oldProtect = 0;
@@ -1734,6 +1935,113 @@ static const wchar_t *module_of(const ModuleRange *ranges, std::size_t count,
    return L"?";
 }
 
+// Names an address even when the snapshot missed the module that owns it.  This
+// client loads more modules than the table holds, so every frame past the cap
+// read as ?+0x0 - the table's limit talking, not evidence.  VirtualQueryEx plus
+// GetMappedFileName asks the loader directly and cannot overflow.
+static const wchar_t *module_of_any(HANDLE process, const ModuleRange *ranges,
+   std::size_t count, DWORD64 address, DWORD64 *offset)
+{
+   DWORD64 owned = 0;
+   const wchar_t *named = module_of(ranges, count, address, &owned);
+   if (named != nullptr && named[0] != L'?') {
+      if (offset) *offset = owned;
+      return named;
+   }
+   MEMORY_BASIC_INFORMATION info{};
+   if (process != nullptr
+       && VirtualQueryEx(process,
+             reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(address)),
+             &info, sizeof(info)) == sizeof(info)
+       && info.Type == MEM_IMAGE && info.AllocationBase != nullptr) {
+      wchar_t path[MAX_PATH]{};
+      if (K32GetMappedFileNameW(process, info.AllocationBase, path, MAX_PATH) != 0) {
+         const wchar_t *leaf = wcsrchr(path, L'\\');
+         static wchar_t name[96]{};
+         wcsncpy_s(name, 96, leaf != nullptr ? leaf + 1 : path, _TRUNCATE);
+         if (offset) *offset = address - static_cast<DWORD64>(
+            reinterpret_cast<std::uintptr_t>(info.AllocationBase));
+         return name;
+      }
+   }
+   if (offset) *offset = address;
+   return L"?";
+}
+
+// Executable regions as they stand, so a block that is freed between the entry
+// and the fault can be named by its size and allocation base instead of only
+// being seen as the hole it left behind.
+struct ExecRegion {
+   std::uint64_t base;
+   std::uint64_t size;
+   DWORD protect;
+   DWORD type;
+};
+
+static std::vector<ExecRegion> snapshot_exec_regions(HANDLE process)
+{
+   std::vector<ExecRegion> regions;
+   if (process == nullptr) return regions;
+   std::uint64_t cursor = 0x10000;
+   for (std::size_t step = 0; step < 200000; ++step) {
+      MEMORY_BASIC_INFORMATION info{};
+      if (VirtualQueryEx(process,
+             reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(cursor)),
+             &info, sizeof(info)) != sizeof(info))
+         break;
+      const std::uint64_t base =
+         static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(info.BaseAddress));
+      const std::uint64_t size = static_cast<std::uint64_t>(info.RegionSize);
+      if (size == 0) break;
+      const DWORD access = info.Protect & 0xFF;
+      const bool executable = access == PAGE_EXECUTE || access == PAGE_EXECUTE_READ
+         || access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
+      // Executable always, and every committed block big enough to be an arena:
+      // the block the pointer names never executed itself, so an exec-only list
+      // would watch it appear and vanish without ever holding it.
+      if (info.State == MEM_COMMIT && (executable || size >= 0x1000000))
+         regions.push_back({base, size, info.Protect, info.Type});
+      cursor = base + size;
+      if (cursor <= base) break;
+      if (cursor >= 0x00007FFFFFFEFFFFull) break;
+   }
+   return regions;
+}
+
+// Where every thread of the target sits right now.  A client that stops
+// responding has not faulted - it is parked - and the parked rip is the only
+// thing that says on what.
+static void log_thread_rips(HANDLE process, const wchar_t *when)
+{
+   if (process == nullptr) return;
+   const DWORD pid = GetProcessId(process);
+   std::vector<ModuleRange> ranges(512);
+   const std::size_t moduleCount = module_ranges(pid, ranges.data(), ranges.size());
+   Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0));
+   if (!snapshot) return;
+   THREADENTRY32 entry{};
+   entry.dwSize = sizeof(entry);
+   if (!Thread32First(snapshot.get(), &entry)) return;
+   std::size_t shown = 0;
+   do {
+      if (entry.th32OwnerProcessID != pid) continue;
+      Handle thread(OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+         entry.th32ThreadID));
+      if (!thread) continue;
+      CONTEXT context{};
+      context.ContextFlags = CONTEXT_CONTROL;
+      if (GetThreadContext(thread.get(), &context) == FALSE) continue;
+      DWORD64 owned = 0;
+      const wchar_t *owner = module_of_any(process, ranges.data(), moduleCount,
+         static_cast<DWORD64>(context.Rip), &owned);
+      log("MANUALMAP thread %ls tid=%lu rip=0x%llx %ls+0x%llx\n", when,
+         static_cast<unsigned long>(entry.th32ThreadID),
+         static_cast<unsigned long long>(context.Rip), owner,
+         static_cast<unsigned long long>(owned));
+      ++shown;
+   } while (shown < 64 && Thread32Next(snapshot.get(), &entry));
+}
+
 // SizeOfImage of a module already mapped in the target.
 static DWORD64 remote_image_size(HANDLE process, DWORD64 base, DWORD64 fallback)
 {
@@ -2473,7 +2781,12 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
          dump.swapchainObject, client->base, client->size, references, 12);
       int bestScore = 0;
       for (std::size_t index = 0; index < count; ++index) {
-         if ((references[index].table & 0xF) != 0) continue;
+         // Eight, not sixteen.  A vtable is an array of pointers and only needs
+         // pointer alignment; this client's draw wrapper sits at ...048, and the
+         // 16-byte gate refused the one table on the build whose 24 slots all
+         // land in the game image (probe: table=game+0x704e048, score would be
+         // 24).  Stricter than the ABI on the one value that has to be found.
+         if ((references[index].table & 0x7) != 0) continue;
          DWORD64 tableOffset = 0;
          const wchar_t *owner = module_of(ranges, moduleCount, references[index].table,
             &tableOffset);
@@ -2897,6 +3210,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    erase_export_directory(virt, ntv);
    seed_security_cookie(virt, ntv, reinterpret_cast<std::uintptr_t>(remoteBase),
       static_cast<std::uintptr_t>(preferred));
+   clear_control_flow_guard(virt, ntv);
+   scrub_image_metadata(virt, ntv);
 
    if (mappedNow) {
       // Headers are zeroed in the image before they ever cross into the target;
@@ -2982,6 +3297,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // only action is a store into memory it already owns.
    argument.bridgeBase = 0;
    argument.bridgeSize = 0;
+   // Kept for the life of this process: the entry waits on it, and the timed
+   // release below opens it so the delivery worker goes back to the client's
+   // pool instead of being held forever.
+   HANDLE releaseEvent = nullptr;
    if (start && g_bringUp) {
       auto *bridge = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr,
          kBridgeBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -2997,6 +3316,47 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
          if (!write_remote(process, bridge + 0x3F0, &bridgeKey, sizeof(bridgeKey)))
             log("MANUALMAP bridge-key-write-failed\n");
+         // Release valve: the entry holds the delivery thread in a wait on this
+         // event instead of parking it, so the worker can go back to the client's
+         // pool when the host tears down.  The name goes into the bridge because
+         // the stub reads the page, not this process's table.
+         {
+            wchar_t releaseName[128]{};
+            _snwprintf_s(releaseName, 128, _TRUNCATE,
+               L"Local\\ps-release-%lu-%llu", static_cast<unsigned long>(targetPid),
+               static_cast<unsigned long long>(GetTickCount64()));
+            releaseEvent = CreateEventW(nullptr, TRUE, FALSE, releaseName);
+            if (releaseEvent == nullptr) {
+               log("MANUALMAP release-event-failed error=%lu\n", GetLastError());
+            } else if (!write_remote(process, bridge + 0x900, releaseName,
+                          sizeof(releaseName))) {
+               log("MANUALMAP release-name-write-failed error=%lu\n", GetLastError());
+            } else {
+               log("MANUALMAP release event=%ls\n", releaseName);
+            }
+         }
+         // The host is a different process: manual_map_bridge_address resolves the
+         // page from this process's own table, which the external host never has.
+         // Leaving the address here is what lets `external` read the record at all.
+         {
+            wchar_t folder[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, folder) != 0) {
+               wchar_t file[MAX_PATH]{};
+               _snwprintf_s(file, MAX_PATH, _TRUNCATE,
+                  L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(targetPid));
+               HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+               if (out != INVALID_HANDLE_VALUE) {
+                  char text[48]{};
+                  const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
+                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
+                     static_cast<unsigned long>(kBridgeBytes));
+                  DWORD wrote = 0;
+                  if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+                  CloseHandle(out);
+               }
+            }
+         }
          // The entry-patch switch has to be in the page before the stub's thread
          // exists: the stub reads it in run_init, and the later write in the
          // post-map block was losing that race (bench stage 78 = gate refused).
@@ -3061,14 +3421,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                    else
                       log("MANUALMAP om patch: parked before the page flip\n");
                 }
-               // No-trampoline route: Dr1 only, the detour calls the real entry
-               // with the breakpoint cleared for its own thread.
+               // No-trampoline route retired 19 Nov: the stub refuses it at stage 133
+               // (zero records in every cell, fatal arm live).
                if (flag_file_present(L"prismshade-om-notrampoline.flag")) {
                   DWORD64 noTramp = 1;
                   if (!write_remote(process, bridge + 0x380, &noTramp, sizeof(noTramp)))
                      log("MANUALMAP om-notrampoline-write-failed\n");
                   else
-                     log("MANUALMAP om no-trampoline: nothing of dxgi is copied\n");
+                     log("MANUALMAP om no-trampoline: retired, stub refuses with 133\n");
                }
                if (early != 0) {
                   if (!write_remote(process, bridge + 0x370, &early, sizeof(early)))
@@ -3391,7 +3751,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       // The chain calls whatever its slot 8 holds, and that is the entry the stub
       // patches - not necessarily the export resolved above.  Leaving that page
       // read-only is what the stub refused at stage 63 with protection 0x80.
-      if (chosen < hitCount) {
+      // One page per session.  The doc's patch budget is one site per window;
+      // two protection flips is the fastest death in the log (11.1 s against the
+      // documented 115 s), so the second page is opt-in only.
+      if (chosen < hitCount && GetEnvironmentVariableW(L"PRISMSHADE_CHAIN_PAGE", nullptr, 0) != 0) {
          make_code_writable(process, slotHits[chosen], "chain-present-page");
       }
       // The scan only sees a table whose Present slot lands in dxgi, and on a
@@ -3739,6 +4102,11 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       log("MANUALMAP control-write-failed error=%lu\n", GetLastError());
       return bail();
    }
+    // Logged so a post-mortem dump can be searched for this page: the control
+    // words are the only record of what the delivery worker finished.
+    log("MANUALMAP private-data payload=0x%llx control=0x%llx\n",
+       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(payload)),
+       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(control)));
 
    // Stub:
    //   mov rcx, payload          ; argument, immune to syscall-return RCX
@@ -3818,6 +4186,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // hijack path stays as the fallback for targets that refuse thread creation.
    Handle entryThread;
    bool usedRemoteThread = false;
+   // Where the dispatch page's marker lives, so the watch can count how many
+   // completions the pool actually ran; zero when no dispatch happened.
+   std::uintptr_t dispatchMarker = 0;
    {
       // The mapper never runs the image's CRT entry, so the first capture_start
       // on a bare manual map faults before it can log anything.  The stub calls
@@ -3893,8 +4264,22 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       const std::size_t tailRoom = sizeof(entryStub) - tailAt;
       wchar_t tailMode[16]{};
       const DWORD tailGot = GetEnvironmentVariableW(L"PRISMSHADE_ENTRY_TAIL", tailMode, 16);
-      const bool returnTail = tailGot > 0 && (tailMode[0] == L'r' || tailMode[0] == L'R');
+      // Default is the park.  Measured 19 Nov on the bench, one variable per
+      // cell, all with the blob's breadcrumb in the control page:
+      //   return tail  the delivery worker resumes the pool loop and a pool
+      //                worker dies ~5.9 s later executing stack garbage -
+      //                every return run, patch on or off, 0xC0000005;
+      //   exit tail    the worker's own teardown dies inside the client's
+      //                loader walk (read at -1);
+      //   park tail    the worker never resumes and the whole feed pipeline
+      //                runs end to end: relay, entry flip, clear detour, and
+      //                real depth records on the bridge (seq=320, format 41).
+      // The park costs the pool one worker.  'r' restores the return for
+      // bisecting, 'e' the exit.
+      const bool returnTail = tailGot > 0 && tailMode[0] == L'r';
       const bool exitTail = tailGot > 0 && (tailMode[0] == L'e' || tailMode[0] == L'E');
+      const bool waitTail = !returnTail && !exitTail;
+      (void)waitTail;
       DWORD64 waitAddress = 0;
       DWORD64 exitAddress = 0;
       if (!returnTail) {
@@ -3904,11 +4289,27 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          }
       }
       if (returnTail) {
-         entryStub[tailAt] = 0x31;      // xor eax, eax
-         entryStub[tailAt + 1] = 0xC0;
-         entryStub[tailAt + 2] = 0x5B;  // pop rbx
-         entryStub[tailAt + 3] = 0xC3;  // ret
-         for (std::size_t pad = tailAt + 4; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
+         // One pop, not two.  The preamble (stubImage[0]) saves the worker's rbx
+         // once and the blob itself pushes nothing - the "entry blob pushes it
+         // again" this tail used to assume was an older blob shape.  The second
+         // pop ate the return address into rbx and the ret jumped into stack
+         // garbage: the 17:12 live cell (dead 758 ms) and every 19 Nov
+         // return-tail cell (dead <1 s), execute at 0 in a pool worker.
+         // Breadcrumb first: a dword store through rbx (the control page) right
+         // before the ret, so the dump can say whether the delivery worker
+         // finished its own tail or never got there.
+         entryStub[tailAt] = 0xC7;      // mov dword [rbx+0x10], 0x77777777
+         entryStub[tailAt + 1] = 0x43;
+         entryStub[tailAt + 2] = 0x10;
+         entryStub[tailAt + 3] = 0x77;
+         entryStub[tailAt + 4] = 0x77;
+         entryStub[tailAt + 5] = 0x77;
+         entryStub[tailAt + 6] = 0x77;
+         entryStub[tailAt + 7] = 0x31;      // xor eax, eax
+         entryStub[tailAt + 8] = 0xC0;
+         entryStub[tailAt + 9] = 0x5B;  // pop rbx
+         entryStub[tailAt + 10] = 0xC3;  // ret
+         for (std::size_t pad = tailAt + 11; pad < sizeof(entryStub); ++pad) entryStub[pad] = 0x90;
          log("MANUALMAP tail-return room=%llu\n",
             static_cast<unsigned long long>(tailRoom));
       } else if (exitTail && exitAddress != 0 && tailRoom >= 14) {
@@ -4014,15 +4415,56 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
       auto *fakePage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+      // The entry stub publishes into the control page, not into the dispatch page,
+      // so the pool walk cannot tell a dispatched post from a queued one.  A
+      // 25-byte wrapper bumps the dispatch page's marker and then jumps to the
+      // stub, which is what makes the walk stop at the port that actually ran it.
+      std::uintptr_t markedEntry = reinterpret_cast<std::uintptr_t>(ownStub);
+      const auto build_entry_wrapper = [&](HANDLE target, std::uint8_t *stubBase,
+                                           std::uint8_t *dispatchPage,
+                                           std::uintptr_t *outEntry) {
+         if (stubBase == nullptr || dispatchPage == nullptr || outEntry == nullptr) return false;
+         const std::uint64_t markerAddress =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(dispatchPage)) + 0x48;
+         const std::uint64_t stubAddress =
+            static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(stubBase));
+         std::uint8_t wrapper[32]{};
+         std::size_t used = 0;
+         wrapper[used++] = 0x48; wrapper[used++] = 0xB8;              // mov rax, marker
+         std::memcpy(wrapper + used, &markerAddress, 8); used += 8;
+         wrapper[used++] = 0xF0; wrapper[used++] = 0xFF; wrapper[used++] = 0x00; // lock inc [rax]
+         wrapper[used++] = 0x48; wrapper[used++] = 0xB8;              // mov rax, stub
+         std::memcpy(wrapper + used, &stubAddress, 8); used += 8;
+         wrapper[used++] = 0xFF; wrapper[used++] = 0xE0;              // jmp rax
+         const std::uintptr_t wrapperAddress =
+            reinterpret_cast<std::uintptr_t>(stubBase) + 0x800;
+         if (!write_remote(target, reinterpret_cast<void *>(wrapperAddress), wrapper, used))
+            return false;
+         // The page is written once and then read-execute; a stub page that stays
+         // RWX is a plain scan answer.
+         protect_remote(target, stubBase, 0x1000, PAGE_EXECUTE_READ);
+         *outEntry = wrapperAddress;
+         return true;
+      };
       if (ownStub == nullptr || fakePage == nullptr) {
          log("MANUALMAP tpio-alloc-failed error=%lu\n", GetLastError());
       } else if (!write_remote(process, ownStub, stubImage, sizeof(stubImage))) {
          log("MANUALMAP stub-write-failed error=%lu\n", GetLastError());
+      } else if (!build_entry_wrapper(process, ownStub, fakePage, &markedEntry)) {
+         log("MANUALMAP wrapper-write-failed error=%lu\n", GetLastError());
       } else if (GetEnvironmentVariableW(L"PRISMSHADE_NO_ENTRY", nullptr, 0) > 0) {
          log("MANUALMAP entry-skipped map-only=1\n");
-      } else if (dispatch_via_thread_pool(process, targetPid, ownStub,
-                    reinterpret_cast<std::uint64_t>(fakePage))) {
+      } else if (dispatch_via_thread_pool(process, targetPid,
+                    reinterpret_cast<void *>(markedEntry),
+                    reinterpret_cast<std::uint64_t>(fakePage),
+                    // ApcContext zero, reference-exact (xspyinj posts 0).  The
+                    // wrapper and the blob both ignore the callback arguments,
+                    // so the payload pointer here bought nothing - and a
+                    // non-null context on a TP_DIRECT post is the one deviation
+                    // from the measured-good shape left standing.
+                    0)) {
          usedRemoteThread = true;
+         dispatchMarker = reinterpret_cast<std::uintptr_t>(fakePage) + 0x48;
          log("MANUALMAP tpio-dispatched stub=0x%llx\n",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(ownStub)));
       } else {
@@ -4090,6 +4532,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // word, so the entry is never abandoned between SetEvent and its own return.
    DWORD entryResult = ERROR_UNHANDLED_EXCEPTION;
    bool started = false;
+   bool released = false;
    bool finished = false;
    bool controlLost = false;
    unsigned lastStage = 0;
@@ -4106,6 +4549,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       }
       lastStage = static_cast<unsigned>(state.stage);
       if (payload != nullptr) {
+
          DWORD liveStage = 0;
          if (ReadProcessMemory(process,
                 reinterpret_cast<const std::uint8_t *>(payload)
@@ -4131,6 +4575,20 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          break;
       }
       const ULONGLONG now = GetTickCount64();
+      // Timed release: five seconds after the entry starts, the valve opens.
+      // Opt-in (PRISMSHADE_RELEASE_WORKER): with the park tail the release is
+      // the measured death - waking the worker sends it into the pool loop the
+      // return cells died in.  Kept for bisecting the hold on a live client.
+      wchar_t releaseWanted[8]{};
+      if (releaseEvent != nullptr && started && !released
+          && now - startedAt >= 5000
+          && GetEnvironmentVariableW(L"PRISMSHADE_RELEASE_WORKER",
+             releaseWanted, 8) > 0) {
+         released = true;
+         SetEvent(releaseEvent);
+         log("MANUALMAP release signaled after=%llums\n",
+            static_cast<unsigned long long>(now - startedAt));
+      }
       if (!started && now - waitBegan >= kStubStartMilliseconds) {
          log("MANUALMAP stub-never-ran after=%llums\n",
             static_cast<unsigned long long>(now - waitBegan));
@@ -4197,8 +4655,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
     if (argument.imageBase != 0 && blankHeaders) {
        void *headerPage = reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.imageBase));
        std::vector<std::uint8_t> blank(0x1000, 0);
-       const bool protectedPage =
+       // An image-mapped view refuses PAGE_READWRITE with 0xc000010a
+       // (STATUS_INVALID_PAGE_PROTECTION) - the shell keeps the section's own
+       // access.  PAGE_EXECUTE_READWRITE is accepted on the same page, which is
+       // what the erase needs; the page still ends up readable to a scanner.
+       bool protectedPage =
           protect_remote(process, headerPage, 0x1000, PAGE_READWRITE);
+       if (!protectedPage)
+          protectedPage = protect_remote(process, headerPage, 0x1000,
+             PAGE_EXECUTE_READWRITE);
        if (protectedPage)
           write_remote(process, headerPage, blank.data(), blank.size());
        // Logged after the write: the mapper does nothing else to the target
@@ -4216,24 +4681,338 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       std::uint64_t relayDone = 0;
    std::uint64_t relay2Done = 0;
    std::uint64_t clearDone = 0;
-      for (int tick = 0; tick < 300; ++tick) {
+      // A spin, not a sleep.  The stage word is the only evidence that survives
+      // a dead client, and the detours overwrite it several times inside one
+      // frame: at 10 ms the log shows whichever value the loop happened to land
+      // on, which is how a run that walked four stages reads as if it reached
+      // one.  Sleep(0) yields the rest of the timeslice, so the poll runs in the
+      // kilohertz and every write of the 32-bit word is caught with a
+      // microsecond stamp.
+      // Taken before the first frame under the detour: whatever the client frees
+      // between here and the fault exists only in this list.
+      const std::vector<ExecRegion> execSnapshot = snapshot_exec_regions(process);
+      log("MANUALMAP regions snapshot=%zu\n", execSnapshot.size());
+      LARGE_INTEGER watchFrequency{};
+      QueryPerformanceFrequency(&watchFrequency);
+      LARGE_INTEGER watchStart{};
+      QueryPerformanceCounter(&watchStart);
+      long long relayMicros = -1;
+      // The private-pool proof is logged live, on change: a post-mortem read
+      // fails with the process, which is how the marker would never reach the
+      // log of the one run that dies.
+      std::uint64_t poolWatched = 0;
+      // The blob's control words and tail breadcrumb, polled live: the dump is
+      // a mini and does not carry the control page, so the log is the only
+      // record of how far the delivery worker got.
+      std::uint32_t controlWatched[5] = {0, 0, 0, 0, 0};
+      std::uint32_t markerWatched = 0;
+      const long long budgetMicros = 30000000LL;   // the 3000 x 10 ms window
+      for (;;) {
+         LARGE_INTEGER now{};
+         QueryPerformanceCounter(&now);
+         const unsigned long long elapsed =
+            static_cast<unsigned long long>((now.QuadPart - watchStart.QuadPart)
+               * 1000000LL / watchFrequency.QuadPart);
          DWORD runtimeNow = 0;
          if (ReadProcessMemory(process,
                 reinterpret_cast<const std::uint8_t *>(payload) + offsetof(ManualMapArg, stage),
                 &runtimeNow, sizeof(runtimeNow), nullptr) && runtimeNow != watched) {
-            log("MANUALMAP watch t=%dms stage=%lu\n", tick * 10,
+            log("MANUALMAP watch t=%lluus stage=%lu\n", elapsed,
                static_cast<unsigned long>(runtimeNow));
             watched = runtimeNow;
          }
+         if (argument.bridgeBase != 0) {
+            std::uint64_t poolNow = 0;
+            if (read_remote(process, reinterpret_cast<const void *>(
+                   static_cast<std::uintptr_t>(argument.bridgeBase) + 0x908),
+                   &poolNow, sizeof(poolNow)) && poolNow != poolWatched) {
+               log("MANUALMAP pool t=%lluus marker=%llu (%s)\n", elapsed,
+                  static_cast<unsigned long long>(poolNow),
+                  poolNow == 0 ? "fallback" : poolNow == 1 ? "queued" : "ran");
+               poolWatched = poolNow;
+            }
+         }
+         // The dispatch-page marker: a second posted completion that eventually
+         // ran the blob a second time shows up here as a second bump.  The
+         // wrapper bumps it before the blob's first instruction, so a count
+         // above one with one `ran` is a queued completion executing late.
+         if (dispatchMarker != 0) {
+            std::uint32_t markerNow = 0;
+            if (read_remote(process, reinterpret_cast<const void *>(dispatchMarker),
+                   &markerNow, sizeof(markerNow)) && markerNow != markerWatched) {
+               log("MANUALMAP dispatch t=%lluus marker=%lu\n", elapsed,
+                  static_cast<unsigned long>(markerNow));
+               markerWatched = markerNow;
+            }
+         }
+         if (payload != nullptr && control != nullptr) {
+            std::uint32_t controlNow[5] = {};
+            if (read_remote(process, control, controlNow,
+                   static_cast<SIZE_T>(sizeof(controlNow))) && std::memcmp(controlNow, controlWatched,
+                   sizeof(controlNow)) != 0) {
+               log("MANUALMAP control t=%lluus started=%lu result=%lu done=%lu "
+                  "stage=%lu tail=0x%lx\n", elapsed,
+                  static_cast<unsigned long>(controlNow[0]),
+                  static_cast<unsigned long>(controlNow[1]),
+                  static_cast<unsigned long>(controlNow[2]),
+                  static_cast<unsigned long>(controlNow[3]),
+                  static_cast<unsigned long>(controlNow[4]));
+               std::memcpy(controlWatched, controlNow, sizeof(controlNow));
+            }
+         }
          if (WaitForSingleObject(process, 0) != WAIT_TIMEOUT) {
-            log("MANUALMAP watch client-gone t=%dms stage=%lu\n", tick * 10,
+            log("MANUALMAP watch client-gone t=%lluus stage=%lu\n", elapsed,
                static_cast<unsigned long>(watched));
             break;
          }
+         if (elapsed >= static_cast<unsigned long long>(budgetMicros)) {
+            // The window is closing with the client still up: this is the only
+            // moment a hung client can be sampled instead of killed blind.
+            log_thread_rips(process, L"at-budget");
+            break;
+         }
+         // The page the fatal rip lands in is read from the fault record, never
+         // from a literal: whatever address the next client faults on is the one
+         // whose state gets tracked from the moment the record names it.
+         {
+            static std::uint64_t lastRipPage = 0;
+            static DWORD lastState = 0xFFFFFFFF;
+            static DWORD lastProtect = 0xFFFFFFFF;
+            static DWORD lastType = 0xFFFFFFFF;
+            static std::uint64_t lastAlloc = 0;
+            std::uint64_t faultRecord[6]{};
+            std::uint64_t rip = 0;
+            if (argument.bridgeBase != 0
+                && read_remote(process,
+                      reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                         argument.bridgeBase) + 0x760),
+                      faultRecord, sizeof(faultRecord))
+                && faultRecord[5] != 0)
+               rip = faultRecord[1];
+            const std::uint64_t ripPage = rip & ~static_cast<std::uint64_t>(0xFFF);
+            if (ripPage != 0) {
+               MEMORY_BASIC_INFORMATION page{};
+               if (VirtualQueryEx(process,
+                      reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(ripPage)),
+                      &page, sizeof(page)) == sizeof(page)) {
+                  const DWORD state = page.State;
+                  const std::uint64_t alloc = static_cast<std::uint64_t>(
+                     reinterpret_cast<std::uintptr_t>(page.AllocationBase));
+                  if (ripPage != lastRipPage || state != lastState
+                      || page.Protect != lastProtect || page.Type != lastType
+                      || alloc != lastAlloc) {
+                     log("MANUALMAP arena-page t=%lluus rip=0x%llx page=0x%llx state=0x%lx protect=0x%lx type=0x%lx base=0x%llx size=0x%llx\n",
+                        elapsed, static_cast<unsigned long long>(rip),
+                        static_cast<unsigned long long>(ripPage),
+                        static_cast<unsigned long>(state),
+                        static_cast<unsigned long>(page.Protect),
+                        static_cast<unsigned long>(page.Type),
+                        static_cast<unsigned long long>(alloc),
+                        static_cast<unsigned long long>(page.RegionSize));
+                     lastRipPage = ripPage;
+                     lastState = state;
+                     lastProtect = page.Protect;
+                     lastType = page.Type;
+                     lastAlloc = alloc;
+                  }
+               }
+            }
+         }
+         // The stub's vectored handler records the fault this client cannot be
+         // debugged for: code, rip, information[0..1], thread id, count.  The
+         // process outlives the first one by a few hundred milliseconds, so the
+         // rip is resolved against the module list while it can still be read.
+         {
+            std::uint64_t record[6]{};
+            static std::uint64_t faultsSeen = 0;
+            if (argument.bridgeBase != 0
+                && read_remote(process,
+                      reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                         argument.bridgeBase) + 0x760),
+                      record, sizeof(record))
+                && record[5] != 0 && record[5] != faultsSeen && faultsSeen < 4) {
+               // Four faults is the whole story; a storm past that is a count, not
+               // a megabyte of vtable rows.  The 16:57 cell dumped 1335 of them and
+               // burned a core spinning while the client was already dying.
+               faultsSeen = record[5];
+               ModuleRange ranges[512]{};
+               const std::size_t moduleCount =
+                  module_ranges(GetProcessId(process), ranges, 512);
+               DWORD64 owned = 0;
+               const wchar_t *owner =
+                  module_of_any(process, ranges, moduleCount, record[1], &owned);
+               log("MANUALMAP fault n=%llu code=0x%llx rip=0x%llx module=%ls+0x%llx info0=0x%llx info1=0x%llx tid=%llu\n",
+                  static_cast<unsigned long long>(record[5]),
+                  static_cast<unsigned long long>(record[0]),
+                  static_cast<unsigned long long>(record[1]), owner,
+                  static_cast<unsigned long long>(owned),
+                  static_cast<unsigned long long>(record[2]),
+                  static_cast<unsigned long long>(record[3]),
+                  static_cast<unsigned long long>(record[4]));
+               // What the rip actually points at: an image page that lost execute,
+               // a private page that never had it, or a freed reservation.  The
+               // allocation base is what separates our own trampoline page from
+               // the client's memory, so it is read here and not inferred.
+               MEMORY_BASIC_INFORMATION faultPage{};
+               if (VirtualQueryEx(process,
+                      reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(record[1])),
+                      &faultPage, sizeof(faultPage)) == sizeof(faultPage)) {
+                  unsigned char head[16]{};
+                  read_remote(process,
+                     reinterpret_cast<const void *>(static_cast<std::uintptr_t>(record[1])),
+                     head, sizeof(head));
+                  char hex[3 * 16 + 1]{};
+                  for (std::size_t i = 0; i < sizeof(head); ++i)
+                     std::snprintf(hex + i * 3, 4, "%02x ", head[i]);
+                  log("MANUALMAP fault-page base=%p alloc=%p size=0x%llx state=0x%lx protect=0x%lx type=0x%lx bytes=%s\n",
+                     faultPage.BaseAddress, faultPage.AllocationBase,
+                     static_cast<unsigned long long>(faultPage.RegionSize),
+                     static_cast<unsigned long>(faultPage.State),
+                     static_cast<unsigned long>(faultPage.Protect),
+                     static_cast<unsigned long>(faultPage.Type), hex);
+               }
+               // Which executable region the rip used to live in.  A region that
+               // was committed and executable at map time and is gone now is the
+               // arena that held the code the pointer still names.
+               {
+                  const std::vector<ExecRegion> after = snapshot_exec_regions(process);
+                  std::size_t dropped = 0;
+                  for (const ExecRegion &before : execSnapshot) {
+                     bool still = false;
+                     for (const ExecRegion &alive : after) {
+                        if (alive.base == before.base && alive.size == before.size) {
+                           still = true;
+                           break;
+                        }
+                     }
+                     if (still) continue;
+                     ++dropped;
+                     log("MANUALMAP region-drop base=0x%llx size=0x%llx protect=0x%lx type=0x%lx rip-inside=%d\n",
+                        static_cast<unsigned long long>(before.base),
+                        static_cast<unsigned long long>(before.size),
+                        static_cast<unsigned long>(before.protect),
+                        static_cast<unsigned long>(before.type),
+                        (record[1] >= before.base
+                           && record[1] < before.base + before.size) ? 1 : 0);
+                  }
+                  log("MANUALMAP region-diff before=%zu after=%zu dropped=%zu\n",
+                     execSnapshot.size(), after.size(), dropped);
+               }
+               // The faulting thread's stack, named the same way: the caller of
+               // a wild indirect jump is usually still on it, one frame up.
+               HANDLE faultThread = OpenThread(THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION,
+                  FALSE, static_cast<DWORD>(record[4]));
+               if (faultThread != nullptr) {
+                  CONTEXT context{};
+                  context.ContextFlags = CONTEXT_CONTROL;
+                  if (GetThreadContext(faultThread, &context) != FALSE) {
+                     std::uint64_t frames[16]{};
+                     if (read_remote(process,
+                            reinterpret_cast<const void *>(
+                               static_cast<std::uintptr_t>(context.Rsp)),
+                            frames, sizeof(frames))) {
+                        for (std::size_t f = 0; f < 16 && frames[f] != 0; ++f) {
+                           DWORD64 frameOffset = 0;
+                           const wchar_t *frameOwner = module_of_any(process, ranges,
+                              moduleCount, frames[f], &frameOffset);
+                           log("MANUALMAP fault-stack %zu=0x%llx %ls+0x%llx\n", f,
+                              static_cast<unsigned long long>(frames[f]), frameOwner,
+                              static_cast<unsigned long long>(frameOffset));
+                        }
+                        // Which table handed the thread an address it could not
+                        // execute: the slot whose value equals the rip.  Scanning
+                        // the faulting thread's own words finds it without
+                        // guessing which object the frame was holding.
+                        for (std::size_t f = 0; f < 16 && frames[f] != 0; ++f) {
+                           std::uint64_t entries[128]{};
+                           if (!read_remote(process,
+                                  reinterpret_cast<const void *>(
+                                     static_cast<std::uintptr_t>(frames[f])),
+                                  entries, sizeof(entries)))
+                              continue;
+                           for (std::size_t slot = 0; slot < 128; ++slot) {
+                              if (entries[slot] != record[1]) continue;
+                              DWORD64 tableOffset = 0;
+                              const wchar_t *tableOwner = module_of_any(process, ranges,
+                                 moduleCount, frames[f], &tableOffset);
+                              log("MANUALMAP fault-vtable table=0x%llx %ls+0x%llx slot=0x%zx value=0x%llx\n",
+                                 static_cast<unsigned long long>(frames[f]), tableOwner,
+                                 static_cast<unsigned long long>(tableOffset), slot,
+                                 static_cast<unsigned long long>(entries[slot]));
+                              for (std::size_t k = 0; k < 128; k += 8) {
+                                 char row[512]{};
+                                 int used = std::snprintf(row, sizeof(row),
+                                    "MANUALMAP fault-vtable[0x%zx]", k);
+                                 for (std::size_t j = 0; j < 8 && used > 0
+                                        && static_cast<std::size_t>(used) < sizeof(row); ++j) {
+                                    DWORD64 entryOffset = 0;
+                                    const wchar_t *entryOwner = module_of_any(process, ranges,
+                                       moduleCount, entries[k + j], &entryOffset);
+                                    used += std::snprintf(row + used,
+                                       sizeof(row) - static_cast<std::size_t>(used),
+                                       " 0x%zx:%ls+0x%llx", k + j, entryOwner,
+                                       static_cast<unsigned long long>(entryOffset));
+                                 }
+                                 log("%s\n", row);
+                              }
+                           }
+                        }
+                        // No stack word held it as a table, so search the two
+                        // modules the failing frame lives in for the value
+                        // itself: if the target was read out of a table, that
+                        // table contains it, and the offset names the slot.
+                        // That question is answered - no slot held it - so the
+                        // sweep is off unless a run asks for it by name.
+                        const bool slotScan =
+                           GetEnvironmentVariableW(L"PRISMSHADE_FAULT_SLOT_SCAN",
+                              nullptr, 0) != 0;
+                        if (!slotScan)
+                           log("MANUALMAP fault-slot-scan disabled\n");
+                        for (std::size_t m = 0; slotScan && m < moduleCount; ++m) {
+                           if (!name_starts_with(ranges[m].name, L"d3d11")
+                               && !name_starts_with(ranges[m].name, L"dxgi"))
+                              continue;
+                           // Page at a time: an image with one uncommitted hole
+                           // would otherwise fail a whole-image read and pass off
+                           // as "not present" without saying so.
+                           std::size_t pagesRead = 0;
+                           std::size_t hits = 0;
+                           for (std::size_t page = 0; page < ranges[m].size; page += 0x1000) {
+                              std::uint8_t pageBytes[0x1000]{};
+                              if (!read_remote(process,
+                                     reinterpret_cast<const void *>(
+                                        static_cast<std::uintptr_t>(ranges[m].base + page)),
+                                     pageBytes, sizeof(pageBytes)))
+                                 continue;
+                              ++pagesRead;
+                              for (std::size_t at = 0; at + 8 <= sizeof(pageBytes); at += 8) {
+                                 std::uint64_t value = 0;
+                                 std::memcpy(&value, pageBytes + at, sizeof(value));
+                                 if (value != record[1]) continue;
+                                 ++hits;
+                                 log("MANUALMAP fault-slot %ls+0x%zx holds=0x%llx\n",
+                                    ranges[m].name, page + at,
+                                    static_cast<unsigned long long>(value));
+                              }
+                           }
+                           log("MANUALMAP fault-slot-scan %ls pages=%zu/%zu hits=%zu\n",
+                              ranges[m].name, pagesRead,
+                              static_cast<std::size_t>(ranges[m].size / 0x1000), hits);
+                        }
+                     }
+                  }
+                  CloseHandle(faultThread);
+               }
+            }
+         }
          // The OM route publishes its trampoline image rather than copying it;
          // completing that handoff is this host's job, on the same thread that
-         // is already sampling the stage word.
-         if (argument.bridgeBase != 0) {
+         // is already sampling the stage word.  Each pass opens three page
+         // protections, so it runs on a 2 ms clock of its own instead of once
+         // per spin.
+         if (argument.bridgeBase != 0
+             && (relayMicros < 0 || elapsed - static_cast<unsigned long long>(relayMicros) >= 2000)) {
+            relayMicros = static_cast<long long>(elapsed);
             complete_om_relay(process, argument.bridgeBase, argument.trampolineBase,
                &relayDone);
             // The mid-frame entry is published from inside the client only after
@@ -4245,7 +5024,20 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                &clearDone, BridgeClearOffset, BridgeClearStepsOffset,
                BridgeClearAckOffset);
          }
-         Sleep(10);
+         // One millisecond, not a yield: the stage word is overwritten several
+         // times a frame and this still catches every write, without turning the
+         // watch into a kilohertz spin that saturates a core for thirty seconds.
+         Sleep(1);
+      }
+      // Whatever the storm did beyond the four that were dumped, the count is the
+      // finding and it goes in one line.
+      if (argument.bridgeBase != 0) {
+         std::uint64_t record[6]{};
+         if (read_remote(process,
+                reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                   argument.bridgeBase) + 0x760),
+                record, sizeof(record)))
+            log("MANUALMAP fault-total n=%llu\n", static_cast<unsigned long long>(record[5]));
       }
    }
 
@@ -4258,6 +5050,61 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    log("MANUALMAP entry-result result=%lu stage=%lu peak=%lu\n",
       static_cast<unsigned long>(entryResult), static_cast<unsigned long>(finalStage),
       static_cast<unsigned long>(maxRuntimeStage));
+   // Private-pool proof: 0 = the pool never queued (borrowed worker ran the
+   // entry), 1 = queued on the private pool, 2 = the pool's worker entered
+   // init.  Lives outside the stage word, which run_init rewrites in
+   // microseconds (delivery-shapes 19 Nov, marker caveat).
+   if (argument.bridgeBase != 0) {
+      std::uint64_t poolMarker = 0;
+      if (read_remote(process, reinterpret_cast<const void *>(
+             static_cast<std::uintptr_t>(argument.bridgeBase) + 0x908),
+             &poolMarker, sizeof(poolMarker)))
+         log("MANUALMAP pool marker=%llu (0=fallback 1=queued 2=ran)\n",
+            static_cast<unsigned long long>(poolMarker));
+   }
+   // Identity and timing print before any counter read: both live in the bridge
+   // and survive the client, while the counter page read fails on a dead handle -
+   // which is exactly how `om33=0` was read off a corpse for six runs.
+   if (argument.bridgeBase != 0) {
+      {
+         std::uint64_t who[5]{};
+         if (read_remote(process, reinterpret_cast<const void *>(
+                static_cast<std::uintptr_t>(argument.bridgeBase) + 0x700),
+                who, sizeof(who))) {
+            BridgeRelayImage omRecord{};
+            const bool omRead = read_remote(process,
+               reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                  argument.bridgeBase) + BridgeRelayOffset),
+               &omRecord, sizeof(omRecord));
+            std::uint64_t firstOm = 0;
+            read_remote(process, reinterpret_cast<const void *>(
+               static_cast<std::uintptr_t>(argument.bridgeBase) + 0x730),
+               &firstOm, sizeof(firstOm));
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            const long long deltaMs = (firstOm != 0 && gLastFlipQpc != 0 && freq.QuadPart != 0)
+               ? static_cast<long long>((static_cast<long long>(firstOm) - gLastFlipQpc)
+                     * 1000 / freq.QuadPart)
+               : -1;
+            log("MANUALMAP first-om qpc=%llu flip-qpc=%lld delta-ms=%lld %s\n",
+               static_cast<unsigned long long>(firstOm),
+               static_cast<long long>(gLastFlipQpc), deltaMs,
+               firstOm == 0 ? "never-called"
+                            : (deltaMs >= 0 ? "after-flip" : "before-flip"));
+            log("MANUALMAP entry-identity context=0x%llx table=0x%llx slot33=0x%llx "
+                "slot8=0x%llx hook=0x%llx flipped=0x%llx match=%u\n",
+               static_cast<unsigned long long>(who[0]),
+               static_cast<unsigned long long>(who[1]),
+               static_cast<unsigned long long>(who[2]),
+               static_cast<unsigned long long>(who[3]),
+               static_cast<unsigned long long>(who[4]),
+               static_cast<unsigned long long>(omRead ? omRecord.entry : 0),
+               omRead && who[2] == omRecord.entry ? 1U : 0U);
+         } else {
+            log("MANUALMAP entry-identity unreadable\n");
+         }
+      }
+   }
    // The detours keep their own counts: a patch that is installed but never called
    // and a detour that is called without a depth view need different fixes.
    if (argument.bridgeBase != 0) {
@@ -4269,6 +5116,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       if (read_remote(process, reinterpret_cast<const void *>(
              static_cast<std::uintptr_t>(argument.bridgeBase) + 0x5A0),
              counters, sizeof(counters))) {
+         // (identity and timing were read above, before this guard)
          log("MANUALMAP detour-counts om33=%llu om34=%llu clear=%llu held=%llu samples=%llu ok=%llu shader=%llu no-held=%llu\n",
             static_cast<unsigned long long>(counters[0]),
             static_cast<unsigned long long>(counters[1]),
@@ -4338,7 +5186,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             wrote ? 1 : 0, wrote ? 0UL : GetLastError());
       }
    }
-   if (entryResult == ERROR_SUCCESS && start && cloneSkipped && !inlineOm
+   // Depth relink: the capture slot is what turns a live OM call into a depth
+   // sample, and every route that lives past its entry needs it - gating it on
+   // cloneSkipped meant the relay route never installed one.
+   if (entryResult == ERROR_SUCCESS && start && !inlineOm
        && (argument.bodyStage == 23 || argument.bodyStage == 24)) {
       if (!install_context_capture(process, targetPid, argument.bridgeBase))
          log("MANUALMAP capture not-installed\n");
@@ -4356,9 +5207,26 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          DWORD64 detour = 0;
          const auto bridgeAddress = reinterpret_cast<LPCVOID>(
             static_cast<std::uintptr_t>(argument.bridgeBase) + 0x300);
-         if (argument.bridgeBase != 0
-             && ReadProcessMemory(process, bridgeAddress, &detour, sizeof(detour), nullptr)
-             && detour != 0) {
+         if (argument.bridgeBase != 0)
+            ReadProcessMemory(process, bridgeAddress, &detour, sizeof(detour), nullptr);
+         // 0x300 is the Present thunk slot and the relay route never writes it: the
+         // detour lives in the relay record (sequence, trampoline, entry, detour at
+         // +24).  Reading only 0x300 is why a run whose probe printed a live detour
+         // one line earlier still logged `table-swap no-detour` and swapped nothing.
+         if (detour == 0 && argument.bridgeBase != 0) {
+            BridgeRelayImage relay{};
+            if (read_remote(process,
+                   reinterpret_cast<const void *>(static_cast<std::uintptr_t>(
+                      argument.bridgeBase) + BridgeRelayOffset),
+                   &relay, sizeof(relay))
+                && relay.sequence != 0 && (relay.sequence & 1) == 0 && relay.detour != 0) {
+               detour = relay.detour;
+               log("MANUALMAP detour-from-relay=0x%llx seq=%llu\n",
+                  static_cast<unsigned long long>(detour),
+                  static_cast<unsigned long long>(relay.sequence));
+            }
+         }
+         if (detour != 0) {
             void *table = nullptr;
             if (ReadProcessMemory(process,
                    reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(argument.swapchainObject)),
@@ -4570,6 +5438,14 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                      log("MANUALMAP slot-patch failed error=%lu\n", GetLastError());
                   }
                } else if (ReadProcessMemory(process, table, entries, sizeof(entries), nullptr)) {
+                  // A null slot is a live crash: the client's next Present reads
+                  // entry 8 and jumps to zero, and the whole session dies with
+                  // 0xC0000005.  The relay probe in this same run reported
+                  // bytes=0 steps=0 tramp=0 - the detour was never resolved - and
+                  // the swap went in anyway.  Refuse instead of publishing a hole.
+                  if (detour == 0) {
+                     log("MANUALMAP table-swap refused detour=0 (relay incomplete)\n");
+                  } else {
                   entries[8] = detour;
                   auto *copy = static_cast<DWORD64 *>(VirtualAllocEx(process, nullptr,
                      sizeof(entries), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
@@ -4588,6 +5464,7 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                         log("MANUALMAP table-swap flip-failed error=%lu\n", GetLastError());
                   } else {
                      log("MANUALMAP table-swap write-failed error=%lu\n", GetLastError());
+                  }
                   }
                } else {
                   log("MANUALMAP table-swap read-failed error=%lu\n", GetLastError());
@@ -4815,8 +5692,12 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    std::uintptr_t *outBase)
 {
    if (pid == 0) return false;
+   // PROCESS_DUP_HANDLE is what the pool dispatch needs: it duplicates one of the
+   // client's own completion-port handles, and without the right every duplicate is
+   // refused, which the dispatch used to report as "no port".
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
-      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
+      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE
+      | PROCESS_QUERY_INFORMATION));
    if (!process) { log("MANUALMAP loadlib open-failed pid=%lu err=%lu\n", pid, GetLastError()); return false; }
 
    const DWORD64 kernel32 = remote_module_base(pid, L"kernel32.dll");
@@ -4854,26 +5735,10 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    if (data == nullptr) { log("MANUALMAP loadlib data-alloc-failed\n"); return false; }
    if (!write_remote(process.get(), data, wide.c_str(), dataBytes)) return false;
 
-   unsigned char stub[32]{};
-   std::size_t at = 0;
-   stub[at++] = 0x48; stub[at++] = 0x83; stub[at++] = 0xEC; stub[at++] = 0x28;
-   stub[at++] = 0x48; stub[at++] = 0xB9;
-   const DWORD64 dataAddress = reinterpret_cast<DWORD64>(data);
-   std::memcpy(stub + at, &dataAddress, 8); at += 8;
-   stub[at++] = 0x48; stub[at++] = 0xB8;
-   std::memcpy(stub + at, &loadLibrary, 8); at += 8;
-   stub[at++] = 0xFF; stub[at++] = 0xD0;
-   stub[at++] = 0x48; stub[at++] = 0x83; stub[at++] = 0xC4; stub[at++] = 0x28;
-   stub[at++] = 0xC3;
-
    DWORD old = 0;
    if (!protect_remote(process.get(), reinterpret_cast<void *>(
          static_cast<std::uintptr_t>(cave)), 0x1000, PAGE_EXECUTE_READWRITE, &old)) {
       log("MANUALMAP loadlib cave-protect-failed\n"); return false;
-   }
-   if (!write_remote(process.get(), reinterpret_cast<void *>(
-         static_cast<std::uintptr_t>(cave)), stub, at)) {
-      log("MANUALMAP loadlib cave-write-failed\n"); return false;
    }
 
    // The client hooks NtCreateSection, and a hooked section create is what a module
@@ -4883,14 +5748,43 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    {
       DWORD64 fn = 0;
       if (remote_export_address(pid, L"ntdll.dll", "NtCreateSection", &fn) && fn != 0) {
-         unsigned char head[8]{};
+         // ntdll's export is a jump thunk on this build (`ff 25 rel32`, logged as
+         // ff 25 00 00 00 00 b0 bf).  Following only an E9 inline hook left the
+         // thunk itself as the target, so the check below never matched and no
+         // unhook was ever applied - the load then died in the hooked path.
          DWORD64 target = fn;
-         if (read_remote(process.get(), reinterpret_cast<const void *>(
-               static_cast<std::uintptr_t>(fn)), head, 5) && head[0] == 0xE9) {
-            std::int32_t rel = 0;
-            std::memcpy(&rel, head + 1, 4);
-            target = fn + 5 + static_cast<std::int64_t>(rel);
+         DWORD64 exportSlot = 0;
+         for (int hop = 0; hop < 4; ++hop) {
+            unsigned char head[8]{};
+            if (!read_remote(process.get(), reinterpret_cast<const void *>(
+                  static_cast<std::uintptr_t>(target)), head, 8)) {
+               log("MANUALMAP loadlib NtCreateSection hop-read-failed target=0x%llx\n",
+                  static_cast<unsigned long long>(target));
+               break;
+            }
+            if (head[0] == 0xE9) {
+               std::int32_t rel = 0;
+               std::memcpy(&rel, head + 1, 4);
+               target = target + 5 + static_cast<std::int64_t>(rel);
+               continue;
+            }
+            if (head[0] == 0xFF && head[1] == 0x25) {
+               std::int32_t rel = 0;
+               std::memcpy(&rel, head + 2, 4);
+               const DWORD64 slot = target + 6 + static_cast<std::int64_t>(rel);
+               if (hop == 0) exportSlot = slot;
+               DWORD64 dest = 0;
+               if (!read_remote(process.get(), reinterpret_cast<const void *>(
+                     static_cast<std::uintptr_t>(slot)), &dest, sizeof(dest))
+                  || dest == 0 || dest == target)
+                  break;
+               target = dest;
+               continue;
+            }
+            break;
          }
+         log("MANUALMAP loadlib NtCreateSection target=0x%llx\n",
+            static_cast<unsigned long long>(target));
          unsigned char body[8]{};
          if (read_remote(process.get(), reinterpret_cast<const void *>(
                static_cast<std::uintptr_t>(target)), body, 8)) {
@@ -4912,20 +5806,279 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
                   body[0], body[1], body[2], body[3], body[4], body[5], body[6], body[7]);
             }
          }
+
+         // The code page is not where this build hooks the call: the export is a
+         // `ff 25` thunk whose 8-byte slot points at a normal prologue, so the slot
+         // was redirected and the syscall stub underneath is untouched.  Rewriting
+         // code here would have been writing the client's handler, so the slot is
+         // what gets put back - found by scanning the target's ntdll for the stub
+         // whose `mov eax, imm32` carries the same syscall number ours does.
+         std::uint32_t localSsn = 0;
+         bool haveSsn = false;
+         const auto *localFn = reinterpret_cast<const std::uint8_t *>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtCreateSection"));
+         if (localFn != nullptr) {
+            if (localFn[0] == 0xFF && localFn[1] == 0x25) {
+               std::int32_t rel = 0;
+               std::memcpy(&rel, localFn + 2, 4);
+               const std::uint8_t *dest = nullptr;
+               std::memcpy(&dest, localFn + 6 + rel, sizeof(dest));
+               if (dest != nullptr) localFn = dest;
+            }
+            if (localFn[0] == 0x4C && localFn[1] == 0x8B && localFn[2] == 0xD1
+               && localFn[3] == 0xB8) {
+               std::memcpy(&localSsn, localFn + 4, 4);
+               haveSsn = true;
+            }
+         }
+
+         const DWORD64 localStub = haveSsn
+            ? static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(localFn)) : 0;
+         DWORD64 realStub = 0;
+         const DWORD64 ntdllBase = remote_module_base(pid, L"ntdll.dll");
+         const DWORD64 ntdllSize = ntdllBase != 0
+            ? remote_image_size(process.get(), ntdllBase, 0x400000) : 0;
+         // The client runs the same OS build, so its ntdll carries the same syscall
+         // stub at the same RVA; the translation is checked before it is trusted and
+         // the scan below is the fallback if the client's copy was relocated or a
+         // different file.
+         if (localStub != 0 && ntdllBase != 0) {
+            const DWORD64 localBase =
+               static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"ntdll.dll")));
+            if (localBase != 0) {
+               const DWORD64 candidate = ntdllBase + (localStub - localBase);
+               unsigned char probe[11]{};
+               if (read_remote(process.get(), reinterpret_cast<const void *>(
+                     static_cast<std::uintptr_t>(candidate)), probe, sizeof(probe))
+                  && probe[0] == 0x4C && probe[1] == 0x8B && probe[2] == 0xD1
+                  && probe[3] == 0xB8 && probe[8] == 0x0F && probe[9] == 0x05
+                  && probe[10] == 0xC3)
+                  realStub = candidate;
+            }
+         }
+         if (haveSsn && realStub == 0 && ntdllSize != 0) {
+            std::vector<std::uint8_t> chunk(0x10000);
+            for (DWORD64 at = 0; at + 0x1000 < ntdllSize && realStub == 0; at += 0x10000) {
+               SIZE_T got = 0;
+               if (!ReadProcessMemory(process.get(),
+                      reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(ntdllBase + at)),
+                      chunk.data(), chunk.size(), &got)
+                  || got < 12)
+                  continue;
+               for (SIZE_T i = 0; i + 11 < got; ++i) {
+                  if (chunk[i] != 0x4C || chunk[i + 1] != 0x8B || chunk[i + 2] != 0xD1
+                     || chunk[i + 3] != 0xB8)
+                     continue;
+                  if (std::memcmp(chunk.data() + i + 4, &localSsn, 4) != 0) continue;
+                  if (chunk[i + 8] != 0x0F || chunk[i + 9] != 0x05 || chunk[i + 10] != 0xC3)
+                     continue;
+                  realStub = ntdllBase + at + i;
+                  break;
+               }
+            }
+         }
+
+         // The slot comes from the first hop of the walk above, which is the read
+         // that is known to have succeeded; re-reading the export here was the
+         // thing that reported a zero slot on the 16:33 cell.
+         const DWORD64 slot = exportSlot;
+         DWORD64 slotTarget = 0;
+         if (slot != 0)
+            read_remote(process.get(), reinterpret_cast<const void *>(
+               static_cast<std::uintptr_t>(slot)), &slotTarget, sizeof(slotTarget));
+         if (slot != 0 && realStub != 0 && slotTarget != realStub) {
+            DWORD oldSlot = 0;
+            if (protect_remote(process.get(), reinterpret_cast<void *>(
+                  static_cast<std::uintptr_t>(slot)), sizeof(realStub), PAGE_READWRITE,
+                  &oldSlot)) {
+               const bool put = write_remote(process.get(), reinterpret_cast<void *>(
+                  static_cast<std::uintptr_t>(slot)), &realStub, sizeof(realStub));
+               DWORD ignored = 0;
+               protect_remote(process.get(), reinterpret_cast<void *>(
+                  static_cast<std::uintptr_t>(slot)), sizeof(realStub), oldSlot, &ignored);
+               log("MANUALMAP loadlib NtCreateSection thunk slot=0x%llx old=0x%llx new=0x%llx put=%u\n",
+                  static_cast<unsigned long long>(slot),
+                  static_cast<unsigned long long>(slotTarget),
+                  static_cast<unsigned long long>(realStub), put ? 1U : 0U);
+            } else {
+               log("MANUALMAP loadlib NtCreateSection thunk-protect-failed error=%lu\n",
+                  GetLastError());
+            }
+         } else {
+            log("MANUALMAP loadlib NtCreateSection thunk slot=0x%llx old=0x%llx new=0x%llx ssn=0x%x have-ssn=%u fn=0x%llx\n",
+               static_cast<unsigned long long>(slot),
+               static_cast<unsigned long long>(slotTarget),
+               static_cast<unsigned long long>(realStub),
+               static_cast<unsigned>(localSsn), haveSsn ? 1U : 0U,
+               static_cast<unsigned long long>(fn));
+         }
       }
    }
 
-   Handle thread(CreateRemoteThread(process.get(), nullptr, 0,
-      reinterpret_cast<LPTHREAD_START_ROUTINE>(static_cast<std::uintptr_t>(cave)),
-      nullptr, 0, nullptr));
-   if (!thread) { log("MANUALMAP loadlib thread-failed err=%lu\n", GetLastError()); return false; }
-   WaitForSingleObject(thread.get(), 15000);
-   DWORD result = 0;
-   GetExitCodeThread(thread.get(), &result);
-   if (outBase != nullptr) *outBase = result;
-   log("MANUALMAP loadlib cave=0x%llx module=0x%llx\n",
-      static_cast<unsigned long long>(cave), static_cast<unsigned long long>(result));
-   return result != 0;
+   // A thread we create in this client is accepted and never runs (two shapes,
+   // one status: 0xC000071C).  The pool its own process owns does run code, so
+   // the load is posted there.  The worker hands the callback the TP_DIRECT itself,
+   // not our argument, so LoadLibraryW cannot be the callback: a small cave stub
+   // loads the path into RCX itself, bumps a counter so the injector can tell a
+   // dispatched completion from a queued one, and jumps to the export.
+   const DWORD64 markerAddress = cave + 0x48;
+   const DWORD64 resultAddress = cave + 0x50;
+   const DWORD64 errorAddress = cave + 0x58;
+   const DWORD64 trampoline = cave + 0x60;
+   const DWORD64 pathPage = static_cast<DWORD64>(reinterpret_cast<std::uintptr_t>(data));
+   DWORD64 getLastError = 0;
+   if (!remote_export_address(pid, L"kernel32.dll", "GetLastError", &getLastError)
+      || getLastError == 0) {
+      log("MANUALMAP loadlib no-GetLastError\n");
+      return false;
+   }
+   std::uint8_t bridge[0x80]{};
+   std::size_t used = 0;
+   const auto emit_mov = [&bridge, &used](std::uint8_t opcode, DWORD64 value) {
+      bridge[used++] = 0x48; bridge[used++] = opcode;
+      std::memcpy(bridge + used, &value, sizeof(value)); used += sizeof(value);
+   };
+   emit_mov(0xB8, markerAddress);                                     // mov rax, marker
+   bridge[used++] = 0xF0; bridge[used++] = 0xFF; bridge[used++] = 0x00; // lock inc dword [rax]
+   emit_mov(0xB9, pathPage);                                          // mov rcx, path
+   emit_mov(0xB8, loadLibrary);                                       // mov rax, LoadLibraryW
+   bridge[used++] = 0x48; bridge[used++] = 0x83; bridge[used++] = 0xEC; bridge[used++] = 0x08;
+   bridge[used++] = 0xFF; bridge[used++] = 0xD0;                       // call rax
+   bridge[used++] = 0x48; bridge[used++] = 0x83; bridge[used++] = 0xC4; bridge[used++] = 0x08;
+   emit_mov(0xBA, resultAddress);                                     // mov rdx, result
+   bridge[used++] = 0x48; bridge[used++] = 0x89; bridge[used++] = 0x02; // mov [rdx], rax
+   emit_mov(0xB8, getLastError);                                      // mov rax, GetLastError
+   bridge[used++] = 0x48; bridge[used++] = 0x83; bridge[used++] = 0xEC; bridge[used++] = 0x08;
+   bridge[used++] = 0xFF; bridge[used++] = 0xD0;
+   bridge[used++] = 0x48; bridge[used++] = 0x83; bridge[used++] = 0xC4; bridge[used++] = 0x08;
+   emit_mov(0xBA, errorAddress);                                      // mov rdx, error
+   bridge[used++] = 0x89; bridge[used++] = 0x02;                       // mov [rdx], eax
+   bridge[used++] = 0xC3;                                             // ret back to the pool
+   std::uint32_t zero32 = 0;
+   if (!write_remote(process.get(), reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(markerAddress)), &zero32, sizeof(zero32))
+      || !write_remote(process.get(), reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(resultAddress)), &zero32, sizeof(zero32))
+      || !write_remote(process.get(), reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(errorAddress)), &zero32, sizeof(zero32))
+      || !write_remote(process.get(), reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(trampoline)), bridge, used)) {
+      log("MANUALMAP loadlib bridge-write-failed error=%lu\n", GetLastError());
+      return false;
+   }
+   const bool posted = dispatch_via_thread_pool(process.get(), pid,
+      reinterpret_cast<void *>(static_cast<std::uintptr_t>(trampoline)), cave,
+      static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(data)));
+   log("MANUALMAP loadlib pool-posted=%u stage=%s\n", posted ? 1U : 0U, dispatch_stage());
+   if (!posted) { log("MANUALMAP loadlib pool-failed\n"); return false; }
+   // The pool owns the return value, so the module list is the evidence: wait for
+   // the name to appear rather than trusting a status.
+   std::uintptr_t loaded = 0;
+   for (int attempt = 0; attempt < 40 && loaded == 0; ++attempt) {
+      Sleep(100);
+      loaded = static_cast<std::uintptr_t>(remote_module_base(pid, L"PrismShadeDepthStub.dll"));
+   }
+   std::uint64_t loadResult = 0;
+   std::uint32_t loadError = 0;
+   read_remote(process.get(), reinterpret_cast<const void *>(
+      static_cast<std::uintptr_t>(resultAddress)), &loadResult, sizeof(loadResult));
+   read_remote(process.get(), reinterpret_cast<const void *>(
+      static_cast<std::uintptr_t>(errorAddress)), &loadError, sizeof(loadError));
+   log("MANUALMAP loadlib cave=0x%llx result=0x%llx error=%lu module=0x%llx\n",
+      static_cast<unsigned long long>(cave), static_cast<unsigned long long>(loadResult),
+      static_cast<unsigned long>(loadError), static_cast<unsigned long long>(loaded));
+   if (outBase != nullptr) *outBase = loaded;
+
+   // ── bring-up ───────────────────────────────────────────────────────────────
+   // A loaded module whose DllMain does nothing publishes no depth: the loader
+   // route used to leave exactly that in the client.  The stub's entry is the
+   // same one the mapper calls, so the argument page and the bridge page are
+   // built here and the entry is started at the export.  The bridge address goes
+   // into a file, because the host is a different process and cannot see this
+   // map's address space.
+   if (loaded != 0) manual_map_bringup_stub(pid);
+   return loaded != 0;
+}
+
+// The stub's own entry, called after any delivery that leaves a real module in the
+// client.  Shared by the cave loader and the loader route so both bring the depth
+// publisher up the same way, and both leave the bridge address where the host can
+// find it.
+bool manual_map_bringup_stub(DWORD pid)
+{
+   wchar_t bringText[8]{};
+   const DWORD bringGot = GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8);
+   if (bringGot == 0 || bringText[0] != L'1') return false;
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
+      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
+   if (!process) { log("MANUALMAP bringup open-failed pid=%lu\n", pid); return false; }
+   {
+         std::uint64_t swapchain = 0;
+         const bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+         auto *bridge = static_cast<std::uint8_t *>(VirtualAllocEx(process.get(), nullptr,
+            kBridgeBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+         auto *argPage = static_cast<ManualMapArg *>(VirtualAllocEx(process.get(), nullptr,
+            sizeof(ManualMapArg), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+         if (bridge != nullptr && argPage != nullptr && haveChain) {
+            const std::uint64_t bridgeKey = (GetTickCount64()
+               ^ (static_cast<std::uint64_t>(pid) << 32)
+               ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
+            write_remote(process.get(), bridge + BridgeKeyOffset, &bridgeKey, sizeof(bridgeKey));
+            ManualMapArg argument{};
+            argument.structSize = sizeof(ManualMapArg);
+            argument.bridgeBase = reinterpret_cast<DWORD64>(bridge);
+            argument.bridgeSize = kBridgeBytes;
+            argument.swapchainObject = swapchain;
+            argument.patchSwapchain = 1;
+            argument.sampleOnPresent = 1;
+            argument.bodyStage = 24;
+            argument.bringUp = 1;
+            if (write_remote(process.get(), argPage, &argument, sizeof(argument))) {
+               DWORD64 entry = 0;
+               if (remote_export_address(pid, L"PrismShadeDepthStub.dll",
+                     "DxCacheStartThread", &entry) && entry != 0) {
+                  Handle bringThread(CreateRemoteThread(process.get(), nullptr, 0,
+                     reinterpret_cast<LPTHREAD_START_ROUTINE>(
+                        static_cast<std::uintptr_t>(entry)),
+                     argPage, 0, nullptr));
+                  if (bringThread) WaitForSingleObject(bringThread.get(), 8000);
+                  log("MANUALMAP loadlib bring-up entry=0x%llx chain=0x%llx bridge=0x%llx\n",
+                     static_cast<unsigned long long>(entry),
+                     static_cast<unsigned long long>(swapchain),
+                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)));
+               } else {
+                  log("MANUALMAP loadlib bring-up no-export\n");
+               }
+            } else {
+               log("MANUALMAP loadlib bring-up arg-write-failed\n");
+            }
+            // The host resolves the bridge through this file: the mapper's own
+            // table only exists in the process that did the map.
+            wchar_t folder[MAX_PATH]{};
+            if (GetTempPathW(MAX_PATH, folder) != 0) {
+               wchar_t file[MAX_PATH]{};
+               _snwprintf_s(file, MAX_PATH, _TRUNCATE,
+                  L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(pid));
+               HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+               if (out != INVALID_HANDLE_VALUE) {
+                  char text[48]{};
+                  const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
+                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
+                     static_cast<unsigned long>(kBridgeBytes));
+                  DWORD wrote = 0;
+                  if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+                  CloseHandle(out);
+               }
+            }
+         } else {
+            log("MANUALMAP loadlib bring-up refused chain=%u bridge=%p arg=%p\n",
+               haveChain ? 1U : 0U, reinterpret_cast<void *>(bridge),
+               reinterpret_cast<void *>(argPage));
+            return false;
+         }
+         return true;
+   }
 }
 namespace {
 using NtCreateSectionFn = LONG(NTAPI *)(HANDLE *, unsigned long, void *, long long *,
@@ -5027,9 +6180,34 @@ bool manual_map_bridge_address(DWORD pid, std::uintptr_t *address, DWORD *size)
 {
    if (address == nullptr || size == nullptr) return false;
    const auto found = bridgePages.find(pid);
-   if (found == bridgePages.end()) return false;
-   *address = found->second.base;
-   *size = found->second.size;
+   if (found != bridgePages.end()) {
+      *address = found->second.base;
+      *size = found->second.size;
+      return true;
+   }
+   // A bridge can also come from a delivery that this process did not perform -
+   // the loader route commits its own page and leaves the address in a file
+   // beside the other handoff records.
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   wchar_t file[MAX_PATH]{};
+   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+      static_cast<unsigned long>(pid));
+   HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (in == INVALID_HANDLE_VALUE) return false;
+   char text[64]{};
+   DWORD got = 0;
+   const BOOL read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(in);
+   if (!read || got == 0) return false;
+   char *end = nullptr;
+   const unsigned long long base = std::strtoull(text, &end, 16);
+   if (end == nullptr || *end == 0) return false;
+   const unsigned long bytes = std::strtoul(end, nullptr, 16);
+   if (base == 0 || bytes == 0) return false;
+   *address = static_cast<std::uintptr_t>(base);
+   *size = static_cast<DWORD>(bytes);
    return true;
 }
 

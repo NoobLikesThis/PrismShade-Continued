@@ -76,6 +76,60 @@ static LONG CALLBACK violation_watch(EXCEPTION_POINTERS *info)
       std::printf("TARGET av rip=%p rsp=%p rbp=%p rbx=%p\n",
          reinterpret_cast<void *>(context->Rip), reinterpret_cast<void *>(context->Rsp),
          reinterpret_cast<void *>(context->Rbp), reinterpret_cast<void *>(context->Rbx));
+      // The stack scan is the caller chain the debugger cannot walk: values in
+      // code ranges name the frames that were live when the pointer went bad.
+      // Kept first-chance, in-process, where the memory is still readable.
+      const std::uint64_t *stack =
+         reinterpret_cast<const std::uint64_t *>(context->Rsp);
+      __try {
+         for (int word = 0; word < 32; ++word) {
+            std::printf("TARGET av q[%d]=%016llx\n", word,
+               static_cast<unsigned long long>(stack[word]));
+         }
+         // The control page through rbx: the blob's started/result/done/stage
+         // words and the tail breadcrumb, read at the moment of the fault.  A
+         // second blob run in flight shows up as done=0 stage=3/4; a finished
+         // one is done=1 stage=5 tail=0x77777777.
+         const volatile DWORD *words =
+            reinterpret_cast<const volatile DWORD *>(context->Rbx);
+         DWORD snap[6] = {};
+         for (int word = 0; word < 6; ++word) snap[word] = words[word];
+         std::printf("TARGET av rbxpage started=%lu result=%lu done=%lu "
+            "stage=%lu w4=%lu w5=%lu\n", snap[0], snap[1], snap[2], snap[3],
+            snap[4], snap[5]);
+         NT_TIB *tib = reinterpret_cast<NT_TIB *>(__readgsqword(0x30));
+         std::printf("TARGET av stack-base=%p limit=%p tid=%lu\n",
+            tib != nullptr ? tib->StackBase : nullptr,
+            tib != nullptr ? tib->StackLimit : nullptr,
+            static_cast<unsigned long>(GetCurrentThreadId()));
+         // Where the qword that was executed lives on this thread's stack, and
+         // what thread this is: the start address names the loop that handed
+         // out the corrupted pointer.
+         const std::uint64_t base =
+            reinterpret_cast<std::uint64_t>(tib != nullptr ? tib->StackBase : nullptr);
+         const std::uint64_t limit =
+            reinterpret_cast<std::uint64_t>(tib != nullptr ? tib->StackLimit : nullptr);
+         for (std::uint64_t at = limit; at + 8 <= base; at += 8) {
+            const std::uint64_t value = *reinterpret_cast<const std::uint64_t *>(at);
+            if (value == reinterpret_cast<std::uint64_t>(record->ExceptionAddress)) {
+               std::printf("TARGET av bad-qword at rsp+%llu\n",
+                  static_cast<unsigned long long>(context->Rsp - at));
+            }
+         }
+         using StartFn = std::int32_t (NTAPI *)(HANDLE, std::uint32_t, void *, std::size_t, void *);
+         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+         const auto start = reinterpret_cast<StartFn>(
+            ntdll != nullptr ? GetProcAddress(ntdll, "NtQueryInformationThread") : nullptr);
+         std::size_t startAddress = 0;
+         if (start != nullptr
+             && start(GetCurrentThread(), 9 /* ThreadQuerySetWin32StartAddress */,
+                &startAddress, sizeof(startAddress), nullptr) >= 0) {
+            std::printf("TARGET av thread-start=%p\n",
+               reinterpret_cast<const void *>(startAddress));
+         }
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         std::printf("TARGET av stack-unreadable\n");
+      }
    }
    write_dump(info);
    return EXCEPTION_CONTINUE_SEARCH;

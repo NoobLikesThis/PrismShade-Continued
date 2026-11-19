@@ -24,9 +24,18 @@
 
 namespace prismshade::windows {
 
+void probe_worker_factories(DWORD pid);
+bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
+   std::uint64_t remotePage, std::uint64_t argument);
+
 static char g_stageText[96] = "start";
 static void set_stage2(const char *tag, long a, long b)
 {
+   // The direct TP_DIRECT attempt runs first and its failure tag is the useful one;
+   // the factory pairing below would otherwise overwrite it with its own.
+   if (g_stageText[0] == 't' && g_stageText[1] == 'p' && g_stageText[2] == '-'
+      && !(tag[0] == 't' && tag[1] == 'p' && tag[2] == '-'))
+      return;
    unsigned used = 0;
    for (const char *q = tag; *q && used < sizeof(g_stageText) - 1; ++q) g_stageText[used++] = *q;
    for (int i = 0; i < 2; ++i) {
@@ -46,7 +55,10 @@ static void set_stage2(const char *tag, long a, long b)
 }
 const char *dispatch_stage() { return g_stageText; }
 
+
+
 namespace {
+
 
 constexpr ULONG kProcessHandleInformation = 51;
 constexpr NTSTATUS kInfoLengthMismatch = static_cast<NTSTATUS>(0xC0000004L);
@@ -294,6 +306,14 @@ HANDLE duplicate_port(HANDLE process, HANDLE port)
 bool dispatch_via_thread_pool(HANDLE process, DWORD pid, void *stub,
    std::uint64_t remotePage, std::uint64_t argument)
 {
+   // Direct TP_DIRECT route first: it needs only a completion-port handle and a
+   // writable page, no worker-factory query at all.  The factory basic-information
+   // call refuses every buffer extent on this build (status 0xC0000004 at 8 bytes
+   // through 2 KiB), so the pool pointer it would hand over is not reachable and
+   // the pairing below cannot succeed.  This route sidesteps it: a TP_DIRECT whose
+   // Callback is the stub, posted with NtSetIoCompletion on the port itself.
+   if (dispatch_via_direct_tp(process, pid, stub, remotePage, argument)) return true;
+
    const auto setIo = nt_api<NtSetIoCompletionFn>("NtSetIoCompletion");
    const auto queryFactory =
       nt_api<NtQueryInformationWorkerFactoryFn>("NtQueryInformationWorkerFactory");
@@ -356,14 +376,35 @@ bool dispatch_via_thread_pool(HANDLE process, DWORD pid, void *stub,
       const auto candidatePool = reinterpret_cast<std::uint64_t>(info.StartParameter);
       if (!candidatePool || (candidatePool & 7)) continue;
 
+      // TP_POOL's completion port is not at one fixed offset on every build: the
+      // 22:56 run found 31 ports and 5 factories and paired none of them because
+      // +0x40 was empty on this one.  The pool is small, so it is read whole and
+      // the offset that actually holds a port handle is measured instead of
+      // assumed - and reported, so the next build can start from the number.
+      std::uint8_t poolHead[0x200]{};
+      if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(candidatePool),
+             poolHead, sizeof(poolHead), nullptr))
+         continue;
       std::uint64_t candidatePort = 0;
-      if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(candidatePool + 0x40),
-             &candidatePort, sizeof(candidatePort), nullptr))
+      std::size_t portOffset = 0;
+      for (std::size_t at = 0; at + sizeof(std::uint64_t) <= sizeof(poolHead); at += 8) {
+         std::uint64_t value = 0;
+         std::memcpy(&value, poolHead + at, sizeof(value));
+         if (value == 0) continue;
+         if (std::find(ports.begin(), ports.end(), static_cast<ULONG_PTR>(value))
+            == ports.end())
+            continue;
+         candidatePort = value;
+         portOffset = at;
+         break;
+      }
+      if (!candidatePort) {
+         set_stage2("no-pool-port pool=", static_cast<long>(candidatePool),
+            static_cast<long>(ports.size()));
          continue;
-      if (!candidatePort) continue;
-      if (std::find(ports.begin(), ports.end(), static_cast<ULONG_PTR>(candidatePort))
-         == ports.end())
-         continue;
+      }
+      set_stage2("pool-port-offset", static_cast<long>(portOffset),
+         static_cast<long>(candidatePool));
 
       pool = candidatePool;
       portValue = reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(candidatePort));
@@ -415,6 +456,267 @@ bool dispatch_via_thread_pool(HANDLE process, DWORD pid, void *stub,
    set_stage2(posted >= 0 ? "posted" : "post-failed", static_cast<long>(posted), 0);
    CloseHandle(port);
    return posted >= 0;
+}
+
+// Raw dump of NtQueryInformationWorkerFactory for every factory handle the target
+// owns.  The info class and the buffer shape are the two things that differ
+// between builds, and both are cheaper to read than to guess: class 0..9 is tried
+// on a 0x100 buffer and every qword of every accepting class is printed, so the
+// one that points at a printable page names itself.
+void probe_worker_factories(DWORD pid)
+{
+   HANDLE process = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION
+      | PROCESS_VM_READ, FALSE, pid);
+   if (process == nullptr) { std::printf("POOL open-failed pid=%lu", pid); std::puts(""); return; }
+   std::vector<std::uint8_t> handleBuffer;
+   if (!query_handles(process, handleBuffer)) { std::puts("POOL no-handles"); return; }
+   const auto *snapshot = reinterpret_cast<const HandleSnapshot *>(handleBuffer.data());
+   const std::size_t count = entry_count(handleBuffer);
+   HANDLE probe = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+   const int ioTypeIndex = probe != nullptr ? local_type_index(probe) : -1;
+   if (probe != nullptr) CloseHandle(probe);
+   int factoryType = -1;
+   const Template tpl = build_template(factoryType);
+   (void)tpl;
+   std::printf("POOL io-type=%d factory-type=%d handles=%zu\n", ioTypeIndex, factoryType, count);
+   std::vector<ULONG_PTR> ports;
+   for (std::size_t i = 0; i < count; ++i)
+      if (static_cast<int>(snapshot->Entries[i].ObjectTypeIndex) == ioTypeIndex)
+         ports.push_back(snapshot->Entries[i].HandleValue);
+   std::printf("POOL ports=%zu\n", ports.size());
+   const auto queryFactory =
+      nt_api<NtQueryInformationWorkerFactoryFn>("NtQueryInformationWorkerFactory");
+   if (!queryFactory) { std::puts("POOL no-api"); return; }
+   for (std::size_t i = 0; i < count; ++i) {
+      if (static_cast<int>(snapshot->Entries[i].ObjectTypeIndex) != factoryType) continue;
+      // WORKER_FACTORY_QUERY_INFORMATION (0x0008) is the right the query needs;
+      // DUPLICATE_SAME_ACCESS copies whatever the target's handle happens to
+      // carry, which on this client is not enough and every class comes back
+      // refused with nothing printed.
+      HANDLE factory = nullptr;
+      DWORD dupError = 0;
+      if (!DuplicateHandle(process,
+             reinterpret_cast<HANDLE>(snapshot->Entries[i].HandleValue), GetCurrentProcess(),
+             &factory, 0x0008, FALSE, 0)) {
+         dupError = GetLastError();
+         if (!DuplicateHandle(process,
+                reinterpret_cast<HANDLE>(snapshot->Entries[i].HandleValue), GetCurrentProcess(),
+                &factory, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            std::printf("POOL dup-failed handle=0x%llx err=%lu",
+               static_cast<unsigned long long>(snapshot->Entries[i].HandleValue),
+               static_cast<unsigned long>(dupError));
+            std::puts("");
+            continue;
+         }
+      }
+      std::printf("POOL factory handle=0x%llx\n",
+         static_cast<unsigned long long>(snapshot->Entries[i].HandleValue));
+      // Class 7 is the one this build answers (length mismatch at 0x100), so the
+      // buffer size is walked to the exact struct size it wants before anything
+      // is printed - a mismatch says nothing about the fields.
+      for (ULONG cls = 0; cls <= 9; ++cls) {
+         // A zero-length call faults (it writes the length regardless), so the size
+         // is walked from the small native struct upward instead.  Every refusal so
+         // far has been LENGTH_MISMATCH, which means the class is right and only the
+         // extent is unknown.
+         static const ULONG sizes[] = {0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38,
+            0x40, 0x48, 0x50, 0x58, 0x60, 0x68, 0x70, 0x80, 0x90, 0xA0, 0xC0,
+            0xE0, 0x100, 0x140, 0x180, 0x200, 0x280, 0x300, 0x400, 0x800};
+         std::uint8_t buffer[0x800]{};
+         ULONG returned = 0;
+         NTSTATUS status = static_cast<NTSTATUS>(0xC0000003L);
+         ULONG usedSize = 0;
+         for (ULONG size : sizes) {
+            std::memset(buffer, 0, sizeof(buffer));
+            returned = 0;
+            status = queryFactory(factory, cls, buffer, size, &returned);
+            if (status >= 0) { usedSize = size; break; }
+            if (status != static_cast<NTSTATUS>(0xC0000004L)) break;
+         }
+         // Every class is printed, accepted or not: STATUS_INVALID_INFO_CLASS on
+         // class 0 says nothing about which class this build actually answers.
+         std::printf("POOL cls=%lu status=0x%lx size=0x%lx", static_cast<unsigned long>(cls),
+            static_cast<unsigned long>(status), static_cast<unsigned long>(usedSize));
+         std::puts("");
+         if (status < 0) continue;
+         std::uint64_t q[4]{};
+         std::memcpy(q, buffer, sizeof(q));
+         std::printf("POOL cls=%lu status=0x%lx ret=%lu q0=0x%llx q1=0x%llx q2=0x%llx q3=0x%llx",
+            static_cast<unsigned long>(cls), static_cast<unsigned long>(status),
+            static_cast<unsigned long>(returned),
+            static_cast<unsigned long long>(q[0]), static_cast<unsigned long long>(q[1]),
+            static_cast<unsigned long long>(q[2]), static_cast<unsigned long long>(q[3]));
+         std::puts("");
+         // Name the offset that actually holds a port handle, wherever it is.
+         for (std::size_t at = 0; at + 8 <= sizeof(buffer); at += 8) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, buffer + at, sizeof(value));
+            if (value == 0 || (value & 7) != 0) continue;
+            std::uint8_t head[0x200]{};
+            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(
+                   static_cast<ULONG_PTR>(value)), head, sizeof(head), nullptr))
+               continue;
+            for (std::size_t hit = 0; hit + 8 <= sizeof(head); hit += 8) {
+               std::uint64_t candidate = 0;
+               std::memcpy(&candidate, head + hit, sizeof(candidate));
+               if (candidate == 0) continue;
+               if (std::find(ports.begin(), ports.end(), static_cast<ULONG_PTR>(candidate))
+                  == ports.end()) continue;
+               std::printf("POOL port-holder cls=%lu pointer-at=0x%zx port-at=0x%zx ptr=0x%llx",
+                  static_cast<unsigned long>(cls), at, hit,
+                  static_cast<unsigned long long>(value));
+               std::puts("");
+            }
+         }
+      }
+      CloseHandle(factory);
+   }
+}
+// TP_DIRECT as the pool worker reads it: a TP_TASK header (callbacks pointer, NUMA
+// fields, list entry), then the lock, the completion list, and the callback at
+// +0x38 (xspyinj Dependencies/Thread/Thread.h).  The previous shape put the callback
+// at +0, so even a correct port would have been dispatched as a task whose header
+// was a code address.
+constexpr std::size_t kTpDirectCallback = 0x38;
+constexpr std::size_t kTpDirectSize = 0x48;
+
+// Same page of work the port-pairing path needs, minus the worker factory: locate
+// an IoCompletion handle by object type index, plant TP_DIRECT in a page we own in
+// the target, and post.  Reference: xspyinj Dependencies/Thread/Thread.cpp, which
+// duplicates every handle and sorts them by type name; the index is used here for
+// the same reason, because this client will not answer OBJECT_TYPE_INFORMATION on a
+// duplicated handle.
+bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
+   std::uint64_t remotePage, std::uint64_t argument)
+{
+   const auto setIo = nt_api<NtSetIoCompletionFn>("NtSetIoCompletion");
+   if (!setIo) { set_stage2("tp-no-api", 0, 0); return false; }
+
+   std::vector<std::uint8_t> handleBuffer;
+   if (!query_handles(process, handleBuffer)) { set_stage2("tp-no-handles", 0, 0); return false; }
+   const auto *snapshot = reinterpret_cast<const HandleSnapshot *>(handleBuffer.data());
+   const std::size_t count = entry_count(handleBuffer);
+
+   // One probe port for the type index, not one per handle: the index belongs to
+   // the type table, so rebuilding it inside the scan meant 840 handle-table queries
+   // for a 840-entry snapshot and answered the same thing each time.
+   HANDLE localPort = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
+   const int ioTypeIndex = localPort != nullptr ? local_type_index(localPort) : -1;
+   if (localPort != nullptr) CloseHandle(localPort);
+
+   std::vector<ULONG_PTR> matches;
+   for (std::size_t i = 0; i < count && ioTypeIndex >= 0; ++i) {
+      if (static_cast<int>(snapshot->Entries[i].ObjectTypeIndex) == ioTypeIndex)
+         matches.push_back(snapshot->Entries[i].HandleValue);
+   }
+
+   // Duplication is where this route died.  manual_map_load_library opened the
+   // target without PROCESS_DUP_HANDLE, so the scan matched 23 completion ports and
+   // every DuplicateHandle failed; the failure was reported as "no port" because
+   // the old loop skipped the candidate instead of remembering why.  The probe
+   // command opens its own handle with that right, which is the only reason the
+   // same snapshot duplicated the same handles there.
+   std::vector<HANDLE> ports;
+   DWORD dupError = 0;
+   const auto collect = [&](HANDLE source, bool recordErrors) {
+      for (ULONG_PTR value : matches) {
+         HANDLE port = nullptr;
+         if (DuplicateHandle(source, reinterpret_cast<HANDLE>(value), GetCurrentProcess(),
+                &port, 0x0002 /* IO_COMPLETION_MODIFY_STATE */, FALSE, 0)
+            || DuplicateHandle(source, reinterpret_cast<HANDLE>(value), GetCurrentProcess(),
+               &port, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            ports.push_back(port);
+            continue;
+         }
+         if (recordErrors && dupError == 0) dupError = GetLastError();
+      }
+   };
+   collect(process, true);
+
+   // Fallback for a caller that opened the target without the duplicate right: a
+   // second handle with PROCESS_DUP_HANDLE duplicates out of the same table.
+   bool reopened = false;
+   if (ports.empty() && pid != 0) {
+      const HANDLE fresh = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION
+         | PROCESS_VM_READ, FALSE, pid);
+      if (fresh != nullptr) { collect(fresh, false); CloseHandle(fresh); reopened = true; }
+   }
+
+   std::printf("POOL direct handles=%zu idx=%d matches=%zu ports=%zu dup-err=%lu reopen=%u\n",
+      count, ioTypeIndex, matches.size(), ports.size(),
+      static_cast<unsigned long>(dupError), reopened ? 1U : 0U);
+   std::fflush(stdout);
+   if (ports.empty()) {
+      set_stage2(ioTypeIndex < 0 ? "tp-no-type" : "tp-no-port",
+         static_cast<long>(matches.size()), static_cast<long>(dupError));
+      return false;
+   }
+
+   std::uint8_t direct[kTpDirectSize]{};
+   std::memcpy(direct + kTpDirectCallback, &stub, sizeof(stub));
+   // An empty LIST_ENTRY points at itself; a zeroed one is a null Flink the
+   // pool's post-callback walk follows as if it were an entry.  The crash this
+   // fixes ran six seconds after a clean callback return, in the client's own
+   // pool internals, executing 0x7FFB00000001 off a traversed list - a null
+   // list entry read as a work item.
+   const std::uint64_t self = static_cast<std::uint64_t>(remotePage);
+   std::memcpy(direct + 0x10, &self, sizeof(self));   // Task.ListEntry.Flink
+   std::memcpy(direct + 0x18, &self, sizeof(self));   // Task.ListEntry.Blink
+   const std::uint64_t selfInfo = static_cast<std::uint64_t>(remotePage) + 0x28;
+   std::memcpy(direct + 0x28, &selfInfo, sizeof(selfInfo));   // IoCompletionInformationList.Flink
+   std::memcpy(direct + 0x30, &selfInfo, sizeof(selfInfo));   // IoCompletionInformationList.Blink
+   SIZE_T written = 0;
+   if (!WriteProcessMemory(process, reinterpret_cast<LPVOID>(static_cast<ULONG_PTR>(remotePage)),
+          direct, sizeof(direct), &written)
+      || written != sizeof(direct)) {
+      for (HANDLE port : ports) CloseHandle(port);
+      set_stage2("tp-write-failed", 0, 0);
+      return false;
+   }
+
+   // A completion only runs if a pool worker is already waiting on that port, and
+   // this client owns 23 of them, so posting is walked one port at a time.  The
+   // caller's stub bumps a counter just past the TP_DIRECT before it does its work,
+   // which is what tells a dispatched completion from a queued one; posting stops at
+   // the first port that ran it instead of firing into every port in the client.
+   const std::uint64_t markerAddress = remotePage + kTpDirectSize;
+   std::uint32_t marker = 0;
+   ReadProcessMemory(process, reinterpret_cast<LPCVOID>(static_cast<ULONG_PTR>(markerAddress)),
+      &marker, sizeof(marker), nullptr);
+
+   std::size_t posted = 0;
+   std::size_t ran = 0;
+   NTSTATUS lastStatus = 0;
+   // A stub that does not bump the marker cannot report a dispatch, so the walk is
+   // bounded: the pool's ports are the first matched ones on this client, and past
+   // a handful of posts the risk of a stray completion landing in an unrelated
+   // component's loop outweighs the chance of finding another pool port.
+   constexpr std::size_t kMaxPostsWithoutEvidence = 4;
+   for (HANDLE port : ports) {
+      if (ran == 0 && posted >= kMaxPostsWithoutEvidence) break;
+      const NTSTATUS status = setIo(port,
+         reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(remotePage)),
+         reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(argument)), 0, 0);
+      if (status < 0) { lastStatus = status; CloseHandle(port); continue; }
+      ++posted;
+      for (int wait = 0; wait < 8 && ran == 0; ++wait) {
+         Sleep(25);
+         std::uint32_t now = 0;
+         if (ReadProcessMemory(process,
+                reinterpret_cast<LPCVOID>(static_cast<ULONG_PTR>(markerAddress)),
+                &now, sizeof(now), nullptr)
+            && now != marker)
+            ++ran;
+      }
+      CloseHandle(port);
+      if (ran != 0) break;
+   }
+   std::printf("POOL direct posted=%zu ran=%zu marker=0x%x last=0x%lx\n", posted, ran,
+      static_cast<unsigned>(marker), static_cast<unsigned long>(lastStatus));
+   std::fflush(stdout);
+   set_stage2(ran != 0 ? "tp-ran" : posted != 0 ? "tp-posted" : "tp-post-failed",
+      static_cast<long>(posted), static_cast<long>(ran));
+   return posted != 0 || ran != 0;
 }
 
 } // namespace prismshade::windows

@@ -215,7 +215,10 @@ int main(int argc, char **argv)
    }
 
    const unsigned long long lived = (GetTickCount64() - started) / 1000ULL;
-   if (survived) {
+   // A clean exit code is the target's own designed timeout, not a crash: with
+   // the map's watch budget the bench window often starts late enough that the
+   // target's lifetime lands inside it.  Only a nonzero exit is a death.
+   if (survived || exitCode == 0) {
       std::printf("BENCH survived %llus stage=%lu depth-records=%u\n", lived,
          static_cast<unsigned long>(lastStage), published);
    } else {
@@ -226,5 +229,5 @@ int main(int argc, char **argv)
    TerminateProcess(child.hProcess, 0);
    CloseHandle(child.hThread);
    CloseHandle(child.hProcess);
-   return survived ? 0 : 6;
+   return (survived || exitCode == 0) ? 0 : 6;
 }
