@@ -768,6 +768,55 @@ static void report_hit_handle(HANDLE hit, const char *tag)
    std::fflush(stdout);
 }
 
+// ── image witness ────────────────────────────────────────────────────────────
+// A session that keeps executing the mapped image ends, and the 17:22 dump shows
+// how: c0000005 with EXCEPTION_PARAMETER1=8, "Attempt to execute non-executable
+// address", IP_ON_HEAP, taken inside ntdll!TppTimerpExecuteCallback.  Unmapped
+// and execute-rights-revoked look identical from inside the producer, and only
+// this side can tell them apart: walk the target's committed executable regions
+// that are not MEM_IMAGE and say what the one holding a PE header looks like now.
+void witness_image(HANDLE process)
+{
+   if (process == nullptr) { std::printf("EXTERNAL image no-handle\x0a"); return; }
+   unsigned regions = 0;
+   unsigned peRegions = 0;
+   unsigned long long base = 0;
+   unsigned long long size = 0;
+   unsigned long protect = 0;
+   unsigned long long state = 0;
+   auto *cursor = static_cast<unsigned char *>(nullptr);
+   for (;;) {
+      MEMORY_BASIC_INFORMATION info{};
+      if (VirtualQueryEx(process, cursor, &info, sizeof(info)) != sizeof(info)) break;
+      auto *next = static_cast<unsigned char *>(info.BaseAddress) + info.RegionSize;
+      const bool exec = (info.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ
+         | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+      if (info.State == MEM_COMMIT && info.Type != MEM_IMAGE && exec) {
+         ++regions;
+         unsigned short magic = 0;
+         SIZE_T got = 0;
+         if (ReadProcessMemory(process, info.BaseAddress, &magic, sizeof(magic), &got)
+             && got == sizeof(magic) && magic == 0x5A4D) {
+            if (peRegions == 0) {
+               base = reinterpret_cast<unsigned long long>(info.BaseAddress);
+               size = static_cast<unsigned long long>(info.RegionSize);
+               protect = info.Protect;
+               state = info.Type;
+            }
+            ++peRegions;
+         }
+      }
+      if (next <= cursor) break;
+      cursor = next;
+   }
+   if (peRegions == 0)
+      std::printf("EXTERNAL image gone private-exec=%u\x0a", regions);
+   else
+      std::printf("EXTERNAL image base=0x%llx size=0x%llx protect=0x%lx type=0x%llx "
+         "pe=%u private-exec=%u\x0a", base, size, protect, state, peRegions, regions);
+   std::fflush(stdout);
+}
+
 bool deliver_producer(std::uint32_t target)
 {
    wchar_t *proxy = nullptr;
@@ -1196,6 +1245,11 @@ int external_command(int count, wchar_t **arguments)
       if (index % 120 == 0) {
          std::printf("EXTERNAL proxy section=%s\x0a", proxyOpen ? "open" : "missing");
          std::fflush(stdout);
+         // Same cadence, one query handle for the session: the producer cannot
+         // report on its own pages after the client has taken them away.
+         static HANDLE witness = OpenProcess(
+            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, target);
+         witness_image(witness);
       }
       ProxyDepthRecord proxied{};
       if (proxyOpen && !proxy_depth_read(proxied) && index % 120 == 0) {
@@ -1263,6 +1317,23 @@ int external_command(int count, wchar_t **arguments)
          // that already carries our jump is what ends the session - five windows
          // at 21:41, and the re-arm run where `armed=1` was followed by the
          // producer heartbeat freezing at 300.  One window per client.
+         // Throughput in wall time.  index counts loop turns and this loop turns
+         // as fast as it can copy, so a per-index line says nothing about rate.
+         {
+            static unsigned long rateLastCopies = 0;
+            static ULONGLONG rateWindow = 0;
+            const ULONGLONG nowRate = GetTickCount64();
+            if (rateWindow == 0) rateWindow = nowRate;
+            if (nowRate - rateWindow >= 1000) {
+               const unsigned long delta = proxyCopies - rateLastCopies;
+               rateLastCopies = proxyCopies;
+               rateWindow = nowRate;
+               std::printf("EXTERNAL proxy-rate copies=%lu per-second=%lu sent=%llu failures=%lu\n",
+                  proxyCopies, delta, server.sent(), proxyCopyFailures);
+               std::fflush(stdout);
+            }
+         }
+
          static std::uint64_t watchedSequence = 0;
          static ULONGLONG quietSince = GetTickCount64();
          static bool quietReported = false;
@@ -1324,6 +1395,56 @@ int external_command(int count, wchar_t **arguments)
       // take four milliseconds after it landed.  Channel 8 is the only depth.
       const bool kRealDepthOnly = true;
       if (kRealDepthOnly) {
+         // Flip-to-first-call, sampled while the client is still alive.  The
+         // bridge dies with the process, so this is the only window in which the
+         // 0x730 stamp and the relay's flip QPC can both be read.
+         {
+            static std::uint64_t lastOmQpc = 0;
+            static DWORD64 lastContext = 0;
+            DWORD64 sampleBridge = 0;
+            DWORD sampleSize = 0;
+            if (manual_map_bridge_address(target, &sampleBridge, &sampleSize)
+                && sampleBridge != 0 && sampleSize > 0x738) {
+               HANDLE probe = OpenProcess(PROCESS_VM_READ, FALSE, target);
+               if (probe != nullptr) {
+                  std::uint64_t omStamp = 0;
+                  std::uint64_t contextPtr = 0;
+                  if (ReadProcessMemory(probe,
+                         reinterpret_cast<LPCVOID>(sampleBridge + 0x730),
+                         &omStamp, sizeof(omStamp), nullptr)) {
+                     ReadProcessMemory(probe,
+                        reinterpret_cast<LPCVOID>(sampleBridge + 0x700),
+                        &contextPtr, sizeof(contextPtr), nullptr);
+                     if (omStamp != lastOmQpc || (contextPtr != 0 && lastContext == 0)) {
+                        lastOmQpc = omStamp;
+                        if (contextPtr != 0) lastContext = contextPtr;
+                        LARGE_INTEGER sampleNow{};
+                        QueryPerformanceCounter(&sampleNow);
+                        std::uint64_t flipStamp = 0;
+                        ReadProcessMemory(probe,
+                           reinterpret_cast<LPCVOID>(sampleBridge + 0x740),
+                           &flipStamp, sizeof(flipStamp), nullptr);
+                        LARGE_INTEGER sampleFreq{};
+                        QueryPerformanceFrequency(&sampleFreq);
+                        const long long flipToCallMs =
+                           (flipStamp != 0 && omStamp != 0 && sampleFreq.QuadPart != 0)
+                           ? static_cast<long long>((static_cast<long long>(omStamp)
+                                 - static_cast<long long>(flipStamp)) * 1000 / sampleFreq.QuadPart)
+                           : -1;
+                        std::printf("EXTERNAL bridge om-qpc=%llu flip-qpc=%llu delta-ms=%lld "
+                                    "context=0x%llx host-qpc=%lld\n",
+                           static_cast<unsigned long long>(omStamp),
+                           static_cast<unsigned long long>(flipStamp),
+                           flipToCallMs,
+                           static_cast<unsigned long long>(contextPtr),
+                           static_cast<long long>(sampleNow.QuadPart));
+                        std::fflush(stdout);
+                     }
+                  }
+                  CloseHandle(probe);
+               }
+            }
+         }
          if (index % 120 == 0) {
             std::printf("EXTERNAL depth=waiting source=%s\n", liveScene ? "game" : "no-scene");
             // Live counters, every other second while waiting.  Without these the
@@ -1540,9 +1661,28 @@ int external_command(int count, wchar_t **arguments)
       // and must not claim Candidate (the overlay reads Candidate as "payload
       // follows" and rejects the packet when none does).
       const bool publishable = !menu && points > 0;
-      DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame, points,
-         publishable ? DepthReason::Candidate : DepthReason::NoCandidate);
+      // A frame with no view is not a reason to leave the overlay with nothing:
+      // one flat surface at a chosen depth covers the whole picture and keeps the
+      // stream running instead of gating every test on a capture landing.  0 is
+      // far everywhere (black), 0.5 is the half-coverage surface other builds
+      // ship; PRISMSHADE_FLAT_DEPTH takes either, in 0..1.
+      static const float flatDepth = [] {
+         wchar_t text[32]{};
+         const DWORD len = GetEnvironmentVariableW(L"PRISMSHADE_FLAT_DEPTH", text, 32);
+         if (len == 0 || len >= 32) return 0.5f;
+         const double parsed = _wtof(text);
+         if (parsed < 0.0) return 0.0f;
+         if (parsed > 1.0) return 1.0f;
+         return static_cast<float>(parsed);
+      }();
+      const bool flat = !publishable;
+      DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame,
+         flat ? 1U : points,
+         (publishable || flat) ? DepthReason::Candidate : DepthReason::NoCandidate);
       std::vector<float> pixels(raster.pixels());
+      if (flat) {
+         for (float &value : pixels) value = flatDepth;
+      }
       // The overlay writes these straight into a D32 target as SV_Depth and
       // ReShade hands that buffer to effects as normalised device depth. Metres
       // would clamp to 1 across the whole frame, which is why depth readers saw
@@ -1558,7 +1698,7 @@ int external_command(int count, wchar_t **arguments)
       ++frameMsCount;
       if (index % 30 == 0) {
          std::printf("EXTERNAL frame=%llu source=%s points=%u sent=%llu connected=%u alive=%u shared=%lu/%lu place=%lld cpu-ms=%.2f read-ms=%.2f splat-ms=%.2f parts=%u anchored=%u hits=%u range=%llu begin=%llx\n",
-            frame, liveScene ? "game" : "test", points, server.sent(),
+            frame, flat ? "flat" : (liveScene ? "game" : "test"), points, server.sent(),
             server.connected() ? 1U : 0U, reader.alive() ? 1U : 0U,
             sharedOk, sharedReads,
             static_cast<long long>(reportedPlace),

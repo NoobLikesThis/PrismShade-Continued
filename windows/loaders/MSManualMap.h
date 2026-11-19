@@ -102,6 +102,12 @@ bool manual_map_arm_break(DWORD pid, DWORD waitMs);
 bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    std::uintptr_t *outBase);
 
+// Brings the depth stub up after any delivery that leaves a real module in the
+// client: commits the argument page and the bridge page, starts the stub's own
+// entry, and writes the bridge address where the host can read it.  Only runs when
+// PRISMSHADE_BRINGUP=1.
+bool manual_map_bringup_stub(DWORD pid);
+
 // Maps an image section created in THIS process into the client with
 // NtMapViewOfSection.  The client's NtCreateSection detour only inspects creates it
 // performs itself, so nothing here meets it: no LoadLibrary, no create in the target.

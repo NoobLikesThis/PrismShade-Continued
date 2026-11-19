@@ -191,6 +191,15 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // OMSetRenderTargets while it is hot on the render thread took the client down
    // inside four seconds (protect on the second cycle came back 0xc000010a).  The
    // clear entry is the cold one, so it is the one that gets patched.
+   // Per-frame depth has to come from an entry the client calls every frame.
+   // The clear entry is set up once per render target, so a window on it yields
+   // three takes and then silence.  OMSetRenderTargets runs ~55 500 times a
+   // minute; the 41 700-call death that made this look fatal was our own second
+   // patch landing on our first jump (publish_relay now refuses an entry that
+   // already starts 48 B8), so a single window on it is the untried shape.
+   // Measured 18:40: the OM entry patched on its own ran 24 300 calls with no
+   // copy at all and the client still ended.  A per-frame entry is not available
+   // on this client, so the launcher arms the clear entry only.
    let _ = std::fs::remove_file(temp.join("prismshade-om-relay.flag"));
    // stub when this file exists, so a session started from the GUI used to fall
    // back to the raster; the operator wants the game's own buffer and accepts

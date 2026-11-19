@@ -53,7 +53,7 @@ int main(int argc, char **argv)
    using SampleNow = int(WINAPI *)();
    const auto begin = reinterpret_cast<Begin>(reinterpret_cast<void *>(GetProcAddress(stub, "DxCacheBegin")));
    const auto sampleNow = reinterpret_cast<SampleNow>(
-      reinterpret_cast<void *>(GetProcAddress(stub, "PrismShadeStubSampleNow")));
+      reinterpret_cast<void *>(GetProcAddress(stub, "MsDxProbeSampleOnce")));
    require(begin != nullptr, "The stub must export the manual-map entry");
    require(sampleNow != nullptr, "The stub must export the sample seam");
 
@@ -190,7 +190,7 @@ int main(int argc, char **argv)
    // with stage 67 and no crash.  This is the guard the 22:55 crash needed.
    using Probe = int(WINAPI *)(void *, void *, unsigned long, unsigned long *);
    const auto probe = reinterpret_cast<Probe>(reinterpret_cast<void *>(
-      GetProcAddress(stub, "PrismShadeStubTrampolineProbe")));
+      GetProcAddress(stub, "MsDxProbeTrampoline")));
    require(probe != nullptr, "The stub must export the trampoline probe");
    auto *trampolinePage = static_cast<unsigned char *>(VirtualAlloc(nullptr, 65536,
       MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

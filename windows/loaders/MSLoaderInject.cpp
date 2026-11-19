@@ -25,6 +25,7 @@
 
 #include "MSSeal.h"
 #include "MSTpDispatch.h"
+#include "MSManualMap.h"
 
 #include <tlhelp32.h>
 #include <winternl.h>
@@ -51,7 +52,7 @@ constexpr int kMaxNotificationEntries = 64;
 // behind its NtCreateSection hook; both are writes into the client's own loader
 // state, and every run that did them ended at 0xC0000005.  Kept behind a
 // switch so the two postures can be measured, default off.
-constexpr bool kMuteLoaderNotifications = false;
+constexpr bool kMuteLoaderNotifications = true;
 
 // A loader-notification entry begins with its list links; the callback pointer
 // follows.  Only the links matter here.
@@ -562,6 +563,9 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       }
       return fail(text);
    }
+   // The load left a real module in the client; the depth publisher is started by
+   // the same entry the mapper calls, so both deliveries end in the same state.
+   manual_map_bringup_stub(pid);
    return true;
 }
 

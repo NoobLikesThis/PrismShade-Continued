@@ -18,4 +18,9 @@ bool dispatch_via_thread_pool(HANDLE process, DWORD pid, void *stub,
 // Stage the last dispatch attempt reached, for loader logs.
 const char *dispatch_stage();
 
+// Raw dump of NtQueryInformationWorkerFactory for every factory handle the target
+// owns: prints each accepting info class and the offset that actually holds a
+// completion-port handle.  Used to settle the pairing offsets per build.
+void probe_worker_factories(DWORD pid);
+
 } // namespace prismshade::windows

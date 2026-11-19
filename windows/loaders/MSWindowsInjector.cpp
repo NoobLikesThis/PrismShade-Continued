@@ -10,6 +10,8 @@
 #include "../external/MSExternalReader.h"
 #include "MSManualMap.h"
 #include "MSLoaderInject.h"
+#include "MSTpDispatch.h"
+#include "MSDebugHold.h"
 #include "../transport/MSDepthPacket.h"
 #include "MSOffsetDump.h"
 
@@ -557,6 +559,31 @@ int wmain(int count, wchar_t **arguments)
    }
    // Delivery through LoadLibraryW from a cave in a module the client already
    // maps: file-backed image, loader entry, no allocation of our own.
+   // Hold a debug object on a live client for a bounded time.  Used to test whether
+   // the client's guard terminates the session, and to keep that branch closed while
+   // a soak measures depth.
+   if (count >= 3 && wcscmp(arguments[1], L"hold") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      const unsigned long holdMs = count >= 4
+         ? wcstoul(arguments[3], nullptr, 10) : 130000UL;
+      if (parsed == 0 || parsed > MAXDWORD) {
+         std::fputs("usage: prismshade-injector.exe hold <pid> [milliseconds]\n", stderr);
+         return 2;
+      }
+      const bool held = prismshade::windows::debug_hold(static_cast<std::uint32_t>(parsed),
+         holdMs);
+      std::fprintf(stderr, "HOLD result=%u\n", held ? 1U : 0U);
+      return held ? 0 : 1;
+   }
+   if (count >= 3 && wcscmp(arguments[1], L"poolprobe") == 0) {
+      const unsigned long probePid = wcstoul(arguments[2], nullptr, 10);
+      if (probePid == 0 || probePid > MAXDWORD) {
+         std::fputs("usage: prismshade-injector.exe poolprobe <pid>\n", stderr);
+         return 2;
+      }
+      prismshade::windows::probe_worker_factories(static_cast<DWORD>(probePid));
+      return 0;
+   }
    if (count >= 4 && wcscmp(arguments[1], L"loadlib") == 0) {
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       if (parsed == 0 || parsed > MAXDWORD) {
@@ -570,6 +597,37 @@ int wmain(int count, wchar_t **arguments)
          return 1;
       }
       std::wprintf(L"loadlib ok base=0x%llx", static_cast<unsigned long long>(base));
+      // The loader gives the module its DllMain and nothing else, so the bridge
+      // and the switches have to be handed over by hand.  The export builds its
+      // own page; the call is the only thing this side owes it.
+      // The full bring-up builder already exists: it allocates the bridge, finds
+      // the live swapchain, fills a real ManualMapArg and calls the module's own
+      // entry.  The loader route reuses it rather than growing a second copy.
+      wchar_t bringText[8]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+          && bringText[0] == L'1') {
+         const bool brought = prismshade::windows::manual_map_bringup_stub(
+            static_cast<DWORD>(parsed));
+         std::printf("LOADLIB bringup=%u\n", brought ? 1U : 0U);
+         return 0;
+      }
+      Handle process(OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
+            | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE,
+         static_cast<DWORD>(parsed)));
+      if (process) {
+         HMODULE local = LoadLibraryExW(std::filesystem::path(arguments[3]).c_str(),
+            nullptr, DONT_RESOLVE_DLL_REFERENCES);
+         const std::uintptr_t offset = local != nullptr
+            ? reinterpret_cast<std::uintptr_t>(GetProcAddress(local, "MsDxProbeAttach"))
+               - reinterpret_cast<std::uintptr_t>(local)
+            : 0;
+         DWORD attach = 0;
+         bool finished = false;
+         const bool called = offset != 0
+            && remote_call(process.get(), base + offset, nullptr, attach, finished);
+         std::printf("LOADLIB attach=%u result=%lu finished=%u\n", called ? 1U : 0U,
+            static_cast<unsigned long>(attach), finished ? 1U : 0U);
+      }
       return 0;
    }
    if (count >= 4 && wcscmp(arguments[1], L"mapsection") == 0) {

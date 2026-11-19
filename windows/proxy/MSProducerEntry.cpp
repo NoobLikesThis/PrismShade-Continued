@@ -16,11 +16,13 @@
 #include <windows.h>
 #include <tlhelp32.h>
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <tlhelp32.h>
 
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <intrin.h>
 
 #include "../proxy/MSProxyDepth.h"
 #include "../transport/MSDepthPacket.h"
@@ -48,6 +50,23 @@ unsigned gSwapWidth = 0;
 unsigned gSwapHeight = 0;
 bool gAttached = false;
 HANDLE gHit = nullptr;
+
+// ── held texture and pump ────────────────────────────────────────────────
+// The view the clear entry hands over points at the client's own persistent scene
+// target: it outlives the frame and every later frame renders into it.  A
+// reference is kept at the first take so a pump can keep copying it after the
+// patch window has been put back byte for byte.
+ID3D11Texture2D *gCachedDepth = nullptr;
+ID3D11Multithread *gMultithread = nullptr;
+volatile LONG gPumpTicks = 0;
+volatile LONG gPumpCopies = 0;
+volatile LONG gPumpFaults = 0;
+volatile LONG gPumpGate = 0;
+volatile LONG gPumpStarted = 0;
+void start_pump();
+void start_cave_executor();
+// Defined with the cave walker far below; declared here for the pump stub.
+void *find_cave(SIZE_T need = 16);
 
 using PSSetShaderFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
    ID3D11ClassInstance *const *, UINT);
@@ -112,6 +131,50 @@ volatile LONG gPresentCalls = 0;
 void *gArgument = nullptr;
 bool gOMRelayPublished = false;
 
+// The game's own device, found by walking memory instead of asking a swapchain:
+//   Game+VisualEngine::Pointer -> VisualEngine
+//   VisualEngine+RenderView    -> RenderView
+//   RenderView+DeviceD3D11     -> ID3D11Device
+// Offsets are for stamp 0x4f25c703 (SizeOfImage 0x9368000).  Nothing is patched to
+// read them and nothing is called through the context until the copy site runs.
+constexpr std::uintptr_t kVisualEnginePointer = 0x80d86e0;   // 4f25c703
+constexpr std::uintptr_t kVisualEngineRenderView = 0xc00;
+constexpr std::uintptr_t kRenderViewDevice = 0x8;
+
+bool resolve_scene_device()
+{
+   HMODULE game = GetModuleHandleW(L"RobloxPlayerBeta.exe");
+   if (game == nullptr) { trace_line("scene-no-module"); return false; }
+   const auto *base = reinterpret_cast<const std::uint8_t *>(game);
+   std::uintptr_t engine = 0;
+   std::uintptr_t view = 0;
+   void *device = nullptr;
+   __try {
+      engine = *reinterpret_cast<const std::uintptr_t *>(base + kVisualEnginePointer);
+      if (engine == 0) { trace_line("scene-no-engine"); return false; }
+      view = *reinterpret_cast<const std::uintptr_t *>(engine + kVisualEngineRenderView);
+      if (view == 0) { trace_line("scene-no-view"); return false; }
+      device = *reinterpret_cast<void *const *>(view + kRenderViewDevice);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      trace_line("scene-walk-fault");
+      return false;
+   }
+   if (device == nullptr) { trace_line("scene-no-device"); return false; }
+   auto *resolved = static_cast<ID3D11Device *>(device);
+   ID3D11Device *checked = nullptr;
+   if (FAILED(resolved->QueryInterface(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(&checked))) || checked == nullptr) {
+      trace_line("scene-device-qi");
+      return false;
+   }
+   if (gContext != nullptr) gContext->Release();
+   if (gDevice != nullptr) gDevice->Release();
+   gDevice = checked;
+   gDevice->GetImmediateContext(&gContext);
+   trace_line("scene-device", gContext != nullptr ? 1U : 0U);
+   return gContext != nullptr;
+}
+
 void attach_lite(IDXGISwapChain *swap)
 {
    if (swap == nullptr) return;
@@ -121,9 +184,13 @@ void attach_lite(IDXGISwapChain *swap)
    gSwapHeight = shape.BufferDesc.Height;
    // Every capture is checked against this size; a cascade is not the scene.
    prismshade::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
-   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
-         reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) return;
-   gDevice->GetImmediateContext(&gContext);
+   // The scene walk first: it names the device the game actually renders with,
+   // where GetDevice only names whatever the swapchain was created on.
+   if (!resolve_scene_device()) {
+      if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+            reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) return;
+      gDevice->GetImmediateContext(&gContext);
+   }
    gSwap = swap;
 }
 
@@ -133,6 +200,10 @@ void attach_lite(IDXGISwapChain *swap)
 void capture_from_view(ID3D11DepthStencilView *depth)
 {
    static unsigned noDevice = 0, noResource = 0, noTexture = 0;
+   // Once the pump is ticking it owns the copy; a second copy from the render
+   // thread would race the staging surface and the section write.
+   if (gCachedDepth != nullptr
+       && GetTickCount() - static_cast<DWORD>(gPumpGate) < 500) return;
    if (gDevice == nullptr || gContext == nullptr || depth == nullptr) {
       if (noDevice++ < 3) trace_line("capture-no-device");
       return;
@@ -156,6 +227,26 @@ void capture_from_view(ID3D11DepthStencilView *depth)
       if (shape) {
          const bool copied = prismshade::windows::proxy_depth_capture(gDevice, gContext,
             texture, ++gFrame);
+         // The scene target is persistent: hold it at the first take and let the
+         // pump carry the publishing from here.
+         if (copied && gCachedDepth == nullptr) {
+            texture->AddRef();
+            gCachedDepth = texture;
+            // A second thread driving the immediate context is a data race until
+            // the runtime serialises it.  This is the switch that makes it legal.
+            ID3D11Multithread *threading = nullptr;
+            if (SUCCEEDED(gContext->QueryInterface(__uuidof(ID3D11Multithread),
+                  reinterpret_cast<void **>(&threading))) && threading != nullptr) {
+               threading->SetMultithreadProtected(TRUE);
+               gMultithread = threading;
+               trace_line("pump-multithread", 1);
+            } else {
+               trace_line("pump-multithread-off", 1);
+            }
+            trace_line("pump-cache", static_cast<unsigned>(desc.Width) << 16
+               | static_cast<unsigned>(desc.Height & 0xFFFF));
+            start_pump();
+         }
          static unsigned reported = 0, failed = 0;
          if (copied && reported++ < 3) trace_line("capture", reported);
          // One frame on disk, three frames in: something to look at, not a claim.
@@ -213,6 +304,19 @@ void STDMETHODCALLTYPE ps_om_set(ID3D11DeviceContext *context, UINT count,
       }
    }
    }
+   // No swapchain in the argument on this build: the context names the device,
+   // and that is the only other source at the OM entry.
+   if (gDevice == nullptr && context != nullptr) {
+      ID3D11Device *fromContext = nullptr;
+      context->GetDevice(&fromContext);
+      if (fromContext != nullptr) {
+         gDevice = fromContext;
+         context->AddRef();
+         gContext = context;
+         trace_line("om-device", 1);
+      }
+   }
+
    // The client's call first, so the state it asked for is what the frame runs on
    // even if the copy below faults.
    if (gRealOMSet != nullptr) {
@@ -369,6 +473,208 @@ using ClearFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11DepthSten
    UINT, FLOAT, UINT8);
 ClearFn gRealClear = nullptr;
 
+// ── pump ──────────────────────────────────────────────────────────────────
+// One copy per 16 ms, from an executor the client owns.  A thread created out of
+// this image is never scheduled here (the clear watchdog in this file never wrote
+// a line), so the tick rides the client's own thread pool instead: the entry
+// itself already arrived that way.
+__declspec(noinline) void ps_publish_tick()
+{
+   // Provenance and page state.  The dump from the timer run is an NX fault on
+   // this image's own code (`Attempt to execute non-executable address`,
+   // IP_ON_HEAP, inside ntdll!TppTimerpExecuteCallback), so the protection of the
+   // page this function lives on is written out once a second: a value without an
+   // execute bit is the client revoking it, and the tick after that faults.
+   {
+      static LONG provenance = 0;
+      if (InterlockedIncrement(&provenance) == 1) {
+         trace_line("pump-caller", static_cast<unsigned>(
+            reinterpret_cast<std::uintptr_t>(_ReturnAddress()) & 0xFFFFFFFFu));
+      }
+      static DWORD lastPage = 0;
+      const DWORD pageNow = GetTickCount();
+      if (lastPage == 0 || pageNow - lastPage >= 1000) {
+         lastPage = pageNow;
+         MEMORY_BASIC_INFORMATION info{};
+         if (VirtualQuery(reinterpret_cast<void *>(&ps_publish_tick), &info,
+               sizeof(info)) != 0)
+            trace_line("pump-page", static_cast<unsigned>(info.Protect));
+      }
+   }
+   if (gCachedDepth == nullptr || gDevice == nullptr || gContext == nullptr) return;
+   // Bisect switches, read per tick: idle keeps the executors alive and copies
+   // nothing, slow drops the tick to 10 Hz.  Both separate a foreign thread being
+   // scheduled from the copy work itself.
+   const bool idle = flag_present(L"prismshade-pump-idle.flag");
+   const DWORD period = flag_present(L"prismshade-pump-slow.flag") ? 100U : 16U;
+   const LONG now = static_cast<LONG>(GetTickCount());
+   const LONG last = gPumpGate;
+   if (last != 0 && now - last < static_cast<LONG>(period)) return;
+   if (InterlockedCompareExchange(&gPumpGate, now, last) != last) return;
+   const LONG tick = InterlockedIncrement(&gPumpTicks);
+   if (idle) {
+      if ((tick % 60) == 0) trace_line("pump-idle", static_cast<unsigned>(tick));
+      return;
+   }
+   __try {
+      const LONG64 frame = InterlockedIncrement64(
+         reinterpret_cast<volatile LONG64 *>(&gFrame));
+      if (prismshade::windows::proxy_depth_capture(gDevice, gContext, gCachedDepth,
+             static_cast<std::uint64_t>(frame)))
+         InterlockedIncrement(&gPumpCopies);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      InterlockedIncrement(&gPumpFaults);
+   }
+   // A tick count once a second: the only honest rate this image can report.
+   if ((tick % 60) == 0) {
+      trace_line("pump-ticks", static_cast<unsigned>(tick));
+      trace_line("pump-copies", static_cast<unsigned>(gPumpCopies));
+      trace_line("pump-faults", static_cast<unsigned>(gPumpFaults));
+   }
+}
+
+void CALLBACK ps_pump_timer(void *, unsigned char)
+{
+   static LONG calls = 0;
+   const LONG call = InterlockedIncrement(&calls);
+   if (call < 4) trace_line("pump-timer-cb", static_cast<unsigned>(call));
+   ps_publish_tick();
+}
+
+// Second executor, on the client's pool.  Both tick the same 16 ms gate, so a
+// second one running is a no-op rather than a double copy.
+DWORD WINAPI ps_pump_loop(void *)
+{
+   trace_line("pump-work-cb", 1);
+   for (;;) {
+      ps_publish_tick();
+      Sleep(8);
+   }
+}
+
+// ── cave executor ─────────────────────────────────────────────────────────────
+// The last shape that has not been measured.  The loop that runs every 16 ms is
+// assembled into a padding run inside an already-loaded system DLL's .text, so the
+// address the client reads for this thread's start
+// (NtQueryInformationThread/ThreadQuerySetWin32StartAddress) resolves to MEM_IMAGE
+// instead of to this image's private allocation.  The timer callback and the pool
+// loop both reported this image's address, and both ended the session.
+//
+// `sub rsp,28h ; loop: mov rax,<tick> ; call rax ; mov ecx,8 ; mov rax,<Sleep> ;
+// call rax ; jmp loop` - 35 bytes, no data of its own, every address an immediate,
+// so the padding run only has to be 48 bytes and the page goes back to the
+// protection it had before.
+void start_cave_executor()
+{
+   void *cave = find_cave(48);
+   if (cave == nullptr) { trace_line("pump-cave-none", 1); return; }
+   HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+   const std::uintptr_t sleepFn = kernel != nullptr
+      ? reinterpret_cast<std::uintptr_t>(GetProcAddress(kernel, "Sleep")) : 0;
+   if (sleepFn == 0) { trace_line("pump-cave-no-sleep", 1); return; }
+   const std::uintptr_t tick = reinterpret_cast<std::uintptr_t>(&ps_publish_tick);
+   std::uint8_t code[48]{};
+   std::size_t at = 0;
+   code[at++] = 0x48; code[at++] = 0x83; code[at++] = 0xEC; code[at++] = 0x28;
+   const std::size_t loop = at;
+   code[at++] = 0x48; code[at++] = 0xB8;
+   std::memcpy(code + at, &tick, sizeof(tick)); at += sizeof(tick);
+   code[at++] = 0xFF; code[at++] = 0xD0;
+   code[at++] = 0xB9; code[at++] = 8;
+   code[at++] = 0x00; code[at++] = 0x00; code[at++] = 0x00;
+   code[at++] = 0x48; code[at++] = 0xB8;
+   std::memcpy(code + at, &sleepFn, sizeof(sleepFn)); at += sizeof(sleepFn);
+   code[at++] = 0xFF; code[at++] = 0xD0;
+   code[at++] = 0xEB;
+   code[at] = static_cast<std::uint8_t>(static_cast<std::int8_t>(
+      static_cast<std::ptrdiff_t>(loop) - static_cast<std::ptrdiff_t>(at + 1)));
+   ++at;
+   DWORD old = 0;
+   if (!VirtualProtect(cave, at, PAGE_EXECUTE_READWRITE, &old)) {
+      trace_line("pump-cave-protect", GetLastError());
+      return;
+   }
+   std::memcpy(cave, code, at);
+   FlushInstructionCache(GetCurrentProcess(), cave, at);
+   DWORD ignored = 0;
+   VirtualProtect(cave, at, old, &ignored);
+   trace_line("pump-cave", static_cast<unsigned>(
+      reinterpret_cast<std::uintptr_t>(cave) & 0xFFFFFFFFu));
+   trace_line("pump-cave-size", static_cast<unsigned>(at));
+   DWORD threadId = 0;
+   HANDLE thread = CreateThread(nullptr, 0,
+      reinterpret_cast<LPTHREAD_START_ROUTINE>(cave), nullptr, 0, &threadId);
+   // A thread started from this image never ran at all, so whether this one is
+   // scheduled is the first thing the trace has to answer.
+   trace_line("pump-cave-thread", thread != nullptr ? 1U : 0U);
+   if (thread != nullptr) CloseHandle(thread);
+}
+
+// ── process mitigations ───────────────────────────────────────────────────────
+// The cave was refused by the client's own policy, not by the cave walker:
+// VirtualProtect over a padding run in a system DLL returned 1655
+// (ERROR_DYNAMIC_CODE_BLOCKED).  Read back what this process actually runs under,
+// so the refusal is a recorded fact instead of an inference.
+void trace_mitigations()
+{
+   using QueryFn = BOOL(WINAPI *)(HANDLE, int, void *, SIZE_T);
+   HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
+   auto query = kernel != nullptr
+      ? reinterpret_cast<QueryFn>(GetProcAddress(kernel, "GetProcessMitigationPolicy"))
+      : nullptr;
+   if (query == nullptr) { trace_line("mitig-query-none", 1); return; }
+   struct Policy { unsigned flags; };
+   Policy dynamicCode{};
+   // 2 = ProcessDynamicCodePolicy, 6 = extension point, 8 = signature,
+   // 10 = image load.  Bit 0 of each is the enforcing flag.
+   if (query(GetCurrentProcess(), 2, &dynamicCode, sizeof(dynamicCode)))
+      trace_line("mitig-dyncode", dynamicCode.flags);
+   else
+      trace_line("mitig-dyncode-err", GetLastError());
+   Policy extension{};
+   if (query(GetCurrentProcess(), 6, &extension, sizeof(extension)))
+      trace_line("mitig-extension", extension.flags);
+   Policy signature{};
+   if (query(GetCurrentProcess(), 8, &signature, sizeof(signature)))
+      trace_line("mitig-signature", signature.flags);
+   Policy imageLoad{};
+   if (query(GetCurrentProcess(), 10, &imageLoad, sizeof(imageLoad)))
+      trace_line("mitig-imageload", imageLoad.flags);
+}
+
+void start_pump()
+{
+   trace_mitigations();
+   // Off by default.  Measured: the copied count holds 60/s with zero faults, and
+   // the client ends the session 7-14 s after sustained execution out of this
+   // image starts - the persistent loop and the short timer callback both.  The
+   // shipped route stays the one measured window; this is armed by name.
+   if (!flag_present(L"prismshade-pump.flag")) return;
+   if (InterlockedCompareExchange(&gPumpStarted, 1, 0) != 0) return;
+   // The cave executor is a shape of its own: arming the timer as well would make
+   // a death unattributable.
+   if (flag_present(L"prismshade-pump-cave.flag")) {
+      trace_line("pump-executor", 3);
+      start_cave_executor();
+      return;
+   }
+   trace_line("pump-executor", 1);
+   HANDLE timer = nullptr;
+   const BOOL armed = CreateTimerQueueTimer(&timer, nullptr, ps_pump_timer, nullptr,
+      50, 16, WT_EXECUTEINTIMERTHREAD);
+   trace_line("pump-timer-armed", armed ? 1U : 0U);
+   // The persistent loop keeps a frame of this image on a pool thread for the whole
+   // session; a short timer callback unwinds to pool code between ticks.  Only the
+   // timer is armed unless the loop is asked for by name.
+   if (flag_present(L"prismshade-pump-loop.flag")) {
+      const BOOL queued = QueueUserWorkItem(ps_pump_loop, nullptr, 0) != FALSE;
+      trace_line("pump-work-armed", queued ? 1U : 0U);
+   } else {
+      trace_line("pump-loop-off", 1);
+   }
+}
+
+
 // The render thread stamps the stage it is in; the watchdog keeps writing it out.
 // When the client hangs mid-call, the render thread stops advancing and this is
 // the only evidence left - the process stays alive, audio keeps playing.
@@ -438,7 +744,9 @@ void STDMETHODCALLTYPE ps_clear_depth(ID3D11DeviceContext *context, ID3D11DepthS
    if (!flag_present(L"prismshade-present-nocap.flag") && view != nullptr) {
       static DWORD lastCopy = 0;
       const DWORD now = GetTickCount();
-      if (lastCopy == 0 || now - lastCopy >= 60) {
+      // 16 ms so a per-frame entry can publish at the display rate; the
+      // old 60 ms cap limited the whole route to 16 fps.
+      if (lastCopy == 0 || now - lastCopy >= 16) {
          lastCopy = now;
          gClearStage = 3;
          __try {
@@ -1020,7 +1328,7 @@ void capture_from_context()
 // them: the run that only tried a fixed list of DLLs found no cave at all and
 // returned before the clone.  Padding runs of 0x00 / 0xCC / 0x90 of sixteen bytes
 // or more are what a thunk needs.
-bool cave_run(const std::uint8_t *begin, SIZE_T size, std::uint8_t **found)
+bool cave_run(const std::uint8_t *begin, SIZE_T size, SIZE_T need, std::uint8_t **found)
 {
    SIZE_T run = 0;
    std::uint8_t kind = 0;
@@ -1029,8 +1337,8 @@ bool cave_run(const std::uint8_t *begin, SIZE_T size, std::uint8_t **found)
       const bool pad = value == 0x00 || value == 0xCC || value == 0x90;
       if (pad && (run == 0 || value == kind)) {
          kind = value;
-         if (++run >= 16) {
-            *found = const_cast<std::uint8_t *>(begin + offset - 15);
+         if (++run >= need) {
+            *found = const_cast<std::uint8_t *>(begin + offset - (need - 1));
             return true;
          }
       } else if (pad) {
@@ -1043,7 +1351,7 @@ bool cave_run(const std::uint8_t *begin, SIZE_T size, std::uint8_t **found)
    return false;
 }
 
-void *find_cave()
+void *find_cave(SIZE_T need)
 {
    const DWORD pid = GetCurrentProcessId();
    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
@@ -1054,6 +1362,16 @@ void *find_cave()
    entry.dwSize = sizeof(entry);
    if (Module32FirstW(snapshot, &entry)) {
       do {
+         // Never this client's own modules: their .text is hashed, and a rewritten
+         // byte there is a different failure than the one being measured.
+         bool ownModule = false;
+         for (const wchar_t *name = entry.szModule; name[0] != 0 && name[1] != 0
+              && name[2] != 0; ++name) {
+            if ((name[0] == L'o' || name[0] == L'O')
+                && (name[1] == L'b' || name[1] == L'B')
+                && (name[2] == L'l' || name[2] == L'L')) { ownModule = true; break; }
+         }
+         if (ownModule) continue;
          const auto *base = reinterpret_cast<const std::uint8_t *>(entry.modBaseAddr);
          if (base == nullptr) continue;
          const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
@@ -1066,7 +1384,7 @@ void *find_cave()
             if ((section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
             std::uint8_t *candidate = nullptr;
             const auto *begin = base + section[i].VirtualAddress;
-            if (cave_run(begin, section[i].Misc.VirtualSize, &candidate)) {
+            if (cave_run(begin, section[i].Misc.VirtualSize, need, &candidate)) {
                found = candidate;
                break;
             }

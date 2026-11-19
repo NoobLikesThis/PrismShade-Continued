@@ -20,6 +20,12 @@ HANDLE gReaderSection = nullptr;
 const ProxyDepthRecord *gReaderView = nullptr;
 
 ComPtr<ID3D11Texture2D> gStaging;
+// The resolve target is rebuilt only when the shape changes.  Creating one
+// per take put sixty 8 MB surfaces a second on the client's device, which is
+// the kind of churn that ends a session by itself.
+ComPtr<ID3D11Texture2D> gResolve;
+ComPtr<ID3D11Device> gResolveDevice;
+D3D11_TEXTURE2D_DESC gResolveDesc{};
 ComPtr<ID3D11Device> gStagingDevice;
 D3D11_TEXTURE2D_DESC gStagingDesc{};
 std::uint64_t gHandle = 0;
@@ -116,11 +122,20 @@ bool proxy_depth_capture(ID3D11Device *device, ID3D11DeviceContext *context,
       single.MiscFlags = 0;
       if (single.Format == DXGI_FORMAT_D32_FLOAT) single.Format = DXGI_FORMAT_R32_FLOAT;
       gCaptureStage = 12;
-      if (FAILED(device->CreateTexture2D(&single, nullptr, resolved.GetAddressOf()))) return false;
+      const bool reuse = gResolve != nullptr && gResolveDevice.Get() == device
+         && gResolveDesc.Width == single.Width && gResolveDesc.Height == single.Height
+         && gResolveDesc.Format == single.Format;
+      if (!reuse) {
+         resolved.Reset();
+         if (FAILED(device->CreateTexture2D(&single, nullptr, resolved.GetAddressOf()))) return false;
+         gResolve = resolved;
+         gResolveDevice = device;
+         gResolveDesc = single;
+      }
       // ResolveSubresource needs a typeless or matching format pair; D32 resolves
       // to R32_FLOAT on every D3D11 driver this client runs on.
-      context->ResolveSubresource(resolved.Get(), 0, depth, 0, single.Format);
-      surface = resolved.Get();
+      context->ResolveSubresource(gResolve.Get(), 0, depth, 0, gResolveDesc.Format);
+      surface = gResolve.Get();
    }
 
    const std::size_t rowBytes = static_cast<std::size_t>(source.Width) * 4U;
