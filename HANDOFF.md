@@ -1,5 +1,25 @@
 # twenty-ninth pass - the pool route ships depth, and the tail was the death
 
+## The live bisect of 20:1x-20:3x - what actually survives
+
+Cells against a live client, one variable at a time, driver scripts
+`live-test.ps1` / `live-test-maponly.ps1` in the kit folder:
+
+| cell | shape | result |
+|---|---|---|
+| 19:4x x2 | entry-patch route (window and standing) | dead 2.2 s after the FIRST flip, `protect 0xc000010a` |
+| 19:5x | clone capture install, compiled delivery | renderer frozen ~40 s, `fault rip=0x0` in ntdll pool code |
+| 20:2x | compiled delivery, capture disarmed, nvidia overlay running | frozen again |
+| 20:3x A | **map only, no dispatch, nvidia overlay killed** | **alive 2+ min, responding** |
+| 20:3x B | **map + entry (TP_DIRECT, compiled export, private pool), capture disarmed, nvidia killed** | **alive 2.5+ min, responding, stage 6** |
+
+The measured survivors on this client build: the mapped image with the
+compiled-entry delivery is **not** the poison. The two things that end the
+session are the ones HANDOFF already measured - the vptr flip (capture
+install) and, until proven otherwise, the NVIDIA overlay's own hooking
+interacting with the client while ours runs. `no-capture.txt` beside the host
+disarms the capture.
+
 ## Standing ruling - the external raster is out
 
 Olivia, 20:1x: the external raster is **banned from the shipped path**. It is
