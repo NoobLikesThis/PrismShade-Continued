@@ -1366,6 +1366,39 @@ int external_command(int count, wchar_t **arguments)
       if (sharedState > 0) {
          std::vector<float> none;
          server.submit(sharedHeader, none);
+         // Window mode keeps the depth coming after the mapper's own cycle budget
+         // ends: the mapper re-arms for PRISMSHADE_CYCLES windows, and this clock
+         // takes over for the rest of the session.  One window, restored, re-armed
+         // from nothing each time - the entry is never left standing, which is the
+         // rule the "rearm=disabled" line was protecting in the standing-patch era.
+         // A re-arm fires only when the published sequence has been quiet for a
+         // full hold+idle, so a healthy stream is never touched.
+         {
+            static ULONGLONG lastRearm = 0;
+            static std::uint64_t lastSeq = 0;            wchar_t holdText[16]{};
+            const DWORD holdMs =
+               GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS", holdText, 16) > 0
+                  ? static_cast<DWORD>(_wtoi(holdText)) : 0;
+            if (holdMs > 0) {
+               wchar_t idleText[16]{};
+               const DWORD idleMs =
+                  GetEnvironmentVariableW(L"PRISMSHADE_CYCLE_IDLE_MS", idleText, 16) > 0
+                     ? static_cast<DWORD>(_wtoi(idleText)) : 1500;
+               const ULONGLONG nowTick = GetTickCount64();
+               if (sharedHeader.frame != lastSeq) {
+                  lastSeq = sharedHeader.frame;
+                  lastRearm = nowTick;
+               } else if (nowTick - lastRearm >= holdMs + idleMs) {
+                  lastRearm = nowTick;
+                  if (manual_map_rearm_clear(target)) {
+                     std::printf("EXTERNAL rearm frame=%llu quiet=%llu ms\n",
+                        static_cast<unsigned long long>(lastSeq),
+                        static_cast<unsigned long long>(nowTick - lastRearm));
+                     std::fflush(stdout);
+                  }
+               }
+            }
+         }
          // Unconditional: this is the line that proves real depth is flowing, and
          // it used to be hidden behind the point dump.  The 16:16 run took this
          // branch 3481 times, wrote nothing about it, and the only visible number

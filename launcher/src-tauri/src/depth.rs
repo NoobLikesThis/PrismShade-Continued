@@ -192,13 +192,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    ] {
       let _ = std::fs::remove_file(temp.join(stale));
    }
-   // The patch STANDS.  The 2 s restore window that used to run here belonged to
-   // the producer route and its return tail, both retired 19 Nov: with the park
-   // tail the delivery worker never resumes the pool loop, the standing patch
-   // streamed 212 fresh records in 55 s on the bench, and closing the window
-   // after 2 s is what would make the depth go silent again.  No
-   // PRISMSHADE_RESTORE_MS, no cycles, no code-patch flag.
-   // The producer/pipe route (LOAD_PROXY) is retired with it: the stub is the
+   // The patch STANDS only inside its window.  The 19:13 GUI run measured the
+   // standing shape against the live client: both relays landed, the clear
+   // detour sampled at 1.39 s, and the client's own guard pulled the floor out
+   // at 1.84 s (rip in a freed d3d11 page, 0xC0000005).  The 2 s restored
+   // window is the shape the record shows surviving with real depth (alive
+   // 258 s), so the window is on and the host re-arms it every cycle.
+   // The producer/pipe route (LOAD_PROXY) is retired: the stub is the
    // producer, it publishes the shared surface on the bridge, and the host
    // forwards the handle to the overlay.
    // The park tail is the mapper's default since 19 Nov; the return tail (the
@@ -226,9 +226,25 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // entry-patch route: the stub publishes the relay record, the host
       // builds the trampoline and flips the entry from outside, and the
       // detour samples on the client's own render thread.
+      // Window mode: the standing patch ended the live session 1.8 s after the
+      // second relay landed (19:13 GUI run, rip in a freed d3d11 page), while a
+      // 2 s restored window is the measured survivor (real depth, alive 258 s).
+      // With PRISMSHADE_RESTORE_MS on, the mapper arms single-site window mode:
+      // one site (the clear, the one that carries the view), the copy inside
+      // its detour, and the host re-arms the window every cycle - depth bursts
+      // every ~3.5 s for as long as the session lives.
       .env("PRISMSHADE_BODY_STAGE", "24")
       .env("PRISMSHADE_PATCH_SWAPCHAIN", "1")
       .env("PRISMSHADE_ARM_STUB", "1")
+      .env("PRISMSHADE_RESTORE_MS",
+         std::env::var("PRISMSHADE_LAUNCHER_HOLD_MS").unwrap_or_else(|_| "2000".to_string()))
+      // One mapper cycle: the mapper opens and restores the first window itself,
+      // and the depth host's re-arm clock takes over for the rest of the
+      // session, so the two never double-write the same entry.
+      .env("PRISMSHADE_CYCLES",
+         std::env::var("PRISMSHADE_LAUNCHER_CYCLES").unwrap_or_else(|_| "1".to_string()))
+      .env("PRISMSHADE_CYCLE_IDLE_MS",
+         std::env::var("PRISMSHADE_LAUNCHER_IDLE_MS").unwrap_or_else(|_| "1500".to_string()))
       .stdin(Stdio::null())
       .stdout(Stdio::from(file.try_clone().map_err(|error| error.to_string())?))
       .stderr(Stdio::from(file));

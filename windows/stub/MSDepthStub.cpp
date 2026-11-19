@@ -605,15 +605,30 @@ static void STDMETHODCALLTYPE hook_clear_depth_body(ID3D11DeviceContext *context
       }
    }
    if (returned) advance_relay();
+   // Window mode: the copy runs here, BEFORE the view-capture guard.  The
+   // client clears the same depth view every frame, so the capture block below
+   // exits on its second call and a copy placed after it would publish once and
+   // never again - the one-record window the first bench cell measured.  The
+   // view for the copy comes from the held capture, which the first clear
+   // filled; later clears skip the re-capture and still copy.
+   // The 477 ms death this site once measured was a standing patch and the
+   // return tail, both retired since; the shape that survives the live client
+   // with a copy is one site inside a restored window (2 s: real depth, alive
+   // 258 s), and in that shape slot 9 is never patched, so the clear is the
+   // only place the view can be copied from.  The frame-edge lockstep and the
+   // busy flag inside the copy path keep the client's command stream free
+   // outside the window's two seconds.
+   if (gBridge.usable() && gBridge.size > 0x3B8
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x3B8) != 0) {
+      sample_bound_depth();
+   }
    if (view == nullptr || view == captured_view()) return;
    view->AddRef();
    ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), view));
    if (previous != nullptr) previous->Release();
    relay_count(3);
-   // The clear holds the view and nothing else: issuing the copy from inside this
-   // detour is what ended the client 477 ms after entry (stage 108 then 84, the
-   // free-page rip).  The sampler runs from slot 9 instead.
 }
 
 // Sampling rides the client's own OMSetRenderTargets, on the thread that owns the
@@ -2052,6 +2067,18 @@ static bool publish_relay_patch(int index)
 static void advance_relay()
 {
    if (!gRelayGroup || gRelayEntry >= 4) return;
+   // Window mode (bridge 0x3B8, set by the mapper when PRISMSHADE_RESTORE_MS is
+   // on): one site only.  The clear is the site that carries the depth view and
+   // the only one the live client has survived patched at all; the standing
+   // two-site shape ended 1.8 s after the second relay landed (19:13 GUI run,
+   // rip in a freed d3d11 page).  With the word set the chain stops here and
+   // the clear detour runs the copy itself.
+   if (gRelayEntry >= 3 && gBridge.usable() && gBridge.size > 0x3B8
+       && *reinterpret_cast<volatile std::uint64_t *>(
+             static_cast<std::uintptr_t>(gBridge.base) + 0x3B8) != 0) {
+      if (gStage != nullptr) *gStage = 135;   // 135: single-site window, chain stops
+      return;
+   }
    if (!gBridge.usable() || gBridge.size < pw::BridgeRelayAckOffset + 8) return;
    auto *ack = reinterpret_cast<volatile std::uint64_t *>(
       static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeRelayAckOffset);

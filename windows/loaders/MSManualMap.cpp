@@ -3403,6 +3403,24 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                   else
                      log("MANUALMAP om patch: entry will be patched, no Dr1\n");
                }
+                // Window mode: the patch is restored on a clock (PRISMSHADE_RESTORE_MS),
+                // the only shape that has ever survived the live client with a copy
+                // in it (2 s window: real depth, alive 258 s).  A standing patch ended
+                // the live session 1.8 s after the second relay landed (19:13 GUI run,
+                // rip in a freed d3d11 page).  The word tells the stub two things:
+                // hand over one site only (the clear), and let the clear detour run
+                // the copy, because slot 9 is never patched in this shape.
+                {
+                   wchar_t restoreText[16]{};
+                   if (GetEnvironmentVariableW(L"PRISMSHADE_RESTORE_MS",
+                          restoreText, 16) > 0 && _wtoi(restoreText) > 0) {
+                      DWORD64 windowMode = 1;
+                      if (!write_remote(process, bridge + 0x3B8, &windowMode, sizeof(windowMode)))
+                         log("MANUALMAP window-mode-write-failed\n");
+                      else
+                         log("MANUALMAP window mode: one site, restored on a clock\n");
+                   }
+                }
                 // Bisect: stop right before the trampoline copy, so a survivor
                 // proves the copy is the kill and a death puts it earlier.
                 if (flag_file_present(L"prismshade-om-stop-before-copy.flag")) {
