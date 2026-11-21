@@ -1321,3 +1321,46 @@ receives it with `CopyResource`, both sides the same format.
   `BENCH survived 4s stage=101 depth-records=16`.
 - Live client at graphics 10: `WATCH msaa format=39 samples=4 size=1920x1080 stage=4`,
   overlay `DEPTH status=7 ... size=1920x1080 uploaded=1 validated=1 shared=1`.
+
+## 12h.16 Where the slot is written decides whether depth ever appears (2026-11-21)
+
+Graphics 9 and 10 were publishing a correct surface and still showing nothing
+after a reboot.  The arm was not the problem - `depth-3632.log` ends with
+`patchom=1 slot=33 ok=1` - but the overlay log has no `BRIDGE gpu` line at all,
+so the body was never called.  The slot had been written into a table the client
+had before it built the one it renders with.
+
+The measured rule: **arm against a client that is already up**, not against one
+the launcher just started.
+
+| arm point | result |
+|---|---|
+| launcher Start, which also boots the client | `patchom=1 ok=1`, no `BRIDGE gpu`, no depth at any level |
+| inside a place, slot written again (`patchom` run by hand) | depth at 10, `validated=1` |
+| client booted outside a game, then Start | every graphics level works, and switching levels keeps working |
+
+This is the same order the MV loader uses.  `eurotrucks2.exe` is a packed
+in-process overlay - every section name is scrambled and there is no readable
+depth code in it - but its imports say what it is: `d3d11`, `d3dcompiler_47`,
+`dxgi`, `dwmapi`, `avrt`.  It makes its own device and compiles its own shaders,
+and the user boots Roblox first and attaches afterwards, so whatever it hooks is
+the device that exists.
+
+### What the launcher does now
+
+`depth::start` runs the arm against a live client before it starts the
+supervisor, so pressing Start with Roblox already open repeats the slot write
+against the current table.  The supervisor still arms once per client.
+
+It is a user action on purpose.  A background re-arm every five seconds scanned
+the client's memory, found tables that already carried the hook, and one pass
+faulted the injector (`0xC0000005`).  `patchom` also refuses a slot that already
+holds the hook now, so an accidental repeat cannot write the seed over a live
+table.
+
+### Checking it
+
+`logs\overlay-*.log` must show `BRIDGE gpu handle=... 1920x1080` and then
+`DEPTH status=7 ... uploaded=1 validated=1 shared=1`.  A session with
+`patchom=1 ok=1` and no `BRIDGE gpu` line is this fault, not a depth fault:
+restart the client, or press Start again with the client already up.

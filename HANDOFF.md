@@ -28,6 +28,15 @@ means restarting Roblox.
 Measured live at graphics 10: `WATCH msaa format=39 samples=4 size=1920x1080 stage=4`
 and overlay `DEPTH status=7 ... uploaded=1 validated=1 shared=1`.
 
+**Arm against a client that is already up.** A session can log `patchom=1 ok=1`
+and still never call the stub, if the slot went into a table the client had
+before it built the one it renders with. Boot Roblox first, then Start; every
+graphics level works from there, switching levels included. That is the order the
+MV loader uses (`eurotrucks2.exe` is a packed in-process overlay importing d3d11,
+d3dcompiler_47 and dxgi - boot the client, attach afterwards). A session with
+`patchom=1 ok=1` and no `BRIDGE gpu` line in the overlay log is this fault, not a
+depth fault. See section 12h.16.
+
 # twenty-ninth pass - the pool route ships depth, and the tail was the death
 
 ## The live bisect of 20:1x-20:3x - what actually survives
