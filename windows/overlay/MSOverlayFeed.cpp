@@ -1,6 +1,7 @@
 #include "MSOverlayFeed.h"
 
 #include "../bridge/MSBridgeLayout.h"
+#include "../transport/MSBridgeRing.h"
 
 #include <exception>
 
@@ -138,6 +139,71 @@ void OverlayFeed::receive_depth()
 // header at 0xB88) and writes nothing to the pipe, so without this the overlay
 // comes up with no depth at all.  It only publishes when the pipe is not
 // producing, and only when the thumbnail's sample counter has moved.
+// Drains the client's pass-order ring into a file while the flag exists. The ring
+// itself is written by the stub, which cannot open files; this side has a CRT and
+// already holds a read handle on the client.
+void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
+{
+   namespace ring = prismshade::windows::bridge;
+   static FILE *file = nullptr;
+   static std::uint32_t last = 0;
+   static DWORD lastCheck = 0;
+   static std::vector<ring::PassRingEntry> entries(ring::kPassRingCapacity);
+
+   const DWORD now = GetTickCount();
+   if (file == nullptr || now - lastCheck > 1000) {
+      lastCheck = now;
+      wchar_t folder[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) == 0) return;
+      wchar_t flag[MAX_PATH]{};
+      _snwprintf_s(flag, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order.flag", folder);
+      const bool wanted = GetFileAttributesW(flag) != INVALID_FILE_ATTRIBUTES;
+      if (wanted && file == nullptr) {
+         wchar_t path[MAX_PATH]{};
+         _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-pass-order-%lu.log", folder,
+            static_cast<unsigned long>(pid));
+         FILE *opened = nullptr;
+         if (_wfopen_s(&opened, path, L"w") == 0 && opened != nullptr) {
+            file = opened;
+            last = 0;
+            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth\n",
+               static_cast<unsigned long>(pid));
+            std::fflush(file);
+         }
+      } else if (!wanted && file != nullptr) {
+         std::fclose(file);
+         file = nullptr;
+      }
+   }
+   if (file == nullptr) return;
+
+   ring::PassRingHeader header{};
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ring::kPassRingOffset), &header,
+          sizeof(header), nullptr)) {
+      return;
+   }
+   if (header.write == last) return;
+
+   std::uint32_t from = last;
+   if (header.write - from > ring::kPassRingCapacity) {
+      // The ring wrapped while this side was away; take what is still there.
+      from = header.write - ring::kPassRingCapacity;
+   }
+   const std::size_t bytes = static_cast<std::size_t>(ring::kPassRingCapacity) * sizeof(ring::PassRingEntry);
+   if (!ReadProcessMemory(process,
+          reinterpret_cast<LPCVOID>(base + ring::kPassRingOffset + sizeof(ring::PassRingHeader)),
+          entries.data(), bytes, nullptr)) {
+      return;
+   }
+   for (std::uint32_t sequence = from; sequence != header.write; ++sequence) {
+      const ring::PassRingEntry &entry = entries[sequence % ring::kPassRingCapacity];
+      if (entry.sequence != sequence) continue;   // overwritten before it was read
+      std::fprintf(file, "%u %u %u %u\n", entry.sequence, entry.kind, entry.targets, entry.depth);
+   }
+   std::fflush(file);
+   last = header.write;
+}
+
 void OverlayFeed::receive_bridge()
 {
    const std::uintptr_t kThumb = 0xC00;
@@ -193,6 +259,7 @@ void OverlayFeed::receive_bridge()
          WaitForSingleObject(stopped_.get(), 500);
          continue;
       }
+      drain_pass_ring(process, base, process_);
       // Full-resolution path first: the stub copies the client's depth into a
       // MISC_SHARED texture every frame and publishes the legacy shared handle.
       // The renderer opens it once and samples it straight off the GPU, so the

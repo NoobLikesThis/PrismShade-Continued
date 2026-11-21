@@ -12,6 +12,7 @@
 
 #include "../loaders/MSManualMap.h"
 #include "../bridge/MSBridgeLayout.h"
+#include "../transport/MSBridgeRing.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
 #include "MSMsaaResolveBytes.h"
@@ -605,6 +606,28 @@ static void relay_count(int index)
    *slot = *slot + 1;
 }
 
+// The pass-order ring. Plain stores into the bridge page the host already owns -
+// no allocation, no imports, nothing this image cannot do. A write that would
+// leave the page is dropped rather than trusted: a short page is a refused
+// order, never a overrun.
+static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth)
+{
+   if (!gBridge.usable()) return;
+   const std::uintptr_t base = static_cast<std::uintptr_t>(gBridge.base);
+   if (gBridge.size < pw::bridge::kPassRingOffset + pw::bridge::kPassRingBytes) return;
+
+   auto *header = reinterpret_cast<volatile pw::bridge::PassRingHeader *>(base + pw::bridge::kPassRingOffset);
+   const std::uint32_t write = header->write;
+   auto *entries = reinterpret_cast<volatile pw::bridge::PassRingEntry *>(
+      base + pw::bridge::kPassRingOffset + sizeof(pw::bridge::PassRingHeader));
+   volatile pw::bridge::PassRingEntry *entry = &entries[write % pw::bridge::kPassRingCapacity];
+   entry->sequence = write;
+   entry->kind = kind;
+   entry->targets = targets;
+   entry->depth = depth;
+   header->write = write + 1;
+}
+
 // Declared before the clear body: that detour is the only patched entry now, so
 // it is the one that samples, and the sampler sits further down the file.
 bool sample_bound_depth();
@@ -620,6 +643,7 @@ static void STDMETHODCALLTYPE hook_clear_depth_body(ID3D11DeviceContext *context
    const auto original = reinterpret_cast<ClearDepthStencilViewFn>(gOriginalClear);
    if (gStage != nullptr) *gStage = 108;   // 108: the clear detour is live
    relay_count(2);
+   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::DepthClear), clearFlags, view != nullptr ? 1U : 0U);
    // The trampoline is the client's own prologue replayed; a bad steal, a
    // relative branch that no longer reaches, or a trampoline page that lost its
    // protection faults on the first call.  Unguarded, that exception walks out of
@@ -725,6 +749,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
       }
    }
    if (replayed && gStage != nullptr) *gStage = 105;   // 105: the real entry returned
+   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
    if (gOMNoTrampoline) rearm_om_on_self();
    // No validation and no reference churn on a call that runs thousands of times
    // a frame: this path only ever sees the view the client itself just bound, and
@@ -806,6 +831,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
    UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    relay_count(1);
+   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
    const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
    // Same guard as the clear detour: this slot is the second relay entry the host
    // patches, and an unhandled fault in its trampoline takes the client with it.
