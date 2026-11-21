@@ -14,17 +14,43 @@ If it has none — if the interface is drawn straight into the back buffer after
 scene with no separable pass — the feature is not buildable on this client and the
 spike stops there.
 
-## Why it is observation first
+## Do we already have a vantage point?
 
-The repo already paid for the alternative. `docs/re/2026-11-20-mv-shared-depth.md`
-§12h.2 and §12h.5 record what happened when a detour was installed in the
-client's present path: `dxgi!Present` patched at all — even a detour that only
-forwards — produced three presents and no heartbeat. Later, patching a code page
-in the client ended sessions inside ~50 s.
+Yes — and it is the one the repo measured as survivable. The mapped stub already
+patches the client's immediate-context slots, not Present:
 
-So no hook goes in to find the seam. The seam is found from outside, with the
-tools this repository already uses: the external read-only mapper, ETW captures
-and the draw-sequence samplers under `refs/`.
+| slot | call | state |
+| --- | --- | --- |
+| 8 | `Present` | **not** patched — this is the one that killed sessions |
+| 32 | `OMSetRenderTargets` | patched, forwards |
+| 33 | `OMSetRenderTargetsAndUnorderedAccessViews` | patched, forwards; 55 500 calls and 185 heartbeats in one menu session, 41 700 in a place |
+| 52 | `ClearDepthStencilView` | patched; the call the client hands its depth view to |
+
+`windows/stub/MSDepthStub.cpp` holds those constants and the detours already
+forward without changing behaviour. So the frame's *pass order* is observable
+from inside the client today, on the route that survives, with no new hook and no
+Present detour.
+
+`OMSetRenderTargets` is exactly the right vantage point: a UI pass is a render
+target bind, and a separate UI target is a bind to a texture the scene never
+touched.
+
+## The observation run
+
+1. Boot a place with the current depth route armed, so the frame is real and the
+   client is in the state we would be grading.
+2. Extend the stub with an opt-in sequence log (environment flag, off by
+   default): for each `OMSetRenderTargets` and `ClearDepthStencilView`, a line
+   with the present counter, the target count, each target's format and size, and
+   the draw count since the last present.
+3. Capture once with the interface visible and once with it hidden. The UI binds
+   are the difference between the two sequences.
+
+That diff is the deliverable: either it names a boundary or it shows there is
+none.
+
+No rendering changes in this step: the detours keep forwarding exactly as they do
+now, and the log is gated behind a flag that is off unless a session sets it.
 
 ## What we are looking for
 
