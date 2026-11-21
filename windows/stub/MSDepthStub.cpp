@@ -14,6 +14,7 @@
 #include "../bridge/MSBridgeLayout.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
+#include "MSMsaaResolveBytes.h"
 
 #include <d3d11.h>
 #include <d3d11_4.h>   // ID3D11Multithread: the legal cross-thread context lock
@@ -2725,6 +2726,125 @@ static void note_msaa(DXGI_FORMAT format, UINT samples, UINT width, UINT height,
    note[0] = 0x4d534141ULL;   // "MSAA": written last, so a torn read is visible
 }
 
+// The multisampled resolve, as a shader pass (see MSMsaaResolve.hlsl): D3D11 has
+// no depth resolve, so ResolveSubresource did nothing and the surface stayed
+// constant.  This runs on the client's render thread in the middle of its frame,
+// so every piece of state it touches is saved and put back.
+static ID3D11VertexShader *gMsaaVs = nullptr;
+static ID3D11PixelShader *gMsaaPs = nullptr;
+static ID3D11RasterizerState *gMsaaRaster = nullptr;
+static ID3D11Device *gMsaaDevice = nullptr;
+
+static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *source,
+   ID3D11Texture2D *target, UINT width, UINT height)
+{
+   ID3D11Device *device = nullptr;
+   source->GetDevice(&device);
+   if (device == nullptr) return false;
+   if (gMsaaDevice != device) {
+      if (gMsaaVs != nullptr) { gMsaaVs->Release(); gMsaaVs = nullptr; }
+      if (gMsaaPs != nullptr) { gMsaaPs->Release(); gMsaaPs = nullptr; }
+      if (gMsaaRaster != nullptr) { gMsaaRaster->Release(); gMsaaRaster = nullptr; }
+      if (gMsaaDevice != nullptr) gMsaaDevice->Release();
+      gMsaaDevice = device;
+      device->CreateVertexShader(g_msaaVsBytes, sizeof(g_msaaVsBytes), nullptr, &gMsaaVs);
+      device->CreatePixelShader(g_msaaPsBytes, sizeof(g_msaaPsBytes), nullptr, &gMsaaPs);
+      D3D11_RASTERIZER_DESC raster{};
+      raster.FillMode = D3D11_FILL_SOLID;
+      raster.CullMode = D3D11_CULL_NONE;
+      raster.DepthClipEnable = TRUE;
+      device->CreateRasterizerState(&raster, &gMsaaRaster);
+   } else {
+      device->Release();
+   }
+   if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDevice == nullptr) return false;
+
+   D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
+   sourceView.Format = DXGI_FORMAT_R32_FLOAT;
+   sourceView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+   ID3D11ShaderResourceView *input = nullptr;
+   if (FAILED(gMsaaDevice->CreateShaderResourceView(source, &sourceView, &input))
+       || input == nullptr) {
+      return false;
+   }
+   D3D11_RENDER_TARGET_VIEW_DESC targetView{};
+   targetView.Format = DXGI_FORMAT_R32_FLOAT;
+   targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+   targetView.Texture2D.MipSlice = 0;
+   ID3D11RenderTargetView *output = nullptr;
+   if (FAILED(gMsaaDevice->CreateRenderTargetView(target, &targetView, &output))
+       || output == nullptr) {
+      input->Release();
+      return false;
+   }
+
+   ID3D11RenderTargetView *savedTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+   ID3D11DepthStencilView *savedDepth = nullptr;
+   context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedTargets, &savedDepth);
+   UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   D3D11_VIEWPORT savedViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
+   context->RSGetViewports(&viewportCount, savedViewports);
+   ID3D11VertexShader *savedVs = nullptr;
+   ID3D11PixelShader *savedPs = nullptr;
+   context->VSGetShader(&savedVs, nullptr, nullptr);
+   context->PSGetShader(&savedPs, nullptr, nullptr);
+   ID3D11InputLayout *savedLayout = nullptr;
+   context->IAGetInputLayout(&savedLayout);
+   D3D11_PRIMITIVE_TOPOLOGY savedTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+   context->IAGetPrimitiveTopology(&savedTopology);
+   ID3D11RasterizerState *savedRaster = nullptr;
+   context->RSGetState(&savedRaster);
+   ID3D11ShaderResourceView *savedInput = nullptr;
+   context->PSGetShaderResources(0, 1, &savedInput);
+   ID3D11BlendState *savedBlend = nullptr;
+   FLOAT savedBlendFactor[4]{};
+   UINT savedMask = 0;
+   context->OMGetBlendState(&savedBlend, savedBlendFactor, &savedMask);
+   ID3D11DepthStencilState *savedState = nullptr;
+   UINT savedStencil = 0;
+   context->OMGetDepthStencilState(&savedState, &savedStencil);
+
+   const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(width),
+      static_cast<FLOAT>(height), 0.0f, 1.0f};
+   context->OMSetRenderTargets(1, &output, nullptr);
+   context->RSSetViewports(1, &viewport);
+   context->RSSetState(gMsaaRaster);
+   context->IASetInputLayout(nullptr);
+   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->VSSetShader(gMsaaVs, nullptr, 0);
+   context->PSSetShader(gMsaaPs, nullptr, 0);
+   context->PSSetShaderResources(0, 1, &input);
+   context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context->OMSetDepthStencilState(nullptr, 0);
+   context->Draw(3, 0);
+
+   context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedTargets, savedDepth);
+   context->RSSetViewports(viewportCount, savedViewports);
+   context->RSSetState(savedRaster);
+   context->VSSetShader(savedVs, nullptr, 0);
+   context->PSSetShader(savedPs, nullptr, 0);
+   context->IASetInputLayout(savedLayout);
+   context->IASetPrimitiveTopology(savedTopology);
+   context->PSSetShaderResources(0, 1, &savedInput);
+   context->OMSetBlendState(savedBlend, savedBlendFactor, savedMask);
+   context->OMSetDepthStencilState(savedState, savedStencil);
+
+   for (auto *&saved : savedTargets) {
+      if (saved != nullptr) { saved->Release(); saved = nullptr; }
+   }
+   if (savedDepth != nullptr) savedDepth->Release();
+   if (savedVs != nullptr) savedVs->Release();
+   if (savedPs != nullptr) savedPs->Release();
+   if (savedLayout != nullptr) savedLayout->Release();
+   if (savedRaster != nullptr) savedRaster->Release();
+   if (savedInput != nullptr) savedInput->Release();
+   if (savedBlend != nullptr) savedBlend->Release();
+   if (savedState != nullptr) savedState->Release();
+   output->Release();
+   input->Release();
+   return true;
+}
+
 static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)
 {
    if (context == nullptr || depth == nullptr) return;
@@ -2812,8 +2932,11 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
             }
          }
          if (multisampled) {
+            // The resolve writes into this through a shader pass, so it needs to
+            // be a render target as well as a shader resource.
             D3D11_TEXTURE2D_DESC resolved = shared;
             resolved.MiscFlags = 0;
+            resolved.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             device->CreateTexture2D(&resolved, nullptr, &gGpuResolved);
          }
          device->Release();
@@ -2836,9 +2959,13 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       // Both sides carry the source format, so this resolve is legal: it
       // collapses the multisampled depth into the single-sample surface the
       // shared copy needs.
-      // ResolveSubresource returns void, so the result is proved by the overlay
-      // validating the surface, not by a status here.
-      context->ResolveSubresource(gGpuResolved, 0, texture, 0, resolve_format(desc.Format));
+      // A shader pass, not ResolveSubresource: that one is the colour path and
+      // leaves a depth resource untouched.
+      if (!resolve_msaa_depth(context, texture, gGpuResolved, desc.Width, desc.Height)) {
+         note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 5);
+         texture->Release();
+         return;
+      }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
       context->CopyResource(gGpuShared, gGpuResolved);
    } else {
