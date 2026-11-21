@@ -1,3 +1,33 @@
+# Graphics 9 and 10: multisampled depth, fixed and measured (2026-11-21)
+
+Depth now publishes at every graphics level. 1-8 use the single-sample copy
+measured at 14:32; 9-10 needed a resolve, and D3D11 has no depth resolve:
+
+- `ResolveSubresource` is the colour path - on a depth resource it silently does
+  nothing (`stage=4`, overlay `uploaded=1 validated=0` for 9,567 frames).
+- The macOS engine adds a resolve attachment to the client's own pass with
+  `MTLMultisampleDepthResolveFilterMax`.  D3D11 has no equivalent, so the port
+  records the resolve on a **deferred context** and executes it with
+  `ExecuteCommandList(list, TRUE)` - `restoreContextState` leaves the client's
+  pipeline untouched.  The filter is the max of the subsamples, not sample 0:
+  nearest surface in a reversed-Z buffer.
+- The bytecode is compiled with fxc and committed (`windows/stub/MSMsaaResolveBytes.h`),
+  so the stub carries no d3dcompiler import.  Never add a Win32 import to the
+  stub for diagnostics either - the mapper's import table does not carry it and
+  the call is a jump to nothing (20:08 client crash).  Write into the bridge
+  (`kMsaaNote` 0x1D80) and read it with `watch`.
+
+Three more faults are written up in `docs/re/2026-11-20-mv-shared-depth.md`
+section 12h.15, with the numbers: copying a depth from inside
+`ClearDepthStencilView` removes the device (19:43, 19:53 crashes), a rebuild on
+every shape change produced 400 shared handles and the flicker (now three
+consecutive sightings, never shrink), and a five-second re-arm faulted the
+injector (0xC0000005), so the arm is one-shot again - a graphics-level change
+means restarting Roblox.
+
+Measured live at graphics 10: `WATCH msaa format=39 samples=4 size=1920x1080 stage=4`
+and overlay `DEPTH status=7 ... uploaded=1 validated=1 shared=1`.
+
 # twenty-ninth pass - the pool route ships depth, and the tail was the death
 
 ## The live bisect of 20:1x-20:3x - what actually survives

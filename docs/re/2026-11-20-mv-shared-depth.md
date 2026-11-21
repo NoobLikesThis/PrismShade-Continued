@@ -1258,3 +1258,66 @@ a bar:
 The client is left running on purpose: it is the user's game, not a disposable
 harvest.  A run that ends without the route leaves the previous cache entry
 alone, so the button stays visible until a collect succeeds.
+
+## 12h.15 Graphics 9 and 10: the multisampled depth (2026-11-21)
+
+Graphics 1-8 bind a single-sample depth and the straight `CopyResource` into the
+shared surface is the path measured at 14:32.  Graphics 9 and 10 raise the
+client's MSAA, and every attempt to publish that depth failed differently.  Six
+faults, each with the measurement that proved it:
+
+| # | fault | evidence |
+|---|---|---|
+| 1 | the copy path bailed on `SampleDesc.Count > 1` and published nothing | no `BRIDGE gpu` line at 10, 0 of 1 overlay logs |
+| 2 | `ResolveSubresource` is the colour path; on a depth resource it does nothing | `WATCH msaa format=39 samples=4 stage=4`, overlay `uploaded=1 validated=0` for 9,567 frames |
+| 3 | the file diagnostic called `CreateFileW`/`GetTempPathW` from the manually mapped stub, whose import table does not carry them | client died at 20:08 on the first multisampled depth, no file written |
+| 4 | copying the depth from inside `ClearDepthStencilView` (slot 53) removed the device | clients died at 19:43 and 19:53 within a frame of `PATCHOM index=53` |
+| 5 | the surface was rebuilt on every shape change, and the client alternates two views | 400 distinct handles in one session, picture flickered with each |
+| 6 | a five-second re-arm scanned the client's memory and found already-patched tables | `rearm patchom 33 failed (exit code: 0xc0000005)`, `slot-value` inside our own image |
+
+### The fix: a shader resolve on a deferred context
+
+D3D11 has no depth resolve at all, so the resolve is a pass.  The macOS engine
+does not run one - it adds a resolve attachment to the client's own pass
+(`descriptor.depthAttachment.resolveTexture`, `MTLMultisampleDepthResolveFilterMax`,
+`MTLStoreActionStoreAndMultisampleResolve`) - so the port keeps the two things
+that matter:
+
+1. **The filter is Max, not sample 0.**  In a reversed-Z buffer the largest
+   subsample is the nearest surface, which is what the hyperbolic decode wants;
+   sample 0 was only their snapshot path.
+2. **The pass is recorded on a deferred context** (`ID3D11Device::CreateDeferredContext`)
+   and executed with `ExecuteCommandList(list, TRUE)`.  `restoreContextState = TRUE`
+   leaves the client's pipeline exactly as it was, so nothing of ours leaks into
+   its frame.  Calling `Draw` on the client's immediate context from inside
+   `OMSetRenderTargets` is the shape that had to be hand-saved and restored, and
+   it is not repeated.
+
+The resolve target is a single-sample `R32_TYPELESS` texture with
+`D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET`; the source SRV is
+`D3D11_SRV_DIMENSION_TEXTURE2DMS` with `R32_FLOAT`; the shared surface then
+receives it with `CopyResource`, both sides the same format.
+
+### Rules that came out of it
+
+- **Never add a Win32 import to the stub** to log or diagnose.  The mapper
+  resolves a fixed import table and anything else is a jump to nothing.  Write
+  into the bridge page instead: `kMsaaNote` (0x1D80) carries
+  marker/format/samples/size/stage, and `watch` prints it as
+  `WATCH msaa format= samples= size= stage=`.
+  Stages: 1 packed format refused, 2 no resolve target, 4 resolved and copied,
+  5 the pass could not build its views.
+- **Never copy a depth that is bound as the DSV and being written.**  Slot 53 is
+  not patched for that reason; the export stays in the stub.
+- **A shape change needs three consecutive sightings to win**, and a smaller view
+  can never replace the surface.  A graphics-level change repeats every frame; an
+  alternating pair never repeats twice in a row.
+- **Arm once.**  The slot write is one-shot per client; a periodic re-scan faulted
+  the injector, so a graphics-level change means restarting Roblox.
+
+### Measured
+
+- Bench, 4x target: `BENCH depth ... 640x360 format=41 handle=...`,
+  `BENCH survived 4s stage=101 depth-records=16`.
+- Live client at graphics 10: `WATCH msaa format=39 samples=4 size=1920x1080 stage=4`,
+  overlay `DEPTH status=7 ... size=1920x1080 uploaded=1 validated=1 shared=1`.
