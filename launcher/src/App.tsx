@@ -5,12 +5,14 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
    getSettings,
    kitStatus,
+   offsetsStatus,
    robloxStatus,
    saveSettings,
    sessionStatus,
    startSession,
    SETTINGS_CHANGED,
    type KitStatus,
+   type OffsetsStatus,
    type RobloxStatus,
    type SessionStatus,
    type Settings as SettingsValues,
@@ -28,6 +30,7 @@ import { Shaders } from "./pages/Shaders";
 const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
 const ROBLOX_POLL_MS = 6000;
+const OFFSETS_POLL_MS = 6000;
 
 const EMPTY_KIT: KitStatus = {
    dir: null,
@@ -39,6 +42,13 @@ const EMPTY_KIT: KitStatus = {
    reshade: false,
    addon: "unknown",
    logsDir: null,
+};
+
+const EMPTY_OFFSETS: OffsetsStatus = {
+   installed: null,
+   cached: null,
+   outdated: false,
+   canUpdate: false,
 };
 
 const EMPTY_SESSION: SessionStatus = {
@@ -75,6 +85,7 @@ export default function App() {
    const [kit, refreshKit] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
    const [session, refreshSession] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
    const [roblox, refreshRoblox] = usePoll<RobloxStatus | null>(robloxStatus, ROBLOX_POLL_MS, null);
+   const [offsets, refreshOffsets] = usePoll(offsetsStatus, OFFSETS_POLL_MS, EMPTY_OFFSETS);
    const watcherStarted = useRef(false);
 
    useEffect(() => {
@@ -121,7 +132,8 @@ export default function App() {
       refreshKit();
       refreshSession();
       refreshRoblox();
-   }, [refreshKit, refreshSession, refreshRoblox]);
+      refreshOffsets();
+   }, [refreshKit, refreshSession, refreshRoblox, refreshOffsets]);
 
    if (settings === null) {
       return null;
@@ -147,7 +159,16 @@ export default function App() {
                            transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
                         >
                            {page === "home" ? (
-                              <Home kit={kit} roblox={roblox} session={session} onRefresh={refreshAll} onNavigate={setPage} />
+                              <Home
+                                 kit={kit}
+                                 roblox={roblox}
+                                 session={session}
+                                 offsets={offsets}
+                                 accent={settings.accent}
+                                 onAccent={(accent) => change({ ...settings, accent })}
+                                 onRefresh={refreshAll}
+                                 onNavigate={setPage}
+                              />
                            ) : page === "shaders" ? (
                               <Shaders kitDir={kit.dir} />
                            ) : page === "diagnostics" ? (

@@ -1,3 +1,4 @@
+#include "MSBridgeLayout.h"
 #include "MSDepthPublisher.h"
 #include "../transport/MSWindowsPipe.h"
 #include "../platform/MSProcessLog.h"
@@ -41,13 +42,20 @@ void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    auto *record = reinterpret_cast<volatile BridgeSharedDepth *>(
       static_cast<std::uintptr_t>(bridgeBase) + BridgeSharedOffset);
    record->sequence = record->sequence + 1;
+   MemoryBarrier();
    record->handle = bridge_field(handle, bridgeKey, BridgeLaneSharedHandle);
    record->frame = bridge_field(frame, bridgeKey, BridgeLaneFrame);
    record->width = bridge_field32(width, bridgeKey, BridgeLaneSharedWidth);
    record->height = bridge_field32(height, bridgeKey, BridgeLaneSharedHeight);
    record->format = bridge_field32(format, bridgeKey, BridgeLaneSharedFormat);
    record->reserved = 0;
+   MemoryBarrier();
    record->sequence = record->sequence + 1;
+}
+
+bool publisher_bridge_active()
+{
+   return bridgeBase != 0;
 }
 
 void publisher_mark_detour()
@@ -69,6 +77,7 @@ static void bridge_write(const DepthHeader &header, std::vector<float> &pixels)
    const bool fits = bytes != 0 && pixels.size() >= bytes / sizeof(float)
       && bytes <= bridgeSize - BridgePayloadOffset;
    frame->sequence = frame->sequence + 1;
+   MemoryBarrier();
    frame->headerBytes = bridge_field32(static_cast<std::uint32_t>(DepthHeaderSize), bridgeKey,
       BridgeLaneHeaderBytes);
    frame->payloadBytes = bridge_field32(fits ? static_cast<std::uint32_t>(bytes) : 0, bridgeKey,
@@ -87,6 +96,7 @@ static void bridge_write(const DepthHeader &header, std::vector<float> &pixels)
    frame->reserved = 0;
    if (fits) std::memcpy(reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase)
       + BridgePayloadOffset), pixels.data(), bytes);
+   MemoryBarrier();
    frame->sequence = frame->sequence + 1;
 }
 
@@ -135,11 +145,20 @@ static unsigned int __stdcall worker_entry(void *)
 
 bool publisher_start()
 {
+   // With a bridge set, the page store is the whole publisher and no worker is
+   // needed.  Without one, the pipe worker only exists in a development build:
+   // it would otherwise put a thread, a named pipe and a log file inside the
+   // game for no gain.
+   if (bridgeBase != 0) return false;
+#if defined(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
    stop.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    updated.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!stop || !updated) return false;
    worker.reset(reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, worker_entry, nullptr, 0, nullptr)));
    return static_cast<bool>(worker);
+#else
+   return false;
+#endif
 }
 
 void publisher_stop()
@@ -167,6 +186,18 @@ void publish_depth(const DepthHeader &header, std::vector<float> &pixels)
    else newestPixels.swap(pixels);
    available = true;
    SetEvent(updated.get());
+}
+
+}
+
+namespace prismshade::windows {
+
+void publisher_diag_value(unsigned index, unsigned long long value)
+{
+   if (bridgeBase == 0 || index >= 4) return;
+   auto *slot = reinterpret_cast<volatile unsigned long long *>(
+      static_cast<std::uintptr_t>(bridgeBase) + ::psbridge::kFactoryCounters + index * 8);
+   *slot = value;
 }
 
 }

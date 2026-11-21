@@ -961,7 +961,7 @@ bool install_clear_break_late(MapArg *arg)
    }
    gClearTarget = entry;
    wchar_t name[96]{};
-   _snwprintf_s(name, 96, _TRUNCATE, L"Local\\PrismShadeBreak-%lu",
+   _snwprintf_s(name, 96, _TRUNCATE, L"Local\\obj-%lu-b",
       static_cast<unsigned long>(GetCurrentProcessId()));
    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
       0, 4096, name);
@@ -1679,7 +1679,7 @@ extern "C" int __stdcall ProducerStartup(void *argument)
                // the image is unbacked memory with no module to enumerate.  A named
                // section carries it, the same way the depth record does.
                wchar_t name[96]{};
-               _snwprintf_s(name, 96, _TRUNCATE, L"Local\\PrismShadeRehunt-%lu",
+               _snwprintf_s(name, 96, _TRUNCATE, L"Local\\obj-%lu-a",
                   static_cast<unsigned long>(GetCurrentProcessId()));
                HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
                   PAGE_READWRITE, 0, 4096, name);

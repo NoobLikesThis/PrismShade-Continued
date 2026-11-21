@@ -14,7 +14,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
    const [selected, setSelected] = useState<Set<string>>(() => new Set());
    const [installed, setInstalled] = useState<Set<string>>(() => new Set());
    const [installing, setInstalling] = useState(false);
-   const [progress, setProgress] = useState("");
+   const [progress, setProgress] = useState<{ message: string; value: number } | null>(null);
    const [result, setResult] = useState<InstallResult | null>(null);
    const [stateError, setStateError] = useState("");
    const installActive = useRef(false);
@@ -60,12 +60,15 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
       installActive.current = true;
       setInstalling(true);
       setResult(null);
-      setProgress("Preparing collections…");
+      setProgress({ message: "Preparing collections…", value: 0.02 });
       const picked = catalog.filter((entry) => selected.has(effectKey(entry)));
       let unlisten: UnlistenFn | undefined;
       try {
          unlisten = await listen<{ collection: string; index: number; total: number }>("shader-install-progress", ({ payload }) => {
-            setProgress(`${payload.collection} · ${payload.index} of ${payload.total} collections`);
+            setProgress({
+               message: payload.total > 0 ? `${payload.collection} · ${payload.index} of ${payload.total} collections` : payload.collection,
+               value: payload.total > 0 ? payload.index / payload.total : 0.03,
+            });
          });
          const response = await installShaders(picked.map((entry) => ({ name: entry.name, githubUrl: entry.github_url })));
          setResult(response);
@@ -76,7 +79,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
          setResult({ installed: [], failed: [{ name: "Selection", reason: String(error) }] });
       } finally {
          unlisten?.();
-         setProgress("");
+         setProgress(null);
          setInstalling(false);
          installActive.current = false;
       }
@@ -136,7 +139,17 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                {installing ? <span className="spinner" aria-hidden="true" /> : <RiDownloadLine size={18} aria-hidden="true" />}
                {installing ? `Installing ${selected.size.toLocaleString()} effects…` : selected.size ? `Install ${selected.size.toLocaleString()} effect${selected.size === 1 ? "" : "s"}` : "Select effects to install"}
             </button>
-            {installing ? <span className="effects-progress" role="status">{progress}</span> : null}
+            {progress !== null ? (
+               <div className="progress-bar" role="status" aria-live="polite">
+                  <div className="progress-bar__head">
+                     <span>{progress.message}</span>
+                     <span>{Math.round(progress.value * 100)}%</span>
+                  </div>
+                  <div className="progress-bar__track">
+                     <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
+                  </div>
+               </div>
+            ) : null}
             {result ? <span role="status">{result.installed.length} installed{result.failed.length ? ` · ${result.failed.length} failed` : ""}</span> : null}
          </div>
          {result?.installed.length ? <p className="muted">In game, press Home and choose Reload effects to load the new files.</p> : null}

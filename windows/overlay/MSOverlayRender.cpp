@@ -283,7 +283,14 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    if (!color_) return false;
    D3D11_TEXTURE2D_DESC colorDesc{};
    color_->GetDesc(&colorDesc);
-   if (!scene_dimensions_match(header.width, header.height, colorDesc.Width, colorDesc.Height)) return false;
+   // A bridge take is a small grid (32x18) lifted from the bridge page, so the
+   // full-frame gate would reject it on scale alone; it is resampled below like
+   // any other mismatched take.
+   // The bridge page carries a 32x18 grid, so a small byte take is that grid
+   // rather than a full-resolution client take; it is resampled below.
+   const bool bridgeTake = header.reason == DepthReason::DepthBytes
+      && header.width <= 64 && header.height <= 64;
+   if (!bridgeTake && !scene_dimensions_match(header.width, header.height, colorDesc.Width, colorDesc.Height)) return false;
 
    // The outside host sizes its raster from the game's render target, which is
    // not the same as the client area the capture path grabs (borders and DPI
@@ -336,6 +343,7 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(header.drawVertices));
    if (token == nullptr || header.width == 0 || header.height == 0) return false;
    if (sharedDepthHandle_ != header.drawVertices || !sharedDepth_) {
+      sharedDepthOwnership_.Reset();
       sharedDepthSrv_.Reset();
       sharedDepth_.Reset();
       sharedDepthHandle_ = 0;
@@ -361,6 +369,9 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
          }
          return false;
       }
+      // Optional: a producer that publishes with KEYEDMUTEX also hands us the
+      // interface.  Absent, the surface is plain shared and needs no lock.
+      opened.As(&sharedDepthOwnership_);
       sharedDepth_ = opened;
       sharedDepthSrv_ = view;
       sharedDepthHandle_ = header.drawVertices;
@@ -403,9 +414,17 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
    // frame's own setup below overwrites whatever it left behind.
+   // Bounded wait on the producer's key.  Two milliseconds, then this frame
+   // falls back to the uploaded depth: a dead overlay must never stall the
+   // consumer, and a dead consumer must never stall the game.
+   bool sharedHeld = false;
+   if (depthReady && sharedDepthOwnership_) {
+      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 2));
+   }
+   const bool sampleShared = depthReady && sharedDepthSrv_ && (!sharedDepthOwnership_ || sharedHeld);
    if (depthReady) {
       probe_.tick(device_.Get(), context_.Get(), vertex_.Get(),
-         sharedDepthSrv_ ? sharedDepthSrv_.Get() : depthView_.Get());
+         sampleShared ? sharedDepthSrv_.Get() : depthView_.Get());
    }
    ID3D11RenderTargetView *output = output_.Get();
    context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);
@@ -442,6 +461,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
       context_->RSSetViewports(1, &slice);
       context_->Draw(3, 0);
    }
+   if (sharedHeld) sharedDepthOwnership_->ReleaseSync(0);
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    return SUCCEEDED(lastResult_);
 }

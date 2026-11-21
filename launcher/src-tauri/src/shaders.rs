@@ -100,28 +100,58 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
          Err(reason) => result.failed.push(FailedShader { name: shader.name.clone(), reason }),
       }
    }
-   let total = packages.len();
-   if !packages.is_empty() {
+   // Files already in the kit are left alone, so pressing Install again after a
+   // failure resumes where the last run stopped instead of downloading every
+   // collection from the beginning again.
+   let mut pending = Vec::new();
+   for (namespace, effects) in packages {
+      let (done, todo): (Vec<_>, Vec<_>) = effects.into_iter().partition(|(_, source)| installed_file(kit_dir, source).is_file());
+      result.installed.extend(done.iter().map(|(_, source)| source.installed_path()));
+      if !todo.is_empty() { pending.push((namespace, todo)); }
+   }
+
+   let total = pending.len();
+   if total > 0 {
       if let Some(report) = progress { report(InstallProgress { collection: "Shared ReShade headers".into(), index: 0, total }); }
       if let Err(reason) = ensure_shared_headers(kit_dir) {
-         result.failed.extend(packages.into_values().flatten().map(|(name, _)| FailedShader { name, reason: format!("Shared ReShade headers: {reason}") }));
+         result.failed.extend(pending.into_iter().flat_map(|(_, effects)| effects).map(|(name, _)| FailedShader { name, reason: format!("Shared ReShade headers: {reason}") }));
          return Ok(result);
       }
    }
-   for (index, (namespace, effects)) in packages.into_iter().enumerate() {
+
+   // Three collections failing in a row is a network or GitHub problem rather
+   // than a bad effect, so the run stops instead of grinding through every
+   // collection; what it finished is kept and the next press resumes.
+   let mut streak = 0;
+   for (index, (namespace, effects)) in pending.into_iter().enumerate() {
       if let Some(report) = progress { report(InstallProgress { collection: namespace.to_string_lossy().replace('\\', "/"), index: index + 1, total }); }
       let sources: Vec<_> = effects.iter().map(|(_, source)| source.clone()).collect();
       let outcome = fetch_archive(&sources[0].archive_url)
          .and_then(|bytes| prepare_package(&bytes, &sources))
          .and_then(|files| write_package(kit_dir, &files, &sources));
       match outcome {
-         Ok(()) => result.installed.extend(sources.iter().map(Source::installed_path)),
-         Err(reason) => result.failed.extend(effects.into_iter().map(|(name, source)| FailedShader { name: format!("{} ({})", name, source.namespace.display()), reason: reason.clone() })),
+         Ok(()) => {
+            streak = 0;
+            result.installed.extend(sources.iter().map(Source::installed_path));
+         }
+         Err(reason) => {
+            streak += 1;
+            result.failed.extend(effects.into_iter().map(|(name, source)| FailedShader { name: format!("{} ({})", name, source.namespace.display()), reason: reason.clone() }));
+            if streak >= 3 {
+               result.failed.push(FailedShader { name: "Remaining collections".into(), reason: "Stopped after three collections failed in a row. Press Install again to resume; finished collections are kept.".into() });
+               break;
+            }
+         }
       }
    }
    result.installed.sort();
    result.installed.dedup();
    Ok(result)
+}
+
+// Where a selected effect lives in the kit once installed.
+fn installed_file(kit_dir: &Path, source: &Source) -> PathBuf {
+   kit_dir.join("reshade-shaders/Shaders").join(source.installed_path())
 }
 
 fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
@@ -144,7 +174,7 @@ fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
 }
 
 fn fetch_archive(url: &str) -> Result<Vec<u8>, String> {
-   let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(120)).build();
+   let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
    let response = agent.get(url).set("User-Agent", "PrismShade-Effects/0.1").call().map_err(|error| format!("Collection download failed: {error}"))?;
    let mut bytes = Vec::new();
    response.into_reader().take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut bytes).map_err(|error| format!("Collection download interrupted: {error}"))?;

@@ -3,6 +3,7 @@ mod depth;
 mod elevation;
 mod kit;
 mod logs;
+mod offsets;
 mod processes;
 mod roblox;
 mod settings;
@@ -171,13 +172,74 @@ fn start_session(app: AppHandle) -> Result<(), String> {
    // entirely and every session came up with no depth host at all.
    depth::start(dir.clone());
 
-   if processes::snapshot(status.overlay_name.as_deref().unwrap_or("overlay.exe")).injector {
+   let running = processes::snapshot(status.overlay_name.as_deref().unwrap_or("overlay.exe"));
+   if running.injector {
+      open_overlay_soon(dir);
       return Ok(());
    }
 
    let settings = load_settings(&app)?;
+   let started = control::start_watcher(&dir, settings.hook_capture);
+   if started.is_ok() {
+      open_overlay_soon(dir);
+   }
+   started
+}
 
-   control::start_watcher(&dir, settings.hook_capture)
+// Start opens the whole session, not just the controller: the overlay is what
+// draws, and leaving it to a second button made a Start that looked like it did
+// nothing.  The controller's control channel has to be up first, so the window
+// opens from a short-lived thread; an overlay that is already running is left
+// alone rather than doubled.
+fn open_overlay_soon(dir: PathBuf) {
+   std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_millis(2500));
+      let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
+      if processes::snapshot(name).overlay {
+         return;
+      }
+      if let Err(error) = control::open_overlay(&dir) {
+         std::eprintln!("{error}");
+      }
+   });
+}
+
+#[tauri::command]
+fn offsets_status() -> offsets::OffsetsStatus {
+   offsets::status()
+}
+
+// Runs the kit's own dump against the running client - booting a hidden one when
+// none is open - which is the only place the live route exists, and writes it
+// into the cache for this build.  Each step is reported to the window so the
+// button can say what is happening while it waits for the host to arm.
+#[tauri::command]
+async fn update_offsets(app: AppHandle) -> Result<offsets::OffsetsStatus, String> {
+   let dir = kit_dir(&app)?;
+   let window = app.clone();
+   let main = app.get_webview_window("main");
+
+   // Roblox opens in front of the launcher, so the launcher is pinned above it
+   // and brought forward for the duration: the progress it reports has to stay
+   // readable while the client starts.
+   if let Some(main) = &main {
+      let _ = main.set_always_on_top(true);
+      let _ = main.set_focus();
+   }
+
+   let result = tauri::async_runtime::spawn_blocking(move || {
+      offsets::update(&dir, &|message| {
+         let _ = window.emit("offsets-progress", message);
+      })
+   })
+   .await
+   .map_err(|error| error.to_string())?;
+
+   if let Some(main) = &main {
+      let _ = main.set_always_on_top(false);
+   }
+
+   result
 }
 
 #[tauri::command]
@@ -261,6 +323,8 @@ pub fn run() {
          roblox_status,
          session_status,
          start_session,
+         offsets_status,
+         update_offsets,
          open_overlay,
          stop_session,
          read_log,
@@ -274,6 +338,10 @@ pub fn run() {
       .run(|_app, event| {
          if let tauri::RunEvent::Exit = event {
             depth::stop();
+            // Closing the launcher closes the kit with it: the controller and the
+            // overlay get the same close Stop sends, so nothing is left watching
+            // for Roblox after PrismShade is gone.
+            let _ = control::stop_session();
          }
       });
 }

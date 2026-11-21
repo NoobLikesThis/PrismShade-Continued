@@ -1,30 +1,38 @@
-import { RiArrowRightLine, RiBrushLine, RiInformationFill, RiPlayFill, RiStopFill } from "@remixicon/react";
+import { RiArrowRightLine, RiBrushLine, RiPlayFill, RiRefreshLine, RiStopFill } from "@remixicon/react";
 import { AnimatePresence, motion } from "motion/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
    chooseKitFolder,
+   onOffsetsProgress,
    openOverlay,
    openPlace,
    setKitDir,
    startSession,
    stopSession,
+   updateOffsets,
+   type Accent,
    type KitStatus,
+   type OffsetsStatus,
    type RobloxStatus,
    type SessionStatus,
 } from "../api";
 import { PALETTES, useAppearance } from "../appearance";
 import { fromHex, type Rgb } from "../colour";
+import { AccentPicker } from "../components/controls";
 import { Magnetic } from "../components/Magnetic";
 import type { Page } from "../components/Sidebar";
 import { PrismField } from "../components/PrismField";
 import { SetupList } from "../components/SetupList";
-import { heroFor, NO_DEPTH, stepsFor, type Action, type Tone } from "../status";
+import { heroFor, stepsFor, type Action, type Tone } from "../status";
 
 interface HomeProps {
    kit: KitStatus;
    roblox: RobloxStatus | null;
    session: SessionStatus;
+   offsets: OffsetsStatus | null;
+   accent: Accent;
+   onAccent: (accent: Accent) => void;
    onRefresh: () => void;
    onNavigate: (page: Page) => void;
 }
@@ -48,8 +56,20 @@ const RISE = (delay: number) =>
       transition: { type: "spring", stiffness: 260, damping: 30, delay },
    }) as const;
 
-export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps) {
+export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefresh, onNavigate }: HomeProps) {
    const [busy, setBusy] = useState(false);
+   const [offsetsBusy, setOffsetsBusy] = useState(false);
+   const [offsetsNote, setOffsetsNote] = useState<string | null>(null);
+
+   useEffect(() => {
+      let stop: (() => void) | null = null;
+
+      void onOffsetsProgress((message) => setOffsetsNote(message)).then((unlisten) => {
+         stop = unlisten;
+      });
+
+      return () => stop?.();
+   }, []);
    const [problem, setProblem] = useState<string | null>(null);
    const hero = heroFor(kit, session);
    const tint = useTint(hero.tone);
@@ -96,14 +116,35 @@ export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps)
       }
    }
 
+   async function refreshOffsets() {
+      setProblem(null);
+      setOffsetsBusy(true);
+      setOffsetsNote(null);
+
+      try {
+         await updateOffsets();
+      } catch (failure) {
+         setProblem(String(failure));
+      } finally {
+         setOffsetsBusy(false);
+         onRefresh();
+      }
+   }
+
    const browsing = session.reading.stage === "rendering";
    const actionable = browsing || hero.action.kind !== "none";
 
    return (
       <div className="home">
          <header className="page-head">
-            <h1 className="page-title">Make it yours.</h1>
-            <p className="page-meta">A little color. A whole different feeling.</p>
+            <div>
+               <h1 className="page-title">Make it yours.</h1>
+               <p className="page-meta">A little color. A whole different feeling.</p>
+            </div>
+            <div className="page-head__accent">
+               <span className="page-head__label">Accent</span>
+               <AccentPicker value={accent} onChange={onAccent} />
+            </div>
          </header>
 
          <motion.section className="stage" data-tone={hero.tone} {...RISE(0.02)}>
@@ -147,6 +188,24 @@ export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps)
                      </AnimatePresence>
                   </Magnetic>
                   <AnimatePresence>
+                     {offsets?.outdated ? (
+                        <motion.button
+                           type="button"
+                           className="button button--ghost"
+                           disabled={busy || offsetsBusy}
+                           title="Boots Roblox hidden, reads the offsets, then closes it"
+                           initial={{ opacity: 0, x: -8 }}
+                           animate={{ opacity: 1, x: 0 }}
+                           exit={{ opacity: 0, x: -8 }}
+                           whileTap={{ scale: 0.96 }}
+                           onClick={() => void refreshOffsets()}
+                        >
+                           <RiRefreshLine size={14} aria-hidden="true" />
+                           {offsetsBusy ? "Updating" : "Update offsets"}
+                        </motion.button>
+                     ) : null}
+                  </AnimatePresence>
+                  <AnimatePresence>
                      {hero.canStop ? (
                         <motion.button
                            type="button"
@@ -164,6 +223,11 @@ export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps)
                      ) : null}
                   </AnimatePresence>
                </div>
+               {offsetsNote !== null ? (
+                  <p className="offsets-note" role="status">
+                     {offsetsNote}
+                  </p>
+               ) : null}
             </div>
          </motion.section>
 
@@ -194,10 +258,6 @@ export function Home({ kit, roblox, session, onRefresh, onNavigate }: HomeProps)
             <button className="button button--ghost" type="button" onClick={() => onNavigate("diagnostics")}>Something not working? Open diagnostics</button>
          </details>
 
-         <motion.p className="notice" {...RISE(0.22)}>
-            <RiInformationFill size={16} aria-hidden="true" />
-            {NO_DEPTH}
-         </motion.p>
       </div>
    );
 }

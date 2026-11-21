@@ -1,6 +1,7 @@
+import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import type { KitStatus, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
+import type { KitStatus, OffsetsStatus, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
 import { effectPath } from "./effects";
 
 const KIT: KitStatus = {
@@ -16,6 +17,13 @@ const KIT: KitStatus = {
 };
 
 const NO_KIT: KitStatus = { ...KIT, dir: null, injector: false, overlay: false, addonFile: false, reshade: false, addon: "unknown", logsDir: null };
+
+let offsets: OffsetsStatus = {
+   installed: "4f25c703-9368000",
+   cached: "4f25c703-9368000",
+   outdated: true,
+   canUpdate: true,
+};
 
 const ROBLOX: RobloxStatus = {
    install: {
@@ -38,6 +46,7 @@ const DEFAULTS: Settings = {
    quality: "high",
    kitDir: KIT.dir,
    startWatcherWithApp: false,
+   settingsRevision: 0,
    hookCapture: true,
 };
 
@@ -134,6 +143,15 @@ export function installPreview(scene: string): void {
                return kit;
             case "roblox_status":
                return roblox;
+            case "offsets_status":
+               return offsets;
+            case "update_offsets":
+               void emit("offsets-progress", "Roblox started, collecting offsets");
+               window.setTimeout(() => {
+                  offsets = { ...offsets, outdated: false };
+                  void emit("offsets-progress", "collected offsets");
+               }, 1600);
+               return offsets;
             case "session_status": {
                const status: SessionStatus = {
                   running: { injector, overlay, roblox: roblox.running },

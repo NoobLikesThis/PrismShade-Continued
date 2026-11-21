@@ -246,9 +246,17 @@ int main(int argc, char **argv)
       void *view = MapViewOfFile(handoff, FILE_MAP_WRITE, 0, 0, 0x1000);
       if (view != nullptr) {
          const std::uint64_t pointer = reinterpret_cast<std::uint64_t>(swapchain);
+         // Second qword: the depth view itself.  The read-only sampler anchors
+         // its vtable on the bench target's real DSV, and the same d3d11.dll
+         // runs in the live client, so the RVA transfers.
+         const std::uint64_t viewPointer =
+            reinterpret_cast<std::uint64_t>(depthView);
          std::memcpy(view, &pointer, sizeof(pointer));
-         std::printf("TARGET swapchain-section=%ls object=0x%llx\n", sectionName,
-            static_cast<unsigned long long>(pointer));
+         std::memcpy(static_cast<std::uint8_t *>(view) + 8, &viewPointer,
+            sizeof(viewPointer));
+         std::printf("TARGET swapchain-section=%ls object=0x%llx depthview=0x%llx\n",
+            sectionName, static_cast<unsigned long long>(pointer),
+            static_cast<unsigned long long>(viewPointer));
       }
    }
 

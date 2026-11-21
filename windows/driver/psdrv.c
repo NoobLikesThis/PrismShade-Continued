@@ -109,6 +109,19 @@ static NTSTATUS psd_free(PSD_REQUEST *request)
 
 static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
 {
+// The device takes a pid and an address from user mode.  Without a caller gate
+// it is a loadable read/write primitive for anything that can open it.
+static BOOLEAN psd_caller_is_elevated(void)
+{
+   SECURITY_SUBJECT_CONTEXT subject = {0};
+   SeCaptureSubjectContext(&subject);
+   const BOOLEAN elevated = SeTokenIsAdmin(SeQuerySubjectContextToken(&subject));
+   SeReleaseSubjectContext(&subject);
+   return elevated;
+}
+
+static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
+{
    UNREFERENCED_PARAMETER(device);
    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
    const ULONG code = stack->Parameters.DeviceIoControl.IoControlCode;
@@ -119,7 +132,12 @@ static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
    NTSTATUS status = STATUS_INVALID_PARAMETER;
    ULONG information = 0;
 
-   if (buffer != NULL && inLength >= sizeof(PSD_REQUEST)) {
+   // Every request is a cross-process read/write primitive keyed by pid.  Only
+   // an elevated caller is served; an unprivileged process opening the device
+   // gets nothing.
+   if (!psd_caller_is_elevated()) {
+      status = STATUS_ACCESS_DENIED;
+   } else if (buffer != NULL && inLength >= sizeof(PSD_REQUEST)) {
       PSD_REQUEST *request = (PSD_REQUEST *)buffer;
       const ULONG payloadIn = inLength - (ULONG)sizeof(PSD_REQUEST);
       const ULONG payloadOut = outLength > (ULONG)sizeof(PSD_REQUEST)
@@ -143,8 +161,13 @@ static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
          status = psd_write(request, payload, payloadIn);
          break;
       case IOCTL_PSD_READ:
-         status = psd_read(request, payload, payloadOut < request->size ? payloadOut : (ULONG)request->size);
-         if (NT_SUCCESS(status)) information = (ULONG)sizeof(PSD_REQUEST) + (ULONG)request->size;
+         {
+            // Report what was actually written back, not the size asked for:
+            // the tail of a short read would otherwise be returned as data.
+            const ULONG copied = payloadOut < request->size ? payloadOut : (ULONG)request->size;
+            status = psd_read(request, payload, copied);
+            if (NT_SUCCESS(status)) information = (ULONG)sizeof(PSD_REQUEST) + copied;
+         }
          break;
       case IOCTL_PSD_PROTECT:
          status = psd_protect(request);

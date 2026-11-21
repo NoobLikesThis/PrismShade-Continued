@@ -1,4 +1,5 @@
 #include "MSManualMap.h"
+#include "../bridge/MSBridgeLayout.h"
 #include "MSSeal.h"
 #include "MSOffsetDump.h"
 #include "MSTpDispatch.h"
@@ -2744,76 +2745,73 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       dump.d3d11Base = d3d11->base;
       dump.d3d11Size = d3d11->size;
    }
+   // The live route, from the client's own bridge page: the slot-33 body publishes
+   // the table it is called through, that table's clear entry and the entry the
+   // host replaced.  Nothing here has to guess which d3d11 table the client uses -
+   // its immediate context is a heap copy that need not equal any module table.
+   {
+      std::uintptr_t bridge = 0;
+      DWORD bridgeBytes = 0;
+      std::uint64_t record[3]{};
+      SIZE_T got = 0;
+      if (manual_map_bridge_address(pid, &bridge, &bridgeBytes) && bridge != 0
+          && bridgeBytes > ::psbridge::kOmClear + 8
+          && ReadProcessMemory(process.get(),
+                reinterpret_cast<LPCVOID>(bridge + ::psbridge::kOmOriginal), record,
+                sizeof(record), &got) && got == sizeof(record)) {
+         dump.omTableObject = record[1];
+         if (d3d11 != nullptr && record[2] >= d3d11->base
+             && record[2] < d3d11->base + d3d11->size)
+            dump.omClearRva = record[2] - d3d11->base;
+         if (d3d11 != nullptr && record[0] >= d3d11->base
+             && record[0] < d3d11->base + d3d11->size)
+            dump.omForwardRva = record[0] - d3d11->base;
+         log("MANUALMAP dump om live table=0x%llx clear-rva=0x%llx forward-rva=0x%llx\n",
+            static_cast<unsigned long long>(dump.omTableObject),
+            static_cast<unsigned long long>(dump.omClearRva),
+            static_cast<unsigned long long>(dump.omForwardRva));
+      } else {
+         log("MANUALMAP dump om live=absent (stub not mapped, or no bridge page)\n");
+      }
+   }
+   // No bridge record means no stub to read the route from, so walk the client
+   // instead: the swapchain's own table names Present, and the reference graph
+   // from that swapchain names the game-side wrapper the overlay hooks.  This is
+   // the scan format 3 dropped.  It is only run when the record is missing - it
+   // reads gigabytes of the client, and the launcher polls this command.
+   if (dump.omClearRva == 0 || dump.omForwardRva == 0) {
+      DWORD64 swapchain = 0;
+      const DWORD64 present = discover_remote_present(process.get(), pid, &swapchain);
+      if (present != 0 && dxgi != nullptr && present >= dxgi->base
+          && present < dxgi->base + dxgi->size) {
+         dump.presentRva = present - dxgi->base;
+      }
+      dump.swapchainObject = swapchain;
+      if (swapchain != 0) {
+         WrapperHit hits[4]{};
+         const std::size_t found = scan_swapchain_references(process.get(), swapchain,
+            client->base, client->size, hits, 4);
+         if (found != 0) {
+            dump.wrapperObject = hits[0].base;
+            // The table sits in whichever module owns that COM object - on this
+            // build it is d3d11's, not the client image - so record it against
+            // the module that actually holds it rather than assuming the client.
+            if (d3d11 != nullptr && hits[0].table >= d3d11->base
+                && hits[0].table < d3d11->base + d3d11->size)
+               dump.wrapperTableRva = hits[0].table - d3d11->base;
+            else if (hits[0].table >= client->base && hits[0].table < client->base + client->size)
+               dump.wrapperTableRva = hits[0].table - client->base;
+         }
+      }
+      log("MANUALMAP dump swapchain present-rva=0x%llx swapchain=0x%llx wrapper=0x%llx wrapper-table-rva=0x%llx\n",
+         static_cast<unsigned long long>(dump.presentRva),
+         static_cast<unsigned long long>(dump.swapchainObject),
+         static_cast<unsigned long long>(dump.wrapperObject),
+         static_cast<unsigned long long>(dump.wrapperTableRva));
+   }
    log("MANUALMAP dump client=%ls base=0x%llx size=0x%llx stamp=%08lx\n", dump.clientName,
       static_cast<unsigned long long>(dump.clientBase),
       static_cast<unsigned long long>(dump.clientSize), dump.clientTimestamp);
-
-   DWORD64 targets[5]{};
-   const bool resolved = resolve_remote_hook_targets(pid, targets);
-   log("MANUALMAP dump targets resolved=%u present=0x%llx\n", resolved ? 1U : 0U,
-      static_cast<unsigned long long>(targets[0]));
-   if (resolved && dxgi != nullptr && targets[0] >= dxgi->base)
-      dump.presentRva = targets[0] - dxgi->base;
-
-   if (resolved && dxgi != nullptr && targets[0] != 0) {
-      const DWORD64 span = remote_image_size(process.get(), dxgi->base, 0x1000000);
-      DWORD64 objects[8]{};
-      DWORD64 slots[8]{};
-      DWORD64 references[8]{};
-      const std::size_t hits = scan_swapchain_candidates(process.get(), dxgi->base, span,
-         targets[0], objects, slots, references, 8);
-      for (std::size_t index = 0; index < hits; ++index) {
-         if (slots[index] != targets[0]) continue;
-         dump.swapchainObject = objects[index];
-         DWORD64 table = 0;
-         SIZE_T got = 0;
-         if (ReadProcessMemory(process.get(),
-                reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(objects[index])),
-                &table, sizeof(table), &got) && got == sizeof(table) && table >= dxgi->base)
-            dump.swapchainVtableRva = table - dxgi->base;
-         break;
-      }
-   }
-
-   if (dump.swapchainObject != 0) {
-      WrapperHit references[12]{};
-      const std::size_t count = scan_swapchain_references(process.get(),
-         dump.swapchainObject, client->base, client->size, references, 12);
-      int bestScore = 0;
-      for (std::size_t index = 0; index < count; ++index) {
-         // Eight, not sixteen.  A vtable is an array of pointers and only needs
-         // pointer alignment; this client's draw wrapper sits at ...048, and the
-         // 16-byte gate refused the one table on the build whose 24 slots all
-         // land in the game image (probe: table=game+0x704e048, score would be
-         // 24).  Stricter than the ABI on the one value that has to be found.
-         if ((references[index].table & 0x7) != 0) continue;
-         DWORD64 tableOffset = 0;
-         const wchar_t *owner = module_of(ranges, moduleCount, references[index].table,
-            &tableOffset);
-         if (!name_starts_with(owner, L"RobloxPlayerBeta")) continue;
-         std::uint64_t entries[24]{};
-         SIZE_T got = 0;
-         if (!ReadProcessMemory(process.get(),
-                reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(references[index].table)),
-                entries, sizeof(entries), &got) || got != sizeof(entries)) continue;
-         int score = 0;
-         for (std::size_t slot = 0; slot < 24; ++slot) {
-            DWORD64 slotOffset = 0;
-            if (entries[slot] != 0
-                && module_of(ranges, moduleCount, entries[slot], &slotOffset) == owner)
-               ++score;
-         }
-         if (score < 8 || score <= bestScore) continue;
-         bestScore = score;
-         dump.wrapperObject = references[index].base;
-         dump.wrapperTableRva = references[index].table - client->base;
-         dump.wrapperSwapchainField = references[index].offset;
-      }
-      log("MANUALMAP dump wrapper base=0x%llx table-rva=0x%llx field=0x%llx score=%d\n",
-         static_cast<unsigned long long>(dump.wrapperObject),
-         static_cast<unsigned long long>(dump.wrapperTableRva),
-         static_cast<unsigned long long>(dump.wrapperSwapchainField), bestScore);
-   }
 
    std::error_code ignored{};
    std::filesystem::create_directories(outDirectory, ignored);
@@ -2829,14 +2827,16 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    json += "  \"dxgi_size\": \"" + hex_value(dump.dxgiSize) + "\",\n";
    json += "  \"d3d11_base\": \"" + hex_value(dump.d3d11Base) + "\",\n";
    json += "  \"d3d11_size\": \"" + hex_value(dump.d3d11Size) + "\",\n";
+
+   json += "  \"om_anchor_slot\": " + std::to_string(dump.omAnchorSlot) + ",\n";
+   json += "  \"om_forward_slot\": " + std::to_string(dump.omForwardSlot) + ",\n";
+   json += "  \"om_table_object\": \"" + hex_value(dump.omTableObject) + "\",\n";
+   json += "  \"om_clear_rva\": \"" + hex_value(dump.omClearRva) + "\",\n";
+   json += "  \"om_forward_rva\": \"" + hex_value(dump.omForwardRva) + "\",\n";
    json += "  \"present_rva\": \"" + hex_value(dump.presentRva) + "\",\n";
    json += "  \"swapchain_object\": \"" + hex_value(dump.swapchainObject) + "\",\n";
-   json += "  \"swapchain_vtable_rva\": \"" + hex_value(dump.swapchainVtableRva) + "\",\n";
-   json += "  \"swapchain_present_index\": " + std::to_string(dump.swapchainPresentIndex) + ",\n";
    json += "  \"wrapper_object\": \"" + hex_value(dump.wrapperObject) + "\",\n";
-   json += "  \"wrapper_table_rva\": \"" + hex_value(dump.wrapperTableRva) + "\",\n";
-   json += "  \"wrapper_swapchain_field\": \"" + hex_value(dump.wrapperSwapchainField) + "\",\n";
-   json += "  \"wrapper_slots\": " + std::to_string(dump.wrapperSlots) + "\n";
+   json += "  \"wrapper_table_rva\": \"" + hex_value(dump.wrapperTableRva) + "\"\n";
    json += "}\n";
    if (!write_text_file(outDirectory / L"offsets.json", json))
       return fail(L"offsets.json could not be written");
@@ -2846,12 +2846,15 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    header += "namespace prismshade::offsets {\n";
    header += "inline constexpr std::uint64_t ClientSize = " + hex_value(dump.clientSize) + ";\n";
    header += "inline constexpr std::uint32_t ClientStamp = " + hex_value(dump.clientTimestamp) + ";\n";
+
+   header += "// The OM route: anchor the context table on slot 53, write slot 33.\n";
+   header += "inline constexpr std::uint32_t OmAnchorSlot = " + std::to_string(dump.omAnchorSlot) + ";\n";
+   header += "inline constexpr std::uint32_t OmForwardSlot = " + std::to_string(dump.omForwardSlot) + ";\n";
+   header += "inline constexpr std::uint64_t OmClearRva = " + hex_value(dump.omClearRva) + ";\n";
+   header += "inline constexpr std::uint64_t OmForwardRva = " + hex_value(dump.omForwardRva) + ";\n";
+   header += "// The swapchain route: Present and the wrapper's table are build-durable.\n";
    header += "inline constexpr std::uint64_t PresentRva = " + hex_value(dump.presentRva) + ";\n";
-   header += "inline constexpr std::uint64_t SwapchainVtableRva = " + hex_value(dump.swapchainVtableRva) + ";\n";
-   header += "inline constexpr std::uint32_t SwapchainPresentIndex = " + std::to_string(dump.swapchainPresentIndex) + ";\n";
    header += "inline constexpr std::uint64_t WrapperTableRva = " + hex_value(dump.wrapperTableRva) + ";\n";
-   header += "inline constexpr std::uint64_t WrapperSwapchainField = " + hex_value(dump.wrapperSwapchainField) + ";\n";
-   header += "inline constexpr std::uint32_t WrapperSlots = " + std::to_string(dump.wrapperSlots) + ";\n";
    header += "} // namespace prismshade::offsets\n";
    if (!write_text_file(outDirectory / L"offsets.h", header))
       return fail(L"offsets.h could not be written");
@@ -2878,7 +2881,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       log("MANUALMAP dump copied=%zu into=%ls\n", copied, target.c_str());
    }
    log("MANUALMAP dump wrote %ls\n", outDirectory.c_str());
-   return dump.wrapperTableRva != 0;
+   // Success means the route was recorded; a dump with no armed client writes
+   // zeros and reports failure so the caller drops the entry and retries later.
+   return dump.omForwardRva != 0;
 }
 
 bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstring *error)
@@ -2900,25 +2905,28 @@ bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstri
    stream.read(text.data(), size);
 
    OffsetDump dump{};
+   // The only required field is the build identity: a dump with no OM route
+   // recorded (no client was armed when it ran) is still a valid record of which
+   // build it came from, and the OM keys are read when they are there.
    std::uint64_t clientSize = 0;
-   std::uint64_t clientStamp = 0;
-   std::uint64_t wrapperTable = 0;
-   std::uint64_t wrapperField = 0;
-   if (!json_hex(text, "\"client_size\"", &clientSize)
-       || !json_hex(text, "\"wrapper_table_rva\"", &wrapperTable)) {
+   if (!json_hex(text, "\"client_size\"", &clientSize)) {
       if (error != nullptr) *error = L"the offset file is missing required fields";
       return false;
    }
+   std::uint64_t clientStamp = 0;
    json_hex(text, "\"client_stamp\"", &clientStamp);
-   json_hex(text, "\"wrapper_swapchain_field\"", &wrapperField);
    std::uint64_t value = 0;
+   if (json_hex(text, "\"om_anchor_slot\"", &value)) dump.omAnchorSlot = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"om_forward_slot\"", &value)) dump.omForwardSlot = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"om_table_object\"", &value)) dump.omTableObject = value;
+   if (json_hex(text, "\"om_clear_rva\"", &value)) dump.omClearRva = value;
+   if (json_hex(text, "\"om_forward_rva\"", &value)) dump.omForwardRva = value;
    if (json_hex(text, "\"present_rva\"", &value)) dump.presentRva = value;
-   if (json_hex(text, "\"swapchain_vtable_rva\"", &value)) dump.swapchainVtableRva = value;
-   if (json_hex(text, "\"wrapper_slots\"", &value)) dump.wrapperSlots = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"swapchain_object\"", &value)) dump.swapchainObject = value;
+   if (json_hex(text, "\"wrapper_object\"", &value)) dump.wrapperObject = value;
+   if (json_hex(text, "\"wrapper_table_rva\"", &value)) dump.wrapperTableRva = value;
    dump.clientSize = clientSize;
    dump.clientTimestamp = static_cast<std::uint32_t>(clientStamp);
-   dump.wrapperTableRva = wrapperTable;
-   dump.wrapperSwapchainField = wrapperField;
    *out = dump;
    return true;
 }
@@ -3606,10 +3614,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          std::wstring offsetsError;
          if (load_offsets(std::filesystem::path(offsetsPath), &loadedOffsets, &offsetsError)) {
             offsetsActive = offsets_match_build(loadedOffsets, targetPid);
-            log("MANUALMAP offsets loaded=1 build-match=%u table-rva=0x%llx field=0x%llx\n",
+            log("MANUALMAP offsets loaded=1 build-match=%u om-forward-rva=0x%llx\n",
                offsetsActive ? 1U : 0U,
-               static_cast<unsigned long long>(loadedOffsets.wrapperTableRva),
-               static_cast<unsigned long long>(loadedOffsets.wrapperSwapchainField));
+               static_cast<unsigned long long>(loadedOffsets.omForwardRva));
             if (!offsetsActive) log("MANUALMAP offsets rejected build-mismatch\n");
          } else {
             log("MANUALMAP offsets loaded=0 error=%ls\n", offsetsError.c_str());
@@ -3866,24 +3873,6 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
             const wchar_t *wrapperOwner = L"?";
             DWORD64 wrapperOffset = 0;
             int bestScore = 0;
-            // A dumped table RVA pins the wrapper exactly, so the selection
-            // does not have to rediscover it on every launch.
-            const ModuleRange *clientImage = client_range(ranges, moduleCount);
-            if (offsetsActive && clientImage != nullptr) {
-               const DWORD64 expected = clientImage->base + loadedOffsets.wrapperTableRva;
-               for (std::size_t i = 0; i < count; ++i) {
-                  if (hits[i].table != expected) continue;
-                  wrapper = hits[i].base;
-                  wrapperTable = hits[i].table;
-                  wrapperOwner = module_of(ranges, moduleCount, hits[i].table, &wrapperOffset);
-                  bestScore = 100;
-                  log("MANUALMAP offsets-wrapper table=0x%llx base=0x%llx field=0x%llx\n",
-                     static_cast<unsigned long long>(wrapperTable),
-                     static_cast<unsigned long long>(wrapper),
-                     static_cast<unsigned long long>(hits[i].offset));
-                  break;
-               }
-            }
             for (std::size_t i = 0; i < count; ++i) {
                if ((hits[i].table & 0xF) != 0) continue;
                DWORD64 owned = 0;
@@ -6141,8 +6130,12 @@ bool manual_map_bringup_stub(DWORD pid)
 namespace {
 using NtCreateSectionFn = LONG(NTAPI *)(HANDLE *, unsigned long, void *, long long *,
    unsigned long, unsigned long, HANDLE);
-using NtMapViewOfSectionFn = LONG(NTAPI *)(HANDLE, HANDLE, void **, unsigned long,
-   unsigned long, long long *, unsigned long *, unsigned long, unsigned long,
+// ZeroBits, CommitSize and ViewSize are ULONG_PTR / SIZE_T: 64-bit on x64.  Declared
+// as unsigned long they still occupy a register, but the kernel reads eight bytes
+// from &ViewSize, so a 4-byte zero followed by stack garbage reads as a view larger
+// than the section - STATUS_INVALID_VIEW_SIZE (0xC000001F) on every attempt.
+using NtMapViewOfSectionFn = LONG(NTAPI *)(HANDLE, HANDLE, void **, std::uintptr_t,
+   std::size_t, long long *, std::size_t *, unsigned long, unsigned long,
    unsigned long);
 }
 
@@ -6159,17 +6152,24 @@ bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
 
    // The section is ours, made from the file in this process.  SEC_IMAGE makes the
    // kernel lay the headers and the sections out for a real image.
-   Handle file(CreateFileW(dllPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+   // An executable image section needs execute access on the file as well as
+   // read, otherwise NtCreateSection answers STATUS_ACCESS_DENIED (0xC0000022).
+   Handle file(CreateFileW(dllPath.c_str(), GENERIC_READ | GENERIC_EXECUTE,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
    if (!file) { log("MANUALMAP section open-failed err=%lu\n", GetLastError()); return false; }
 
    HANDLE section = nullptr;
    // An image section wants the map rights, not SECTION_ALL_ACCESS: the wide mask
    // alongside a file handle is what returned 0xc00000f4.
-   const unsigned long mapRights = 0x0001 /* QUERY */ | 0x0004 /* MAP_READ */
-      | 0x0008 /* MAP_EXECUTE */;
+   const unsigned long mapRights = 0x0001 /* QUERY */ | 0x0002 /* MAP_WRITE */
+      | 0x0004 /* MAP_READ */ | 0x0008 /* MAP_EXECUTE */;
+   // An image section is created read-only by the kernel's own rules; RWX is
+   // refused with STATUS_ACCESS_DENIED and a read-only view of an image with
+   // executable sections with 0xC000001F.  EXECUTE_READ is the one cap accepted
+   // for both, and the writable sections are given their write bit back after
+   // the view exists (see the bring-up).
    const LONG created = createSection(&section, mapRights, nullptr, nullptr,
-      PAGE_READONLY, 0x01000000 /* SEC_IMAGE */, file.get());
+      PAGE_EXECUTE_READ, 0x01000000 /* SEC_IMAGE */, file.get());
    if (created < 0 || section == nullptr) {
       log("MANUALMAP section create-failed status=0x%x\n", static_cast<unsigned>(created));
       return false;
@@ -6178,9 +6178,11 @@ bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION));
    if (!process) { CloseHandle(section); log("MANUALMAP section open-process-failed\n"); return false; }
    void *base = nullptr;
-   unsigned long viewSize = 0;
+   std::size_t viewSize = 0;
+   // ViewShare, not ViewUnmap: an image section's view is shared with the section
+   // object, and ViewUnmap with an image is refused (0xC000001F).
    const LONG mapped = mapView(section, process.get(), &base, 0, 0, nullptr, &viewSize,
-      2 /* ViewUnmap */, 0, PAGE_READONLY);
+      1 /* ViewShare */, 0, PAGE_EXECUTE_READ);
    CloseHandle(section);
    if (mapped < 0 || base == nullptr) {
       log("MANUALMAP section map-failed status=0x%x\n", static_cast<unsigned>(mapped));
@@ -6192,6 +6194,579 @@ bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
       static_cast<unsigned long long>(viewSize));
    return true;
 }
+// Bring-up for the image-section route.  Same bridge, same swapchain discovery and
+// same argument page as the manual map; the only difference is how the entry is
+// found.  A section view is not in the module list and has no name to resolve, so
+// the entry is base + the export RVA read out of the file we mapped - the same
+// number the kernel laid out, because SEC_IMAGE maps the image's own sections.
+bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
+   const std::filesystem::path &dllPath)
+{
+   if (pid == 0 || imageBase == 0) return false;
+   std::ifstream file(dllPath, std::ios::binary);
+   if (!file) { log("MANUALMAP section bring-up no-file\n"); return false; }
+   std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(file)),
+      std::istreambuf_iterator<char>());
+   if (image.size() < 0x200) { log("MANUALMAP section bring-up short-file\n"); return false; }
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(image.data() + dos->e_lfanew);
+   // find_export_rva reads an RVA-addressed image; the file on disk is section-
+   // offset addressed.  Lay the sections out at their virtual addresses first, or
+   // the export directory at its RVA lands on unrelated file bytes and every
+   // lookup reads a garbage name count (the first section bring-up's no-export).
+   std::vector<std::uint8_t> laidOut(nt.OptionalHeader.SizeOfImage, 0);
+   if (laidOut.empty()) { log("MANUALMAP section bring-up no-image-size\n"); return false; }
+   std::memcpy(laidOut.data(), image.data(),
+      std::min<std::size_t>(nt.OptionalHeader.SizeOfHeaders, image.size()));
+   const auto *sections = reinterpret_cast<const IMAGE_SECTION_HEADER *>(
+      reinterpret_cast<const std::uint8_t *>(&nt) + sizeof(IMAGE_NT_HEADERS64));
+   for (WORD index = 0; index < nt.FileHeader.NumberOfSections; ++index) {
+      const auto &sec = sections[index];
+      if (sec.SizeOfRawData == 0 || sec.PointerToRawData >= image.size()) continue;
+      if (sec.VirtualAddress >= laidOut.size()) continue;
+      const std::size_t room = laidOut.size() - sec.VirtualAddress;
+      const std::size_t fromFile = std::min<std::size_t>(
+         std::min<std::size_t>(sec.SizeOfRawData, room),
+         image.size() - sec.PointerToRawData);
+      std::memcpy(laidOut.data() + sec.VirtualAddress,
+         image.data() + sec.PointerToRawData, fromFile);
+   }
+   DWORD entryRva = 0;
+   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheStartThread", entryRva)) {
+      log("MANUALMAP section bring-up no-export\n");
+      return false;
+   }
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
+      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
+   if (!process) { log("MANUALMAP section bring-up open-failed\n"); return false; }
+   // The launcher arms a client the moment it starts, before it has created a
+   // swapchain, and the discovery then finds nothing.  Aborting the whole map on
+   // that left the client with no bridge page at all (`patchom ... bridge=0`) and
+   // depth dead for the session; the record body does not need the chain, it reads
+   // the context off the call, so this continues without it instead.
+   std::uint64_t swapchain = 0;
+   const bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+   if (!haveChain)
+      log("MANUALMAP section bring-up no-chain (continuing without it)\n");
+   auto *bridge = static_cast<std::uint8_t *>(VirtualAllocEx(process.get(), nullptr,
+      kBridgeBytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   auto *argPage = static_cast<ManualMapArg *>(VirtualAllocEx(process.get(), nullptr,
+      sizeof(ManualMapArg), MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   if (bridge == nullptr || argPage == nullptr) {
+      log("MANUALMAP section bring-up alloc-failed\n");
+      return false;
+   }
+   const std::uint64_t bridgeKey = (GetTickCount64()
+      ^ (static_cast<std::uint64_t>(pid) << 32)
+      ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
+   write_remote(process.get(), bridge + BridgeKeyOffset, &bridgeKey, sizeof(bridgeKey));
+   ManualMapArg argument{};
+   argument.structSize = sizeof(ManualMapArg);
+   argument.bridgeBase = reinterpret_cast<DWORD64>(bridge);
+   argument.bridgeSize = kBridgeBytes;
+   argument.swapchainObject = swapchain;
+   argument.patchSwapchain = haveChain ? 1 : 0;
+   argument.sampleOnPresent = 0;   // no sampling: the record body only
+   // 25 is the minimal slot-33 record: one live vtable slot, DSV stored, forward.
+   // No producer, no Dr1 arm, no copied table.
+   argument.bodyStage = 25;
+   argument.bringUp = 1;
+   if (!write_remote(process.get(), argPage, &argument, sizeof(argument))) {
+      log("MANUALMAP section bring-up arg-write-failed\n");
+      return false;
+   }
+   // .data and .bss arrive read-only under an EXECUTE_READ view.  Give every
+   // writable section its write bit before the entry runs, the same page set the
+   // loader would have produced from the image's section table.
+   {
+      // Sections follow the optional header; IMAGE_FIRST_SECTION wants a
+      // non-const NT header and this one is a reference into the file buffer.
+      const auto *sec = reinterpret_cast<const IMAGE_SECTION_HEADER *>(
+         reinterpret_cast<const std::uint8_t *>(&nt) + sizeof(IMAGE_NT_HEADERS64));
+      for (WORD index = 0; index < nt.FileHeader.NumberOfSections; ++index, ++sec) {
+         if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
+         const DWORD protSize = sec->Misc.VirtualSize != 0
+            ? sec->Misc.VirtualSize : sec->SizeOfRawData;
+         if (protSize == 0) continue;
+         DWORD oldProtect = 0;
+         if (!VirtualProtectEx(process.get(),
+                reinterpret_cast<void *>(imageBase + sec->VirtualAddress), protSize,
+                PAGE_READWRITE, &oldProtect)) {
+            log("MANUALMAP section bring-up protect-failed va=0x%lx err=%lu\n",
+               static_cast<unsigned long>(sec->VirtualAddress), GetLastError());
+         }
+      }
+   }
+   const std::uint64_t entry = static_cast<std::uint64_t>(imageBase) + entryRva;
+   Handle thread(CreateRemoteThread(process.get(), nullptr, 0,
+      reinterpret_cast<LPTHREAD_START_ROUTINE>(static_cast<std::uintptr_t>(entry)),
+      argPage, 0, nullptr));
+   if (thread) WaitForSingleObject(thread.get(), 8000);
+   log("MANUALMAP section bring-up entry=0x%llx rva=0x%x chain=0x%llx bridge=0x%llx\n",
+      static_cast<unsigned long long>(entry), entryRva,
+      static_cast<unsigned long long>(swapchain),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)));
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) != 0) {
+      wchar_t handoff[MAX_PATH]{};
+      _snwprintf_s(handoff, MAX_PATH, _TRUNCATE,
+         L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(pid));
+      HANDLE out = CreateFileW(handoff, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (out != INVALID_HANDLE_VALUE) {
+         char text[48]{};
+         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
+            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
+            static_cast<unsigned long>(kBridgeBytes));
+         DWORD wrote = 0;
+         if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+         CloseHandle(out);
+      }
+   }
+   return thread ? true : false;
+}
+
+namespace {
+// Lay a file image out at its RVAs: the shape a section view would have.
+std::vector<std::uint8_t> lay_out_image(const std::vector<std::uint8_t> &image,
+   const IMAGE_NT_HEADERS64 &nt)
+{
+   std::vector<std::uint8_t> out(nt.OptionalHeader.SizeOfImage, 0);
+   if (out.empty() || image.empty()) return out;
+   std::memcpy(out.data(), image.data(),
+      std::min<std::size_t>(nt.OptionalHeader.SizeOfHeaders, image.size()));
+   const auto *sections = reinterpret_cast<const IMAGE_SECTION_HEADER *>(
+      reinterpret_cast<const std::uint8_t *>(&nt) + sizeof(IMAGE_NT_HEADERS64));
+   for (WORD index = 0; index < nt.FileHeader.NumberOfSections; ++index) {
+      const auto &sec = sections[index];
+      if (sec.SizeOfRawData == 0 || sec.PointerToRawData >= image.size()) continue;
+      if (sec.VirtualAddress >= out.size()) continue;
+      const std::size_t room = out.size() - sec.VirtualAddress;
+      const std::size_t fromFile = std::min<std::size_t>(
+         std::min<std::size_t>(sec.SizeOfRawData, room),
+         image.size() - sec.PointerToRawData);
+      std::memcpy(out.data() + sec.VirtualAddress,
+         image.data() + sec.PointerToRawData, fromFile);
+   }
+   return out;
+}
+
+// The image is not at its preferred base inside a section view, so every DIR64
+// entry has to move by the delta before the bytes are written.
+void apply_relocations(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 &nt,
+   std::int64_t delta)
+{
+   if (delta == 0) return;
+   const auto &dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+   if (dir.VirtualAddress == 0 || dir.VirtualAddress >= image.size()) return;
+   std::size_t offset = dir.VirtualAddress;
+   const std::size_t end = std::min<std::size_t>(image.size(),
+      dir.VirtualAddress + dir.Size);
+   while (offset + sizeof(IMAGE_BASE_RELOCATION) <= end) {
+      const auto *block = reinterpret_cast<const IMAGE_BASE_RELOCATION *>(
+         image.data() + offset);
+      if (block->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) break;
+      const std::size_t count =
+         (block->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(WORD);
+      const WORD *entries = reinterpret_cast<const WORD *>(block + 1);
+      for (std::size_t i = 0; i < count; ++i) {
+         const WORD type = static_cast<WORD>(entries[i] >> 12);
+         const WORD where = static_cast<WORD>(entries[i] & 0x0FFF);
+         const std::size_t at = block->VirtualAddress + where;
+         if (type == IMAGE_REL_BASED_DIR64 && at + sizeof(std::uint64_t) <= image.size()) {
+            std::uint64_t value = 0;
+            std::memcpy(&value, image.data() + at, sizeof(value));
+            value += static_cast<std::uint64_t>(delta);
+            std::memcpy(image.data() + at, &value, sizeof(value));
+         } else if (type == IMAGE_REL_BASED_HIGHLOW
+                    && at + sizeof(std::uint32_t) <= image.size()) {
+            std::uint32_t value = 0;
+            std::memcpy(&value, image.data() + at, sizeof(value));
+            value += static_cast<std::uint32_t>(delta);
+            std::memcpy(image.data() + at, &value, sizeof(value));
+         }
+      }
+      offset += block->SizeOfBlock;
+   }
+}
+
+// System DLLs sit at the same address in every process of the same boot, so a
+// local GetProcAddress is the address the client will use.  The overlay has no
+// loader to do this for it.
+bool resolve_imports(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 &nt)
+{
+   const auto &dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+   if (dir.VirtualAddress == 0) return true;
+   if (dir.VirtualAddress >= image.size()) return false;
+   auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(
+      image.data() + dir.VirtualAddress);
+   for (; descriptor->Name != 0; ++descriptor) {
+      if (descriptor->Name >= image.size()) return false;
+      const char *library = reinterpret_cast<const char *>(
+         image.data() + descriptor->Name);
+      HMODULE module = LoadLibraryA(library);
+      if (module == nullptr) return false;
+      if (descriptor->FirstThunk == 0 || descriptor->FirstThunk >= image.size()) continue;
+      auto *iat = reinterpret_cast<std::uint64_t *>(image.data() + descriptor->FirstThunk);
+      const std::uint64_t *names = descriptor->OriginalFirstThunk != 0
+         && descriptor->OriginalFirstThunk < image.size()
+         ? reinterpret_cast<const std::uint64_t *>(
+              image.data() + descriptor->OriginalFirstThunk)
+         : nullptr;
+      for (std::size_t i = 0; names != nullptr && names[i] != 0; ++i) {
+         const std::uint64_t entry = names[i];
+         FARPROC function = nullptr;
+         if ((entry & 0x8000000000000000ULL) != 0) {
+            function = GetProcAddress(module, reinterpret_cast<LPCSTR>(entry & 0xFFFF));
+         } else if (entry + 2 < image.size()) {
+            function = GetProcAddress(module,
+               reinterpret_cast<LPCSTR>(image.data() + entry + 2));
+         }
+         if (function == nullptr) return false;
+         iat[i] = reinterpret_cast<std::uint64_t>(function);
+      }
+   }
+   return true;
+}
+} // namespace
+
+// MV's delivery, copied: the image section is created from a system DLL, so the
+// VAD and GetMappedFileName report System32 and not this project's folder - the
+// string the client's "incompatible software" dialog prints.  Our own image is
+// then written over those pages, which makes them private copies inside that
+// view; the host's header page is left untouched.  Measured on a live MV client:
+// its payload sits at a d3d9.dll-backed view whose header still matches the real
+// d3d9 bytes while its code pages do not.
+bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
+   const std::filesystem::path &hostPath, std::uintptr_t *outBase)
+{
+   if (pid == 0 || outBase == nullptr) return false;
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   auto createSection = reinterpret_cast<NtCreateSectionFn>(
+      GetProcAddress(ntdll, "NtCreateSection"));
+   auto mapView = reinterpret_cast<NtMapViewOfSectionFn>(
+      GetProcAddress(ntdll, "NtMapViewOfSection"));
+   if (createSection == nullptr || mapView == nullptr) return false;
+
+   Handle host(CreateFileW(hostPath.c_str(), GENERIC_READ | GENERIC_EXECUTE,
+      FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+   if (!host) { log("DISGUISE host-open-failed err=%lu\n", GetLastError()); return false; }
+   HANDLE section = nullptr;
+   const unsigned long rights = 0x1 /* QUERY */ | 0x2 /* MAP_WRITE */
+      | 0x4 /* MAP_READ */ | 0x8 /* MAP_EXECUTE */;
+   LONG status = createSection(&section, rights, nullptr, nullptr,
+      PAGE_EXECUTE_READ, 0x01000000 /* SEC_IMAGE */, host.get());
+   if (status < 0 || section == nullptr) {
+      log("DISGUISE section-failed status=0x%x\n", static_cast<unsigned>(status));
+      return false;
+   }
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
+      | PROCESS_VM_WRITE | PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION));
+   if (!process) { CloseHandle(section); log("DISGUISE open-failed\n"); return false; }
+   void *base = nullptr;
+   std::size_t viewSize = 0;
+   status = mapView(section, process.get(), &base, 0, 0, nullptr, &viewSize, 1, 0,
+      PAGE_EXECUTE_READ);
+   CloseHandle(section);
+   if (status < 0 || base == nullptr) {
+      log("DISGUISE map-failed status=0x%x\n", static_cast<unsigned>(status));
+      return false;
+   }
+
+   std::ifstream stub(stubPath, std::ios::binary);
+   if (!stub) { log("DISGUISE stub-open-failed\n"); return false; }
+   std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(stub)),
+      std::istreambuf_iterator<char>());
+   if (image.size() < 0x200) return false;
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
+      image.data() + dos->e_lfanew);
+   auto laidOut = lay_out_image(image, nt);
+   if (laidOut.empty()) return false;
+   const std::uint64_t mapped = reinterpret_cast<std::uintptr_t>(base);
+   apply_relocations(laidOut, nt, static_cast<std::int64_t>(
+      mapped - nt.OptionalHeader.ImageBase));
+   if (!resolve_imports(laidOut, nt)) {
+      log("DISGUISE imports-failed\n");
+      return false;
+   }
+
+   // Header page stays the host's: that is the part the client can read back and
+   // compare, and the part that makes the view look like a system image.
+   const std::size_t start = std::min<std::size_t>(
+      nt.OptionalHeader.SizeOfHeaders, laidOut.size());
+   DWORD old = 0;
+   if (start < laidOut.size()) {
+      VirtualProtectEx(process.get(),
+         static_cast<std::uint8_t *>(base) + start, laidOut.size() - start,
+         PAGE_EXECUTE_READWRITE, &old);
+      if (!write_remote(process.get(), static_cast<std::uint8_t *>(base) + start,
+             laidOut.data() + start, laidOut.size() - start)) {
+         log("DISGUISE write-failed err=%lu\n", GetLastError());
+         return false;
+      }
+   }
+   const auto *sections = reinterpret_cast<const IMAGE_SECTION_HEADER *>(
+      reinterpret_cast<const std::uint8_t *>(&nt) + sizeof(IMAGE_NT_HEADERS64));
+   for (WORD index = 0; index < nt.FileHeader.NumberOfSections; ++index) {
+      const auto &sec = sections[index];
+      const DWORD size = sec.Misc.VirtualSize != 0
+         ? sec.Misc.VirtualSize : sec.SizeOfRawData;
+      if (size == 0) continue;
+      const DWORD protection = (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0
+         ? PAGE_EXECUTE_READ
+         : ((sec.Characteristics & IMAGE_SCN_MEM_WRITE) != 0 ? PAGE_READWRITE
+                                                            : PAGE_READONLY);
+      DWORD previous = 0;
+      VirtualProtectEx(process.get(),
+         static_cast<std::uint8_t *>(base) + sec.VirtualAddress, size,
+         protection, &previous);
+   }
+   // The header page kept the RWX the bulk write left behind; put it back to the
+   // read-only the host image had, so the view does not advertise itself.
+   {
+      DWORD headerOld = 0;
+      VirtualProtectEx(process.get(), base,
+         std::min<std::size_t>(nt.OptionalHeader.SizeOfHeaders, 0x1000),
+         PAGE_READONLY, &headerOld);
+   }
+   *outBase = reinterpret_cast<std::uintptr_t>(base);
+   log("DISGUISE base=0x%llx host=%ls image=0x%x\n",
+      static_cast<unsigned long long>(mapped), hostPath.c_str(),
+      static_cast<unsigned>(nt.OptionalHeader.SizeOfImage));
+   return true;
+}
+
+// Host-side slot install, no thread.  A local device gives d3d11's vtable for this
+// exact module build; the module offset translates it into the client.  The
+// original pointer and the bridge go into the image's exported seed struct first,
+// because on this route the body never ran its own install.
+bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
+   const std::filesystem::path &stubPath, std::size_t slotIndex, bool restore)
+{
+   if (pid == 0 || imageBase == 0) return false;
+   log("PATCHOM begin pid=%lu base=0x%llx slot=%zu\n", pid,
+      static_cast<unsigned long long>(imageBase), slotIndex);
+   std::ifstream file(stubPath, std::ios::binary);
+   if (!file) { log("PATCHOM no-stub\n"); return false; }
+   std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(file)),
+      std::istreambuf_iterator<char>());
+   if (image.size() < 0x200) return false;
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
+      image.data() + dos->e_lfanew);
+   auto laidOut = lay_out_image(image, nt);
+   DWORD hookRva = 0;
+   DWORD seedRva = 0;
+   // Slot 33 is the only OM slot this client calls; a body on slot 32 recorded
+   // zero entries in 30 s, so the four-argument route is gone.
+   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookRva)
+       || !find_export_rva(laidOut.data(), laidOut.size(), nt, "gHostSeed", seedRva)) {
+      log("PATCHOM exports-missing hook=%u seed=%u\n", hookRva, seedRva);
+      return false;
+   }
+
+   log("PATCHOM stub exports hook=%u seed=%u\n", hookRva, seedRva);
+   HMODULE localD3d11 = LoadLibraryW(L"d3d11.dll");
+   if (localD3d11 == nullptr) { log("PATCHOM no-d3d11\n"); return false; }
+   log("PATCHOM local d3d11=0x%llx\n",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(localD3d11)));
+   using CreateDevice_t = HRESULT (WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE,
+      UINT, const D3D_FEATURE_LEVEL *, UINT, UINT, ID3D11Device **,
+      D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+   const auto createDevice = reinterpret_cast<CreateDevice_t>(
+      GetProcAddress(localD3d11, "D3D11CreateDevice"));
+   ID3D11Device *device = nullptr;
+   ID3D11DeviceContext *context = nullptr;
+   D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+   if (createDevice == nullptr
+       || FAILED(createDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+             D3D11_SDK_VERSION, &device, &level, &context))
+       || context == nullptr) {
+      log("PATCHOM no-local-device\n");
+      return false;
+   }
+   log("PATCHOM local device ok context=0x%llx\n",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(context)));
+   void **table = *reinterpret_cast<void ***>(context);
+   const std::uint64_t localBase = reinterpret_cast<std::uint64_t>(localD3d11);
+   const std::uint64_t clientD3d11 = remote_module_base(pid, L"d3d11.dll");
+   log("PATCHOM table=0x%llx client d3d11=0x%llx\n",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(table)),
+      static_cast<unsigned long long>(clientD3d11));
+   if (table == nullptr || clientD3d11 == 0) {
+      context->Release();
+      device->Release();
+      log("PATCHOM no-vtable client=0x%llx\n",
+         static_cast<unsigned long long>(clientD3d11));
+      return false;
+   }
+   // Translate the slot's own entry, not the table pointer: the local vtable can
+   // sit outside the module range this arithmetic assumes, and the first attempt
+   // produced an address below the module base (a wrapped, unreadable one).  The
+   // entry is what the host already translates successfully when it seeds the
+   // relay, so use it and then find the live slot that holds it.
+   const std::uint64_t localSlot = reinterpret_cast<std::uint64_t>(table[slotIndex]);
+   const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
+   const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
+   context->Release();
+   device->Release();
+   if (localSlot <= localBase || clientD3d11 == 0) {
+      log("PATCHOM slot-translate-failed local=0x%llx base=0x%llx client=0x%llx\n",
+         static_cast<unsigned long long>(localSlot),
+         static_cast<unsigned long long>(localBase),
+         static_cast<unsigned long long>(clientD3d11));
+      return false;
+   }
+   // Locate the table by slot 33 whatever slot is being patched: the hit is then
+   // always at table+0x108, and the requested slot is an offset from that base.
+   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
+   const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
+   const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
+   const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
+
+   Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
+      | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION));
+   if (!process) { log("PATCHOM open-failed\n"); return false; }
+   // The client does not call through d3d11's shared table: its context uses a
+   // heap copy, and patching the module's table changes nothing (measured - the
+   // counter stayed at zero with both slots written).  Find the live table by
+   // its three known entries: slot 32, slot 33 and slot 53 must all be this
+   // build's d3d11 code.
+   const std::uint64_t hook = static_cast<std::uint64_t>(imageBase) + hookRva;
+   // Either body may already sit in a slot from an earlier call, so accept any
+   // address inside this image rather than only the body being installed now.
+   const std::uint64_t imageLow = static_cast<std::uint64_t>(imageBase);
+   const std::uint64_t imageHigh = imageLow + nt.OptionalHeader.SizeOfImage;
+   const auto ours = [&](std::uint64_t value) {
+      return value >= imageLow && value < imageHigh;
+   };
+   std::uint64_t slotAddress = 0;
+   MEMORY_BASIC_INFORMATION mbi{};
+   std::uintptr_t cursor = 0;
+   const std::size_t chunk = 0x100000;
+   while (slotAddress == 0 && cursor < (1ULL << 47)
+          && VirtualQueryEx(process.get(), reinterpret_cast<LPCVOID>(cursor), &mbi,
+                sizeof(mbi)) != 0) {
+      const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+      const std::size_t size = mbi.RegionSize;
+      const bool readable = mbi.State == MEM_COMMIT
+         && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+      if (readable && size >= sizeof(std::uint64_t)) {
+         std::vector<std::uint8_t> block;
+         for (std::size_t offset = 0; offset + 8 <= size && slotAddress == 0;
+              offset += chunk) {
+            const std::size_t want = std::min<std::size_t>(chunk, size - offset);
+            block.resize(want);
+            SIZE_T readBytes = 0;
+            if (!ReadProcessMemory(process.get(),
+                   reinterpret_cast<LPCVOID>(base + offset), block.data(), want,
+                   &readBytes) || readBytes < 8) {
+               continue;
+            }
+            for (std::size_t i = 0; i + 8 <= readBytes; i += 8) {
+               std::uint64_t value = 0;
+               std::memcpy(&value, block.data() + i, sizeof(value));
+               // Anchor on the clear entry, which is never patched.  Slots 32 and
+               // 33 may already hold our body from an earlier call, so either the
+               // original or the hook is accepted there.
+               if (value != clientClear) continue;
+               const std::uint64_t candidate = base + offset + i - 0x1A8;
+               std::uint64_t om32 = 0;
+               std::uint64_t om33 = 0;
+               if (ReadProcessMemory(process.get(),
+                      reinterpret_cast<LPCVOID>(candidate + 0x100), &om32, 8, nullptr)
+                   && ReadProcessMemory(process.get(),
+                      reinterpret_cast<LPCVOID>(candidate + 0x108), &om33, 8, nullptr)
+                   // One slot may hold a zero left by an earlier bad seed, so a
+                   // match on either OM entry is enough.
+                   && (om32 == clientOm32 || ours(om32) || om33 == clientOm
+                      || ours(om33))) {
+                  slotAddress = candidate + slotIndex * 8;
+                  break;
+               }
+            }
+         }
+      }
+      cursor = base + size;
+   }
+   if (slotAddress == 0) {
+      log("PATCHOM slot-not-found om=0x%llx\n",
+         static_cast<unsigned long long>(clientOm));
+      return false;
+   }
+   std::uint64_t original = 0;
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(slotAddress),
+          &original, sizeof(original), &got) || got != sizeof(original)) {
+      log("PATCHOM slot-unreadable 0x%llx\n",
+         static_cast<unsigned long long>(slotAddress));
+      return false;
+   }
+   // The forward path must be the client's real entry.  The slot itself cannot
+   // supply it: a second patch reads back our own body, and one run read a zero
+   // the client had written.  d3d11's module table is never patched, so its entry
+   // is the original.
+   // localSlot was read before the local context was released: the vtable it
+   // points at goes away with the object, and reading it afterwards returns zero.
+   const std::uint64_t moduleOriginal = clientD3d11 + (localSlot - localBase);
+   log("PATCHOM index=%llu slot-value=0x%llx module=0x%llx\n",
+      static_cast<unsigned long long>(slotIndex),
+      static_cast<unsigned long long>(original),
+      static_cast<unsigned long long>(moduleOriginal));
+   original = moduleOriginal;
+   if (restore) {
+      const std::uint64_t back = moduleOriginal;
+      if (back == 0) { log("PATCHOM restore-no-original\n"); return false; }
+      DWORD oldProtect = 0;
+      if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+             sizeof(back), PAGE_READWRITE, &oldProtect)) {
+         write_remote(process.get(), reinterpret_cast<void *>(slotAddress), &back,
+            sizeof(back));
+         VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+            sizeof(back), oldProtect, &oldProtect);
+      }
+      log("PATCHOM restore index=%llu slot=0x%llx value=0x%llx\n",
+         static_cast<unsigned long long>(slotIndex),
+         static_cast<unsigned long long>(slotAddress),
+         static_cast<unsigned long long>(back));
+      return true;
+   }
+   std::uintptr_t bridge = 0;
+   DWORD bridgeBytes = 0;
+   const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
+      && bridge != 0;
+   if (haveBridge) {
+      const std::uint64_t seed[3] = { static_cast<std::uint64_t>(bridge),
+         static_cast<std::uint64_t>(bridgeBytes), original };
+      write_remote(process.get(),
+         reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
+   }
+   DWORD old = 0;
+   if (!VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+          sizeof(std::uint64_t), PAGE_READWRITE, &old)) {
+      log("PATCHOM protect-failed err=%lu\n", GetLastError());
+      return false;
+   }
+   const bool written = write_remote(process.get(),
+      reinterpret_cast<void *>(slotAddress), &hook, sizeof(hook));
+   DWORD restored = 0;
+   VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+      sizeof(std::uint64_t), old, &restored);
+   FlushInstructionCache(process.get(), reinterpret_cast<void *>(slotAddress),
+      sizeof(std::uint64_t));
+   log("PATCHOM index=%llu slot=0x%llx hook=0x%llx original=0x%llx bridge=%u ok=%u\n",
+      static_cast<unsigned long long>(slotIndex),
+      static_cast<unsigned long long>(slotAddress),
+      static_cast<unsigned long long>(hook),
+      static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
+      written ? 1U : 0U);
+   return written;
+}
+
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
 {
    const DWORD pid = GetProcessId(process);

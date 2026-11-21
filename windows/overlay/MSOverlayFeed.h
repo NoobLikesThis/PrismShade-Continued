@@ -26,10 +26,15 @@ public:
 private:
    void receive_color();
    void receive_depth();
+   // Fallback for a client whose depth is published in the bridge page rather
+   // than over the pipe: reads the 2 Hz thumbnail and its header from the page
+   // the injector names in %TEMP%, and publishes it as a depth frame.
+   void receive_bridge();
    DWORD process_;
    Handle stopped_;
    std::thread colorWorker_;
    std::thread depthWorker_;
+   std::thread bridgeWorker_;
    std::mutex colorLock_;
    std::mutex depthLock_;
    ColorFrame color_{};
@@ -40,6 +45,8 @@ private:
    std::atomic<DWORD> failure_{0};
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};
+   std::atomic<bool> bridgeFresh_{false};
+   std::atomic<ULONGLONG> pipeDepthMilliseconds_{0};
    FILE *log_ = nullptr;
 };
 

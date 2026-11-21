@@ -102,6 +102,7 @@ static void diag_bytes_impl(const char *tag, const void *data, unsigned count)
 #endif
 
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <dxgi.h>
 #include <wrl/client.h>
 #include "MinHook.h"
@@ -225,6 +226,11 @@ static void install_capture_crash_report()
 }
 
 static Present originalPresent = nullptr;
+using Present1 = HRESULT (STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT,
+   const DXGI_PRESENT_PARAMETERS *);
+static Present1 originalPresent1 = nullptr;
+static volatile LONG present1Calls = 0;
+static HRESULT forward_present(IDXGISwapChain *swap, UINT interval, UINT flags);
 
 // MinHook self-check: prove create, enable and an indirect call through the
 // trampoline all work in this process before a jump is written into a graphics
@@ -518,18 +524,42 @@ static void drain_readbacks(ID3D11DeviceContext *context)
 // and the capture body stay off until injected threads are proven survivable.
 static volatile LONG bringUpPublishersOff = 0;
 
+// Defined below the detour; the table repair needs them at detour entry.
+static volatile unsigned long long trampolinePage;
+static volatile unsigned long long swappedObject;
+
+// Self-heal for a table that moved under us: the client recreates or re-points
+// its swapchain table on resize and device changes, and the moment that happens
+// every frame stops reaching the detour.  Re-pointing is one atomic store into
+// memory the client already writes, so it is safe to do from the detour itself.
+static volatile LONG tableRepairs = 0;
+
+static void ensure_object_table()
+{
+   if (swappedObject == 0 || trampolinePage == 0) return;
+   auto **slot = reinterpret_cast<void **>(static_cast<std::uintptr_t>(swappedObject));
+   void *expected = reinterpret_cast<void *>(
+      static_cast<std::uintptr_t>(trampolinePage) + 0x800);
+   if (*slot == expected) return;
+   InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(slot),
+      static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(expected)));
+   InterlockedIncrement(&tableRepairs);
+   diag_value("recover-table", static_cast<unsigned long long>(tableRepairs));
+}
+
 static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
+   ensure_object_table();
    // A detour must never run before its trampoline exists; if the Present hook
    // failed, the original call would jump to zero.
    if (!originalPresent) return DXGI_ERROR_INVALID_CALL;
    const InFlightGuard inFlightGuard;
-   if (stopping.load(std::memory_order_acquire)) return originalPresent(swap, interval, flags);
+   if (stopping.load(std::memory_order_acquire)) return forward_present(swap, interval, flags);
    publisher_mark_detour();
    capture_progress_stage(4100);
    if (bodyStageOverride == 1) {
       capture_progress_stage(4110);
-      const HRESULT minimal = originalPresent(swap, interval, flags);
+      const HRESULT minimal = forward_present(swap, interval, flags);
       capture_progress_stage(4111);
       return minimal;
    }
@@ -567,7 +597,7 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
             sample_depth(context.Get(), 8);
             if (bodyStageOverride == 2) {
                capture_progress_stage(4110);
-               const HRESULT comOnly = originalPresent(swap, interval, flags);
+               const HRESULT comOnly = forward_present(swap, interval, flags);
                capture_progress_stage(4111);
                return comOnly;
             }
@@ -673,7 +703,7 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
       }
    }
    capture_progress_stage(4110);
-   const HRESULT presented = originalPresent(swap, interval, flags);
+   const HRESULT presented = forward_present(swap, interval, flags);
    capture_progress_stage(4111);
    return presented;
    // replaced by the sequenced call above
@@ -749,11 +779,9 @@ static unsigned char *alloc_near(void *target)
 }
 
 static volatile LONG atomicHookFail = 0;
-static volatile unsigned long long trampolinePage = 0;
 static volatile unsigned long long trampolinePageSize = 0;
 
 static volatile unsigned long long swapchainObject = 0;
-static volatile unsigned long long swappedObject = 0;
 static volatile unsigned long long swappedOriginalTable = 0;
 
 void capture_provide_trampoline(unsigned long long base, unsigned long long size)
@@ -768,11 +796,80 @@ void capture_provide_swapchain(unsigned long long object)
    swapchainObject = object;
 }
 
+// Every object whose first qword is dxgi's swapchain table.  A client can hold
+// more than one: an offscreen one from bring-up and the real window one created
+// at join.  Each gets its own table copy so whichever presents is covered.
+static unsigned long long adoptObjects[8] = {};
+static unsigned adoptCount = 0;
+
+void capture_provide_swapchains(const unsigned long long *objects, unsigned count)
+{
+   adoptCount = 0;
+   if (objects == nullptr) return;
+   for (unsigned i = 0; i < count && i < 8; ++i)
+      adoptObjects[adoptCount++] = objects[i];
+   if (swapchainObject == 0 && adoptCount != 0) swapchainObject = adoptObjects[0];
+}
+
+static unsigned long long factoryObjects[4] = {};
+static unsigned factoryCount = 0;
+static volatile LONG factoryAdopted = 0;
+static volatile LONG factoryHooked = 0;
+static volatile LONG factoryChains = 0;
+
+void capture_provide_factories(const unsigned long long *objects, unsigned count)
+{
+   factoryCount = 0;
+   if (objects != nullptr) {
+      for (unsigned i = 0; i < count && i < 4; ++i)
+         if (objects[i] != 0) factoryObjects[factoryCount++] = objects[i];
+   }
+   // Published at delivery, before any hook attempt: tables=0 means the list
+   // never arrived, tables>0 with hooked=0 means factory_hook refused.
+   publisher_diag_value(0, static_cast<unsigned long long>(factoryCount));
+   publisher_diag_value(1, static_cast<unsigned long long>(factoryHooked));
+   publisher_diag_value(2, static_cast<unsigned long long>(factoryAdopted));
+   publisher_diag_value(3, 0);
+}
+
+// Present1 is a distinct slot (22) on the same object.  A flip-model client
+// can spend its whole life there, which leaves a slot-8-only hook silent with
+// every counter at zero.  Both slots are patched; whichever the client calls
+// forwards to the real entry and runs the same sampling body.
+static thread_local bool forwardingPresent1 = false;
+static thread_local const DXGI_PRESENT_PARAMETERS *forwardPresent1Params = nullptr;
+
+static HRESULT forward_present(IDXGISwapChain *swap, UINT interval, UINT flags)
+{
+   if (forwardingPresent1 && originalPresent1 != nullptr)
+      return originalPresent1(swap, interval, flags, forwardPresent1Params);
+   return originalPresent(swap, interval, flags);
+}
+
+static HRESULT STDMETHODCALLTYPE present1(IDXGISwapChain *swap, UINT interval,
+   UINT flags, const DXGI_PRESENT_PARAMETERS *params)
+{
+   if (!originalPresent1) return DXGI_ERROR_INVALID_CALL;
+   const bool outer = !forwardingPresent1;
+   if (outer) {
+      InterlockedIncrement(&present1Calls);
+      diag_value("present1-calls", static_cast<unsigned long long>(present1Calls));
+      forwardingPresent1 = true;
+      forwardPresent1Params = params;
+   }
+   const HRESULT hr = present(swap, interval, flags);
+   if (outer) {
+      forwardingPresent1 = false;
+      forwardPresent1Params = nullptr;
+   }
+   return hr;
+}
+
 // The external route.  The client's swapchain object keeps its method table in
 // a page we own, so the only value this changes is the object's vtable pointer,
 // inside memory the client already writes.  No graphics code page is touched,
 // and no render thread can fetch a half-written instruction.
-static bool vtable_hook(void *object, void *detour, void **original)
+static bool vtable_hook(void *object, void *detour, void **original, unsigned slotIndex = 0)
 {
    if (object == nullptr || trampolinePage == 0 || original == nullptr) return false;
    auto **objectTable = static_cast<void **>(object);
@@ -780,7 +877,7 @@ static bool vtable_hook(void *object, void *detour, void **original)
    std::memcpy(&originalTable, objectTable, sizeof(originalTable));
    if (originalTable == nullptr) return false;
    auto *copy = reinterpret_cast<void **>(
-      static_cast<std::uintptr_t>(trampolinePage) + 0x800);
+      static_cast<std::uintptr_t>(trampolinePage) + 0x800 + slotIndex * 0x200);
    auto **source = static_cast<void **>(originalTable);
    // Copy past the interface the probe knows about: a call to a slot left
    // outside the copy would jump into whatever follows the page.
@@ -789,12 +886,107 @@ static bool vtable_hook(void *object, void *detour, void **original)
    if (savedPresent == nullptr) return false;
    copy[8] = detour;
    std::memcpy(original, &savedPresent, sizeof(savedPresent));
+   // Slot 22 belongs to IDXGISwapChain1::Present1.  Patch it in the same copy
+   // only when it is a real, different entry; a null slot would jump into the
+   // page after the copy.
+   void *savedPresent1 = copy[22];
+   if (savedPresent1 != nullptr && savedPresent1 != savedPresent) {
+      copy[22] = reinterpret_cast<void *>(&present1);
+      std::memcpy(&originalPresent1, &savedPresent1, sizeof(savedPresent1));
+      diag_value("vtable-slot22", 1);
+   } else {
+      diag_value("vtable-slot22", 0);
+   }
+   diag_value("vtable-slot8",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(savedPresent)));
    InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(objectTable),
       static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(copy)));
    swappedObject = reinterpret_cast<unsigned long long>(objectTable);
    swappedOriginalTable = reinterpret_cast<unsigned long long>(originalTable);
    return true;
 }
+
+// CreateSwapChain lands before the first Present on a chain that may not exist
+// when the sweep runs.  The factory's own table is copied and slots 9/10 are
+// pointed at these detours; every returned chain is adopted right there.
+static unsigned factorySlotCursor = 1;
+
+static void adopt_created_chain(IDXGISwapChain *chain)
+{
+   if (chain == nullptr || trampolinePage == 0) return;
+   unsigned slot = factorySlotCursor;
+   if (slot >= 7) return;
+   factorySlotCursor = slot + 1;
+   void *original = nullptr;
+   if (vtable_hook(reinterpret_cast<void *>(chain), reinterpret_cast<void *>(&present),
+         &original, slot)) {
+      InterlockedIncrement(&factoryAdopted);
+      publisher_diag_value(0, static_cast<unsigned long long>(adoptCount));
+      publisher_diag_value(1, static_cast<unsigned long long>(factoryHooked));
+      publisher_diag_value(2, static_cast<unsigned long long>(factoryAdopted));
+      publisher_diag_value(3, static_cast<unsigned long long>(factoryChains));
+      diag_value("factory-adopted", static_cast<unsigned long long>(factoryAdopted));
+      diag_value("factory-chain", reinterpret_cast<unsigned long long>(chain));
+   }
+}
+
+using CreateSwapChainFn = HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *,
+   DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **);
+using CreateSwapChainHwndFn = HRESULT (STDMETHODCALLTYPE *)(void *, IUnknown *, HWND,
+   const DXGI_SWAP_CHAIN_DESC1 *, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *,
+   IDXGIOutput *, IDXGISwapChain1 **);
+static CreateSwapChainFn originalCreateSwapChain = nullptr;
+static CreateSwapChainHwndFn originalCreateSwapChainForHwnd = nullptr;
+
+static HRESULT STDMETHODCALLTYPE create_swapchain_detour(void *self, IUnknown *device,
+   DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **chain)
+{
+   if (originalCreateSwapChain == nullptr) return E_FAIL;
+   const HRESULT hr = originalCreateSwapChain(self, device, desc, chain);
+   if (SUCCEEDED(hr) && chain != nullptr) adopt_created_chain(*chain);
+   return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE create_swapchain_hwnd_detour(void *self, IUnknown *device,
+   HWND window, const DXGI_SWAP_CHAIN_DESC1 *desc, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *full,
+   IDXGIOutput *restrict, IDXGISwapChain1 **chain)
+{
+   if (originalCreateSwapChainForHwnd == nullptr) return E_FAIL;
+   const HRESULT hr = originalCreateSwapChainForHwnd(self, device, window, desc, full,
+      restrict, chain);
+   if (SUCCEEDED(hr) && chain != nullptr)
+      adopt_created_chain(reinterpret_cast<IDXGISwapChain *>(*chain));
+   return hr;
+}
+
+static bool factory_hook(void *factory, unsigned tableIndex)
+{
+   if (factory == nullptr || trampolinePage == 0) return false;
+   auto **objectTable = static_cast<void **>(factory);
+   void *originalTable = nullptr;
+   std::memcpy(&originalTable, objectTable, sizeof(originalTable));
+   if (originalTable == nullptr) return false;
+   auto **copy = reinterpret_cast<void **>(
+      static_cast<std::uintptr_t>(trampolinePage) + 0x800 + (6 + tableIndex) * 0x200);
+   auto **source = static_cast<void **>(originalTable);
+   for (std::size_t slot = 0; slot < 32; ++slot) copy[slot] = source[slot];
+   copy[9] = reinterpret_cast<void *>(&create_swapchain_detour);
+   copy[10] = reinterpret_cast<void *>(&create_swapchain_hwnd_detour);
+   std::memcpy(&originalCreateSwapChain, &source[9], sizeof(originalCreateSwapChain));
+   std::memcpy(&originalCreateSwapChainForHwnd, &source[10],
+      sizeof(originalCreateSwapChainForHwnd));
+   InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(objectTable),
+      static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(copy)));
+   InterlockedIncrement(&factoryHooked);
+   InterlockedIncrement(&factoryChains);
+   publisher_diag_value(0, static_cast<unsigned long long>(adoptCount));
+   publisher_diag_value(1, static_cast<unsigned long long>(factoryHooked));
+   publisher_diag_value(2, static_cast<unsigned long long>(factoryAdopted));
+   publisher_diag_value(3, static_cast<unsigned long long>(factoryChains));
+   diag_value("factory-hooked", static_cast<unsigned long long>(factoryHooked));
+   return true;
+}
+
 
 static bool atomic_hook(void *target, void *detour, void **original)
 {
@@ -1232,6 +1424,24 @@ DWORD capture_start()
             bool hookInstalled = false;
             // Swap the object's table first: it changes one pointer in the
             // client's own heap and leaves dxgi's code page alone.
+            // Right-item check.  The delivered Present address is translated from
+            // our own dxgi build; the object in the client may belong to a table
+            // whose slot 8 is a different function entirely.  The object's own
+            // table is the authority, so compare and adopt it when they differ,
+            // and leave both numbers in the diag channel.
+            if (swapchainObject != 0) {
+               auto **liveTable = *reinterpret_cast<void ***>(
+                  static_cast<std::uintptr_t>(swapchainObject));
+               void *livePresent = liveTable != nullptr ? liveTable[8] : nullptr;
+               diag_value("present-provided",
+                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(hookTargets[0])));
+               diag_value("present-object",
+                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(livePresent)));
+               if (livePresent != nullptr && livePresent != hookTargets[0]) {
+                  hookTargets[0] = livePresent;
+                  diag_value("present-adopted", 1);
+               }
+            }
             if (swapchainObject != 0)
                hookInstalled = vtable_hook(
                   reinterpret_cast<void *>(static_cast<std::uintptr_t>(swapchainObject)),
@@ -1244,6 +1454,24 @@ DWORD capture_start()
             }
             std::memcpy(&originalPresent, &atomicOriginal, sizeof(atomicOriginal));
             atomicPresent = true;
+            for (unsigned f = 0; f < factoryCount; ++f)
+               factory_hook(reinterpret_cast<void *>(static_cast<std::uintptr_t>(factoryObjects[f])), f);
+            if (hookInstalled && adoptCount > 1) {
+               unsigned adopted = 1;
+               for (unsigned i = 1; i < adoptCount; ++i) {
+                  void *extraOriginal = nullptr;
+                  if (adoptObjects[i] != 0
+                      && vtable_hook(
+                         reinterpret_cast<void *>(static_cast<std::uintptr_t>(adoptObjects[i])),
+                         reinterpret_cast<void *>(&present), &extraOriginal, i)) {
+                     ++adopted;
+                     diag_value("vtable-adopt-object",
+                        static_cast<unsigned long long>(adoptObjects[i]));
+                  }
+               }
+               diag_value("vtable-adopted", adopted);
+               diag_value("vtable-adopt-total", adoptCount);
+            }
          } else if (!hook("Present", hookTargets[0], present, originalPresent)) {
             hooks = false;
             break;

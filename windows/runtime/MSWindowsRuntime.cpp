@@ -137,12 +137,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheClose(void *)
 
 static bool signal_host(const prismshade::windows::ManualMapArg *a)
 {
-   // Temporary bring-up switch: every ntdll entry made from the injected entry
-   // terminates the target, so the completion event is not set here.  The stub
-   // still publishes `done`, and the injector's poll treats the event as an
-   // accelerator only, so nothing waits on it.
-   static volatile LONG kSkipHostSignal = 1;
-   if (kSkipHostSignal) { PS_DIAG("step=signal-skipped\n"); return false; }
+   // The completion event is an accelerator only: the injector always requires
+   // the stub's own `done` word, so a failure to set it costs a poll tick and
+   // never the entry.
    if (!a) { PS_DIAG("step=signal-null\n"); return false; }
    // The injector duplicated its event straight into this process when the
    // handle field is present, so no name lookup or cross-process access check
@@ -218,6 +215,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
       prismshade::windows::capture_provide_trampoline(a ? a->trampolineBase : 0,
          a ? a->trampolineSize : 0);
       prismshade::windows::capture_provide_swapchain(a ? a->swapchainObject : 0);
+      if (a && a->swapchainObjectCount != 0)
+         prismshade::windows::capture_provide_swapchains(a->swapchainObjects, a->swapchainObjectCount);
+      if (a && a->factoryCount != 0)
+         prismshade::windows::capture_provide_factories(a->factoryObjects, a->factoryCount);
       result = prismshade::windows::capture_start();
       PS_DIAG("step=after-capture\n");
    } catch (...) {

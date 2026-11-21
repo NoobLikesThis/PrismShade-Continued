@@ -484,3 +484,181 @@ body does read-only `OMGetRenderTargets` + one `CopyResource` into a
 `D3D11_RESOURCE_MISC_SHARED` surface, publishes the handle through
 `Local\PrismShadeProxyDepth-<pid>`, and the overlay hands it to its ReShade as the
 `DEPTH` binding.
+## How MV's client half gets the swapchain — corrected
+
+This section replaces an earlier answer in this file that said ReShade, sitting as the
+client's `dxgi.dll`, handed MV the chain. That was wrong, and the tree already carried
+the correction: `docs/re/friend-design-2026-11-18.md` §"Correction from Olivia" —
+*"MV runs ReShade on its own overlay; it uses the internal to get in and to reach the
+depth buffer... the depth route is the internal stub."* ReShade is presentation, not
+the swapchain source. The hard rule from the same session also stands: never replace
+one of the client's own DLLs — the client checks them.
+
+What the client half actually does, from its own log strings
+(`docs/re/2026-11-10-ida-session.md`):
+
+```
+No DLL shared block for pid %lu after 5 s.
+DLL in Roblox is from a different MV build.
+DLL reported: swap chain not found (unsupported Roblox version?).
+DLL reported: swap chain has no D3D11 device.
+[Init] SwapChain not ready yet; retrying.
+[Error] SwapChain not found; offsets probably don't match this Roblox version.
+[Error] SwapChain lookup hit invalid memory; offsets don't match this Roblox version.
+[Error] SwapChain has no D3D11 device.
+[Hooks] Deferred context vtable %p (%s immediate %p)
+[Finish] Hooks active.
+```
+
+1. **An in-client DLL.** MV's own diagnostics assume a DLL is already inside Roblox and
+   publishes a "DLL shared block"; the host waits five seconds for it. The shipped
+   artefacts contain no injection primitives (`OpenProcess`, `VirtualAllocEx`,
+   `WriteProcessMemory`, `CreateRemoteThread`, APC, driver — none), so the injection
+   step is not in the parts we hold. What is proven is the shape: code runs inside the
+   client and hands depth out.
+2. **The swapchain is found by offset, not by walking the device.** The DLL reads the
+   client at version-pinned offsets — `offset -> swapchain`, with a validity check that
+   refuses invalid memory. Its two failures are a missing chain and a bad pointer, both
+   blamed on offsets not matching the build. There is no factory hook, no DXGI import
+   patch, and no `FF 25` slot swap in that path.
+3. **The device comes off the chain.** `IDXGISwapChain::GetDevice` — hence
+   `SwapChain has no D3D11 device`. If the chain is a composition chain with no D3D11
+   device behind it, the DLL refuses rather than guessing.
+4. **It hooks the context vtables, immediate and deferred.** `[Hooks] Deferred context
+   vtable %p (%s immediate %p)` is explicit: both are patched, because a client that
+   records through a deferred context would bypass an immediate-only hook. The copy
+   itself runs from the shader slot mid-frame, not from Present (friend doc §2: slot 9,
+   `PSSetShader`, during the sky pass, context re-entry tolerated there).
+5. **Depth is scored** — 32-bit at the chain's exact resolution, MSAA 1100 vs
+   single-sample 100 — then published through a named shared block with N frame slots,
+   lockstep and a reclaimer.
+6. **ReShade is co-opted for presentation**, not for the chain: MV pattern-scans
+   ReShade's dxgi in the *overlay* process, hooks its runtime constructor,
+   `open_overlay` and `draw_gui`. The `MVX:depth-copy` define drives ReShade's copy for
+   the overlay's own effects pass.
+
+So the client half gets the chain by **reading a pointer out of client memory at a
+per-build offset, validating it, and taking the device from it** — then hooking the
+context vtable it needs. Every one of our three theories (factory slot detours, data
+qword swap of `CreateDXGIFactory1`, `FF 25` delay-load slot) targets a path MV never
+uses, which is exactly why all three measured zero while the client stayed healthy.
+
+The actionable difference: our route has been trying to intercept chain *creation*. MV
+does not intercept creation at all — it finds the already-created chain in memory and
+hooks the context it renders through. For this tree that means the offsets feed (per
+build, dumped from the running client) and the immediate+deferred vtable hooks, not
+another creation-path detour.
+
+## Correction, measured: MV's write shape is deadly in this client
+
+MV's client half reaches the chain by offset and then hooks the context vtable. Both
+halves of that were run live here and both killed the client (window gone, process
+alive):
+
+- swapping the chain object's vptr for a copied table — window gone;
+- patching the deferred context vtable page in d3d11 — window gone;
+- adding the RTTI/holder validation to the injection path — window gone, but that
+  run also carried the deferred hook, so read-only discovery alone is **not**
+  implicated; the read-only `dump` command has survived every run.
+
+The route that survives is `prismshade-injector.exe dump <pid>`: read-only, no map,
+no write, and it produces the per-build numbers. On this client:
+
+```
+present_rva             0x84c0
+swapchain_object        0x22c703c2020
+swapchain_vtable_rva    0xd42a0
+swapchain_present_index 8
+client stamp            4f25c703   dxgi stamp a95b76fb
+```
+
+The `0x19530` Present RVA this tree carried belongs to a different dxgi build and
+must not be used as the expected value here.
+
+## MV's client half, located and disassembled (2026-11-21)
+
+The payload is inside the client while MV is attached, and it is **not** a private
+allocation. A read-only census of a live client (pid 111868, MV pid 48580, the
+`MVFrameMap` section present, window intact) puts it at **`0x7ffaaf400000`** as a
+`MEM_IMAGE` allocation that is absent from the module list:
+
+```
+7ffaaf400000 00001000 prot=02 type=1000000  PE sec=6 entry=0x4e70 sizeimage=0xe000
+7ffaaf401000 00005000 prot=20 type=1000000  EXEC
+7ffaaf406000 00003000 prot=02 type=1000000  MVFrameMap@398 MVFrameReady@3a8 MVFrameDone@3b8
+7ffaaf40e000 00139000 prot=20 type=1000000  EXEC
+7ffaaf547000 00052000 prot=02 type=1000000
+```
+
+That is the whole reason its footprint never showed a private executable page: an
+image section is `MEM_IMAGE` with normal section protections, exactly like a listed
+module. The image is a 57 KB DLL (six sections, **no import directory**, entry
+`0x4e70`) with a 1.28 MB executable blob appended in the same allocation; every API
+is resolved by name (`SetThreadInformation`, `VirtualProtect`, `SetThreadPriority`,
+`_beginthreadex`, `CreateFileMappingA`, `D3DCompile`, `D3DCOMPILER_47.dll`).
+
+The strings in its `.rdata` are the ones this tree has been quoting, plus the tell
+that had not been read: `[Render Thread] tid=%lu priority %d -> TIME_CRITICAL (%s)`.
+MV's client half starts a thread of its own and raises it to TIME_CRITICAL.
+
+### How it hooks the context
+
+The install function (RVA `0x3bd0`) does this, in order:
+
+1. `GetImmediateContext`; `rsi = *context` is the live immediate vtable.
+2. `VirtualProtect(vtable + 0x108, 8, PAGE_READWRITE)` -> save the old slot -> write
+   the detour -> restore the original protection. `0x108 / 8 = 33`, i.e.
+   `OMSetRenderTargetsAndUnorderedAccessViews`. The object's vptr is never touched.
+3. `device->CreateDeferredContext(0, &ctx)`, compare `*ctx` with `rsi`, and if it is
+   a different table, patch slot 33 there too, then `Release` the context.
+4. Three object-field patches besides: `[obj+0x40]`, `[obj+0x68]` on a 0xa0-byte
+   object and `[obj+0x28]` on a 0x140-byte object (frame/thread side, not the view).
+
+The detour (RVA `0x38d0`) saves `r9` (`pDepthStencilView`), calls the saved original
+with every argument intact, and on a non-null view does `GetResource` on the DSV,
+`QueryInterface` for `ID3D11Texture2D` (`6F15AAF2-D208-4E89-9AB4-489535D34F9C`), reads
+the desc and scores `bind & 0x40` (DEPTH_STENCIL) with width/height/format/samples -
+the `[Depth Candidate]` line. The copy is issued from that detour.
+
+### What this changes here
+
+- The install we used (copy the table, `InterlockedExchangePointer` on the object's
+  vptr) is the write this client ends on. MV never touches the object: it writes one
+  8-byte slot in d3d11's own vtable page under a temporary RW protection.
+- Our slot numbering was one high from the OM family on: `OMSetRenderTargets` is 32,
+the UAV variant 33, `ClearDepthStencilView` 52. The tree's `kClearDepthSlot = 53`
+  was hooking `GenerateMips`, whose second argument is a shader resource view - which
+  is why that detour "held a view" and died on the copy.
+- `manual_map_section` (already in the mapper) is the delivery that produces MV's
+  `MEM_IMAGE` footprint; the default map path still uses `VirtualAllocEx` private
+  commit, which is a different VAD type from theirs.
+
+Reproduction: `refs/mv_payload_locate.py <pid> <outdir>` maps every region and saves
+the candidates, `refs/mv_scan_all.py <pid> MVFrame` finds the payload's strings with
+no size cap, `refs/mv_grab_image.py <pid> <base> <outdir>` reassembles the image, and
+`refs/mv_payload_analyze.py` / the disassembly in `refs/mvpayload/` read it.
+
+## 2026-11-21 - host route, GPU handoff, GUI build
+
+The live route is now: disguised image (`manual_map_disguised`) -> host slot-33
+write (`patchom`) -> per-frame GPU copy into a shared texture with the handle at
+`0x16D0`, plus a 2 Hz staging thumbnail at `0xC00` as pixel proof.  The rated view
+is the 1920x1080 R32_TYPELESS one; the 2080x2080 R16 and the 402/786 R16 views are
+shadow cascades.  Full numbers are in `2026-11-20-mv-shared-depth.md` 12h.6-12h.10.
+
+`overlay.exe` and `prismshade-depth.exe` both build; the overlay runs but reads its
+depth from the pipe feed, which this route does not write yet - that wiring is the
+next piece of work.
+
+The wiring landed on 2026-11-21 as a third path rather than the two sketched
+above: `OverlayFeed::receive_bridge` reads the bridge page itself
+(`%TEMP%\prismshade-bridge-<pid>.txt`, header `0xB88`, 32x18 grid `0xC00`) and
+publishes it as a byte take, which the renderer resamples onto its R32_FLOAT
+texture.  Manual mode also captures the game window now, because `upload_depth`
+refuses a take with no colour texture to composite onto.  The menu reports that
+as *External depth* - `validated` still means a GPU-sampled grid of the client's
+own surface passed the scene check, which the 32x18 grid cannot claim.  Kit
+layout, the Home-chord fix and the four bugs cleared on the way are in
+`2026-11-20-mv-shared-depth.md` 12h.11.  The `0x16D0` consumer landed in
+12h.12: the overlay opens the published surface and samples it at full
+resolution, once per client frame.

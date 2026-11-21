@@ -16,6 +16,12 @@ void capture_provide_trampoline(unsigned long long base, unsigned long long size
 // Live IDXGISwapChain object found externally.  When set, Present is hooked by
 // swapping the object's method table for a copy, never by patching code.
 void capture_provide_swapchain(unsigned long long object);
+// Every live object whose table equals dxgi's swapchain vtable.  The first is
+// the one the scanner chose; the rest are adopted as they are found.
+void capture_provide_swapchains(const unsigned long long *objects, unsigned count);
+// IDXGIFactory objects whose CreateSwapChain slots live in dxgi.  Each new
+// chain is adopted inside the detour before its first Present.
+void capture_provide_factories(const unsigned long long *objects, unsigned count);
 
 // dxgi!CreateDXGIFactory1 resolved in the target's own build (0 = none).
 void capture_provide_factory_target(unsigned long long address);

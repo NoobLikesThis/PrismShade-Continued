@@ -91,6 +91,7 @@ void *gOriginalPresent = nullptr;
 
 void **gFactoryTable = nullptr;
 void **gFactoryObjectTable = nullptr;
+void *gFactoryObject = nullptr;
 void *gOriginalCreateSwapChain = nullptr;
 void *gOriginalCreateSwapChainForHwnd = nullptr;
 
@@ -486,7 +487,8 @@ bool attach_swapchain(IDXGISwapChain *swap)
    }
 
    ComPtr<ID3D11Device> device;
-   if (SUCCEEDED(swap->GetDesc(nullptr))) trace("attach: chain readable");
+   DXGI_SWAP_CHAIN_DESC chainDesc{};
+   if (SUCCEEDED(swap->GetDesc(&chainDesc))) trace("attach: chain readable");
    if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
          reinterpret_cast<void **>(device.GetAddressOf()))) || !device) {
       return true;
@@ -531,6 +533,7 @@ bool attach_factory(IDXGIFactory *factory)
    InterlockedExchangePointer(reinterpret_cast<void *volatile *>(factory), static_cast<void *>(table));
    gFactoryTable = table;
    gFactoryObjectTable = object;
+   gFactoryObject = factory;
    return true;
 }
 
@@ -573,6 +576,18 @@ bool proxy_start(HMODULE self)
 
 void proxy_stop()
 {
+   // The factory table is swapped first and was never put back: unloading with it
+   // in place leaves the client's factory vtable pointing into freed memory.
+   if (gFactoryObjectTable != nullptr && gFactoryObject != nullptr) {
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gFactoryObject),
+         static_cast<void *>(gFactoryObjectTable));
+      gFactoryObjectTable = nullptr;
+      gFactoryObject = nullptr;
+   }
+   if (gFactoryTable != nullptr) {
+      VirtualFree(gFactoryTable, 0, MEM_RELEASE);
+      gFactoryTable = nullptr;
+   }
    if (gContextObjectTable != nullptr && gContext) {
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gContext.Get()),
          static_cast<void *>(gContextObjectTable));
@@ -661,6 +676,13 @@ HRESULT WINAPI proxy_declare_adapter_removal_support()
 // writes no code page and allocates nothing in an image region.
 __declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
 {
+   // Started here, not in DllMain: creating a thread under the loader lock is
+   // the deadlock hazard the loader documents against.
+   static HANDLE worker = nullptr;
+   if (worker == nullptr) {
+      worker = CreateThread(nullptr, 0, attach_worker, nullptr, 0, nullptr);
+      if (worker != nullptr) CloseHandle(worker);
+   }
    return prismshade::windows::proxy_attach_swapchain(swapchain) ? 1 : 0;
 }
 
@@ -679,10 +701,6 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
    if (reason == DLL_PROCESS_ATTACH) {
       DisableThreadLibraryCalls(module);
       prismshade::windows::proxy_start(module);
-      // The host created the request section before loading this module, so the
-      // swapchain it already found is waiting here; no remote call is needed.
-      HANDLE worker = CreateThread(nullptr, 0, attach_worker, nullptr, 0, nullptr);
-      if (worker != nullptr) CloseHandle(worker);
    }
    return TRUE;
 }

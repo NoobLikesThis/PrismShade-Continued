@@ -29,11 +29,6 @@ export interface Step {
    action: Action | null;
 }
 
-const NO_DEPTH =
-   "Roblox is captured from its window, so effects that need depth (ambient occlusion, reflections, depth of field) cannot work.";
-
-export { NO_DEPTH };
-
 function kitReady(kit: KitStatus): boolean {
    return kit.dir !== null && kit.injector && kit.overlay;
 }

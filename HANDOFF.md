@@ -3838,3 +3838,55 @@ not the overlay, so nothing ever asks for a frame.
 Next: a marker `run_init` cannot overwrite to prove the private pool ran (delete the
 branch and keep one shape if it did not), then a cell with the overlay up so a capture
 request exists.
+
+## 2026-11-21 16:5x - the launcher route arms, and the launcher UI pass
+
+The depth-feeder route above is the Nov 15 shape.  What ships now is the
+launcher's own map/patch/dump: `depth.rs` runs `prismshade-injector.exe` with
+`patchom ... 33`, the stub publishes, and `offsets.rs` reads the route back.  Two
+defects stopped that arming, both fixed and recorded in
+`docs/re/2026-11-20-mv-shared-depth.md` §12h.13:
+
+| defect | evidence | fix |
+|---|---|---|
+| `PRISMSHADE_BRINGUP=1` never set by the supervisor | `patchom ... bridge=0`, dump `live=absent` | set on every host run in `depth.rs` |
+| kit's ReShade `dxgi.dll` shadowed System32 for the injector | `PATCHOM slot-translate-failed local=0x7ffa... base=0x7ffb50930000` | `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` at `wmain` |
+
+Verified from the kit folder on a home-screen client (no place joined):
+
+```
+PATCHOM index=33 ... bridge=1 ok=1
+MANUALMAP dump om live table=0x1d1cd080770 clear-rva=0x19bcd0 forward-rva=0x158950
+```
+
+That is `format 3` with `om_forward_rva=0x158950` / `om_clear_rva=0x19bcd0`,
+written to `%LOCALAPPDATA%\PrismShade\offsets\4f25c703-9368000\offsets.json`.
+
+### Launcher work in the same pass
+
+- **Update offsets** boots the client normally (visible), pins the launcher above
+  it and reports a real percentage instead of text alone: 5% starting, 15%
+  booted, 20-90% while the dump polls (25 x 2 s), 100% collected.  The client is
+  left open.
+- **Depth capture has no option.**  The Settings row was a status label, not a
+  gate; it is removed and the stub is mapped at session start as before.  Colour
+  is window capture either way.
+- **FX installer** no longer restarts from zero: effects already in the kit are
+  skipped, so a retry resumes.  Three collections failing in a row stop the run
+  with "press Install again to resume", and the per-collection timeout is 60 s
+  (was 120 s).  The page draws a determinate bar - collection, `n of m`, percent.
+- **Diagnostics** no longer scrolls itself.  `scrollIntoView` on a sentinel ran on
+  every 1.5 s poll and scrolled `.main`, which undid any scroll up.  It now sets
+  `.main.scrollTop` only while the reader is within 64 px of the bottom.
+- **Material 3**: Jua on every heading, 56 px nav pills, M3 switch (52x32, 24 dp
+  thumb, outlined when off), round accent swatches on Home as well as Settings.
+  The accent still persists through `save_settings` and re-themes buttons, nav,
+  switches, the progress bar and the shader backdrop.
+
+Builds: launcher `16:52`, injector `16:2x`, `cargo build --release --features
+custom-protocol`; `npm run build` and `tsc --noEmit` clean.
+
+Not verified: the button was never clicked in the native window (its exact
+commands were run by hand instead), and the installer was not run against GitHub
+in this pass.  `shaders::collection_tests::stages_selected_...` fails on HEAD and
+on this tree alike - it compares Windows `\` paths against `/` strings.

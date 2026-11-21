@@ -1,0 +1,120 @@
+#pragma once
+#include "DepthSamples.h"
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <chrono>
+#include <cstring>
+#include <vector>
+
+class DepthProbe {
+    static constexpr UINT width_ = 64, height_ = 36;
+    ID3D11PixelShader* shader_ = nullptr;
+    ID3D11Texture2D* target_ = nullptr;
+    ID3D11RenderTargetView* targetView_ = nullptr;
+    ID3D11Texture2D* staging_ = nullptr;
+    bool pending_ = false, verified_ = false;
+    HRESULT last_ = S_OK;
+    std::chrono::steady_clock::time_point next_{};
+    template<typename T> static void release(T*& v) { if (v) { v->Release(); v = nullptr; } }
+    bool initialize(ID3D11Device* device) {
+        if (shader_ && target_ && targetView_ && staging_) return true;
+        releaseResources();
+        const char* source = R"HLSL(
+Texture2D<float> Depth : register(t0);
+float main(float4 pos : SV_POSITION) : SV_TARGET {
+    uint w, h;
+    Depth.GetDimensions(w, h);
+    uint2 p = uint2(pos.xy * float2((float)w / 64.0, (float)h / 36.0));
+    return Depth.Load(int3(min(p, uint2(w - 1, h - 1)), 0));
+}
+)HLSL";
+        ID3DBlob* blob = nullptr;
+        ID3DBlob* errors = nullptr;
+        last_ = D3DCompile(source, std::strlen(source), "depth-probe", nullptr, nullptr,
+            "main", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, &blob, &errors);
+        release(errors);
+        if (FAILED(last_)) { release(blob); return false; }
+        last_ = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &shader_);
+        release(blob);
+        if (FAILED(last_)) return false;
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width = width_; d.Height = height_; d.MipLevels = 1; d.ArraySize = 1;
+        d.Format = DXGI_FORMAT_R32_FLOAT; d.SampleDesc.Count = 1;
+        d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+        last_ = device->CreateTexture2D(&d, nullptr, &target_);
+        if (FAILED(last_)) return false;
+        last_ = device->CreateRenderTargetView(target_, nullptr, &targetView_);
+        if (FAILED(last_)) return false;
+        d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        last_ = device->CreateTexture2D(&d, nullptr, &staging_);
+        return SUCCEEDED(last_);
+    }
+public:
+    ~DepthProbe() { releaseResources(); }
+    void reset() { pending_ = false; verified_ = false; next_ = {}; }
+    void releaseResources() {
+        reset();
+        release(staging_); release(targetView_); release(target_); release(shader_);
+    }
+    HRESULT result() const { return last_; }
+    bool tick(ID3D11Device* device, ID3D11DeviceContext* ctx, ID3D11VertexShader* vs,
+              ID3D11RasterizerState* raster, ID3D11DepthStencilState* noDepth,
+              ID3D11BlendState* blend, ID3D11ShaderResourceView* depth) {
+        if (verified_) return true;
+        if (!device || !ctx || !vs || !raster || !noDepth || !blend || !depth) return false;
+        if (pending_) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            const HRESULT hr = ctx->Map(staging_, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+            pending_ = false;
+            if (SUCCEEDED(hr)) {
+                std::vector<float> samples(width_ * height_);
+                for (UINT y = 0; y < height_; ++y)
+                    std::memcpy(samples.data() + y * width_, static_cast<const unsigned char*>(mapped.pData) + y * mapped.RowPitch, width_ * sizeof(float));
+                ctx->Unmap(staging_, 0);
+                verified_ = HasSceneDepth(samples.data(), samples.size());
+                if (verified_) { last_ = S_OK; return true; }
+            } else last_ = hr;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_) return false;
+        if (!initialize(device)) {
+            next_ = now + std::chrono::milliseconds(40);
+            return false;
+        }
+        next_ = now + std::chrono::milliseconds(40);
+        D3D11_VIEWPORT viewport{};
+        viewport.Width = static_cast<float>(width_); viewport.Height = static_cast<float>(height_);
+        viewport.MinDepth = 0.f; viewport.MaxDepth = 1.f;
+        ctx->SetPredication(nullptr, FALSE);
+        ctx->OMSetRenderTargets(1, &targetView_, nullptr);
+        ctx->OMSetDepthStencilState(noDepth, 0);
+        ctx->OMSetBlendState(blend, nullptr, 0xffffffff);
+        ctx->RSSetState(raster); ctx->RSSetViewports(1, &viewport);
+        ctx->IASetInputLayout(nullptr); ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs, nullptr, 0);
+        ctx->GSSetShader(nullptr, nullptr, 0); ctx->HSSetShader(nullptr, nullptr, 0); ctx->DSSetShader(nullptr, nullptr, 0);
+        ctx->PSSetShader(shader_, nullptr, 0); ctx->PSSetShaderResources(0, 1, &depth);
+        ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* none = nullptr;
+        ctx->PSSetShaderResources(0, 1, &none);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->CopyResource(staging_, target_);
+        ctx->Flush();
+        pending_ = true;
+        return false;
+    }
+};
+#pragma once
+#include <cmath>
+#include <cstddef>
+
+inline bool HasSceneDepth(const float* values, std::size_t count, std::size_t required = 4) {
+    if (!values) return false;
+    std::size_t valid = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float z = values[i];
+        if (std::isfinite(z) && z > 0.0000001f && z < 0.9999999f && ++valid >= required) return true;
+    }
+    return false;
+}

@@ -1,0 +1,92 @@
+#pragma once
+// One layout for the bridge page, shared by every writer and reader.
+//
+// The page was carved up ad hoc and two features collided twice: the fault
+// record's thread id landed on the factory counters, and its register snapshot
+// landed on the slot counters and the thunk slot.  Every offset lives here now,
+// so a new field is an edit in one place and an overlap is a compile-time
+// duplicate instead of a silent zero.
+
+#include <cstdint>
+
+namespace psbridge {
+
+inline constexpr std::uintptr_t kFaultRecord = 0x760;   // code, rip, info0, info1, tid, count
+inline constexpr std::uintptr_t kFaultRegisters = 0x7A0; // rax..rdi, r12..r15
+inline constexpr std::uintptr_t kFaultStack = 0x800;     // top of the faulting stack
+// 0x900..0x980 is the release-name block written by the host; keep clear.
+
+inline constexpr std::uintptr_t kFactoryCounters = 0xB00; // 4 x u64: tables, hooked, adopted, attempts
+inline constexpr std::uintptr_t kFactorySlots = 0xB20;    // 5 x u64: calls on factory slots 9..13
+inline constexpr std::uintptr_t kFactoryThunk = 0xB50;    // u64: in-image CreateDXGIFactory1 thunk
+
+// Minimal slot-33 body: how many OM calls entered the detour and the last depth
+// view it was handed.  Written on the client's render thread, read by `watch`.
+inline constexpr std::uintptr_t kOmRecordCount = 0xB60;   // u64: slot-33 entries
+inline constexpr std::uintptr_t kOmRecordDsv = 0xB68;     // u64: last DSV pointer
+// The live route, published by the slot-33 body so the offset puller can record
+// what the client actually calls instead of guessing from the module image:
+//   kOmOriginal  the entry the host replaced (the forward target)
+//   kOmTable     the client's context table (a heap copy, launch-specific)
+//   kOmClear     table[53], d3d11's clear entry, the anchor the table was found by
+inline constexpr std::uintptr_t kOmOriginal = 0xB70;      // u64: forward target
+inline constexpr std::uintptr_t kOmTable = 0xB78;         // u64: live table address
+inline constexpr std::uintptr_t kOmClear = 0xB80;         // u64: table[53] (clear)
+
+// Depth thumbnail: the recorded view copied to a staging texture and reduced to
+// a 32x18 grid of depth values, so the host can prove the pointer is a live
+// depth target rather than a stale address.  Header: width, height, format,
+// tick, sample count.  Grid: 32x18 float32, row-major, at 0xC00 (page is 0x2000).
+inline constexpr std::uintptr_t kDepthThumbHeader = 0xB88; // 5 x u64
+inline constexpr std::uintptr_t kDepthThumb = 0xC00;      // 32 x 18 float32
+inline constexpr std::uintptr_t kDepthThumbWidth = 32;
+inline constexpr std::uintptr_t kDepthThumbHeight = 18;
+
+// The live-route words end where the thumbnail header begins.  Each is one u64
+// and the five are contiguous, so a widened or moved field is a compile error
+// instead of a silent overwrite of the thumbnail's width.
+static_assert(kOmRecordCount + sizeof(std::uint64_t) <= kOmRecordDsv,
+   "the OM record count overlaps the last-DSV word");
+static_assert(kOmRecordDsv + sizeof(std::uint64_t) <= kOmOriginal,
+   "the last-DSV word overlaps the forward target");
+static_assert(kOmOriginal + sizeof(std::uint64_t) <= kOmTable,
+   "the forward target overlaps the live table");
+static_assert(kOmTable + sizeof(std::uint64_t) <= kOmClear,
+   "the live table overlaps the clear entry");
+static_assert(kOmClear + sizeof(std::uint64_t) <= kDepthThumbHeader,
+   "the clear entry overlaps the depth thumbnail header");
+
+// Every distinct depth view the client binds, with the shape it has and a score
+// that guesses whether it is the frame's depth or a shadow atlas.  Six words per
+// entry: pointer, width, height, format, entries, score.  The thumbnail above is
+// taken from the best-scoring entry, so the pixels prove the rated view.
+inline constexpr std::uintptr_t kDsvTable = 0x1500;       // 8 x 6 x u64
+inline constexpr std::uintptr_t kDsvTableCount = 0x1680;  // u64: entries in use
+
+// Per-frame probe: a 24x16 centre box of the rated depth view, copied and read
+// every 16 ms, so the host can measure the capture rate rather than assume it.
+// Header: width, height, format, tick, frames, box width, box height.  Values at
+// 0x1700 as float32 (1536 bytes, page is 0x2000).
+inline constexpr std::uintptr_t kDepthProbeHeader = 0x1688; // 7 x u64
+inline constexpr std::uintptr_t kDepthProbe = 0x1700;       // 24 x 16 float32
+inline constexpr std::uintptr_t kDepthProbeWidth = 24;
+inline constexpr std::uintptr_t kDepthProbeHeight = 16;
+
+// GPU handoff for the host route: the rated depth copied into a shared texture
+// on the GPU and published by NT handle, with no CPU readback per frame.  Mode
+// 0 = count only (baseline for the frame-rate measurement), 1 = GPU copy,
+// 2 = GPU copy plus the CPU readback.  The 2 Hz thumbnail always runs.
+inline constexpr std::uintptr_t kGpuHandle = 0x16D0;   // u64: NT shared handle
+inline constexpr std::uintptr_t kGpuWidth = 0x16D8;    // u64
+inline constexpr std::uintptr_t kGpuHeight = 0x16E0;   // u64
+inline constexpr std::uintptr_t kGpuFrame = 0x16E8;    // u64: binds counted
+inline constexpr std::uintptr_t kGpuMode = 0x16F0;     // u64: 0/1/2
+
+// Read-only sampler: host publishes a DSV vtable anchor and object candidates;
+// the payload validates them and copies depth on its own timer.
+inline constexpr std::uintptr_t kDsvAnchor = 0xA00;       // u64: ID3D11DepthStencilView vtable (remote)
+inline constexpr std::uintptr_t kDsvCandidates = 0xA08;   // 8 x u64: object candidates
+inline constexpr std::uintptr_t kDsvCount = 0xA50;        // u64: candidate count
+inline constexpr std::uintptr_t kSamplerMode = 0xA58;     // u64: 2 = armed
+
+} // namespace psbridge

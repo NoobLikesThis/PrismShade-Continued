@@ -4,6 +4,27 @@ Written at the point of handover. Everything below is measured on this machine
 unless it says otherwise. `HANDOFF.md` is the append-only run log; this file is the
 state a fresh operator needs before touching anything.
 
+## State on 21 November - the launcher route (read this first)
+
+The depth-feeder route below is the Nov 15 shape, kept for the record.  What runs
+today is the launcher's map/patch/dump, armed end to end on this machine:
+
+| piece | state |
+| --- | --- |
+| map + slot 33 patch + stub publish | works: `PATCHOM index=33 bridge=1 ok=1` |
+| route dump | works: `format 3`, forward `0x158950`, clear `0x19bcd0` |
+| Update offsets (launcher) | boots a visible client, collects, leaves it open |
+| offsets cache | `%LOCALAPPDATA%\PrismShade\offsets\4f25c703-9368000\offsets.json` |
+| depth capture | armed at session start; colour still comes from window capture |
+| FX installer | resumes, stops after 3 failures, determinate bar |
+| launcher UI | Material 3, accent changeable from Home and Settings |
+
+Two launch-time defects had to be fixed first: `depth.rs` now passes
+`PRISMSHADE_BRINGUP=1` (without it the stub never publishes), and the injector
+loads system DLLs only (`LOAD_LIBRARY_SEARCH_SYSTEM32`), so the kit's ReShade
+`dxgi.dll` can no longer shadow `d3d11.dll`.  Details:
+`docs/re/2026-11-20-mv-shared-depth.md` §12h.13-12h.14.
+
 ## The goal, as stated
 
 External overlay receives Roblox's real depth from a live client, and the client

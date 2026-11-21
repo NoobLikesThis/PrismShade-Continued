@@ -1,4 +1,5 @@
 #include "MSColorPublisher.h"
+#include "MSDepthPublisher.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSWindowsPipe.h"
 #include "../platform/MSProcessLog.h"
@@ -86,11 +87,18 @@ static unsigned int __stdcall worker_entry(void *)
 
 bool color_publisher_start()
 {
+   // Same rule as the depth publisher: the page store needs no worker, and the
+   // pipe worker is a development-only path.
+   if (publisher_bridge_active()) return false;
+#if defined(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
    stopped.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    updated.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!stopped || !updated) return false;
    worker.reset(reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, worker_entry, nullptr, 0, nullptr)));
    return static_cast<bool>(worker);
+#else
+   return false;
+#endif
 }
 
 void color_publisher_stop()

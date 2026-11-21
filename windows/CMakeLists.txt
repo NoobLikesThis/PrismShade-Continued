@@ -107,13 +107,19 @@ if(WIN32)
    prismshade_windows_warnings(prismshade_overlay_window)
    add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
-   target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe)
+   target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    prismshade_windows_warnings(prismshade-injector)
    add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
-   add_executable(ps_map_probe tests/MSMapProbe.cpp "C:/Users/Kai/MappingDLL-main/MappingDLL-main/Manual/mmap.cpp")
-   target_include_directories(ps_map_probe PRIVATE "C:/Users/Kai/MappingDLL-main/MappingDLL-main/Manual")
+   # The probe needs the reference mapper, which is not part of this tree.  Build
+   # it only where that source actually exists instead of pinning another
+   # developer's disk into configure.
+   set(PRISMSHADE_MAPPINGDLL_DIR "" CACHE PATH "Directory holding MappingDLL's Manual/mmap.cpp")
+   if(PRISMSHADE_MAPPINGDLL_DIR AND EXISTS "${PRISMSHADE_MAPPINGDLL_DIR}/mmap.cpp")
+      add_executable(ps_map_probe tests/MSMapProbe.cpp "${PRISMSHADE_MAPPINGDLL_DIR}/mmap.cpp")
+      target_include_directories(ps_map_probe PRIVATE "${PRISMSHADE_MAPPINGDLL_DIR}")
+   endif()
    target_compile_definitions(injector PRIVATE PRISMSHADE_CONTROLLER)
    target_compile_features(injector PRIVATE cxx_std_17)
    target_include_directories(injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -197,7 +203,9 @@ if(WIN32)
       set_source_files_properties(../third_party/minhook/src/hde/hde64.c PROPERTIES
          COMPILE_OPTIONS "/W0")
    endif()
-   set_target_properties(PrismShadeDepthStub PROPERTIES PREFIX "")
+   # The file name is also the string the loader writes into the target and the
+   # one an analyst reads out of the injector, so it carries no product name.
+   set_target_properties(PrismShadeDepthStub PROPERTIES PREFIX "" OUTPUT_NAME "graphics_cache")
    if(MSVC)
       # No embedded manifest in the mapped image.  The linker's default
       # asInvoker manifest is a .rsrc section that lands in the client's memory
@@ -265,11 +273,18 @@ endif()
       ../third_party/minhook/src/buffer.c ../third_party/minhook/src/hook.c
       ../third_party/minhook/src/trampoline.c ../third_party/minhook/src/hde/hde64.c)
    target_include_directories(prismshade_minhook PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/minhook/include")
+   # Development-only: keeps the named-pipe publisher (thread + pipe + log file
+   # inside the target) available for bench work.  Off in a shipped build, where
+   # the bridge page is the only publisher.
+   option(PRISMSHADE_ALLOW_PIPE_PUBLISHER "Compile the named-pipe publisher path (development only)." OFF)
    add_library(PrismShadeRuntime SHARED runtime/MSWindowsRuntime.cpp bridge/MSDepthCapture.cpp
       bridge/MSDepthPublisher.cpp bridge/MSColorPublisher.cpp bridge/MSSharedDepth.cpp)
    target_link_libraries(PrismShadeRuntime PRIVATE prismshade_windows_transport prismshade_windows_pipe
       prismshade_minhook d3d11 dxgi)
    target_compile_features(PrismShadeRuntime PRIVATE cxx_std_17)
+   if(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+      target_compile_definitions(PrismShadeRuntime PRIVATE PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+   endif()
    set_target_properties(PrismShadeRuntime PROPERTIES PREFIX "")
    # /MD: heap goes to ucrtbase.dll which the target process already has loaded.
    # Without this the static CRT heap (_crtheap) is null at manual-map entry and

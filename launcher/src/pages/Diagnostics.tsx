@@ -235,7 +235,7 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
    const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
    const [copied, setCopied] = useState(false);
-   const end = useRef<HTMLDivElement>(null);
+   const follow = useRef(true);
 
    useEffect(() => {
       let current = true;
@@ -262,9 +262,30 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
       };
    }, []);
 
+   // The log lives in the window's own scroll pane, not the page, so the tail
+   // is followed by moving that pane - and only while the reader is already at
+   // its bottom.  Polling used to scroll on every refresh, which pulled the
+   // view down whenever someone scrolled up to read something.
    useEffect(() => {
-      end.current?.scrollIntoView({ block: "end" });
+      const pane = document.querySelector<HTMLElement>(".main");
+
+      if (pane !== null && follow.current) pane.scrollTop = pane.scrollHeight;
    }, [lines]);
+
+   useEffect(() => {
+      const pane = document.querySelector<HTMLElement>(".main");
+
+      if (pane === null) return;
+
+      const track = () => {
+         follow.current = pane.scrollHeight - pane.scrollTop - pane.clientHeight < 64;
+      };
+
+      track();
+      pane.addEventListener("scroll", track, { passive: true });
+
+      return () => pane.removeEventListener("scroll", track);
+   }, []);
 
    async function open(place: Place) {
       try {
@@ -347,7 +368,6 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
                   {entry.text}
                </p>
             ))}
-            <div ref={end} />
          </div>
       </motion.div>
    );

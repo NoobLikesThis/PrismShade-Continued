@@ -1,5 +1,7 @@
 #include "MSOverlayFeed.h"
 
+#include "../bridge/MSBridgeLayout.h"
+
 #include <exception>
 
 namespace prismshade::windows {
@@ -20,6 +22,11 @@ bool OverlayFeed::start(FILE *log)
          catch (const std::exception &error) { if (log_) std::fprintf(log_, "ERROR depth worker exception: %s\n", error.what()); failure_ = ERROR_UNHANDLED_EXCEPTION; }
          catch (...) { if (log_) std::fputs("ERROR depth worker unknown exception\n", log_); failure_ = ERROR_UNHANDLED_EXCEPTION; }
       });
+      bridgeWorker_ = std::thread([this] {
+         try { receive_bridge(); }
+         catch (const std::exception &error) { if (log_) std::fprintf(log_, "ERROR bridge worker exception: %s\n", error.what()); }
+         catch (...) { if (log_) std::fputs("ERROR bridge worker unknown exception\n", log_); }
+      });
    } catch (...) {
       failure_ = ERROR_UNHANDLED_EXCEPTION;
       stop();
@@ -33,6 +40,7 @@ void OverlayFeed::stop()
    if (stopped_) SetEvent(stopped_.get());
    if (colorWorker_.joinable()) colorWorker_.join();
    if (depthWorker_.joinable()) depthWorker_.join();
+   if (bridgeWorker_.joinable()) bridgeWorker_.join();
    stopped_.reset();
 }
 
@@ -93,10 +101,11 @@ void OverlayFeed::receive_depth()
          DepthPacket packet{};
          if (!pipe_transfer(pipe.get(), packet.data(), static_cast<DWORD>(packet.size()), false, stopped_.get(), 1500)) { depthError_ = GetLastError(); break; }
          DepthHeader header{};
-         if (!decode_depth(packet, header) || header.process != process_) {
+         const bool decoded = decode_depth(packet, header);
+         if (!decoded || header.process != process_) {
             depthError_ = ERROR_INVALID_DATA;
             if (openFailures++ < 3 && log_)
-               std::fprintf(log_, "depth header rejected decode=%u process=%u want=%u\n", decode_depth(packet, header) ? 1U : 0U, header.process, process_);
+               std::fprintf(log_, "depth header rejected decode=%u process=%u want=%u\n", decoded ? 1U : 0U, header.process, process_);
             break;
          }
          const DWORD bytes = depth_payload_bytes(header);
@@ -114,12 +123,153 @@ void OverlayFeed::receive_depth()
          depth_ = header;
          pixels_.swap(pixels);
          depthAvailable_ = true;
+         pipeDepthMilliseconds_.store(now);
       }
       std::lock_guard<std::mutex> guard(depthLock_);
       depth_.reason = DepthReason::Stopped;
       depth_.capturedMilliseconds = GetTickCount64();
       pixels_.clear();
       depthAvailable_ = true;
+   }
+}
+
+// Bridge fallback.  The host route publishes depth into the bridge page named
+// by %TEMP%\prismshade-bridge-<pid>.txt (a 32x18 thumbnail at 0xC00 with its
+// header at 0xB88) and writes nothing to the pipe, so without this the overlay
+// comes up with no depth at all.  It only publishes when the pipe is not
+// producing, and only when the thumbnail's sample counter has moved.
+void OverlayFeed::receive_bridge()
+{
+   const std::uintptr_t kThumb = 0xC00;
+   const std::uintptr_t kHeader = 0xB88;
+   const std::size_t kWidth = 32;
+   const std::size_t kHeight = 18;
+   std::uint64_t lastSamples = 0;
+   std::uint64_t lastGpuFrame = 0;
+   std::uint64_t gpuLogged = 0;
+   std::uint64_t sequence = 0;
+   while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
+      {
+         // Stand down only while the pipe itself is producing.  Checking the
+         // depth state alone locked this loop out after its own first publish,
+         // because a byte frame is kept rather than consumed and so stays
+         // "available" forever - the thumbnail then froze on frame 1.
+         const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
+         if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
+            WaitForSingleObject(stopped_.get(), 200);
+            continue;
+         }
+      }
+      wchar_t folder[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, folder) == 0) {
+         WaitForSingleObject(stopped_.get(), 500);
+         continue;
+      }
+      wchar_t path[MAX_PATH]{};
+      _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+         static_cast<unsigned long>(process_));
+      HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file == INVALID_HANDLE_VALUE) {
+         WaitForSingleObject(stopped_.get(), 500);
+         continue;
+      }
+      char text[64]{};
+      DWORD got = 0;
+      ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
+      CloseHandle(file);
+      if (got == 0) {
+         WaitForSingleObject(stopped_.get(), 500);
+         continue;
+      }
+      const std::uintptr_t base = static_cast<std::uintptr_t>(
+         _strtoui64(text, nullptr, 16));
+      if (base == 0) {
+         WaitForSingleObject(stopped_.get(), 500);
+         continue;
+      }
+      HANDLE process = OpenProcess(PROCESS_VM_READ, FALSE, process_);
+      if (process == nullptr) {
+         WaitForSingleObject(stopped_.get(), 500);
+         continue;
+      }
+      // Full-resolution path first: the stub copies the client's depth into a
+      // MISC_SHARED texture every frame and publishes the legacy shared handle.
+      // The renderer opens it once and samples it straight off the GPU, so the
+      // 32x18 grid below is only a fallback for a host that never got a surface.
+      std::uint64_t gpu[4]{};
+      SIZE_T gpuRead = 0;
+      const bool gpuReadable = ReadProcessMemory(process,
+         reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu),
+         &gpuRead) && gpuRead == sizeof(gpu);
+      if (gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0 && gpu[3] != lastGpuFrame) {
+         lastGpuFrame = gpu[3];
+         CloseHandle(process);
+         DepthHeader frame{};
+         frame.reason = DepthReason::SharedDepth;
+         frame.process = process_;
+         frame.width = static_cast<std::uint32_t>(gpu[1]);
+         frame.height = static_cast<std::uint32_t>(gpu[2]);
+         frame.samples = 1;
+         frame.frame = ++sequence;
+         frame.capturedMilliseconds = GetTickCount64();
+         frame.drawVertices = gpu[0];
+         {
+            std::lock_guard<std::mutex> guard(depthLock_);
+            depth_ = frame;
+            pixels_.clear();
+            depthAvailable_ = true;
+            bridgeFresh_ = true;
+         }
+         if (log_ && gpuLogged != gpu[0]) {
+            gpuLogged = gpu[0];
+            std::fprintf(log_, "BRIDGE gpu handle=0x%llx %ux%u\n",
+               static_cast<unsigned long long>(gpu[0]), frame.width, frame.height);
+            std::fflush(log_);
+         }
+         // The handle is refreshed every client frame (60/s here); polling at
+         // one display frame keeps the take fresh, so the menu stops flipping
+         // between "External depth" and "No scene depth" on the 2 Hz grid.
+         WaitForSingleObject(stopped_.get(), 16);
+         continue;
+      }
+      std::uint64_t header[5]{};
+      std::vector<float> pixels(kWidth * kHeight, 0.0f);
+      SIZE_T readBytes = 0;
+      bool ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kHeader),
+         header, sizeof(header), &readBytes) && readBytes == sizeof(header);
+      if (ok) {
+         ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kThumb),
+            pixels.data(), pixels.size() * sizeof(float), &readBytes)
+            && readBytes == pixels.size() * sizeof(float);
+      }
+      CloseHandle(process);
+      if (!ok || header[0] == 0 || header[4] == 0 || header[4] == lastSamples) {
+         WaitForSingleObject(stopped_.get(), 250);
+         continue;
+      }
+      lastSamples = header[4];
+      DepthHeader frame{};
+      frame.reason = DepthReason::DepthBytes;
+      frame.process = process_;
+      frame.width = static_cast<std::uint32_t>(kWidth);
+      frame.height = static_cast<std::uint32_t>(kHeight);
+      frame.samples = 1;
+      frame.frame = ++sequence;
+      frame.capturedMilliseconds = GetTickCount64();
+      {
+         std::lock_guard<std::mutex> guard(depthLock_);
+         depth_ = frame;
+         pixels_.swap(pixels);
+         depthAvailable_ = true;
+         bridgeFresh_ = true;
+      }
+      if (log_ && sequence == 1) {
+         std::fprintf(log_, "BRIDGE depth %ux%u from %ls\n", frame.width, frame.height,
+            path);
+         std::fflush(log_);
+      }
+      WaitForSingleObject(stopped_.get(), 200);
    }
 }
 

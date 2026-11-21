@@ -74,6 +74,10 @@ private:
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;
    Pointer<ID3D11ShaderResourceView> sharedDepthSrv_;
+   // Present only when the producer published a keyed-mutex surface.  Held for
+   // the length of one draw with a bounded wait: if the producer is gone the
+   // frame falls back to the uploaded depth instead of blocking.
+   Pointer<IDXGIKeyedMutex> sharedDepthOwnership_;
    std::uint64_t sharedDepthHandle_ = 0;
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;

@@ -19,7 +19,11 @@
 namespace prismshade::windows {
 
 struct OffsetDump {
-   std::uint32_t format = 1;
+   // Format 4: the swapchain/wrapper discovery is back beside the bridge record.
+   // Format 3 dropped it with the external route that read it, which left a dump
+   // taken without an armed stub with nothing to say.  A format-1, -2 or -3 file
+   // still loads; keys it does not carry are left at zero.
+   std::uint32_t format = 4;
    std::uint64_t clientBase = 0;   // launch-specific
    std::uint64_t clientSize = 0;   // PE SizeOfImage, the build identity
    std::uint32_t clientTimestamp = 0; // PE TimeDateStamp, also build identity
@@ -28,14 +32,26 @@ struct OffsetDump {
    std::uint64_t dxgiSize = 0;
    std::uint64_t d3d11Base = 0;
    std::uint64_t d3d11Size = 0;
-   std::uint64_t presentRva = 0;
-   std::uint64_t swapchainObject = 0;      // launch-specific
-   std::uint64_t swapchainVtableRva = 0;   // durable, inside dxgi.dll
-   std::uint32_t swapchainPresentIndex = 8;
-   std::uint64_t wrapperObject = 0;        // launch-specific
-   std::uint64_t wrapperTableRva = 0;      // durable, inside the client image
-   std::uint64_t wrapperSwapchainField = 0; // durable: offset to the swapchain pointer
-   std::uint32_t wrapperSlots = 24;
+
+   // The route the kit actually runs, read from the live client through the
+   // bridge rather than guessed from the module image: the stub publishes the
+   // table it is called through, that table's clear entry, and the entry the host
+   // replaced.  The slots are COM-interface order and durable; the table is a
+   // heap copy and launch-specific; the two RVAs are what this d3d11 build holds
+   // at those entries.
+   std::uint32_t omAnchorSlot = 53;    // table[53]: the clear entry
+   std::uint32_t omForwardSlot = 33;   // table[33]: the OM entry the client calls
+   std::uint64_t omTableObject = 0;    // launch-specific: the client's heap copy
+   std::uint64_t omClearRva = 0;       // durable: d3d11 RVA of table[53]
+   std::uint64_t omForwardRva = 0;     // durable: d3d11 RVA the host replaced
+
+   // The swapchain route, found by scanning the client when no bridge record is
+   // there to read.  Present and the wrapper's table are module RVAs and stay
+   // valid for the build; the two objects are launch-specific.
+   std::uint64_t presentRva = 0;       // durable: dxgi RVA of the Present the client calls
+   std::uint64_t swapchainObject = 0;  // launch-specific
+   std::uint64_t wrapperObject = 0;    // launch-specific
+   std::uint64_t wrapperTableRva = 0;  // durable: the wrapper's table inside the client image
 };
 
 // Read-only discovery; writes offsets.json, offsets.h and a copy of the kit's

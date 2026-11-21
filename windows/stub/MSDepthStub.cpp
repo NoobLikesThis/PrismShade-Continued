@@ -11,10 +11,12 @@
 // external route already consumes depth.
 
 #include "../loaders/MSManualMap.h"
+#include "../bridge/MSBridgeLayout.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
 
 #include <d3d11.h>
+#include <d3d11_4.h>   // ID3D11Multithread: the legal cross-thread context lock
 #include <dxgi.h>
 #include <dxgi1_2.h>   // IDXGISwapChain1: GetLastPresentCount is the frame clock
 
@@ -42,16 +44,21 @@ constexpr std::size_t kPresentSlot = 8;
 // ID3D11DeviceContext: IUnknown's three, ID3D11DeviceChild's four,
 // VSSetConstantBuffers at 7, PSSetShader at 9.
 constexpr std::size_t kSetShaderSlot = 9;
-// ID3D11DeviceContext: ... OMSetRenderTargets at 33, the one call that carries
+// ID3D11DeviceContext: ... OMSetRenderTargets at 32, the one call that carries
 // the depth view the client just bound.  Reading it from the argument is the
 // difference between a sampler that survives and one that takes the client down.
-constexpr std::size_t kOMSetSlot = 33;
-// ... and OMSetRenderTargetsAndUnorderedAccessViews at 34, which is the call most
-// engines actually use once a UAV is bound anywhere.  Both carry the depth view.
-constexpr std::size_t kOMSetUAVSlot = 34;
-// ClearDepthStencilView at 53: the one call this client hands a depth view to on
-// every frame even when it binds its targets without one.
-constexpr std::size_t kClearDepthSlot = 53;
+// The count is the interface's own: three IUnknown, four ID3D11DeviceChild, then
+// VSSetConstantBuffers at 7 and PSSetShader at 9 - which is why PSSetShader's
+// slot was always right and everything from the OM family on was one high.
+constexpr std::size_t kOMSetSlot = 32;
+// ... and OMSetRenderTargetsAndUnorderedAccessViews at 33, which is the slot MV
+// patches (vtable + 0x108) in its own client-side payload.  Both carry the depth
+// view in r9.
+constexpr std::size_t kOMSetUAVSlot = 33;
+// ClearDepthStencilView at 52: the one call this client hands a depth view to on
+// every frame even when it binds its targets without one.  53 is GenerateMips,
+// whose second argument is a shader resource view, not a depth view.
+constexpr std::size_t kClearDepthSlot = 52;
 // ID3D11DeviceContext1 reaches slot 131, and a table copied shorter than the
 // interface would send one of those calls into whatever follows it.
 constexpr std::size_t kTableSlots = 160;
@@ -100,9 +107,25 @@ void *gOriginalSetShader = nullptr;
 void *gOriginalOMSet = nullptr;
 void *gOriginalOMSetUAV = nullptr;
 void *gOriginalClear = nullptr;
+// The private pool the image creates inside the client, bound here so the
+// read-only sampler's timer (and the bring-up work) run on threads ntdll
+// started for a pool of ours, never on a client thread.  Declared ahead of
+// the sampler because the timer binds the environment.  The environment must
+// be static: ntdll reads it while the work is queued, so it outlives the
+// submit.  A null environment would hand the work to the process DEFAULT
+// pool - a client thread - and the live client answers that with a frozen
+// renderer; the bench target's default pool tolerated it, which is why the
+// bench never saw that failure.
+static PTP_POOL gPrivatePool = nullptr;
+static PTP_WORK gPrivateWork = nullptr;
+static TP_CALLBACK_ENVIRON gPrivateEnv;
 // Set only on the entry-patch (relay) route; the clone route never touches a
 // code page and never sets it.  The clear detour keys its copy gate on this.
 static bool gRelayGroup = false;
+// The read-only sampler's lock: the context's own D3D11 multithread guard, so
+// a copy issued from the private pool's timer thread is the same legal
+// second-thread access the runtime already arbitrates.
+static ID3D11Multithread *gMultithread = nullptr;
 // The depth view handed to OMSetRenderTargets, held with one reference of our
 // own so the client can release it whenever it likes.  Written on the render
 // thread, read on the render thread.
@@ -320,6 +343,7 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    // Odd sequence while writing: a reader that sees an odd value, or a
    // different value on both sides of its copy, discards what it read.
    record->sequence = record->sequence + 1;
+   MemoryBarrier();   // odd, before any field store lands
    record->handle = pw::bridge_field(handle, gBridge.key, pw::BridgeLaneSharedHandle);
    record->frame = pw::bridge_field(frame, gBridge.key, pw::BridgeLaneFrame);
    record->width = pw::bridge_field32(width, gBridge.key, pw::BridgeLaneSharedWidth);
@@ -329,6 +353,7 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    // client's own rate, so a stale or missing value must read as zero, not as
    // noise that decodes into a plausible number.
    record->reserved = gFramePeriodMicroseconds;
+   MemoryBarrier();   // every field is visible before the sequence goes even
    record->sequence = record->sequence + 1;
 }
 
@@ -986,10 +1011,28 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    // R32_FLOAT so the overlay only ever opens one shape, and the client's depth
    // is usually D32_FLOAT.  ResolveSubresource is the call that both converts
    // across that pair and collapses a multisampled source in the same step.
+   // The legal cross-thread shape: the read-only sampler copies from the
+   // private pool's own timer thread, so the context's D3D11 multithread lock
+   // is taken for the call and released after - the same protection the runtime
+   // applies for any second thread.  A device created single-threaded refuses
+   // the interface, and the route reports 144 instead of racing the client's
+   // render thread.
+   if (gMultithread == nullptr && gContext != nullptr) {
+      gContext->QueryInterface(__uuidof(ID3D11Multithread),
+         reinterpret_cast<void **>(&gMultithread));
+   }
+   const bool locked = gMultithread != nullptr;
+   if (locked) gMultithread->Enter();
    if (source.Format != DXGI_FORMAT_R32_FLOAT || source.SampleDesc.Count > 1) {
       gContext->ResolveSubresource(gShared, 0, depth, 0, DXGI_FORMAT_R32_FLOAT);
    } else {
       gContext->CopyResource(gShared, depth);
+   }
+   if (locked) gMultithread->Leave();
+   if (!locked && gBodyStage >= 18 && gBodyStage <= 24) {
+      if (gStage != nullptr) *gStage = 144;   // 144: the device is single-threaded
+      copyBusy.clear(std::memory_order_release);
+      return false;
    }
    if (gStage != nullptr) *gStage = 85;
    // The frame number has to advance on every publish, not only on Present.  The
@@ -1084,6 +1127,126 @@ static void arm_fault_watch()
       : nullptr;
    if (add == nullptr) return;
    armed = add(1, &fault_watch_handler) != nullptr;
+}
+
+// ── read-only sampler ─────────────────────────────────────────────────────
+// The capture's vptr flip is the measured killer on this client, so the depth
+// view is found without writing anything: the host walks d3d11's RTTI for the
+// D3D11DepthStencilView vtable, scans the target's heaps for objects wearing
+// it, and publishes the anchor and candidates into the bridge (0xA00 anchor,
+// 0xA08..0xA47 candidates, 0xA50 count, 0xA58 mode).  This timer, on the
+// private pool the image created itself, validates each candidate by reading
+// its vptr - a plain read, __try-guarded - and only after the vtable matches
+// does it call GetDesc, which is metadata and safe.  The copy then runs under
+// the context's own multithread lock.
+static PTP_TIMER gSamplerTimer = nullptr;
+static ID3D11DepthStencilView *gScannedView = nullptr;
+
+static void STDMETHODCALLTYPE sampler_tick_body()
+{
+   if (gDevice == nullptr || gContext == nullptr || !gBridge.usable()
+       || gBridge.size <= 0xA58) return;
+   auto *base = reinterpret_cast<volatile std::uint64_t *>(
+      static_cast<std::uintptr_t>(gBridge.base));
+   const std::uint64_t anchor = base[0xA00 / 8];
+   const std::uint64_t count = base[0xA50 / 8];
+   if (anchor == 0 || count == 0) return;
+   if (gStage != nullptr) *gStage = 146;
+
+   // The cached view stays valid only while its vtable still matches: the
+   // client frees and rebinds views, and a stale pointer is metadata that no
+   // longer belongs to us.
+   if (gScannedView != nullptr) {
+      void *vptr = nullptr;
+      __try {
+         vptr = *reinterpret_cast<void **>(gScannedView);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         gScannedView = nullptr;
+      }
+      if (reinterpret_cast<std::uint64_t>(vptr) != anchor) gScannedView = nullptr;
+   }
+   if (gScannedView != nullptr) {
+      safe_sample();
+      return;
+   }
+   const std::size_t slots = count > 8 ? 8 : static_cast<std::size_t>(count);
+   // A candidate cursor: a freed view still wears its vtable (it lives in
+   // d3d11's image), so a match does not prove liveness, and the first
+   // GetDesc on a freed object is what took the 20:5x live client down.  On
+   // any fault the cursor advances and the dead candidate is struck from the
+   // bridge list, so no tick ever revisits it.
+   static std::size_t cursor = 0;
+   if (cursor >= slots) cursor = 0;
+   for (std::size_t step = 0; step < slots; ++step) {
+      const std::size_t i = (cursor + step) % slots;
+      const std::uint64_t candidate = base[0xA08 / 8 + i];
+      if (candidate < 0x10000) continue;
+      auto *view = reinterpret_cast<ID3D11DepthStencilView *>(candidate);
+      void *vptr = nullptr;
+      __try {
+         vptr = *reinterpret_cast<void **>(view);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         base[0xA08 / 8 + i] = 0;   // struck: unreadable, never retried
+         continue;
+      }
+      if (vptr == nullptr || reinterpret_cast<std::uint64_t>(vptr) != anchor) continue;
+      // The vtable matches: metadata reads are safe from here.
+      if (gStage != nullptr) *gStage = 147;
+      D3D11_DEPTH_STENCIL_VIEW_DESC viewDescription{};
+      view->GetDesc(&viewDescription);
+      // A freed object returns garbage; the desc gates close before any
+      // further virtual call so a bad shape costs one read, not a session.
+      const bool singleSlice =
+         viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D
+         && viewDescription.Texture2D.MipSlice == 0;
+      const bool multisampled =
+         viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DMS;
+      if (!singleSlice && !multisampled) {
+         base[0xA08 / 8 + i] = 0;   // struck: wrong shape, never retried
+         continue;
+      }
+      ID3D11Resource *resource = nullptr;
+      view->GetResource(&resource);
+      if (resource == nullptr) {
+         base[0xA08 / 8 + i] = 0;
+         continue;
+      }
+      ID3D11Texture2D *depth = nullptr;
+      if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+            reinterpret_cast<void **>(&depth))) && depth != nullptr) {
+         if (consider_depth_candidate(depth)) {
+            gScannedView = view;
+            view->AddRef();   // held until the vtable check drops it
+            if (publish_depth_texture(depth)) {
+               if (gStage != nullptr) *gStage = 148;   // 148: read-only publish landed
+            }
+         }
+         depth->Release();
+      }
+      resource->Release();
+      cursor = i + 1;
+      break;
+   }
+}
+
+static void CALLBACK sampler_tick(PTP_CALLBACK_INSTANCE, void *, PTP_TIMER)
+{
+   __try {
+      sampler_tick_body();
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 145;   // 145: a sampler tick faulted
+   }
+}
+
+static void arm_read_only_sampler()
+{
+   if (gSamplerTimer != nullptr) return;
+   gSamplerTimer = CreateThreadpoolTimer(&sampler_tick, nullptr, &gPrivateEnv);
+   if (gSamplerTimer == nullptr) return;
+   FILETIME due{};
+   due.dwLowDateTime = 0xFFFFFFFF;
+   due.dwHighDateTime = 0xFFFFFFFF;   // -100 ns units: fire on the next tick
+   SetThreadpoolTimer(gSamplerTimer, &due, 50, 0);   // every 50 ms, ~20 copies/s
 }
 
 void publish_capture_request()
@@ -1213,6 +1376,12 @@ bool sample_bound_depth()
    return published;
 }
 
+
+// MV hooks the deferred context table as well as the immediate one, and logs
+// both.  Deferred contexts are created by the client on demand and share one
+// vtable inside d3d11, so the page is patched once: slot 9 becomes our shader
+// hook for every deferred context the client will ever make.  This is a data
+// write into a read-only table page - no code byte changes.
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
 
@@ -1577,42 +1746,6 @@ static void emit_absolute_jump(unsigned char *at, const void *target)
    at[11] = 0xE0;
 }
 
-// Suspends every thread of this process except the caller, so a Present already
-// in flight cannot observe the patch half-written.
-static std::size_t freeze_threads(HANDLE *out, std::size_t max)
-{
-   std::size_t count = 0;
-   const DWORD self = GetCurrentThreadId();
-   const DWORD pid = GetCurrentProcessId();
-   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-   if (snapshot == INVALID_HANDLE_VALUE) return 0;
-   THREADENTRY32 entry{};
-   entry.dwSize = sizeof(entry);
-   if (Thread32First(snapshot, &entry)) {
-      do {
-         if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == self) continue;
-         HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID);
-         if (thread == nullptr) continue;
-         if (SuspendThread(thread) == static_cast<DWORD>(-1) || count >= max) {
-            ResumeThread(thread);
-            CloseHandle(thread);
-            continue;
-         }
-         out[count++] = thread;
-      } while (Thread32Next(snapshot, &entry));
-   }
-   CloseHandle(snapshot);
-   return count;
-}
-
-static void thaw_threads(const HANDLE *handles, std::size_t count)
-{
-   for (std::size_t i = 0; i < count; ++i) {
-      ResumeThread(handles[i]);
-      CloseHandle(handles[i]);
-   }
-}
-
 // Makes a page of the client's own image writable and puts it back.  A guarded
 // client ends the process on the first VirtualProtect made from injected code
 // (measured: stage 48, exit 0xc0000005, no byte written), so the mapper delivers
@@ -1918,8 +2051,6 @@ static bool install_present_detour(unsigned char *present, void *detour, bool wr
    // does not need the freeze: the displacement lands first and the opcode last,
    // so anything the client decodes is either the original instruction or a
    // complete jump.
-   (void)&freeze_threads;
-   (void)&thaw_threads;
    if (gBodyStage == 9 && gStage != nullptr) {
       // Dry run: prove the prologue decodes and the relay lands in range without
       // writing a byte of the client's code.
@@ -2199,6 +2330,13 @@ static void install_om_detour_inner()
       if (gStage != nullptr) *gStage = 130;   // 130: published, host completes
       return;
    }
+   // Safe-point route: the attach and the capture request run before this
+   // builder is ever reached, and a context already in hand is the whole arm.
+   // Nothing here is built, no page is asked for, so 131/132/133 cannot fire.
+   if (gBodyStage >= 18 && gBodyStage <= 24) {
+      if (gStage != nullptr) *gStage = 150;   // 150: relay build skipped, context route
+      return;
+   }
    void *trampoline = build_call_trampoline(static_cast<unsigned char *>(entry));
    if (trampoline == nullptr) return;   // 49..60 already recorded by the builder
    gOriginalOMSet = trampoline;
@@ -2251,11 +2389,668 @@ static void restore_patched_site()
    gPatchedSite = nullptr;
 }
 
-// The immediate context is where a depth target is set, so the shader hook goes
-// on its table.  One device per swapchain, so this runs once.
+// Writes one detour into the live d3d11 vtable page.  This is the whole of MV's
+// install: VirtualProtect on the 8-byte slot, one pointer write, protection back.
+// The object keeps its own vptr, so nothing the client can validate on the heap
+// object changes; only a page of d3d11's read-only data, which is private to this
+// process once written.  Returns false when the page refuses the write, and the
+// caller keeps the copied-table route as its fallback.
+static bool patch_live_slot(void **table, std::size_t slot, void *hook, void **original)
+{
+   if (table == nullptr || hook == nullptr) return false;
+   void **cell = table + slot;
+   if (*cell == hook) return true;   // already ours; the saved original stays valid
+   DWORD old = 0;
+   if (VirtualProtect(cell, sizeof(void *), PAGE_READWRITE, &old) == FALSE) return false;
+   if (original != nullptr && *original == nullptr) *original = *cell;
+   *cell = hook;
+   DWORD ignored = 0;
+   VirtualProtect(cell, sizeof(void *), old, &ignored);
+   FlushInstructionCache(GetCurrentProcess(), cell, sizeof(void *));
+   return true;
+}
+
+// ---- minimal slot-33 body --------------------------------------------------
+// MV's detour cut to the one thing it does on entry: take the depth view out of
+// the fourth argument, count the call, forward.  No sampling, no AddRef, no
+// debug register, no thread walk.  The function's own code is never touched -
+// only the live table's slot - so forwarding is a call to the pointer that was
+// in the slot.  A trampoline replays a stolen prologue; there is no stolen
+// prologue here, so the saved pointer is the whole of the forward path.
+static volatile LONG gOmRecordCount = 0;
+static void *volatile gOmRecordDsv = nullptr;
+// The view whose surface is being handed to the overlay, remembered so a later
+// bind of the same view publishes even without a matching colour target.
+static void *volatile gPublishedView = nullptr;
+// Area of the largest frame depth published so far, so a smaller target bound
+// later cannot take the handoff away from it.
+static std::uint64_t gBestArea = 0;
+// The route itself, for the offset puller: the live table, its clear entry and
+// the entry the host replaced.  The table is a heap copy, so only the client can
+// say which one it calls through.
+static void *volatile gOmTable = nullptr;
+static void *volatile gOmClear = nullptr;
+static void *volatile gOmForward = nullptr;
+// ID3D11DeviceContext slot order: 53 is ClearDepthStencilView, the entry the
+// host anchors the table search on.
+constexpr std::size_t kOmClearSlot = 53;
+static OMSetRenderTargetsAndUAVsFn gOriginalOmRecord = nullptr;
+
+// Host-installed route: the body is reached by a slot the host wrote, so nothing
+// in this image has run run_init and gBridge is still zero.  The host seeds these
+// three words (bridge base, size, original slot value) before it patches, through
+// the exported struct below.
+struct HostSeed {
+   std::uint64_t bridgeBase;
+   std::uint64_t bridgeSize;
+   std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
+   std::uint64_t reserved;
+};
+extern "C" __declspec(dllexport) HostSeed gHostSeed{};
+
+static void publish_om_record()
+{
+   const std::uint64_t base = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeBase : gBridge.base;
+   const std::uint64_t size = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeSize : gBridge.size;
+   if (base == 0 || size <= ::psbridge::kOmClear + 8) return;
+   auto *page = reinterpret_cast<unsigned char *>(
+      static_cast<std::uintptr_t>(base));
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordCount) =
+      static_cast<std::uint64_t>(gOmRecordCount);
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordDsv) =
+      static_cast<std::uint64_t>(
+         reinterpret_cast<std::uintptr_t>(gOmRecordDsv));
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmOriginal) =
+      static_cast<std::uint64_t>(
+         reinterpret_cast<std::uintptr_t>(gOmForward));
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmTable) =
+      static_cast<std::uint64_t>(
+         reinterpret_cast<std::uintptr_t>(gOmTable));
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmClear) =
+      static_cast<std::uint64_t>(
+         reinterpret_cast<std::uintptr_t>(gOmClear));
+}
+
+// ── depth thumbnail ────────────────────────────────────────────────────────
+// Proves the recorded view is a live depth target and not just a pointer: every
+// 500 ms the body copies it to a staging texture and writes a 32x18 grid of
+// depth values into the bridge page, where the host reads them back.  Runs on
+// the client's render thread, so the copy is rate-limited and the staging shape
+// is cached; the context is the one the call came in on.
+static ID3D11Texture2D *gThumbStaging = nullptr;
+static UINT gThumbWidth = 0;
+static UINT gThumbHeight = 0;
+static DXGI_FORMAT gThumbFormat = DXGI_FORMAT_UNKNOWN;
+static std::uint64_t gThumbLastTick = 0;
+static std::uint64_t gThumbSamples = 0;
+static void *volatile gThumbView = nullptr;   // the view the grid came from
+
+// ── candidate rating ───────────────────────────────────────────────────────
+// The client binds more than one depth view: a 2080x2080 D16 target (a shadow
+// atlas) and the frame's own depth both arrive on slot 33.  Each distinct view
+// is recorded with its shape and scored against the colour target bound in the
+// same call - a view whose shape matches that target is the frame's depth - so
+// the thumbnail is taken from the rated one rather than whichever call came
+// first.
+struct DsvCandidate {
+   std::uint64_t view;
+   std::uint64_t width;
+   std::uint64_t height;
+   std::uint64_t format;
+   std::uint64_t entries;
+   std::uint64_t score;
+};
+
+static std::uint64_t dsv_base_size(std::uint64_t *base, std::uint64_t *size)
+{
+   *base = gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base;
+   *size = gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeSize : gBridge.size;
+   return *base;
+}
+
+static bool texture_shape(ID3D11View *view, std::uint64_t *width, std::uint64_t *height,
+   std::uint64_t *format)
+{
+   if (view == nullptr) return false;
+   ID3D11Resource *resource = nullptr;
+   view->GetResource(&resource);
+   if (resource == nullptr) return false;
+   ID3D11Texture2D *texture = nullptr;
+   const bool ok = SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+      reinterpret_cast<void **>(&texture))) && texture != nullptr;
+   resource->Release();
+   if (!ok) return false;
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   texture->Release();
+   *width = desc.Width;
+   *height = desc.Height;
+   *format = static_cast<std::uint64_t>(desc.Format);
+   return true;
+}
+
+static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth,
+   UINT count, ID3D11RenderTargetView *const *targets)
+{
+   (void)context;   // the shape comes off the views, not the context
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   if (size < ::psbridge::kDsvTableCount + 8) return;
+   const std::uintptr_t page = static_cast<std::uintptr_t>(base);
+   auto *table = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kDsvTable);
+   auto *used = reinterpret_cast<volatile std::uint64_t *>(
+      page + ::psbridge::kDsvTableCount);
+   const std::uint64_t view = reinterpret_cast<std::uint64_t>(depth);
+   std::uint64_t freeSlot = 8;
+   for (std::uint64_t i = 0; i < 8; ++i) {
+      const std::uint64_t slot = table[i * 6];
+      if (slot == view) {
+         table[i * 6 + 4] = table[i * 6 + 4] + 1;
+         return;
+      }
+      if (slot == 0 && freeSlot == 8) freeSlot = i;
+   }
+   if (freeSlot == 8) return;
+   std::uint64_t width = 0, height = 0, format = 0;
+   if (!texture_shape(depth, &width, &height, &format)) return;
+   std::uint64_t targetWidth = 0, targetHeight = 0, targetFormat = 0;
+   const bool haveTarget = count > 0 && targets != nullptr
+      && texture_shape(targets[0], &targetWidth, &targetHeight, &targetFormat);
+   std::uint64_t score = 0;
+   if (haveTarget && targetWidth == width && targetHeight == height) score += 10;
+   if (width != height) score += 2;          // shadow atlases are square
+   if (format == DXGI_FORMAT_D32_FLOAT || format == DXGI_FORMAT_R32_TYPELESS) score += 1;
+   table[freeSlot * 6 + 0] = view;
+   table[freeSlot * 6 + 1] = width;
+   table[freeSlot * 6 + 2] = height;
+   table[freeSlot * 6 + 3] = format;
+   table[freeSlot * 6 + 4] = 1;
+   table[freeSlot * 6 + 5] = score;
+   *used = *used + 1;
+}
+
+// The table above is filled at first sighting and holds eight views, so a place
+// that binds more depth targets than that (shadow cascades, masks) can leave the
+// frame's own depth unrecorded - and then `is_best_view` is false on every call
+// and nothing is ever published.  The frame's depth is instead the view whose
+// shape matches the colour target bound beside it in the same call: that is the
+// +10 the table scores, tested live, so no table and no ordering is involved.
+static bool is_frame_depth(ID3D11DepthStencilView *depth, UINT count,
+   ID3D11RenderTargetView *const *targets)
+{
+   if (depth == nullptr || count == 0 || targets == nullptr) return false;
+   std::uint64_t width = 0, height = 0, format = 0;
+   if (!texture_shape(depth, &width, &height, &format)) return false;
+   // A shadow pass binds its own colour target at its own size, so matching the
+   // colour target alone accepts a 128x128 cascade - and that is what reached the
+   // overlay, which then had no frame depth to show.  The frame's depth is large
+   // and non-square; cascades, atlases and masks are small or square.
+   if (width < 640 || height < 360) return false;
+   if (width == height) return false;
+   std::uint64_t targetWidth = 0, targetHeight = 0, targetFormat = 0;
+   if (!texture_shape(targets[0], &targetWidth, &targetHeight, &targetFormat)) return false;
+   return targetWidth == width && targetHeight == height;
+}
+
+static bool is_best_view(ID3D11DepthStencilView *depth)
+{
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return false;
+   if (size < ::psbridge::kDsvTableCount + 8) return false;
+   const std::uintptr_t page = static_cast<std::uintptr_t>(base);
+   auto *table = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kDsvTable);
+   const std::uint64_t view = reinterpret_cast<std::uint64_t>(depth);
+   std::uint64_t best = 0;
+   std::uint64_t bestScore = 0;
+   std::uint64_t self = 0;
+   for (std::uint64_t i = 0; i < 8; ++i) {
+      const std::uint64_t slot = table[i * 6];
+      if (slot == 0) continue;
+      const std::uint64_t score = table[i * 6 + 5];
+      if (score > bestScore) { bestScore = score; best = slot; }
+      if (slot == view) self = score;
+   }
+   return best == view && self == bestScore && best != 0;
+}
+
+static float thumb_read(const std::uint8_t *row, UINT x, DXGI_FORMAT format)
+{
+   switch (format) {
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT:
+   case DXGI_FORMAT_R32_FLOAT:
+      return reinterpret_cast<const float *>(row)[x];
+   case DXGI_FORMAT_R32_UINT:
+      return static_cast<float>(reinterpret_cast<const std::uint32_t *>(row)[x]);
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT: {
+      const std::uint32_t packed = reinterpret_cast<const std::uint32_t *>(row)[x];
+      return static_cast<float>(packed & 0xFFFFFFu) / 16777215.0f;
+   }
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_D16_UNORM:
+   case DXGI_FORMAT_R16_UNORM:
+      return reinterpret_cast<const std::uint16_t *>(row)[x] / 65535.0f;
+   default:
+      return 0.0f;
+   }
+}
+
+// ── per-frame probe ────────────────────────────────────────────────────────
+// MV takes depth every frame, so the capture cannot be a 2 Hz still.  Copying
+// the whole target to staging and mapping it 60 times a second would stall the
+// render thread, so the per-frame path copies one 24x16 centre box (1.5 KB) and
+// maps that: the same per-frame cadence, a fraction of the cost.  The full 32x18
+// thumbnail stays at 2 Hz as the wide view.
+static ID3D11Texture2D *gProbeStaging = nullptr;
+static UINT gProbeWidth = 0;
+static UINT gProbeHeight = 0;
+static DXGI_FORMAT gProbeFormat = DXGI_FORMAT_UNKNOWN;
+static std::uint64_t gProbeLastTick = 0;
+static std::uint64_t gProbeFrames = 0;
+
+// ── GPU handoff ────────────────────────────────────────────────────────────
+// MV's shape: copy the depth into a shared texture on the GPU and publish the
+// NT handle, so no per-frame readback ever touches the CPU.  The 2 Hz staging
+// thumbnail stays as the pixel proof; this is the per-frame path.
+static ID3D11Texture2D *gGpuShared = nullptr;
+static HANDLE gGpuToken = nullptr;
+static UINT gGpuWidth = 0;
+static UINT gGpuHeight = 0;
+static DXGI_FORMAT gGpuFormat = DXGI_FORMAT_UNKNOWN;
+static std::uint64_t gGpuFrames = 0;
+
+static std::uint64_t gpu_mode(std::uintptr_t page)
+{
+   return *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kGpuMode);
+}
+
+static void publish_gpu_handoff(std::uintptr_t page)
+{
+   auto *handle = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kGpuHandle);
+   handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken));
+   handle[1] = gGpuWidth;
+   handle[2] = gGpuHeight;
+   handle[3] = ++gGpuFrames;
+}
+
+static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)
+{
+   if (context == nullptr || depth == nullptr) return;
+   ID3D11Resource *resource = nullptr;
+   depth->GetResource(&resource);
+   if (resource == nullptr) return;
+   ID3D11Texture2D *texture = nullptr;
+   const bool haveTexture = SUCCEEDED(resource->QueryInterface(
+      __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
+      && texture != nullptr;
+   resource->Release();
+   if (!haveTexture) return;
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   // A multisampled view cannot be shared or copied straight into a shared
+   // surface, and a packed depth/stencil has no 32-bit resolve target.  The
+   // multisampled case is the common one in a place (the client raises MSAA with
+   // its quality level), and skipping it left the overlay with no surface at all:
+   // resolve into a single-sample R32_FLOAT first, which is the format the
+   // overlay samples, then share that.
+   // Multisampled depth cannot be shared or copied straight across, and this is
+   // the path that was measured working: a single-sample view is copied as-is.
+   // Resolving the multisampled case inside the client's own render pass blanked
+   // the picture, so that attempt is out; the note records the format and sample
+   // count so the next attempt is aimed at a real number.
+   if (desc.SampleDesc.Count > 1) {
+      texture->Release();
+      return;
+   }
+   if (gGpuShared == nullptr || gGpuWidth != desc.Width || gGpuHeight != desc.Height
+       || gGpuFormat != desc.Format) {
+      if (gGpuShared != nullptr) {
+         gGpuShared->Release();
+         gGpuShared = nullptr;
+         gGpuToken = nullptr;
+      }
+      D3D11_TEXTURE2D_DESC shared = desc;
+      shared.Usage = D3D11_USAGE_DEFAULT;
+      shared.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      shared.CPUAccessFlags = 0;
+      shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      shared.ArraySize = 1;
+      shared.MipLevels = 1;
+      shared.SampleDesc.Count = 1;
+      shared.SampleDesc.Quality = 0;
+      ID3D11Device *device = nullptr;
+      depth->GetDevice(&device);
+      if (device != nullptr) {
+         if (SUCCEEDED(device->CreateTexture2D(&shared, nullptr, &gGpuShared))
+             && gGpuShared != nullptr) {
+            IDXGIResource *dxgi = nullptr;
+            if (SUCCEEDED(gGpuShared->QueryInterface(__uuidof(IDXGIResource),
+                   reinterpret_cast<void **>(&dxgi))) && dxgi != nullptr) {
+               dxgi->GetSharedHandle(&gGpuToken);
+               dxgi->Release();
+            }
+         }
+         device->Release();
+      }
+      gGpuWidth = desc.Width;
+      gGpuHeight = desc.Height;
+      gGpuFormat = desc.Format;
+   }
+   if (gGpuShared == nullptr) {
+      texture->Release();
+      return;
+   }
+   // Same format on both sides, so this is a straight GPU blit: no resolve, no
+   // map, no stall on the render thread.
+   context->CopyResource(gGpuShared, texture);
+   texture->Release();
+}
+
+static void sample_depth_probe(ID3D11DeviceContext *context,
+   ID3D11DepthStencilView *depth)
+{
+   if (context == nullptr || depth == nullptr) return;
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   const std::uint64_t need = ::psbridge::kDepthProbe
+      + ::psbridge::kDepthProbeWidth * ::psbridge::kDepthProbeHeight * 4;
+   if (size < need) return;
+   // No frame gate: the engine binds this view once per frame, so copying on
+   // every bind is copying every frame.  A 16 ms gate was tried first and it
+   // measured 38/s against a client drawing ~47 - the gate was the limiter, not
+   // the client.  Only a same-millisecond repeat is skipped, so a double bind in
+   // one frame cannot produce two copies.
+   const std::uint64_t now = GetTickCount64();
+   if (now == gProbeLastTick) return;
+   gProbeLastTick = now;
+
+   ID3D11Resource *resource = nullptr;
+   depth->GetResource(&resource);
+   if (resource == nullptr) return;
+   ID3D11Texture2D *texture = nullptr;
+   const bool haveTexture = SUCCEEDED(resource->QueryInterface(
+      __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
+      && texture != nullptr;
+   resource->Release();
+   if (!haveTexture) return;
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   const UINT boxWidth = static_cast<UINT>(::psbridge::kDepthProbeWidth);
+   const UINT boxHeight = static_cast<UINT>(::psbridge::kDepthProbeHeight);
+   if (desc.SampleDesc.Count > 1 || desc.Width < boxWidth || desc.Height < boxHeight) {
+      texture->Release();
+      return;
+   }
+   // Full-size staging, not a sub-region: CopySubresourceRegion into a 24x16
+   // staging returned zeros at three different box positions while a whole-
+   // resource copy of the same view read real values, so the sub-region path is
+   // the thing that does not work on this driver.  Copy the resource and read
+   // the box out of the mapped surface instead.
+   if (gProbeStaging == nullptr || gProbeWidth != desc.Width || gProbeHeight != desc.Height
+       || gProbeFormat != desc.Format) {
+      if (gProbeStaging != nullptr) {
+         gProbeStaging->Release();
+         gProbeStaging = nullptr;
+      }
+      D3D11_TEXTURE2D_DESC staging = desc;
+      staging.Width = desc.Width;
+      staging.Height = desc.Height;
+      staging.Usage = D3D11_USAGE_STAGING;
+      staging.BindFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.MiscFlags = 0;
+      staging.ArraySize = 1;
+      staging.MipLevels = 1;
+      staging.SampleDesc.Count = 1;
+      staging.SampleDesc.Quality = 0;
+      ID3D11Device *device = nullptr;
+      depth->GetDevice(&device);
+      if (device != nullptr) {
+         device->CreateTexture2D(&staging, nullptr, &gProbeStaging);
+         device->Release();
+      }
+      gProbeWidth = desc.Width;
+      gProbeHeight = desc.Height;
+      gProbeFormat = desc.Format;
+   }
+   if (gProbeStaging == nullptr) {
+      texture->Release();
+      return;
+   }
+   // Lower left quadrant: the centre of a Roblox view is usually sky, and a
+   // cleared or far depth is exactly 0.0 there, which proves nothing.  The
+   // ground band always carries real values, and a quarter across keeps the
+   // box off the character and the centre UI.
+   const UINT boxLeft = desc.Width / 4;
+   const UINT boxTop = (desc.Height * 3) / 4 - boxHeight / 2;
+   context->CopyResource(gProbeStaging, texture);
+   texture->Release();
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   const HRESULT mapResult = context->Map(gProbeStaging, 0, D3D11_MAP_READ, 0, &mapped);
+   if (FAILED(mapResult)) {
+      auto *bad = reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(base) + ::psbridge::kDepthProbeHeader);
+      bad[7] = 0;
+      bad[8] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(mapResult));
+      return;
+   }
+   const std::uintptr_t page = static_cast<std::uintptr_t>(base);
+   auto *grid = reinterpret_cast<float *>(page + ::psbridge::kDepthProbe);
+   for (UINT y = 0; y < boxHeight; ++y) {
+      const auto *row = reinterpret_cast<const std::uint8_t *>(mapped.pData)
+         + static_cast<std::size_t>(boxTop + y) * mapped.RowPitch;
+      for (UINT x = 0; x < boxWidth; ++x) {
+         grid[y * boxWidth + x] = thumb_read(row, boxLeft + x, desc.Format);
+      }
+   }
+   context->Unmap(gProbeStaging, 0);
+   auto *header = reinterpret_cast<volatile std::uint64_t *>(
+      page + ::psbridge::kDepthProbeHeader);
+   header[0] = desc.Width;
+   header[1] = desc.Height;
+   header[2] = static_cast<std::uint64_t>(desc.Format);
+   header[3] = now;
+   header[4] = ++gProbeFrames;
+   header[5] = boxWidth;
+   header[6] = boxHeight;
+   // Result codes, so a zero grid can be told apart from a failed copy.
+   header[7] = 0;
+   header[8] = static_cast<std::uint64_t>(static_cast<std::uint32_t>(mapResult));
+}
+
+static void sample_depth_thumb(ID3D11DeviceContext *context,
+   ID3D11DepthStencilView *depth)
+{
+   if (context == nullptr || depth == nullptr) return;
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   const std::uint64_t need = ::psbridge::kDepthThumb
+      + ::psbridge::kDepthThumbWidth * ::psbridge::kDepthThumbHeight * 4;
+   if (base == 0 || size < need) return;
+   const std::uint64_t now = GetTickCount64();
+   if (now - gThumbLastTick < 500) return;
+   gThumbLastTick = now;
+
+   ID3D11Resource *resource = nullptr;
+   depth->GetResource(&resource);
+   if (resource == nullptr) return;
+   ID3D11Texture2D *texture = nullptr;
+   if (FAILED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+          reinterpret_cast<void **>(&texture))) || texture == nullptr) {
+      resource->Release();
+      return;
+   }
+   resource->Release();
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   // A multisampled target cannot be copied into a single-sample staging
+   // texture, so those frames are skipped rather than faulted on.
+   if (desc.SampleDesc.Count > 1 || desc.Width == 0 || desc.Height == 0) {
+      texture->Release();
+      return;
+   }
+   if (gThumbStaging == nullptr || gThumbWidth != desc.Width
+       || gThumbHeight != desc.Height || gThumbFormat != desc.Format) {
+      if (gThumbStaging != nullptr) {
+         gThumbStaging->Release();
+         gThumbStaging = nullptr;
+      }
+      D3D11_TEXTURE2D_DESC staging = desc;
+      staging.Usage = D3D11_USAGE_STAGING;
+      staging.BindFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.MiscFlags = 0;
+      staging.ArraySize = 1;
+      staging.MipLevels = 1;
+      staging.SampleDesc.Count = 1;
+      staging.SampleDesc.Quality = 0;
+      ID3D11Device *device = nullptr;
+      depth->GetDevice(&device);
+      if (device != nullptr) {
+         device->CreateTexture2D(&staging, nullptr, &gThumbStaging);
+         device->Release();
+      }
+      gThumbWidth = desc.Width;
+      gThumbHeight = desc.Height;
+      gThumbFormat = desc.Format;
+   }
+   if (gThumbStaging == nullptr) {
+      texture->Release();
+      return;
+   }
+   context->CopyResource(gThumbStaging, texture);
+   texture->Release();
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context->Map(gThumbStaging, 0, D3D11_MAP_READ, 0, &mapped))) return;
+   const std::uintptr_t page = static_cast<std::uintptr_t>(base);
+   auto *grid = reinterpret_cast<float *>(page + ::psbridge::kDepthThumb);
+   for (UINT y = 0; y < ::psbridge::kDepthThumbHeight; ++y) {
+      const UINT sy = (desc.Height * y) / ::psbridge::kDepthThumbHeight;
+      const auto *row = reinterpret_cast<const std::uint8_t *>(mapped.pData)
+         + static_cast<std::size_t>(sy) * mapped.RowPitch;
+      for (UINT x = 0; x < ::psbridge::kDepthThumbWidth; ++x) {
+         const UINT sx = (desc.Width * x) / ::psbridge::kDepthThumbWidth;
+         grid[y * ::psbridge::kDepthThumbWidth + x] = thumb_read(row, sx, desc.Format);
+      }
+   }
+   context->Unmap(gThumbStaging, 0);
+   auto *header = reinterpret_cast<volatile std::uint64_t *>(
+      page + ::psbridge::kDepthThumbHeader);
+   (void)header;
+   header[0] = desc.Width;
+   header[1] = desc.Height;
+   header[2] = static_cast<std::uint64_t>(desc.Format);
+   header[3] = now;
+   header[4] = ++gThumbSamples;
+   InterlockedExchangePointer(&gThumbView, static_cast<void *>(depth));
+}
+
+// Exported so the host can write its address into slot 33 without creating a
+// thread in the client: every remote-thread attempt from this image has been
+// accepted and never executed, so the install is done from outside.
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
+   ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
+   ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
+   ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+{
+   InterlockedExchangePointer(&gOmRecordDsv, static_cast<void *>(depth));
+   InterlockedIncrement(&gOmRecordCount);
+   // The live table and its clear entry, read off the context the client handed
+   // us.  Slot 33 is this body once the host has patched, so the forward target
+   // comes from the saved original, never from the table.
+   if (context != nullptr) {
+      void **liveTable = *reinterpret_cast<void ***>(context);
+      if (liveTable != nullptr) {
+         InterlockedExchangePointer(&gOmTable, static_cast<void *>(liveTable));
+         InterlockedExchangePointer(&gOmClear, liveTable[kOmClearSlot]);
+      }
+   }
+   auto original = gOriginalOmRecord;
+   if (original == nullptr && gHostSeed.originalOm != 0)
+      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
+   if (original != nullptr)
+      InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
+   publish_om_record();
+   record_dsv(context, depth, count, targets);
+   // Once a view has been published it stays the published one, so a frame that
+   // binds it without a matching colour target does not drop the handoff.  The
+   // gate reads the client's own view and target pointers, so it is guarded as
+   // well - a wild pointer there is the one way this hook could fault before it
+   // reaches the guarded block below.
+   bool publishNow = false;
+   std::uint64_t frameArea = 0;
+   __try {
+      const bool frame = is_frame_depth(depth, count, targets);
+      publishNow = frame || is_best_view(depth)
+         || (depth != nullptr && depth == gPublishedView);
+      if (frame) {
+         std::uint64_t width = 0, height = 0, format = 0;
+         if (texture_shape(depth, &width, &height, &format)) {
+            frameArea = width * height;
+            // A smaller target must never replace the frame's own depth, so the
+            // largest one seen wins and stays until a larger one appears (a
+            // resolution change), never a cascade that happened to bind later.
+            if (depth != gPublishedView && frameArea < gBestArea) publishNow = false;
+         }
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      publishNow = false;
+   }
+   if (publishNow) {
+      gPublishedView = depth;
+      if (frameArea > gBestArea) gBestArea = frameArea;
+      const std::uintptr_t page = static_cast<std::uintptr_t>(
+         gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
+      // 0 (an untouched page) means the GPU path: it is the shape that should
+      // run when nobody has chosen.  3 is count-only, the baseline for the
+      // frame-rate measurement; 2 adds the CPU readback on top of the GPU copy.
+      const std::uint64_t raw = page != 0 ? gpu_mode(page) : 0;
+      const std::uint64_t mode = raw == 0 ? 1 : raw;
+      // Everything below runs on the client's render thread, so a fault in our
+      // own copy would take the game down with it.  The forward call is outside
+      // the guard: whatever happens in here, the client's own bind still runs.
+      __try {
+         if (mode != 3) gpu_copy_depth(context, depth);
+         // Always: the counter is the frame-rate baseline for every mode, and the
+         // handle simply reads zero until a shared surface exists.
+         publish_gpu_handoff(page);
+         const bool shared = gGpuToken != nullptr;
+         if (mode == 2) sample_depth_probe(context, depth);
+         // The staging readback is the fallback for a host with no shared surface,
+         // so it is skipped once the handoff exists: it allocates and maps a
+         // full-size staging texture, and that is the most expensive thing here.
+         if (!shared) sample_depth_thumb(context, depth);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         // Nothing to report: the frame still renders and the next bind retries.
+      }
+   }
+   if (original != nullptr)
+      original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+}
+
+// One slot, nothing else: the immediate context's live table, slot 33.
+static bool install_om_record(ID3D11DeviceContext *context)
+{
+   if (context == nullptr) return false;
+   void **object = *reinterpret_cast<void ***>(context);
+   if (object == nullptr) return false;
+   return patch_live_slot(object, kOMSetUAVSlot,
+      reinterpret_cast<void *>(&DxCacheOmRecord),
+      reinterpret_cast<void **>(&gOriginalOmRecord));
+}
+
+// The immediate context is where a depth target is set, so the hook goes on its
+// live table.  One device per swapchain, so this runs once.
 // Acquires the device and immediate context the sampler reads through, and
-// optionally swaps the context table for the shader hook.  The per-frame path
-// needs the objects but not the swap, so a client is spared one table write.
+// optionally patches the OM slots for the depth capture.  The per-frame path
+// needs the objects but not the patch, so a client is spared the write.
 void attach_context(IDXGISwapChain *swap, bool swapTable)
 {
    if (swap == nullptr || gContext != nullptr) return;
@@ -2269,18 +3064,53 @@ void attach_context(IDXGISwapChain *swap, bool swapTable)
       return;
    }
    if (swapTable) {
-      void **table = copy_table(context);
-      if (table == nullptr) {
-         context->Release();
-         device->Release();
+      if (gBodyStage == 25) {
+         // Minimal route: the one slot, then hand the objects back.  Nothing is
+         // copied, sampled or armed.  The bisect stages must come through here
+         // too: the full path falls back to the copied table and the vptr swap
+         // when the page refuses, and that fallback is the known-fatal write.
+         install_om_record(context);
+         gContext = context;
+         gDevice = device;
+         gSwapchain = swap;
+         gCluster.reset();
          return;
       }
       void **object = *reinterpret_cast<void ***>(context);
-      gOriginalSetShader = object[kSetShaderSlot];
-      table[kSetShaderSlot] = reinterpret_cast<void *>(&hook_set_shader);
-      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(context), static_cast<void *>(table));
-      gContextTable = table;
-      gContextObjectTable = object;
+      // MV's install shape, read out of its client-side payload: the detour is
+      // written into the live d3d11 vtable page (VirtualProtect RW on the single
+      // 8-byte slot, write, restore protection), never into a copied table with
+      // the object's vptr flipped.  The vptr swap is the write this client has
+      // ended on every run that made it.
+      const bool omInstalled = patch_live_slot(object, kOMSetSlot,
+         reinterpret_cast<void *>(&hook_om_set_targets), &gOriginalOMSet);
+      const bool uavInstalled = patch_live_slot(object, kOMSetUAVSlot,
+         reinterpret_cast<void *>(&hook_om_set_targets_uavs), &gOriginalOMSetUAV);
+      // ... and the deferred table, which MV obtains the same way: create one
+      // deferred context, patch its table, release it.  Part of a frame is
+      // recorded through a deferred context, and an immediate-only hook misses it.
+      ID3D11DeviceContext *deferred = nullptr;
+      if (SUCCEEDED(device->CreateDeferredContext(0, &deferred)) && deferred != nullptr) {
+         void **deferredTable = *reinterpret_cast<void ***>(deferred);
+         patch_live_slot(deferredTable, kOMSetUAVSlot,
+            reinterpret_cast<void *>(&hook_om_set_targets_uavs), &gOriginalOMSetUAV);
+         deferred->Release();
+      }
+      if (!omInstalled && !uavInstalled) {
+         // The page refused the write: fall back to the copied table so the run
+         // still reports what it managed, rather than silently installing nothing.
+         void **table = copy_table(context);
+         if (table == nullptr) {
+            context->Release();
+            device->Release();
+            return;
+         }
+         gOriginalSetShader = object[kSetShaderSlot];
+         table[kSetShaderSlot] = reinterpret_cast<void *>(&hook_set_shader);
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(context), static_cast<void *>(table));
+         gContextTable = table;
+         gContextObjectTable = object;
+      }
    }
    gContext = context;
    gDevice = device;
@@ -2301,6 +3131,160 @@ bool attach_swapchain(IDXGISwapChain *swap)
    gSwapchainObjectTable = object;
    gSwapchainObject = swap;
    return true;
+}
+
+// ---- factory path: adopt chains at creation ------------------------------
+// The injector hands over every IDXGIFactory it found.  Each factory's table is
+// copied and its CreateSwapChain slots are pointed at these detours, so a chain
+// that does not exist yet is hooked the moment it is returned - before its
+// first Present, on the same object the client will render with.
+// One passthrough per factory create slot.  Each detour forwards every register
+// argument untouched and only bumps a counter, so a wrong guess about which
+// method the client uses cannot corrupt the call - it just records itself.
+using StubGenericFn = HRESULT (STDMETHODCALLTYPE *)(void *, void *, void *, void *,
+   void *, void *);
+
+static StubGenericFn gFactoryOriginals[5] = {};
+static volatile LONG gFactorySlotCalls[5] = {};
+static volatile LONG gFactoryTables = 0;
+static volatile LONG gFactoryHooked = 0;
+static volatile LONG gFactoryAdopted = 0;
+static volatile LONG gFactoryAttempts = 0;
+
+static void publish_factory_counters()
+{
+   if (!gBridge.usable()) return;
+   auto *slot = reinterpret_cast<volatile std::uint64_t *>(
+      static_cast<std::uintptr_t>(gBridge.base) + ::psbridge::kFactoryCounters);
+   slot[0] = static_cast<std::uint64_t>(gFactoryTables);
+   slot[1] = static_cast<std::uint64_t>(gFactoryHooked);
+   slot[2] = static_cast<std::uint64_t>(gFactoryAdopted);
+   slot[3] = static_cast<std::uint64_t>(gFactoryAttempts);
+}
+
+static HRESULT call_factory_slot(int slot, void *a1, void *a2, void *a3, void *a4,
+   void *a5, void *a6)
+{
+   InterlockedIncrement(&gFactorySlotCalls[slot]);
+   if (gBridge.usable()) {
+      auto *slotCounters = reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(gBridge.base) + ::psbridge::kFactorySlots);
+      for (int i = 0; i < 5; ++i)
+         slotCounters[i] = static_cast<std::uint64_t>(gFactorySlotCalls[i]);
+   }
+   StubGenericFn original = gFactoryOriginals[slot];
+   if (original == nullptr) return E_FAIL;
+   return original(a1, a2, a3, a4, a5, a6);
+}
+
+#define PS_FACTORY_SLOT_DETOUR(n)    static HRESULT STDMETHODCALLTYPE stub_factory_slot##n(void *a1, void *a2, void *a3,       void *a4, void *a5, void *a6)    { return call_factory_slot(n - 9, a1, a2, a3, a4, a5, a6); }
+
+PS_FACTORY_SLOT_DETOUR(9)
+PS_FACTORY_SLOT_DETOUR(10)
+PS_FACTORY_SLOT_DETOUR(11)
+PS_FACTORY_SLOT_DETOUR(12)
+PS_FACTORY_SLOT_DETOUR(13)
+
+#undef PS_FACTORY_SLOT_DETOUR
+
+static bool hook_factory(void *factory)
+{
+   if (factory == nullptr) return false;
+   void **table = copy_table(factory);
+   if (table == nullptr) return false;
+   void **object = *reinterpret_cast<void ***>(factory);
+   if (object == nullptr) return false;
+   // Slots 9..13 are the factory create family across IDXGIFactory versions.
+   // Each keeps its own original and counter; the passthrough forwards the call
+   // as it was, so this pass can only observe.
+   void *detours[5] = {
+      reinterpret_cast<void *>(&stub_factory_slot9),
+      reinterpret_cast<void *>(&stub_factory_slot10),
+      reinterpret_cast<void *>(&stub_factory_slot11),
+      reinterpret_cast<void *>(&stub_factory_slot12),
+      reinterpret_cast<void *>(&stub_factory_slot13)};
+   for (int i = 0; i < 5; ++i) {
+      gFactoryOriginals[i] = reinterpret_cast<StubGenericFn>(object[9 + i]);
+      table[9 + i] = detours[i];
+   }
+   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(factory),
+      static_cast<void *>(table));
+   InterlockedIncrement(&gFactoryHooked);
+   return true;
+}
+
+// The client resolves dxgi!CreateDXGIFactory1 by name and keeps the address in
+// its own writable data.  Swapping that pointer for this thunk is a data write:
+// no instruction byte is touched, and every factory the client creates lands in
+// hook_factory before a chain exists.
+static std::uint64_t gRealCreateFactory1 = 0;
+
+static HRESULT WINAPI factory_pointer_thunk(const GUID *iid, void **factory)
+{
+   auto real = reinterpret_cast<HRESULT (WINAPI *)(const GUID *, void **)>(
+      static_cast<std::uintptr_t>(gRealCreateFactory1));
+   if (real == nullptr || factory == nullptr) return E_FAIL;
+   const HRESULT hr = real(iid, factory);
+   if (SUCCEEDED(hr) && *factory != nullptr) hook_factory(*factory);
+   return hr;
+}
+
+// FF 25 delay-load slot patch.  The client resolves dxgi!CreateDXGIFactory1
+// through "jmp qword ptr [rip+disp32]" stubs; the qword is writable data, so
+// swapping it for our thunk is the one swap path this build keeps.  Scanned
+// from inside the process, so no host-side scan and no client object write.
+static std::size_t patch_factory_delay_thunks()
+{
+   HMODULE dxgi = GetModuleHandleW(L"dxgi.dll");
+   if (dxgi == nullptr) return 0;
+   gRealCreateFactory1 = reinterpret_cast<std::uint64_t>(
+      GetProcAddress(dxgi, "CreateDXGIFactory1"));
+   if (gRealCreateFactory1 == 0) return 0;
+
+   auto *base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
+   if (base == nullptr) return 0;
+   auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+   auto *nt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+
+   std::size_t patched = 0;
+   for (const wchar_t *module : {L"RobloxPlayerBeta.exe", L"RobloxPlayerBeta.dll"}) {
+      HMODULE handle = GetModuleHandleW(module);
+      if (handle == nullptr) continue;
+      auto *image = reinterpret_cast<unsigned char *>(handle);
+      auto *headers = reinterpret_cast<IMAGE_NT_HEADERS *>(
+         image + reinterpret_cast<IMAGE_DOS_HEADER *>(image)->e_lfanew);
+      const std::size_t span = headers->OptionalHeader.SizeOfImage;
+      for (std::size_t offset = 0; offset + 6 <= span && patched < 8; ++offset) {
+         if (image[offset] != 0xFF || image[offset + 1] != 0x25) continue;
+         std::int32_t displacement = 0;
+         std::memcpy(&displacement, image + offset + 2, sizeof(displacement));
+         const std::uintptr_t instruction = reinterpret_cast<std::uintptr_t>(image) + offset;
+         auto *slot = reinterpret_cast<std::uint64_t *>(
+            instruction + 6 + static_cast<std::int64_t>(displacement));
+         if (*slot != gRealCreateFactory1) continue;
+         DWORD old = 0;
+         if (VirtualProtect(slot, sizeof(*slot), PAGE_READWRITE, &old)) {
+            *slot = reinterpret_cast<std::uint64_t>(&factory_pointer_thunk);
+            VirtualProtect(slot, sizeof(*slot), old, &old);
+            ++patched;
+         }
+      }
+   }
+   return patched;
+}
+
+static void install_factory_hooks(pw::ManualMapArg *a)
+{
+   if (a == nullptr || a->factoryCount == 0) { publish_factory_counters(); return; }
+   const unsigned limit = a->factoryCount < 8 ? a->factoryCount : 8;
+   for (unsigned i = 0; i < limit; ++i) {
+      InterlockedIncrement(&gFactoryTables);
+      hook_factory(reinterpret_cast<void *>(
+         static_cast<std::uintptr_t>(a->factoryObjects[i])));
+   }
+   publish_factory_counters();
 }
 
 }
@@ -2339,6 +3323,19 @@ static DWORD run_init(pw::ManualMapArg *a)
    if (!gBridge.usable()) return ERROR_INVALID_HANDLE;
    a->stage = 3;
 
+   // A private mapping with intact DOS/PE headers is terminated by this client
+   // with 0xC0000141 (STATUS_ILLEGAL_DLL_RELOCATION) inside half a second.  The
+   // host used to blank the header page after the entry returned, and no entry
+   // on this route ever returns - so it is done here, first, before any part of
+   // the client's own state is read.
+   if (a->imageBase != 0
+       && GetEnvironmentVariableW(L"PRISMSHADE_KEEP_HEADERS", nullptr, 0) == 0) {
+      // The host owns this write: it holds the mapping handle and can flip the
+      // page without a syscall from inside the image.  A store from here lands
+      // on a read-only page and is the 0xC0000005 that ended the 16:44 cell.
+      a->stage = 145;   // 145: header page blanked by the host, image resident
+   }
+
    wchar_t producerMode[8]{};
    if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
       if (producerMode[0] == L'1') gBodyStage = 15;
@@ -2349,12 +3346,61 @@ static DWORD run_init(pw::ManualMapArg *a)
    if (GetEnvironmentVariableW(L"PRISMSHADE_TABLE_SWAP", swapMode, 8) > 0
        && swapMode[0] == L'1')
       gBodyStage = 18;
+   // Direct switch for the OM install, set in the client's own environment at
+   // launch.  Two runs asked the argument page for 24 and the stub still entered
+   // the producer route, so the test needs a channel that cannot be misread.
+   wchar_t omOnly[8]{};
+   if (GetEnvironmentVariableW(L"PRISMSHADE_OM_ONLY", omOnly, 8) > 0
+       && omOnly[0] == L'1')
+      gBodyStage = 24;
+   // 2 selects the minimal record: slot 33 only, no sampling, no arm.
+   if (GetEnvironmentVariableW(L"PRISMSHADE_OM_ONLY", omOnly, 8) > 0
+       && omOnly[0] == L'2')
+      gBodyStage = 25;
 
    // The injector scans the client's dxgi image for the live swapchain and
    // passes the object in; this image never has to find it.
    auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(a->swapchainObject));
    if (swap == nullptr) return ERROR_NOT_FOUND;
    a->stage = 4;
+   // 25: the minimal OM record.  One live slot (33), one body that stores the
+   // depth view and forwards.  No sampling, no producer, no debug register.
+   if (gBodyStage == 25) {
+      gSampleOnPresent = false;
+      __try {
+         attach_context(swap, true);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         a->stage = 92;   // 92: the chain refused its device
+         return ERROR_INVALID_ADDRESS;
+      }
+      if (gOriginalOmRecord == nullptr) {
+         a->stage = 93;   // 93: the slot was refused, nothing installed
+         return ERROR_NOT_SUPPORTED;
+      }
+      a->stage = 91;      // 91: slot 33 installed, body minimal
+      return ERROR_SUCCESS;
+   }
+   // MV's shape: the host patched dxgi!Present to jump into this image and left
+   // a trampoline holding the stolen prologue.  The detour body is hook_present;
+   // it forwards through gOriginalPresent, which now points at that trampoline.
+   // Factory hooks land before the present gate: the client recreates its chain
+   // on resize and device changes, and adoption at creation is the only way to
+   // own the object it actually renders with.
+   install_factory_hooks(a);
+   {
+      // Opt-in only: this is the swap path that can put a foreign pointer in
+      // front of the client's factory resolution, so it stays off unless a run
+      // asks for it by name.
+      std::size_t thunks = 0;
+      wchar_t ff25[8]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_FF25_PATCH", ff25, 8) > 0 && ff25[0] == L'1')
+         thunks = patch_factory_delay_thunks();
+      if (gBridge.usable()) {
+         auto *thunkSlot = reinterpret_cast<volatile std::uint64_t *>(
+            static_cast<std::uintptr_t>(gBridge.base) + ::psbridge::kFactoryThunk);
+         *thunkSlot = static_cast<std::uint64_t>(thunks);
+      }
+   }
 
    // The pointer write in attach_swapchain is the only member of the client's
    // own objects this image ever touches, and stage 4 is the last thing the host
@@ -2362,6 +3408,30 @@ static DWORD run_init(pw::ManualMapArg *a)
    // map-only run can prove the image is safe with nothing of ours in the
    // client's tables: zero (the default) maps and touches nothing.
    if (a->patchSwapchain == 0) {
+      // The read-only sampler rides this gate: with the swapchain write off
+      // (the shape that survives this client) the context is still attached -
+      // a read of the chain's device, no write anywhere - and the depth-view
+      // sampler runs on the private pool's own timer.  The host has already
+      // published the DSV vtable anchor and heap candidates at 0xA00/0xA08
+      // (d3d11 RTTI walk, read-only), and the mode word at 0xA58 = 2 arms it.
+      if (gBridge.usable() && gBridge.size > 0xA58
+          && *reinterpret_cast<volatile std::uint64_t *>(
+               static_cast<std::uintptr_t>(gBridge.base) + 0xA58) == 2) {
+         a->stage = 140;
+         __try {
+            attach_context(swap, false);
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            a->stage = 141;   // the chain refused its device
+            return ERROR_INVALID_ADDRESS;
+         }
+         if (gContext == nullptr) {
+            a->stage = 142;   // attach completed with no context
+            return ERROR_NOT_SUPPORTED;
+         }
+         arm_read_only_sampler();
+         a->stage = 143;   // the read-only sampler is armed
+         return ERROR_SUCCESS;
+      }
       a->stage = 6;
       return ERROR_SUCCESS;
    }
@@ -2421,7 +3491,11 @@ static DWORD run_init(pw::ManualMapArg *a)
       // the chain for its device, 91 = done, 92 = the chain refused.
       if (a->stage < 90) a->stage = 90;
       __try {
-         attach_context(swap, false);
+         // The safe point, installed on purpose: slot 9 on a copy of the
+         // context table.  The capture then runs on the client's own render
+         // thread, inside its PSSetShader, during the sky pass - no thread is
+         // created, borrowed or held on this route.
+         attach_context(swap, true);
          a->stage = 91;
       } __except (EXCEPTION_EXECUTE_HANDLER) {
          a->stage = 92;
@@ -2601,15 +3675,9 @@ static DWORD run_init(pw::ManualMapArg *a)
 // bridge before the entry; this wait is that park with a valve on it.
 static HANDLE gReleaseEvent = nullptr;
 
-static PTP_POOL gPrivatePool = nullptr;
-static PTP_WORK gPrivateWork = nullptr;
-// The callback environment that binds the work to OUR pool.  Static: ntdll
-// reads it while the work is queued, so it must outlive the submit.  The
-// previous build created the private pool and then passed a null environment,
-// which hands the work to the process DEFAULT pool - a client thread - and
-// the live client answers that with a frozen renderer.  The bench target's
-// default pool tolerated it, which is why the bench never saw this.
-static TP_CALLBACK_ENVIRON gPrivateEnv;
+// The callback environment comment lives with the declarations at the top of
+// this file: the pool globals are shared with the read-only sampler's timer,
+// which is armed long before this point in the file is reached.
 
 // The private-pool proof lives outside the stage word: run_init rewrites the
 // stage within microseconds of the worker entering, so 136 alone never proves

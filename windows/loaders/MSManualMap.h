@@ -50,6 +50,11 @@ struct ManualMapArg {
    DWORD   contextCount;   // how many candidates are in contextObjects
    DWORD   reserved0;      // padding to 8
    DWORD64 contextObjects[8]; // every candidate, so the runtime can try them all
+   DWORD64 swapchainObjects[8]; // every object whose table is dxgi's swapchain vtable
+   DWORD   swapchainObjectCount;
+   DWORD   reserved1;
+   DWORD64 factoryObjects[8];   // IDXGIFactory instances whose CreateSwapChain slots are dxgi code
+   DWORD   factoryCount;
 };
 
 // Exported from PrismShadeRuntime.dll
@@ -113,5 +118,22 @@ bool manual_map_bringup_stub(DWORD pid);
 // performs itself, so nothing here meets it: no LoadLibrary, no create in the target.
 bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
    std::uintptr_t *outBase);
+
+// Brings the stub up after a section map.  The entry is base + the file's export
+// RVA: a section view has no module-list entry to resolve a name through.
+bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
+   const std::filesystem::path &dllPath);
+
+// MV's delivery: image section from a system DLL, our image written over its
+// pages, host header page left intact.
+bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
+   const std::filesystem::path &hostPath, std::uintptr_t *outBase);
+
+// Writes the exported body into the live d3d11 slot from the host: no thread in
+// the client, seeds the bridge and the original pointer through the image's
+// exported seed struct first.
+bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
+   const std::filesystem::path &stubPath, std::size_t slotIndex = 33,
+   bool restore = false);
 
 } // namespace prismshade::windows

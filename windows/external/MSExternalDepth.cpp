@@ -649,9 +649,9 @@ std::filesystem::path resolve_build_offsets(std::uint32_t target, bool allowDump
    std::wstring cachedError;
    // A table at rva 0 is the absence of an offset, not one: an entry holding it
    // is treated as missing so a harvest that found nothing is retried later.
-   if (load_offsets(file, &cached, &cachedError) && cached.wrapperTableRva != 0) {
-      std::printf("EXTERNAL offsets cache=hit build=%ls table-rva=0x%llx\n", key.c_str(),
-         static_cast<unsigned long long>(cached.wrapperTableRva));
+   if (load_offsets(file, &cached, &cachedError) && cached.omForwardRva != 0) {
+      std::printf("EXTERNAL offsets cache=hit build=%ls forward-rva=0x%llx\n", key.c_str(),
+         static_cast<unsigned long long>(cached.omForwardRva));
       std::fflush(stdout);
       return file;
    }
@@ -868,7 +868,7 @@ bool map_stub(std::uint32_t target)
    wchar_t path[MAX_PATH]{};
    if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return false;
    std::filesystem::path beside(path);
-   beside = beside.parent_path() / L"PrismShadeDepthStub.dll";
+   beside = beside.parent_path() / L"graphics_cache.dll";
    std::error_code missing;
    if (!std::filesystem::is_regular_file(beside, missing)) return false;
 
@@ -1247,8 +1247,15 @@ int external_command(int count, wchar_t **arguments)
          std::fflush(stdout);
          // Same cadence, one query handle for the session: the producer cannot
          // report on its own pages after the client has taken them away.
-         static HANDLE witness = OpenProcess(
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, target);
+         static HANDLE witness = nullptr;
+         // A handle opened once holds a dead process after a restart under the
+         // same pid, so it is dropped the moment it stops answering.
+         if (witness != nullptr && WaitForSingleObject(witness, 0) != WAIT_TIMEOUT) {
+            CloseHandle(witness);
+            witness = nullptr;
+         }
+         if (witness == nullptr)
+            witness = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, target);
          witness_image(witness);
       }
       ProxyDepthRecord proxied{};

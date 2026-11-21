@@ -898,7 +898,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       std::puts("Controller already running; use its console and matching kit.");
       return 0;
    }
-   if (install && !startup(true)) std::fputs("STATUS Login startup registration failed; watcher continues. See registry status above.\n", stderr);
+   // PrismShade no longer registers itself at login: the launcher starts the
+   // watcher when it is opened and closes it when it closes.  An entry written
+   // by an older build is deleted here so the watcher cannot come back on boot.
+   startup(false);
    stopped.reset(CreateEventW(nullptr, TRUE, FALSE, L"Local\\PrismShadeControllerStop"));
    if (!stopped) return 1;
    ResetEvent(stopped.get());

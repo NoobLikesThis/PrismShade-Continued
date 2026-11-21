@@ -132,6 +132,10 @@ std::uintptr_t remote_export(HANDLE process, std::uintptr_t base, const char *na
           sizeof(exports)))
       return 0;
 
+   // Counts come out of the target's own headers.  Anything past a sane export
+   // table is refused before a vector is sized by it.
+   if (exports.NumberOfNames > 4096 || exports.NumberOfFunctions > 4096) return 0;
+
    std::vector<DWORD> names(exports.NumberOfNames);
    std::vector<WORD> ordinals(exports.NumberOfNames);
    std::vector<DWORD> functions(exports.NumberOfFunctions);
@@ -401,6 +405,13 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
             reinterpret_cast<std::uintptr_t>(GetModuleHandleW(L"ntdll.dll"));
          notificationHead = static_cast<std::uint64_t>(ntdllBase + (localHead - localNtdll));
          listMuted = unlink_notifications(process, notificationHead, saved);
+         // A mid-list read failure leaves part of the list unlinked while
+         // unlink_notifications reports false.  Put the saved links back so the
+         // client's own callbacks are never left partially unregistered.
+         if (!listMuted && !saved.empty()) {
+            restore_notifications(process, notificationHead, saved);
+            saved.clear();
+         }
       }
    }
 
@@ -434,6 +445,18 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       CloseHandle(process);
       return fail(L"allocate");
    }
+
+   // Every page below is committed inside the client.  The guard releases them
+   // on each return path, including the failures that used to leak all four.
+   struct PageGuard {
+      HANDLE process = nullptr;
+      void *page = nullptr;
+      ~PageGuard()
+      {
+         if (page != nullptr && process != nullptr) VirtualFreeEx(process, page, 0, MEM_RELEASE);
+      }
+   } guardStub{process, stubPage}, guardPath{process, pathPage},
+     guardFake{process, fakePage}, guardResult{process, resultPage};
 
    // The pool calls the planted function with a context of its own choosing in
    // RCX, so LoadLibraryA cannot be the callback itself -- the first attempt did

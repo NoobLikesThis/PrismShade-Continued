@@ -1,8 +1,43 @@
-
-  ===== round 1 of 3 =====
-
-  ===== round 2 of 3 =====
-
-  ===== round 3 of 3 =====
-
-  Soak finished. Full log: C:\Users\Kai\Windows-prism-shade\bench-soak-report.txt
+attach pid=147852
+host=142532 overlay=off log=C:\Users\Kai\Windows-prism-shade\soak-host-190339.log
+t=10s copies/s=-1 samples=0
+client EXIT at 14s
+client_alive=False
+client_exit=0x
+--- producer trace (last 30) ---
+TRACE clear-device=1
+TRACE pump-multithread=1
+TRACE pump-cache=125830200
+TRACE pump-timer-armed=1
+TRACE pump-loop-off=1
+TRACE capture=1
+TRACE pump-timer-cb=1
+TRACE pump-timer-cb=2
+TRACE pump-timer-cb=3
+TRACE pump-ticks=60
+TRACE pump-copies=60
+TRACE pump-faults
+TRACE pump-ticks=120
+TRACE pump-copies=120
+TRACE pump-faults
+TRACE pump-ticks=180
+TRACE pump-copies=180
+TRACE pump-faults
+TRACE pump-ticks=240
+TRACE pump-copies=240
+TRACE pump-faults
+TRACE pump-ticks=300
+TRACE pump-copies=300
+TRACE pump-faults
+TRACE pump-ticks=360
+TRACE pump-copies=360
+TRACE pump-faults
+TRACE pump-ticks=420
+TRACE pump-copies=420
+TRACE pump-faults
+--- host (proxy lines, last 12) ---
+HOST MANUALMAP nt-stub delivered=1 address=0x2674fa51000
+HOST MANUALMAP stub-image entry=0 blob-at=16
+HOST MANUALMAP tpio-dispatched stub=0x2674fa70000
+HOST MANUALMAP stub-started
+--- overlay (depth lines, last 8) ---

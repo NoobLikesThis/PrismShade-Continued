@@ -9,6 +9,7 @@
 #include "../external/MSExternalDepth.h"
 #include "../external/MSExternalReader.h"
 #include "MSManualMap.h"
+#include "../bridge/MSBridgeLayout.h"
 #include "MSLoaderInject.h"
 #include "MSTpDispatch.h"
 #include "MSDebugHold.h"
@@ -77,6 +78,9 @@ static bool remote_call(HANDLE process, std::uintptr_t address, void *argument, 
    finished = waited == WAIT_OBJECT_0;
    if (!finished) {
       if (waited != WAIT_FAILED) SetLastError(waited == WAIT_TIMEOUT ? WAIT_TIMEOUT : ERROR_GEN_FAILURE);
+      // A routine that never returned would keep running in the target after we
+      // give up on it, so it is ended with the wait.
+      if (waited == WAIT_TIMEOUT) TerminateThread(thread.get(), 0);
       return false;
    }
    return GetExitCodeThread(thread.get(), &result) != FALSE;
@@ -430,6 +434,56 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
 
 
 #ifndef PRISMSHADE_CONTROLLER
+// The section base has to survive between two commands: `launchsection` maps the
+// image into a suspended child, `bringup` installs the slot once the device
+// exists.  One line in the temp folder, keyed by pid, same shape as the bridge
+// handoff the loader route already uses.
+static bool section_handoff_path(DWORD pid, wchar_t *out, std::size_t outCount)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   _snwprintf_s(out, outCount, _TRUNCATE, L"%lsprismshade-section-%lu.txt", folder,
+      static_cast<unsigned long>(pid));
+   return true;
+}
+
+static void write_section_base(DWORD pid, std::uintptr_t base)
+{
+   wchar_t path[MAX_PATH]{};
+   if (!section_handoff_path(pid, path, MAX_PATH)) return;
+   HANDLE out = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (out == INVALID_HANDLE_VALUE) return;
+   char text[32]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx\n",
+      static_cast<unsigned long long>(base));
+   DWORD wrote = 0;
+   if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+   CloseHandle(out);
+}
+
+static bool read_section_base(DWORD pid, std::uintptr_t *base)
+{
+   wchar_t path[MAX_PATH]{};
+   if (base == nullptr || !section_handoff_path(pid, path, MAX_PATH)) return false;
+   HANDLE in = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (in == INVALID_HANDLE_VALUE) return false;
+   char text[32]{};
+   DWORD got = 0;
+   const bool read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr) != FALSE;
+   CloseHandle(in);
+   if (!read || got == 0) return false;
+   text[got] = '\0';
+   wchar_t wide[32]{};
+   MultiByteToWideChar(CP_ACP, 0, text, -1, wide, 32);
+   wchar_t *end = nullptr;
+   const unsigned long long parsed = wcstoull(wide, &end, 16);
+   if (end == wide || parsed == 0) return false;
+   *base = static_cast<std::uintptr_t>(parsed);
+   return true;
+}
+
 // Live read of what the mapped stub is doing: its progress word and the depth
 // record it publishes into the bridge page.  Read-only, so a client can be
 // watched after `manual` without anything else being attached to it.
@@ -453,6 +507,7 @@ static int watch_command(int count, wchar_t **arguments)
    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000ULL;
    DWORD lastStage = 0xFFFFFFFF;
    std::uint64_t lastSequence = 0;
+   std::uint64_t lastOmCount = 0;
    unsigned published = 0;
    while (GetTickCount64() < deadline) {
       DWORD exitCode = 0;
@@ -476,6 +531,27 @@ static int watch_command(int count, wchar_t **arguments)
       DWORD bridgeBytes = 0;
       if (manual_map_bridge_address(target, &bridge, &bridgeBytes) && bridge != 0
           && bridgeBytes > BridgeSharedOffset + sizeof(BridgeSharedDepth)) {
+         // Minimal slot-33 body: entry count and the last depth view it saw.
+         // Printed only when the count moves, so a quiet client stays quiet.
+         {
+            std::uint64_t omCount = 0;
+            std::uint64_t omDsv = 0;
+            SIZE_T omGot = 0;
+            if (bridgeBytes > psbridge::kOmRecordDsv + 8
+                && ReadProcessMemory(process.get(),
+                   reinterpret_cast<LPCVOID>(bridge + psbridge::kOmRecordCount),
+                   &omCount, sizeof(omCount), &omGot) && omGot == sizeof(omCount)
+                && ReadProcessMemory(process.get(),
+                   reinterpret_cast<LPCVOID>(bridge + psbridge::kOmRecordDsv),
+                   &omDsv, sizeof(omDsv), &omGot) && omGot == sizeof(omDsv)
+                && omCount != lastOmCount) {
+               lastOmCount = omCount;
+               std::printf("WATCH om33 count=%llu dsv=0x%llx\n",
+                  static_cast<unsigned long long>(omCount),
+                  static_cast<unsigned long long>(omDsv));
+               std::fflush(stdout);
+            }
+         }
          std::uint64_t key = 0;
          BridgeSharedDepth record{};
          SIZE_T keyGot = 0;
@@ -506,6 +582,14 @@ static int watch_command(int count, wchar_t **arguments)
 
 int wmain(int count, wchar_t **arguments)
 {
+   // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
+   // is searched before System32 for a dependency.  Loading d3d11.dll then pulls
+   // that proxy in, and the device context it hands back lives outside d3d11, so
+   // the slot translation reads a pointer below the module and refuses it
+   // (`PATCHOM slot-translate-failed`).  Every DLL this host loads is a system
+   // one, so resolve them from System32 and leave the kit's proxy to the game.
+   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
    // Offsets harvested from a live client: `dump <pid> [outdir]`.  Read-only,
    // and the folder it writes is self-contained (kit binaries + offsets).
    if (count >= 2 && wcscmp(arguments[1], L"dump") == 0) {
@@ -630,6 +714,136 @@ int wmain(int count, wchar_t **arguments)
       }
       return 0;
    }
+   if (count >= 4 && wcscmp(arguments[1], L"launchsection") == 0) {
+      // launchsection <exe> <dll> [args...]: create the client suspended, map the
+      // image section into it before its first instruction runs, then resume.
+      // Nothing of ours executes yet - the entry needs a device that does not
+      // exist until the client has initialised - so the slot install waits for
+      // `bringup`.  The point of the early map is that the guard's baseline, if
+      // it takes one, already contains the view.
+      std::wstring commandLine = L"\"" + std::wstring(arguments[2]) + L"\"";
+      for (int index = 4; index < count; ++index) {
+         commandLine += L" ";
+         commandLine += arguments[index];
+      }
+      std::vector<wchar_t> mutableLine(commandLine.begin(), commandLine.end());
+      mutableLine.push_back(L'\0');
+      STARTUPINFOW startup{};
+      startup.cb = sizeof(startup);
+      PROCESS_INFORMATION info{};
+      if (!CreateProcessW(arguments[2], mutableLine.data(), nullptr, nullptr, FALSE,
+             CREATE_SUSPENDED | CREATE_NEW_PROCESS_GROUP, nullptr, nullptr,
+             &startup, &info)) {
+         std::printf("launchsection create-failed error=%lu\n", GetLastError());
+         return 1;
+      }
+      std::uintptr_t base = 0;
+      const bool mapped = prismshade::windows::manual_map_section(info.dwProcessId,
+         std::filesystem::path(arguments[3]), &base);
+      if (mapped) write_section_base(info.dwProcessId, base);
+      ResumeThread(info.hThread);
+      // A launch-time map leaves no stage word behind - the entry never runs - so
+      // the child's exit code is the only evidence it gives.  Three seconds is
+      // enough for a guard kill and short enough not to hold the runner up.
+      DWORD exitCode = STILL_ACTIVE;
+      // 45 s, not 3: the launch-time cell survived the first three seconds and
+      // died inside the next minute, so a short probe reads as "alive" and the
+      // exit code - the only evidence this route leaves - is never captured.
+      const bool exited = WaitForSingleObject(info.hProcess, 45000) == WAIT_OBJECT_0;
+      if (exited) GetExitCodeProcess(info.hProcess, &exitCode);
+      CloseHandle(info.hThread);
+      CloseHandle(info.hProcess);
+      std::printf("launchsection pid=%lu mapped=%u base=0x%llx exited=%u code=0x%08lx\n",
+         static_cast<unsigned long>(info.dwProcessId), mapped ? 1U : 0U,
+         static_cast<unsigned long long>(base), exited ? 1U : 0U,
+         static_cast<unsigned long>(exitCode));
+      return mapped ? 0 : 1;
+   }
+   if (count >= 4 && wcscmp(arguments[1], L"bringup") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      if (parsed == 0 || parsed > MAXDWORD) return 2;
+      std::uintptr_t base = 0;
+      if (!read_section_base(static_cast<DWORD>(parsed), &base)) {
+         std::fputs("bringup no-section-base\n", stderr);
+         return 1;
+      }
+      const bool brought = prismshade::windows::manual_map_bringup_section(
+         static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
+      std::printf("bringup=%u base=0x%llx\n", brought ? 1U : 0U,
+         static_cast<unsigned long long>(base));
+      return brought ? 0 : 1;
+   }
+   if (count >= 4 && wcscmp(arguments[1], L"setmode") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      if (parsed == 0 || parsed > MAXDWORD) return 2;
+      std::uintptr_t bridge = 0;
+      DWORD bridgeBytes = 0;
+      if (!prismshade::windows::manual_map_bridge_address(
+             static_cast<DWORD>(parsed), &bridge, &bridgeBytes)
+          || bridge == 0) {
+         std::fputs("setmode no-bridge\n", stderr);
+         return 1;
+      }
+      const std::uint64_t mode = wcstoull(arguments[3], nullptr, 10);
+      HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE,
+         FALSE, static_cast<DWORD>(parsed));
+      if (process == nullptr) { std::fputs("setmode open-failed\n", stderr); return 1; }
+      DWORD old = 0;
+      const std::uintptr_t at = bridge + 0x16F0;
+      if (!VirtualProtectEx(process, reinterpret_cast<void *>(at), sizeof(mode),
+             PAGE_READWRITE, &old)) {
+         std::fputs("setmode protect-failed\n", stderr);
+         CloseHandle(process);
+         return 1;
+      }
+      SIZE_T written = 0;
+      const bool wrote = WriteProcessMemory(process, reinterpret_cast<void *>(at),
+         &mode, sizeof(mode), &written) && written == sizeof(mode);
+      VirtualProtectEx(process, reinterpret_cast<void *>(at), sizeof(mode), old, &old);
+      CloseHandle(process);
+      std::printf("setmode=%llu ok=%u\n",
+         static_cast<unsigned long long>(mode), wrote ? 1U : 0U);
+      return wrote ? 0 : 1;
+   }
+   if (count >= 4 && (wcscmp(arguments[1], L"patchom") == 0
+          || wcscmp(arguments[1], L"restoreom") == 0)) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      if (parsed == 0 || parsed > MAXDWORD) return 2;
+      std::uintptr_t base = 0;
+      if (!read_section_base(static_cast<DWORD>(parsed), &base)) {
+         std::fputs("patchom no-section-base\n", stderr);
+         return 1;
+      }
+      const std::size_t slotIndex = count > 4
+         ? static_cast<std::size_t>(wcstoul(arguments[4], nullptr, 10)) : 33U;
+      const bool patched = prismshade::windows::manual_map_patch_om(
+         static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]),
+         slotIndex, wcscmp(arguments[1], L"restoreom") == 0);
+      std::printf("patchom=%u slot=%llu\n", patched ? 1U : 0U,
+         static_cast<unsigned long long>(slotIndex));
+      return patched ? 0 : 1;
+   }
+   if (count >= 5 && wcscmp(arguments[1], L"mapdisguised") == 0) {
+      const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
+      if (parsed == 0 || parsed > MAXDWORD) return 2;
+      std::uintptr_t base = 0;
+      if (!prismshade::windows::manual_map_disguised(static_cast<DWORD>(parsed),
+            std::filesystem::path(arguments[3]), std::filesystem::path(arguments[4]),
+            &base)) {
+         std::fputs("mapdisguised failed", stderr);
+         return 1;
+      }
+      write_section_base(static_cast<DWORD>(parsed), base);
+      std::wprintf(L"mapdisguised ok base=0x%llx", static_cast<unsigned long long>(base));
+      wchar_t bringText[8]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+          && bringText[0] == L'1') {
+         const bool brought = prismshade::windows::manual_map_bringup_section(
+            static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
+         std::printf("\nmapdisguised bringup=%u\n", brought ? 1U : 0U);
+      }
+      return 0;
+   }
    if (count >= 4 && wcscmp(arguments[1], L"mapsection") == 0) {
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       std::uintptr_t base = 0;
@@ -640,6 +854,15 @@ int wmain(int count, wchar_t **arguments)
          return 1;
       }
       std::wprintf(L"mapsection ok base=0x%llx", static_cast<unsigned long long>(base));
+      // The section route's bring-up: bridge, swapchain and entry, with the entry
+      // taken from the file because the view is not in the module list.
+      wchar_t bringText[8]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_BRINGUP", bringText, 8) > 0
+          && bringText[0] == L'1') {
+         const bool brought = prismshade::windows::manual_map_bringup_section(
+            static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
+         std::printf("\nmapsection bringup=%u\n", brought ? 1U : 0U);
+      }
       return 0;
    }
    if (count >= 2 && wcscmp(arguments[1], L"manual") == 0)

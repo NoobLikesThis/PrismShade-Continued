@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
 export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
@@ -70,6 +71,13 @@ export interface RobloxStatus {
    running: number[];
 }
 
+export interface OffsetsStatus {
+   installed: string | null;
+   cached: string | null;
+   outdated: boolean;
+   canUpdate: boolean;
+}
+
 export interface AppInfo {
    version: string;
    windows: boolean;
@@ -116,6 +124,20 @@ export function sessionStatus(): Promise<SessionStatus> {
 
 export function startSession(): Promise<void> {
    return invoke("start_session");
+}
+
+export function offsetsStatus(): Promise<OffsetsStatus> {
+   return invoke<OffsetsStatus>("offsets_status");
+}
+
+export function updateOffsets(): Promise<OffsetsStatus> {
+   return invoke<OffsetsStatus>("update_offsets");
+}
+
+// What the update is doing right now: booting a client, waiting for the depth
+// host, or done.  Emitted by the Rust side as it works.
+export function onOffsetsProgress(handler: (message: string) => void): Promise<UnlistenFn> {
+   return listen<string>("offsets-progress", (event) => handler(event.payload));
 }
 
 export function openOverlay(): Promise<void> {

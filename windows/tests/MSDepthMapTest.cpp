@@ -17,6 +17,7 @@
 #include "../transport/MSDepthPacket.h"
 
 #include <windows.h>
+#include <tlhelp32.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -126,17 +127,78 @@ int main(int argc, char **argv)
          if (handoff == nullptr) Sleep(50);
       }
       if (handoff != nullptr) {
-         const void *view = MapViewOfFile(handoff, FILE_MAP_READ, 0, 0, sizeof(swapchainObject));
+         const void *view = MapViewOfFile(handoff, FILE_MAP_READ, 0, 0, 0x1000);
          if (view != nullptr) {
+            std::uint64_t depthViewObject = 0;
             std::memcpy(&swapchainObject, view, sizeof(swapchainObject));
+            std::memcpy(&depthViewObject, static_cast<const std::uint8_t *>(view) + 8,
+               sizeof(depthViewObject));
             UnmapViewOfFile(view);
+            // The read-only sampler's anchor: the bench target's real depth
+            // view names the vftable, and the RVA (vtable - d3d11 base)
+            // transfers to the live client, which runs the same system d3d11.
+            if (depthViewObject != 0) {
+               HANDLE probe = OpenProcess(
+                  PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE,
+                  child.dwProcessId);
+               if (probe != nullptr) {
+                  std::uintptr_t vtable = 0;
+                  if (ReadProcessMemory(probe,
+                         reinterpret_cast<LPCVOID>(depthViewObject), &vtable,
+                         sizeof(vtable), nullptr) && vtable > 0x10000) {
+                     // Name the object's own header: the liveness filter needs
+                     // the refcount offset on this d3d11 build, and guessing it
+                     // is what strikes live candidates.
+                     std::uint64_t header[4] = {};
+                     if (ReadProcessMemory(probe,
+                            reinterpret_cast<LPCVOID>(depthViewObject), header,
+                            sizeof(header), nullptr)) {
+                        std::printf("BENCH dsv header q0=%llx q1=%llx q2=%llx q3=%llx\n",
+                           static_cast<unsigned long long>(header[0]),
+                           static_cast<unsigned long long>(header[1]),
+                           static_cast<unsigned long long>(header[2]),
+                           static_cast<unsigned long long>(header[3]));
+                     }
+                     // A local module-walk: the base is all the bench needs, and
+                     // remote_module_base is internal to the mapper.
+                     DWORD64 d3d11Base = 0;
+                     {
+                        HANDLE snapshot = CreateToolhelp32Snapshot(
+                           TH32CS_SNAPMODULE, child.dwProcessId);
+                        if (snapshot != INVALID_HANDLE_VALUE) {
+                           MODULEENTRY32 module{};
+                           module.dwSize = sizeof(module);
+                           if (Module32First(snapshot, &module) != FALSE) {
+                              do {
+                                 if (_wcsicmp(module.szModule, L"d3d11.dll") == 0) {
+                                    d3d11Base = reinterpret_cast<DWORD64>(
+                                       module.modBaseAddr);
+                                    break;
+                                 }
+                              } while (Module32Next(snapshot, &module) != FALSE);
+                           }
+                           CloseHandle(snapshot);
+                        }
+                     }
+                     if (d3d11Base != 0 && vtable > d3d11Base) {
+                        wchar_t rvaText[32]{};
+                        swprintf_s(rvaText, L"%llx",
+                           static_cast<unsigned long long>(vtable - d3d11Base));
+                        SetEnvironmentVariableW(L"PRISMSHADE_DSV_VTABLE_RVA", rvaText);
+                        std::printf(
+                           "BENCH dsv vtable-rva=%ls (vtable=0x%llx base=0x%llx)\n",
+                           rvaText, static_cast<unsigned long long>(vtable),
+                           static_cast<unsigned long long>(d3d11Base));
+                     }
+                  }
+                  CloseHandle(probe);
+               }
+            }
          }
          CloseHandle(handoff);
       }
       std::printf("BENCH swapchain-object=0x%llx\n",
          static_cast<unsigned long long>(swapchainObject));
-      // PRISMSHADE_BENCH_SUPPLY=0 withholds the handoff so the mapper's own
-      // dxgi scan has to find the swapchain, which is what the client relies on.
       wchar_t supplyText[8]{};
       const bool supply = !(GetEnvironmentVariableW(L"PRISMSHADE_BENCH_SUPPLY", supplyText, 8) > 0
          && supplyText[0] == L'0');

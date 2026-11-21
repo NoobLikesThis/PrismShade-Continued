@@ -428,7 +428,10 @@ static void poll_input_shortcut(HWND window)
       && down(VK_MENU) == ((inputModifiers & MOD_ALT) != 0)
       && (down(VK_LWIN) || down(VK_RWIN)) == ((inputModifiers & MOD_WIN) != 0);
    const bool held = inputKey != 0 && down(static_cast<int>(inputKey)) && modifiers;
-   if (inputShortcut.poll(held, IsWindowVisible(window) != FALSE)) switch_input(window, !editing);
+   // The chord has to work while the menu is closed - that is what it opens -
+   // so the poll is live for as long as the overlay runs, not only while its
+   // window is visible.
+   if (inputShortcut.poll(held, true)) switch_input(window, !editing);
 }
 
 // Registers the chord while the overlay is shown and releases it while it is
@@ -443,7 +446,10 @@ static void sync_input_hotkey(HWND window, bool shown, FILE *log)
       std::fprintf(log, "INPUT chord key=%u modifiers=%u\n", inputKey, inputModifiers);
       std::fflush(log);
    }
-   const bool wanted = shown && inputKey != 0;
+   // Registered whether or not the menu is up: the chord is how the menu is
+   // opened, so gating it on the menu being visible made it dead on arrival.
+   (void)shown;
+   const bool wanted = inputKey != 0;
    if (wanted && !inputHotkeyRegistered) {
       inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
       if (!inputHotkeyRegistered && !inputFailureLogged) {
@@ -462,7 +468,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
-      if (inputShortcut.message(IsWindowVisible(window) != FALSE)) switch_input(window, !editing);
+      if (inputShortcut.message(true)) switch_input(window, !editing);
       return 0;
    }
    if (overlayMessage != 0 && message == overlayMessage) {
@@ -565,7 +571,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // The controller says which path the session uses for color: the hook
    // runtime's keyed-mutex pipe, or window capture (ADR 0038).  Depth comes
    // from the external host on both paths.
-   const bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   // Capture the window only when the session has no colour feed.  The hook
+   // runtime publishes colour over its pipe, and capturing as well would
+   // duplicate it; a manual session whose pipe stays silent switches to
+   // capture in the loop below, because depth needs a colour frame to sit on.
+   bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
    // ReShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
@@ -575,7 +585,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // Depth is always on for the loading path; clear any inherited notice so the
    // menu cannot report that depth effects have nothing to read.
    // Inherited notices are cleared so the menu cannot report depth as absent.
-   if (windowCapture) {
+   // Shared by the startup decision and the loop's fallback so the support
+   // probe and its log line happen exactly once per attempt.
+   bool captureDeclined = false;
+   const auto begin_window_capture = [&]() -> bool {
+      if (captureDeclined) return false;
       HRESULT support = S_OK;
       // Desktop capture needs no window capture, so only the other modes
       // depend on this Windows offering it.
@@ -585,13 +599,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          captureMode == CaptureMode::Desktop ? "desktop" : captureMode == CaptureMode::Window ? "window" : "automatic",
          targetPid, supported ? 1U : 0U, static_cast<unsigned long>(support));
       if (!supported) {
+         captureDeclined = true;
          control.report(ControlStage::Failed, static_cast<DWORD>(support));
          MessageBoxW(nullptr, L"This Windows does not offer window capture (Windows 10 version 1903 or later is needed). See the overlay log.",
             L"PrismShade capture unavailable", MB_OK | MB_ICONERROR);
-         DestroyWindow(window);
-         return 1;
+         return false;
       }
-   }
+      return true;
+   };
+   if (windowCapture && !begin_window_capture()) { DestroyWindow(window); return 1; }
    if (!preview) {
       if (!configure_overlay_window(window)) {
          if (log) std::fputs("ERROR layered window configuration failed\n", log);
@@ -600,7 +616,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
    }
    OverlayFeed feed(targetPid);
-   const bool colorFeedWanted = !preview && !windowCapture; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
+   bool colorFeedWanted = !preview && !windowCapture; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
    OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
@@ -666,6 +682,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (feed.failure() != 0) { std::fprintf(log, "ERROR feed worker failure code=%lu\n", feed.failure()); control.report(ControlStage::Failed, feed.failure()); fatal = true; break; }
       if (check && GetTickCount64() > deadline) break;
+      // No colour producer: capture the window instead, so the depth take has
+      // something to composite onto.  A session with a working colour pipe
+      // never gets here and never pays for capture.
+      if (!windowCapture && colorFeedWanted && feed.color_error() != 0
+         && GetTickCount64() - started > 1500) {
+         std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
+            static_cast<unsigned long long>(GetTickCount64() - started));
+         if (begin_window_capture()) {
+            windowCapture = true;
+            colorFeedWanted = false;
+            pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
+         }
+      }
       const bool hasColor = preview || (colorFeedWanted && feed.color(color));
       if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
