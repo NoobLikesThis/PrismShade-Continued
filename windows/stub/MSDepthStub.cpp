@@ -2675,6 +2675,14 @@ static ID3D11Texture2D *gGpuShared = nullptr;
 // Single-sample destination for the multisampled (graphics 9 and 10) case.
 static ID3D11Texture2D *gGpuResolved = nullptr;
 static bool gGpuMultisampled = false;
+// A graphics-level change rebuilds the depth at a new shape, but the client also
+// binds two views of the same frame in alternating order.  Counting only
+// *consecutive* sightings of the same different shape separates the two: a real
+// change repeats every frame, an alternating pair never repeats twice in a row.
+// Without this the surface was rebuilt 400 times in one session and the picture
+// flickered with every new handle.
+static unsigned gGpuMismatch = 0;
+static std::uint64_t gGpuPendingShape = 0;
 static HANDLE gGpuToken = nullptr;
 static UINT gGpuWidth = 0;
 static UINT gGpuHeight = 0;
@@ -2743,8 +2751,36 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       texture->Release();
       return;
    }
-   if (gGpuShared == nullptr || gGpuWidth != desc.Width || gGpuHeight != desc.Height
-       || gGpuFormat != desc.Format || gGpuMultisampled != multisampled) {
+   const bool sameShape = gGpuShared != nullptr && gGpuWidth == desc.Width
+      && gGpuHeight == desc.Height && gGpuFormat == desc.Format
+      && gGpuMultisampled == multisampled;
+   if (sameShape) {
+      gGpuMismatch = 0;
+      gGpuPendingShape = 0;
+   } else {
+      const std::uint64_t shape = (static_cast<std::uint64_t>(desc.Width) << 40)
+         ^ (static_cast<std::uint64_t>(desc.Height) << 16)
+         ^ (static_cast<std::uint64_t>(desc.Format) << 4)
+         ^ static_cast<std::uint64_t>(desc.SampleDesc.Count);
+      if (shape != gGpuPendingShape) {
+         gGpuPendingShape = shape;
+         gGpuMismatch = 1;
+      } else {
+         ++gGpuMismatch;
+      }
+      // Never shrink the handoff: a smaller view is a shadow or effect target,
+      // and rebuilding to it is what dropped the picture to a corner of the map.
+      const bool smaller = gGpuShared != nullptr
+         && static_cast<std::uint64_t>(desc.Width) * desc.Height
+            < static_cast<std::uint64_t>(gGpuWidth) * gGpuHeight;
+      if (gGpuShared != nullptr && (smaller || gGpuMismatch < 3)) {
+         texture->Release();
+         return;
+      }
+      gGpuMismatch = 0;
+      gGpuPendingShape = 0;
+   }
+   if (!sameShape) {
       if (gGpuShared != nullptr) {
          gGpuShared->Release();
          gGpuShared = nullptr;

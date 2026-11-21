@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -20,6 +20,12 @@ const POLL: Duration = Duration::from_millis(500);
 const SETTLE: Duration = Duration::from_millis(2000);
 // refs\run-final.cmd waits three seconds before re-running the patch.
 const RETRY_SETTLE: Duration = Duration::from_millis(3000);
+// A graphics-level change rebuilds the client's device, and the new context
+// carries its own vtable: the slot written at map time is never called again, so
+// depth died until Roblox was restarted.  The slot write is idempotent (the
+// forward always comes from d3d11's own module table, never from the slot it
+// replaces), so it is repeated while the same client runs.
+const REARM: Duration = Duration::from_secs(5);
 
 // The map writes the bridge file, so a file newer than the client is proof that
 // this client already carries a stub.  A file left by an earlier process that
@@ -85,7 +91,27 @@ fn set_armed(pid: Option<u32>) {
    *ARMED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pid;
 }
 
+// Only the slot write: the stub is already mapped, and mapping again would load
+// a second one into the same client.
+fn rearm(kit_dir: &Path, pid: u32) -> Result<(), String> {
+   let logs = kit_dir.join("logs");
+   let _ = std::fs::create_dir_all(&logs);
+   let log = std::fs::OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open(logs.join(format!("depth-{pid}.log")))
+      .map_err(|error| format!("could not open the depth log: {error}"))?;
+   let stub = kit_dir.join(STUB);
+   let pid_text = pid.to_string();
+   let status = run_host(kit_dir, &["patchom", &pid_text, &stub.to_string_lossy(), "33"], &log)?;
+   if !status.success() {
+      return Err(format!("rearm patchom 33 failed ({status}) for pid {pid}"));
+   }
+   Ok(())
+}
+
 fn supervise(kit_dir: &Path) {
+   let mut last_rearm = Instant::now();
    while !STOPPING.load(Ordering::SeqCst) {
       let live = crate::processes::snapshot("overlay.exe").roblox.first().copied();
       match live {
@@ -95,6 +121,12 @@ fn supervise(kit_dir: &Path) {
                   record(kit_dir, &error);
                   release();
                   return;
+               }
+               last_rearm = Instant::now();
+            } else if last_rearm.elapsed() >= REARM {
+               last_rearm = Instant::now();
+               if let Err(error) = rearm(kit_dir, pid) {
+                  record(kit_dir, &error);
                }
             }
          }
