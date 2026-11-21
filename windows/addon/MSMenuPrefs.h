@@ -76,6 +76,10 @@ struct Prefs {
    // The average frame rates over the game, and the corner they sit in.
    bool fps_counter = false;
    ScreenCorner fps_corner = ScreenCorner::bottom_left;
+   // Records the client's render-target bind order for one session, so the
+   // scene/UI boundary can be found from the client itself. Off by default: it
+   // writes a file per session and is only ever on while someone is looking.
+   bool pass_order_log = false;
    FrameLimit frame_limit = FrameLimit::display;
    int frame_rate_limit = 60;
 };

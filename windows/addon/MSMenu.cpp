@@ -923,6 +923,24 @@ bool notice_showing(const Notice &notice)
    return !notice.text.empty() && ImGui::GetTime() < notice.until;
 }
 
+// The pass-order recording switch is a file in %TEMP%, because the writer lives
+// inside the client and the client only ever reads one flag: the stub in the
+// game process looks for this name and records while it exists.
+void sync_pass_order_flag(const Prefs &prefs)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring path = std::wstring(folder) + L"prismshade-pass-order.flag";
+
+   if (prefs.pass_order_log) {
+      HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+   } else {
+      DeleteFileW(path.c_str());
+   }
+}
+
 void draw_notice_text(const char *text, bool is_problem)
 {
    ImGui::PushStyleColor(ImGuiCol_Text, is_problem ? palette().warning : palette().text_disabled);
@@ -2969,6 +2987,13 @@ void frame_rate_card()
       shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
                        &prefs.fps_counter);
 
+      if (shell_toggle_row("##pass_order", "Record pass order",
+              "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
+              "session. Used to find where the game draws its interface; costs one file write per bind while on.",
+              &prefs.pass_order_log)) {
+         sync_pass_order_flag(prefs);
+      }
+
       static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
       int corner = static_cast<int>(prefs.fps_corner);
 
@@ -3480,6 +3505,8 @@ void initialize(const fs::path &addon_directory)
    // Every launch starts with PrismShade; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;
+   // A flag left behind by a previous session must not keep recording.
+   sync_pass_order_flag(menu.prefs);
    bool pink_default = menu.prefs.accent[0] == 238.0f / 255.0f
       && menu.prefs.accent[1] == 174.0f / 255.0f && menu.prefs.accent[2] == 201.0f / 255.0f;
    bool soft_blue_default = menu.prefs.accent[0] == 143.0f / 255.0f

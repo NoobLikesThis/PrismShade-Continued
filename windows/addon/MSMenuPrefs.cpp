@@ -170,6 +170,8 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       }
    } else if (key == "fps_counter") {
       parse_flag(value, prefs.fps_counter);
+   } else if (key == "pass_order_log") {
+      parse_flag(value, prefs.pass_order_log);
    } else if (key == "fps_corner") {
       bool known_corner = parse_int(value, integer) && integer >= 0 && integer < kScreenCornerCount;
 
@@ -295,6 +297,8 @@ std::string serialize_prefs(const Prefs &prefs)
    text += launcher_y;
    text += "\nfps_counter=";
    text += prefs.fps_counter ? "1" : "0";
+   text += "\npass_order_log=";
+   text += prefs.pass_order_log ? "1" : "0";
    text += "\nfps_corner=";
    text += std::to_string(static_cast<int>(prefs.fps_corner));
    text += "\nframe_limit=";
@@ -426,6 +430,7 @@ bool same_prefs(const Prefs &left, const Prefs &right)
    bool same_opening = left.open_mode == right.open_mode && left.launcher_x == right.launcher_x
       && left.launcher_y == right.launcher_y;
    bool same_performance = left.fps_counter == right.fps_counter && left.fps_corner == right.fps_corner
+      && left.pass_order_log == right.pass_order_log
       && left.frame_limit == right.frame_limit && left.frame_rate_limit == right.frame_rate_limit;
    bool same_shortcuts = true;
 
