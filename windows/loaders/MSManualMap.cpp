@@ -6706,6 +6706,16 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          static_cast<unsigned long long>(slotAddress));
       return false;
    }
+   // Already patched: the scan can find a table this run (or a previous one) has
+   // written, and re-applying the hook there is pointless.  It also used to write
+   // the seed again, which is what a re-arm did every five seconds - and one of
+   // those runs faulted inside the injector (0xC0000005).
+   if (original == hook) {
+      log("PATCHOM index=%llu already-patched slot=0x%llx\n",
+         static_cast<unsigned long long>(slotIndex),
+         static_cast<unsigned long long>(slotAddress));
+      return true;
+   }
    // The forward path must be the client's real entry.  The slot itself cannot
    // supply it: a second patch reads back our own body, and one run read a zero
    // the client had written.  d3d11's module table is never patched, so its entry
