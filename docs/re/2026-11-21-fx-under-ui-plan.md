@@ -70,11 +70,52 @@ drawing its ImGui into the back buffer *only* while no driver filter is active;
 when one is, the menu moves to the layered window instead. Two code paths for one
 window is the kind of split that rots.
 
-## Recommendation
+## Recommendation — revised
 
-**A.** One surface for the scene, one for the interface, and no dependence on who
-is post-processing the frame. B is cheaper and is the wrong shape; C is A with a
-second head that will drift.
+**One window.** The second window is out: the overlay stays a single
+click-through window, `Home` stays the only switch, and the interface is drawn
+last into that window's own frame.
+
+This changes what the feature can promise. With one surface there is no way to be
+"after" a filter that samples the swapchain on Present. What we can guarantee:
+
+| Path | Interface drawn | Interface affected by effects? |
+| --- | --- | --- |
+| no effects | last, by the overlay | no |
+| ReShade effects | after the chain, by ReShade's ImGui (as today) | no |
+| driver filters | last, by the overlay, before Present | **yes** |
+
+So: ReShade keeps the interface clean because ReShade itself composites ImGui
+after its chain. The driver's filters run after Present and grade the whole
+image, the interface included. That is a property of the driver, not of our
+layout, and the only fix is a separate surface — which has been ruled out.
+
+### The latency budget
+
+One frame, maximum, from game to eye, and the interface costs nothing extra
+because it rides the frame that is already being presented.
+
+- Interface is drawn into the same frame, after the scene. **0 frames added.**
+- Scene path is unchanged: capture, two post-process chains at most. Nothing
+  queued, nothing double-buffered beyond the swapchain's own two buffers.
+- The interface must not be drawn into an off-screen target and copied back —
+  that would add a frame. One extra draw call into the back buffer, after the
+  scene, before Present.
+
+### What that means for the work
+
+`MSMenu.cpp` still has to move off `reshade_overlay` and onto the overlay's own
+draw, because a window we draw is the only way to control ordering inside one
+surface. But the target is the existing swapchain — no second window, no second
+renderer, no extra present.
+
+- The scene draw ends, the interface draw begins, in the same command list.
+- `Home` toggles input exactly as it does today; while the menu is closed the
+  interface draw is skipped and the frame is scene-only.
+
+Verification gains one line: with a driver filter running and the menu open, the
+interface is expected to be graded with the frame. That is the documented
+tradeoff, not a defect.
 
 ## Work
 
