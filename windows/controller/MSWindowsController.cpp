@@ -40,7 +40,7 @@ static bool hookCapture = false;
 // console closing, a crash, a taskkill - Windows closes the handle and the
 // client goes with it.  Closing PrismShade used to leave an untethered client
 // running with a flipped context table and no owner.
-static Handle killJob;
+
 static NOTIFYICONDATAW tray{};
 static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -172,15 +172,9 @@ static bool identify(Session &session, DWORD pid)
    FILETIME created{}, exited{}, kernel{}, user{};
    if (!GetProcessTimes(session.target.get(), &created, &exited, &kernel, &user)) { session.failure = GetLastError(); return false; }
    std::memcpy(&session.creation, &created, sizeof(session.creation));
-   // A client that is already inside a job Windows will not nest keeps running
-   // and is reported once, rather than silently pretending the adoption worked.
-   if (killJob) {
-      if (AssignProcessToJobObject(killJob.get(), session.target.get()))
-         std::printf("TARGET kill-on-exit pid=%lu\n", pid);
-      else
-         std::fprintf(stderr, "STATUS Failed: kill-on-exit adoption target=%lu code=%lu\n",
-            pid, GetLastError());
-   }
+   // The client is never adopted into a kill-on-close job: the game is the user's,
+   // and closing PrismShade must leave it running.  Stop is still the way to end
+   // a session, and it asks the client to close rather than killing it.
    return true;
 }
 
@@ -459,16 +453,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
    ControlStage selection = ControlStage::Waiting;
    // Created before the first client is adopted, and never closed on purpose:
    // its closure is the signal that takes the client down with this process.
-   if (!killJob) {
-      killJob.reset(CreateJobObjectW(nullptr, nullptr));
-      JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-      if (!killJob || !SetInformationJobObject(killJob.get(),
-             JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
-         std::fprintf(stderr, "STATUS Failed: kill-on-exit job code=%lu\n", GetLastError());
-         killJob.reset();
-      } else std::puts("STATUS kill-on-exit armed: closing PrismShade ends the client");
-   }
+   // No kill-on-exit job: closing PrismShade leaves the client running.
    const bool windowCapture = fixture == 0 && !hookCapture;
    std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
       : windowCapture ? "MODE Window capture: the Roblox window is captured from outside; nothing is loaded into Roblox."

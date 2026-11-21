@@ -851,6 +851,18 @@ bool resolves_to_r32(DXGI_FORMAT format)
    }
 }
 
+// ResolveSubresource takes the concrete format, not the typeless one, so a
+// typeless depth is resolved as R32_FLOAT while its surface stays typeless.
+DXGI_FORMAT resolve_format(DXGI_FORMAT format)
+{
+   switch (format) {
+   case DXGI_FORMAT_R32_TYPELESS:
+      return DXGI_FORMAT_R32_FLOAT;
+   default:
+      return format;
+   }
+}
+
 bool is_32bit_depth(DXGI_FORMAT format)
 {
    switch (format) {
@@ -2658,6 +2670,9 @@ static std::uint64_t gProbeFrames = 0;
 // NT handle, so no per-frame readback ever touches the CPU.  The 2 Hz staging
 // thumbnail stays as the pixel proof; this is the per-frame path.
 static ID3D11Texture2D *gGpuShared = nullptr;
+// Single-sample destination for the multisampled (graphics 9 and 10) case.
+static ID3D11Texture2D *gGpuResolved = nullptr;
+static bool gGpuMultisampled = false;
 static HANDLE gGpuToken = nullptr;
 static UINT gGpuWidth = 0;
 static UINT gGpuHeight = 0;
@@ -2692,27 +2707,27 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    if (!haveTexture) return;
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
-   // A multisampled view cannot be shared or copied straight into a shared
-   // surface, and a packed depth/stencil has no 32-bit resolve target.  The
-   // multisampled case is the common one in a place (the client raises MSAA with
-   // its quality level), and skipping it left the overlay with no surface at all:
-   // resolve into a single-sample R32_FLOAT first, which is the format the
-   // overlay samples, then share that.
-   // Multisampled depth cannot be shared or copied straight across, and this is
-   // the path that was measured working: a single-sample view is copied as-is.
-   // Resolving the multisampled case inside the client's own render pass blanked
-   // the picture, so that attempt is out; the note records the format and sample
-   // count so the next attempt is aimed at a real number.
-   if (desc.SampleDesc.Count > 1) {
+   // Graphics 9 and 10 raise the client's MSAA, and a multisampled depth can
+   // neither be shared nor copied into a single-sample shared surface.  It is
+   // resolved into a single-sample surface of the same format first, and that is
+   // copied; a single-sample view (graphics 1-8) keeps the straight copy it has
+   // always used.  A packed depth/stencil has no 32-bit resolve target at all, so
+   // it is still refused.
+   const bool multisampled = desc.SampleDesc.Count > 1;
+   if (multisampled && !resolves_to_r32(desc.Format)) {
       texture->Release();
       return;
    }
    if (gGpuShared == nullptr || gGpuWidth != desc.Width || gGpuHeight != desc.Height
-       || gGpuFormat != desc.Format) {
+       || gGpuFormat != desc.Format || gGpuMultisampled != multisampled) {
       if (gGpuShared != nullptr) {
          gGpuShared->Release();
          gGpuShared = nullptr;
          gGpuToken = nullptr;
+      }
+      if (gGpuResolved != nullptr) {
+         gGpuResolved->Release();
+         gGpuResolved = nullptr;
       }
       D3D11_TEXTURE2D_DESC shared = desc;
       shared.Usage = D3D11_USAGE_DEFAULT;
@@ -2735,19 +2750,38 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
                dxgi->Release();
             }
          }
+         if (multisampled) {
+            D3D11_TEXTURE2D_DESC resolved = shared;
+            resolved.MiscFlags = 0;
+            device->CreateTexture2D(&resolved, nullptr, &gGpuResolved);
+         }
          device->Release();
       }
       gGpuWidth = desc.Width;
       gGpuHeight = desc.Height;
       gGpuFormat = desc.Format;
+      gGpuMultisampled = multisampled;
    }
    if (gGpuShared == nullptr) {
       texture->Release();
       return;
    }
-   // Same format on both sides, so this is a straight GPU blit: no resolve, no
-   // map, no stall on the render thread.
-   context->CopyResource(gGpuShared, texture);
+   if (multisampled) {
+      if (gGpuResolved == nullptr) {
+         texture->Release();
+         return;
+      }
+      // Both sides carry the source format, so this resolve is legal: it
+      // collapses the multisampled depth into the single-sample surface the
+      // shared copy needs.
+      context->ResolveSubresource(gGpuResolved, 0, texture, 0,
+         resolve_format(desc.Format));
+      context->CopyResource(gGpuShared, gGpuResolved);
+   } else {
+      // Same format on both sides, so this is a straight GPU blit: no resolve, no
+      // map, no stall on the render thread.  This is the graphics 1-8 path.
+      context->CopyResource(gGpuShared, texture);
+   }
    texture->Release();
 }
 
