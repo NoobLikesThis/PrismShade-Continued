@@ -68,21 +68,6 @@ The macOS build answers this question with a descriptor it waits for —
 `fmt=80 UI/FX composite boundary`. The Windows equivalent will be a render-target
 format, a target change or a draw order fact, and the capture has to show it.
 
-## The observation run
-
-No new code in the client. From the existing kit:
-
-1. Boot a place with the current depth route armed, so the frame is real and the
-   client is in the state we would be grading.
-2. Capture the frame's draw sequence with the external mapper — render target
-   changes, formats, sizes, and the draw count between presents.
-3. Capture a second frame with the interface hidden (no menu, no chat, HUD off if
-   the place allows) and diff the two sequences. The UI draws are exactly the
-   difference.
-
-That diff is the deliverable: either it names a boundary or it shows there is
-none.
-
 ## If a seam exists
 
 Then, and only then:
