@@ -507,6 +507,7 @@ static int watch_command(int count, wchar_t **arguments)
    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(seconds) * 1000ULL;
    DWORD lastStage = 0xFFFFFFFF;
    std::uint64_t lastSequence = 0;
+   std::uint64_t lastMsaaStage = 0;
    std::uint64_t lastOmCount = 0;
    unsigned published = 0;
    while (GetTickCount64() < deadline) {
@@ -570,6 +571,22 @@ static int watch_command(int count, wchar_t **arguments)
                bridge_field32(record.width, key, BridgeLaneSharedWidth),
                bridge_field32(record.height, key, BridgeLaneSharedHeight),
                bridge_field32(record.format, key, BridgeLaneSharedFormat));
+            std::fflush(stdout);
+         }
+         std::uint64_t msaa[5]{};
+         SIZE_T msaaGot = 0;
+         if (bridgeBytes > psbridge::kMsaaNote + sizeof(msaa)
+             && ReadProcessMemory(process.get(),
+                reinterpret_cast<LPCVOID>(bridge + psbridge::kMsaaNote),
+                msaa, sizeof(msaa), &msaaGot) && msaaGot == sizeof(msaa)
+             && msaa[0] == 0x4d534141ULL && msaa[4] != lastMsaaStage) {
+            lastMsaaStage = msaa[4];
+            std::printf("WATCH msaa format=%llu samples=%llu size=%llux%llu stage=%llu\n",
+               static_cast<unsigned long long>(msaa[1]),
+               static_cast<unsigned long long>(msaa[2]),
+               static_cast<unsigned long long>(msaa[3] >> 32),
+               static_cast<unsigned long long>(msaa[3] & 0xFFFFFFFFULL),
+               static_cast<unsigned long long>(msaa[4]));
             std::fflush(stdout);
          }
       }

@@ -67,6 +67,9 @@ inline constexpr std::uintptr_t kDsvTableCount = 0x1680;  // u64: entries in use
 // every 16 ms, so the host can measure the capture rate rather than assume it.
 // Header: width, height, format, tick, frames, box width, box height.  Values at
 // 0x1700 as float32 (1536 bytes, page is 0x2000).
+// Why a multisampled (graphics 9 and 10) depth was or was not published:
+// marker, format, samples, width<<32|height, stage.
+inline constexpr std::uintptr_t kMsaaNote = 0x1D80;         // 5 x u64
 inline constexpr std::uintptr_t kDepthProbeHeader = 0x1688; // 7 x u64
 inline constexpr std::uintptr_t kDepthProbe = 0x1700;       // 24 x 16 float32
 inline constexpr std::uintptr_t kDepthProbeWidth = 24;

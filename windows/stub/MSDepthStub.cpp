@@ -22,7 +22,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <string>
 
 #include <tlhelp32.h>
 #include "hde64.h"
@@ -2693,6 +2695,28 @@ static void publish_gpu_handoff(std::uintptr_t page)
    handle[3] = ++gGpuFrames;
 }
 
+// Diagnostic: what the copy path actually sees.  A multisampled depth is the
+// graphics 9 and 10 case, and it used to be dropped without a word, so there was
+// no number to aim a fix at.  Capped, so a per-frame call cannot flood the file.
+// Bridge only: the stub has no file imports, and calling one that the manual
+// mapper did not resolve is a jump to nothing (that is the 20:08 client crash).
+// stage 1 = packed format refused, 2 = no resolve target, 3 = resolve failed,
+// 4 = resolved and copied.
+static void note_msaa(DXGI_FORMAT format, UINT samples, UINT width, UINT height,
+   std::uint64_t stage)
+{
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   if (size < ::psbridge::kMsaaNote + 5 * sizeof(std::uint64_t)) return;
+   auto *note = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kMsaaNote);
+   note[1] = static_cast<std::uint64_t>(format);
+   note[2] = static_cast<std::uint64_t>(samples);
+   note[3] = (static_cast<std::uint64_t>(width) << 32) | height;
+   note[4] = stage;
+   note[0] = 0x4d534141ULL;   // "MSAA": written last, so a torn read is visible
+}
+
 static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)
 {
    if (context == nullptr || depth == nullptr) return;
@@ -2715,6 +2739,7 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    // it is still refused.
    const bool multisampled = desc.SampleDesc.Count > 1;
    if (multisampled && !resolves_to_r32(desc.Format)) {
+      note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 1);
       texture->Release();
       return;
    }
@@ -2768,14 +2793,17 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    }
    if (multisampled) {
       if (gGpuResolved == nullptr) {
+         note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 2);
          texture->Release();
          return;
       }
       // Both sides carry the source format, so this resolve is legal: it
       // collapses the multisampled depth into the single-sample surface the
       // shared copy needs.
-      context->ResolveSubresource(gGpuResolved, 0, texture, 0,
-         resolve_format(desc.Format));
+      // ResolveSubresource returns void, so the result is proved by the overlay
+      // validating the surface, not by a status here.
+      context->ResolveSubresource(gGpuResolved, 0, texture, 0, resolve_format(desc.Format));
+      note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
       context->CopyResource(gGpuShared, gGpuResolved);
    } else {
       // Same format on both sides, so this is a straight GPU blit: no resolve, no
