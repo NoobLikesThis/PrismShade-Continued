@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use serde::Serialize;
-use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, UpdateKind};
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -24,7 +24,15 @@ pub fn is_roblox_client(name: &str, beside_library: impl FnOnce() -> bool) -> bo
 pub fn snapshot(overlay_name: &str) -> Running {
    let mut system = System::new_with_specifics(RefreshKind::nothing());
 
-   system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::everything());
+   // Name and executable path only.  `everything()` also gathers the command
+   // line, environment, working directory and disk usage for every process on
+   // the machine, which took seconds on a busy one and froze the window while
+   // Start waited for it.
+   system.refresh_processes_specifics(
+      ProcessesToUpdate::All,
+      true,
+      ProcessRefreshKind::nothing().with_exe(UpdateKind::OnlyIfNotSet),
+   );
 
    let mut running = Running { injector: false, overlay: false, roblox: Vec::new() };
 

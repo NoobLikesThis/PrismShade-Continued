@@ -130,6 +130,8 @@ P ps(V input) {
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
    depth.DepthFunc = D3D11_COMPARISON_ALWAYS;
    if (!succeeded(device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()))) return false;
+   depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+   if (!succeeded(device_->CreateDepthStencilState(&depth, depthKeepState_.GetAddressOf()))) return false;
    gLive = this;
    return resize(width_, height_);
 }
@@ -152,9 +154,12 @@ bool OverlayRender::resize(UINT width, UINT height)
    descriptor.Width = width;
    descriptor.Height = height;
    descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
-   // Typeless storage, because the same surface is bound two ways: a depth view
-   // for the depth write and a float view ReShade samples as the DEPTH texture.
-   descriptor.Format = DXGI_FORMAT_R32_TYPELESS;
+   // A real depth format, not typeless: the NVIDIA driver's post-processing
+   // looks for a depth surface by the resource's own format when it decides
+   // whether an application has scene depth at all. R32_TYPELESS reads as a
+   // colour surface to that check, so its depth filters found nothing. D32_FLOAT
+   // is the depth format; the R32_FLOAT view ReShade samples is still legal.
+   descriptor.Format = DXGI_FORMAT_D32_FLOAT;
    descriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()))) return false;
    D3D11_DEPTH_STENCIL_VIEW_DESC depthView{};
@@ -342,7 +347,30 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    if (header.reason != DepthReason::SharedDepth) return false;
    const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(header.drawVertices));
    if (token == nullptr || header.width == 0 || header.height == 0) return false;
-   if (sharedDepthHandle_ != header.drawVertices || !sharedDepth_) {
+
+   if (sharedDepthHandle_ == header.drawVertices && sharedDepth_) {
+      pendingDepthHandle_ = 0;
+      pendingDepthSightings_ = 0;
+      return true;
+   }
+
+   // A shape change is only accepted after three frames that agree on it. The
+   // client alternates between two views on some graphics levels, and swapping
+   // on the first sighting rebuilt the surface every frame: new open, new view,
+   // new key, so the depth alternated with it. The first adoption is immediate -
+   // there is nothing to flicker between yet.
+   const bool first = sharedDepth_ == nullptr;
+   if (!first) {
+      if (pendingDepthHandle_ == header.drawVertices) {
+         ++pendingDepthSightings_;
+      } else {
+         pendingDepthHandle_ = header.drawVertices;
+         pendingDepthSightings_ = 1;
+      }
+      if (pendingDepthSightings_ < 3) return true;
+   }
+
+   {
       sharedDepthOwnership_.Reset();
       sharedDepthSrv_.Reset();
       sharedDepth_.Reset();
@@ -375,6 +403,8 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       sharedDepth_ = opened;
       sharedDepthSrv_ = view;
       sharedDepthHandle_ = header.drawVertices;
+      pendingDepthHandle_ = 0;
+      pendingDepthSightings_ = 0;
    }
    return true;
 }
@@ -410,30 +440,72 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    if (!colorView_ || !output_) return false;
    const float clear[] = {0, 0, 0, 0};
    context_->ClearRenderTargetView(output_.Get(), clear);
-   context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+   // The attachment is only wiped when there is no real surface to write into
+   // it. With one, a frame that does not carry a fresh take keeps the previous
+   // depth instead of being cleared to 1.0 and then rewritten a frame later -
+   // that clear-and-refill was another way the image could flip.
+   const bool haveShared = sharedDepthSrv_ != nullptr;
+   if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
    // frame's own setup below overwrites whatever it left behind.
-   // Bounded wait on the producer's key.  Two milliseconds, then this frame
-   // falls back to the uploaded depth: a dead overlay must never stall the
-   // consumer, and a dead consumer must never stall the game.
+   // The picker is the same one ReShade's effects use: the client's shared
+   // surface when one has ever been published, the uploaded take otherwise.
+   //
+   // It used to re-decide per frame, and a frame that missed the producer's key
+   // inside the two millisecond wait fell back to the uploaded stand-in.  With
+   // the key alternating under a multisampled client that is a depth image
+   // swapping between the real surface and a 640x360 reconstruction every other
+   // frame, which is the flicker.  Once a shared surface exists it is the only
+   // source; a missed key costs one frame of the same surface, never a different
+   // depth.
    bool sharedHeld = false;
-   if (depthReady && sharedDepthOwnership_) {
+   if (haveShared && sharedDepthOwnership_) {
+      // Bounded, and its result no longer selects a different surface: a dead
+      // producer must not stall the consumer, and a live one must not be
+      // replaced by a stand-in mid-session.
       sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 2));
    }
-   const bool sampleShared = depthReady && sharedDepthSrv_ && (!sharedDepthOwnership_ || sharedHeld);
-   if (depthReady) {
-      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(),
-         sampleShared ? sharedDepthSrv_.Get() : depthView_.Get());
+   ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
+   // Copy the client's own surface straight into this frame's depth attachment
+   // while the producer's key is held, then let go of the key before the draw.
+   // Holding it across the whole 32-band draw is what made the depth trail: the
+   // producer could not publish while this consumer was drawing.
+   bool depthCopied = false;
+   if (haveShared && sharedDepth_ && sharedHeld) {
+      D3D11_TEXTURE2D_DESC source{};
+      D3D11_TEXTURE2D_DESC target{};
+      sharedDepth_->GetDesc(&source);
+      outputDepth_->GetDesc(&target);
+      const bool same = source.Width == target.Width && source.Height == target.Height
+         && (source.Format == target.Format
+            || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
+            || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
+      if (same) {
+         context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+         depthCopied = true;
+      }
+   }
+   if (sharedHeld) {
+      sharedDepthOwnership_->ReleaseSync(0);
+      sharedHeld = false;
+   }
+   if (haveShared || depthReady) {
+      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
    }
    ID3D11RenderTargetView *output = output_.Get();
-   context_->OMSetRenderTargets(1, &output, depthReady ? outputDepthView_.Get() : nullptr);
-   context_->OMSetDepthStencilState(depthState_.Get(), 0);
+   // The depth attachment stays bound even when no take has arrived: the driver's
+   // post-processing looks for a depth surface on the pipeline when the frame is
+   // presented, and an unbound one reads as "this application has no depth".
+   context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
+   // A copied depth is already exact; the shader's SV_Depth write would replace
+   // it with a sampled copy of the same surface, so writes are masked off.
+   context_->OMSetDepthStencilState(depthCopied ? depthKeepState_.Get() : depthState_.Get(), 0);
    context_->IASetInputLayout(nullptr);
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
    context_->PSSetShader(pixel_.Get(), nullptr, 0);
-   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), depthReady ? depthView_.Get() : nullptr};
+   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), haveShared ? depthInput : (depthReady ? depthInput : nullptr)};
    context_->PSSetShaderResources(0, 2, resources);
    ID3D11SamplerState *sampler = sampler_.Get();
    context_->PSSetSamplers(0, 1, &sampler);
@@ -451,17 +523,28 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    // to that heuristic and gets copied before it ever writes, which is why depth
    // never reached the effects.  Issue the frame as horizontal bands instead:
    // many depth-using draws, none of them fullscreen.
-   constexpr UINT kDepthBands = 32;
-   for (UINT band = 0; band < kDepthBands; ++band) {
-      const UINT top = static_cast<UINT>((static_cast<UINT64>(band) * height_) / kDepthBands);
-      const UINT bottom = static_cast<UINT>((static_cast<UINT64>(band + 1) * height_) / kDepthBands);
-      if (bottom <= top) continue;
-      const D3D11_VIEWPORT slice{0.0f, static_cast<FLOAT>(top), static_cast<FLOAT>(width_),
-         static_cast<FLOAT>(bottom - top), 0.0f, 1.0f};
-      context_->RSSetViewports(1, &slice);
+   //
+   // Once the client's own surface has been copied into the attachment there is
+   // nothing to reconstruct, so the bands have no job: one fullscreen draw fills
+   // the colour and the depth is already exact.  Thirty-two fullscreen draws also
+   // write depth at thirty-two times the pixel count, which is what made the
+   // frame expensive the moment a depth attachment was present.
+   if (depthCopied) {
+      const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+      context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
+   } else {
+      constexpr UINT kDepthBands = 32;
+      for (UINT band = 0; band < kDepthBands; ++band) {
+         const UINT top = static_cast<UINT>((static_cast<UINT64>(band) * height_) / kDepthBands);
+         const UINT bottom = static_cast<UINT>((static_cast<UINT64>(band + 1) * height_) / kDepthBands);
+         if (bottom <= top) continue;
+         const D3D11_VIEWPORT slice{0.0f, static_cast<FLOAT>(top), static_cast<FLOAT>(width_),
+            static_cast<FLOAT>(bottom - top), 0.0f, 1.0f};
+         context_->RSSetViewports(1, &slice);
+         context_->Draw(3, 0);
+      }
    }
-   if (sharedHeld) sharedDepthOwnership_->ReleaseSync(0);
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    return SUCCEEDED(lastResult_);
 }

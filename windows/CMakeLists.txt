@@ -21,7 +21,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 
 include(CTest)
 
-set(PRISMSHADE_WINDOWS_OVERLAY_NAME "overlay.exe" CACHE STRING "Windows overlay executable filename")
+set(PRISMSHADE_WINDOWS_OVERLAY_NAME "eurotrucks2.exe" CACHE STRING "Windows overlay executable filename")
 option(PRISMSHADE_RUNTIME_DIAG "Write the raw runtime step log to C:\\Users\\Public\\ps_rt.log. Leave off for hardened builds." OFF)
 # Release hardening (tools/harden/build.ps1 sets this): whole-program
 # optimisation across every shipped target, no PDB, no incremental state.  /GL
@@ -135,7 +135,7 @@ if(WIN32)
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)
    add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
-      overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp)
+      overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -206,6 +206,15 @@ if(WIN32)
    # The file name is also the string the loader writes into the target and the
    # one an analyst reads out of the injector, so it carries no product name.
    set_target_properties(PrismShadeDepthStub PROPERTIES PREFIX "" OUTPUT_NAME "graphics_cache")
+   # The depth supervisor maps this image as PrismShadeDepthStub.dll.  A second
+   # copy under that name is emitted here so every kit step can copy it by name;
+   # a kit that kept an older PrismShadeDepthStub.dll is the failure that reads
+   # as "depth refuses to work" - the old image publishes no bridge at all.
+   add_custom_command(TARGET PrismShadeDepthStub POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+         "$<TARGET_FILE:PrismShadeDepthStub>"
+         "$<TARGET_FILE_DIR:PrismShadeDepthStub>/PrismShadeDepthStub.dll"
+      COMMENT "Emitting the stub under the name the depth supervisor maps")
    if(MSVC)
       # No embedded manifest in the mapped image.  The linker's default
       # asInvoker manifest is a .rsrc section that lands in the client's memory

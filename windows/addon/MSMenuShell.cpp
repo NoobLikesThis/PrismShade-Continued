@@ -1256,9 +1256,20 @@ void shell_fps_badge(ImDrawList *draw, ImVec2 origin, const std::string &game, c
    ImVec2 size = shell_fps_badge_size();
    ImVec2 end = ImVec2(origin.x + size.x, origin.y + size.y);
    ShellSurface surface = shell_current_surface();
+   float rounding = font * 0.4f;
 
-   draw->AddRectFilled(origin, end, ImGui::GetColorU32(ImVec4(0.97f, 0.97f, 0.98f, 0.9f)));
-   draw->AddRect(origin, end, ImGui::GetColorU32(black(0.2f)));
+   // The badge is the only thing drawn over the game rather than inside the
+   // menu, so it inverts the theme: the theme's text colour becomes the card,
+   // the theme's content colour becomes the text on it. It used to be a fixed
+   // near-white card, which left light text on a light card in every theme whose
+   // text is near-white - the whole badge was unreadable.
+   const ImVec4 card = ImVec4(surface.text.x, surface.text.y, surface.text.z, 0.92f);
+   const ImVec4 on_card = surface.content;
+   const ImVec4 label = ImVec4(surface.content.x, surface.content.y, surface.content.z, 0.72f);
+
+   draw->AddRectFilled(origin, end, ImGui::GetColorU32(card), rounding);
+   draw->AddRect(origin, end, ImGui::GetColorU32(ImVec4(surface.text.x, surface.text.y, surface.text.z, 0.35f)),
+      rounding);
 
    const char *labels[2] = {"Roblox", "Overlay"};
    const std::string *values[2] = {&game, &overlay};
@@ -1268,8 +1279,8 @@ void shell_fps_badge(ImDrawList *draw, ImVec2 origin, const std::string &game, c
       std::string text = *values[row] + " FPS";
       float text_width = ImGui::CalcTextSize(text.c_str()).x;
 
-      draw->AddText(ImVec2(origin.x + padding, y), ImGui::GetColorU32(surface.text_secondary), labels[row]);
-      draw->AddText(ImVec2(end.x - padding - text_width, y), ImGui::GetColorU32(surface.text), text.c_str());
+      draw->AddText(ImVec2(origin.x + padding, y), ImGui::GetColorU32(label), labels[row]);
+      draw->AddText(ImVec2(end.x - padding - text_width, y), ImGui::GetColorU32(on_card), text.c_str());
    }
 }
 

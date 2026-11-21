@@ -157,13 +157,24 @@ async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
 }
 
 #[tauri::command]
-fn start_session(app: AppHandle) -> Result<(), String> {
+async fn start_session(app: AppHandle) -> Result<(), String> {
    let dir = kit_dir(&app)?;
    let status = kit::inspect(Some(&dir));
 
    if !status.injector || !status.overlay {
       return Err("The kit is incomplete. Extract the whole kit into one folder.".to_string());
    }
+
+   // The scanner walks every process on the machine, so it runs off the command
+   // thread; the window keeps drawing while the session comes up.
+   let overlay_name = status.overlay_name.clone().unwrap_or_else(|| "overlay.exe".to_string());
+   let scanning = dir.clone();
+   let running = tauri::async_runtime::spawn_blocking(move || {
+      let _ = scanning;
+      processes::snapshot(&overlay_name)
+   })
+   .await
+   .map_err(|error| error.to_string())?;
 
    // The overlay reads depth from the host on the window-capture path, so the
    // supervisor starts before the early return below.  It used to start after
@@ -172,7 +183,6 @@ fn start_session(app: AppHandle) -> Result<(), String> {
    // entirely and every session came up with no depth host at all.
    depth::start(dir.clone());
 
-   let running = processes::snapshot(status.overlay_name.as_deref().unwrap_or("overlay.exe"));
    if running.injector {
       open_overlay_soon(dir);
       return Ok(());

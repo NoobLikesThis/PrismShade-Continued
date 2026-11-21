@@ -11,6 +11,7 @@
 #define NOMINMAX
 #endif
 #include <d3d11.h>
+#include <tlhelp32.h>
 
 // What ReShade shows for the add-on on its Add-ons page.
 extern "C" {
@@ -21,6 +22,15 @@ __declspec(dllexport) const char *WEBSITE = "https://github.com/prism-shader/Win
 }
 
 namespace {
+
+// The overlay's depth handoff. The add-on and the overlay are the same process,
+// so this name is what the host module is found by, whatever the file is called.
+constexpr char kOverlayDepthExport[] = "PrismShadeOverlayDepthView";
+
+bool carries_depth_export(HMODULE module)
+{
+   return module != nullptr && GetProcAddress(module, kOverlayDepthExport) != nullptr;
+}
 
 // ReShade only says "initialization was not successful", so each step records
 // itself before it runs; the trace is deleted once the cause is known.
@@ -184,9 +194,29 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
 
    using DepthView = void *(__cdecl *)();
    static const DepthView depth_view = []() -> DepthView {
-      HMODULE overlay = GetModuleHandleW(L"overlay.exe");
-      if (overlay == nullptr) return nullptr;
-      return reinterpret_cast<DepthView>(GetProcAddress(overlay, "PrismShadeOverlayDepthView"));
+      // The overlay hosts this add-on, and its file name is a build option:
+      // eurotrucks2.exe is what the NVIDIA app resolves a profile for, while an
+      // older kit shipped overlay.exe. Resolve the host by the export it
+      // carries - its main module first, then every loaded module - so neither
+      // name is load-bearing and a rename cannot silently drop the handoff.
+      HMODULE host = GetModuleHandleW(nullptr);
+      if (!carries_depth_export(host)) {
+         host = nullptr;
+         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+         if (snapshot != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry)) {
+               if (carries_depth_export(entry.hModule)) {
+                  host = entry.hModule;
+                  break;
+               }
+            }
+            CloseHandle(snapshot);
+         }
+      }
+      if (host == nullptr) return nullptr;
+      return reinterpret_cast<DepthView>(GetProcAddress(host, kOverlayDepthExport));
    }();
    void *view = depth_view == nullptr ? nullptr : depth_view();
    if (view == nullptr) {
@@ -209,6 +239,24 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
 {
    return prismshade::menu::on_set_effects_state(runtime, enabled);
+}
+
+// NVIDIA's filter module and ReShade are two full-screen effect chains hooked to
+// the same swapchain. Running both costs both, which on a composited overlay
+// reads as a collapse in frame rate. NvCamera64 is injected into the process when
+// the driver has Ansel armed for it, so its presence is the signal: ReShade
+// effects start off once, and the menu's Effects switch is the override.
+void on_init_effects_state(reshade::api::effect_runtime *runtime)
+{
+   static bool decided = false;
+   if (decided || runtime == nullptr) return;
+   if (GetModuleHandleW(L"NvCamera64.dll") == nullptr) return;
+   decided = true;
+   if (!runtime->get_effects_state()) return;
+   runtime->set_effects_state(false);
+   reshade::log::message(reshade::log::level::info,
+      "PrismShade: NVIDIA's filter module is in this process, so ReShade effects start off; "
+      "the Effects switch in the menu turns them back on.");
 }
 
 std::filesystem::path module_directory(HMODULE module)
@@ -285,6 +333,7 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
    apply_reshade_defaults();
    trace("defaults applied");
    reshade::register_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
+   reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effects_state);
    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::register_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
@@ -304,6 +353,7 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
    reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
+   reshade::unregister_event<reshade::addon_event::init_effect_runtime>(on_init_effects_state);
    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
    prismshade::menu::shutdown();
    reshade::unregister_addon(addon_module, reshade_module);

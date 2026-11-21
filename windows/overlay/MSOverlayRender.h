@@ -67,6 +67,9 @@ private:
    Pointer<ID3D11SamplerState> sampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
    Pointer<ID3D11DepthStencilState> depthState_;
+   // Depth already written by copying the client's surface in, so the shader's
+   // own SV_Depth write must not overwrite it.
+   Pointer<ID3D11DepthStencilState> depthKeepState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
@@ -79,6 +82,12 @@ private:
    // frame falls back to the uploaded depth instead of blocking.
    Pointer<IDXGIKeyedMutex> sharedDepthOwnership_;
    std::uint64_t sharedDepthHandle_ = 0;
+   // A client that alternates between two views would otherwise rebuild this
+   // surface on every frame - new open, new view, new key - which reads as
+   // flicker. The documented rule is three consecutive sightings before a shape
+   // change is accepted; the first adoption is immediate.
+   std::uint64_t pendingDepthHandle_ = 0;
+   unsigned pendingDepthSightings_ = 0;
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;

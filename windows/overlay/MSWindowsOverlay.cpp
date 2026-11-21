@@ -894,12 +894,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   static_cast<unsigned long long>(depth.frame));
          }
          if (log) {
-            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u\n",
+            // `age` is how long ago the depth take was stamped when this pass
+            // drew it. A steady small age means the producer is keeping up and a
+            // lag is coming from the capture side; a large or growing age means
+            // the producer itself is behind.
+            const ULONGLONG nowTick = GetTickCount64();
+            const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
+               ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
+            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n",
                static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
                static_cast<unsigned long long>(depth.frame),
                depth.width, depth.height, depthReady ? 1U : 0U,
                depthReady && renderer->depth_validated() ? 1U : 0U,
-               renderer->shared_depth_live() ? 1U : 0U);
+               renderer->shared_depth_live() ? 1U : 0U, depthAge);
             std::fflush(log);
          }
          if (check && colorControl && depthControl && depthRenderControl

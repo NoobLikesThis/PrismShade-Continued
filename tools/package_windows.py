@@ -32,6 +32,13 @@ def package_windows(root, build):
    names = ("injector.exe", overlay, "PrismShadeRuntime.dll",
       "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
       "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon")
+   # The stub the depth supervisor maps, and the producer the mapper delivers.
+   # Both are built under other names (graphics_cache.dll) or beside the
+   # artifacts folder, so a name-driven copy missed them and a kit shipped
+   # without a working stub reads as "depth refuses to work".
+   for extra in ("PrismShadeDepthStub.dll", "PrismShadeProducer.dll"):
+      if (build / extra).is_file():
+         names = names + (extra,)
    for name in names:
       check_x64_image(build / name)
    output = root / "out" / ("windows-nvidia-test" if nvidia else "windows-reshade-test")
