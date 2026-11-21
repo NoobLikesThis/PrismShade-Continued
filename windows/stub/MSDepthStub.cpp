@@ -2734,6 +2734,7 @@ static ID3D11VertexShader *gMsaaVs = nullptr;
 static ID3D11PixelShader *gMsaaPs = nullptr;
 static ID3D11RasterizerState *gMsaaRaster = nullptr;
 static ID3D11Device *gMsaaDevice = nullptr;
+static ID3D11DeviceContext *gMsaaDeferred = nullptr;
 
 static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *source,
    ID3D11Texture2D *target, UINT width, UINT height)
@@ -2745,6 +2746,7 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
       if (gMsaaVs != nullptr) { gMsaaVs->Release(); gMsaaVs = nullptr; }
       if (gMsaaPs != nullptr) { gMsaaPs->Release(); gMsaaPs = nullptr; }
       if (gMsaaRaster != nullptr) { gMsaaRaster->Release(); gMsaaRaster = nullptr; }
+      if (gMsaaDeferred != nullptr) { gMsaaDeferred->Release(); gMsaaDeferred = nullptr; }
       if (gMsaaDevice != nullptr) gMsaaDevice->Release();
       gMsaaDevice = device;
       device->CreateVertexShader(g_msaaVsBytes, sizeof(g_msaaVsBytes), nullptr, &gMsaaVs);
@@ -2754,10 +2756,13 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
       raster.CullMode = D3D11_CULL_NONE;
       raster.DepthClipEnable = TRUE;
       device->CreateRasterizerState(&raster, &gMsaaRaster);
+      // Its own context: the client's immediate context is only asked to run the
+      // finished list, which is the D3D11 shape of a separate Metal encoder.
+      device->CreateDeferredContext(0, &gMsaaDeferred);
    } else {
       device->Release();
    }
-   if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDevice == nullptr) return false;
+   if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDeferred == nullptr) return false;
 
    D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
    sourceView.Format = DXGI_FORMAT_R32_FLOAT;
@@ -2778,71 +2783,32 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
       return false;
    }
 
-   ID3D11RenderTargetView *savedTargets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
-   ID3D11DepthStencilView *savedDepth = nullptr;
-   context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedTargets, &savedDepth);
-   UINT viewportCount = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-   D3D11_VIEWPORT savedViewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-   context->RSGetViewports(&viewportCount, savedViewports);
-   ID3D11VertexShader *savedVs = nullptr;
-   ID3D11PixelShader *savedPs = nullptr;
-   context->VSGetShader(&savedVs, nullptr, nullptr);
-   context->PSGetShader(&savedPs, nullptr, nullptr);
-   ID3D11InputLayout *savedLayout = nullptr;
-   context->IAGetInputLayout(&savedLayout);
-   D3D11_PRIMITIVE_TOPOLOGY savedTopology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-   context->IAGetPrimitiveTopology(&savedTopology);
-   ID3D11RasterizerState *savedRaster = nullptr;
-   context->RSGetState(&savedRaster);
-   ID3D11ShaderResourceView *savedInput = nullptr;
-   context->PSGetShaderResources(0, 1, &savedInput);
-   ID3D11BlendState *savedBlend = nullptr;
-   FLOAT savedBlendFactor[4]{};
-   UINT savedMask = 0;
-   context->OMGetBlendState(&savedBlend, savedBlendFactor, &savedMask);
-   ID3D11DepthStencilState *savedState = nullptr;
-   UINT savedStencil = 0;
-   context->OMGetDepthStencilState(&savedState, &savedStencil);
-
    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(width),
       static_cast<FLOAT>(height), 0.0f, 1.0f};
-   context->OMSetRenderTargets(1, &output, nullptr);
-   context->RSSetViewports(1, &viewport);
-   context->RSSetState(gMsaaRaster);
-   context->IASetInputLayout(nullptr);
-   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   context->VSSetShader(gMsaaVs, nullptr, 0);
-   context->PSSetShader(gMsaaPs, nullptr, 0);
-   context->PSSetShaderResources(0, 1, &input);
-   context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-   context->OMSetDepthStencilState(nullptr, 0);
-   context->Draw(3, 0);
+   gMsaaDeferred->OMSetRenderTargets(1, &output, nullptr);
+   gMsaaDeferred->RSSetViewports(1, &viewport);
+   gMsaaDeferred->RSSetState(gMsaaRaster);
+   gMsaaDeferred->IASetInputLayout(nullptr);
+   gMsaaDeferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   gMsaaDeferred->VSSetShader(gMsaaVs, nullptr, 0);
+   gMsaaDeferred->PSSetShader(gMsaaPs, nullptr, 0);
+   gMsaaDeferred->PSSetShaderResources(0, 1, &input);
+   gMsaaDeferred->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   gMsaaDeferred->OMSetDepthStencilState(nullptr, 0);
+   gMsaaDeferred->Draw(3, 0);
 
-   context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedTargets, savedDepth);
-   context->RSSetViewports(viewportCount, savedViewports);
-   context->RSSetState(savedRaster);
-   context->VSSetShader(savedVs, nullptr, 0);
-   context->PSSetShader(savedPs, nullptr, 0);
-   context->IASetInputLayout(savedLayout);
-   context->IASetPrimitiveTopology(savedTopology);
-   context->PSSetShaderResources(0, 1, &savedInput);
-   context->OMSetBlendState(savedBlend, savedBlendFactor, savedMask);
-   context->OMSetDepthStencilState(savedState, savedStencil);
-
-   for (auto *&saved : savedTargets) {
-      if (saved != nullptr) { saved->Release(); saved = nullptr; }
+   ID3D11CommandList *list = nullptr;
+   const bool recorded = SUCCEEDED(gMsaaDeferred->FinishCommandList(FALSE, &list))
+      && list != nullptr;
+   if (recorded) {
+      // restoreContextState: the client's pipeline is left exactly as it was, so
+      // nothing of ours leaks into its frame.
+      context->ExecuteCommandList(list, TRUE);
+      list->Release();
    }
-   if (savedDepth != nullptr) savedDepth->Release();
-   if (savedVs != nullptr) savedVs->Release();
-   if (savedPs != nullptr) savedPs->Release();
-   if (savedLayout != nullptr) savedLayout->Release();
-   if (savedRaster != nullptr) savedRaster->Release();
-   if (savedInput != nullptr) savedInput->Release();
-   if (savedBlend != nullptr) savedBlend->Release();
-   if (savedState != nullptr) savedState->Release();
    output->Release();
    input->Release();
-   return true;
+   return recorded;
 }
 
 static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)

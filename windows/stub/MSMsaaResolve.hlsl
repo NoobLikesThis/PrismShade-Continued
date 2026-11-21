@@ -1,12 +1,12 @@
 // The D3D11 answer to the macOS engine's depth resolve.
 //
-// Metal resolves a multisampled depth attachment with
-// MTLStoreActionMultisampleResolve and MTLMultisampleDepthResolveFilterSample0,
-// which D3D11 has no equivalent for: ID3D11DeviceContext::ResolveSubresource is a
-// colour-path call and silently does nothing for a depth resource (measured - the
-// surface stayed constant and never validated).  So the resolve is done here:
-// read sample zero of the multisampled depth and write it into a single-sample
-// R32_FLOAT target, which is what the shared surface then receives.
+// Metal does not run a resolve pass: it adds a resolve attachment to the client's
+// own render pass (descriptor.depthAttachment.resolveTexture) and the GPU does the
+// work inside that pass, with MTLMultisampleDepthResolveFilterMax.  D3D11 has no
+// depth resolve at all, so the pass is recorded on a deferred context here and
+// executed as a command list - the D3D11 equivalent of a separate encoder - and
+// the filter is reproduced exactly: the largest subsample wins, which is the
+// nearest surface in a reversed-Z depth buffer.
 //
 // Compiled by hand into MSMsaaResolveBytes.h so the stub needs no d3dcompiler
 // import inside the client (a missing import there is a jump to nothing - that
@@ -29,5 +29,15 @@ ResolveOutput vs_main(uint id : SV_VertexID)
 
 float ps_main(ResolveOutput input) : SV_Target
 {
-   return gDepth.Load(int2(input.position.xy), 0);
+   uint width = 0;
+   uint height = 0;
+   uint samples = 0;
+   gDepth.GetDimensions(width, height, samples);
+
+   const int2 coord = int2(input.position.xy);
+   float value = gDepth.Load(coord, 0);
+   [loop] for (uint index = 1; index < samples; ++index) {
+      value = max(value, gDepth.Load(coord, index));
+   }
+   return value;
 }
