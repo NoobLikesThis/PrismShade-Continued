@@ -57,6 +57,17 @@ static ARMED: Mutex<Option<u32>> = Mutex::new(None);
 // exit by themselves, so the supervisor waits for the next client rather than
 // dying with the first session.
 pub fn start(kit_dir: PathBuf) {
+   // Start is also the manual re-arm.  The client builds its real device when a
+   // place loads, after the arm, and the table written at launch is one nothing
+   // calls - so depth only ever appeared when the slot was written again from
+   // inside the place.  Pressing Start is that second write, and it is the user's
+   // own action: no background scan of the client's memory (that faulted the
+   // injector with 0xC0000005).
+   if let Some(pid) = crate::processes::snapshot("overlay.exe").roblox.first().copied() {
+      if let Err(error) = spawn(&kit_dir, pid) {
+         record(&kit_dir, &error);
+      }
+   }
    if SUPERVISOR.swap(true, Ordering::SeqCst) {
       return;
    }
