@@ -4,6 +4,7 @@
 
 #include "MSMenu.h"
 #include "MSReShadeImGuiAbi.h"
+#include "MSWindowsHost.h"
 #include "../proxy/MSProxyDepth.h"
 #include "MSDepthVerify.h"
 
@@ -236,9 +237,26 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
    runtime->update_texture_bindings("DEPTH", handle, handle);
 }
 
+// Tells the overlay whether the frame's depth attachment may be left bound for
+// the driver's post-processing. ReShade's effects and the driver's filter module
+// are both full-screen chains hooked to this swapchain; running both pays twice.
+void tell_overlay_driver_depth(bool expose)
+{
+   const UINT message = RegisterWindowMessageW(prismshade::windows::OverlayMessage);
+   if (message == 0) return;
+   const HWND window = FindWindowW(prismshade::windows::RendererWindowClass, nullptr);
+   if (window == nullptr) return;
+   PostMessageW(window, message, prismshade::windows::OverlayDriverDepth, expose ? 1 : 0);
+}
+
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
 {
-   return prismshade::menu::on_set_effects_state(runtime, enabled);
+   const bool result = prismshade::menu::on_set_effects_state(runtime, enabled);
+   // One effect chain at a time. ReShade on means the frame's depth attachment
+   // is withheld, so the driver's filter module has nothing to run its depth
+   // passes against; ReShade off hands it back.
+   tell_overlay_driver_depth(!enabled);
+   return result;
 }
 
 // NVIDIA's filter module and ReShade are two full-screen effect chains hooked to
@@ -254,6 +272,9 @@ void on_init_effects_state(reshade::api::effect_runtime *runtime)
    decided = true;
    if (!runtime->get_effects_state()) return;
    runtime->set_effects_state(false);
+   // ReShade off means the driver may have the depth attachment and run its
+   // filters; the overlay withholds it again the moment Effects is switched on.
+   tell_overlay_driver_depth(true);
    reshade::log::message(reshade::log::level::info,
       "PrismShade: NVIDIA's filter module is in this process, so ReShade effects start off; "
       "the Effects switch in the menu turns them back on.");

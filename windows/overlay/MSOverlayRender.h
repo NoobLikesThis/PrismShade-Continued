@@ -33,7 +33,11 @@ public:
    // to the window at once and DWM shows the newest at its next composition,
    // which is how the window capture path, paced by the frames it receives,
    // keeps a frame from waiting a refresh before it is presented.
-   bool draw(bool depthReady, bool waitForRefresh);
+   // `exposeDriverDepth` is false while ReShade's own effects are on: the depth
+   // attachment is left unbound then, so the driver's filter module has nothing
+   // to spend its depth passes on. ReShade's effects still get the client's
+   // surface through the add-on's own binding.
+   bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
    bool check_color();
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.

@@ -435,7 +435,7 @@ bool OverlayRender::preview()
    return upload_depth(header, depths);
 }
 
-bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
+bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
    if (!colorView_ || !output_) return false;
    const float clear[] = {0, 0, 0, 0};
@@ -444,7 +444,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    // it. With one, a frame that does not carry a fresh take keeps the previous
    // depth instead of being cleared to 1.0 and then rewritten a frame later -
    // that clear-and-refill was another way the image could flip.
-   const bool haveShared = sharedDepthSrv_ != nullptr;
+   const bool haveShared = exposeDriverDepth && sharedDepthSrv_ != nullptr;
    if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
@@ -497,7 +497,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh)
    // The depth attachment stays bound even when no take has arrived: the driver's
    // post-processing looks for a depth surface on the pipeline when the frame is
    // presented, and an unbound one reads as "this application has no depth".
-   context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
+   // It is unbound on purpose while ReShade's effects are on.
+   context_->OMSetRenderTargets(1, &output, exposeDriverDepth ? outputDepthView_.Get() : nullptr);
    // A copied depth is already exact; the shader's SV_Depth write would replace
    // it with a sampled copy of the same surface, so writes are masked off.
    context_->OMSetDepthStencilState(depthCopied ? depthKeepState_.Get() : depthState_.Get(), 0);

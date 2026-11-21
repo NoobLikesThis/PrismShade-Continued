@@ -45,6 +45,10 @@ static FramePacer pacer;
 static unsigned pacingMode = OverlayPacingDisplay;
 static unsigned pacingRate = 0;
 static bool pacingChanged = false;
+// Whether the frame's depth attachment is offered to the driver's own
+// post-processing. ReShade's effects and the driver's filters are both
+// full-screen chains on this swapchain, so only one of them runs at a time.
+static bool driverDepthExposed = true;
 static OverlayFrameCounters counters;
 static OverlayDepthStatus sceneDepthStatus = OverlayDepthStatus::unknown;
 
@@ -486,6 +490,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             : pacingMode == OverlayPacingLimited ? FramePacing::limited : FramePacing::display;
          pacer.configure(pacing, pacingRate);
          pacingChanged = true;
+      } else if (key == OverlayDriverDepth) {
+         driverDepthExposed = data != 0;
+         if (g_crashLog != nullptr) {
+            std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
+            std::fflush(g_crashLog);
+         }
       } else if (key == OverlayDepth) {
          return static_cast<LRESULT>(sceneDepthStatus);
       } else if (key == OverlayCounters) {
@@ -1029,7 +1039,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          gameFramePending = false;
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
-         if (!renderer->draw(currentDepth, !windowCapture)) {
+         if (!renderer->draw(currentDepth, !windowCapture, driverDepthExposed)) {
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
