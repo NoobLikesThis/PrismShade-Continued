@@ -148,6 +148,7 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    static FILE *file = nullptr;
    static std::uint32_t last = 0;
    static DWORD lastCheck = 0;
+   static bool notedEmpty = false;
    static std::vector<ring::PassRingEntry> entries(ring::kPassRingCapacity);
 
    const DWORD now = GetTickCount();
@@ -166,6 +167,7 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
          if (_wfopen_s(&opened, path, L"w") == 0 && opened != nullptr) {
             file = opened;
             last = 0;
+            notedEmpty = false;
             std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth\n",
                static_cast<unsigned long>(pid));
             std::fflush(file);
@@ -182,7 +184,16 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
           sizeof(header), nullptr)) {
       return;
    }
-   if (header.write == last) return;
+   if (header.write == last) {
+      // A stub that is not recording leaves no trace at all, and "no entries"
+      // and "no file" look the same after the fact. Say which one it is.
+      if (!notedEmpty && header.write == 0) {
+         notedEmpty = true;
+         std::fputs("# ring empty: the stub in this client is not recording\n", file);
+         std::fflush(file);
+      }
+      return;
+   }
 
    std::uint32_t from = last;
    if (header.write - from > ring::kPassRingCapacity) {
