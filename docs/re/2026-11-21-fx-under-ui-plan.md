@@ -70,52 +70,72 @@ drawing its ImGui into the back buffer *only* while no driver filter is active;
 when one is, the menu moves to the layered window instead. Two code paths for one
 window is the kind of split that rots.
 
-## Recommendation — revised
+## What the macOS build actually does
 
-**One window.** The second window is out: the overlay stays a single
-click-through window, `Home` stays the only switch, and the interface is drawn
-last into that window's own frame.
+`docs/ARCHITECTURE.md` in the macOS tree states the frame order as a contract:
 
-This changes what the feature can promise. With one surface there is no way to be
-"after" a filter that samples the swapchain on Present. What we can guarantee:
+```text
+scene target
+  -> PrismShade grades the scene          (before Roblox composites its UI)
+  -> Roblox composites its UI
+  -> PrismShade overlay encodes onto the drawable
+  -> present
+```
 
-| Path | Interface drawn | Interface affected by effects? |
+The effects sit **under** the interface in the frame order, and it costs nothing
+extra: one command stream, one drawable, one present. Nothing is copied back and
+nothing is graded twice. That is why "under UI" is cheaper than "over UI" — the
+expensive shape is grading pixels that include the interface, because the
+interface is drawn first and the full-screen chain then runs over it.
+
+## What that means on Windows
+
+The macOS build is inside the game's own Metal encoder, so it can cut the frame at
+the scene/UI boundary. This build captures Roblox's window from outside its
+process instead — `overlay.exe`, no injection on the supported path — so the
+game's UI is already inside the image we receive. For Roblox's interface there is
+no boundary to cut, and that is a property of the capture path, not of the
+layout.
+
+PrismShade's own interface is the part we control, and it already sits on the
+right side of the line: the add-on draws it through ReShade's ImGui, which
+composites **after** the effect chain. Interface pixels are never graded, and the
+draw is part of the present that was going to happen anyway.
+
+So "FX under UI" for this build is a property to keep, not a feature to build:
+
+| Layer | Where it is drawn | Graded by our chain? |
 | --- | --- | --- |
-| no effects | last, by the overlay | no |
-| ReShade effects | after the chain, by ReShade's ImGui (as today) | no |
-| driver filters | last, by the overlay, before Present | **yes** |
+| Roblox UI | already inside the captured window | yes — capture path, unavoidable |
+| PrismShade menu, badge | ReShade ImGui, after the chain | no |
+| Scene | our fullscreen draw | yes, by design |
 
-So: ReShade keeps the interface clean because ReShade itself composites ImGui
-after its chain. The driver's filters run after Present and grade the whole
-image, the interface included. That is a property of the driver, not of our
-layout, and the only fix is a separate surface — which has been ruled out.
+The one thing that can still put our interface under an effect is a filter that
+runs **after** Present — the driver's own module. Nothing in our frame order can
+reach past that; only a separate surface could, and that has been ruled out for
+the single-window design.
 
-### The latency budget
+## The work that remains
 
-One frame, maximum, from game to eye, and the interface costs nothing extra
-because it rides the frame that is already being presented.
+1. **Keep the invariant.** Any interface this build draws itself must be drawn
+   after the scene draw and never into the surface the effect chain reads. Today
+   that means "do not move the menu into the overlay's own draw before Present
+   without a plan for ordering" — which is the mistake the earlier revision of
+   this document recommended.
+2. **Verify the ordering** rather than rebuild it: with effects on and the menu
+   open, toggle a reflection technique and confirm no interface pixels appear in
+   the reflection, and toggle a colour technique and confirm the menu's colours do
+   not shift.
+3. **One draw, one present.** Confirm the menu costs a draw call into an existing
+   present rather than an extra pass or copy — that is the whole performance
+   argument for this ordering.
 
-- Interface is drawn into the same frame, after the scene. **0 frames added.**
-- Scene path is unchanged: capture, two post-process chains at most. Nothing
-  queued, nothing double-buffered beyond the swapchain's own two buffers.
-- The interface must not be drawn into an off-screen target and copied back —
-  that would add a frame. One extra draw call into the back buffer, after the
-  scene, before Present.
+## The latency budget
 
-### What that means for the work
+Unchanged and unaffected: the interface rides the frame that is already being
+presented, so it adds **0 frames**. Scene latency is the capture chain's, as
+today.
 
-`MSMenu.cpp` still has to move off `reshade_overlay` and onto the overlay's own
-draw, because a window we draw is the only way to control ordering inside one
-surface. But the target is the existing swapchain — no second window, no second
-renderer, no extra present.
-
-- The scene draw ends, the interface draw begins, in the same command list.
-- `Home` toggles input exactly as it does today; while the menu is closed the
-  interface draw is skipped and the frame is scene-only.
-
-Verification gains one line: with a driver filter running and the menu open, the
-interface is expected to be graded with the frame. That is the documented
-tradeoff, not a defect.
 
 ## Work
 
