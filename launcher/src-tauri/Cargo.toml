@@ -5,6 +5,8 @@ description = "PrismShade launcher for Windows"
 edition = "2021"
 rust-version = "1.88"
 publish = false
+# The payload tool is a second binary in this package; say which one is the app.
+default-run = "prismshade-windows-launcher"
 
 [lib]
 name = "prismshade_windows_launcher_lib"
@@ -29,6 +31,10 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 ureq = { version = "2", features = ["tls"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 percent-encoding = "2"
+# The payload the launcher carries is ciphertext: AES-256-GCM, key baked in at build
+# time. Obscurity with authentication - a modified payload fails the tag rather than
+# unpacking into something else.
+aes-gcm = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

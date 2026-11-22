@@ -15,12 +15,54 @@ use std::sync::OnceLock;
 // renamed, or installed by an installer that rewrites the outer file.
 
 const MAGIC: &[u8; 16] = b"PRISMSHADEKIT001";
+
+// The payload is ciphertext: "PSA1" | u16 version length | version | nonce | tag.
+// The key is compiled in from the build's own key file, and the version is
+// authenticated data, so a payload from another build does not authenticate.
+const CONTAINER: [u8; 4] = *b"PSA1";
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
 const TRAILER: usize = 8 + MAGIC.len();
 const MARKER: &str = ".payload";
 
 fn own_image() -> Option<Vec<u8>> {
    let exe = std::env::current_exe().ok()?;
    fs::read(exe).ok()
+}
+
+// The key, baked in at build time. `None` in a build that shipped a plain zip.
+fn payload_key() -> Option<[u8; 32]> {
+   let hex = option_env!("PRISMSHADE_PAYLOAD_KEY")?;
+   let bytes: Vec<u8> = (0..hex.len() / 2)
+      .map(|at| u8::from_str_radix(&hex[at * 2..at * 2 + 2], 16))
+      .collect::<Result<_, _>>()
+      .ok()?;
+   bytes.try_into().ok()
+}
+
+// Opens a PSA1 container. A blob that is not one is returned untouched, which keeps
+// an unencrypted build working.
+fn open_container(blob: Vec<u8>) -> Option<Vec<u8>> {
+   if blob.len() < 6 + NONCE_LEN + TAG_LEN || blob[..4] != CONTAINER {
+      return Some(blob);
+   }
+
+   use aes_gcm::aead::{Aead, KeyInit, Payload};
+   use aes_gcm::{Aes256Gcm, Nonce};
+
+   let length = u16::from_be_bytes([blob[4], blob[5]]) as usize;
+   let version_end = 6 + length.checked_sub(0)?;
+   if length == 0 || version_end + NONCE_LEN + TAG_LEN > blob.len() {
+      return None;
+   }
+
+   let key = payload_key()?;
+   let cipher = Aes256Gcm::new_from_slice(&key).ok()?;
+   let aad = &blob[..version_end];
+   let nonce = Nonce::from_slice(&blob[version_end..version_end + NONCE_LEN]);
+   let body = &blob[version_end + NONCE_LEN..];
+
+   cipher.decrypt(nonce, Payload { msg: body, aad }).ok()
 }
 
 // The kit's bytes: first from a `.pskit` section, then from a trailer.
@@ -33,10 +75,10 @@ pub fn payload_bytes() -> Option<Vec<u8>> {
    let image = own_image()?;
 
    if let Some(bytes) = section_payload(&image) {
-      return Some(bytes);
+      return open_container(bytes);
    }
 
-   trailer_payload(image)
+   trailer_payload(image).and_then(open_container)
 }
 
 // The `.pskit` section: virtual address, size, and the file offset the loader would

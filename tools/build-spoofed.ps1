@@ -120,6 +120,24 @@ if (-not $NoGuard) {
 
 # --- the launcher ---------------------------------------------------------------
 
+# The payload key. Generated once and kept under out/, never committed: the launcher
+# it builds can decrypt its own kit and nothing else can.
+$keyFile = Join-Path $root "out/payload.key"
+$crypt = Join-Path $root "out/launcher/target/release/payload_crypt.exe"
+
+if (-not $SkipLauncher -or -not (Test-Path $crypt)) {
+    Step "Building the payload tool"
+    & cargo build --release --bin payload_crypt --manifest-path (Join-Path $root "launcher/src-tauri/Cargo.toml") | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $crypt)) { throw "payload_crypt did not build" }
+}
+
+if (-not (Test-Path $keyFile)) {
+    & $crypt keygen $keyFile | Out-Null
+    if (-not (Test-Path $keyFile)) { throw "the payload key was not created" }
+}
+
+$env:PRISMSHADE_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
+
 if (-not $SkipLauncher) {
     Step "Building the launcher (frontend + exe, no installer)"
     Push-Location (Join-Path $root "launcher")
@@ -224,10 +242,34 @@ foreach ($name in $wanted) {
 Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
 
-# Effects and textures, whole: the shader library is most of what a kit is.
+# Effects and textures. The staging kit is also the development kit, and installing
+# a thousand effects there grows this folder by hundreds of megabytes - a payload that
+# size is not a distribution, it is a copy of someone's drive. Anything past the
+# limit is left out and the launcher's Effects page installs what is wanted.
 $shaders = Join-Path $kitSource "reshade-shaders"
 if (Test-Path $shaders) {
-    Copy-Item $shaders (Join-Path $staging "reshade-shaders") -Recurse -Force
+    $shaderBytes = (Get-ChildItem $shaders -Recurse -File | Measure-Object Length -Sum).Sum
+    $shaderMb = [math]::Round($shaderBytes / 1MB)
+    if ($shaderBytes -gt 200MB) {
+        # Too big to ship whole: take the root of the library - the headers and the
+        # starter effects that every kit has - and leave the community collections to
+        # the Effects page, which installs exactly what someone picks.
+        Write-Warning "reshade-shaders is $shaderMb MB; shipping the root effects only"
+        $rootShaders = Join-Path $staging "reshade-shaders/Shaders"
+        New-Item -ItemType Directory -Force -Path $rootShaders | Out-Null
+        Get-ChildItem (Join-Path $shaders "Shaders") -File | Copy-Item -Destination $rootShaders -Force
+        $textures = Join-Path $shaders "Textures"
+        if (Test-Path $textures) {
+            $rootTextures = Join-Path $staging "reshade-shaders/Textures"
+            New-Item -ItemType Directory -Force -Path $rootTextures | Out-Null
+            Get-ChildItem $textures -File | Copy-Item -Destination $rootTextures -Force
+        }
+        $rootBytes = (Get-ChildItem (Join-Path $staging "reshade-shaders") -Recurse -File | Measure-Object Length -Sum).Sum
+        Write-Host "  shader library: $([math]::Round($rootBytes / 1MB)) MB (root only)"
+    } else {
+        Copy-Item $shaders (Join-Path $staging "reshade-shaders") -Recurse -Force
+        Write-Host "  shader library: $shaderMb MB"
+    }
 } else {
     Write-Warning "no reshade-shaders beside the kit; the distribution will have no effect library"
 }
@@ -295,19 +337,27 @@ Step "Building the single-file launcher"
 $exe = Join-Path $destination "PrismShade.exe"
 Copy-Item $launcherExe $exe -Force
 
+# The kit leaves the build encrypted: "PSA1" container, AES-256-GCM, the build id as
+# authenticated data. The .pskit section is ciphertext, not a readable zip.
+$encrypted = Join-Path $destination "kit.psa"
+if (Test-Path $encrypted) { Remove-Item $encrypted -Force }
+& $crypt encrypt $zip $encrypted --version "build-$((Get-Date).ToString('yyyyMMddHHmmss'))" --key $keyFile
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $encrypted)) { throw "the payload did not encrypt" }
+
 Push-Location $root
 try {
     & $python "tools/pe_scrub.py" $exe
     # A section, not a blob after the image: scanners flag appended data as a
     # dropper, and 8 of 65 did exactly that on the first VirusTotal pass.
-    & $python "tools/embed_payload.py" $exe $zip "$exe.new"
+    & $python "tools/embed_payload.py" $exe $encrypted "$exe.new"
     if ($LASTEXITCODE -ne 0) { throw "embed_payload failed" }
     Move-Item "$exe.new" $exe -Force
 } finally {
     Pop-Location
 }
 
-Remove-Item $zip -Force
+Remove-Item $zip -Force -ErrorAction SilentlyContinue
+Remove-Item $encrypted -Force -ErrorAction SilentlyContinue
 Remove-Item $staging -Recurse -Force
 
 # The payload section changes the outer image, so it is signed after embedding.
@@ -333,20 +383,33 @@ if (-not (Test-Path $makensis)) { $makensis = Join-Path ${env:ProgramFiles(x86)}
 if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run the launcher build once" }
 
 $setup = Join-Path $destination "PrismShade-Setup.exe"
+# Compiled to a scratch path and copied into place: the destination is sometimes open
+# (a scan, an archiver, the person's own install) and makensis reports that as
+# "Can't open output file" after the whole build has already run.
+$scratchSetup = Join-Path $env:TEMP "PrismShade-Setup.exe"
 
 # The Ansel shader library travels in the installer when it is installed here, and is
 # an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
 # shaders they did not ask for.
 $ansel = "C:\Program Files\NVIDIA Corporation\Ansel"
-$defines = @("/DOUTFILE=$setup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art")
+$defines = @("/DOUTFILE=$scratchSetup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art")
 if (Test-Path $ansel) {
     $defines += "/DANSEL_DIR=$ansel"
 } else {
     Write-Warning "no NVIDIA Ansel folder; the installer will not offer it"
 }
 
+if (Test-Path $scratchSetup) { Remove-Item $scratchSetup -Force -ErrorAction SilentlyContinue }
 & $makensis /V2 @defines $nsi
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setup)) { throw "the installer did not build" }
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $scratchSetup)) { throw "the installer did not build" }
+
+try {
+    Copy-Item $scratchSetup $setup -Force -ErrorAction Stop
+    Remove-Item $scratchSetup -Force -ErrorAction SilentlyContinue
+} catch {
+    Write-Warning "the setup could not replace $setup (it is open somewhere); the new one is $scratchSetup"
+    $setup = $scratchSetup
+}
 
 if ($signingRequested) {
     Step "Signing the installer"
