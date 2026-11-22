@@ -670,6 +670,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
    CaptureRegion loggedRegion;
+   // The region the live capture is anchored to. When the client changes shape -
+   // windowed to fullscreen, a resolution change, a DPI move - the offsets are
+   // recomputed for the new frame, but the running capture keeps the geometry it
+   // started with and every frame after is cut in the wrong place until something
+   // restarts it. That is the shifted image that pressing F11 twice used to fix.
+   CaptureRegion activeRegion;
+   bool haveActiveRegion = false;
+   ULONGLONG firstImportAt = 0;
+   bool reanchored = false;
    std::unique_ptr<OverlayRender> renderer;
    ColorFrame color{};
    DepthHeader depth{};
@@ -898,8 +907,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                counters.captured_frames += capture.frames() - framesBefore;
                freshFrame = true;
                gameFramePending = true;
+               if (!haveActiveRegion) {
+                  activeRegion = region;
+                  haveActiveRegion = true;
+                  if (firstImportAt == 0) firstImportAt = GetTickCount64();
+               } else if (region.left != activeRegion.left || region.top != activeRegion.top
+                  || region.width != activeRegion.width || region.height != activeRegion.height) {
+                  // The client changed shape under a running capture: stop so the
+                  // next pass starts a new one anchored to the new geometry, rather
+                  // than presenting a crop cut to the old one.
+                  std::fprintf(log, "CAPTURE reanchor frame=%ux%u client=%u,%u,%ux%u\n", frameWidth, frameHeight,
+                     region.left, region.top, region.width, region.height);
+                  std::fflush(log);
+                  capture.stop();
+                  activeRegion = region;
+                  haveActiveRegion = false;
+               }
                const bool regionChanged = region.left != loggedRegion.left || region.top != loggedRegion.top
                   || region.width != loggedRegion.width || region.height != loggedRegion.height;
+               // One deliberate re-anchor shortly after the first frame. A client
+               // that starts windowed and settles into its final shape leaves the
+               // first capture anchored to the window it had at start-up - the
+               // shifted image that pressing F11 twice used to shake loose.
+               if (!reanchored && firstImportAt != 0 && GetTickCount64() - firstImportAt > 1500) {
+                  reanchored = true;
+                  std::fputs("CAPTURE reanchor after start-up settle\n", log);
+                  std::fflush(log);
+                  capture.stop();
+                  haveActiveRegion = false;
+               }
                if (regionChanged) {
                   std::fprintf(log, "CAPTURE frame=%ux%u client=%u,%u,%ux%u\n", frameWidth, frameHeight, region.left, region.top, region.width, region.height);
                   std::fflush(log);
