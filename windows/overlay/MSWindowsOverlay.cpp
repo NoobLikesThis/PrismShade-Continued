@@ -999,21 +999,43 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                counters.captured_frames += capture.frames() - framesBefore;
                freshFrame = true;
                gameFramePending = true;
+               // A shape that changed and changed back is a transition, not a new
+               // shape; the debounce state lives here so both branches see it.
+               static CaptureRegion pendingRegion{};
+               static ULONGLONG pendingSince = 0;
+
                if (!haveActiveRegion) {
                   activeRegion = region;
                   haveActiveRegion = true;
                   if (firstImportAt == 0) firstImportAt = GetTickCount64();
                } else if (region.left != activeRegion.left || region.top != activeRegion.top
                   || region.width != activeRegion.width || region.height != activeRegion.height) {
-                  // The client changed shape under a running capture: stop so the
-                  // next pass starts a new one anchored to the new geometry, rather
-                  // than presenting a crop cut to the old one.
-                  std::fprintf(log, "CAPTURE reanchor frame=%ux%u client=%u,%u,%ux%u\n", frameWidth, frameHeight,
-                     region.left, region.top, region.width, region.height);
-                  std::fflush(log);
-                  capture.stop();
-                  activeRegion = region;
-                  haveActiveRegion = false;
+                  // The client's shape changed. Fullscreen transitions (F11) pass
+                  // through several shapes in a few frames, and restarting the
+                  // capture on each one left it thrashing: black frames, a stale
+                  // menu, then a capture that finally settled. Only a shape that
+                  // holds for 300 ms is a new shape; anything shorter is the
+                  // transition talking.
+                  const ULONGLONG regionNow = GetTickCount64();
+                  const bool samePending = pendingSince != 0 && pendingRegion.left == region.left
+                     && pendingRegion.top == region.top && pendingRegion.width == region.width
+                     && pendingRegion.height == region.height;
+
+                  if (!samePending) {
+                     pendingRegion = region;
+                     pendingSince = regionNow;
+                  } else if (regionNow - pendingSince >= 300) {
+                     pendingSince = 0;
+                     std::fprintf(log, "CAPTURE reanchor frame=%ux%u client=%u,%u,%ux%u\n", frameWidth, frameHeight,
+                        region.left, region.top, region.width, region.height);
+                     std::fflush(log);
+                     capture.stop();
+                     activeRegion = region;
+                     haveActiveRegion = false;
+                  }
+               } else {
+                  // Back to the shape the capture was anchored to.
+                  pendingSince = 0;
                }
                const bool regionChanged = region.left != loggedRegion.left || region.top != loggedRegion.top
                   || region.width != loggedRegion.width || region.height != loggedRegion.height;

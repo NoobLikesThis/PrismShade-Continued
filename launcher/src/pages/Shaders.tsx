@@ -44,6 +44,12 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
    }, []);
 
    const groups = useMemo(() => groupEffects(catalog), [catalog]);
+   // An effect is a .fx. The catalog also carries headers, includes and textures,
+   // which is how a library of a few hundred effects reads as two thousand files.
+   const effectCount = useMemo(
+      () => catalog.filter((entry) => entry.name.toLowerCase().endsWith(".fx")).length,
+      [catalog],
+   );
    const q = query.trim().toLowerCase();
    const visibleGroups = useMemo(() => groups.map((group) => ({
       group,
@@ -108,7 +114,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
          <section className="prefs__section" aria-label="Community effect collections">
             <div className="effects-heading">
                <h2>Explore collections</h2>
-               <span className="muted">{catalog.length.toLocaleString()} effects · {groups.length} collections</span>
+               <span className="muted">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
             </div>
             <p className="muted">Grouped by their GitHub project. Downloaded effects keep their shared headers and textures. No separate ReShade setup.</p>
             <p className="effects-note">Licenses and compatibility vary by project. Scene depth comes from inside the client and is on for every session, so depth-reading effects such as ambient occlusion and reflections work as they were written.</p>
@@ -118,7 +124,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                <input type="search" placeholder="Search effects or collections" aria-label="Search community effects" value={query} onChange={(event) => setQuery(event.target.value)} />
             </div>
             <fieldset className="effects-selection" disabled={installing || catalog.length === 0}>
-               <SelectionCheckbox label={`Select all ${catalog.length.toLocaleString()} effects`} state={selectionState(selected, catalog)} onChange={(checked) => choose(catalog, checked)} />
+               <SelectionCheckbox label={`Select all ${effectCount.toLocaleString()} effects`} state={selectionState(selected, catalog)} onChange={(checked) => choose(catalog, checked)} />
                {q && matches.length > 0 ? <button className="button button--small" type="button" onClick={() => choose(matches, true)}>Select {matches.length.toLocaleString()} matches</button> : null}
                <button className="button button--small" type="button" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>Clear selection</button>
             </fieldset>
