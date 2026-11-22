@@ -19,6 +19,7 @@ export interface Settings {
    kitDir: string | null;
    startWatcherWithApp: boolean;
    autoLaunchRoblox: boolean;
+   robloxTarget: string | null;
    settingsRevision: number;
 }
 
@@ -95,6 +96,18 @@ export const SETTINGS_CHANGED = "prismshade:settings-changed";
 
 export function appInfo(): Promise<AppInfo> {
    return invoke<AppInfo>("app_info");
+}
+
+export interface RobloxTarget {
+   id: string;
+   label: string;
+   kind: "bootstrapper" | "client";
+   detail: string;
+}
+
+// What can be booted: bootstrappers first, then the versions each one manages.
+export function robloxTargets(): Promise<RobloxTarget[]> {
+   return invoke<RobloxTarget[]>("roblox_targets");
 }
 
 // The Windows account name, shown in the home greeting.

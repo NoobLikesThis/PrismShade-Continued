@@ -89,6 +89,10 @@ pub struct Settings {
    pub frame_generation: bool,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
+   // Which Roblox to boot when auto-boot is on: a Target id from the list the
+   // launcher offers, or None for the default (bootstrapper, then newest client).
+   // Re-validated at launch, because a stored path is data, not permission.
+   pub roblox_target: Option<String>,
    // Press Start and Roblox boots first - through the bootstrapper when one is
    // installed, so the version and settings the person actually uses come up.
    pub auto_launch_roblox: bool,
@@ -109,6 +113,7 @@ impl Default for Settings {
          kit_dir: None,
          start_watcher_with_app: false,
          auto_launch_roblox: false,
+         roblox_target: None,
          settings_revision: SETTINGS_REVISION,
       }
    }

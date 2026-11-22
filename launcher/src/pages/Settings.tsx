@@ -6,11 +6,13 @@ import {
    appInfo,
    chooseKitFolder,
    openPlace,
+   robloxTargets,
    setKitDir,
    type Animations,
    type AppInfo,
    type KitStatus,
    type Place,
+   type RobloxTarget,
    type Quality,
    type Settings as SettingsValues,
 } from "../api";
@@ -69,12 +71,16 @@ function Row({ title, text, children }: { title: string; text?: string; children
 
 export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
    const [info, setInfo] = useState<AppInfo | null>(null);
+   const [robloxOptions, setRobloxOptions] = useState<RobloxTarget[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
 
    useEffect(() => {
       appInfo()
          .then(setInfo)
          .catch((failure: unknown) => setProblem(String(failure)));
+      robloxTargets()
+         .then(setRobloxOptions)
+         .catch(() => setRobloxOptions([]));
    }, []);
 
    const update = (change: Partial<SettingsValues>) => onChange({ ...settings, ...change });
@@ -179,6 +185,46 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   checked={settings.autoLaunchRoblox}
                   onChange={(autoLaunchRoblox) => update({ autoLaunchRoblox })}
                />
+            </Row>
+            <Row
+               title="Roblox to open"
+               text={
+                  robloxOptions.length === 0
+                     ? "No Roblox install found for this account yet. Install Roblox or a bootstrapper and the choices appear here."
+                     : "Which Roblox Start boots, when Boot Roblox with Start is on. Only Roblox's own client and the bootstrappers installed for this account are listed, and the path is checked again at launch, so nothing else can be started from here."
+               }
+            >
+               <select
+                  className="select"
+                  aria-label="Roblox to open"
+                  value={settings.robloxTarget ?? ""}
+                  disabled={robloxOptions.length === 0 || !settings.autoLaunchRoblox}
+                  onChange={(event) => update({ robloxTarget: event.target.value === "" ? null : event.target.value })}
+               >
+                  <option value="">Automatic</option>
+                  {robloxOptions.some((target) => target.kind === "bootstrapper") ? (
+                     <optgroup label="Bootstrappers">
+                        {robloxOptions
+                           .filter((target) => target.kind === "bootstrapper")
+                           .map((target) => (
+                              <option key={target.id} value={target.id}>
+                                 {target.label}
+                              </option>
+                           ))}
+                     </optgroup>
+                  ) : null}
+                  {robloxOptions.some((target) => target.kind === "client") ? (
+                     <optgroup label="Installed versions">
+                        {robloxOptions
+                           .filter((target) => target.kind === "client")
+                           .map((target) => (
+                              <option key={target.id} value={target.id}>
+                                 {target.label}
+                              </option>
+                           ))}
+                     </optgroup>
+                  ) : null}
+               </select>
             </Row>
             <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
                <Segmented

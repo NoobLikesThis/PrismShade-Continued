@@ -113,6 +113,13 @@ fn get_settings(app: AppHandle) -> Result<Settings, String> {
 // The name the greeting uses. The Windows account name is what a person sees on
 // their own machine, and it is the only name the launcher has without asking
 // Roblox for one.
+// What can be booted: bootstrappers first, then the installed versions of each.
+#[tauri::command]
+fn roblox_targets() -> Vec<roblox::Target> {
+   let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+   roblox::targets(&local)
+}
+
 #[tauri::command]
 fn account_name() -> String {
    std::env::var("USERNAME")
@@ -229,7 +236,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    let mut booting = false;
    if settings.auto_launch_roblox && running.roblox.is_empty() {
       let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-      let through = roblox::launch(&local)?;
+      let through = roblox::launch(&local, settings.roblox_target.as_deref())?;
       booting = true;
       std::eprintln!("auto-boot: Roblox started through {through}");
    }
@@ -482,6 +489,7 @@ pub fn run() {
       .invoke_handler(tauri::generate_handler![
          app_info,
          account_name,
+         roblox_targets,
          get_settings,
          save_settings,
          kit_status,
