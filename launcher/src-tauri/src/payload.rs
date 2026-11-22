@@ -194,6 +194,7 @@ pub fn kit() -> Option<PathBuf> {
          extract(&bytes, &folder).ok()?;
 
          let _ = fs::write(&stamp, &wanted);
+         adopt_user_effects(&bytes, &folder);
          Some(folder)
       })
       .clone()
@@ -245,6 +246,63 @@ impl std::ops::Deref for Wiped {
 
    fn deref(&self) -> &Self::Target {
       &self.0
+   }
+}
+
+// Anything in the kit's shader folder that the payload did not put there is someone's
+// own effect: it is moved out to `%LOCALAPPDATA%\PrismShade\user-effects`, which no
+// update, uninstall or reinstall touches. Runs after extraction, so an install that
+// replaces a broken one carries the person's work across without asking.
+fn adopt_user_effects(bytes: &[u8], kit: &Path) {
+   let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+      return;
+   };
+
+   let mut shipped: std::collections::HashSet<String> = std::collections::HashSet::new();
+   for index in 0..archive.len() {
+      let Ok(entry) = archive.by_index(index) else {
+         continue;
+      };
+      if let Some(name) = entry.enclosed_name() {
+         if let Some(file) = name.file_name() {
+            shipped.insert(file.to_string_lossy().to_ascii_lowercase());
+         }
+      }
+   }
+
+   let Some(profile) = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from) else {
+      return;
+   };
+   let keep = profile.join("PrismShade").join("user-effects");
+   let shaders = kit.join("reshade-shaders").join("Shaders");
+
+   let Ok(entries) = fs::read_dir(&shaders) else {
+      return;
+   };
+
+   for entry in entries.filter_map(Result::ok) {
+      let path = entry.path();
+      let Some(extension) = path.extension().map(|value| value.to_string_lossy().to_ascii_lowercase()) else {
+         continue;
+      };
+      if extension != "fx" && extension != "fxh" {
+         continue;
+      }
+
+      let name = path.file_name().map(|value| value.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+      if shipped.contains(&name) {
+         continue;
+      }
+
+      if fs::create_dir_all(&keep).is_err() {
+         return;
+      }
+
+      let target = keep.join(path.file_name().unwrap_or_default());
+      if target.exists() {
+         continue;
+      }
+      let _ = fs::rename(&path, &target);
    }
 }
 

@@ -81,9 +81,23 @@ static void defaults()
    }
    const auto config = directory / L"ReShade.ini";
    if (std::filesystem::exists(config)) return;
+
+   // The person's own effects live outside the kit, so an update cannot remove them:
+   // %LOCALAPPDATA%\PrismShade\user-effects is on ReShade's search path beside the
+   // kit's own library.
+   wchar_t profile[32768]{};
+   std::wstring userEffects;
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
+      userEffects = std::wstring(profile) + L"\\PrismShade\\user-effects";
+      std::error_code created;
+      std::filesystem::create_directories(userEffects, created);
+   }
+
    FILE *file = open_file(config.c_str(), L"w");
    if (!file) return;
-   std::fputs("[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\nPresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", file);
+   std::fputs("[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**", file);
+   if (!userEffects.empty()) std::fprintf(file, ";%ls", userEffects.c_str());
+   std::fputs("\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\nPresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", file);
    std::fclose(file);
 }
 

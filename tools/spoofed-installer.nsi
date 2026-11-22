@@ -128,11 +128,13 @@ Section "-Before install"
       nsExec::Exec 'taskkill /IM prismshade-injector.exe /F'
       Pop $1
       Sleep 700
-      RMDir /r "$LOCALAPPDATA\PrismShade"
+      ; The kit only. user-effects is the person's own folder and outlives every
+      ; install, update and uninstall.
+      RMDir /r "$LOCALAPPDATA\PrismShade\kit"
       RMDir /r "$0"
    ${Else}
       ; A portable copy leaves no registry entry but still leaves its kit behind.
-      RMDir /r "$LOCALAPPDATA\PrismShade"
+      RMDir /r "$LOCALAPPDATA\PrismShade\kit"
    ${EndIf}
 SectionEnd
 
@@ -191,8 +193,9 @@ Section "Uninstall"
    RMDir "$SMPROGRAMS\${APPNAME}"
    Delete "$DESKTOP\${APPNAME}.lnk"
 
-   ; The unpacked kit and the process logs live here, and nothing else does.
-   RMDir /r "$LOCALAPPDATA\PrismShade"
+   ; The kit and the logs. user-effects stays: it is the person's own work.
+   RMDir /r "$LOCALAPPDATA\PrismShade\kit"
+   RMDir /r "$LOCALAPPDATA\PrismShade\Logs"
 
    DeleteRegKey HKLM "${UNINSTKEY}"
    DeleteRegKey HKLM "Software\${APPNAME}"

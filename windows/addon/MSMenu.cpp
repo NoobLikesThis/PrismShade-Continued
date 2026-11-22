@@ -1102,7 +1102,14 @@ PickResult pick_effect_files(HWND owner)
 void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
 {
    MenuState &menu = state();
-   const fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
+   // Outside the kit on purpose: an update replaces the kit, and nobody should lose
+   // their own effects to a version bump. The controller puts this folder on ReShade's
+   // search path when it writes the config.
+   wchar_t profile[32768]{};
+   fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
+      folder = fs::path(profile) / "PrismShade" / "user-effects";
+   }
    std::error_code created;
    fs::create_directories(folder, created);
 
