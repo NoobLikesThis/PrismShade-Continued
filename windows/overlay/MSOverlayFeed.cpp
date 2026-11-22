@@ -190,7 +190,7 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
             file = opened;
             last = 0;
             notedEmpty = false;
-            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth\n",
+            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth width height format\n",
                static_cast<unsigned long>(pid));
             std::fflush(file);
          }
@@ -248,7 +248,8 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    for (std::uint32_t sequence = from; sequence != header.write; ++sequence) {
       const ring::PassRingEntry &entry = entries[sequence % ring::kPassRingCapacity];
       if (entry.sequence != sequence) continue;   // overwritten before it was read
-      std::fprintf(file, "%u %u %u %u\n", entry.sequence, entry.kind, entry.targets, entry.depth);
+      std::fprintf(file, "%u %u %u %u %u %u %u\n", entry.sequence, entry.kind, entry.targets,
+         entry.depth, entry.width, entry.height, entry.format);
    }
    std::fflush(file);
    last = header.write;

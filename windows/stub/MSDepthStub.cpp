@@ -610,7 +610,8 @@ static void relay_count(int index)
 // no allocation, no imports, nothing this image cannot do. A write that would
 // leave the page is dropped rather than trusted: a short page is a refused
 // order, never a overrun.
-static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth)
+static void record_pass_shape(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth,
+   std::uint32_t width, std::uint32_t height, std::uint32_t format)
 {
    if (!gBridge.usable()) return;
    const std::uintptr_t base = static_cast<std::uintptr_t>(gBridge.base);
@@ -625,7 +626,52 @@ static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t
    entry->kind = kind;
    entry->targets = targets;
    entry->depth = depth;
+   entry->width = width;
+   entry->height = height;
+   entry->format = format;
+   entry->reserved = 0;
    header->write = write + 1;
+}
+
+static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth)
+{
+   record_pass_shape(kind, targets, depth, 0, 0, 0);
+}
+
+// Shape of the first render target a bind carries.  Called from the OM detour,
+// which runs once per pass rather than per draw, so the GetDesc is affordable;
+// the same call on a draw hook would not be.  Raw pointers and no C++ objects:
+// the guard cannot unwind a destructor, and this image has no CRT to lean on.
+static void record_target_shape(std::uint32_t kind, std::uint32_t targets,
+   std::uint32_t depth, ID3D11RenderTargetView *const *views)
+{
+   std::uint32_t width = 0;
+   std::uint32_t height = 0;
+   std::uint32_t format = 0;
+   if (views != nullptr && views[0] != nullptr) {
+      __try {
+         ID3D11Resource *resource = nullptr;
+         views[0]->GetResource(&resource);
+         if (resource != nullptr) {
+            ID3D11Texture2D *texture = nullptr;
+            if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+                   reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+               D3D11_TEXTURE2D_DESC desc{};
+               texture->GetDesc(&desc);
+               width = desc.Width;
+               height = desc.Height;
+               format = static_cast<std::uint32_t>(desc.Format);
+               texture->Release();
+            }
+            resource->Release();
+         }
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         width = 0;
+         height = 0;
+         format = 0;
+      }
+   }
+   record_pass_shape(kind, targets, depth, width, height, format);
 }
 
 // Declared before the clear body: that detour is the only patched entry now, so
@@ -749,7 +795,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
       }
    }
    if (replayed && gStage != nullptr) *gStage = 105;   // 105: the real entry returned
-   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
+   record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
    if (gOMNoTrampoline) rearm_om_on_self();
    // No validation and no reference churn on a call that runs thousands of times
    // a frame: this path only ever sees the view the client itself just bound, and
@@ -831,7 +877,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
    UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    relay_count(1);
-   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
+   record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
    const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
    // Same guard as the clear detour: this slot is the second relay entry the host
    // patches, and an unhandled fault in its trampoline takes the client with it.
