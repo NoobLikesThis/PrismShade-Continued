@@ -191,7 +191,13 @@ foreach ($name in $wanted) {
     # ReShade and the presets are the other way round: dxgi.dll in the artifacts
     # folder is the kit's own proxy, not ReShade, and copying that over the real
     # ReShade install is how the overlay lost its effect compiler.
-    $fromKit = @("dxgi.dll", "prismshade-reshade.dll", "PrismShade.ini", "PrismShadePreset.ini",
+    # dxgi.dll is deliberately NOT from the kit here. The overlay imports dxgi for
+    # its swapchain, so whatever that name is in its folder loads first; pointing it
+    # at ReShade meant ReShade initialised twice - once as dxgi.dll and once as
+    # prismshade-reshade.dll - and the second DllMain failed with 1114, leaving the
+    # overlay with no effects and no menu. The proxy in the artifacts folder forwards
+    # to the system dxgi and lets the explicit ReShade load be the only one.
+    $fromKit = @("prismshade-reshade.dll", "PrismShade.ini", "PrismShadePreset.ini",
         "ReShade.ini", "ReShade2.ini", "reference20v113C3.ini")
     $candidates = if ($fromKit -contains $name) {
         @(

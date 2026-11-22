@@ -1108,21 +1108,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fprintf(log, "DEPTH dropped=external frame=%llu\n",
                   static_cast<unsigned long long>(depth.frame));
          }
-         if (log) {
+         {
             // `age` is how long ago the depth take was stamped when this pass
             // drew it. A steady small age means the producer is keeping up and a
             // lag is coming from the capture side; a large or growing age means
             // the producer itself is behind.
+            //
+            // Written once a second, or when the answer changes. It used to be
+            // written and flushed on every pass - a synchronous disk write per
+            // frame, and a log that grows by megabytes while someone plays.
+            static ULONGLONG writtenAt = 0;
+            static unsigned writtenReason = 0xFFFFFFFFu;
+            static bool writtenReady = false;
+
             const ULONGLONG nowTick = GetTickCount64();
-            const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
-               ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
-            // What a person needs to know and nothing more: the counts of uploaded,
-            // validated and shared frames named the mechanism, and the log is on a
-            // screen anyone can open.
-            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u age=%llums\n",
-               static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
-               static_cast<unsigned long long>(depth.frame), depth.width, depth.height, depthAge);
-            std::fflush(log);
+            const bool changed = static_cast<unsigned>(depth.reason) != writtenReason || depthReady != writtenReady;
+            if (log && (changed || nowTick - writtenAt >= 1000)) {
+               writtenAt = nowTick;
+               writtenReason = static_cast<unsigned>(depth.reason);
+               writtenReady = depthReady;
+
+               const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
+                  ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
+               // What a person needs to know and nothing more: the counts of uploaded,
+               // validated and shared frames named the mechanism, and the log is on a
+               // screen anyone can open.
+               std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u age=%llums\n",
+                  static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
+                  static_cast<unsigned long long>(depth.frame), depth.width, depth.height, depthAge);
+               std::fflush(log);
+            }
          }
          if (check && colorControl && depthControl && depthRenderControl
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }

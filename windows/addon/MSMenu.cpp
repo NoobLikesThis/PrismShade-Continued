@@ -3146,6 +3146,17 @@ void draw_performance()
 
    request_system_stats(game_process);
 
+   // The adapter's own name, at the top where a report is easiest to read. The GPU
+   // row further down carries it too, but that row is a meter; this is the line
+   // someone copies into a message when something is wrong.
+   {
+      const SystemSnapshot &system = system_stats();
+      if (!system.gpu_name.empty()) {
+         ImGui::TextDisabled("%s", system.gpu_name.c_str());
+         ImGui::Spacing();
+      }
+   }
+
    frame_rate_card();
    ImGui::Spacing();
    ImGui::Spacing();
