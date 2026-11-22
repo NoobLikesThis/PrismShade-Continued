@@ -18,13 +18,21 @@ raw name-only pass     10.8 ms per call
 raw full snapshot      11.9 ms per call
 ```
 
-Resolving every image path was not the cost - the enumeration is. So the fix is not
-to make one pass cheaper, it is to stop paying it twice: a snapshot is now shared
-for **750 ms**, and a page mount plus a timer tick land inside that window.
+Resolving every image path was not the cost - the enumeration is. Nor was the cache
+the answer: sharing one snapshot for 750 ms took a call from 11.9 ms to 0.57 ms, but
+somebody still paid the 11 ms whenever that window expired, on a command thread.
+
+So the enumeration moved off the callers entirely. One background thread takes a
+snapshot every 900 ms; every caller - the session poll, the Roblox poll, the boot
+wait, the page mounts - reads the last one.
 
 ```
-snapshot, shared       0.57 ms per call      (19x)
+snapshot from the cache   10 ns per call
+watching from the cache    9 ns per call      (was 10.8 ms per boot-wait second)
 ```
+
+Nothing on the UI thread enumerates processes any more. The cost is one background
+thread waking a little more than once a second, which is what a status poll is.
 
 The exe path is still resolved, but only for the handful of processes whose name is
 in question (`overlay_name`, `eurotrucks2.exe`), which is what tells our overlay
@@ -56,9 +64,8 @@ changing:
 
 ## What is left
 
-- The process enumeration is still ~11 ms whenever the 750 ms window expires. Raising
-  the session poll from 1.5 s to 2 s would cut it by another quarter at no visible
-  cost; not done, because the status pill is the one thing that should feel instant.
+- The refresher thread wakes every 900 ms and costs ~11 ms of a core while it runs.
+  Nothing depends on that number: it is off the UI thread by design.
 - `start_session` takes one snapshot on a blocking thread (correct - it must not
   block the UI thread), and the window draws while it waits.
 - The effect library is 100 MB of `.fx` files on disk. It is read by ReShade, not by

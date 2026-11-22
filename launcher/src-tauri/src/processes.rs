@@ -21,30 +21,42 @@ pub fn is_roblox_client(name: &str, beside_library: impl FnOnce() -> bool) -> bo
    same_name(name, "RobloxPlayerBeta.exe") || (same_name(name, "eurotrucks2.exe") && beside_library())
 }
 
-/// A snapshot is shared for this long. The window asks for one on its own timer and
-/// again whenever a page mounts, and enumerating every process costs about twelve
-/// milliseconds on a machine with four hundred of them - so two callers a second
-/// apart were paying twice for the same answer.
-const SHARED_FOR: std::time::Duration = std::time::Duration::from_millis(750);
+/// How often the background refresher takes a snapshot. Enumerating every process
+/// costs about eleven milliseconds on a machine with four hundred of them, and the
+/// window asks for the answer on four different timers - so one thread pays that
+/// price on a fixed beat and every caller reads the last answer.
+const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
+
+/// The last snapshot, and who is refreshing it.
+static LATEST: std::sync::Mutex<Option<Running>> = std::sync::Mutex::new(None);
+static REFRESHER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+fn refresher(overlay_name: &'static str) {
+   std::thread::spawn(move || loop {
+      let fresh = snapshot_fresh(overlay_name);
+      if let Ok(mut latest) = LATEST.lock() {
+         *latest = Some(fresh);
+      }
+      std::thread::sleep(REFRESH_EVERY);
+   });
+}
 
 pub fn snapshot(overlay_name: &str) -> Running {
-   static SHARED: std::sync::Mutex<Option<(std::time::Instant, Running)>> = std::sync::Mutex::new(None);
+   // The thread keeps the name it was started with: a kit's overlay name does not
+   // change while the window is open, and a rebuild restarts the app anyway.
+   REFRESHER.get_or_init(|| {
+      let name: &'static str = Box::leak(overlay_name.to_string().into_boxed_str());
+      refresher(name);
+   });
 
-   if let Ok(guard) = SHARED.lock() {
-      if let Some((taken, running)) = guard.as_ref() {
-         if taken.elapsed() < SHARED_FOR {
-            return running.clone();
-         }
+   if let Ok(latest) = LATEST.lock() {
+      if let Some(running) = latest.as_ref() {
+         return running.clone();
       }
    }
 
-   let fresh = snapshot_fresh(overlay_name);
-
-   if let Ok(mut guard) = SHARED.lock() {
-      *guard = Some((std::time::Instant::now(), fresh.clone()));
-   }
-
-   fresh
+   // First call, before the thread has produced anything.
+   snapshot_fresh(overlay_name)
 }
 
 fn snapshot_fresh(overlay_name: &str) -> Running {
@@ -118,6 +130,14 @@ pub struct Watching {
 }
 
 pub fn watching() -> Watching {
+   // The refresher already knows both answers, so the boot wait reads them instead
+   // of walking the process list once a second of its own.
+   if let Ok(latest) = LATEST.lock() {
+      if let Some(running) = latest.as_ref() {
+         return Watching { client: !running.roblox.is_empty(), injector: running.injector };
+      }
+   }
+
    let mut system = System::new_with_specifics(RefreshKind::nothing());
    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
@@ -145,7 +165,11 @@ mod bench {
    #[test]
    #[ignore]
    fn bench_snapshot() {
-      const ROUNDS: u32 = 20;
+      const ROUNDS: u32 = 200;
+
+      // One call starts the refresher; the numbers are the steady state.
+      let _ = snapshot("eurotrucks2.exe");
+      let _ = watching();
 
       let full = Instant::now();
       for _ in 0..ROUNDS {
