@@ -142,7 +142,18 @@ if (-not (Test-Path $launcherExe)) {
 # --- assemble the kit -----------------------------------------------------------
 
 Step "Assembling the kit"
-if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $destination | Out-Null
+
+# Only what this build owns is replaced. The folder is also where a person puts the
+# zip or rar they are about to send someone, and a build that empties it is a build
+# that cannot run while that file is open - the error was "Remove-Item: access
+# denied" on a file this script never wrote.
+foreach ($owned in @("PrismShade.exe", "PrismShade-Setup.exe", "PrismShade-Setup", "README.txt", "kit.zip",
+        "PrismShade", "PrismShade-portable.zip")) {
+    $candidate = Join-Path $destination $owned
+    if (Test-Path $candidate) { Remove-Item $candidate -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 $staging = Join-Path $destination "kit"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 

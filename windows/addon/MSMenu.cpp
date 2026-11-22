@@ -3548,7 +3548,18 @@ void draw_simple_window(effect_runtime *runtime)
          prefs.window_y = moved.y;
       }
 
-      FrameData frame = read_frame(runtime);
+      // The list of ~1000 techniques, with their names copied and their state
+      // queried, is not something to rebuild sixty times a second. It is read at
+      // most every 150 ms; a toggle is imperceptible at that, and the menu stops
+      // asking ReShade a thousand questions per frame.
+      static FrameData cached;
+      static ULONGLONG cachedAt = 0;
+      const ULONGLONG cachedNow = GetTickCount64();
+      if (cached.techniques.empty() || cachedNow - cachedAt >= 150) {
+         cached = read_frame(runtime);
+         cachedAt = cachedNow;
+      }
+      FrameData &frame = cached;
 
       if (shell_wide(drawn_width)) {
          draw_with_pane(runtime, frame);

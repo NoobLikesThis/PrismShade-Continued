@@ -51,6 +51,13 @@ public:
    // adapter, dead producer), in which case the reconstruction stays in use.
    bool adopt_shared_depth(const DepthHeader &header);
    bool shared_depth_live() const { return sharedDepthSrv_ != nullptr; }
+   // Frames that carried a shared depth, and how many of those missed the key and
+   // kept the previous surface. A rising gap is depth falling behind.
+   void depth_copy_stats(std::uint64_t &frames, std::uint64_t &misses) const
+   {
+      frames = depthFrames_;
+      misses = depthMisses_;
+   }
    bool preview();
    // `waitForRefresh` presents on the next refresh; without it the frame goes
    // to the window at once and DWM shows the newest at its next composition,
@@ -148,6 +155,8 @@ private:
    // The capture is larger than the output: a downscale is a supersample, so it
    // must be filtered rather than point-sampled.
    bool downscale_ = false;
+   std::uint64_t depthFrames_ = 0;
+   std::uint64_t depthMisses_ = 0;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process

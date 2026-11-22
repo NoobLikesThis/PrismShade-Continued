@@ -37,6 +37,7 @@ static ULONGLONG menuSeenAt = 0;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
+static ULONGLONG windowFoundAt = 0;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
 static UINT inputKey = VK_HOME;
@@ -1127,7 +1128,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          GetClientRect(window, &rect);
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
       } else {
-         targetWindow = process_window(targetPid);
+         // Finding the game's window walks the top-level window list. It only has
+         // to be done when the handle is gone or a quarter of a second has passed,
+         // not on every frame of a 144 Hz pass.
+         if (targetWindow == nullptr || !IsWindow(targetWindow) || now - windowFoundAt >= 250) {
+            targetWindow = process_window(targetPid);
+            windowFoundAt = now;
+         }
          const bool refreshDue = windowCapture && targetWindow && now - refreshCheckedAt >= kRefreshCheckMilliseconds;
          if (refreshDue) {
             refreshCheckedAt = now;
@@ -1282,6 +1289,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          UINT swapHeight = 0;
          renderer->present_size(swapWidth, swapHeight);
          const UINT dpi = GetDpiForWindow(window);
+         std::uint64_t depthFrames = 0;
+         std::uint64_t depthMisses = 0;
+         renderer->depth_copy_stats(depthFrames, depthMisses);
 
          if (now - frameLoggedAt >= 1000
              && (!EqualRect(&client, &frameClient) || swapWidth != frameSwapWidth || swapHeight != frameSwapHeight
@@ -1294,9 +1304,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             MONITORINFO monitor{};
             monitor.cbSize = sizeof(monitor);
             GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld\n",
+            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld depth=%llu missed=%llu\n",
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
-               monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top);
+               monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+               static_cast<unsigned long long>(depthFrames), static_cast<unsigned long long>(depthMisses));
             std::fflush(log);
          }
       }
