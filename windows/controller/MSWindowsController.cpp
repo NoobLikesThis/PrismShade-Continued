@@ -106,10 +106,22 @@ static void defaults()
       }
    }
 
-   if (!userEffectsUtf8.empty() && text.find(userEffectsUtf8) != std::string::npos) return;
-
+   // ReShade's entries are globs, not folders: a bare path matches nothing, which is
+   // why "no effects" appeared the moment the folder was added. `\**` covers the
+   // library's subfolders and the loose .fx an import drops at its root.
    const std::string wanted = ".\\reshade-shaders\\Shaders\\**" +
-      (userEffectsUtf8.empty() ? std::string() : ";" + userEffectsUtf8);
+      (userEffectsUtf8.empty() ? std::string() : ";" + userEffectsUtf8 + "\\**");
+
+   const std::string key = "EffectSearchPaths=";
+   const std::size_t line = text.find(key);
+   if (line != std::string::npos) {
+      const std::size_t end = text.find('\n', line);
+      const std::string current = text.substr(line + key.size(),
+         end == std::string::npos ? std::string::npos : end - (line + key.size()));
+      if (current == wanted) return;
+   } else if (text.empty()) {
+      // nothing to preserve; the block below writes a fresh file
+   }
 
    if (text.empty()) {
       FILE *file = open_file(config.c_str(), L"w");
@@ -120,7 +132,6 @@ static void defaults()
       return;
    }
 
-   const std::string key = "EffectSearchPaths=";
    const std::size_t at = text.find(key);
    if (at != std::string::npos) {
       const std::size_t end = text.find('\n', at);
