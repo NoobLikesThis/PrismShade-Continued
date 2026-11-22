@@ -1266,6 +1266,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
+      // Once a second, and only when something moved: the client rect, the swapchain,
+      // the DPI and the monitor. A menu that clips or drifts is one of those four
+      // disagreeing with the others, and this is the line that says which.
+      {
+         static ULONGLONG frameLoggedAt = 0;
+         static RECT frameClient{};
+         static UINT frameSwapWidth = 0;
+         static UINT frameSwapHeight = 0;
+         static UINT frameDpi = 0;
+
+         RECT client{};
+         GetClientRect(window, &client);
+         UINT swapWidth = 0;
+         UINT swapHeight = 0;
+         renderer->present_size(swapWidth, swapHeight);
+         const UINT dpi = GetDpiForWindow(window);
+
+         if (now - frameLoggedAt >= 1000
+             && (!EqualRect(&client, &frameClient) || swapWidth != frameSwapWidth || swapHeight != frameSwapHeight
+                || dpi != frameDpi)) {
+            frameLoggedAt = now;
+            frameClient = client;
+            frameSwapWidth = swapWidth;
+            frameSwapHeight = swapHeight;
+            frameDpi = dpi;
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld\n",
+               client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
+               monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top);
+            std::fflush(log);
+         }
+      }
+
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
 
       // The add-on says when its menu is on screen. While it is, the window takes

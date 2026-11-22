@@ -86,6 +86,8 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
 
    const update = (change: Partial<SettingsValues>) => onChange({ ...settings, ...change });
    const bundled = info?.bundledKit ?? false;
+   // On when either half is: that is what "they come on together" means to the switch.
+   const qualityEnhancer = settings.outputScale !== "off" || settings.frameGeneration;
 
    async function changeKit() {
       try {
@@ -225,6 +227,28 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(next) => update({ robloxTarget: next === "" ? null : next })}
                />
             </Row>
+            {/* One switch for the pair, because they are asked for together: a sharper
+                picture and a smoother one. Inside, each keeps its own control for the
+                people who want only one of them. */}
+            <Row
+               title="Quality enhancer"
+               text="Turns on the two things that make the picture better rather than different: a sharpened upscale of the captured frame, and an interpolated frame between each real one. Each has its own control below; this switch is what turns them on together."
+            >
+               <Toggle
+                  label="Quality enhancer"
+                  checked={qualityEnhancer}
+                  onChange={(enhanced) => {
+                     if (enhanced) {
+                        update({
+                           outputScale: settings.outputScale === "off" ? "p1080" : settings.outputScale,
+                           frameGeneration: true,
+                        });
+                     } else {
+                        update({ outputScale: "off", frameGeneration: false });
+                     }
+                  }}
+               />
+            </Row>
             <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
                <Segmented
                   label="Output scale"
@@ -234,7 +258,9 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                      { value: "p1080", label: "1080p" },
                      { value: "p1440", label: "1440p" },
                   ]}
-                  onChange={(outputScale) => update({ outputScale })}
+                  onChange={(outputScale) =>
+                     update({ outputScale, frameGeneration: outputScale === "off" ? settings.frameGeneration : true })
+                  }
                />
             </Row>
             <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">
