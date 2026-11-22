@@ -53,12 +53,16 @@ VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+
+; Offer to open it when the copy is done, the way a modern setup does.
+!define MUI_FINISHPAGE_RUN "$INSTDIR\PrismShade.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Open PrismShade"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-Section "Install"
+Section "PrismShade" MainSection
    SetOutPath "$INSTDIR"
    File "/oname=PrismShade.exe" "${SOURCE_EXE}"
    WriteUninstaller "$INSTDIR\Uninstall.exe"
@@ -66,7 +70,6 @@ Section "Install"
    CreateDirectory "$SMPROGRAMS\${APPNAME}"
    CreateShortCut "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk" "$INSTDIR\PrismShade.exe"
    CreateShortCut "$SMPROGRAMS\${APPNAME}\Uninstall ${APPNAME}.lnk" "$INSTDIR\Uninstall.exe"
-   CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\PrismShade.exe"
 
    WriteRegStr HKLM "Software\${APPNAME}" "InstallDir" "$INSTDIR"
    WriteRegStr HKLM "${UNINSTKEY}" "DisplayName" "${APPNAME}"
@@ -80,6 +83,10 @@ Section "Install"
    WriteRegDWORD HKLM "${UNINSTKEY}" "NoRepair" 1
 SectionEnd
 
+Section /o "Desktop shortcut" DesktopShortcut
+   CreateShortCut "$DESKTOP\${APPNAME}.lnk" "$INSTDIR\PrismShade.exe"
+SectionEnd
+
 ; Optional, and off by default. NVIDIA owns this folder; the copy is additive -
 ; SetOverwrite off means PrismShade never replaces a file that is already there, and
 ; the uninstaller leaves the library behind for the same reason.
@@ -91,6 +98,14 @@ Section /o "NVIDIA Ansel shader library (44 MB)" AnselSection
    SetOverwrite on
 SectionEnd
 !endif
+
+!insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
+   !insertmacro MUI_DESCRIPTION_TEXT ${MainSection} "PrismShade itself: one executable, the kit inside it."
+   !insertmacro MUI_DESCRIPTION_TEXT ${DesktopShortcut} "A shortcut on the desktop. The Start menu entry is always made."
+!ifndef NO_ANSEL
+   !insertmacro MUI_DESCRIPTION_TEXT ${AnselSection} "NVIDIA's shader library, 44 MB. Unticked: it is only useful if you use Ansel. Never replaces a file NVIDIA already put there, and is left behind on uninstall."
+!endif
+!insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
    Delete "$INSTDIR\PrismShade.exe"
