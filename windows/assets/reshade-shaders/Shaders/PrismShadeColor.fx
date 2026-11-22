@@ -1,69 +1,114 @@
-// Offline starter effects for PrismShade's external color capture.
-texture2D PrismShadeBackBuffer : COLOR;
-sampler2D PrismShadeScene { Texture = PrismShadeBackBuffer; };
+// PrismShade's built-in look.
+//
+// Three techniques, each its own pass, so a preset can enable them one at a time
+// and ReShade's technique list shows what is actually running. The shader reads
+// the back buffer only: no depth, no camera, nothing the external capture does
+// not carry.
+#include "ReShade.fxh"
 
-uniform float Saturation <
-   ui_type = "slider"; ui_label = "Saturation";
+uniform float PS_Saturation <
+   ui_type = "slider";
    ui_min = 0.0; ui_max = 2.0; ui_step = 0.01;
-> = 1.2;
-uniform float Contrast <
-   ui_type = "slider"; ui_label = "Contrast";
+   ui_label = "Saturation";
+   ui_category = "Colour";
+   ui_tooltip = "0 is greyscale, 1 leaves the frame alone.";
+> = 1.08;
+
+uniform float PS_Contrast <
+   ui_type = "slider";
    ui_min = 0.5; ui_max = 1.5; ui_step = 0.01;
-> = 1.05;
-uniform float Exposure <
-   ui_type = "slider"; ui_label = "Exposure";
+   ui_label = "Contrast";
+   ui_category = "Colour";
+> = 1.04;
+
+uniform float PS_Exposure <
+   ui_type = "slider";
    ui_min = -2.0; ui_max = 2.0; ui_step = 0.01;
+   ui_label = "Exposure";
+   ui_category = "Colour";
+   ui_tooltip = "Stops. The game's own exposure is left untouched.";
 > = 0.0;
-uniform float Sharpness <
-   ui_type = "slider"; ui_label = "Sharpness";
+
+uniform float PS_Sharpness <
+   ui_type = "slider";
    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.3;
-uniform float VignetteStrength <
-   ui_type = "slider"; ui_label = "Vignette";
+   ui_label = "Sharpness";
+   ui_category = "Sharpen";
+> = 0.30;
+
+uniform float PS_Vignette <
+   ui_type = "slider";
    ui_min = 0.0; ui_max = 1.0; ui_step = 0.01;
-> = 0.3;
+   ui_label = "Vignette";
+   ui_category = "Vignette";
+> = 0.25;
 
-void PrismShadeVS(uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)
+float3 grade(float3 colour)
 {
-   uv = float2((id << 1) & 2, id & 2);
-   position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
-}
-
-float4 PrismShadeColorPS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
-{
-   float3 color = tex2D(PrismShadeScene, uv).rgb * exp2(Exposure);
-   float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
-   color = lerp(luminance.xxx, color, Saturation);
-   return float4(saturate((color - 0.5) * Contrast + 0.5), 1);
+   colour *= exp2(PS_Exposure);
+   const float luma = dot(colour, float3(0.2126, 0.7152, 0.0722));
+   colour = lerp(luma.xxx, colour, PS_Saturation);
+   return saturate((colour - 0.5) * PS_Contrast + 0.5);
 }
 
-float4 PrismShadeSharpenPS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+float3 PS_ColorPass(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-   float2 pixel = float2(1.0 / BUFFER_WIDTH, 1.0 / BUFFER_HEIGHT);
-   float3 center = tex2D(PrismShadeScene, uv).rgb;
-   float3 neighbors = tex2D(PrismShadeScene, uv + float2(pixel.x, 0)).rgb
-      + tex2D(PrismShadeScene, uv - float2(pixel.x, 0)).rgb
-      + tex2D(PrismShadeScene, uv + float2(0, pixel.y)).rgb
-      + tex2D(PrismShadeScene, uv - float2(0, pixel.y)).rgb;
-   return float4(saturate(center + Sharpness * (center - neighbors * 0.25)), 1);
+   return grade(tex2D(ReShade::BackBuffer, uv).rgb);
 }
 
-float4 PrismShadeVignettePS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+float3 PS_SharpenPass(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-   float2 edge = uv * (1 - uv);
-   float mask = pow(saturate(edge.x * edge.y * 16), 0.3);
-   return float4(tex2D(PrismShadeScene, uv).rgb * lerp(1.0, mask, VignetteStrength), 1);
+   const float2 pixel = ReShade::PixelSize;
+   const float3 centre = tex2D(ReShade::BackBuffer, uv).rgb;
+   const float3 neighbours = tex2D(ReShade::BackBuffer, uv + float2(-pixel.x, 0.0)).rgb
+      + tex2D(ReShade::BackBuffer, uv + float2(pixel.x, 0.0)).rgb
+      + tex2D(ReShade::BackBuffer, uv + float2(0.0, -pixel.y)).rgb
+      + tex2D(ReShade::BackBuffer, uv + float2(0.0, pixel.y)).rgb;
+   // Unsharp against the four-tap average, clamped so a hard edge cannot ring
+   // past the range the frame already had.
+   const float3 sharpened = centre + PS_Sharpness * (centre - neighbours * 0.25);
+   return clamp(sharpened, min(centre, neighbours * 0.25), max(centre, neighbours * 0.25));
 }
 
-technique PrismShade_Color < ui_label = "Color grading"; ui_tooltip = "Saturation, contrast and exposure. Works without scene depth."; >
+float3 PS_VignettePass(float4 position : SV_Position, float2 uv : TEXCOORD) : SV_Target
 {
-   pass { VertexShader = PrismShadeVS; PixelShader = PrismShadeColorPS; }
+   const float2 edge = uv * (1.0 - uv);
+   const float mask = pow(saturate(edge.x * edge.y * 16.0), 0.3);
+   return tex2D(ReShade::BackBuffer, uv).rgb * lerp(1.0, mask, PS_Vignette);
 }
-technique PrismShade_Sharpen < ui_label = "Sharpen"; ui_tooltip = "A gentle detail boost. Works without scene depth."; >
+
+technique PrismShade_Color <
+   ui_label = "Colour";
+   ui_tooltip = "Saturation, contrast and exposure. Works without scene depth.";
+>
 {
-   pass { VertexShader = PrismShadeVS; PixelShader = PrismShadeSharpenPS; }
+   pass
+   {
+      VertexShader = PostProcessVS;
+      PixelShader = PS_ColorPass;
+   }
 }
-technique PrismShade_Vignette < ui_label = "Vignette"; ui_tooltip = "Darken the edges of the frame. Works without scene depth."; >
+
+technique PrismShade_Sharpen <
+   ui_label = "Sharpen";
+   ui_tooltip = "A gentle detail boost. Works without scene depth.";
+>
 {
-   pass { VertexShader = PrismShadeVS; PixelShader = PrismShadeVignettePS; }
+   pass
+   {
+      VertexShader = PostProcessVS;
+      PixelShader = PS_SharpenPass;
+   }
+}
+
+technique PrismShade_Vignette <
+   ui_label = "Vignette";
+   ui_tooltip = "Darken the edges of the frame.";
+>
+{
+   pass
+   {
+      VertexShader = PostProcessVS;
+      PixelShader = PS_VignettePass;
+   }
 }
