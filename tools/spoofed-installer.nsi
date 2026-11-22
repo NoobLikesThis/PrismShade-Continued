@@ -217,6 +217,12 @@ FunctionEnd
 ; is what made a fresh install keep running a broken payload, and no amount of
 ; reinstalling the executable could change it.
 Section "-Before install"
+   ; The launcher is the file the setup replaces. A copy left running makes the write
+   ; fail, and a silent setup would then finish with the old build still in place - it
+   ; did exactly that once. The setup is a separate process, so killing the window it
+   ; was started from does not stop it.
+   nsExec::Exec 'taskkill /IM PrismShade.exe /F'
+   Pop $1
    ReadRegStr $0 HKLM "${UNINSTKEY}" "InstallLocation"
    ${If} $0 != ""
       nsExec::Exec 'taskkill /IM eurotrucks2.exe /F'
@@ -239,7 +245,17 @@ SectionEnd
 
 Section "PrismShade" MainSection
    SetOutPath "$INSTDIR"
+   ClearErrors
    File "/oname=PrismShade.exe" "${SOURCE_EXE}"
+   ${If} ${Errors}
+      ; A write that did not land is not a successful install, and silent mode must not
+      ; report one: the exit code is what a script checks.
+      ${IfNot} ${Silent}
+         MessageBox MB_ICONSTOP|MB_OK "PrismShade could not be replaced. Close it, then run the setup again."
+      ${EndIf}
+      SetErrorLevel 3
+      Abort
+   ${EndIf}
    WriteUninstaller "$INSTDIR\Uninstall.exe"
 
    CreateDirectory "$SMPROGRAMS\${APPNAME}"
