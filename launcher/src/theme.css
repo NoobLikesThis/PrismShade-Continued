@@ -237,6 +237,24 @@
    opacity: 0.5;
 }
 
+/* The popup is drawn by the platform, not by us: without this it comes up white
+   with white text, which is exactly as unreadable as it sounds. Chromium honours
+   both of these on an option. */
+select {
+   color-scheme: dark;
+}
+
+select option {
+   background-color: #17181f;
+   color: var(--text);
+}
+
+select option:checked,
+select option:hover {
+   background-color: var(--accent);
+   color: #ffffff;
+}
+
 .button--small {
    height: 26px;
    padding: 0 10px;
