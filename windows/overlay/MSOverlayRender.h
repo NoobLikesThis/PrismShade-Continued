@@ -51,6 +51,9 @@ public:
    // adapter, dead producer), in which case the reconstruction stays in use.
    bool adopt_shared_depth(const DepthHeader &header);
    bool shared_depth_live() const { return sharedDepthSrv_ != nullptr; }
+   // Why the last shared-surface open failed, for the log. E_INVALIDARG is the
+   // usual wrong-adapter or wrong-format answer; 0x887A0004 is unsupported.
+   long shared_error() const { return sharedError_; }
    bool preview();
    // `waitForRefresh` presents on the next refresh; without it the frame goes
    // to the window at once and DWM shows the newest at its next composition,
@@ -117,6 +120,7 @@ private:
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;
    Pointer<ID3D11ShaderResourceView> sharedDepthSrv_;
+   long sharedError_ = 0;
    // The previous frame's client depth, kept while the output is scaled. The
    // upscaler holds the colour back a frame; this holds the depth with it.
    Pointer<ID3D11Texture2D> previousDepth_;

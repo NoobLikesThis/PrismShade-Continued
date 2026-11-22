@@ -483,7 +483,13 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       previousDepthValid_ = false;
       sharedDepthHandle_ = 0;
       Pointer<ID3D11Texture2D> opened;
-      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf())))) return false;
+      const long openedResult = device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf()));
+      if (!succeeded(openedResult)) {
+         // The one fact a failed depth session needs. A wrong adapter and a surface
+         // the vGPU driver will not share both land here, with different codes.
+         sharedError_ = openedResult;
+         return false;
+      }
       D3D11_TEXTURE2D_DESC source{};
       opened->GetDesc(&source);
       // The client's surface is typeless or D32; the sampler wants a float view.
@@ -492,7 +498,9 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       description.Format = DXGI_FORMAT_R32_FLOAT;
       description.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       description.Texture2D.MipLevels = 1;
-      if (!succeeded(device_->CreateShaderResourceView(opened.Get(), &description, view.GetAddressOf()))) {
+      const long viewed = device_->CreateShaderResourceView(opened.Get(), &description, view.GetAddressOf());
+      if (!succeeded(viewed)) {
+         sharedError_ = viewed;
          // A depth format that is not a single 32-bit channel cannot be sampled
          // as float; report it rather than binding a view that reads garbage.
          // "opened but unviewable" is a producer bug (BindFlags), so name it.

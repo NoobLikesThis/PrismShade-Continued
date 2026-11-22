@@ -1099,8 +1099,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const char *shared = renderer->shared_depth_live() ? "shared" : "rejected";
             if (log && sharedDepthLogged != depth.drawVertices) {
                sharedDepthLogged = depth.drawVertices;
-               std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u\n", shared,
-                  static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height);
+               std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u error=0x%08lx\n", shared,
+                  static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height,
+                  static_cast<unsigned long>(renderer->shared_error()));
             }
          } else if (depth.reason == DepthReason::DepthBytes) {
             depthReady = renderer->upload_depth(depth, pixels);
