@@ -111,3 +111,24 @@ discipline on long labels.
   lifetime after Stop has not been verified in a session that outlives the game.
 - Build outputs under `out/` are not tracked and not reproducible from a clean clone
   without the MSVC SDK, the Windows SDK signing tools, NSIS and Node.
+## Where the overlay stands
+
+The overlay and its renderer are pinned at `109d5cf` (21 Nov), the last build whose
+window and input rules were known good. Two days of changes to that file made the
+menu flicker, hide, and finally stop appearing; they were reverted rather than
+patched again.
+
+Everything above it is current: depth pill, inline combos, transparent-menu switch,
+quality enhancer, close-Roblox toggle, Post processing, GPU line on Statistics,
+installer components page with the Ansel option, upgrade clean-up, self-healing stale
+overlays, payload hashing.
+
+Kept on the pinned overlay, because they are support rather than window rules:
+`WDA_EXCLUDEFROMCAPTURE` so the capture is not throttled by our own window, a
+one-pixel black stand-in so the menu has a frame to draw into, the recorder's capture
+rate, the 6 ms depth wait (MXAO), and the FRAME line (client, swap, DPI, monitor,
+draw cost).
+
+Redesigning that window and input layer properly is its own piece of work: it has to
+be designed against Windows.Graphics.Capture and the click-through requirement, not
+adjusted one gate at a time.
