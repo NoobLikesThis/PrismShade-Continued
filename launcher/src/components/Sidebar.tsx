@@ -1,10 +1,10 @@
-import { RiBrushFill, RiBrushLine, RiHome5Fill, RiHome5Line, RiPulseLine, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
+import { RiBrushFill, RiBrushLine, RiHome5Fill, RiHome5Line, RiMovie2Fill, RiMovie2Line, RiPulseLine, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
 import { motion } from "motion/react";
 
 import type { Stage } from "../api";
 import { Logo } from "./Logo";
 
-export type Page = "home" | "shaders" | "diagnostics" | "settings";
+export type Page = "home" | "shaders" | "captures" | "diagnostics" | "settings";
 
 interface SidebarProps {
    page: Page;
@@ -22,6 +22,12 @@ const ITEMS: readonly { page: Page; label: string; icon: React.ReactNode; active
       label: "Effects",
       icon: <RiBrushLine size={18} aria-hidden="true" />,
       active: <RiBrushFill size={18} aria-hidden="true" />,
+   },
+   {
+      page: "captures",
+      label: "Captures",
+      icon: <RiMovie2Line size={18} aria-hidden="true" />,
+      active: <RiMovie2Fill size={18} aria-hidden="true" />,
    },
    {
       page: "diagnostics",

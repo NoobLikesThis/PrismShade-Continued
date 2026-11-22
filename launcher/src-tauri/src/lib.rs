@@ -1,3 +1,4 @@
+mod captures;
 mod control;
 mod depth;
 mod elevation;
@@ -267,6 +268,26 @@ fn stop_session() -> Result<u32, String> {
 }
 
 #[tauri::command]
+fn captures_list() -> Vec<captures::CaptureEntry> {
+   captures::list()
+}
+
+#[tauri::command]
+fn capture_open(path: String) -> Result<(), String> {
+   captures::open(&path)
+}
+
+#[tauri::command]
+fn capture_reveal(path: String) -> Result<(), String> {
+   captures::reveal(&path)
+}
+
+#[tauri::command]
+fn capture_delete(path: String) -> Result<(), String> {
+   captures::delete(&path)
+}
+
+#[tauri::command]
 fn read_log(app: AppHandle, lines: usize) -> Result<Vec<String>, String> {
    let logs = kit_dir(&app)?.join("logs");
    let file = logs::newest(&logs, "injector-").ok_or("There is no injector log yet.")?;
@@ -340,6 +361,10 @@ pub fn run() {
          update_offsets,
          open_overlay,
          stop_session,
+         captures_list,
+         capture_open,
+         capture_reveal,
+         capture_delete,
          read_log,
          read_overlay_log,
          open_place,

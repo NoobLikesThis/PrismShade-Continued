@@ -128,6 +128,31 @@ export function startSession(): Promise<void> {
    return invoke("start_session");
 }
 
+export interface CaptureEntry {
+   name: string;
+   path: string;
+   bytes: number;
+   frames: number;
+   hasVideo: boolean;
+   complete: boolean;
+}
+
+export function capturesList(): Promise<CaptureEntry[]> {
+   return invoke<CaptureEntry[]>("captures_list");
+}
+
+export function captureOpen(path: string): Promise<void> {
+   return invoke<void>("capture_open", { path });
+}
+
+export function captureReveal(path: string): Promise<void> {
+   return invoke<void>("capture_reveal", { path });
+}
+
+export function captureDelete(path: string): Promise<void> {
+   return invoke<void>("capture_delete", { path });
+}
+
 export function offsetsStatus(): Promise<OffsetsStatus> {
    return invoke<OffsetsStatus>("offsets_status");
 }
