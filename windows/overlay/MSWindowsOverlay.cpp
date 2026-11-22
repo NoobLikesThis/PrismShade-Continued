@@ -549,9 +549,9 @@ static void sync_input_hotkey(HWND window, bool shown, FILE *log)
    // Registered whether or not the menu is up: the chord is how the menu is
    // opened, so gating it on the menu being visible made it dead on arrival.
    (void)shown;
-   // Never registered: a global hotkey on the same key as ReShade's overlay toggle
-   // swallows the press before ReShade sees it.
-   const bool wanted = false;
+   // Registered globally, because a click-through overlay never receives keys: the
+   // game holds focus. This is the only way the toggle reaches this process at all.
+   const bool wanted = inputKey != 0;
    if (wanted && !inputHotkeyRegistered) {
       inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
       if (!inputHotkeyRegistered && !inputFailureLogged) {
@@ -570,8 +570,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
-      const bool menuOwnsInput = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1200;
-      if (!menuOwnsInput && inputShortcut.message(true)) switch_input(window, !editing);
+      // ReShade lives in this process and only reads keys while this window has
+      // focus, and a click-through window never does. So: take focus, then hand the
+      // window the key it is listening for. That is the whole open path.
+      switch_input(window, true, true);
+      PostMessageW(window, WM_KEYDOWN, static_cast<WPARAM>(inputKey), 0);
+      PostMessageW(window, WM_KEYUP, static_cast<WPARAM>(inputKey), 0);
       return 0;
    }
    if (overlayMessage != 0 && message == overlayMessage) {
