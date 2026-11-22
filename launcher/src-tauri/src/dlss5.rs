@@ -32,6 +32,7 @@ const TECHNIQUE: &str = "DLSS5_Feed@DLSS5_Feed.fx";
 const MV_DEFINITION: &str = "DLSS5_MV_PROVIDER=5";
 const MAX_DOWNLOAD: u64 = 420 * 1024 * 1024;
 const RUNTIMES: [&str; 2] = ["nvngx_dlss.dll", "nvngx_dlssnr.dll"];
+const STATE_FILE: &str = "state.json";
 // The same two archive URLs the feeder's own installer uses, pinned here by whole-zip
 // SHA-256. Downloading at install time, never bundling, is the point: neither file is
 // ours to redistribute.
@@ -599,6 +600,9 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
    }
 
    set_technique(kit, true)?;
+   // Remembered so a kit wiped by an update can be put back on the next start
+   // without asking: the person already chose to install it.
+   let _ = fs::write(root.join(STATE_FILE), "{\"installed\":true}\n");
    Ok(status(Some(kit)))
 }
 
@@ -619,8 +623,21 @@ pub fn remove(kit: &Path) -> Result<DlssStatus, String> {
    }
 
    let _ = fs::remove_file(journal_path(&root));
+   let _ = fs::remove_file(root.join(STATE_FILE));
    let _ = fs::remove_dir_all(root.join("backup"));
    Ok(status(Some(kit)))
+}
+
+// An update replaces the kit, and the DLSS files lived in it. If the person had
+// installed, put the cached pieces back now so the in-game page does not vanish.
+pub fn reapply_if_installed(kit: &Path) {
+   let Ok(root) = root() else {
+      return;
+   };
+   if !root.join(STATE_FILE).is_file() || !kit.join("prismshade-reshade.dll").is_file() {
+      return;
+   }
+   let _ = install(kit);
 }
 
 pub fn set_enabled(kit: &Path, enabled: bool) -> Result<DlssStatus, String> {

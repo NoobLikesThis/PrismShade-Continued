@@ -134,6 +134,93 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
    }
 }
 
+// ReShade compiles every .fx it can see at startup. Its SkipLoadingDisabledEffects
+// setting is documented but ignored by 6.8 - a session with one enabled effect
+// still compiled 665 files here. The reliable lever is the search path: mirror only
+// the effects the current preset names, so what is not in use is never compiled.
+static void mirror_preset_effects(const std::filesystem::path &person,
+   const std::filesystem::path &target, const std::filesystem::path &preset)
+{
+   std::error_code error;
+   std::filesystem::remove_all(target, error);
+   std::filesystem::create_directories(target, error);
+   if (error) return;
+
+   std::string text;
+   {
+      std::FILE *file = nullptr;
+      if (_wfopen_s(&file, preset.c_str(), L"rb") == 0 && file != nullptr) {
+         char buffer[8192];
+         std::size_t read = 0;
+         while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+         std::fclose(file);
+      }
+   }
+
+   std::vector<std::string> wanted;
+   const std::string key = "Techniques=";
+   const std::size_t at = text.find(key);
+   if (at != std::string::npos) {
+      const std::size_t end = text.find('\n', at);
+      std::string line = text.substr(at + key.size(),
+         end == std::string::npos ? std::string::npos : end - (at + key.size()));
+      std::size_t start = 0;
+      while (start < line.size()) {
+         const std::size_t comma = line.find(',', start);
+         std::string token = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+         const std::size_t nameAt = token.find('@');
+         if (nameAt != std::string::npos) {
+            std::string name = token.substr(nameAt + 1);
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            for (char &character : name) {
+               if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+            }
+            if (!name.empty()) wanted.push_back(name);
+         }
+         if (comma == std::string::npos) break;
+         start = comma + 1;
+      }
+   }
+
+   const auto source = person / L"Shaders";
+   std::error_code walk;
+   for (std::filesystem::recursive_directory_iterator it(source, walk), last; !walk && it != last; it.increment(walk)) {
+      if (!it->is_regular_file(walk)) continue;
+      std::string name = it->path().filename().u8string();
+      for (char &character : name) {
+         if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+      }
+      if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
+
+      const std::filesystem::path relative = it->path().lexically_relative(source);
+      std::filesystem::path root;
+      if (!relative.empty() && *relative.begin() == L"Community") {
+         int parts = 0;
+         for (const auto &part : relative) {
+            root /= part;
+            if (++parts == 4) break;
+         }
+      } else {
+         root = relative.parent_path();
+      }
+
+      if (root.empty()) {
+         // A loose effect: its includes sit beside it at the folder's root.
+         std::filesystem::create_directories(target, walk);
+         if (!walk) link_file(it->path(), target / relative.filename());
+         continue;
+      }
+      mirror_tree(source / root, target / root);
+   }
+
+   // Loose headers never compile, and a loose effect may include them.
+   for (std::filesystem::directory_iterator it(person, walk), last; !walk && it != last; it.increment(walk)) {
+      if (!it->is_regular_file(walk)) continue;
+      if (_wcsicmp(it->path().extension().c_str(), L".fxh") != 0) continue;
+      link_file(it->path(), target / it->path().filename());
+   }
+}
+
 static void defaults()
 {
    const auto preset = directory / L"PrismShadePreset.ini";
@@ -181,40 +268,26 @@ static void defaults()
       const std::filesystem::path person(userEffects);
       const auto shaders = directory / L"reshade-shaders" / L"Shaders";
 
-      mirror_tree(person / L"Shaders", shaders / L"User");
-      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
-
-      // An import drops the .fx straight into the folder, not into Shaders. Those live
-      // beside the mirrored tree, in Imported, so pruning one never touches the other.
-      const std::filesystem::path imported = shaders / L"Imported";
-      std::error_code created;
-      std::filesystem::create_directories(imported, created);
-
-      std::vector<std::wstring> loose;
-      std::error_code scan;
-      for (std::filesystem::directory_iterator it(person, scan), end; !scan && it != end; it.increment(scan)) {
-         if (!it->is_regular_file(scan)) continue;
-         const std::wstring extension = it->path().extension().wstring();
-         if (_wcsicmp(extension.c_str(), L".fx") != 0 && _wcsicmp(extension.c_str(), L".fxh") != 0) continue;
-
-         const std::wstring name = it->path().filename().wstring();
-         loose.push_back(name);
-         link_file(it->path(), imported / name);
-      }
-
-      // A loose effect the person deleted leaves its name behind otherwise.
-      std::error_code walk;
-      for (std::filesystem::directory_iterator it(imported, walk), end; !walk && it != end; it.increment(walk)) {
-         if (!it->is_regular_file(walk)) continue;
-         const std::wstring name = it->path().filename().wstring();
-         const bool present = std::any_of(loose.begin(), loose.end(), [&](const std::wstring &kept) {
-            return _wcsicmp(kept.c_str(), name.c_str()) == 0;
-         });
-         if (!present) {
-            std::error_code ignored;
-            std::filesystem::remove(it->path(), ignored);
+      // The preset ReShade actually has open, which is not necessarily the shipped
+      // one: the person may have switched to a saved look.
+      std::filesystem::path currentPreset = directory / L"PrismShadePreset.ini";
+      const std::string presetKey = "PresetPath=";
+      const std::size_t presetAt = text.find(presetKey);
+      if (presetAt != std::string::npos) {
+         const std::size_t presetEnd = text.find('\n', presetAt);
+         std::string value = text.substr(presetAt + presetKey.size(),
+            presetEnd == std::string::npos ? std::string::npos : presetEnd - (presetAt + presetKey.size()));
+         while (!value.empty() && (value.back() == '\r' || value.back() == ' ')) value.pop_back();
+         if (!value.empty()) {
+            const std::filesystem::path candidate(value);
+            currentPreset = candidate.is_absolute() ? candidate : directory / candidate;
          }
       }
+
+      mirror_preset_effects(person, shaders / L"User", currentPreset);
+      // Textures cost nothing until an effect samples them, and an effect that
+      // needs one is already compiled only while it is in the preset.
+      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
    }
 
    // Effects are compiled at startup, one at a time. With a whole library mirrored

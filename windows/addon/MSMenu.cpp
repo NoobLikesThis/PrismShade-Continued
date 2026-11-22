@@ -1142,6 +1142,17 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
          continue;
       }
 
+      // The live search path carries only the effects the preset names, so an
+      // import becomes visible this session by landing in the mirror as well.
+      // If it is enabled it joins the preset and the controller keeps it.
+      std::error_code mirrorError;
+      const fs::path live = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
+      fs::create_directories(live, mirrorError);
+      if (!mirrorError) {
+         fs::copy_file(source, live / source.filename(),
+            fs::copy_options::overwrite_existing, mirrorError);
+      }
+
       copied++;
    }
 

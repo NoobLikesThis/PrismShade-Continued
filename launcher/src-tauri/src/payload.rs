@@ -195,6 +195,7 @@ pub fn kit() -> Option<PathBuf> {
 
          let _ = fs::write(&stamp, &wanted);
          adopt_user_effects(&bytes, &folder);
+         crate::dlss5::reapply_if_installed(&folder);
          Some(folder)
       })
       .clone()

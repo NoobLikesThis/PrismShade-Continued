@@ -167,6 +167,7 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
    }
    result.installed.sort();
    result.installed.dedup();
+   enable_installed(kit_dir, &result.installed);
    Ok(result)
 }
 
@@ -184,6 +185,101 @@ fn effects_root(kit_dir: &Path) -> PathBuf {
 // effect under Shaders, so a check that omits it never finds the file that is there.
 fn installed_file(kit_dir: &Path, source: &Source) -> PathBuf {
    effects_root(kit_dir).join("Shaders").join(source.installed_path())
+}
+
+// The overlay only mirrors the effects its preset names, so an installed effect
+// has to join the preset or it never appears in game. Installing is the person
+// saying they want it; enabling it here is the same statement.
+fn preset_path(kit_dir: &Path) -> std::path::PathBuf {
+   let default = kit_dir.join("PrismShadePreset.ini");
+   let Ok(config) = fs::read_to_string(kit_dir.join("ReShade.ini")) else {
+      return default;
+   };
+   for line in config.lines() {
+      if let Some(value) = line.strip_prefix("PresetPath=") {
+         let value = value.trim();
+         if value.is_empty() {
+            break;
+         }
+         let candidate = std::path::Path::new(value);
+         return if candidate.is_absolute() { candidate.to_path_buf() } else { kit_dir.join(candidate) };
+      }
+   }
+   default
+}
+
+fn first_technique(source: &str) -> Option<String> {
+   for line in source.lines() {
+      let line = line.trim_start();
+      let Some(rest) = line.strip_prefix("technique ") else {
+         continue;
+      };
+      let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+      if !name.is_empty() {
+         return Some(name);
+      }
+   }
+   None
+}
+
+fn add_preset_token(text: &mut String, token: &str) -> bool {
+   let key = "Techniques=";
+   let mut line_start = 0;
+   while line_start <= text.len() {
+      let line_end = text[line_start..].find('\n').map(|at| line_start + at).unwrap_or(text.len());
+      let line = &text[line_start..line_end];
+      if let Some(rest) = line.strip_prefix(key) {
+         if rest.split(',').map(str::trim).any(|item| item == token) {
+            return false;
+         }
+         let value_start = line_start + key.len();
+         let value_end = value_start + rest.len();
+         let mut value = rest.to_string();
+         if !value.trim().is_empty() && !value.trim_end().ends_with(',') {
+            value.push(',');
+         }
+         value.push_str(token);
+         text.replace_range(value_start..value_end, &value);
+         return true;
+      }
+      if line_end == text.len() {
+         break;
+      }
+      line_start = line_end + 1;
+   }
+   if !text.is_empty() && !text.ends_with('\n') {
+      text.push('\n');
+   }
+   text.push_str(key);
+   text.push_str(token);
+   text.push('\n');
+   true
+}
+
+fn enable_installed(kit_dir: &Path, installed: &[String]) {
+   let preset = preset_path(kit_dir);
+   let Ok(mut text) = fs::read_to_string(&preset) else {
+      return;
+   };
+   let mut changed = false;
+   for relative in installed {
+      let path = effects_root(kit_dir).join("Shaders").join(relative);
+      let Ok(source) = fs::read_to_string(&path) else {
+         continue;
+      };
+      let Some(name) = first_technique(&source) else {
+         continue;
+      };
+      let Some(file) = path.file_name().and_then(|value| value.to_str()) else {
+         continue;
+      };
+      if add_preset_token(&mut text, &format!("{name}@{file}")) {
+         changed = true;
+      }
+   }
+   if changed {
+      let _ = fs::write(preset, text);
+   }
 }
 
 fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
