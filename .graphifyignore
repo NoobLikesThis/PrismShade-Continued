@@ -1,0 +1,24 @@
+# What the project graph should not ingest.
+# Vendored libraries and packaged copies drown the first-party communities: at the
+# whole-tree scan, imgui and zydis alone made the largest clusters.
+third_party/
+dist/
+share-for-friend/
+offsets-live/
+offsets-test/
+tools/xspyinj/Dependencies/
+docs/re/reference/xspyinj/
+out/
+launcher/node_modules/
+launcher/src-tauri/target/
+
+# Report fixtures and branding, not project knowledge.
+.graphifyignore
+.tmp_*
+mv-strings.txt
+**/Jua-OFL.txt
+**/LICENSE*
+**/AUTHORS*
+launcher/src-tauri/icons/
+docs/re/reference/friend-design-clone-vtable.webp
+tools/qwley-dumper/vendor/
