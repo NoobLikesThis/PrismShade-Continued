@@ -48,6 +48,15 @@ The last row is the macOS wording — "Run the effect chain" — and it is the o
 label worth *not* copying: on Windows the switch is on the Effects page and is
 what people already call it.
 
+## Windows-only — ours, not on macOS
+
+- **Boot Roblox with Start.** macOS assumes the game is already up. On Windows a
+  session begins with a client that usually is not, and people start it through
+  Bloxstrap, Fishstrap, Froststrap or Voidstrap so their version and settings come
+  up. Start with this on boots the detected bootstrapper first, waits for the client
+  (up to three minutes, which covers an update), then opens the overlay. Off by
+  default: with it off, Start waits for a client opened by hand.
+
 ## What we remove, because Windows does not have it
 
 - **Built-in effects** section header and its folder note. Our effect library is

@@ -35,6 +35,7 @@ interface HomeProps {
    onAccent: (accent: Accent) => void;
    onRefresh: () => void;
    onNavigate: (page: Page) => void;
+   autoBootRoblox?: boolean;
 }
 
 const TONE_TINTS: Record<Exclude<Tone, "idle">, Rgb> = {
@@ -56,7 +57,7 @@ const RISE = (delay: number) =>
       transition: { type: "spring", stiffness: 260, damping: 30, delay },
    }) as const;
 
-export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefresh, onNavigate }: HomeProps) {
+export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefresh, onNavigate, autoBootRoblox = false }: HomeProps) {
    const [busy, setBusy] = useState(false);
    const [offsetsBusy, setOffsetsBusy] = useState(false);
    const [offsetsNote, setOffsetsNote] = useState<string | null>(null);
@@ -71,7 +72,7 @@ export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefres
       return () => stop?.();
    }, []);
    const [problem, setProblem] = useState<string | null>(null);
-   const hero = heroFor(kit, session);
+   const hero = heroFor(kit, session, autoBootRoblox);
    const tint = useTint(hero.tone);
    const steps = stepsFor(kit, roblox, session);
    const launchers = roblox?.install.launchers ?? [];

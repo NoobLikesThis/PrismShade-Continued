@@ -164,6 +164,13 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
+            <Row title="Boot Roblox with Start" text="Start boots Roblox first, through the bootstrapper it finds (Bloxstrap, Fishstrap, Froststrap, Voidstrap) so the version and settings you actually use come up, then brings PrismShade in behind it. Off by default: with it off, Start does what it always did and waits for a client you opened yourself.">
+               <Toggle
+                  label="Boot Roblox with Start"
+                  checked={settings.autoLaunchRoblox}
+                  onChange={(autoLaunchRoblox) => update({ autoLaunchRoblox })}
+               />
+            </Row>
             <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
                <Segmented
                   label="Output scale"

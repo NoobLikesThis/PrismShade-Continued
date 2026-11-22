@@ -48,6 +48,7 @@ const DEFAULTS: Settings = {
    frameGeneration: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
+   autoLaunchRoblox: false,
    settingsRevision: 0,
    hookCapture: true,
 };

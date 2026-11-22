@@ -16,6 +16,7 @@ export interface Settings {
    frameGeneration: boolean;
    kitDir: string | null;
    startWatcherWithApp: boolean;
+   autoLaunchRoblox: boolean;
    hookCapture: boolean;
    settingsRevision: number;
 }

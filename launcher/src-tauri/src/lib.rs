@@ -182,32 +182,75 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // the watcher, which meant a controller that was already running - the
    // normal case when the console is left open between sessions - skipped it
    // entirely and every session came up with no depth host at all.
+   let settings = load_settings(&app)?;
+
+   // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
+   // of ours is started, so a machine with no Roblox reports why instead of
+   // leaving a half session behind.
+   let mut booting = false;
+   if settings.auto_launch_roblox && running.roblox.is_empty() {
+      let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+      let through = roblox::launch(&local)?;
+      booting = true;
+      std::eprintln!("auto-boot: Roblox started through {through}");
+   }
+
    depth::start(dir.clone());
 
-   let settings = load_settings(&app)?;
    let output_height = settings.output_scale.height();
 
    if running.injector {
-      open_overlay_soon(dir, output_height, settings.frame_generation);
+      open_overlay_soon(dir, output_height, settings.frame_generation, booting);
       return Ok(());
    }
 
    let started = control::start_watcher(&dir, settings.hook_capture);
    if started.is_ok() {
-      open_overlay_soon(dir, output_height, settings.frame_generation);
+      open_overlay_soon(dir, output_height, settings.frame_generation, booting);
    }
    started
 }
+
+// A bootstrapper with an update to apply takes a minute on a slow disk, so the
+// wait is generous. When it runs out the overlay opens anyway: its own loop finds
+// the game window whenever it appears.
+const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 // Start opens the whole session, not just the controller: the overlay is what
 // draws, and leaving it to a second button made a Start that looked like it did
 // nothing.  The controller's control channel has to be up first, so the window
 // opens from a short-lived thread; an overlay that is already running is left
 // alone rather than doubled.
-fn open_overlay_soon(dir: PathBuf, output_height: u32, frame_generation: bool) {
+//
+// With `wait_for_client` the thread holds the overlay until a client this app
+// booted is up, so a bootstrapper's update does not put an empty overlay on
+// screen for a minute. A session that is stopped during the wait gives up on it.
+fn open_overlay_soon(dir: PathBuf, output_height: u32, frame_generation: bool, wait_for_client: bool) {
    std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(2500));
       let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
+
+      if wait_for_client {
+         let deadline = std::time::Instant::now() + CLIENT_BOOT_TIMEOUT;
+         let mut seen_injector = false;
+
+         while std::time::Instant::now() < deadline {
+            let state = processes::watching();
+
+            if state.injector {
+               seen_injector = true;
+            } else if seen_injector {
+               return;   // stopped while waiting; the overlay is not wanted any more
+            }
+
+            if state.client {
+               break;
+            }
+
+            std::thread::sleep(std::time::Duration::from_secs(1));
+         }
+      }
+
       if processes::snapshot(name).overlay {
          return;
       }

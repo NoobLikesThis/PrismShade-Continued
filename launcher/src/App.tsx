@@ -169,6 +169,7 @@ export default function App() {
                                  onAccent={(accent) => change({ ...settings, accent })}
                                  onRefresh={refreshAll}
                                  onNavigate={setPage}
+                                 autoBootRoblox={settings.autoLaunchRoblox}
                               />
                            ) : page === "shaders" ? (
                               <Shaders kitDir={kit.dir} />

@@ -58,6 +58,33 @@ fn beside_library(exe: Option<&Path>) -> bool {
       .is_some_and(|folder| folder.join("RobloxPlayerBeta.dll").is_file())
 }
 
+// Name-only process state for the auto-boot wait: the full snapshot also resolves
+// every process's image path, and this runs once a second for up to three minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watching {
+   pub client: bool,
+   pub injector: bool,
+}
+
+pub fn watching() -> Watching {
+   let mut system = System::new_with_specifics(RefreshKind::nothing());
+   system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+
+   let mut state = Watching { client: false, injector: false };
+
+   for process in system.processes().values() {
+      let name = process.name().to_string_lossy();
+
+      if same_name(&name, "RobloxPlayerBeta.exe") {
+         state.client = true;
+      } else if same_name(&name, "injector.exe") {
+         state.injector = true;
+      }
+   }
+
+   state
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;

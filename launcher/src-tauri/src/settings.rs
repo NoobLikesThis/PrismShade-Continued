@@ -66,6 +66,9 @@ pub struct Settings {
    pub frame_generation: bool,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
+   // Press Start and Roblox boots first - through the bootstrapper when one is
+   // installed, so the version and settings the person actually uses come up.
+   pub auto_launch_roblox: bool,
    pub hook_capture: bool,
    pub settings_revision: u32,
 }
@@ -82,6 +85,7 @@ impl Default for Settings {
          frame_generation: false,
          kit_dir: None,
          start_watcher_with_app: false,
+         auto_launch_roblox: false,
          hook_capture: false,
          settings_revision: SETTINGS_REVISION,
       }

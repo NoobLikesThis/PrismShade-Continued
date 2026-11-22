@@ -43,6 +43,61 @@ pub fn detect(local_app_data: &Path) -> Install {
    Install { client, launchers }
 }
 
+// The bootstrapper's own executable, which does not always carry the folder's
+// name: the exact match is tried first, then any `*strap*.exe` in the folder, so a
+// rename does not turn auto-boot off.
+fn bootstrapper_exe(folder: &Path, name: &str) -> Option<PathBuf> {
+   let exact = folder.join(format!("{name}.exe"));
+   if exact.is_file() {
+      return Some(exact);
+   }
+
+   let mut candidates: Vec<PathBuf> = fs::read_dir(folder)
+      .ok()?
+      .filter_map(Result::ok)
+      .map(|entry| entry.path())
+      .filter(|path| path.is_file())
+      .filter(|path| {
+         path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+      })
+      .collect();
+   candidates.sort();
+
+   candidates.into_iter().find(|path| {
+      path.file_stem()
+         .map(|stem| stem.to_string_lossy().to_ascii_lowercase())
+         .is_some_and(|stem| stem.contains("strap"))
+   })
+}
+
+// Runs the client, through a bootstrapper when one is installed: the bootstrapper
+// is what applies the user's settings and picks the version it manages, so going
+// around it would boot a different Roblox than the one they use.
+pub fn launch(local_app_data: &Path) -> Result<String, String> {
+   for name in BOOTSTRAPPERS {
+      let folder = local_app_data.join(name);
+      if !folder.is_dir() {
+         continue;
+      }
+      let Some(own) = bootstrapper_exe(&folder, name) else {
+         continue;
+      };
+      return std::process::Command::new(&own)
+         .current_dir(&folder)
+         .spawn()
+         .map(|_| (*name).to_string())
+         .map_err(|error| format!("could not start {name}: {error}"));
+   }
+
+   let install = detect(local_app_data);
+   let client = install.client.ok_or("Roblox is not installed where this account keeps it")?;
+   std::process::Command::new(&client)
+      .spawn()
+      .map(|_| "Roblox".to_string())
+      .map_err(|error| format!("could not start Roblox: {error}"))
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
@@ -76,8 +131,7 @@ mod tests {
    }
 
    #[test]
-   fn a_bootstrapper_copy_is_found_and_listed() {
-      let folder = scratch("fishstrap");
+   fn a_bootstrapper_copy_is_found_and_listed() {      let folder = scratch("fishstrap");
       let version = folder.join("Fishstrap").join("Versions").join("version-1");
 
       fs::create_dir_all(&version).unwrap();
@@ -88,5 +142,28 @@ mod tests {
       assert!(install.client.is_some());
       assert!(install.launchers.iter().any(|launcher| launcher.name == "Fishstrap" && launcher.found));
       assert!(install.launchers.iter().any(|launcher| launcher.name == "Voidstrap" && !launcher.found));
+   }
+
+   #[test]
+   fn a_bootstrapper_with_a_renamed_executable_is_still_found() {
+      let folder = scratch("renamed");
+      let own = folder.join("Bloxstrap");
+
+      fs::create_dir_all(&own).unwrap();
+      fs::write(own.join("Bloxstrap-Settings.json"), b"{}").unwrap();
+      fs::write(own.join("Bloxstrap-Custom.exe"), b"x").unwrap();
+
+      assert_eq!(bootstrapper_exe(&own, "Bloxstrap"), Some(own.join("Bloxstrap-Custom.exe")));
+   }
+
+   #[test]
+   fn a_bootstrapper_folder_without_an_executable_is_skipped() {
+      let folder = scratch("no-exe");
+      let own = folder.join("Fishstrap");
+
+      fs::create_dir_all(&own).unwrap();
+      fs::write(own.join("Fishstrap.dll"), b"x").unwrap();
+
+      assert_eq!(bootstrapper_exe(&own, "Fishstrap"), None);
    }
 }

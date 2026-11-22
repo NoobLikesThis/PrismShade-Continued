@@ -38,7 +38,7 @@ function reshadeMissing(kit: KitStatus): boolean {
 }
 
 // What the big card on Home says and offers, from what the launcher can see right now.
-export function heroFor(kit: KitStatus, session: SessionStatus): Hero {
+export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false): Hero {
    if (kit.dir === null || !kit.injector) {
       return {
          tone: "idle",
@@ -78,7 +78,9 @@ export function heroFor(kit: KitStatus, session: SessionStatus): Hero {
       return {
          tone: "idle",
          kicker: "Ready",
-         text: "Start PrismShade, then open Roblox. The overlay follows the Roblox window.",
+         text: autoBoot
+            ? "Start PrismShade. It boots Roblox through your bootstrapper, then follows it in."
+            : "Start PrismShade, then open Roblox. The overlay follows the Roblox window.",
          action: { kind: "start", label: "Start PrismShade" },
          canStop: false,
          energy: 0.32,
