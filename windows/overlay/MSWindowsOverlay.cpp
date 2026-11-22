@@ -61,9 +61,6 @@ static bool pacingChanged = false;
 // The output height the overlay presents at, when the game's window is smaller.
 // Set once at start-up from PRISMSHADE_OUTPUT.
 static UINT outputHeight = 0;
-// Set when the display cannot show the requested output height: the window stays on
-// the game and the swapchain is built at this height instead.
-static UINT supersampledHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
 // post-processing. ReShade's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
@@ -1166,14 +1163,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
          //
-         // When the display cannot hold the size that was asked for, the window
-         // stays on the game and the swapchain is made larger instead: the draw
-         // composes at the requested size and Windows presents it down at the
-         // window's size. That is the "render above native and let it downscale"
-         // shape other games offer, and it costs the same pixels either way.
-         if (targetReady && outputHeight != 0) {
-            supersampledHeight = scale_output_rect(targetBounds, outputHeight, targetWindow) ? 0 : outputHeight;
-         }
+         // A build that composed larger than the window and let Windows present it
+         // down was tried and reverted: ReShade's menu is drawn through the same
+         // swapchain, so the whole interface was scaled and clipped with it. A
+         // supersampled composition needs the menu on its own layer, which this
+         // overlay does not have.
+         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
             : !targetReady ? "target-unavailable-or-minimized"
@@ -1197,12 +1192,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
-            // Supersampling is the only case where the presented image is not the
-            // window's own size; the compositor scales it back down.
-            const auto presentHeight = supersampledHeight != 0 ? supersampledHeight : height;
-            const auto presentWidth = supersampledHeight != 0
-               ? static_cast<UINT>(static_cast<double>(width) * presentHeight / std::max(1u, height) + 0.5)
-               : width;
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)
@@ -1211,7 +1200,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(presentWidth, presentHeight)) {
+            if (!renderer->resize(width, height)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }
