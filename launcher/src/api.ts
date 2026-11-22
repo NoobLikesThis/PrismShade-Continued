@@ -15,7 +15,6 @@ export interface Settings {
    kitDir: string | null;
    startWatcherWithApp: boolean;
    hookCapture: boolean;
-   clientColor: boolean;
    settingsRevision: number;
 }
 

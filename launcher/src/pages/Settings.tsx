@@ -164,13 +164,6 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
-            <Row title="Colour from the client" text="Takes the frame from Roblox's own shared surface instead of capturing the window: cheaper, one frame fresher, and it does not care whether the game is exclusive fullscreen. Costs a mapped producer image inside the client, the same exposure the depth stub already carries. Falls back to window capture by itself if the producer stops.">
-               <Toggle
-                  label="Colour from the client"
-                  checked={settings.clientColor}
-                  onChange={(clientColor) => update({ clientColor })}
-               />
-            </Row>
             <Row title="Depth capture" text="Always on in this build: the capture DLL loads into Roblox so effects that read scene depth work.">
                <span className="pill">On</span>
             </Row>

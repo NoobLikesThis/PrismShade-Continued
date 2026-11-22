@@ -48,7 +48,6 @@ const DEFAULTS: Settings = {
    startWatcherWithApp: false,
    settingsRevision: 0,
    hookCapture: true,
-   clientColor: false,
 };
 
 const LOG = [

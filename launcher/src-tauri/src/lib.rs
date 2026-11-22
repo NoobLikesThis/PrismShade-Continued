@@ -189,12 +189,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    }
 
    let settings = load_settings(&app)?;
-   // `--hook-capture` is what stops the controller asking for window capture, so
-   // it is the switch that routes colour through the client's own shared surface
-   // instead of a captured window. The kit still needs PrismShadeRuntime.dll for
-   // that route; the overlay falls back to window capture by itself if the
-   // producer stops publishing.
-   let started = control::start_watcher(&dir, settings.client_color);
+   let started = control::start_watcher(&dir, settings.hook_capture);
    if started.is_ok() {
       open_overlay_soon(dir);
    }

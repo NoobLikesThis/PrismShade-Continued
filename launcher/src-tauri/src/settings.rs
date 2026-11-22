@@ -42,12 +42,6 @@ pub struct Settings {
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
    pub hook_capture: bool,
-   // Take the colour line from the client's own shared surface instead of
-   // capturing the window. Cheaper and a frame fresher, at the cost of a mapped
-   // producer image inside the client - the same exposure the depth stub already
-   // carries. Off by default; the overlay falls back to window capture on its own
-   // if the producer goes quiet.
-   pub client_color: bool,
    pub settings_revision: u32,
 }
 
@@ -62,7 +56,6 @@ impl Default for Settings {
          kit_dir: None,
          start_watcher_with_app: true,
          hook_capture: false,
-         client_color: false,
          settings_revision: SETTINGS_REVISION,
       }
    }
