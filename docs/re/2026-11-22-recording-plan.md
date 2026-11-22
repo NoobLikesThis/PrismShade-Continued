@@ -38,26 +38,45 @@ this build targets.
 
 ## The problem the macOS file sizes hide
 
+**Checked the macOS source rather than guessing:** it is not compressed. The blit
+writes the depth texture at its own size, `float32` per sample
+(`MSCapture.mm`, `destinationBytesPerRow: _depthWidth * sizeof(float)`). Takes
+stay small there only because the depth surface that engine sees is smaller than
+the colour frame — the game's own depth is lower resolution than its output. Ours
+arrives at full resolution, so copying the format exactly would make our takes
+**bigger** than the macOS ones, not the same.
+
 Colour at 1080p60 is about 12 Mbit/s — a few hundred megabytes a minute, fine.
 
-Depth is not. A 1080p `R32_FLOAT` frame is 8.3 MB. At 60 fps that is **500 MB per
-second**, and the macOS recorder only gets away with it because its depth is
-already smaller than the colour frame. Ours arrives as a full-resolution shared
-surface.
+Depth is the problem. A 1080p `R32_FLOAT` frame is 8.3 MB; at 60 fps that is
+**500 MB per second**.
 
-So the depth sidecar has to be reduced, and the plan must say how rather than
-leave it to chance:
+So the depth sidecar is where we improve on the reference rather than copy it:
 
-1. **Half resolution, `R16_FLOAT`** — 1080p → 960x540, two bytes a sample: 1 MB a
-   frame, 60 MB/s. Still large, still usable for a short take.
-2. **Quarter resolution `R16_FLOAT`** — 2.6 MB a frame at 1080p, 15 MB/s at 60.
-   For reprojection and depth-of-field that is enough; for precise geometry it is
-   not.
-3. **Key frames only** — full depth every N frames, interpolated between. Cheap,
-   and wrong for anything that needs per-frame accuracy.
+| scheme | bytes/sample | 1080p frame | 60 fps |
+| --- | --- | --- | --- |
+| raw `R32_FLOAT` (what macOS writes) | 4 | 8.3 MB | 500 MB/s |
+| **`R16_UNORM`, quantised** | 2 | 4.1 MB | 250 MB/s |
+| `R16_UNORM` at half resolution | 2 | 1.0 MB | 62 MB/s |
+| `R16_UNORM` at quarter resolution | 2 | 0.26 MB | 15 MB/s |
 
-Recommendation: **half-resolution R16 by default, quarter selectable**, with the
-choice recorded in the header so a later reader knows what it has.
+Recommendation: **`R16_UNORM` quantised in the buffer's own space, at half
+resolution by default, quarter selectable.** That is 8× smaller than the macOS
+equivalent at the same resolution, and the quantisation is honest: depth is
+already reversed-Z and the quantiser is applied per take to the observed range,
+which the header records.
+
+Two optional extras, both cheap and both measurable before shipping:
+
+- **Per-frame RLE.** Sky and flat ground are long runs of the same value; a
+  fast RLE pass over the quantised rows buys a lot on outdoor scenes and costs
+  little CPU. Only if it measures faster than the disk it saves.
+- **Delta against the previous frame**, RLE'd. Motion in depth is slow, so the
+  deltas are mostly zero. More work, better ratio, and it makes random access
+  worse — only worth it if the user asks for longer takes.
+
+Default stays plain `R16_UNORM` rows: predictable size, seekable, no decode
+pass.
 
 ## Shape of the feature
 
