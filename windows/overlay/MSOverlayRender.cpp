@@ -218,49 +218,6 @@ bool OverlayRender::import_color(const ColorFrame &color)
    return true;
 }
 
-bool OverlayRender::import_shared_color(std::uint64_t handle, UINT width, UINT height, std::uint32_t format)
-{
-   if (handle == 0 || width == 0 || height == 0) return false;
-   // Already open at this handle: the surface is live and nothing needs copying.
-   if (sharedHandle_ == handle && color_) {
-      ++copiedIndex_;
-      lastResult_ = S_OK;
-      return true;
-   }
-
-   D3D11_TEXTURE2D_DESC descriptor{};
-   if (color_) color_->GetDesc(&descriptor);
-   DXGI_FORMAT typed = static_cast<DXGI_FORMAT>(format);
-   switch (typed) {
-   case DXGI_FORMAT_R8G8B8A8_TYPELESS: typed = DXGI_FORMAT_R8G8B8A8_UNORM; break;
-   case DXGI_FORMAT_B8G8R8A8_TYPELESS: typed = DXGI_FORMAT_B8G8R8A8_UNORM; break;
-   default: break;
-   }
-
-   Pointer<ID3D11Texture2D> opened;
-   const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handle));
-   if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf())))) return false;
-
-   Pointer<ID3D11ShaderResourceView> view;
-   D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
-   srv.Format = typed;
-   srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-   srv.Texture2D.MipLevels = 1;
-   if (!succeeded(device_->CreateShaderResourceView(opened.Get(), &srv, view.GetAddressOf()))) return false;
-
-   colorView_.Reset();
-   color_.Reset();
-   shared_.Reset();
-   ownership_.Reset();
-   color_ = opened;
-   colorView_ = view;
-   sharedHandle_ = handle;
-   ++copiedIndex_;
-   controlReadback_.Reset();
-   lastResult_ = S_OK;
-   return true;
-}
-
 bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
 {
    if (!frame || width == 0 || height == 0) return false;

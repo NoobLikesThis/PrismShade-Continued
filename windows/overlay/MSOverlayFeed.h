@@ -19,9 +19,6 @@ public:
    void stop();
    bool color(ColorFrame &frame);
    bool depth(DepthHeader &header, std::vector<float> &pixels);
-   // The frame the client published from its own OM call, when there is one. The
-   // handle is a global shared handle, valid across processes.
-   bool bridge_color(std::uint64_t &handle, UINT &width, UINT &height, std::uint32_t &format, std::uint64_t &frame);
    DWORD failure() const { return failure_.load(); }
    DWORD color_error() const { return colorError_.load(); }
    DWORD depth_error() const { return depthError_.load(); }
@@ -50,12 +47,6 @@ private:
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<bool> bridgeFresh_{false};
    std::atomic<ULONGLONG> pipeDepthMilliseconds_{0};
-   // Colour published by the client's own OM call, guarded by colorLock_.
-   std::uint64_t bridgeColorHandle_ = 0;
-   std::uint32_t bridgeColorWidth_ = 0;
-   std::uint32_t bridgeColorHeight_ = 0;
-   std::uint32_t bridgeColorFormat_ = 0;
-   std::uint64_t bridgeColorFrame_ = 0;
    FILE *log_ = nullptr;
 };
 

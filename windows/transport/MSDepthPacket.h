@@ -88,20 +88,6 @@ struct BridgeSharedDepth {
    std::uint32_t reserved;
 };
 constexpr std::size_t BridgeSharedOffset = 0x380;
-// The colour half of the same handoff, written from the one OM body that is
-// measured live (the plain OMSetRenderTargets): that call already receives the
-// scene's render target beside the depth view it hands us today, so publishing
-// colour there costs no new hook and no new address to find.
-constexpr std::size_t BridgeSharedColorOffset = 0x20000;
-struct BridgeSharedColor {
-   volatile std::uint64_t sequence;   // odd while a record is being written
-   std::uint64_t handle;
-   std::uint64_t frame;
-   std::uint32_t width;
-   std::uint32_t height;
-   std::uint32_t format;
-   std::uint32_t reserved;
-};
 
 // Trampoline handoff.  The runtime resolves the entry, reads its prologue and
 // publishes what it decoded; the host copies the bytes, rebases the RIP-relative

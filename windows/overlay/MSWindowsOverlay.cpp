@@ -768,32 +768,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
-   static bool loggedBridgeColour = false;
-      bool bridgeColour = false;
-      if (windowCapture && renderer) {
-         std::uint64_t colourHandle = 0;
-         std::uint64_t colourFrame = 0;
-         UINT colourWidth = 0;
-         UINT colourHeight = 0;
-         std::uint32_t colourFormat = 0;
-         bridgeColour = feed.bridge_color(colourHandle, colourWidth, colourHeight, colourFormat, colourFrame)
-            && renderer->import_shared_color(colourHandle, colourWidth, colourHeight, colourFormat);
-         if (bridgeColour) {
-            // The client published this frame from its own OM call: nothing was
-            // captured, nothing was imported.
-            copiedTime = GetTickCount64();
-            freshFrame = true;
-            gameFramePending = true;
-            if (!loggedBridgeColour && log) {
-               loggedBridgeColour = true;
-               std::fprintf(log, "COLOUR source=client handle=0x%llx %ux%u frame=%llu\n",
-                  static_cast<unsigned long long>(colourHandle), colourWidth, colourHeight,
-                  static_cast<unsigned long long>(colourFrame));
-               std::fflush(log);
-            }
-         }
-      }
-      if (windowCapture && !bridgeColour) {
+      if (windowCapture) {
          HWND liveTarget = process_window(targetPid);
          // Joining a place starts a fresh client process on this build, so the tracked pid
          // dies and process_window answers null for ever.  Adopt the new client
