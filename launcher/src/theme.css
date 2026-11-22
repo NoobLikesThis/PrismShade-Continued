@@ -878,3 +878,104 @@ button.home-shortcut:hover {
    opacity: 0.85;
    filter: saturate(0.88) brightness(0.96);
 }
+
+/* Lists we draw ourselves. The platform's select popup ignores page colours on
+   Windows, so every choice in this window is a button and a panel instead. */
+
+.dropdown {
+   position: relative;
+   display: inline-flex;
+   min-width: 0;
+}
+
+.dropdown__button {
+   display: inline-flex;
+   align-items: center;
+   gap: 10px;
+   max-width: 280px;
+   height: 30px;
+   padding: 0 11px 0 12px;
+   border: 0;
+   border-radius: 8px;
+   background: var(--raise-hover);
+   color: var(--text);
+   font-size: 13px;
+   font-weight: 500;
+   transition: background 120ms ease;
+}
+
+.dropdown__button:hover:not(:disabled) {
+   background: var(--fill-hover);
+}
+
+.dropdown__button:disabled {
+   opacity: 0.45;
+}
+
+.dropdown__value {
+   overflow: hidden;
+   text-overflow: ellipsis;
+   white-space: nowrap;
+}
+
+.dropdown__menu {
+   position: absolute;
+   top: calc(100% + 6px);
+   right: 0;
+   z-index: 60;
+   min-width: 100%;
+   max-height: 320px;
+   padding: 6px;
+   overflow-y: auto;
+   border: 1px solid var(--line-strong);
+   border-radius: 10px;
+   background: #191a21;
+   box-shadow: 0 20px 44px rgba(0, 0, 0, 0.55);
+}
+
+.dropdown__group + .dropdown__group {
+   margin-top: 4px;
+   padding-top: 4px;
+   border-top: 1px solid var(--line);
+}
+
+.dropdown__group-title {
+   display: block;
+   padding: 4px 8px 6px;
+   color: var(--text-faint);
+   font-size: 11px;
+   font-weight: 650;
+}
+
+.dropdown__option {
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+   gap: 14px;
+   width: 100%;
+   padding: 6px 8px;
+   border: 0;
+   border-radius: 6px;
+   background: transparent;
+   color: var(--text);
+   font-size: 13px;
+   text-align: left;
+}
+
+.dropdown__option.is-active {
+   background: var(--raise-hover);
+}
+
+.dropdown__option.is-selected {
+   background: var(--accent-soft);
+}
+
+.dropdown__label {
+   overflow: hidden;
+   text-overflow: ellipsis;
+   white-space: nowrap;
+}
+
+.captures__height .dropdown__button {
+   max-width: 170px;
+}

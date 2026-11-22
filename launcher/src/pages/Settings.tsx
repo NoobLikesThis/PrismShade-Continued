@@ -17,6 +17,7 @@ import {
    type Settings as SettingsValues,
 } from "../api";
 import { AccentPicker, Segmented, Toggle } from "../components/controls";
+import { Dropdown } from "../components/Dropdown";
 import { Logo } from "../components/Logo";
 
 interface SettingsProps {
@@ -194,37 +195,35 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                      : "Which Roblox Start boots, when Boot Roblox with Start is on. Only Roblox's own client and the bootstrappers installed for this account are listed, and the path is checked again at launch, so nothing else can be started from here."
                }
             >
-               <select
-                  className="select"
-                  aria-label="Roblox to open"
+               <Dropdown
+                  label="Roblox to open"
                   value={settings.robloxTarget ?? ""}
                   disabled={robloxOptions.length === 0 || !settings.autoLaunchRoblox}
-                  onChange={(event) => update({ robloxTarget: event.target.value === "" ? null : event.target.value })}
-               >
-                  <option value="">Automatic</option>
-                  {robloxOptions.some((target) => target.kind === "bootstrapper") ? (
-                     <optgroup label="Bootstrappers">
-                        {robloxOptions
-                           .filter((target) => target.kind === "bootstrapper")
-                           .map((target) => (
-                              <option key={target.id} value={target.id}>
-                                 {target.label}
-                              </option>
-                           ))}
-                     </optgroup>
-                  ) : null}
-                  {robloxOptions.some((target) => target.kind === "client") ? (
-                     <optgroup label="Installed versions">
-                        {robloxOptions
-                           .filter((target) => target.kind === "client")
-                           .map((target) => (
-                              <option key={target.id} value={target.id}>
-                                 {target.label}
-                              </option>
-                           ))}
-                     </optgroup>
-                  ) : null}
-               </select>
+                  groups={[
+                     { label: "Automatic", options: [{ value: "", label: "Automatic" }] },
+                     ...(robloxOptions.some((target) => target.kind === "bootstrapper")
+                        ? [
+                             {
+                                label: "Bootstrappers",
+                                options: robloxOptions
+                                   .filter((target) => target.kind === "bootstrapper")
+                                   .map((target) => ({ value: target.id, label: target.label })),
+                             },
+                          ]
+                        : []),
+                     ...(robloxOptions.some((target) => target.kind === "client")
+                        ? [
+                             {
+                                label: "Installed versions",
+                                options: robloxOptions
+                                   .filter((target) => target.kind === "client")
+                                   .map((target) => ({ value: target.id, label: target.label })),
+                             },
+                          ]
+                        : []),
+                  ]}
+                  onChange={(next) => update({ robloxTarget: next === "" ? null : next })}
+               />
             </Row>
             <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
                <Segmented

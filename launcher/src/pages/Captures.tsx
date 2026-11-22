@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RiDeleteBin6Line, RiFolderOpenLine, RiMovie2Line, RiRefreshLine } from "@remixicon/react";
 
 import { captureDelete, captureOpen, capturePresets, captureRender, captureReveal, captureSetPreset, capturesList, type CaptureEntry } from "../api";
+import { Dropdown } from "../components/Dropdown";
 
 // The Windows take folder, listed. Same shape as the macOS captures page: one row
 // per take with what it holds, the preset it is set to, and the actions that are
@@ -110,17 +111,17 @@ export function Captures() {
             <div className="captures__tools">
                <label className="captures__height">
                   <span className="muted">Render at</span>
-                  <select
-                     className="select"
-                     value={height}
-                     aria-label="Render height"
-                     onChange={(event) => setHeight(Number(event.target.value))}
-                  >
-                     <option value={0}>Take's size</option>
-                     <option value={1080}>1080p</option>
-                     <option value={1440}>1440p</option>
-                     <option value={2160}>2160p</option>
-                  </select>
+                  <Dropdown
+                     label="Render height"
+                     value={String(height)}
+                     options={[
+                        { value: "0", label: "Take's size" },
+                        { value: "1080", label: "1080p" },
+                        { value: "1440", label: "1440p" },
+                        { value: "2160", label: "2160p" },
+                     ]}
+                     onChange={(next) => setHeight(Number(next))}
+                  />
                </label>
                <button type="button" className="button" onClick={() => void refresh()}>
                   <RiRefreshLine size={14} aria-hidden="true" />
@@ -148,19 +149,16 @@ export function Captures() {
                         <span className="captures__name">{capture.name}</span>
                         <span className="muted">{caption(capture)}</span>
                      </span>
-                     <select
-                        className="select"
-                        aria-label={`Preset for ${capture.name}`}
+                     <Dropdown
+                        label={`Preset for ${capture.name}`}
                         value={capture.preset ?? ""}
-                        onChange={(event) => void choose(capture, event.target.value)}
-                     >
-                        <option value="">No preset</option>
-                        {presets.map((name) => (
-                           <option key={name} value={name}>
-                              {name}
-                           </option>
-                        ))}
-                     </select>
+                        placeholder="No preset"
+                        options={[
+                           { value: "", label: "No preset" },
+                           ...presets.map((name) => ({ value: name, label: name })),
+                        ]}
+                        onChange={(next) => void choose(capture, next)}
+                     />
                      <button
                         type="button"
                         className="button"

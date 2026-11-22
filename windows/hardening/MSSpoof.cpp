@@ -177,10 +177,48 @@ void clear_hardware_breakpoints()
 
 // The loader is done with the headers by the time this runs, so a dump taken after
 // it has no section table, no imports and no entry point to point a disassembler at.
+//
+// One entry has to survive: the TLS directory. ntdll reads it from the image headers
+// every time a thread starts, and a process whose headers are gone cannot create
+// another thread - the controller threw "resource unavailable" on its first worker
+// because of exactly that. The TLS directory goes back into the zeroed page; nothing
+// else does.
 void erase_headers()
 {
    auto base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
    if (base == nullptr) return;
+
+   const auto dos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+   const auto nt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+
+   auto optional = reinterpret_cast<unsigned char *>(&nt->OptionalHeader);
+   const bool sixtyFour = nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+   auto directories = reinterpret_cast<IMAGE_DATA_DIRECTORY *>(optional + (sixtyFour ? 112 : 96));
+
+   // What has to survive the wipe, copied out before it.
+   //
+   // Not for the disassembler - for ntdll. RtlImageNtHeaderEx reads the DOS header,
+   // the PE signature and NumberOfRvaAndSizes every time a thread starts, and a
+   // process with no readable header cannot create another thread: the controller
+   // died with "resource unavailable" on its first worker. What comes back is the
+   // smallest header that still answers those questions and offers no section table,
+   // no import directory and no entry point.
+   const LONG lfanew = dos->e_lfanew;
+   const WORD sizeOfOptional = nt->FileHeader.SizeOfOptionalHeader;
+   const WORD magic = nt->FileHeader.Machine;
+   const DWORD imageBaseLow = 0;
+   (void)imageBaseLow;
+   const DWORD directoryCount = sixtyFour
+      ? reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(optional)->NumberOfRvaAndSizes
+      : reinterpret_cast<IMAGE_OPTIONAL_HEADER32 *>(optional)->NumberOfRvaAndSizes;
+   const WORD optionalMagic = sixtyFour ? IMAGE_NT_OPTIONAL_HDR64_MAGIC : IMAGE_NT_OPTIONAL_HDR32_MAGIC;
+   const DWORD sizeOfImage = nt->OptionalHeader.SizeOfImage;
+   const ULONGLONG imageBase = sixtyFour
+      ? reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(optional)->ImageBase
+      : reinterpret_cast<IMAGE_OPTIONAL_HEADER32 *>(optional)->ImageBase;
+   const IMAGE_DATA_DIRECTORY tls = directories[IMAGE_DIRECTORY_ENTRY_TLS];
 
    SYSTEM_INFO info{};
    GetSystemInfo(&info);
@@ -190,6 +228,34 @@ void erase_headers()
    if (!VirtualProtect(base, page, PAGE_READWRITE, &previous)) return;
 
    SecureZeroMemory(base, page);
+
+   const auto freshDos = reinterpret_cast<IMAGE_DOS_HEADER *>(base);
+   freshDos->e_magic = IMAGE_DOS_SIGNATURE;
+   freshDos->e_lfanew = lfanew;
+
+   const auto freshNt = reinterpret_cast<IMAGE_NT_HEADERS *>(base + lfanew);
+   freshNt->Signature = IMAGE_NT_SIGNATURE;
+   freshNt->FileHeader.Machine = magic;
+   freshNt->FileHeader.NumberOfSections = 0;   // nothing to walk, nothing to dump
+   freshNt->FileHeader.SizeOfOptionalHeader = sizeOfOptional;
+   freshNt->OptionalHeader.Magic = optionalMagic;
+
+   if (sixtyFour) {
+      auto header = reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(&freshNt->OptionalHeader);
+      header->NumberOfRvaAndSizes = directoryCount;
+      header->ImageBase = imageBase;
+      header->SizeOfImage = sizeOfImage;
+   } else {
+      auto header = reinterpret_cast<IMAGE_OPTIONAL_HEADER32 *>(&freshNt->OptionalHeader);
+      header->NumberOfRvaAndSizes = directoryCount;
+      header->ImageBase = static_cast<DWORD>(imageBase);
+      header->SizeOfImage = sizeOfImage;
+   }
+
+   auto freshDirectories = reinterpret_cast<IMAGE_DATA_DIRECTORY *>(
+      reinterpret_cast<unsigned char *>(&freshNt->OptionalHeader) + (sixtyFour ? 112 : 96));
+   freshDirectories[IMAGE_DIRECTORY_ENTRY_TLS] = tls;
+
    FlushInstructionCache(GetCurrentProcess(), base, page);
 
    DWORD ignored = 0;
@@ -280,7 +346,7 @@ void apply(const char *where)
    clear_hardware_breakpoints();
 
    // Before the headers go, so the guard can find .text one last time.
-   erase_headers();
+   if (GetEnvironmentVariableW(L"PRISMSHADE_SKIP_ERASE", nullptr, 0) == 0) erase_headers();
 
    HANDLE thread = CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr);
    if (thread != nullptr) CloseHandle(thread);

@@ -1,5 +1,7 @@
 ﻿#include <cstdio>
 #include <string>
+#include <system_error>
+#include <thread>
 
 #include "MSIntegrity.h"
 #include "MSSpoof.h"
@@ -13,8 +15,34 @@
 // byte inside .text, run it again and expect the refusal. That is the whole claim
 // the integrity guard makes, tested end to end.
 
+// Applies the guard exactly as the shipped images do, then does the first thing the
+// controller does afterwards: start a thread. A guard that breaks its own process
+// fails here instead of on someone's screen.
+static int guarded_thread()
+{
+   prismshade::windows::spoof::apply("selftest");
+   std::printf("guard applied\n");
+
+   try {
+      std::thread worker([] {});
+      worker.join();
+      std::printf("thread: ok\n");
+      return 0;
+   } catch (const std::system_error &error) {
+      std::printf("thread: system_error %d %s\n", error.code().value(), error.what());
+      return 1;
+   } catch (const std::exception &error) {
+      std::printf("thread: exception %s\n", error.what());
+      return 1;
+   }
+}
+
 int main(int argc, char **argv)
 {
+   if (argc > 1 && std::string(argv[1]) == "--guarded-thread") {
+      return guarded_thread();
+   }
+
    if (argc > 1 && std::string(argv[1]) == "--checks") {
       const unsigned reasons = prismshade::windows::spoof::diagnose();
       std::printf("reasons=0x%02x debugger=%u patched=%u hooked=%u sandbox=%u\n", reasons,

@@ -128,10 +128,13 @@ $wanted = @(
 $normalArtifacts = Resolve-UnderRoot "out/windows-x64/artifacts"
 $normalRelease = Resolve-UnderRoot "out/windows-x64/Release"
 foreach ($name in $wanted) {
+    # Fresh build output first, then the staged kit: a stale stub in the staging
+    # folder used to win over the build that had just produced the right one, and
+    # the distribution shipped a depth stub with two exports missing.
     $candidates = @(
-        (Join-Path $kitSource $name),
         (Join-Path $normalArtifacts $name),
-        (Join-Path $normalRelease $name)
+        (Join-Path $normalRelease $name),
+        (Join-Path $kitSource $name)
     )
     $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($null -eq $source) {
