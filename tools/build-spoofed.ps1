@@ -138,6 +138,14 @@ if (-not (Test-Path $keyFile)) {
 
 $env:PRISMSHADE_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
 
+# The key is compiled into the launcher and stays here. Two guards, because "never
+# leaves this machine" is a property of the build, not a promise: it must live under
+# out/ (ignored by git) and it must never be copied into the kit that gets zipped.
+if (-not (Test-Path (Join-Path $root "out"))) { throw "the key must live under out/" }
+if ((Resolve-Path $keyFile).Path -notlike (Join-Path $root "out") + "*") {
+    throw "the payload key is outside out/; refusing to build"
+}
+
 if (-not $SkipLauncher) {
     Step "Building the launcher (frontend + exe, no installer)"
     Push-Location (Join-Path $root "launcher")
@@ -272,6 +280,12 @@ if (Test-Path $shaders) {
     }
 } else {
     Write-Warning "no reshade-shaders beside the kit; the distribution will have no effect library"
+}
+
+# Nothing key-shaped is allowed into the kit.
+$strays = Get-ChildItem $staging -Recurse -File | Where-Object { $_.Extension -in @(".key", ".pem", ".pfx") }
+if ($strays.Count -gt 0) {
+    throw "key material found in the kit: $($strays[0].FullName)"
 }
 
 # --- scrub every image ----------------------------------------------------------
