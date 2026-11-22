@@ -20,6 +20,9 @@ public:
    bool import_color(const ColorFrame &frame);
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
    // `top` becomes the scene color. There is no depth on this path.
+   // A captured frame is the scene colour for this pass. The client's own
+   // published surface is preferred when there is one: no capture, no import.
+   bool import_shared_color(std::uint64_t handle, UINT width, UINT height, std::uint32_t format);
    bool import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height);
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this

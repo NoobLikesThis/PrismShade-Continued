@@ -232,10 +232,22 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    last = header.write;
 }
 
+bool OverlayFeed::bridge_color(std::uint64_t &handle, UINT &width, UINT &height, std::uint32_t &format,
+   std::uint64_t &frame)
+{
+   std::lock_guard<std::mutex> guard(colorLock_);
+   if (bridgeColorHandle_ == 0 || bridgeColorWidth_ == 0 || bridgeColorHeight_ == 0) return false;
+   handle = bridgeColorHandle_;
+   width = static_cast<UINT>(bridgeColorWidth_);
+   height = static_cast<UINT>(bridgeColorHeight_);
+   format = bridgeColorFormat_;
+   frame = bridgeColorFrame_;
+   return true;
+}
+
 void OverlayFeed::receive_bridge()
 {
-   const std::uintptr_t kThumb = 0xC00;
-   const std::uintptr_t kHeader = 0xB88;
+   const std::uintptr_t kThumb = 0xC00;   const std::uintptr_t kHeader = 0xB88;
    const std::size_t kWidth = 32;
    const std::size_t kHeight = 18;
    std::uint64_t lastSamples = 0;
@@ -288,6 +300,23 @@ void OverlayFeed::receive_bridge()
          continue;
       }
       drain_pass_ring(process, base, process_);
+
+      // The colour the client published from its own OM body, if this build
+      // publishes one.
+      prismshade::windows::BridgeSharedColor colorRecord{};
+      if (ReadProcessMemory(process,
+             reinterpret_cast<LPCVOID>(base + prismshade::windows::BridgeSharedColorOffset), &colorRecord,
+             sizeof(colorRecord), nullptr)
+         && colorRecord.handle != 0 && (colorRecord.sequence & 1) == 0) {
+         std::lock_guard<std::mutex> guard(colorLock_);
+         if (colorRecord.handle != bridgeColorHandle_ || colorRecord.frame != bridgeColorFrame_) {
+            bridgeColorHandle_ = colorRecord.handle;
+            bridgeColorWidth_ = colorRecord.width;
+            bridgeColorHeight_ = colorRecord.height;
+            bridgeColorFormat_ = colorRecord.format;
+            bridgeColorFrame_ = colorRecord.frame;
+         }
+      }
       // Full-resolution path first: the stub copies the client's depth into a
       // MISC_SHARED texture every frame and publishes the legacy shared handle.
       // The renderer opens it once and samples it straight off the GPU, so the
