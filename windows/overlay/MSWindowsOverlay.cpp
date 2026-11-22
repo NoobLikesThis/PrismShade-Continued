@@ -57,6 +57,9 @@ static bool pacingChanged = false;
 // The output height the overlay presents at, when the game's window is smaller.
 // Set once at start-up from PRISMSHADE_OUTPUT.
 static UINT outputHeight = 0;
+// Set when the display cannot show the requested output height: the window stays on
+// the game and the swapchain is built at this height instead.
+static UINT supersampledHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
 // post-processing. ReShade's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
@@ -355,11 +358,11 @@ static UINT requested_output_height()
 
 // Grow the overlay's rect around the game's centre so the window is the output
 // size and the capture keeps its aspect.
-static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
+static bool scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
 {
    const LONG width = bounds.right - bounds.left;
    const LONG height = bounds.bottom - bounds.top;
-   if (width <= 0 || height <= 0) return;
+   if (width <= 0 || height <= 0) return false;
 
    const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
    LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
@@ -382,13 +385,14 @@ static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
       // leave an overlay smaller than the game, with the game showing around it -
       // doubled edges and a shifted picture. Leaving the rect alone is the honest
       // answer: no scaling this session.
-      if (fit < 1.0) return;
+      if (fit < 1.0) return false;
    }
 
    bounds.left = centreX - scaledWidth / 2;
    bounds.right = bounds.left + scaledWidth;
    bounds.top = centreY - scaledHeight / 2;
    bounds.bottom = bounds.top + scaledHeight;
+   return true;
 }
 
 static bool near_byte(unsigned char observed, unsigned char expected)
@@ -1153,7 +1157,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
-         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
+         //
+         // When the display cannot hold the size that was asked for, the window
+         // stays on the game and the swapchain is made larger instead: the draw
+         // composes at the requested size and Windows presents it down at the
+         // window's size. That is the "render above native and let it downscale"
+         // shape other games offer, and it costs the same pixels either way.
+         if (targetReady && outputHeight != 0) {
+            supersampledHeight = scale_output_rect(targetBounds, outputHeight, targetWindow) ? 0 : outputHeight;
+         }
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
             : !targetReady ? "target-unavailable-or-minimized"
@@ -1177,6 +1189,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
+            // Supersampling is the only case where the presented image is not the
+            // window's own size; the compositor scales it back down.
+            const auto presentHeight = supersampledHeight != 0 ? supersampledHeight : height;
+            const auto presentWidth = supersampledHeight != 0
+               ? static_cast<UINT>(static_cast<double>(width) * presentHeight / std::max(1u, height) + 0.5)
+               : width;
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)
@@ -1185,7 +1203,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(width, height)) {
+            if (!renderer->resize(presentWidth, presentHeight)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }
