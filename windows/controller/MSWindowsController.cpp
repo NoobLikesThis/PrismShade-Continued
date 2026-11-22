@@ -79,12 +79,7 @@ static void defaults()
          std::fclose(file);
       }
    }
-   const auto config = directory / L"ReShade.ini";
-   if (std::filesystem::exists(config)) return;
-
-   // The person's own effects live outside the kit, so an update cannot remove them:
-   // %LOCALAPPDATA%\PrismShade\user-effects is on ReShade's search path beside the
-   // kit's own library.
+   // The person's own effects live outside the kit, so an update cannot remove them.
    wchar_t profile[32768]{};
    std::wstring userEffects;
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
@@ -93,11 +88,50 @@ static void defaults()
       std::filesystem::create_directories(userEffects, created);
    }
 
+   const auto config = directory / L"ReShade.ini";
+   const std::string userEffectsUtf8 = std::filesystem::path(userEffects).u8string();
+
+   // ReShade.ini ships with the kit and names only the kit's own library. It was only
+   // written when missing, so the user's folder never reached the search path and
+   // ReShade kept reading whichever kit it found - an older version's, in the report.
+   // The line is checked and rewritten on every session instead.
+   std::string text;
+   if (std::filesystem::exists(config)) {
+      std::FILE *file = nullptr;
+      if (_wfopen_s(&file, config.c_str(), L"rb") == 0 && file != nullptr) {
+         char buffer[8192];
+         std::size_t read = 0;
+         while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+         std::fclose(file);
+      }
+   }
+
+   if (!userEffectsUtf8.empty() && text.find(userEffectsUtf8) != std::string::npos) return;
+
+   const std::string wanted = ".\\reshade-shaders\\Shaders\\**" +
+      (userEffectsUtf8.empty() ? std::string() : ";" + userEffectsUtf8);
+
+   if (text.empty()) {
+      FILE *file = open_file(config.c_str(), L"w");
+      if (!file) return;
+      std::fprintf(file, "[GENERAL]\nEffectSearchPaths=%s\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
+                        "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", wanted.c_str());
+      std::fclose(file);
+      return;
+   }
+
+   const std::string key = "EffectSearchPaths=";
+   const std::size_t at = text.find(key);
+   if (at != std::string::npos) {
+      const std::size_t end = text.find('\n', at);
+      text.replace(at, end == std::string::npos ? std::string::npos : end - at, key + wanted);
+   } else {
+      text += "\nEffectSearchPaths=" + wanted + "\n";
+   }
+
    FILE *file = open_file(config.c_str(), L"w");
    if (!file) return;
-   std::fputs("[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**", file);
-   if (!userEffects.empty()) std::fprintf(file, ";%ls", userEffects.c_str());
-   std::fputs("\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\nPresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", file);
+   std::fwrite(text.data(), 1, text.size(), file);
    std::fclose(file);
 }
 
