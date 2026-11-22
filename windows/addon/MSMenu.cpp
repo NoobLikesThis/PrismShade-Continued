@@ -9,10 +9,13 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
+#include <set>
 #include <string>
 #include <system_error>
+#include <vector>
 #include <utility>
 #include <unordered_map>
+#include <set>
 #include <vector>
 
 #include <objbase.h>
@@ -97,10 +100,21 @@ constexpr wchar_t kImportTitle[] = L"Import custom presets";
 
 enum class Page {
    home,
+   library,
    performance,
    dlss5,
    settings,
    about,
+};
+
+// One installed effect the overlay has not loaded. The library page lists these
+// without compiling them: adding one copies it into the live search path and
+// reloads, which is the moment it compiles.
+struct LibraryEntry {
+   std::string name;
+   fs::path relative;
+   fs::path source;
+   fs::path root;
 };
 
 // One technique as the page draws it.
@@ -250,6 +264,15 @@ struct FrameStats {
 
 struct MenuState {
    PresetImport preset_import;
+   // The library of installed effects that are not loaded.
+   std::vector<LibraryEntry> library;
+   char library_search[64] = "";
+   ULONGLONG library_scanned = 0;
+   std::string notice;
+   double notice_at = 0.0;
+   // An effect just added, to switch on once ReShade has compiled it.
+   std::string pending_effect;
+   std::string pending_technique;
    // What the last "Import .fx" said, and when, so the line fades like the others.
    std::string effect_import_notice;
    double effect_import_notice_at = 0.0;
@@ -3611,6 +3634,8 @@ struct PageEntry {
 constexpr PageEntry kBasePages[] = {
    {Page::home, "Effects", "Effects",
     "Your effect chain: switch effects on, reorder them and edit their settings."},
+   {Page::library, "Library", "Library",
+    "Installed effects that are not loaded. Adding one compiles it, nothing else."},
    {Page::performance, "Statistics", "Statistics",
     "What the game, the overlay and the display are doing."},
    {Page::settings, "Settings", "Settings",
@@ -3776,6 +3801,232 @@ void tell_host_menu_is_open()
    PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayMenu, 0);
 }
 
+// ---------------------------------------------------------------- library page
+
+static std::string ascii_lower(std::string text)
+{
+   for (char &character : text) {
+      if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
+   }
+   return text;
+}
+
+static std::string read_small_text(const fs::path &file)
+{
+   FILE *handle = nullptr;
+   if (_wfopen_s(&handle, file.c_str(), L"rb") != 0 || handle == nullptr) return {};
+   std::string text;
+   char buffer[4096];
+   std::size_t read = 0;
+   while (text.size() < 65536 && (read = std::fread(buffer, 1, sizeof(buffer), handle)) > 0) {
+      text.append(buffer, read);
+   }
+   std::fclose(handle);
+   return text;
+}
+
+static std::string effect_technique(const fs::path &file)
+{
+   const std::string text = read_small_text(file);
+   const std::string key = "technique ";
+   std::size_t at = 0;
+   while ((at = text.find(key, at)) != std::string::npos) {
+      const bool line_start = at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r'
+         || text[at - 1] == ' ' || text[at - 1] == '\t';
+      std::size_t start = at + key.size();
+      std::size_t end = start;
+      while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) ++end;
+      if (line_start && end > start) return text.substr(start, end - start);
+      at = start;
+   }
+   return {};
+}
+
+static void refresh_library(const std::vector<TechniqueView> &techniques)
+{
+   MenuState &menu = state();
+   std::set<std::string> loaded;
+   for (const TechniqueView &technique : techniques) {
+      loaded.insert(ascii_lower(technique.effect_name));
+   }
+
+   menu.library.clear();
+   std::set<std::string> seen;
+   const auto push = [&](const fs::path &file, const fs::path &relative, const fs::path &root) {
+      const std::string name = file.filename().u8string();
+      const std::string key = ascii_lower(name);
+      if (loaded.count(key) != 0 || !seen.insert(key).second) return;
+      menu.library.push_back(LibraryEntry{name, relative, file, root});
+   };
+
+   const auto scan_tree = [&](const fs::path &root) {
+      std::error_code walk;
+      for (fs::recursive_directory_iterator it(root, walk), end; !walk && it != end; it.increment(walk)) {
+         if (!it->is_regular_file(walk)) continue;
+         if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
+         push(it->path(), it->path().lexically_relative(root), root);
+      }
+   };
+   const auto scan_flat = [&](const fs::path &root) {
+      std::error_code walk;
+      for (fs::directory_iterator it(root, walk), end; !walk && it != end; it.increment(walk)) {
+         if (!it->is_regular_file(walk)) continue;
+         if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
+         push(it->path(), it->path().filename(), root);
+      }
+   };
+
+   wchar_t profile[32768]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
+      const fs::path person = fs::path(profile) / "PrismShade" / "user-effects";
+      scan_tree(person / "Shaders");
+      scan_flat(person);
+   }
+   scan_tree(menu.addon_directory / "reshade-shaders" / "Shaders");
+
+   std::sort(menu.library.begin(), menu.library.end(), [](const LibraryEntry &left, const LibraryEntry &right) {
+      return left.relative.u8string() < right.relative.u8string();
+   });
+}
+
+static void append_loaded(const fs::path &relative)
+{
+   wchar_t profile[32768]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
+   const fs::path list = fs::path(profile) / "PrismShade" / "loaded-effects.txt";
+   const std::string line = relative.u8string();
+   const std::string existing = read_small_text(list);
+   if (existing.find(line) != std::string::npos) return;
+
+   FILE *handle = nullptr;
+   if (_wfopen_s(&handle, list.c_str(), L"ab") == 0 && handle != nullptr) {
+      std::fputs(line.c_str(), handle);
+      std::fputs("\r\n", handle);
+      std::fclose(handle);
+   }
+}
+
+static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entry)
+{
+   MenuState &menu = state();
+   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
+   std::error_code error;
+   fs::create_directories(target, error);
+
+   const fs::path relative = entry.relative;
+   if (!relative.empty() && *relative.begin() == L"Community") {
+      fs::path root;
+      int parts = 0;
+      for (const auto &part : relative) {
+         root /= part;
+         if (++parts == 4) break;
+      }
+      fs::copy(entry.root / root, target / root,
+         fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+   } else {
+      fs::copy_file(entry.source, target / entry.source.filename(),
+         fs::copy_options::overwrite_existing, error);
+      // A loose effect may include headers sitting beside it.
+      std::error_code walk;
+      for (fs::directory_iterator it(entry.root, walk), end; !walk && it != end; it.increment(walk)) {
+         if (!it->is_regular_file(walk)) continue;
+         if (_wcsicmp(it->path().extension().c_str(), L".fxh") != 0) continue;
+         std::error_code copy;
+         fs::copy_file(it->path(), target / it->path().filename(),
+            fs::copy_options::overwrite_existing, copy);
+      }
+   }
+
+   if (error) {
+      menu.notice = "Could not load " + entry.name + ": " + error.message();
+      menu.notice_at = ImGui::GetTime();
+      return false;
+   }
+
+   append_loaded(relative);
+   menu.pending_effect = ascii_lower(entry.name);
+   menu.pending_technique = effect_technique(entry.source);
+   menu.notice = "Loading " + entry.name + "...";
+   menu.notice_at = ImGui::GetTime();
+   menu.library_scanned = 0;
+   runtime->reload_effect_next_frame(nullptr);
+   return true;
+}
+
+static void apply_pending_enable(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   if (menu.pending_effect.empty()) return;
+   for (const TechniqueView &technique : frame.techniques) {
+      if (ascii_lower(technique.effect_name) != menu.pending_effect) continue;
+      if (!menu.pending_technique.empty() && technique.name != menu.pending_technique) continue;
+      if (!technique.enabled) {
+         runtime->set_technique_state(technique.handle, true);
+         mark_preset_dirty();
+      }
+      menu.pending_effect.clear();
+      menu.pending_technique.clear();
+      menu.notice = "Loaded " + technique.effect_name + ".";
+      menu.notice_at = ImGui::GetTime();
+      break;
+   }
+}
+
+static void draw_library(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   const ULONGLONG now = GetTickCount64();
+   if (menu.library_scanned == 0 || now - menu.library_scanned > 5000) {
+      refresh_library(frame.techniques);
+      menu.library_scanned = now;
+   }
+
+   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
+   ImGui::InputTextWithHint("##librarysearch", "Search installed effects...", menu.library_search,
+      IM_ARRAYSIZE(menu.library_search));
+   ImGui::SameLine();
+   if (material_button("Rescan")) menu.library_scanned = 0;
+   ImGui::SameLine();
+   ImGui::TextDisabled("%d installed, not loaded", static_cast<int>(menu.library.size()));
+
+   const std::string query = ascii_lower(menu.library_search);
+   ImGui::PushTextWrapPos();
+   ImGui::TextDisabled("Adding one copies it into the live search path and compiles just that effect. "
+                       "Nothing else is loaded.");
+   ImGui::PopTextWrapPos();
+
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+   ImGui::BeginChild("##library-list", ImVec2(0, 0));
+   ImGui::PopStyleVar();
+
+   int shown = 0;
+   for (std::size_t index = 0; index < menu.library.size() && shown < 120; ++index) {
+      const LibraryEntry &entry = menu.library[index];
+      const std::string relative = entry.relative.u8string();
+      if (!query.empty() && ascii_lower(entry.name + " " + relative).find(query) == std::string::npos) continue;
+      ++shown;
+
+      ImGui::PushID(static_cast<int>(index));
+      if (ImGui::SmallButton("Add")) add_library_effect(runtime, entry);
+      ImGui::SameLine();
+      ImGui::TextUnformatted(entry.name.c_str());
+      if (!relative.empty()) {
+         ImGui::SameLine();
+         ImGui::TextDisabled("%s", relative.c_str());
+      }
+      ImGui::PopID();
+   }
+   if (shown == 0) {
+      ImGui::TextDisabled(menu.library.empty() ? "Every installed effect is loaded."
+                                               : "Nothing matches that search.");
+   }
+   ImGui::EndChild();
+
+   if (!menu.notice.empty() && ImGui::GetTime() - menu.notice_at < 6.0) {
+      ImGui::TextDisabled("%s", menu.notice.c_str());
+   }
+}
+
 void draw_page(effect_runtime *runtime, const FrameData &frame){
    tell_host_menu_is_open();
    MenuState &menu = state();
@@ -3785,6 +4036,8 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    if (menu.page == Page::dlss5 && !dlss5_installed()) {
       menu.page = Page::home;
    }
+
+   apply_pending_enable(runtime, frame);
 
    const std::vector<PageEntry> pages = page_entries();
    const PageEntry &entry = pages[page_index(menu.page)];
@@ -3797,6 +4050,8 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
+   } else if (menu.page == Page::library) {
+      draw_library(runtime, frame);
    } else if (menu.page == Page::performance) {
       draw_performance();
    } else if (menu.page == Page::dlss5) {

@@ -221,6 +221,59 @@ static void mirror_preset_effects(const std::filesystem::path &person,
    }
 }
 
+// Effects the person added from the in-game library. They live outside the preset
+// until they are enabled, but they were added on purpose, so they stay in the
+// search path across sessions.
+static void mirror_loaded_effects(const std::filesystem::path &person,
+   const std::filesystem::path &target)
+{
+   wchar_t profile[32768]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
+   const std::filesystem::path list = std::filesystem::path(profile) / L"PrismShade" / L"loaded-effects.txt";
+
+   FILE *file = nullptr;
+   if (_wfopen_s(&file, list.c_str(), L"rb") != 0 || file == nullptr) return;
+   std::string text;
+   char buffer[4096];
+   std::size_t read = 0;
+   while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+   std::fclose(file);
+
+   const auto shaders = person / L"Shaders";
+   std::size_t start = 0;
+   while (start < text.size()) {
+      const std::size_t end = text.find('\n', start);
+      std::string line = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+      start = end == std::string::npos ? text.size() : end + 1;
+      if (line.empty()) continue;
+
+      std::filesystem::path source = shaders / std::filesystem::path(line);
+      if (!std::filesystem::exists(source)) source = person / std::filesystem::path(line);
+      if (!std::filesystem::is_regular_file(source)) continue;
+
+      const std::filesystem::path relative = source.lexically_relative(shaders);
+      std::filesystem::path root;
+      if (!relative.empty() && *relative.begin() == L"Community") {
+         int parts = 0;
+         for (const auto &part : relative) {
+            root /= part;
+            if (++parts == 4) break;
+         }
+      } else {
+         root = relative.parent_path();
+      }
+
+      if (root.empty()) {
+         std::error_code error;
+         std::filesystem::create_directories(target, error);
+         if (!error) link_file(source, target / relative.filename());
+         continue;
+      }
+      mirror_tree(shaders / root, target / root);
+   }
+}
+
 static void defaults()
 {
    const auto preset = directory / L"PrismShadePreset.ini";
@@ -285,6 +338,7 @@ static void defaults()
       }
 
       mirror_preset_effects(person, shaders / L"User", currentPreset);
+      mirror_loaded_effects(person, shaders / L"User");
       // Textures cost nothing until an effect samples them, and an effect that
       // needs one is already compiled only while it is in the preset.
       mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
@@ -415,6 +469,7 @@ struct RendererProcess {
    ProcessIdentity target{};
    ProcessIdentity identity{};
    Handle process;
+   ULONGLONG started = GetTickCount64();
 };
 
 static std::map<DWORD, RendererProcess> registeredRenderers;
@@ -433,6 +488,21 @@ static void collect_renderers()
       }
       std::printf("OVERLAY exited renderer=%u target=%u exit-observed=%u exit-code=%lu capture-ready=%u\n",
          renderer.identity.pid, renderer.target.pid, observed ? 1U : 0U, code, captureReady ? 1U : 0U);
+      // An overlay that dies within seconds of starting is almost always the
+      // neural consumer loaded into a process it does not fit. Take it out so the
+      // next Start still has FX, and say so.
+      if (code != 0 && GetTickCount64() - renderer.started < 10000) {
+         const auto neural = directory / L"winmm.dll";
+         const auto off = directory / L"winmm.dll.off";
+         std::error_code error;
+         if (std::filesystem::exists(neural, error)) {
+            std::filesystem::rename(neural, off, error);
+            if (!error) {
+               std::fputs("DLSS neural consumer disabled after an early overlay exit (winmm.dll.off)\n", stdout);
+               std::fflush(stdout);
+            }
+         }
+      }
       controlState.detach(renderer.target, renderer.identity);
       if (captureReady) std::printf("STATUS Open %s target=%u\n", utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
       iterator = registeredRenderers.erase(iterator);
