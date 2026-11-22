@@ -29,6 +29,8 @@ using namespace prismshade::windows;
 // click-through so it never eats input it cannot show, and the menu comes
 // back when the overlay does.
 static bool editing = false;
+// When the add-on last said its menu was on screen.
+static ULONGLONG menuSeenAt = 0;
 // Draw cost accumulator, reported once a second with the FRAME line.
 static double drawMsSum = 0.0;
 static unsigned drawCount = 0;
@@ -560,6 +562,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
             std::fflush(g_crashLog);
          }
+      } else if (key == OverlayMenu) {
+         menuSeenAt = GetTickCount64();
       } else if (key == OverlayRecord) {
          if (data != 0) {
             if (!recorder.active()) {
@@ -1168,7 +1172,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool focused = ownsForeground || unseenForeground;
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
-         const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
+         // While the add-on says its menu is on screen, the overlay stays up even
+         // when something else takes the foreground - a screenshot tool, Explorer,
+         // a browser. Before this, opening anything to capture or report the menu
+         // made the menu disappear, which is why it could never be photographed.
+         const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1500;
+         const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // Output scaling: the window is grown around the game's centre and the
