@@ -517,9 +517,33 @@ bool combo_with_buttons(const char *label, std::string_view items, int *value)
    ImGui::PushID(label);
    ImGui::SetNextItemWidth(item_width);
 
-   if (ImGui::BeginCombo("##value", has_value ? entries[static_cast<std::size_t>(*value)].c_str() : nullptr)) {
-      changed |= select_from_items(entries, value);
-      ImGui::EndCombo();
+   // An inline list, not a combo popup.
+   //
+   // The overlay is click-through until the person turns editing on, and a popup is
+   // its own window: it can open behind this one, or be dismissed by the click that
+   // the game receives next. Opening the choices in place has neither problem, and
+   // they close on the choice itself.
+   const ImGuiID list = ImGui::GetID("##value");
+   bool expanded = ImGui::GetStateStorage()->GetInt(list, 0) != 0;
+   const char *current = has_value ? entries[static_cast<std::size_t>(*value)].c_str() : "Choose";
+   if (ImGui::Button(current, ImVec2(item_width, 0.0f))) {
+      expanded = !expanded;
+      ImGui::GetStateStorage()->SetInt(list, expanded ? 1 : 0);
+   }
+
+   if (expanded) {
+      const float list_height = ImGui::GetFrameHeightWithSpacing() * 6.0f;
+      if (ImGui::BeginChild("##items", ImVec2(item_width, list_height), ImGuiChildFlags_Borders)) {
+         for (int index = 0; index < count; ++index) {
+            const bool selected_item = index == *value;
+            if (ImGui::Selectable(entries[static_cast<std::size_t>(index)].c_str(), selected_item)) {
+               *value = index;
+               changed = true;
+               ImGui::GetStateStorage()->SetInt(list, 0);
+            }
+         }
+      }
+      ImGui::EndChild();
    }
 
    changed |= step_through_items(count, value, button_size, button_spacing);

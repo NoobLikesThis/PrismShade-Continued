@@ -42,7 +42,7 @@ const GROUPS: readonly { title: string; items: readonly Item[] }[] = [
          },
          {
             page: "captures",
-            label: "Captures",
+            label: "Post processing",
             icon: <RiMovie2Line size={18} aria-hidden="true" />,
             active: <RiMovie2Fill size={18} aria-hidden="true" />,
          },

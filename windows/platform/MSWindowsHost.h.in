@@ -31,6 +31,10 @@ inline constexpr unsigned OverlayFramePacing = 3;
 inline constexpr unsigned OverlayCounters = 4;
 // Returns an OverlayDepthStatus value; no texture or pointer crosses this query.
 inline constexpr unsigned OverlayDepth = 5;
+// The add-on posts this every frame its menu is on screen. The overlay treats a
+// recent one as "the person is in the menu" and makes its window take clicks,
+// instead of waiting for a chord nobody was told about.
+inline constexpr unsigned OverlayMenu = 6;
 // LPARAM 1: the overlay keeps its depth attachment so the driver's
 // post-processing can sample scene depth. LPARAM 0: it withholds it, which is
 // what happens while ReShade's own effects are on - one effect chain at a time.

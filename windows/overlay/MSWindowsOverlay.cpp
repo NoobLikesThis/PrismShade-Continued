@@ -30,6 +30,10 @@ using namespace prismshade::windows;
 // click-through so it never eats input it cannot show, and the menu comes
 // back when the overlay does.
 static bool editing = false;
+// When the add-on last said its menu was on screen. A menu that is open has to be
+// clickable, and asking the person to press a chord they were never told about is
+// how the overlay ended up un-clickable for everyone who pressed Home instead.
+static ULONGLONG menuSeenAt = 0;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
@@ -566,6 +570,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
             std::fflush(g_crashLog);
          }
+      } else if (key == OverlayMenu) {
+         // The add-on says its menu is on screen. Treat it as a request to take
+         // clicks until it stops saying so.
+         menuSeenAt = GetTickCount64();
       } else if (key == OverlayRecord) {
          if (data != 0) {
             if (!recorder.active()) {
@@ -1270,6 +1278,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
+
+      // The add-on says when its menu is on screen. While it is, the window takes
+      // clicks; when it stops saying so, the window goes back to click-through.
+      // Before this, Home showed a menu nobody could touch unless they knew the
+      // separate input chord.
+      if (!preview && !check) {
+         const bool menuOnScreen = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 500;
+         if (menuOnScreen != editing) switch_input(window, menuOnScreen);
+      }
+
       if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor

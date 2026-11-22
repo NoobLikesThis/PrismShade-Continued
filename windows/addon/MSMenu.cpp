@@ -3346,7 +3346,19 @@ void draw_depth_pill(ImVec2 row_origin, float row_right)
    ImGui::SetCursorScreenPos(after);
 }
 
+// The menu is on screen, so the overlay should be taking clicks. Posted every frame
+// it draws: the overlay treats silence as "menu closed" and goes back to
+// click-through on its own.
+void tell_host_menu_is_open()
+{
+   Keybinds &keys = state().keybinds;
+   if (keys.input_message == 0 || keys.game_window == nullptr) return;
+
+   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayMenu, 0);
+}
+
 void draw_page(effect_runtime *runtime, const FrameData &frame){
+   tell_host_menu_is_open();
    MenuState &menu = state();
 
    const ImVec2 titleOrigin = ImGui::GetCursorScreenPos();

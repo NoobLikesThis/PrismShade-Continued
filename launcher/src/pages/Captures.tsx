@@ -102,10 +102,10 @@ export function Captures() {
       <div className="page">
          <header className="page__head">
             <div>
-               <h1 className="page__title">Captures</h1>
+               <h1 className="page__title">Post processing</h1>
                <p className="page__lede">
-                  Takes recorded from the menu's Record switch. Each folder holds colour video and the depth sidecar
-                  beside it.
+                  Takes recorded from the menu's Record switch. Each holds colour video and the depth sidecar; render
+                  one again at another size, or open the folder and take it elsewhere.
                </p>
             </div>
             <div className="captures__tools">
@@ -136,7 +136,7 @@ export function Captures() {
             <p className="muted">Reading the captures folder…</p>
          ) : captures.length === 0 ? (
             <p className="muted">
-               No takes yet. Turn on Record in the in-game menu; a folder appears here when you stop.
+               No takes yet. Turn on Record in the in-game menu; a take appears here when you stop.
             </p>
          ) : (
             <div className="captures">
