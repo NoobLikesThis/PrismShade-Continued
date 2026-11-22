@@ -93,12 +93,20 @@ if ($NoGuard) {
     $build = Resolve-UnderRoot "out/windows-x64"
 } elseif (-not $SkipWindows) {
     Step "Configuring the spoofed build tree"
-    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
+    # PRISMSHADE_PROTECT encrypts marked literals at configure time; the spoofed
+    # distribution is the only place it is on, so a development tree stays readable.
+    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
     & cmake --build $build --config Release --target overlay injector --parallel
     if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
+
+    Step "Checking the protected data matches the sources"
+    # A literal edited after configure would leave the binary decoding a stale value.
+    $protectData = Join-Path (Resolve-Path $build) "generated/MSProtectData.h"
+    & python (Join-Path $root "tools/msprotect.py") --root $root check --output $protectData
+    if ($LASTEXITCODE -ne 0) { throw "msprotect data is stale; re-run the build" }
 }
 
 $spoofArtifacts = Join-Path $build "artifacts"

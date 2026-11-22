@@ -29,6 +29,25 @@ option(PRISMSHADE_RUNTIME_DIAG "Write the raw runtime step log to C:\\Users\\Pub
 # structure and the per-function boundaries a reader recovers by inspecting the
 # shipped image; the metadata pass that follows the build is pe_scrub.py.
 option(PRISMSHADE_HARDENED "Build shipped targets with whole-program optimisation and no debug information." OFF)
+# Build-time encryption of marked string and integer literals (tools/msprotect.py).
+# Off for development: the macros expand to their arguments, so nothing changes.
+# The spoofed distribution turns it on, which removes the configuration templates,
+# pipe names and kit prose from .rdata.
+option(PRISMSHADE_PROTECT "Encrypt marked string and integer literals at build time." OFF)
+if(PRISMSHADE_PROTECT)
+   find_package(Python3 REQUIRED COMPONENTS Interpreter)
+   set(PRISMSHADE_PROTECT_OUTPUT "${CMAKE_BINARY_DIR}/generated/MSProtectData.h")
+   execute_process(
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/msprotect.py"
+              --root "${CMAKE_CURRENT_SOURCE_DIR}/.."
+              generate --output "${PRISMSHADE_PROTECT_OUTPUT}"
+      RESULT_VARIABLE protect_result)
+   if(NOT protect_result EQUAL 0)
+      message(FATAL_ERROR "msprotect generation failed")
+   endif()
+   include_directories("${CMAKE_BINARY_DIR}/generated")
+   add_compile_definitions(MS_PROTECT_ENABLED=1)
+endif()
 set_property(CACHE PRISMSHADE_WINDOWS_OVERLAY_NAME PROPERTY STRINGS "overlay.exe" "eurotrucks2.exe")
 if(NOT PRISMSHADE_WINDOWS_OVERLAY_NAME STREQUAL "overlay.exe"
    AND NOT PRISMSHADE_WINDOWS_OVERLAY_NAME STREQUAL "eurotrucks2.exe")

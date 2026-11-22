@@ -9,6 +9,7 @@
 #include "MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
 #include "../platform/MSConsoleMirror.h"
+#include "../platform/MSProtect.h"
 
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -48,7 +49,7 @@ static bool hookCapture = false;
 static bool close_with_app()
 {
    wchar_t flag[8]{};
-   return GetEnvironmentVariableW(L"PRISMSHADE_CLOSE_ROBLOX", flag, 8) > 0 && flag[0] == L'1';
+   return GetEnvironmentVariableW(MS_WSTR(0x0201, L"PRISMSHADE_CLOSE_ROBLOX"), flag, 8) > 0 && flag[0] == L'1';
 }
 
 static NOTIFYICONDATAW tray{};
@@ -139,7 +140,7 @@ static void defaults()
    if (!std::filesystem::exists(preset)) {
       FILE *file = open_file(preset.c_str(), L"w");
       if (file) {
-         std::fputs("Techniques=\nTechniqueSorting=\n", file);
+         std::fputs(MS_STR(0x0202, "Techniques=\nTechniqueSorting=\n"), file);
          std::fclose(file);
       }
    }
@@ -174,7 +175,7 @@ static void defaults()
    // its log shows `...\Shaders\**;...\user-effects\**` failing to resolve as one
    // path, error 123 - so the person's folder cannot be a second entry. It is mirrored
    // into the kit under the one glob instead.
-   const std::string wanted = ".\\reshade-shaders\\Shaders\\**";
+   const std::string wanted = MS_STR(0x020f, ".\\reshade-shaders\\Shaders\\**");
 
    if (!userEffects.empty()) {
       const std::filesystem::path person(userEffects);
@@ -216,7 +217,7 @@ static void defaults()
       }
    }
 
-   const std::string key = "EffectSearchPaths=";
+   const std::string key = MS_STR(0x0203, "EffectSearchPaths=");
    const std::size_t line = text.find(key);
    if (line != std::string::npos) {
       const std::size_t end = text.find('\n', line);
@@ -230,8 +231,12 @@ static void defaults()
    if (text.empty()) {
       FILE *file = open_file(config.c_str(), L"w");
       if (!file) return;
-      std::fprintf(file, "[GENERAL]\nEffectSearchPaths=%s\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
-                        "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n", wanted.c_str());
+      // Written in pieces: the template is a configuration map, and a format string
+      // with %s in it cannot be protected.
+      std::fputs(MS_STR(0x0210, "[GENERAL]\nEffectSearchPaths="), file);
+      std::fputs(wanted.c_str(), file);
+      std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
+                               "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
       std::fclose(file);
       return;
    }
@@ -241,7 +246,7 @@ static void defaults()
       const std::size_t end = text.find('\n', at);
       text.replace(at, end == std::string::npos ? std::string::npos : end - at, key + wanted);
    } else {
-      text += "\nEffectSearchPaths=" + wanted + "\n";
+      text += MS_STR(0x0204, "\nEffectSearchPaths=") + wanted + "\n";
    }
 
    FILE *file = open_file(config.c_str(), L"w");
@@ -413,12 +418,12 @@ static bool prepare_window_capture(Session &session)
 static void apply_session_settings(const std::filesystem::path &folder)
 {
    FILE *file = nullptr;
-   if (_wfopen_s(&file, (folder / L"Session.ini").c_str(), L"rb") != 0 || !file) {
+   if (_wfopen_s(&file, (folder / MS_WSTR(0x0205, L"Session.ini")).c_str(), L"rb") != 0 || !file) {
       // No file: a session started outside the window. Clear anything inherited so a
       // previous session's numbers cannot leak into this one.
-      SetEnvironmentVariableW(L"PRISMSHADE_OUTPUT", nullptr);
-      SetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", nullptr);
-      SetEnvironmentVariableW(L"PRISMSHADE_RECORD_FPS", nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020c, L"PRISMSHADE_OUTPUT"), nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020d, L"PRISMSHADE_FRAMEGEN"), nullptr);
+      SetEnvironmentVariableW(MS_WSTR(0x020e, L"PRISMSHADE_RECORD_FPS"), nullptr);
       return;
    }
 
@@ -449,9 +454,9 @@ static void apply_session_settings(const std::filesystem::path &folder)
       SetEnvironmentVariableW(name, wide.c_str());
    };
 
-   apply(L"PRISMSHADE_OUTPUT", value("outputHeight"), false);
-   apply(L"PRISMSHADE_FRAMEGEN", value("frameGeneration"), true);
-   apply(L"PRISMSHADE_RECORD_FPS", value("captureFps"), false);
+   apply(MS_WSTR(0x0206, L"PRISMSHADE_OUTPUT"), value(MS_STR(0x0207, "outputHeight")), false);
+   apply(MS_WSTR(0x0208, L"PRISMSHADE_FRAMEGEN"), value(MS_STR(0x0209, "frameGeneration")), true);
+   apply(MS_WSTR(0x020a, L"PRISMSHADE_RECORD_FPS"), value(MS_STR(0x020b, "captureFps")), false);
 }
 
 static bool begin(Session &session, bool control)

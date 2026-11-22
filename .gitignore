@@ -16,3 +16,6 @@ logs/
 depth-dump.bmp
 depth-dump.png
 soak-final.log
+
+# msprotect build seed: per-checkout, never shipped.
+.msprotect.seed

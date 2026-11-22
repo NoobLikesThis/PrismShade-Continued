@@ -1,6 +1,7 @@
 #include "MSOverlayRender.h"
 #include "MSRecorder.h"
 #include "../platform/MSOverlayDepth.h"
+#include "../platform/MSProtect.h"
 #include "MSFramePacer.h"
 #include "MSInputShortcut.h"
 #include "MSOverlayFeed.h"
@@ -330,7 +331,7 @@ static bool capture_region(HWND target, UINT frameWidth, UINT frameHeight, Captu
 static CaptureMode requested_capture_mode()
 {
    wchar_t value[16]{};
-   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_CAPTURE", value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0101, L"PRISMSHADE_CAPTURE"), value, static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
    const bool fits = length > 0 && length < sizeof(value) / sizeof(value[0]);
    return fits ? capture_mode(value) : CaptureMode::Automatic;
 }
@@ -347,7 +348,7 @@ static bool client_area_region(UINT frameWidth, UINT frameHeight, CaptureRegion 
 static UINT requested_output_height()
 {
    wchar_t value[16]{};
-   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_OUTPUT", value,
+   const DWORD length = GetEnvironmentVariableW(MS_WSTR(0x0102, L"PRISMSHADE_OUTPUT"), value,
       static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
    if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return 0;
    const UINT height = static_cast<UINT>(_wtoi(value));
@@ -588,7 +589,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                   std::uint32_t fps = 30;
                   {
                      wchar_t rate[16]{};
-                     if (GetEnvironmentVariableW(L"PRISMSHADE_RECORD_FPS", rate, 16) > 0) {
+                     if (GetEnvironmentVariableW(MS_WSTR(0x0103, L"PRISMSHADE_RECORD_FPS"), rate, 16) > 0) {
                         const long asked = wcstol(rate, nullptr, 10);
                         if (asked >= 90) fps = 120;
                         else if (asked >= 45) fps = 60;
@@ -665,7 +666,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    outputHeight = requested_output_height();
    const bool frameGeneration = [] {
       wchar_t value[8]{};
-      return GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", value,
+      return GetEnvironmentVariableW(MS_WSTR(0x0104, L"PRISMSHADE_FRAMEGEN"), value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
    WNDCLASSW windowClass{};
@@ -726,7 +727,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // the PrismShade menu reads this at its initialization and can say that
    // effects which read depth have none.
    // Depth is supplied externally on both paths, so no "none" notice is published.
-   SetEnvironmentVariableW(L"PRISMSHADE_DEPTH", nullptr);
+   SetEnvironmentVariableW(MS_WSTR(0x0105, L"PRISMSHADE_DEPTH"), nullptr);
    // Depth is always on for the loading path; clear any inherited notice so the
    // menu cannot report that depth effects have nothing to read.
    // Inherited notices are cleared so the menu cannot report depth as absent.
