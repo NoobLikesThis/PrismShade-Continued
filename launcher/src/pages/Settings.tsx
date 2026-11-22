@@ -183,7 +183,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(frameGeneration) => update({ frameGeneration })}
                />
             </Row>
-            <Row title="Depth capture" text="Always on in this build: the capture DLL loads into Roblox so effects that read scene depth work.">
+            <Row title="Depth capture" text="Always on: the client's own depth surface is published from inside the game and sampled by the overlay, so effects that read scene depth work.">
                <span className="pill">On</span>
             </Row>
             {problem !== null ? <p className="prefs__problem">{problem}</p> : null}

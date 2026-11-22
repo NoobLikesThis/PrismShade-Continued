@@ -1010,8 +1010,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
+      // The client's own shared surface is scene depth by definition: it is the
+      // buffer the game rendered with. The GPU probe only ever confirmed a
+      // reconstructed take, so it must not be the only thing that can promote the
+      // status - that is what left the menu saying "No scene depth" while effects
+      // were sampling real depth.
       sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady,
-         renderer->depth_validated());
+         renderer->depth_validated() || renderer->shared_depth_live());
       RECT targetBounds{};
       bool showGame = false;
       if (preview) {
