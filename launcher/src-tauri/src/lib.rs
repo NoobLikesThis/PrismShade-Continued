@@ -228,6 +228,11 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // the watcher, which meant a controller that was already running - the
    // normal case when the console is left open between sessions - skipped it
    // entirely and every session came up with no depth host at all.
+   // An overlay from an older install, or one whose ReShade never loaded, keeps the
+   // launcher from opening this one - and Home then talks to a process with no menu.
+   // Both are self-healed here rather than left to Task Manager.
+   clear_stale_overlays(&dir, &running);
+
    let settings = load_settings(&app)?;
 
    // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
@@ -256,6 +261,59 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
       open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
    }
    started
+}
+
+// Closes any overlay that is not this kit's own file, and any whose last session
+// could not load ReShade. WM_CLOSE first, because it lets the process clean up; a
+// process that does not answer within two seconds is ended, because a hung overlay
+// would otherwise block every session after it.
+fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
+   if !running.overlay {
+      return;
+   }
+
+   let expected = kit::overlay_name(kit_dir).map(|name| kit_dir.join(name));
+   let ours = expected.as_ref().and_then(|path| path.canonicalize().ok());
+   let foreign = ours
+      .as_ref()
+      .and_then(|_| running.overlay_path.as_ref())
+      .and_then(|path| path.canonicalize().ok())
+      .is_none_or(|actual| Some(&actual) != ours.as_ref());
+
+   // The log from the last session says whether ReShade initialised. A session that
+   // logged load=0 has no menu, whatever the window looks like.
+   let unhealthy = kit_dir
+      .join("logs")
+      .is_dir()
+      .then(|| logs::newest(&kit_dir.join("logs"), "overlay-"))
+      .flatten()
+      .map(|file| {
+         let tail = logs::tail_text(&file);
+         tail.contains("RESHADE overlay-process load=0")
+      })
+      .unwrap_or(false);
+
+   if !foreign && !unhealthy {
+      return;
+   }
+
+   let _ = control::stop_session();
+   std::thread::sleep(std::time::Duration::from_millis(1200));
+
+   let survivors = processes::snapshot(kit::overlay_name(kit_dir).unwrap_or("overlay.exe"));
+   for pid in survivors.overlay_pids {
+      let mut command = std::process::Command::new("taskkill");
+      command.args(["/PID", &pid.to_string(), "/F", "/T"]);
+      #[cfg(windows)]
+      {
+         use std::os::windows::process::CommandExt;
+         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+         command.creation_flags(CREATE_NO_WINDOW);
+      }
+      let _ = command.status();
+   }
+
+   std::thread::sleep(std::time::Duration::from_millis(400));
 }
 
 // A bootstrapper with an update to apply takes a minute on a slow disk, so the

@@ -8,6 +8,12 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, Update
 pub struct Running {
    pub injector: bool,
    pub overlay: bool,
+   /// Where the running overlay lives. A second copy - an older install, a stale
+   /// extraction - is what makes a session appear to do nothing: the launcher sees
+   /// "an overlay is already running" and leaves it alone.
+   pub overlay_path: Option<std::path::PathBuf>,
+   /// Every running overlay, so a stale one can be closed by pid.
+   pub overlay_pids: Vec<u32>,
    pub roblox: Vec<u32>,
 }
 
@@ -93,7 +99,13 @@ fn snapshot_fresh(overlay_name: &str) -> Running {
       );
    }
 
-   let mut running = Running { injector: false, overlay: false, roblox: Vec::new() };
+   let mut running = Running {
+      injector: false,
+      overlay: false,
+      overlay_path: None,
+      overlay_pids: Vec::new(),
+      roblox: Vec::new(),
+   };
 
    for entry in named.drain(..) {
       let beside = system.process(entry.pid).and_then(|process| {
@@ -106,6 +118,10 @@ fn snapshot_fresh(overlay_name: &str) -> Running {
          && !is_roblox_client(&entry.name, || beside_library(beside.as_deref()))
       {
          running.overlay = true;
+         if running.overlay_path.is_none() {
+            running.overlay_path = beside.clone();
+         }
+         running.overlay_pids.push(entry.pid.as_u32());
       } else if is_roblox_client(&entry.name, || beside_library(beside.as_deref())) {
          running.roblox.push(entry.pid.as_u32());
       }

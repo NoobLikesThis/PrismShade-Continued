@@ -9,6 +9,7 @@
 
 Unicode true
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !ifndef OUTFILE
    !define OUTFILE "PrismShade-Setup.exe"
@@ -48,16 +49,66 @@ VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 !define MUI_ICON "${ICON_FILE}"
 !define MUI_UNICON "${ICON_FILE}"
 
+; MUI_BGCOLOR tints the welcome and finish panels; every other page is a plain
+; Win32 dialog with the system's own colours, which is why the install page came up
+; white. This paints the dialog and its controls in the app's palette, on every page.
+!define LVM_SETBKCOLOR 0x1001
+!define LVM_SETTEXTCOLOR 0x1024
+!define LVM_SETTEXTBKCOLOR 0x1026
+
+Function theme_page
+   SetCtlColors $HWNDPARENT "F4F4F8" "0F0F14"
+
+   ; Status line, details log, and the "Show details" button.
+   GetDlgItem $0 $HWNDPARENT 1006
+   ${If} $0 != 0
+      SetCtlColors $0 "F4F4F8" "0F0F14"
+   ${EndIf}
+   GetDlgItem $0 $HWNDPARENT 1000
+   ${If} $0 != 0
+      SetCtlColors $0 "9AA0AD" "0F0F14"
+   ${EndIf}
+   GetDlgItem $0 $HWNDPARENT 1004
+   ${If} $0 != 0
+      SetCtlColors $0 "F4F4F8" "0F0F14"
+   ${EndIf}
+
+   ; The components list keeps the system colours: theming a ListView needs
+   ; owner-draw, and a failed enumeration here ran on the page callback - the setup
+   ; came up and never drew. White list, dark page, working installer.
+
+   ; Back, Next, Cancel.
+   GetDlgItem $0 $HWNDPARENT 1
+   ${If} $0 != 0
+      SetCtlColors $0 "F4F4F8" "1A1B22"
+   ${EndIf}
+   GetDlgItem $0 $HWNDPARENT 2
+   ${If} $0 != 0
+      SetCtlColors $0 "F4F4F8" "1A1B22"
+   ${EndIf}
+   GetDlgItem $0 $HWNDPARENT 3
+   ${If} $0 != 0
+      SetCtlColors $0 "F4F4F8" "1A1B22"
+   ${EndIf}
+FunctionEnd
+
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_WELCOME
 ; Without this page an optional section has nowhere to be ticked: it exists in the
 ; script, the files are in the installer, and the person never sees a checkbox.
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_DIRECTORY
+!define MUI_PAGE_HEADER_TEXT "Installing"
+!define MUI_PAGE_HEADER_SUBTEXT "Please wait while PrismShade is installed."
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_INSTFILES
 
 ; Offer to open it when the copy is done, the way a modern setup does.
 !define MUI_FINISHPAGE_RUN "$INSTDIR\PrismShade.exe"
 !define MUI_FINISHPAGE_RUN_TEXT "Open PrismShade"
+!define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
