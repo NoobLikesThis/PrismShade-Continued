@@ -483,3 +483,11 @@ kbd {
    border: 1px solid var(--line);
    background: var(--raise);
 }
+
+.dlss-modes {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 8px;
+   margin: 12px 0 4px;
+}
+

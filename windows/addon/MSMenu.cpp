@@ -3460,6 +3460,8 @@ void draw_about()
 // The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
 // here can assume the add-on and the effect are on disk. It still has to say when
 // the card is not the one the model was built for, and when a runtime is missing.
+bool dlss_neural_mode();
+
 void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
@@ -3479,6 +3481,12 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
    const bool nvidia = name.find("nvidia") != std::string::npos || name.find("geforce") != std::string::npos
       || name.find("rtx") != std::string::npos || name.find("quadro") != std::string::npos;
    const bool series50 = gpu.find("RTX 50") != std::string::npos;
+   const bool neural = dlss_neural_mode();
+
+   shell_section("Pipeline");
+   ImGui::TextUnformatted(neural ? "DLSS 5 - neural rendering on top of Super Resolution"
+                                 : "DLSS 4.5 - Super Resolution (DLAA), no neural pass");
+   ImGui::TextDisabled("Switch pipeline on the launcher's DLSS page; restart the overlay after.");
 
    shell_section("The card");
    ImGui::PushTextWrapPos();
@@ -3489,21 +3497,21 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
       ImGui::TextUnformatted(gpu.c_str());
    }
 
-   // A 50-series card gets no warning at all; 40 and below, and every non-NVIDIA
-   // card, gets the sentence that stops them chasing a broken picture.
-   if (!series50) {
+   // The 50-series requirement belongs to the neural pass, not to 4.5. In 4.5 mode
+   // only a non-NVIDIA card gets a warning at all.
+   if (!nvidia || (neural && !series50)) {
       ImGui::Spacing();
       ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.74f, 0.36f, 1.0f));
       if (!nvidia) {
-         ImGui::TextWrapped("DLSS 5 needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
+         ImGui::TextWrapped("DLSS needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
             gpu.empty() ? "This adapter" : gpu.c_str());
       } else {
-         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one: the plain DLAA "
-                            "pass may run, but the neural pass can fail to create.",
+         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one. Choose DLSS 4.5 "
+                            "on the launcher's DLSS page for Super Resolution on this card.",
             gpu.c_str());
       }
       ImGui::PopStyleColor();
-   } else {
+   } else if (neural) {
       ImGui::Spacing();
       ImGui::TextDisabled("RTX 50 series: the card this model was built for.");
    }
@@ -3611,9 +3619,25 @@ constexpr PageEntry kBasePages[] = {
 };
 
 constexpr PageEntry kDlss5Page = {
-   Page::dlss5, "DLSS 5", "DLSS 5",
-   "Neural rendering for the frame the overlay already presents.",
+   Page::dlss5, "DLSS", "DLSS",
+   "DLSS 4.5 Super Resolution or DLSS 5 neural rendering, for the frame the overlay presents.",
 };
+
+// The launcher stores which pipeline was chosen next to the downloaded pieces.
+// 4.5 is DLAA only and works on any RTX card; 5 adds the neural pass.
+bool dlss_neural_mode()
+{
+   wchar_t profile[32768]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return true;
+   FILE *file = nullptr;
+   const fs::path state = fs::path(profile) / "PrismShade" / "dlss5" / "state.json";
+   if (_wfopen_s(&file, state.c_str(), L"rb") != 0 || file == nullptr) return true;
+   char text[512]{};
+   const std::size_t read = std::fread(text, 1, sizeof(text) - 1, file);
+   std::fclose(file);
+   const std::string body(text, read);
+   return body.find("\"mode\":\"dlss45\"") == std::string::npos;
+}
 
 // The DLSS 5 page exists only while the feeder is in this kit. A page that cannot
 // do anything is worse than no page, and a session without the feeder must not
