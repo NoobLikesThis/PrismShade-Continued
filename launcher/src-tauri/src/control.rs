@@ -10,7 +10,7 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 // Depth is armed by the launcher's own supervisor for every session, so the watcher
 // no longer carries a switch for it: a session without depth is not a session this
 // launcher starts.
-pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
+pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
    let injector = kit_dir.join("injector.exe");
 
    if !injector.is_file() {
@@ -20,6 +20,9 @@ pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
    let mut command = Command::new(&injector);
 
    command.current_dir(kit_dir);
+   // The controller decides whether ending it ends the game: 1 kills the adopted
+   // client with the job, 0 leaves it running.
+   command.env("PRISMSHADE_CLOSE_ROBLOX", if close_roblox { "1" } else { "0" });
 
    #[cfg(windows)]
    {

@@ -236,9 +236,17 @@ static bool begin(Session &session, bool control)
 {
    if (!prepare(session)) return false;
    session.job.reset(CreateJobObjectW(nullptr, nullptr));
+   // Whether closing PrismShade closes the game with it. The launcher passes the
+   // person's choice in the environment; the default is to leave the game running.
    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-   limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+   wchar_t closeFlag[8]{};
+   const bool closeWithApp = GetEnvironmentVariableW(L"PRISMSHADE_CLOSE_ROBLOX", closeFlag, 8) > 0
+      && closeFlag[0] == L'1';
+   if (closeWithApp) {
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+   }
    if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+   std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
    const auto overlay = directory / OverlayExecutable;
    std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
    STARTUPINFOW startupInfo{};

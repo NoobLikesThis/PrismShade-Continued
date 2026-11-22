@@ -93,6 +93,9 @@ pub struct Settings {
    // launcher offers, or None for the default (bootstrapper, then newest client).
    // Re-validated at launch, because a stored path is data, not permission.
    pub roblox_target: Option<String>,
+   // Whether stopping PrismShade ends the game with it. Off by default: closing a
+   // panel is not a reason to close someone's game.
+   pub close_roblox_with_app: bool,
    // Press Start and Roblox boots first - through the bootstrapper when one is
    // installed, so the version and settings the person actually uses come up.
    pub auto_launch_roblox: bool,
@@ -113,6 +116,7 @@ impl Default for Settings {
          kit_dir: None,
          start_watcher_with_app: false,
          auto_launch_roblox: false,
+         close_roblox_with_app: false,
          roblox_target: None,
          settings_revision: SETTINGS_REVISION,
       }

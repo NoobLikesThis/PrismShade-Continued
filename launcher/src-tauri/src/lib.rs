@@ -251,7 +251,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
       return Ok(());
    }
 
-   let started = control::start_watcher(&dir);
+   let started = control::start_watcher(&dir, settings.close_roblox_with_app);
    if started.is_ok() {
       open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
    }

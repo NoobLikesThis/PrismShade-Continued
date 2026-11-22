@@ -19,6 +19,7 @@ export interface Settings {
    kitDir: string | null;
    startWatcherWithApp: boolean;
    autoLaunchRoblox: boolean;
+   closeRobloxWithApp: boolean;
    robloxTarget: string | null;
    settingsRevision: number;
 }

@@ -50,6 +50,7 @@ const DEFAULTS: Settings = {
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    autoLaunchRoblox: false,
+   closeRobloxWithApp: false,
    robloxTarget: null,
    settingsRevision: 0,
 };
