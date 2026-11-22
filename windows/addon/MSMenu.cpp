@@ -252,6 +252,9 @@ struct MenuState {
    Keybinds keybinds;
    Launcher launcher;
    FrameStats frame_stats;
+   // Whether a take is running. The overlay owns the files; this is the switch's
+   // own state, and it is reset when a new session starts.
+   bool recording = false;
    // The simple window's width as last drawn, so a readout in a left corner
    // can stay clear of it.
    float window_width = 0.0f;
@@ -1881,6 +1884,22 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    ImGui::SetItemTooltip("ReShade's full editor for this chain.");
    removal_notice(runtime);
    ImGui::Spacing();
+
+   // Record: one switch, and the overlay owns the files. It writes colour.mp4 and
+   // depth.bin under Videos\PrismShade Captures, one folder per take.
+   {
+      MenuState &menu = state();
+      bool recording = menu.recording;
+      if (shell_toggle_row("##record", "Record",
+             "Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.", &recording)) {
+         menu.recording = recording;
+         Keybinds &keys = menu.keybinds;
+         if (keys.input_message != 0 && keys.game_window != nullptr) {
+            PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord,
+               recording ? 1 : 0);
+         }
+      }
+   }
 
    float bottom = shell_toggle_row_height(false) * 2.0f + style.ItemSpacing.y * 3.0f;
 

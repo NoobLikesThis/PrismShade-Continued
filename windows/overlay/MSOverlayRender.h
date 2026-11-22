@@ -55,6 +55,9 @@ public:
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.
    bool read_color(UINT x, UINT y, unsigned char *bgra);
+   // The frame as the recorder needs it: colour rows top down and the depth the
+   // frame was drawn with, both on the CPU. Only called while a recording runs.
+   bool read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
    ID3D11Device *device() const { return device_.Get(); }
    // The depth-stencil the overlay writes this frame, as a shader resource so
    // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
@@ -119,6 +122,8 @@ private:
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;
    Pointer<ID3D11Texture2D> controlReadback_;
+   Pointer<ID3D11Texture2D> recordColor_;
+   Pointer<ID3D11Texture2D> recordDepth_;
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;

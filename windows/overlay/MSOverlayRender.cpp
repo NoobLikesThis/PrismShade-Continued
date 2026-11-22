@@ -292,6 +292,58 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    return true;
 }
 
+bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height)
+{
+   if (!color_ || !outputDepth_) return false;
+   D3D11_TEXTURE2D_DESC colour{};
+   color_->GetDesc(&colour);
+
+   if (!recordColor_) {
+      D3D11_TEXTURE2D_DESC staging = colour;
+      staging.BindFlags = 0;
+      staging.MiscFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.Usage = D3D11_USAGE_STAGING;
+      if (!succeeded(device_->CreateTexture2D(&staging, nullptr, recordColor_.GetAddressOf()))) return false;
+   }
+   if (!recordDepth_) {
+      D3D11_TEXTURE2D_DESC staging{};
+      outputDepth_->GetDesc(&staging);
+      staging.BindFlags = 0;
+      staging.MiscFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.Usage = D3D11_USAGE_STAGING;
+      staging.Format = DXGI_FORMAT_R32_TYPELESS;
+      if (!succeeded(device_->CreateTexture2D(&staging, nullptr, recordDepth_.GetAddressOf()))) return false;
+   }
+
+   context_->CopyResource(recordColor_.Get(), color_.Get());
+   context_->CopyResource(recordDepth_.Get(), outputDepth_.Get());
+
+   D3D11_MAPPED_SUBRESOURCE mappedColor{};
+   if (!succeeded(context_->Map(recordColor_.Get(), 0, D3D11_MAP_READ, 0, &mappedColor))) return false;
+   width = colour.Width;
+   height = colour.Height;
+   bgra.resize(static_cast<std::size_t>(width) * height * 4);
+   for (UINT y = 0; y < height; ++y) {
+      std::memcpy(bgra.data() + static_cast<std::size_t>(y) * width * 4,
+         static_cast<const std::uint8_t *>(mappedColor.pData) + static_cast<std::size_t>(y) * mappedColor.RowPitch,
+         static_cast<std::size_t>(width) * 4);
+   }
+   context_->Unmap(recordColor_.Get(), 0);
+
+   D3D11_MAPPED_SUBRESOURCE mappedDepth{};
+   if (!succeeded(context_->Map(recordDepth_.Get(), 0, D3D11_MAP_READ, 0, &mappedDepth))) return false;
+   depth.resize(static_cast<std::size_t>(width) * height);
+   for (UINT y = 0; y < height; ++y) {
+      std::memcpy(depth.data() + static_cast<std::size_t>(y) * width,
+         static_cast<const std::uint8_t *>(mappedDepth.pData) + static_cast<std::size_t>(y) * mappedDepth.RowPitch,
+         static_cast<std::size_t>(width) * sizeof(float));
+   }
+   context_->Unmap(recordDepth_.Get(), 0);
+   return true;
+}
+
 bool OverlayRender::read_color(UINT x, UINT y, unsigned char *bgra)
 {
    if (!color_ || !bgra) return false;

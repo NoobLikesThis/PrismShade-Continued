@@ -35,6 +35,9 @@ inline constexpr unsigned OverlayDepth = 5;
 // post-processing can sample scene depth. LPARAM 0: it withholds it, which is
 // what happens while ReShade's own effects are on - one effect chain at a time.
 inline constexpr unsigned OverlayDriverDepth = 6;
+// LPARAM 1 starts a recording into the folder this build uses for captures,
+// LPARAM 0 stops it.
+inline constexpr unsigned OverlayRecord = 7;
 
 // When the overlay draws: once per display refresh, only when the game shows
 // a new frame, or at most a set number of times a second.

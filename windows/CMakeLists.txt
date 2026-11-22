@@ -43,7 +43,7 @@ file(WRITE "${CMAKE_BINARY_DIR}/artifacts/windows-kit.json"
    "{\"overlay_executable\":\"${PRISMSHADE_WINDOWS_OVERLAY_NAME}\"}\n")
 
 add_library(prismshade_windows_transport STATIC transport/MSWindowsFrame.cpp transport/MSDepthPacket.cpp
-   transport/MSDepthCodec.cpp)
+   transport/MSDepthCodec.cpp transport/MSRecording.cpp)
 target_link_libraries(prismshade_windows_transport PUBLIC ntdll)
 target_include_directories(prismshade_windows_transport PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/transport")
 target_compile_features(prismshade_windows_transport PUBLIC cxx_std_17)
@@ -137,7 +137,7 @@ if(WIN32)
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)
    add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
-      overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc)
+      overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc overlay/MSRecorder.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")

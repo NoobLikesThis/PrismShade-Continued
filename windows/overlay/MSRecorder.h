@@ -1,0 +1,56 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+// A take: colour video plus the depth sidecar, in a folder of its own.
+//
+// The split is the macOS recorder's, and it is the reason a take is useful twice:
+// the video is what the person watches, the sidecar is what a tool re-processes
+// without needing the game again.
+namespace prismshade::windows {
+
+class Recorder {
+public:
+   Recorder();
+   ~Recorder();
+   Recorder(const Recorder &) = delete;
+   Recorder &operator=(const Recorder &) = delete;
+
+   // Creates the folder and opens both writers. `colourWidth`/`colourHeight` are
+   // what the video is encoded at; the depth sidecar is written at half of them.
+   bool start(const std::filesystem::path &folder, std::uint32_t colourWidth, std::uint32_t colourHeight,
+      std::string &problem);
+   void stop();
+
+   bool active() const { return active_; }
+   // Colour is BGRA rows, top down; depth is the same frame's depth, full size.
+   void submit(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height, const float *depth,
+      std::uint32_t depthWidth, std::uint32_t depthHeight);
+
+   std::uint64_t frames() const { return frames_; }
+   std::uint64_t bytes() const { return bytes_; }
+   const std::filesystem::path &folder() const { return folder_; }
+   const std::string &videoState() const { return videoState_; }
+
+private:
+   struct Video;
+
+   bool active_ = false;
+   std::filesystem::path folder_;
+   std::FILE *depth_ = nullptr;
+   std::unique_ptr<Video> video_;
+   std::string videoState_ = "not started";
+   std::uint32_t depthWidth_ = 0;
+   std::uint32_t depthHeight_ = 0;
+   std::uint64_t frames_ = 0;
+   std::uint64_t bytes_ = 0;
+   std::vector<std::uint8_t> encoded_;
+   std::vector<float> reduced_;
+   std::int64_t startedMicroseconds_ = 0;
+};
+
+} // namespace prismshade::windows

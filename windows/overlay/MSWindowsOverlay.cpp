@@ -1,4 +1,5 @@
 #include "MSOverlayRender.h"
+#include "MSRecorder.h"
 #include "../platform/MSOverlayDepth.h"
 #include "MSFramePacer.h"
 #include "MSInputShortcut.h"
@@ -39,6 +40,13 @@ static bool inputChordChanged = false;
 static bool inputHotkeyRegistered = false;
 static bool inputFailureLogged = false;
 static UINT overlayMessage = 0;
+// One take at a time; started and stopped from the menu.
+static Recorder recorder;
+static ULONGLONG lastRecordedAt = 0;
+// The size the recorder is given, kept here because the message that starts a take
+// arrives on the window thread and the renderer lives in the loop.
+static std::uint32_t recordWidth = 1920;
+static std::uint32_t recordHeight = 1080;
 static InputShortcut inputShortcut;
 // The add-on's frame-rate limit and what the Performance page reads.
 static FramePacer pacer;
@@ -528,6 +536,43 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          if (g_crashLog != nullptr) {
             std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
             std::fflush(g_crashLog);
+         }
+      } else if (key == OverlayRecord) {
+         if (data != 0) {
+            if (!recorder.active()) {
+               wchar_t folder[MAX_PATH]{};
+               wchar_t captures[MAX_PATH]{};
+               if (GetEnvironmentVariableW(L"USERPROFILE", folder, MAX_PATH) > 0) {
+                  _snwprintf_s(captures, MAX_PATH, _TRUNCATE, L"%ls\\Videos\\PrismShade Captures", folder);
+                  std::filesystem::path take = captures;
+                  SYSTEMTIME stamp{};
+                  GetLocalTime(&stamp);
+                  wchar_t name[64]{};
+                  _snwprintf_s(name, 64, _TRUNCATE, L"take-%04u%02u%02u-%02u%02u%02u", stamp.wYear, stamp.wMonth,
+                     stamp.wDay, stamp.wHour, stamp.wMinute, stamp.wSecond);
+                  take /= name;
+                  std::string problem;
+                  RECT client{};
+                  if (IsWindow(window) && GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
+                     recordWidth = static_cast<std::uint32_t>(client.right);
+                     recordHeight = static_cast<std::uint32_t>(client.bottom);
+                  }
+                  if (recorder.start(take, recordWidth, recordHeight, problem)) {
+                     std::fprintf(g_crashLog, "RECORD start folder=%ls video=%s\n", take.c_str(),
+                        recorder.videoState().c_str());
+                  } else {
+                     std::fprintf(g_crashLog, "RECORD start failed reason=%s\n", problem.c_str());
+                  }
+               }
+            }
+         } else if (recorder.active()) {
+            recorder.stop();
+            if (g_crashLog != nullptr) {
+               std::fprintf(g_crashLog, "RECORD stop frames=%llu bytes=%llu\n",
+                  static_cast<unsigned long long>(recorder.frames()),
+                  static_cast<unsigned long long>(recorder.bytes()));
+               std::fflush(g_crashLog);
+            }
          }
       } else if (key == OverlayDepth) {
          return static_cast<LRESULT>(sceneDepthStatus);
@@ -1134,6 +1179,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
          counters.presented_frames = renderer->presented();
+         // Recording reads the frame back to the CPU, so it runs at 30 a second:
+         // the video is 30 fps and the sidecar carries the same frames, which keeps
+         // the pairing exact and the cost predictable.
+         if (recorder.active() && GetTickCount64() - lastRecordedAt >= 33) {
+            std::vector<std::uint8_t> colourBytes;
+            std::vector<float> depthPixels;
+            UINT frameWidthOut = 0;
+            UINT frameHeightOut = 0;
+            if (renderer->read_frame(colourBytes, depthPixels, frameWidthOut, frameHeightOut)) {
+               lastRecordedAt = GetTickCount64();
+               recorder.submit(colourBytes.data(), frameWidthOut, frameHeightOut, depthPixels.data(), frameWidthOut,
+                  frameHeightOut);
+            }
+         }
       } else if (currentColor && !windowCapture) {
          // A pass that does not draw still waits for the next composition,
          // so the loop keeps picking the game's frames up once per refresh
