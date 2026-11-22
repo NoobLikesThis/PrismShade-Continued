@@ -170,9 +170,19 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
    Ok(result)
 }
 
-// Where a selected effect lives in the kit once installed.
+// Where every installed effect lives: the person's own folder, not the kit. The kit
+// is replaced on every update; this folder is not, and the controller puts it on
+// ReShade's search path beside the kit's library.
+fn effects_root(kit_dir: &Path) -> PathBuf {
+   match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+      Some(profile) => profile.join("PrismShade").join("user-effects"),
+      None => kit_dir.join("reshade-shaders/Shaders"),
+   }
+}
+
+// Where a selected effect lives once installed.
 fn installed_file(kit_dir: &Path, source: &Source) -> PathBuf {
-   kit_dir.join("reshade-shaders/Shaders").join(source.installed_path())
+   effects_root(kit_dir).join(source.installed_path())
 }
 
 fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
@@ -182,7 +192,7 @@ fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
       path: PathBuf::new(),
       archive_url: format!("https://codeload.github.com/crosire/reshade-shaders/zip/{revision}"),
    };
-   let header_root = kit_dir.join("reshade-shaders/Shaders/Community").join(&source.namespace).join("Shaders");
+   let header_root = effects_root(kit_dir).join("Community").join(&source.namespace).join("Shaders");
    if header_root.join("ReShade.fxh").is_file() && header_root.join("ReShadeUI.fxh").is_file() { return Ok(()); }
    let bytes = fetch_archive(&source.archive_url)?;
    let files = prepare_package(&bytes, &[source.clone()])?;
@@ -245,7 +255,9 @@ fn prepare_package(bytes: &[u8], sources: &[Source]) -> Result<Vec<(PathBuf, Vec
 }
 
 fn write_package(kit_dir: &Path, files: &[(PathBuf, Vec<u8>)], sources: &[Source]) -> Result<(), String> {
-   let root = kit_dir.join("reshade-shaders");
+   // The package paths already carry "Shaders/..." and "Textures/..."; the root is the
+   // user's folder, so a reinstall replaces the kit without touching a single effect.
+   let root = effects_root(kit_dir);
    for (relative, contents) in files {
       let destination = root.join(relative);
       fs::create_dir_all(destination.parent().unwrap()).map_err(|error| format!("Could not create collection folder: {error}"))?;
@@ -269,10 +281,16 @@ pub fn list_installed(kit_dir: &Path) -> Vec<String> {
          }
       }
    }
-   let root = kit_dir.join("reshade-shaders/Shaders");
+   // Both roots: the kit's own library, and everything installed since.
    let mut names = Vec::new();
-   collect(&root, &root, &mut names);
+   for root in [effects_root(kit_dir), kit_dir.join("reshade-shaders/Shaders")] {
+      if !root.is_dir() {
+         continue;
+      }
+      collect(&root, &root, &mut names);
+   }
    names.sort();
+   names.dedup();
    names.dedup();
    names
 }
