@@ -403,6 +403,57 @@ static bool prepare_window_capture(Session &session)
    return true;
 }
 
+// The window writes the session's output height, frame generation and capture rate
+// into Session.ini before a session starts. The overlay reads them from its
+// environment - and the overlay the controller starts inherits this process's block.
+// Without this, the controller's own automatic start carried none of them: frame
+// generation and output scaling ran on their defaults while the window's copy of the
+// same settings never reached a process, because the launcher only starts an overlay
+// when none is running, and the controller's is already up by then.
+static void apply_session_settings(const std::filesystem::path &folder)
+{
+   FILE *file = nullptr;
+   if (_wfopen_s(&file, (folder / L"Session.ini").c_str(), L"rb") != 0 || !file) {
+      // No file: a session started outside the window. Clear anything inherited so a
+      // previous session's numbers cannot leak into this one.
+      SetEnvironmentVariableW(L"PRISMSHADE_OUTPUT", nullptr);
+      SetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", nullptr);
+      SetEnvironmentVariableW(L"PRISMSHADE_RECORD_FPS", nullptr);
+      return;
+   }
+
+   std::string text;
+   char buffer[4096];
+   std::size_t read = 0;
+   while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+   std::fclose(file);
+
+   const auto value = [&](const char *key) -> std::string {
+      const std::string wanted = std::string(key) + "=";
+      std::size_t at = text.find(wanted);
+      while (at != std::string::npos && at != 0 && text[at - 1] != '\n') at = text.find(wanted, at + 1);
+      if (at == std::string::npos) return {};
+      const std::size_t start = at + wanted.size();
+      const std::size_t end = text.find('\n', start);
+      std::string found = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
+      while (!found.empty() && (found.back() == '\r' || found.back() == ' ')) found.pop_back();
+      return found;
+   };
+
+   const auto apply = [](const wchar_t *name, const std::string &raw, bool keepZero) {
+      if (raw.empty() || (!keepZero && raw == "0")) {
+         SetEnvironmentVariableW(name, nullptr);
+         return;
+      }
+      const std::wstring wide(raw.begin(), raw.end());
+      SetEnvironmentVariableW(name, wide.c_str());
+   };
+
+   apply(L"PRISMSHADE_OUTPUT", value("outputHeight"), false);
+   apply(L"PRISMSHADE_FRAMEGEN", value("frameGeneration"), true);
+   apply(L"PRISMSHADE_RECORD_FPS", value("captureFps"), false);
+}
+
 static bool begin(Session &session, bool control)
 {
    if (!prepare(session)) return false;
@@ -416,6 +467,7 @@ static bool begin(Session &session, bool control)
    }
    if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
+   apply_session_settings(directory);
    const auto overlay = directory / OverlayExecutable;
    std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
    STARTUPINFOW startupInfo{};

@@ -286,6 +286,61 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
 
    // Whatever was staged has been adopted; a copy left behind would be re-read forever.
    let _ = fs::remove_dir_all(&pending);
+
+   discard_mirror_copies(&keep);
+}
+
+// One build shipped with the mirror inside the kit, and the upgrade adopted it as if
+// it were the person's own: `Shaders/User` and `Textures/User` became a second copy of
+// the whole library. A mirror folder is removed only when every file under it already
+// exists beside it; a unique file is left where it is.
+fn discard_mirror_copies(keep: &Path) {
+   for (mirror, original) in [
+      (keep.join("Shaders").join("User"), keep.join("Shaders")),
+      (keep.join("Textures").join("User"), keep.join("Textures")),
+   ] {
+      if !mirror.is_dir() {
+         continue;
+      }
+
+      let mut unique = false;
+      let mut stack = vec![mirror.clone()];
+      while let Some(directory) = stack.pop() {
+         let Ok(entries) = fs::read_dir(&directory) else {
+            unique = true;
+            break;
+         };
+         for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+               unique = true;
+               break;
+            };
+            if kind.is_dir() {
+               stack.push(path);
+               continue;
+            }
+            if !kind.is_file() {
+               continue;
+            }
+            let Ok(relative) = path.strip_prefix(&mirror) else {
+               unique = true;
+               break;
+            };
+            if !original.join(relative).is_file() {
+               unique = true;
+               break;
+            }
+         }
+         if unique {
+            break;
+         }
+      }
+
+      if !unique {
+         let _ = fs::remove_dir_all(&mirror);
+      }
+   }
 }
 
 // The same carry-across, for a caller that extracted the kit itself. The pending
@@ -332,6 +387,16 @@ fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path
          let Ok(relative) = path.strip_prefix(root) else {
             continue;
          };
+
+         // The controller's own mirror lives inside the kit. It is not someone's work:
+         // adopting it doubled the library on every upgrade, and the next session
+         // mirrored it again, one folder deeper each time.
+         let layout = relative.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+         if layout.starts_with("shaders/user/") || layout.starts_with("shaders/imported/")
+            || layout.starts_with("textures/user/") {
+            continue;
+         }
+
          let target = keep.join(relative);
          if target.exists() {
             continue;
@@ -405,6 +470,14 @@ mod tests {
       fs::write(from.join("Shaders/Community/example/Custom.fx"), "the person's own").unwrap();
       fs::write(from.join("Textures/example/lut.png"), "texture").unwrap();
       fs::write(from.join("licence.txt"), "not an effect, still theirs").unwrap();
+      // The controller's mirror is not someone's work and must stay out of the
+      // person's folder; adopting it doubled the library on every upgrade.
+      fs::create_dir_all(from.join("Shaders/User/Community/example")).unwrap();
+      fs::create_dir_all(from.join("Shaders/Imported")).unwrap();
+      fs::create_dir_all(from.join("Textures/User/example")).unwrap();
+      fs::write(from.join("Shaders/User/Community/example/Custom.fx"), "mirror").unwrap();
+      fs::write(from.join("Shaders/Imported/Loose.fx"), "mirror").unwrap();
+      fs::write(from.join("Textures/User/example/lut.png"), "mirror").unwrap();
 
       let shipped: std::collections::HashSet<String> =
          ["prismshadecolor.fx".to_string()].into_iter().collect();
@@ -415,6 +488,33 @@ mod tests {
       assert!(keep.join("licence.txt").is_file());
       assert!(!keep.join("Shaders/PrismShadeColor.fx").exists());
       assert!(!from.join("Shaders/Community/example/Custom.fx").exists());
+      assert!(!keep.join("Shaders/User").exists());
+      assert!(!keep.join("Shaders/Imported").exists());
+      assert!(!keep.join("Textures/User").exists());
+      assert!(from.join("Shaders/User/Community/example/Custom.fx").is_file());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn a_mirror_copy_is_discarded_but_a_unique_file_in_it_is_kept() {
+      let base = std::env::temp_dir().join(format!("prismshade-mirror-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let keep = base.join("user-effects");
+
+      // A mirror: every file has an original beside it.
+      fs::create_dir_all(keep.join("Shaders/Community/example")).unwrap();
+      fs::create_dir_all(keep.join("Shaders/User/Community/example")).unwrap();
+      fs::write(keep.join("Shaders/Community/example/Custom.fx"), "original").unwrap();
+      fs::write(keep.join("Shaders/User/Community/example/Custom.fx"), "original").unwrap();
+
+      // A folder with one file that exists nowhere else: not a mirror.
+      fs::create_dir_all(keep.join("Textures/User/example")).unwrap();
+      fs::write(keep.join("Textures/User/example/only-here.png"), "unique").unwrap();
+
+      discard_mirror_copies(&keep);
+
+      assert!(!keep.join("Shaders/User").exists());
+      assert!(keep.join("Textures/User/example/only-here.png").is_file());
       let _ = fs::remove_dir_all(&base);
    }
 

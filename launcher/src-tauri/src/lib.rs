@@ -234,6 +234,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    clear_stale_overlays(&dir, &running);
 
    let settings = load_settings(&app)?;
+   write_session_file(&dir, &settings);
 
    // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
    // of ours is started, so a machine with no Roblox reports why instead of
@@ -330,6 +331,23 @@ const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // With `wait_for_client` the thread holds the overlay until a client this app
 // booted is up, so a bootstrapper's update does not put an empty overlay on
 // screen for a minute. A session that is stopped during the wait gives up on it.
+// The overlay the controller starts is not the one this process starts: the controller
+// spawns it first, and the window only starts one when none is running. Writing the
+// numbers into the kit is how both routes see the same session - the controller reads
+// this file immediately before it creates the overlay process.
+fn write_session_file(dir: &std::path::Path, settings: &Settings) {
+   let contents = format!(
+      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\n",
+      settings.output_scale.height(),
+      u8::from(settings.frame_generation),
+      settings.capture_fps.value(),
+   );
+
+   if let Err(error) = std::fs::write(dir.join("Session.ini"), contents) {
+      std::eprintln!("session file: {error}");
+   }
+}
+
 fn open_overlay_soon(
    dir: PathBuf,
    output_height: u32,
