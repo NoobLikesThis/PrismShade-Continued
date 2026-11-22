@@ -7,8 +7,10 @@ use crate::kit;
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
 // The kit's watcher keeps its live console open, as it does when it is double-clicked.
-// hook_capture enables DLL injection for depth: without it only colour is captured.
-pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
+// Depth is armed by the launcher's own supervisor for every session, so the watcher
+// no longer carries a switch for it: a session without depth is not a session this
+// launcher starts.
+pub fn start_watcher(kit_dir: &Path) -> Result<(), String> {
    let injector = kit_dir.join("injector.exe");
 
    if !injector.is_file() {
@@ -18,10 +20,6 @@ pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
    let mut command = Command::new(&injector);
 
    command.current_dir(kit_dir);
-
-   if hook_capture {
-      command.arg("--hook-capture");
-   }
 
    #[cfg(windows)]
    {
@@ -36,7 +34,12 @@ pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
       .map_err(|error| format!("could not start injector.exe: {error}"))
 }
 
-pub fn open_overlay(kit_dir: &Path, output_height: u32, frame_generation: bool) -> Result<(), String> {
+pub fn open_overlay(
+   kit_dir: &Path,
+   output_height: u32,
+   frame_generation: bool,
+   capture_fps: u32,
+) -> Result<(), String> {
    let name = kit::overlay_name(kit_dir).ok_or("the kit has no overlay executable")?;
 
    let mut command = Command::new(kit_dir.join(name));
@@ -49,6 +52,8 @@ pub fn open_overlay(kit_dir: &Path, output_height: u32, frame_generation: bool) 
       command.env_remove("PRISMSHADE_OUTPUT");
    }
    command.env("PRISMSHADE_FRAMEGEN", if frame_generation { "1" } else { "0" });
+   // The overlay sets the encoder's timeline from this and writes it into the take.
+   command.env("PRISMSHADE_RECORD_FPS", capture_fps.to_string());
 
    command
       .spawn()

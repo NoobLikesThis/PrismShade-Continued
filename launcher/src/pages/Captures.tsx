@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useState } from "react";
 import { RiDeleteBin6Line, RiFolderOpenLine, RiMovie2Line, RiRefreshLine } from "@remixicon/react";
 
-import { captureDelete, captureOpen, capturePresets, captureReveal, captureSetPreset, capturesList, type CaptureEntry } from "../api";
+import { captureDelete, captureOpen, capturePresets, captureRender, captureReveal, captureSetPreset, capturesList, type CaptureEntry } from "../api";
 
 // The Windows take folder, listed. Same shape as the macOS captures page: one row
-// per take with what it holds, and the three actions that are safe on someone
-// else's recording - open, reveal, delete.
+// per take with what it holds, the preset it is set to, and the actions that are
+// safe on someone else's recording - open, reveal, render, delete.
+//
+// Render runs the kit's own renderer over the take: decode, resample, encode. The
+// preset recorded on a row is carried into the render, not executed - ReShade has
+// no offline entry point, so a look that lives in a `.ini` needs the game.
 
 function formatBytes(bytes: number): string {
    if (bytes < 1024) return `${bytes} B`;
@@ -20,7 +24,7 @@ function formatBytes(bytes: number): string {
 }
 
 function caption(capture: CaptureEntry): string {
-   const parts = [`${capture.frames} frames`, formatBytes(capture.bytes)];
+   const parts = [`${capture.frames} frames`, `${capture.fps} fps`, formatBytes(capture.bytes)];
    if (!capture.hasVideo) parts.push("depth only");
    if (!capture.complete) parts.push("unfinished");
    return parts.join(" · ");
@@ -30,6 +34,9 @@ export function Captures() {
    const [captures, setCaptures] = useState<CaptureEntry[] | null>(null);
    const [presets, setPresets] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
+   const [rendering, setRendering] = useState<string | null>(null);
+   // What a render resamples to. 0 keeps the take's own size.
+   const [height, setHeight] = useState(0);
 
    const refresh = useCallback(async () => {
       try {
@@ -58,6 +65,26 @@ export function Captures() {
       [refresh],
    );
 
+   const render = useCallback(
+      async (capture: CaptureEntry) => {
+         setProblem(null);
+         setRendering(capture.path);
+
+         try {
+            const folder = await captureRender(capture.path, height);
+            // Show the result rather than leaving a person to guess where it went:
+            // the render lands in `rendered` inside the take's own folder.
+            await captureReveal(folder).catch(() => undefined);
+            await refresh();
+         } catch (failure) {
+            setProblem(String(failure));
+         } finally {
+            setRendering(null);
+         }
+      },
+      [height, refresh],
+   );
+
    const choose = useCallback(
       async (capture: CaptureEntry, preset: string) => {
          try {
@@ -80,10 +107,26 @@ export function Captures() {
                   beside it.
                </p>
             </div>
-            <button type="button" className="button" onClick={() => void refresh()}>
-               <RiRefreshLine size={14} aria-hidden="true" />
-               Refresh
-            </button>
+            <div className="captures__tools">
+               <label className="captures__height">
+                  <span className="muted">Render at</span>
+                  <select
+                     className="select"
+                     value={height}
+                     aria-label="Render height"
+                     onChange={(event) => setHeight(Number(event.target.value))}
+                  >
+                     <option value={0}>Take's size</option>
+                     <option value={1080}>1080p</option>
+                     <option value={1440}>1440p</option>
+                     <option value={2160}>2160p</option>
+                  </select>
+               </label>
+               <button type="button" className="button" onClick={() => void refresh()}>
+                  <RiRefreshLine size={14} aria-hidden="true" />
+                  Refresh
+               </button>
+            </div>
          </header>
 
          {problem !== null ? <p className="prefs__problem">{problem}</p> : null}
@@ -118,6 +161,15 @@ export function Captures() {
                            </option>
                         ))}
                      </select>
+                     <button
+                        type="button"
+                        className="button"
+                        disabled={!capture.hasVideo || rendering !== null}
+                        title="Renders the take again into a folder beside it"
+                        onClick={() => void render(capture)}
+                     >
+                        {rendering === capture.path ? "Rendering..." : "Render"}
+                     </button>
                      <button type="button" className="button" onClick={() => void captureOpen(capture.path)}>
                         Open
                      </button>

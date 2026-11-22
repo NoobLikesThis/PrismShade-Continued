@@ -20,6 +20,7 @@ import {
 import { PALETTES, useAppearance } from "../appearance";
 import { fromHex, type Rgb } from "../colour";
 import { AccentPicker } from "../components/controls";
+import { Greeting } from "../components/Greeting";
 import { Magnetic } from "../components/Magnetic";
 import type { Page } from "../components/Sidebar";
 import { PrismField } from "../components/PrismField";
@@ -137,16 +138,15 @@ export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefres
 
    return (
       <div className="home">
-         <header className="page-head">
-            <div>
-               <h1 className="page-title">Make it yours.</h1>
-               <p className="page-meta">A little color. A whole different feeling.</p>
-            </div>
-            <div className="page-head__accent">
-               <span className="page-head__label">Accent</span>
-               <AccentPicker value={accent} onChange={onAccent} />
-            </div>
-         </header>
+         <Greeting
+            subtitle={hero.text}
+            aside={
+               <div className="accent-inline">
+                  <span className="accent-inline__label">Accent</span>
+                  <AccentPicker value={accent} onChange={onAccent} />
+               </div>
+            }
+         />
 
          <motion.section className="stage" data-tone={hero.tone} {...RISE(0.02)}>
             <PrismField energy={hero.energy} tint={tint} className="stage__field" />

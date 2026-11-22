@@ -6,6 +6,7 @@ export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
 export type OutputScale = "off" | "p1080" | "p1440";
+export type CaptureFps = "thirty" | "sixty" | "oneTwenty";
 export interface Settings {
    onboarded: boolean;
    accent: Accent;
@@ -13,11 +14,11 @@ export interface Settings {
    animations: Animations;
    quality: Quality;
    outputScale: OutputScale;
+   captureFps: CaptureFps;
    frameGeneration: boolean;
    kitDir: string | null;
    startWatcherWithApp: boolean;
    autoLaunchRoblox: boolean;
-   hookCapture: boolean;
    settingsRevision: number;
 }
 
@@ -96,6 +97,11 @@ export function appInfo(): Promise<AppInfo> {
    return invoke<AppInfo>("app_info");
 }
 
+// The Windows account name, shown in the home greeting.
+export function accountName(): Promise<string> {
+   return invoke<string>("account_name");
+}
+
 export function getSettings(): Promise<Settings> {
    return invoke<Settings>("get_settings");
 }
@@ -131,6 +137,7 @@ export function startSession(): Promise<void> {
 
 export interface CaptureEntry {
    preset: string | null;
+   fps: number;
    name: string;
    path: string;
    bytes: number;
@@ -149,6 +156,11 @@ export function capturePresets(): Promise<string[]> {
 
 export function captureSetPreset(path: string, preset: string): Promise<void> {
    return invoke<void>("capture_set_preset", { path, preset });
+}
+
+// Renders the take again through the kit's renderer; height 0 keeps its size.
+export function captureRender(path: string, height: number): Promise<string> {
+   return invoke<string>("capture_render", { path, height });
 }
 
 export function captureOpen(path: string): Promise<void> {

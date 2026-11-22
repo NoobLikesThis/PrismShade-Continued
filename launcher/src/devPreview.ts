@@ -45,12 +45,12 @@ const DEFAULTS: Settings = {
    animations: "full",
    quality: "high",
    outputScale: "off",
+   captureFps: "thirty",
    frameGeneration: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    autoLaunchRoblox: false,
    settingsRevision: 0,
-   hookCapture: true,
 };
 
 const LOG = [
@@ -133,6 +133,8 @@ export function installPreview(scene: string): void {
             }
             case "app_info":
                return { version: "0.1.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
+            case "account_name":
+               return "Kai";
             case "get_settings":
                return settings;
             case "save_settings":

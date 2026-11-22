@@ -118,3 +118,36 @@ the fix is a different `RtlCompressBuffer` format rather than a new codec.
 - Stopping mid-take leaves a playable video and a truncated depth file that the
   header's frame count agrees with.
 - The cap stops the recording rather than the machine.
+## The renderer, and the rate a take is written at
+
+`prismshade-render.exe` is a second process beside the kit, not a button inside the
+overlay. ReShade has no offline entry point - it is a Present hook in a live
+process - so a render cannot run a `.ini` chain. What it does do is decode a take,
+resample it in PrismShade's own chain, and encode it again with the depth sidecar
+carried frame for frame.
+
+    prismshade-render <take folder> [--height N] [--fps N] [--out FOLDER]
+
+- Growing uses bilinear taps then the same unsharp the overlay's shader runs.
+- Shrinking averages the source area each target pixel covers; one bilinear tap on
+  a shrinking image is how a supersample turns into aliasing.
+- Depth is decoded from `depth.bin`, put back at frame size, and handed to the
+  writer, which reduces it again with its 2x2 median - so the render's depth is the
+  take's depth, not a re-quantised copy.
+- The rate comes from the take's `take.json`, written there when the take started.
+  A take from before the field renders at 30.
+- `render.json` in the output folder records the source, preset name, size, frames
+  and encoder state.
+
+Sample timestamps are handed over in 100-nanosecond units on a frame clock. Live
+recording reads the wall clock and converts once; an offline loop runs faster than
+playback, and a wall clock there makes samples overlap until the codec drops them.
+
+### Capture rate
+
+Settings offers 30, 60 and 120. The row says what it costs: a 60 fps take is twice
+the colour video of a 30 fps one and 120 is twice that again, with depth following
+the same count. The overlay reads `PRISMSHADE_RECORD_FPS`, clamps to those three,
+sets the encoder timeline, and writes the rate into the take.
+
+## What to verify before calling it done

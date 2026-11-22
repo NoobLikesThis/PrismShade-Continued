@@ -14,6 +14,8 @@ const MAGIC: &[u8; 8] = b"PSCAPT01";
 pub struct CaptureEntry {
    /// The preset this take is set to render with, when one has been chosen.
    pub preset: Option<String>,
+   /// The rate the take was written at; 30 for a take that predates the field.
+   pub fps: u32,
    pub name: String,
    pub path: String,
    pub bytes: u64,
@@ -88,12 +90,19 @@ pub fn list() -> Vec<CaptureEntry> {
          let path = entry.path();
          let has_video = path.join("color.mp4").is_file();
          let (frames, complete) = depth_frames(&path.join("depth.bin"));
-         let preset = fs::read_to_string(path.join("take.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|value| value.get("preset").and_then(|name| name.as_str()).map(str::to_string));
+         let take = take_document(&path);
+         let preset = take
+            .get("preset")
+            .and_then(|name| name.as_str())
+            .map(str::to_string);
+         let fps = take
+            .get("fps")
+            .and_then(|rate| rate.as_u64())
+            .map(|rate| rate as u32)
+            .unwrap_or(30);
          CaptureEntry {
             preset,
+            fps,
             name: entry.file_name().to_string_lossy().to_string(),
             path: path.to_string_lossy().to_string(),
             bytes: folder_bytes(&path),
@@ -107,6 +116,16 @@ pub fn list() -> Vec<CaptureEntry> {
    // Newest first: a take is named take-YYYYMMDD-HHMMSS, so the name sorts by time.
    captures.sort_by(|left, right| right.name.cmp(&left.name));
    captures
+}
+
+// What the take says about itself: the overlay writes the rate it was recorded at,
+// the page writes the preset, and neither may drop the other's keys.
+fn take_document(folder: &Path) -> serde_json::Value {
+   fs::read_to_string(folder.join("take.json"))
+      .ok()
+      .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+      .filter(|value| value.is_object())
+      .unwrap_or_else(|| serde_json::json!({}))
 }
 
 // The presets a take can be set to render with: the `.ini` files beside the
@@ -137,12 +156,62 @@ pub fn set_preset(path: &str, preset: &str) -> Result<(), String> {
    if !folder.is_dir() {
       return Err("that take is no longer on disk".into());
    }
-   let document = serde_json::json!({ "preset": preset });
+   let mut document = take_document(&folder);
+   document["preset"] = serde_json::Value::String(preset.to_string());
    fs::write(folder.join("take.json"), serde_json::to_string_pretty(&document).unwrap_or_default())
       .map_err(|error| format!("could not save the take's preset: {error}"))
 }
 
-pub fn open(path: &str) -> Result<(), String> {   let folder = PathBuf::from(path);
+// Runs the kit's renderer over a take: decode the video, resample to the height
+// asked for, encode beside the take. The renderer is its own process because the
+// overlay's chain lives inside a live Present hook.
+pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String> {
+   let exe = kit_dir.join("prismshade-render.exe");
+   if !exe.is_file() {
+      return Err("prismshade-render.exe is not in the kit folder. Re-extract the kit.".into());
+   }
+
+   let folder = PathBuf::from(path);
+   let Some(root) = root() else {
+      return Err("no captures folder".into());
+   };
+   let canonical_root = fs::canonicalize(&root).map_err(|error| error.to_string())?;
+   let canonical = fs::canonicalize(&folder).map_err(|error| error.to_string())?;
+   if !canonical.starts_with(&canonical_root) || canonical == canonical_root {
+      return Err("that is not a take folder".into());
+   }
+
+   let mut command = std::process::Command::new(&exe);
+   command.current_dir(kit_dir).arg(&canonical);
+   if height != 0 {
+      command.arg("--height").arg(height.to_string());
+   }
+
+   #[cfg(windows)]
+   {
+      use std::os::windows::process::CommandExt;
+      const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+      command.creation_flags(CREATE_NO_WINDOW);
+   }
+
+   let output = command
+      .output()
+      .map_err(|error| format!("could not start the renderer: {error}"))?;
+
+   if !output.status.success() {
+      let said = String::from_utf8_lossy(&output.stdout).trim().to_string();
+      return Err(if said.is_empty() {
+         format!("the renderer stopped with {}", output.status)
+      } else {
+         said
+      });
+   }
+
+   Ok(canonical.join("rendered").to_string_lossy().to_string())
+}
+
+pub fn open(path: &str) -> Result<(), String> {
+   let folder = PathBuf::from(path);
    if !folder.is_dir() {
       return Err("that take is no longer on disk".into());
    }

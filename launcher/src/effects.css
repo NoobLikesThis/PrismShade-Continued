@@ -1,6 +1,7 @@
 .effects-page { max-width: 940px; }
 .effects-page h2 { margin: 0; font: 600 18px/1.4 "Geist Variable", sans-serif; }
-.effects-starter { padding: 24px; }
+.effects-starter { padding: 0; }
+.effects-starter h2 { margin-bottom: 4px; font-size: 18px; font-weight: 650; }
 .effects-heading { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 8px; }
 .effects-note { color: var(--text-dim); font-size: 12px; line-height: 1.6; }
 .effects-selection, .effects-groups { min-width: 0; padding: 0; margin: 0; border: 0; }

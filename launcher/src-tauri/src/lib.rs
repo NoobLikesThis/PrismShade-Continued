@@ -92,6 +92,17 @@ fn get_settings(app: AppHandle) -> Result<Settings, String> {
    load_settings(&app)
 }
 
+// The name the greeting uses. The Windows account name is what a person sees on
+// their own machine, and it is the only name the launcher has without asking
+// Roblox for one.
+#[tauri::command]
+fn account_name() -> String {
+   std::env::var("USERNAME")
+      .ok()
+      .filter(|name| !name.trim().is_empty())
+      .unwrap_or_else(|| "there".to_string())
+}
+
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
    let clean = settings.sanitized();
@@ -198,15 +209,16 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    depth::start(dir.clone());
 
    let output_height = settings.output_scale.height();
+   let capture_fps = settings.capture_fps.value();
 
    if running.injector {
-      open_overlay_soon(dir, output_height, settings.frame_generation, booting);
+      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
       return Ok(());
    }
 
-   let started = control::start_watcher(&dir, settings.hook_capture);
+   let started = control::start_watcher(&dir);
    if started.is_ok() {
-      open_overlay_soon(dir, output_height, settings.frame_generation, booting);
+      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
    }
    started
 }
@@ -225,7 +237,13 @@ const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // With `wait_for_client` the thread holds the overlay until a client this app
 // booted is up, so a bootstrapper's update does not put an empty overlay on
 // screen for a minute. A session that is stopped during the wait gives up on it.
-fn open_overlay_soon(dir: PathBuf, output_height: u32, frame_generation: bool, wait_for_client: bool) {
+fn open_overlay_soon(
+   dir: PathBuf,
+   output_height: u32,
+   frame_generation: bool,
+   capture_fps: u32,
+   wait_for_client: bool,
+) {
    std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(2500));
       let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
@@ -254,7 +272,7 @@ fn open_overlay_soon(dir: PathBuf, output_height: u32, frame_generation: bool, w
       if processes::snapshot(name).overlay {
          return;
       }
-      if let Err(error) = control::open_overlay(&dir, output_height, frame_generation) {
+      if let Err(error) = control::open_overlay(&dir, output_height, frame_generation, capture_fps) {
          std::eprintln!("{error}");
       }
    });
@@ -301,7 +319,12 @@ async fn update_offsets(app: AppHandle) -> Result<offsets::OffsetsStatus, String
 #[tauri::command]
 fn open_overlay(app: AppHandle) -> Result<(), String> {
    let settings = load_settings(&app)?;
-   control::open_overlay(&kit_dir(&app)?, settings.output_scale.height(), settings.frame_generation)
+   control::open_overlay(
+      &kit_dir(&app)?,
+      settings.output_scale.height(),
+      settings.frame_generation,
+      settings.capture_fps.value(),
+   )
 }
 
 #[tauri::command]
@@ -326,6 +349,14 @@ fn capture_presets(app: AppHandle) -> Vec<String> {
 #[tauri::command]
 fn capture_set_preset(path: String, preset: String) -> Result<(), String> {
    captures::set_preset(&path, &preset)
+}
+
+// Renders a take again through the kit's own renderer. Height 0 keeps the take's
+// size, which is what a plain re-encode is; anything else resamples into it.
+#[tauri::command]
+fn capture_render(app: AppHandle, path: String, height: u32) -> Result<String, String> {
+   let dir = kit_dir(&app)?;
+   captures::render(&dir, &path, height)
 }
 
 #[tauri::command]
@@ -406,6 +437,7 @@ pub fn run() {
       .plugin(tauri_plugin_dialog::init())
       .invoke_handler(tauri::generate_handler![
          app_info,
+         account_name,
          get_settings,
          save_settings,
          kit_status,
@@ -420,6 +452,7 @@ pub fn run() {
          captures_list,
          capture_presets,
          capture_set_preset,
+         capture_render,
          capture_open,
          capture_reveal,
          capture_delete,

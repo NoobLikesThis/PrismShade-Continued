@@ -190,8 +190,20 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(frameGeneration) => update({ frameGeneration })}
                />
             </Row>
-            <Row title="Depth capture" text="Always on: the client's own depth surface is published from inside the game and sampled by the overlay, so effects that read scene depth work.">
-               <span className="pill">On</span>
+            <Row
+               title="Capture frame rate"
+               text="The rate takes are written at. Depth is recorded at the same rate either way, and every frame carries both. 60 is twice the colour video of 30, and 120 is twice that again: a 120 fps take at 1080p can run past 1 GB a minute on a detailed scene, so pick it when you have the disk and the scene cares."
+            >
+               <Segmented
+                  label="Capture frame rate"
+                  value={settings.captureFps}
+                  options={[
+                     { value: "thirty", label: "30" },
+                     { value: "sixty", label: "60" },
+                     { value: "oneTwenty", label: "120" },
+                  ]}
+                  onChange={(captureFps) => update({ captureFps })}
+               />
             </Row>
             {problem !== null ? <p className="prefs__problem">{problem}</p> : null}
          </Section>

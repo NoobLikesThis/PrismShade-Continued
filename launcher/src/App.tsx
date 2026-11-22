@@ -146,49 +146,50 @@ export default function App() {
             <Tooltip.Provider delayDuration={350}>
                <div className="shell">
                   {settings.onboarded ? <Backdrop /> : null}
-                  <TitleBar />
-                  <Sidebar page={page} onPage={setPage} running={session.running.injector} stage={session.reading.stage} />
-                  <main className="main">
-                     <div className="main__drag" data-tauri-drag-region />
-                     <AnimatePresence mode="wait" initial={false}>
-                        <motion.div
-                           key={page}
-                           className="main__page"
-                           initial={{ opacity: 0, y: 12, filter: "blur(4px)" }}
-                           animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                           exit={{ opacity: 0, y: -8, filter: "blur(4px)" }}
-                           transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-                        >
-                           {page === "home" ? (
-                              <Home
-                                 kit={kit}
-                                 roblox={roblox}
-                                 session={session}
-                                 offsets={offsets}
-                                 accent={settings.accent}
-                                 onAccent={(accent) => change({ ...settings, accent })}
-                                 onRefresh={refreshAll}
-                                 onNavigate={setPage}
-                                 autoBootRoblox={settings.autoLaunchRoblox}
-                              />
-                           ) : page === "shaders" ? (
-                              <Shaders kitDir={kit.dir} />
-                           ) : page === "captures" ? (
-                              <Captures />
-                           ) : page === "diagnostics" ? (
-                              <Diagnostics kit={kit} session={session} />
-                           ) : (
-                              <Settings
-                                 settings={settings}
-                                 kit={kit}
-                                 onChange={change}
-                                 onKitChanged={refreshAll}
-                                 onRestartOnboarding={() => change({ ...settings, onboarded: false })}
-                              />
-                           )}
-                        </motion.div>
-                     </AnimatePresence>
-                  </main>
+                  <TitleBar running={session.running.injector} stage={session.reading.stage} />
+                  <div className="shell__body">
+                     <Sidebar page={page} onPage={setPage} />
+                     <main className="main">
+                        <AnimatePresence mode="wait" initial={false}>
+                           <motion.div
+                              key={page}
+                              className="main__page"
+                              initial={{ opacity: 0, y: 12, filter: "blur(4px)" }}
+                              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
+                              exit={{ opacity: 0, y: -8, filter: "blur(4px)" }}
+                              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                           >
+                              {page === "home" ? (
+                                 <Home
+                                    kit={kit}
+                                    roblox={roblox}
+                                    session={session}
+                                    offsets={offsets}
+                                    accent={settings.accent}
+                                    onAccent={(accent) => change({ ...settings, accent })}
+                                    onRefresh={refreshAll}
+                                    onNavigate={setPage}
+                                    autoBootRoblox={settings.autoLaunchRoblox}
+                                 />
+                              ) : page === "shaders" ? (
+                                 <Shaders kitDir={kit.dir} />
+                              ) : page === "captures" ? (
+                                 <Captures />
+                              ) : page === "diagnostics" ? (
+                                 <Diagnostics kit={kit} session={session} />
+                              ) : (
+                                 <Settings
+                                    settings={settings}
+                                    kit={kit}
+                                    onChange={change}
+                                    onKitChanged={refreshAll}
+                                    onRestartOnboarding={() => change({ ...settings, onboarded: false })}
+                                 />
+                              )}
+                           </motion.div>
+                        </AnimatePresence>
+                     </main>
+                  </div>
                   <AnimatePresence>
                      {!settings.onboarded ? (
                         <Onboarding

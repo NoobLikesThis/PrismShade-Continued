@@ -22,8 +22,10 @@ public:
 
    // Creates the folder and opens both writers. `colourWidth`/`colourHeight` are
    // what the video is encoded at; the depth sidecar is written at half of them.
+   // `fps` is the timeline the video is written on: 30 by default, up to 120 for a
+   // person who wants it and has the disk for it.
    bool start(const std::filesystem::path &folder, std::uint32_t colourWidth, std::uint32_t colourHeight,
-      std::string &problem);
+      std::uint32_t fps, std::string &problem);
    void stop();
 
    bool active() const { return active_; }
@@ -31,10 +33,17 @@ public:
    void submit(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height, const float *depth,
       std::uint32_t depthWidth, std::uint32_t depthHeight);
 
+   // The same, at a presentation time the caller owns, in 100-nanosecond units. The live path reads the wall
+   // clock; the offline renderer runs faster than real time and has to hand the
+   // encoder a frame clock instead, or the samples overlap and the codec drops them.
+   void submit_at(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height, const float *depth,
+      std::uint32_t depthWidth, std::uint32_t depthHeight, std::int64_t pts);
+
    std::uint64_t frames() const { return frames_; }
    std::uint64_t bytes() const { return bytes_; }
    const std::filesystem::path &folder() const { return folder_; }
    const std::string &videoState() const { return videoState_; }
+   std::uint32_t fps() const { return fps_; }
 
 private:
    struct Video;
@@ -44,6 +53,7 @@ private:
    std::FILE *depth_ = nullptr;
    std::unique_ptr<Video> video_;
    std::string videoState_ = "not started";
+   std::uint32_t fps_ = 30;
    std::uint32_t depthWidth_ = 0;
    std::uint32_t depthHeight_ = 0;
    std::uint64_t frames_ = 0;

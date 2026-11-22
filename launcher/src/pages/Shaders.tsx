@@ -99,7 +99,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
             <p className="page-meta">Pick a few effects, a whole collection, or everything.</p>
          </div>
 
-         <section className="prefs__section prefs__card effects-starter">
+         <section className="prefs__section effects-starter">
             <h2>Ready to use</h2>
             <p className="muted">These effects come with PrismShade. Press Home in game to try them.</p>
             <div className="starter-effects"><span>Color grading</span><span>Sharpen</span><span>Vignette</span></div>
@@ -111,7 +111,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                <span className="muted">{catalog.length.toLocaleString()} effects · {groups.length} collections</span>
             </div>
             <p className="muted">Grouped by their GitHub project. Downloaded effects keep their shared headers and textures. No separate ReShade setup.</p>
-            <p className="effects-note">Licenses and compatibility vary by project. Window capture does not provide depth for effects such as ambient occlusion and reflections.</p>
+            <p className="effects-note">Licenses and compatibility vary by project. Scene depth comes from inside the client and is on for every session, so depth-reading effects such as ambient occlusion and reflections work as they were written.</p>
 
             <div className="search">
                <RiSearchLine size={16} aria-hidden="true" />

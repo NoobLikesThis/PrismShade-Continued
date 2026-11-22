@@ -1,4 +1,4 @@
-import type { KitStatus, RobloxStatus, SessionStatus } from "./api";
+import type { KitStatus, RobloxStatus, SessionStatus, Stage } from "./api";
 
 export type Tone = "idle" | "live" | "warn" | "bad";
 
@@ -148,8 +148,35 @@ export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false
    }
 }
 
+// The pill in the title bar, which is where the reference puts the same words.
+export interface Chip {
+   text: string;
+   tone: "idle" | "busy" | "live" | "bad";
+}
+
+const CHIP_TEXT: Partial<Record<Stage, Chip>> = {
+   waitingForRoblox: { text: "Waiting for Roblox", tone: "busy" },
+   preparing: { text: "Preparing", tone: "busy" },
+   readyForOverlay: { text: "Opening the overlay", tone: "busy" },
+   connecting: { text: "Connecting", tone: "busy" },
+   waitingForColor: { text: "Waiting for frames", tone: "busy" },
+   rendering: { text: "Connected", tone: "live" },
+   hidden: { text: "Overlay hidden", tone: "idle" },
+   needsFocus: { text: "Click Roblox", tone: "idle" },
+   stopping: { text: "Stopping", tone: "busy" },
+   failed: { text: "Something failed", tone: "bad" },
+};
+
+export function sessionChip(running: boolean, stage: Stage): Chip {
+   if (!running) {
+      return { text: "Ready", tone: "idle" };
+   }
+
+   return CHIP_TEXT[stage] ?? { text: "Running", tone: "live" };
+}
+
 const ADDON_TEXT: Record<KitStatus["addon"], string> = {
-   unknown: "Not checked yet — the overlay hasn't run this session yet.",
+   unknown: "Not checked yet - the overlay hasn't run this session yet.",
    loaded: "Loaded by ReShade. The PrismShade menu is active.",
    limitedBuild: "ReShade is installed but it's the standard build, not the add-on build. Re-install ReShade: in the installer, browse to overlay.exe in this folder and pick Direct3D 10/11/12.",
    notLoaded: "ReShade has not confirmed that the PrismShade menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",

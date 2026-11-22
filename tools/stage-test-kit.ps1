@@ -58,6 +58,7 @@ $direct = @(
     "prismshade-injector.exe",
     "prismshade-depth.exe",
     "prismshade-depth-host.exe",
+    "prismshade-render.exe",
     "PrismShadeRuntime.dll",
     "PrismShadeLoaderControl.dll",
     "PrismShadeLoaderReject.dll",

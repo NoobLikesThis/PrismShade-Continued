@@ -27,7 +27,7 @@
 namespace prismshade::windows {
 namespace {
 
-constexpr std::uint32_t kVideoFps = 30;
+constexpr std::uint32_t kDefaultFps = 30;
 constexpr std::uint32_t kVideoBitrate = 12'000'000;
 
 std::int64_t now_microseconds()
@@ -64,20 +64,35 @@ struct Recorder::Video {
    DWORD stream = 0;
    std::uint32_t width = 0;
    std::uint32_t height = 0;
-   std::int64_t frameDuration = 10'000'000 / static_cast<std::int64_t>(kVideoFps);
+   std::uint32_t fps = kDefaultFps;
+   std::int64_t frameDuration = 10'000'000 / static_cast<std::int64_t>(kDefaultFps);
    bool started = false;
 
    ~Video() { close(); }
 
-   bool open(const std::filesystem::path &file, std::uint32_t w, std::uint32_t h, std::string &problem)
+   bool open(const std::filesystem::path &file, std::uint32_t w, std::uint32_t h, std::uint32_t rate,
+      std::string &problem)
    {
       width = w;
       height = h;
+      fps = rate != 0 ? rate : kDefaultFps;
+      frameDuration = 10'000'000 / static_cast<std::int64_t>(fps);
       if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
          problem = "Media Foundation did not start";
          return false;
       }
-      if (FAILED(MFCreateSinkWriterFromURL(file.c_str(), nullptr, nullptr, &writer)) || writer == nullptr) {
+      // Throttling paces the writer against playback, which is right for a capture
+      // and wrong for a render: offline frames are handed over as fast as the
+      // decoder gives them.
+      IMFAttributes *attributes = nullptr;
+      if (FAILED(MFCreateAttributes(&attributes, 1)) || attributes == nullptr) {
+         problem = "no writer attributes";
+         return false;
+      }
+      attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
+      const HRESULT created = MFCreateSinkWriterFromURL(file.c_str(), nullptr, attributes, &writer);
+      attributes->Release();
+      if (FAILED(created) || writer == nullptr) {
          problem = "the video writer could not be created";
          return false;
       }
@@ -92,7 +107,7 @@ struct Recorder::Video {
       outputType->SetUINT32(MF_MT_AVG_BITRATE, kVideoBitrate);
       outputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
       MFSetAttributeSize(outputType, MF_MT_FRAME_SIZE, width, height);
-      MFSetAttributeRatio(outputType, MF_MT_FRAME_RATE, kVideoFps, 1);
+      MFSetAttributeRatio(outputType, MF_MT_FRAME_RATE, fps, 1);
       MFSetAttributeRatio(outputType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
       const HRESULT added = writer->AddStream(outputType, &stream);
       outputType->Release();
@@ -111,7 +126,7 @@ struct Recorder::Video {
       inputType->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
       inputType->SetUINT32(MF_MT_DEFAULT_STRIDE, width * 4);
       MFSetAttributeSize(inputType, MF_MT_FRAME_SIZE, width, height);
-      MFSetAttributeRatio(inputType, MF_MT_FRAME_RATE, kVideoFps, 1);
+      MFSetAttributeRatio(inputType, MF_MT_FRAME_RATE, fps, 1);
       MFSetAttributeRatio(inputType, MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
       const HRESULT typed = writer->SetInputMediaType(stream, inputType, nullptr);
       inputType->Release();
@@ -166,10 +181,13 @@ Recorder::Recorder() = default;
 Recorder::~Recorder() { stop(); }
 
 bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWidth, std::uint32_t colourHeight,
-   std::string &problem)
+   std::uint32_t fps, std::string &problem)
 {
    if (active_) return false;
    folder_ = folder;
+   // The overlay offers three rates; anything else is rounded to the nearest of
+   // them rather than trusted, because the encoder timeline is set from this.
+   fps_ = fps >= 90 ? 120u : fps >= 45 ? 60u : kDefaultFps;
    std::error_code error;
    std::filesystem::create_directories(folder_, error);
    if (error) {
@@ -202,7 +220,7 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
 
    video_ = std::make_unique<Video>();
    std::string videoProblem;
-   if (!video_->open(folder_ / "color.mp4", colourWidth, colourHeight, videoProblem)) {
+   if (!video_->open(folder_ / "color.mp4", colourWidth, colourHeight, fps_, videoProblem)) {
       // Depth is still worth keeping: a take without video can be processed later,
       // and the state says exactly what happened.
       videoState_ = "unavailable: " + videoProblem;
@@ -222,9 +240,16 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
 void Recorder::submit(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height, const float *depth,
    std::uint32_t depthWidth, std::uint32_t depthHeight)
 {
-   if (!active_ || depth_ == nullptr) return;
+   // Media Foundation counts in 100-nanosecond units; the clock here reads
+   // microseconds, so the difference is scaled once, here.
+   const std::int64_t elapsed = (now_microseconds() - startedMicroseconds_) * 10;
+   submit_at(bgra, width, height, depth, depthWidth, depthHeight, elapsed);
+}
 
-   const std::int64_t elapsed = now_microseconds() - startedMicroseconds_;
+void Recorder::submit_at(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height, const float *depth,
+   std::uint32_t depthWidth, std::uint32_t depthHeight, std::int64_t elapsed)
+{
+   if (!active_ || depth_ == nullptr) return;
 
    // Colour first: the video clock is this frame's timestamp, and a take whose
    // video and depth disagree on order is worse than one missing a frame.

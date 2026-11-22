@@ -38,6 +38,27 @@ pub enum OutputScale {
    P1440,
 }
 
+// The timeline a take is written on. Storage follows this directly: a 60 fps take
+// is twice the colour video of a 30 fps one and a 120 fps take is four times it,
+// which is why the row says so.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum CaptureFps {
+   Thirty,
+   Sixty,
+   OneTwenty,
+}
+
+impl CaptureFps {
+   pub fn value(self) -> u32 {
+      match self {
+         CaptureFps::Thirty => 30,
+         CaptureFps::Sixty => 60,
+         CaptureFps::OneTwenty => 120,
+      }
+   }
+}
+
 impl OutputScale {
    pub fn height(self) -> u32 {
       match self {
@@ -62,6 +83,8 @@ pub struct Settings {
    pub animations: Animations,
    pub quality: Quality,
    pub output_scale: OutputScale,
+   // 30, 60 or 120. Depth is recorded either way, at the same rate.
+   pub capture_fps: CaptureFps,
    // Present an interpolated frame before each real one. Capped at 2x.
    pub frame_generation: bool,
    pub kit_dir: Option<String>,
@@ -69,7 +92,6 @@ pub struct Settings {
    // Press Start and Roblox boots first - through the bootstrapper when one is
    // installed, so the version and settings the person actually uses come up.
    pub auto_launch_roblox: bool,
-   pub hook_capture: bool,
    pub settings_revision: u32,
 }
 
@@ -82,11 +104,11 @@ impl Default for Settings {
          animations: Animations::Full,
          quality: Quality::High,
          output_scale: OutputScale::Off,
+         capture_fps: CaptureFps::Thirty,
          frame_generation: false,
          kit_dir: None,
          start_watcher_with_app: false,
          auto_launch_roblox: false,
-         hook_capture: false,
          settings_revision: SETTINGS_REVISION,
       }
    }
@@ -104,10 +126,6 @@ impl Settings {
       if !usable {
          self.kit_dir = None;
       }
-
-      // Depth comes from the external host now, so the launcher stays on the
-      // window-capture path and never asks the controller to load into the client.
-      self.hook_capture = false;
 
       self
    }

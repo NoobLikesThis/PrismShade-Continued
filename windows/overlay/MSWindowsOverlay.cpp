@@ -577,8 +577,27 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                      recordWidth = static_cast<std::uint32_t>(client.right);
                      recordHeight = static_cast<std::uint32_t>(client.bottom);
                   }
-                  if (recorder.start(take, recordWidth, recordHeight, problem)) {
-                     std::fprintf(g_crashLog, "RECORD start folder=%ls video=%s\n", take.c_str(),
+                  // The rate the take is written on. 30 is the default; 60 and 120
+                  // cost storage in proportion, which is the trade the setting names.
+                  std::uint32_t fps = 30;
+                  {
+                     wchar_t rate[16]{};
+                     if (GetEnvironmentVariableW(L"PRISMSHADE_RECORD_FPS", rate, 16) > 0) {
+                        const long asked = wcstol(rate, nullptr, 10);
+                        if (asked >= 90) fps = 120;
+                        else if (asked >= 45) fps = 60;
+                     }
+                  }
+                  if (recorder.start(take, recordWidth, recordHeight, fps, problem)) {
+                     // What the take was written at, beside the files: the renderer
+                     // reads its cadence from here instead of guessing 30.
+                     std::FILE *takeFile = nullptr;
+                     if (_wfopen_s(&takeFile, (take / "take.json").c_str(), L"wb") == 0 && takeFile != nullptr) {
+                        std::fprintf(takeFile, "{\n  \"fps\": %u,\n  \"width\": %u,\n  \"height\": %u\n}\n", fps,
+                           recordWidth, recordHeight);
+                        std::fclose(takeFile);
+                     }
+                     std::fprintf(g_crashLog, "RECORD start folder=%ls fps=%u video=%s\n", take.c_str(), fps,
                         recorder.videoState().c_str());
                   } else {
                      std::fprintf(g_crashLog, "RECORD start failed reason=%s\n", problem.c_str());

@@ -136,6 +136,16 @@ if(WIN32)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(prismshade_overlay_render)
+   # The offline renderer: a take back through the chain without the game. Its own
+   # process, because ReShade has no offline entry point and the overlay is a
+   # Present hook - decode, resample, encode is what a render can honestly do.
+   add_executable(prismshade-render render/MSRendererMain.cpp render/MSColorScale.cpp
+      overlay/MSRecorder.cpp)
+   target_compile_features(prismshade-render PRIVATE cxx_std_17)
+   target_include_directories(prismshade-render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/render")
+   target_link_libraries(prismshade-render PRIVATE prismshade_windows_transport
+      mfplat mfreadwrite mfuuid ole32)
+   prismshade_windows_warnings(prismshade-render)
    add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
       overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc overlay/MSRecorder.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
@@ -403,7 +413,7 @@ endif()
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
-      PrismShadeDxgiProxy)
+      PrismShadeDxgiProxy prismshade-render)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
       foreach(configuration DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
          set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY_${configuration} "${CMAKE_BINARY_DIR}/artifacts")
@@ -422,6 +432,12 @@ if(BUILD_TESTING)
    target_link_libraries(prismshade_material_color_tests PRIVATE prismshade_menu_model)
    prismshade_windows_warnings(prismshade_material_color_tests)
    add_test(NAME prismshade_material_color COMMAND prismshade_material_color_tests)
+   # The renderer's resampler: pure arithmetic, so it is checked without a take.
+   add_executable(prismshade_color_scale_tests tests/MSColorScaleTests.cpp render/MSColorScale.cpp)
+   target_include_directories(prismshade_color_scale_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/render")
+   target_compile_features(prismshade_color_scale_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_color_scale_tests)
+   add_test(NAME prismshade_color_scale COMMAND prismshade_color_scale_tests)
    # The recording depth codec: portable, no client needed, so it runs everywhere
    # this tree builds.
    add_executable(prismshade_depth_codec_tests tests/MSDepthCodecTests.cpp)

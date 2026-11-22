@@ -1,9 +1,10 @@
-# Borrowing the macOS UI — what maps, what goes, what to consider
+# Borrowing the macOS UI - what maps, what goes, what to consider
 
-Written 2026-11-22. The macOS overlay is the design to match. This is the
-mapping onto the Windows build, the wording to use in both, and the list of
-things it has that we do not — kept separate so nothing gets silently dropped or
-silently promised.
+Written 2026-11-22, updated the same day after the theme was ported: the rail, the
+status pill, the greeting and the card shapes now come from the reference, in
+`launcher/src/theme.css`. What follows is the mapping onto the Windows build, the
+wording to use in both, and the list of things the reference has that we do not -
+kept separate so nothing gets silently dropped or silently promised.
 
 Sources: `ui/MSOverlay.mm` in the macOS tree (pages, labels, rail), the
 `material-3-reference` pack (screens, `PROMPT-ios-agent.md`, the ADR), and this
