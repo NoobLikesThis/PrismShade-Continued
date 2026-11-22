@@ -49,7 +49,9 @@ impl OutputScale {
 }
 
 // Bumped whenever a stored default has to change for a kit already on disk.
-const SETTINGS_REVISION: u32 = 1;
+// 2: the watcher no longer starts with the app by default. Booting the launcher
+// must not put a controller in the tray before a session is asked for.
+const SETTINGS_REVISION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
@@ -79,7 +81,7 @@ impl Default for Settings {
          output_scale: OutputScale::Off,
          frame_generation: false,
          kit_dir: None,
-         start_watcher_with_app: true,
+         start_watcher_with_app: false,
          hook_capture: false,
          settings_revision: SETTINGS_REVISION,
       }
@@ -123,7 +125,10 @@ impl Settings {
          .sanitized();
 
       if legacy || settings.settings_revision < SETTINGS_REVISION {
-         settings.start_watcher_with_app = true;
+         // One-time migration: a file from before revision 2 had the watcher on by
+         // default, and the stored true was never a choice. Set it off once; the
+         // Settings row is the way back on.
+         settings.start_watcher_with_app = false;
          settings.settings_revision = SETTINGS_REVISION;
       }
 
@@ -202,15 +207,17 @@ mod tests {
    }
 
    #[test]
-   fn an_old_file_starts_the_watcher_once() {
+   fn an_old_file_does_not_start_the_watcher() {
       let folder = scratch("old-watcher");
       let file = folder.join("Settings.json");
 
-      fs::write(&file, r#"{"onboarded":true,"startWatcherWithApp":false}"#).unwrap();
+      fs::write(&file, r#"{"onboarded":true,"startWatcherWithApp":true}"#).unwrap();
 
       let loaded = Settings::load(&file);
 
-      assert!(loaded.start_watcher_with_app);
+      // Revision 2 turned the default off: a stored true from before it was never a
+      // choice, so it is cleared once and the row is the way back on.
+      assert!(!loaded.start_watcher_with_app);
       assert_eq!(loaded.settings_revision, SETTINGS_REVISION);
    }
 

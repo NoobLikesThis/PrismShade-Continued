@@ -157,7 +157,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   Logs
                </button>
             </Row>
-            <Row title="Start with the launcher" text="Start the PrismShade watcher when this app opens, so Roblox is picked up on its own.">
+            <Row title="Start with the launcher" text="Start the PrismShade watcher when this app opens. Off by default: pressing Start is what puts the controller in the tray.">
                <Toggle
                   label="Start with the launcher"
                   checked={settings.startWatcherWithApp}
