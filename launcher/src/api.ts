@@ -129,6 +129,7 @@ export function startSession(): Promise<void> {
 }
 
 export interface CaptureEntry {
+   preset: string | null;
    name: string;
    path: string;
    bytes: number;
@@ -139,6 +140,14 @@ export interface CaptureEntry {
 
 export function capturesList(): Promise<CaptureEntry[]> {
    return invoke<CaptureEntry[]>("captures_list");
+}
+
+export function capturePresets(): Promise<string[]> {
+   return invoke<string[]>("capture_presets");
+}
+
+export function captureSetPreset(path: string, preset: string): Promise<void> {
+   return invoke<void>("capture_set_preset", { path, preset });
 }
 
 export function captureOpen(path: string): Promise<void> {

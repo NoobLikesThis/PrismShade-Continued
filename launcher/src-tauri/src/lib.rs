@@ -273,6 +273,19 @@ fn captures_list() -> Vec<captures::CaptureEntry> {
 }
 
 #[tauri::command]
+fn capture_presets(app: AppHandle) -> Vec<String> {
+   match kit_dir(&app) {
+      Ok(dir) => captures::presets(&dir),
+      Err(_) => Vec::new(),
+   }
+}
+
+#[tauri::command]
+fn capture_set_preset(path: String, preset: String) -> Result<(), String> {
+   captures::set_preset(&path, &preset)
+}
+
+#[tauri::command]
 fn capture_open(path: String) -> Result<(), String> {
    captures::open(&path)
 }
@@ -362,6 +375,8 @@ pub fn run() {
          open_overlay,
          stop_session,
          captures_list,
+         capture_presets,
+         capture_set_preset,
          capture_open,
          capture_reveal,
          capture_delete,

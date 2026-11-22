@@ -12,6 +12,8 @@ const MAGIC: &[u8; 8] = b"PSCAPT01";
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct CaptureEntry {
+   /// The preset this take is set to render with, when one has been chosen.
+   pub preset: Option<String>,
    pub name: String,
    pub path: String,
    pub bytes: u64,
@@ -86,7 +88,12 @@ pub fn list() -> Vec<CaptureEntry> {
          let path = entry.path();
          let has_video = path.join("color.mp4").is_file();
          let (frames, complete) = depth_frames(&path.join("depth.bin"));
+         let preset = fs::read_to_string(path.join("take.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.get("preset").and_then(|name| name.as_str()).map(str::to_string));
          CaptureEntry {
+            preset,
             name: entry.file_name().to_string_lossy().to_string(),
             path: path.to_string_lossy().to_string(),
             bytes: folder_bytes(&path),
@@ -102,8 +109,40 @@ pub fn list() -> Vec<CaptureEntry> {
    captures
 }
 
-pub fn open(path: &str) -> Result<(), String> {
+// The presets a take can be set to render with: the `.ini` files beside the
+// overlay, which is where ReShade keeps them.
+pub fn presets(kit_dir: &Path) -> Vec<String> {
+   let Ok(entries) = fs::read_dir(kit_dir) else {
+      return Vec::new();
+   };
+   let mut names: Vec<String> = entries
+      .filter_map(Result::ok)
+      .filter(|entry| entry.path().is_file())
+      .filter(|entry| {
+         entry
+            .path()
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("ini"))
+      })
+      .map(|entry| entry.file_name().to_string_lossy().to_string())
+      .collect();
+   names.sort();
+   names
+}
+
+// Records the choice on the take itself, so the association survives a restart and
+// a later renderer has something to read.
+pub fn set_preset(path: &str, preset: &str) -> Result<(), String> {
    let folder = PathBuf::from(path);
+   if !folder.is_dir() {
+      return Err("that take is no longer on disk".into());
+   }
+   let document = serde_json::json!({ "preset": preset });
+   fs::write(folder.join("take.json"), serde_json::to_string_pretty(&document).unwrap_or_default())
+      .map_err(|error| format!("could not save the take's preset: {error}"))
+}
+
+pub fn open(path: &str) -> Result<(), String> {   let folder = PathBuf::from(path);
    if !folder.is_dir() {
       return Err("that take is no longer on disk".into());
    }

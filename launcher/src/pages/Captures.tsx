@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { RiDeleteBin6Line, RiFolderOpenLine, RiMovie2Line, RiRefreshLine } from "@remixicon/react";
 
-import { captureDelete, captureOpen, captureReveal, capturesList, type CaptureEntry } from "../api";
+import { captureDelete, captureOpen, capturePresets, captureReveal, captureSetPreset, capturesList, type CaptureEntry } from "../api";
 
 // The Windows take folder, listed. Same shape as the macOS captures page: one row
 // per take with what it holds, and the three actions that are safe on someone
@@ -28,11 +28,14 @@ function caption(capture: CaptureEntry): string {
 
 export function Captures() {
    const [captures, setCaptures] = useState<CaptureEntry[] | null>(null);
+   const [presets, setPresets] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
 
    const refresh = useCallback(async () => {
       try {
-         setCaptures(await capturesList());
+         const [nextCaptures, nextPresets] = await Promise.all([capturesList(), capturePresets()]);
+         setCaptures(nextCaptures);
+         setPresets(nextPresets);
          setProblem(null);
       } catch (failure) {
          setProblem(String(failure));
@@ -47,6 +50,18 @@ export function Captures() {
       async (capture: CaptureEntry) => {
          try {
             await captureDelete(capture.path);
+            await refresh();
+         } catch (failure) {
+            setProblem(String(failure));
+         }
+      },
+      [refresh],
+   );
+
+   const choose = useCallback(
+      async (capture: CaptureEntry, preset: string) => {
+         try {
+            await captureSetPreset(capture.path, preset);
             await refresh();
          } catch (failure) {
             setProblem(String(failure));
@@ -90,6 +105,19 @@ export function Captures() {
                         <span className="captures__name">{capture.name}</span>
                         <span className="muted">{caption(capture)}</span>
                      </span>
+                     <select
+                        className="select"
+                        aria-label={`Preset for ${capture.name}`}
+                        value={capture.preset ?? ""}
+                        onChange={(event) => void choose(capture, event.target.value)}
+                     >
+                        <option value="">No preset</option>
+                        {presets.map((name) => (
+                           <option key={name} value={name}>
+                              {name}
+                           </option>
+                        ))}
+                     </select>
                      <button type="button" className="button" onClick={() => void captureOpen(capture.path)}>
                         Open
                      </button>
