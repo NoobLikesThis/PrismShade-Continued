@@ -188,3 +188,17 @@ What that costs, in the order worth considering:
 
 Until one of those exists, VirusTotal will keep a couple of engines on any unsigned
 installer, and that is not something a build script can fix.
+## The overlay hosts ReShade, so it keeps its headers
+
+`apply()` takes the header wipe as a parameter now: on in the controller, off in the
+overlay. ReShade is loaded into the overlay's process and reads the host module's
+headers; a rewritten header turned into `E_INVALIDARG` from D3D11 the moment the
+overlay came up. The controller hosts nothing else and keeps the wipe.
+
+## What a kit needs beside the overlay
+
+The distribution's file list was missing three things the development kit has always
+had - `prismshade-reshade.dll`, `ReShade2.ini`, `reference20v113C3.ini` - and it was
+copying `dxgi.dll` from the artifacts folder, where that name is the kit's own
+proxy, over the real ReShade install. Both are fixed: ReShade and the presets come
+from the kit, binaries come from the build.

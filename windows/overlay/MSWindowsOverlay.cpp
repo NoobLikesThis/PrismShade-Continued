@@ -651,7 +651,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // The guard runs once the log exists, so a build that refuses leaves a line
    // saying which check fired. The ordinary build compiles this to nothing.
    prismshade::windows::spoof::attach_log(log);
-   prismshade::windows::spoof::apply("overlay");
+   prismshade::windows::spoof::apply("overlay", false);   // ReShade lives here too
    PVOID veh = AddVectoredExceptionHandler(1, crash_handler);
    try {
    int count = 0;

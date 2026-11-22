@@ -20,7 +20,7 @@
 // fails here instead of on someone's screen.
 static int guarded_thread()
 {
-   prismshade::windows::spoof::apply("selftest");
+   prismshade::windows::spoof::apply("selftest", true);
    std::printf("guard applied\n");
 
    try {

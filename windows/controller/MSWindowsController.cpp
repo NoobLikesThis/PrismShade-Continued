@@ -695,7 +695,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    SetCurrentDirectoryW(directory.c_str());
    ProcessLog processLog(directory, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
-   prismshade::windows::spoof::apply("injector");
+   prismshade::windows::spoof::apply("injector", true);
    if (!processLog.file()) {
       MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
       return 1;

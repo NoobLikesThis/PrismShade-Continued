@@ -142,23 +142,43 @@ $wanted = @(
     "PrismShadeDepthStub.dll",
     "PrismShade.addon",
     "dxgi.dll",
+    # The overlay loads this one explicitly and says so in its log when it is
+    # missing; the development kit has carried it all along.
+    "prismshade-reshade.dll",
     "PrismShade.ini",
     "PrismShadePreset.ini",
     "ReShade.ini",
+    "ReShade2.ini",
+    "reference20v113C3.ini",
+    "PrismShadeProducer.dll",
     "windows-kit.json"
 )
 
 $normalArtifacts = Resolve-UnderRoot "out/windows-x64/artifacts"
 $normalRelease = Resolve-UnderRoot "out/windows-x64/Release"
 foreach ($name in $wanted) {
-    # Fresh build output first, then the staged kit: a stale stub in the staging
-    # folder used to win over the build that had just produced the right one, and
-    # the distribution shipped a depth stub with two exports missing.
-    $candidates = @(
-        (Join-Path $normalArtifacts $name),
-        (Join-Path $normalRelease $name),
-        (Join-Path $kitSource $name)
-    )
+    # Binaries: fresh build output first, then the staged kit. A stale stub in the
+    # staging folder used to win over the build that had just produced the right one,
+    # and the distribution shipped a depth stub with two exports missing.
+    #
+    # ReShade and the presets are the other way round: dxgi.dll in the artifacts
+    # folder is the kit's own proxy, not ReShade, and copying that over the real
+    # ReShade install is how the overlay lost its effect compiler.
+    $fromKit = @("dxgi.dll", "prismshade-reshade.dll", "PrismShade.ini", "PrismShadePreset.ini",
+        "ReShade.ini", "ReShade2.ini", "reference20v113C3.ini")
+    $candidates = if ($fromKit -contains $name) {
+        @(
+            (Join-Path $kitSource $name),
+            (Join-Path $normalArtifacts $name),
+            (Join-Path $normalRelease $name)
+        )
+    } else {
+        @(
+            (Join-Path $normalArtifacts $name),
+            (Join-Path $normalRelease $name),
+            (Join-Path $kitSource $name)
+        )
+    }
     $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($null -eq $source) {
         Write-Warning "missing: $name"

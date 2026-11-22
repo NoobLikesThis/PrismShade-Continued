@@ -317,7 +317,7 @@ unsigned diagnose()
    return reasons;
 }
 
-void apply(const char *where)
+void apply(const char *where, bool eraseHeaders)
 {
    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
 
@@ -346,7 +346,7 @@ void apply(const char *where)
    clear_hardware_breakpoints();
 
    // Before the headers go, so the guard can find .text one last time.
-   if (GetEnvironmentVariableW(L"PRISMSHADE_SKIP_ERASE", nullptr, 0) == 0) erase_headers();
+   if (eraseHeaders) erase_headers();
 
    HANDLE thread = CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr);
    if (thread != nullptr) CloseHandle(thread);
@@ -362,7 +362,7 @@ namespace prismshade::windows::spoof {
 
 bool enabled() { return false; }
 
-void apply(const char *) {}
+void apply(const char *, bool) {}
 
 void attach_log(std::FILE *) {}
 
