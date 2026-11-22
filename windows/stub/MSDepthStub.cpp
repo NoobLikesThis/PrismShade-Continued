@@ -481,12 +481,13 @@ static bool build_colour_shared(ID3D11Device *device, const D3D11_TEXTURE2D_DESC
 }
 
 static void export_colour(ID3D11Device *device, ID3D11DeviceContext *context,
-   ID3D11Texture2D *source, std::uint64_t frame)
+   ID3D11Texture2D *source, std::uint64_t /*frame*/)
 {
    if (device == nullptr || context == nullptr || source == nullptr) return;
    D3D11_TEXTURE2D_DESC description{};
    source->GetDesc(&description);
    const std::uint32_t format = colour_format(description.Format);
+   if (description.Width != gSwapWidth || description.Height != gSwapHeight) return;
    if (format == 0) { publish_colour_status(1, &description); return; }          // 1: format
    if (description.SampleDesc.Count != 1) { publish_colour_status(2, &description); return; }  // 2: multisample
    const bool rebuild = gColorShared == nullptr || gColorDevice != device
@@ -515,8 +516,12 @@ static void export_colour(ID3D11Device *device, ID3D11DeviceContext *context,
       return;
    }
    publish_colour_status(0, &description);      // 0: published
+   // Its own counter, because the Present detour is not installed on the
+   // read-only route and the frame number would never move: the overlay skips a
+   // frame whose index it has already copied.
+   static std::uint64_t colourFrame = 0;
    publish_colour_record(gColorHandle, gColorDescription.Width, gColorDescription.Height,
-      format, gColorAdapter, frame);
+      format, gColorAdapter, ++colourFrame);
 }
 
 // Reads the swap chain's back buffer and hands it to the export.  The reference
@@ -529,15 +534,76 @@ static void export_back_buffer(IDXGISwapChain *swap, std::uint64_t frame)
    __try {
       if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
              reinterpret_cast<void **>(&back))) || back == nullptr) {
+         back = nullptr;
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      back = nullptr;
+   }
+   if (back == nullptr) {
+      // DXGI can refuse GetBuffer while the chain still holds the buffer for
+      // rendering.  The target the game itself bound is the same surface, so
+      // fall back to it rather than losing the frame.
+      ID3D11RenderTargetView *target = nullptr;
+      __try {
+         gContext->OMGetRenderTargets(1, &target, nullptr);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         target = nullptr;
+      }
+      if (target != nullptr) {
+         ID3D11Resource *resource = nullptr;
+         target->GetResource(&resource);
+         if (resource != nullptr) {
+            resource->QueryInterface(__uuidof(ID3D11Texture2D),
+               reinterpret_cast<void **>(&back));
+            resource->Release();
+         }
+         target->Release();
+      }
+      if (back == nullptr) {
          publish_colour_status(8, nullptr);   // 8: no back buffer
          return;
       }
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      publish_colour_status(9, nullptr);      // 9: back buffer faulted
-      return;
    }
    export_colour(gDevice, gContext, back, frame);
    back->Release();
+}
+
+
+// When the Present detour is not installed - the read-only route the host uses
+// on this client - colour still has to come from a hook that does run.  The OM
+// detour does, on the same thread and with the same device the depth sampler
+// already reads.  The bind happens at the start of a pass, so the buffer holds
+// the frame that finished last; that is one frame behind Present, not a guess.
+static std::uint64_t gColourPublishedAt = 0;
+
+static bool colour_due()
+{
+   const std::uint64_t now = GetTickCount64();
+   return gColorShared == nullptr || now - gColourPublishedAt > 100;
+}
+
+static void export_target_view(ID3D11RenderTargetView *view, std::uint64_t frame)
+{
+   // Only the back buffer's shape is colour.  A pass binds shadow maps, atlases
+   // and preview targets through the same call, and publishing one of those
+   // would hand the overlay a texture that is not the frame.
+   if (view == nullptr || gDevice == nullptr || gContext == nullptr) return;
+   if (gSwapWidth == 0 || gSwapHeight == 0) return;
+   ID3D11Resource *resource = nullptr;
+   ID3D11Texture2D *texture = nullptr;
+   __try {
+      view->GetResource(&resource);
+      if (resource != nullptr) {
+         resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture));
+         resource->Release();
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      texture = nullptr;
+   }
+   if (texture == nullptr) return;
+   export_colour(gDevice, gContext, texture, frame);
+   gColourPublishedAt = GetTickCount64();
+   texture->Release();
 }
 
 static void emit_absolute_jump(unsigned char *at, const void *target);
@@ -975,6 +1041,11 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    }
    if (replayed && gStage != nullptr) *gStage = 105;   // 105: the real entry returned
    record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
+   // Colour rides the same call.  Gated so a frame with many binds pays one copy,
+   // and only while nothing else has published recently.
+   if (targets != nullptr && count > 0 && colour_due()) {
+      export_target_view(targets[0], gFrame.load(std::memory_order_relaxed));
+   }
    if (gOMNoTrampoline) rearm_om_on_self();
    // No validation and no reference churn on a call that runs thousands of times
    // a frame: this path only ever sees the view the client itself just bound, and
