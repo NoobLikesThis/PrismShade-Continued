@@ -1128,6 +1128,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
+         counters.presented_frames = renderer->presented();
       } else if (currentColor && !windowCapture) {
          // A pass that does not draw still waits for the next composition,
          // so the loop keeps picking the game's frames up once per refresh

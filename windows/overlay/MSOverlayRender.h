@@ -69,6 +69,9 @@ public:
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
+   // Presents issued since start-up: with frame generation on this is twice the
+   // captured frame count, and it is the number the display actually sees.
+   std::uint64_t presented() const { return presented_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
 
 private:
@@ -119,6 +122,7 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
+   std::uint64_t presented_ = 0;
    std::uint64_t generation_ = 0;
    std::uint64_t session_ = 0;
    UINT width_ = 640;

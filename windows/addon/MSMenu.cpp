@@ -234,6 +234,10 @@ struct Launcher {
 struct FrameStats {
    RateMeter overlay;
    RateMeter game;
+   // Frames the display actually receives: with frame generation on this is twice
+   // the captured count, and it is the number to quote when someone asks what the
+   // overlay is presenting.
+   RateMeter shown;
    std::uint64_t presented = 0;
    const prismshade::windows::OverlayFrameCounters *counters = nullptr;
    bool counters_asked = false;
@@ -2859,6 +2863,7 @@ void track_frames(effect_runtime *runtime)
 
    if (stats.counters != nullptr) {
       stats.game.sample(now, stats.counters->captured_frames);
+      stats.shown.sample(now, stats.counters->presented_frames);
    }
 
    if (--stats.refresh_countdown <= 0) {
@@ -3009,6 +3014,21 @@ void frame_rate_card()
       std::string note = "Roblox's rate counts the frames Windows hands the overlay, so it reads at most your display's "
          + refresh_text(stats.refresh) + ".";
       draw_notice_text(note.c_str(), false);
+
+      // What the display actually receives. With frame generation on this sits
+      // above the captured rate, and the ratio is the honest multiplier.
+      const double shown = stats.shown.rate();
+      const double captured = stats.game.rate();
+      if (shown > 1.0) {
+         char line[160]{};
+         if (captured > 1.0 && shown > captured * 1.2) {
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS (%.1fx the captured rate)",
+               shown, shown / captured);
+         } else {
+            _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS", shown);
+         }
+         draw_notice_text(line, false);
+      }
    }
 }
 

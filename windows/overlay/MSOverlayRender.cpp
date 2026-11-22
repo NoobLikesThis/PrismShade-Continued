@@ -574,6 +574,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       swap_->Present(0, 0);
+      ++presented_;
    }
 
    set_blend(0.0f);
@@ -605,6 +606,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       }
    }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+   if (SUCCEEDED(lastResult_)) ++presented_;
    return SUCCEEDED(lastResult_);
 }
 

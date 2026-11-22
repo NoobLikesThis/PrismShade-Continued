@@ -48,6 +48,9 @@ struct OverlayFrameCounters {
    std::uint32_t size = sizeof(OverlayFrameCounters);
    std::uint32_t target_process = 0;
    std::uint64_t captured_frames = 0;
+   // Frames actually presented, which is what the display sees: with frame
+   // generation on, that is twice the captured count.
+   std::uint64_t presented_frames = 0;
 };
 
 }
