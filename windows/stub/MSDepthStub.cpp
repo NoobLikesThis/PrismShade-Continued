@@ -611,17 +611,24 @@ static void publish_captured_color()
    }
    D3D11_TEXTURE2D_DESC desc{};
    source->GetDesc(&desc);
-   if (desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0) {
+   if (desc.Width == 0 || desc.Height == 0) {
       source->Release();
       raw->Release();
       return;
+   }
+   const bool multisampled = desc.SampleDesc.Count > 1;
+   DXGI_FORMAT colourFormat = desc.Format;
+   switch (colourFormat) {
+   case DXGI_FORMAT_R8G8B8A8_TYPELESS: colourFormat = DXGI_FORMAT_R8G8B8A8_UNORM; break;
+   case DXGI_FORMAT_B8G8R8A8_TYPELESS: colourFormat = DXGI_FORMAT_B8G8R8A8_UNORM; break;
+   default: break;
    }
 
    bool recreate = gColorShared == nullptr;
    if (!recreate) {
       D3D11_TEXTURE2D_DESC have{};
       gColorShared->GetDesc(&have);
-      recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
+      recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != colourFormat;
    }
    if (recreate) {
       if (gColorShared != nullptr) {
@@ -637,6 +644,7 @@ static void publish_captured_color()
       shared.SampleDesc.Count = 1;
       shared.SampleDesc.Quality = 0;
       shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      shared.Format = colourFormat;
       if (FAILED(gDevice->CreateTexture2D(&shared, nullptr, &gColorShared)) || gColorShared == nullptr) {
          gColorShared = nullptr;
          source->Release();
@@ -645,10 +653,15 @@ static void publish_captured_color()
       }
    }
 
-   gContext->CopyResource(gColorShared, source);
+   // Multisampled colour resolves through the colour path - the one place
+   // ResolveSubresource is the correct call rather than a no-op.
+   if (multisampled) {
+      gContext->ResolveSubresource(gColorShared, 0, source, 0, colourFormat);
+   } else {
+      gContext->CopyResource(gColorShared, source);
+   }
    source->Release();
    raw->Release();
-
    HANDLE handle = nullptr;
    IDXGIResource *dxgi = nullptr;
    if (SUCCEEDED(gColorShared->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&dxgi)))
@@ -665,9 +678,10 @@ static void publish_captured_color()
    record->frame = frame;
    record->width = desc.Width;
    record->height = desc.Height;
-   record->format = static_cast<std::uint32_t>(desc.Format);
+   record->format = static_cast<std::uint32_t>(colourFormat);
    record->sequence = frame * 2;
-}static void advance_relay();
+}
+static void advance_relay();
 // Declared here because the capture request publishes this entry before the hook
 // itself is defined; without it the request carries a stale word and the host
 // installs a thunk that points nowhere.
