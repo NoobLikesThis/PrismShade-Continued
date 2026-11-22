@@ -164,7 +164,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
-            <Row title="Colour from the client" text="Takes the frame from Roblox's own shared surface instead of capturing the window. Needs the in-client runtime built for the current Roblox version; on a newer client the session fails at build-match. Off unless you are testing that route.">
+            <Row title="Colour from the client" text="Takes the frame from Roblox's own shared surface instead of capturing the window: cheaper, one frame fresher, and it does not care whether the game is exclusive fullscreen. Costs a mapped producer image inside the client, the same exposure the depth stub already carries. Falls back to window capture by itself if the producer stops.">
                <Toggle
                   label="Colour from the client"
                   checked={settings.clientColor}
