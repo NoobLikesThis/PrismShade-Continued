@@ -79,10 +79,10 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
 
    let overlay = overlay_name(dir);
    let reshade = dir.join("dxgi.dll").is_file() || dir.join("d3d11.dll").is_file();
-   let addon = match fs::read_to_string(dir.join("ReShade.log")) {
-      Ok(text) => addon_state(&text),
-      Err(_) => AddonState::Unknown,
-   };
+   // The tail, not the file: ReShade.log grows for the life of an install and this
+   // runs on a four-second timer. The lines this reads are written at start-up.
+   let log = dir.join("ReShade.log");
+   let addon = if log.is_file() { addon_state(&crate::logs::tail_text(&log)) } else { AddonState::Unknown };
    let logs = dir.join("logs");
 
    KitStatus {

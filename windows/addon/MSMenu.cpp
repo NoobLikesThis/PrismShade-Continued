@@ -3313,10 +3313,46 @@ void draw_page_description(const char *text)
    ImGui::Spacing();
 }
 
+// Whether the effects have scene depth to read, in one small pill beside the page
+// title. It was a line of text at the foot of the pane, and the foot went away with
+// the rest of the old chrome; depth is the one status worth keeping in sight.
+void draw_depth_pill(ImVec2 row_origin, float row_right)
+{
+   const DepthSource depth = state().depth;
+   const bool ready = depth == DepthSource::validated || depth == DepthSource::candidate;
+   const char *text = ready ? "Scene depth" : "No depth";
+
+   const float font = ImGui::GetFontSize();
+   const ImVec2 size = ImGui::CalcTextSize(text);
+   const ImVec2 after = ImGui::GetCursorScreenPos();
+   const float height = font * 1.7f;
+   const float width = size.x + font * 2.8f;
+   const ImVec2 origin(row_right - width, row_origin.y + font * 0.1f);
+
+   ImGui::SetCursorScreenPos(origin);
+   ImGui::InvisibleButton("##depth-pill", ImVec2(width, height));
+   if (ImGui::IsItemHovered()) {
+      ImGui::SetTooltip("%s", depth_notice(depth).c_str());
+   }
+
+   ImDrawList *draw = ImGui::GetWindowDrawList();
+   draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
+      ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.06f)), height * 0.5f);
+   draw->AddCircleFilled(ImVec2(origin.x + font * 0.95f, origin.y + height * 0.5f), font * 0.2f,
+      ImGui::GetColorU32(ready ? palette().accent : palette().text_disabled));
+   draw->AddText(ImVec2(origin.x + font * 1.65f, origin.y + (height - size.y) * 0.5f),
+      ImGui::GetColorU32(palette().text), text);
+
+   ImGui::SetCursorScreenPos(after);
+}
+
 void draw_page(effect_runtime *runtime, const FrameData &frame){
    MenuState &menu = state();
 
+   const ImVec2 titleOrigin = ImGui::GetCursorScreenPos();
+   const float titleRight = titleOrigin.x + ImGui::GetContentRegionAvail().x;
    shell_page_title(kPageTitles[page_index(menu.page)]);
+   draw_depth_pill(titleOrigin, titleRight);
    draw_page_description(kPageDescriptions[page_index(menu.page)]);
 
    if (menu.page == Page::home) {

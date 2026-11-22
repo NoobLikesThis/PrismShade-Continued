@@ -378,10 +378,11 @@ static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
       const double fit = std::min(1.0,
          std::min(static_cast<double>(availableWidth) / std::max(1L, scaledWidth),
             static_cast<double>(availableHeight) / std::max(1L, scaledHeight)));
-      if (fit < 1.0) {
-         scaledWidth = static_cast<LONG>(static_cast<double>(scaledWidth) * fit);
-         scaledHeight = static_cast<LONG>(static_cast<double>(scaledHeight) * fit);
-      }
+      // The display cannot show the size that was asked for. Shrinking to fit would
+      // leave an overlay smaller than the game, with the game showing around it -
+      // doubled edges and a shifted picture. Leaving the rect alone is the honest
+      // answer: no scaling this session.
+      if (fit < 1.0) return;
    }
 
    bounds.left = centreX - scaledWidth / 2;
@@ -1086,12 +1087,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const ULONGLONG nowTick = GetTickCount64();
             const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
                ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
-            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n",
+            // What a person needs to know and nothing more: the counts of uploaded,
+            // validated and shared frames named the mechanism, and the log is on a
+            // screen anyone can open.
+            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u age=%llums\n",
                static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
-               static_cast<unsigned long long>(depth.frame),
-               depth.width, depth.height, depthReady ? 1U : 0U,
-               depthReady && renderer->depth_validated() ? 1U : 0U,
-               renderer->shared_depth_live() ? 1U : 0U, depthAge);
+               static_cast<unsigned long long>(depth.frame), depth.width, depth.height, depthAge);
             std::fflush(log);
          }
          if (check && colorControl && depthControl && depthRenderControl

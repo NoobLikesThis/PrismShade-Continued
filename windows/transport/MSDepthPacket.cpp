@@ -72,7 +72,7 @@ const char *depth_reason(DepthReason reason)
       case DepthReason::ReadbackPending: return "GPU readback pending";
       case DepthReason::ReadbackFailed: return "Depth readback failed";
       case DepthReason::Stopped: return "Capture stopped";
-      case DepthReason::SharedDepth: return "Shared GPU depth surface";
+      case DepthReason::SharedDepth: return "Scene depth available";
       case DepthReason::DepthBytes: return "Depth bytes read back on the client";
    }
    return "Unknown depth status";
