@@ -38,6 +38,9 @@ static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
 static ULONGLONG windowFoundAt = 0;
+// Draw cost accumulator, reported once a second with the FRAME line.
+static double drawMsSum = 0.0;
+static unsigned drawCount = 0;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
 static UINT inputKey = VK_HOME;
@@ -702,6 +705,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       captureCheck ? L"PrismShade window capture control" : preview ? L"PrismShade ReShade setup preview - Home opens ReShade" : L"PrismShade overlay",
       style, 100, 100, 960, 600, nullptr, nullptr, instance, nullptr);
    if (!window) { std::fprintf(log, "ERROR CreateWindowEx error=%lu\n", GetLastError()); return 1; }
+
+   // Keep our own window out of the capture. Windows.Graphics.Capture throttles a
+   // window it believes is occluded, and an overlay sitting on top of the game is
+   // exactly that: once the window stopped being click-through it began reporting
+   // the game as covered, the capture dropped to a crawl, and the menu - drawn into
+   // the same swapchain - went stale and ghosted. Excluding our window from capture
+   // is how a capture tool draws over its own source.
+   if (!preview) {
+      const BOOL excluded = SetWindowDisplayAffinity(window, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+      std::fprintf(log, "CAPTURE overlay-excluded=%u\n", excluded ? 1U : 0U);
+   }
    ControlMessage session{};
    OverlayControl control;
    bool duplicate = false;
@@ -1250,7 +1264,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          gameFramePending = false;
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
-         if (!renderer->draw(currentDepth, !windowCapture, driverDepthExposed)) {
+         // Time the draw. Eleven frames a second with a menu open is either the
+         // overlay's own work or the effect chain's, and the log has to say which
+         // before anything gets changed again.
+         LARGE_INTEGER drawStart{};
+         QueryPerformanceCounter(&drawStart);
+         const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
+         LARGE_INTEGER drawEnd{};
+         QueryPerformanceCounter(&drawEnd);
+         {
+            static LARGE_INTEGER frequency{};
+            if (frequency.QuadPart == 0) QueryPerformanceFrequency(&frequency);
+            const double ms = 1000.0 * static_cast<double>(drawEnd.QuadPart - drawStart.QuadPart)
+               / static_cast<double>(frequency.QuadPart == 0 ? 1 : frequency.QuadPart);
+            drawMsSum += ms;
+            ++drawCount;
+         }
+
+         if (!drew) {
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
@@ -1309,10 +1340,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             MONITORINFO monitor{};
             monitor.cbSize = sizeof(monitor);
             GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld depth=%llu missed=%llu\n",
+            const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
+            drawMsSum = 0.0;
+            drawCount = 0;
+            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld depth=%llu missed=%llu draw=%.2fms\n",
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
-               static_cast<unsigned long long>(depthFrames), static_cast<unsigned long long>(depthMisses));
+               static_cast<unsigned long long>(depthFrames), static_cast<unsigned long long>(depthMisses), drawAverage);
             std::fflush(log);
          }
       }
