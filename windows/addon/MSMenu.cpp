@@ -249,6 +249,14 @@ struct FrameStats {
 
 struct MenuState {
    PresetImport preset_import;
+   // What the last "Import .fx" said, and when, so the line fades like the others.
+   std::string effect_import_notice;
+   double effect_import_notice_at = 0.0;
+   bool effect_import_running = false;
+   bool effect_import_ready = false;
+   HRESULT effect_import_result = S_OK;
+   HWND effect_import_owner = nullptr;
+   std::vector<fs::path> effect_import_files;
    Keybinds keybinds;
    Launcher launcher;
    FrameStats frame_stats;
@@ -1019,6 +1027,210 @@ std::string refusal(PresetCheck check, const fs::path &file)
       default:
          return "Could not read " + name + ".";
    }
+}
+
+// The same picker with effect filters. Effects and their shared headers go into the
+// folder ReShade already scans, and the chain is reloaded so the file appears in the
+// list without a restart.
+PickResult pick_effect_files(HWND owner)
+{
+   PickResult picked;
+   HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+   IFileOpenDialog *dialog = nullptr;
+   picked.result = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog));
+
+   if (SUCCEEDED(picked.result)) {
+      const COMDLG_FILTERSPEC filters[] = {
+         {L"ReShade effects (*.fx, *.fxh)", L"*.fx;*.fxh"},
+         {L"Effect shaders (*.fx)", L"*.fx"},
+         {L"Shared headers (*.fxh)", L"*.fxh"},
+      };
+      FILEOPENDIALOGOPTIONS options = 0;
+      IShellItem *downloads = nullptr;
+
+      dialog->GetOptions(&options);
+      dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_ALLOWMULTISELECT);
+      dialog->SetFileTypes(3, filters);
+      dialog->SetTitle(L"Import effects");
+      dialog->SetOkButtonLabel(L"Import");
+
+      if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:Downloads", nullptr, IID_PPV_ARGS(&downloads)))) {
+         dialog->SetDefaultFolder(downloads);
+         downloads->Release();
+      }
+
+      picked.result = dialog->Show(owner);
+      IShellItemArray *items = nullptr;
+      bool chose = SUCCEEDED(picked.result) && SUCCEEDED(dialog->GetResults(&items));
+
+      if (chose) {
+         DWORD count = 0;
+         items->GetCount(&count);
+
+         for (DWORD index = 0; index < count; index++) {
+            IShellItem *item = nullptr;
+            PWSTR path = nullptr;
+
+            if (FAILED(items->GetItemAt(index, &item))) {
+               continue;
+            }
+
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+               picked.files.emplace_back(path);
+               CoTaskMemFree(path);
+            }
+
+            item->Release();
+         }
+
+         items->Release();
+      }
+
+      dialog->Release();
+   }
+
+   if (SUCCEEDED(apartment)) {
+      CoUninitialize();
+   }
+
+   return picked;
+}
+
+// Copies chosen .fx/.fxh into the shader folder, then reloads. A file already there
+// is left alone: someone importing their own copy should not silently replace an
+// effect the preset depends on.
+void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
+{
+   MenuState &menu = state();
+   const fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
+   std::error_code created;
+   fs::create_directories(folder, created);
+
+   std::size_t copied = 0;
+   std::size_t present = 0;
+   std::string problem;
+
+   for (const fs::path &source : files) {
+      std::string extension = source.extension().u8string();
+      std::transform(extension.begin(), extension.end(), extension.begin(),
+         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+      if (extension != ".fx" && extension != ".fxh") {
+         problem = problem.empty() ? "'" + source.filename().u8string() + "' is not an .fx or .fxh file." : problem;
+         continue;
+      }
+
+      const fs::path target = folder / source.filename();
+      if (fs::exists(target)) {
+         present++;
+         continue;
+      }
+
+      std::error_code error;
+      fs::copy_file(source, target, fs::copy_options::none, error);
+
+      if (error) {
+         problem = "Could not copy '" + source.filename().u8string() + "': " + error.message();
+         continue;
+      }
+
+      copied++;
+   }
+
+   if (copied > 0) {
+      runtime->reload_effect_next_frame(nullptr);
+   }
+
+   std::string notice;
+   if (copied > 0) {
+      notice = "Imported " + std::to_string(copied) + (copied == 1 ? " effect." : " effects.");
+   }
+   if (present > 0) {
+      notice += (notice.empty() ? "" : " ") + std::to_string(present) + " already in the shaders folder.";
+   }
+   if (!problem.empty()) {
+      notice += (notice.empty() ? "" : " ") + problem;
+   }
+   if (notice.empty()) {
+      notice = "Nothing chosen.";
+   }
+
+   state().effect_import_notice = notice;
+   state().effect_import_notice_at = ImGui::GetTime();
+
+   reshade::log::message(reshade::log::level::info, ("Effect import: " + notice).c_str());
+}
+
+DWORD WINAPI effect_picker_thread(LPVOID parameter)
+{
+   HMODULE module = static_cast<HMODULE>(parameter);
+   MenuState &menu = state();
+
+   PickResult picked = pick_effect_files(menu.effect_import_owner);
+   menu.effect_import_result = picked.result;
+   menu.effect_import_files = std::move(picked.files);
+   menu.effect_import_running = false;
+   menu.effect_import_ready = true;
+
+   FreeLibraryAndExitThread(module, 0);
+   return 0;
+}
+
+// Runs the picker on its own thread so the overlay keeps presenting while Explorer is
+// open; the drawing thread does the copying when it reports back.
+void start_effect_import(effect_runtime *runtime)
+{
+   MenuState &menu = state();
+
+   if (menu.effect_import_running) {
+      return;
+   }
+
+   HMODULE module = nullptr;
+   bool referenced = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+      reinterpret_cast<LPCWSTR>(&effect_picker_thread), &module) != FALSE;
+
+   if (!referenced) {
+      menu.effect_import_notice = "Windows could not open the file picker.";
+      menu.effect_import_notice_at = ImGui::GetTime();
+      return;
+   }
+
+   menu.effect_import_owner = static_cast<HWND>(runtime->get_hwnd());
+   menu.effect_import_result = S_OK;
+   menu.effect_import_files.clear();
+   menu.effect_import_ready = false;
+   menu.effect_import_running = true;
+
+   HANDLE thread = CreateThread(nullptr, 0, effect_picker_thread, module, 0, nullptr);
+
+   if (thread == nullptr) {
+      menu.effect_import_running = false;
+      FreeLibrary(module);
+      menu.effect_import_notice = "Windows could not open the file picker.";
+      menu.effect_import_notice_at = ImGui::GetTime();
+      return;
+   }
+
+   CloseHandle(thread);
+}
+
+// Called every frame: finishes an import that the picker thread completed.
+void poll_effect_import(effect_runtime *runtime)
+{
+   MenuState &menu = state();
+
+   if (!menu.effect_import_ready) {
+      return;
+   }
+
+   menu.effect_import_ready = false;
+
+   if (SUCCEEDED(menu.effect_import_result) && !menu.effect_import_files.empty()) {
+      import_effects(runtime, menu.effect_import_files);
+   }
+
+   menu.effect_import_files.clear();
 }
 
 // Copies each chosen preset into the folder the picker lists, then loads the
@@ -1873,6 +2085,7 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
 
    duplicates_card(runtime, frame);
    preset_row(runtime);
+   poll_effect_import(runtime);
    import_notice();
    search_row(runtime, frame);
    // The tools sit in a row, as they do in the macOS overlay, instead of stacking
@@ -1880,8 +2093,21 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    if (material_button("Reload effects")) runtime->reload_effect_next_frame(nullptr);
    ImGui::SetItemTooltip("Load newly installed effects and retry shaders that failed to compile.");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   ImGui::BeginDisabled(state().effect_import_running);
+   if (material_button("Import .fx")) {
+      start_effect_import(runtime);
+   }
+   ImGui::EndDisabled();
+   ImGui::SetItemTooltip("Copy your own .fx or .fxh files into the shaders folder and reload the chain.");
+   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
    if (material_button("Chain options")) show_advanced_view(runtime);
    ImGui::SetItemTooltip("ReShade's full editor for this chain.");
+
+   if (!state().effect_import_notice.empty()
+       && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds) {
+      draw_notice_text(state().effect_import_notice.c_str(), false);
+   }
    removal_notice(runtime);
    ImGui::Spacing();
 
