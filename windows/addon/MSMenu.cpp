@@ -3294,22 +3294,28 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
 
    shell_pane_begin();
 
+   // The mark, drawn in the accent: the same shape the launcher uses, so the two
+   // surfaces identify the app the same way.
+   {
+      const float mark = font * 1.35f;
+      ImVec2 origin = ImGui::GetCursorScreenPos();
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+      const ImU32 colour = ImGui::GetColorU32(palette().accent);
+      const float inset = mark * 0.16f;
+      draw->AddRect(ImVec2(origin.x + inset, origin.y + inset),
+         ImVec2(origin.x + mark - inset, origin.y + mark - inset), colour, mark * 0.28f, 0, font * 0.12f);
+      draw->AddLine(ImVec2(origin.x + mark * 0.34f, origin.y + mark * 0.66f),
+         ImVec2(origin.x + mark * 0.66f, origin.y + mark * 0.34f), colour, font * 0.12f);
+      ImGui::Dummy(ImVec2(mark, mark));
+      ImGui::Dummy(ImVec2(0.0f, font * 0.5f));
+   }
+
    for (int index = 0; index < IM_ARRAYSIZE(kPages); index++) {
       if (shell_nav_item(kPageLabels[index], menu.page == kPages[index])) {
          menu.page = kPages[index];
       }
    }
 
-   float foot = font * 2.4f + font * 1.6f + font * 0.8f;
-   float gap = ImGui::GetContentRegionAvail().y - foot;
-
-   if (gap > 0.0f) {
-      ImGui::Dummy(ImVec2(0.0f, gap));
-   }
-
-   ImGui::Indent(font * 0.4f);
-   draw_status_foot(runtime, frame);
-   ImGui::Unindent(font * 0.4f);
    shell_pane_end();
    ImGui::SameLine(0.0f, 0.0f);
 

@@ -150,6 +150,8 @@ img {
    display: block;
    flex: none;
    object-fit: contain;
+   /* The mark is drawn, so it takes the accent like the rest of the shell. */
+   color: var(--accent, currentColor);
 }
 
 /* Small mono caps used for labels and metadata everywhere */
