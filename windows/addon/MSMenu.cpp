@@ -1843,8 +1843,9 @@ std::string environment_value(const char *name)
 }
 
 // The two switches under the list: every effect, and performance mode.
-void master_rows(effect_runtime *runtime)
-{
+void show_advanced_view(effect_runtime *runtime);
+
+void master_rows(effect_runtime *runtime){
    bool effects_enabled = runtime->get_effects_state();
 
    if (shell_toggle_row("##effects_on", "Effects", "", &effects_enabled)) {
@@ -1871,8 +1872,13 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    preset_row(runtime);
    import_notice();
    search_row(runtime, frame);
+   // The tools sit in a row, as they do in the macOS overlay, instead of stacking
+   // full-width buttons above the list.
    if (material_button("Reload effects")) runtime->reload_effect_next_frame(nullptr);
    ImGui::SetItemTooltip("Load newly installed effects and retry shaders that failed to compile.");
+   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   if (material_button("Chain options")) show_advanced_view(runtime);
+   ImGui::SetItemTooltip("ReShade's full editor for this chain.");
    removal_notice(runtime);
    ImGui::Spacing();
 
