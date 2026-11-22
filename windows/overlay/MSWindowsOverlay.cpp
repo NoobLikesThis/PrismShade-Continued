@@ -246,7 +246,10 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
       }
       if (!control_exchange(request, session, directory)) {
          if (unavailableSince == 0) unavailableSince = GetTickCount64();
-         if (GetTickCount64() - unavailableSince > 3000) {
+         // A first run unpacks the kit and Defender scans the fresh files, which on
+         // a cold machine is slower than the controller takes to open its pipe. The
+         // dialog is for a controller that is really not there.
+         if (GetTickCount64() - unavailableSince > 15000) {
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
             MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
                L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
@@ -633,10 +636,6 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
-   // A spoofed image refuses a debugger before it does anything else; the ordinary
-   // build compiles this to nothing.
-   prismshade::windows::spoof::apply("overlay");
-
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();
@@ -648,6 +647,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       return 1;
    }
    g_crashLog = log;
+
+   // The guard runs once the log exists, so a build that refuses leaves a line
+   // saying which check fired. The ordinary build compiles this to nothing.
+   prismshade::windows::spoof::attach_log(log);
+   prismshade::windows::spoof::apply("overlay");
    PVOID veh = AddVectoredExceptionHandler(1, crash_handler);
    try {
    int count = 0;

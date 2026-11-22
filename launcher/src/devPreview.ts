@@ -136,6 +136,12 @@ export function installPreview(scene: string): void {
                return { version: "0.1.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
             case "account_name":
                return "Kai";
+            case "roblox_targets":
+               return [
+                  { id: "C:/Users/player/AppData/Local/Bloxstrap/Bloxstrap.exe", label: "Bloxstrap", kind: "bootstrapper", detail: "Boots the version it manages" },
+                  { id: "C:/Users/player/AppData/Local/Bloxstrap/Versions/version-abc/RobloxPlayerBeta.exe", label: "Bloxstrap abc123", kind: "client", detail: "Its own installed copy" },
+                  { id: "C:/Users/player/AppData/Local/Roblox/Versions/version-def/RobloxPlayerBeta.exe", label: "Roblox def456", kind: "client", detail: "Official install" },
+               ];
             case "get_settings":
                return settings;
             case "save_settings":

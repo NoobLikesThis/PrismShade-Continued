@@ -57,6 +57,8 @@ constexpr Sealed kNoDebugger{"refusing to run: debugger", sizeof("refusing to ru
 constexpr Sealed kNoPatch{"refusing to run: image changed", sizeof("refusing to run: image changed") - 1, 0x33};
 constexpr Sealed kNoHook{"refusing to run: hooked", sizeof("refusing to run: hooked") - 1, 0x47};
 
+std::FILE *g_log = nullptr;
+
 // A debugger that is already attached, at any point in the run.
 bool debugger_attached(HMODULE ntdll)
 {
@@ -85,7 +87,7 @@ bool debugger_attached(HMODULE ntdll)
       return true;
    }
 
-   ULONG flags = 0;
+   ULONG flags = 1;
    if (query(GetCurrentProcess(), kProcessDebugFlags, &flags, sizeof(flags), nullptr) >= 0 && flags == 0) return true;
 
    return false;
@@ -98,12 +100,32 @@ bool api_hooked(HMODULE ntdll)
 {
    if (ntdll == nullptr) return true;
 
+   const auto base = reinterpret_cast<const unsigned char *>(ntdll);
+   const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return true;
+   const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   const auto low = reinterpret_cast<std::uintptr_t>(base);
+   const auto high = low + nt->OptionalHeader.SizeOfImage;
+
+   const auto inside = [&](const void *address) {
+      const auto value = reinterpret_cast<std::uintptr_t>(address);
+      return value >= low && value < high;
+   };
+
    for (const char *name : {"NtQueryInformationProcess", "NtSetInformationThread", "NtQuerySystemInformation"}) {
       const auto address = reinterpret_cast<const unsigned char *>(GetProcAddress(ntdll, name));
       if (address == nullptr) continue;
-      if (address[0] == 0xE9) return true;                       // relative jmp
-      if (address[0] == 0xFF && address[1] == 0x25) return true; // absolute jmp through pointer
-      if (address[0] == 0xCC) return true;                       // int3 planted at entry
+
+      // A hook is only a hook when it leaves ntdll. Some security products patch
+      // inside their own copy, and refusing those would refuse ordinary machines.
+      if (address[0] == 0xE9) {
+         int displacement = 0;
+         std::memcpy(&displacement, address + 1, sizeof(displacement));
+         const auto target = address + 5 + displacement;
+         if (!inside(target)) return true;
+      } else if (address[0] == 0xFF && address[1] == 0x25) {
+         return true; // jmp qword ptr [rip+disp], always a detour
+      }
    }
 
    return false;
@@ -179,6 +201,10 @@ void erase_headers()
 [[noreturn]] void refuse(const std::string &why)
 {
    std::fprintf(stderr, "%s\n", why.c_str());
+   if (g_log != nullptr) {
+      std::fprintf(g_log, "GUARD refuse %s\n", why.c_str());
+      std::fflush(g_log);
+   }
    // A short, uneven sleep keeps a script watching exit timing from reading which
    // check tripped by how fast it happened.
    Sleep(300 + (GetTickCount() % 200));
@@ -211,6 +237,19 @@ DWORD WINAPI watchdog(void *)
 } // namespace
 
 bool enabled() { return true; }
+
+void attach_log(std::FILE *log) { g_log = log; }
+
+unsigned diagnose()
+{
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   unsigned reasons = 0;
+   if (debugger_attached(ntdll)) reasons |= 1;
+   if (!integrity::intact()) reasons |= 2;
+   if (api_hooked(ntdll)) reasons |= 4;
+   if (in_virtual_machine()) reasons |= 8;
+   return reasons;
+}
 
 void apply(const char *where)
 {
@@ -258,6 +297,10 @@ namespace prismshade::windows::spoof {
 bool enabled() { return false; }
 
 void apply(const char *) {}
+
+void attach_log(std::FILE *) {}
+
+unsigned diagnose() { return 0; }
 
 } // namespace prismshade::windows::spoof
 

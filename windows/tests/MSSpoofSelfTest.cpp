@@ -2,6 +2,7 @@
 #include <string>
 
 #include "MSIntegrity.h"
+#include "MSSpoof.h"
 
 // The spoofed build's self-check, runnable without the game and without elevation.
 //
@@ -14,6 +15,13 @@
 
 int main(int argc, char **argv)
 {
+   if (argc > 1 && std::string(argv[1]) == "--checks") {
+      const unsigned reasons = prismshade::windows::spoof::diagnose();
+      std::printf("reasons=0x%02x debugger=%u patched=%u hooked=%u sandbox=%u\n", reasons,
+         reasons & 1u ? 1u : 0u, reasons & 2u ? 1u : 0u, reasons & 4u ? 1u : 0u, reasons & 8u ? 1u : 0u);
+      return 0;
+   }
+
    const bool expectTampered = argc > 1 && std::string(argv[1]) == "--tampered";
 
    const bool armed = prismshade::windows::spoof::integrity::arm();
