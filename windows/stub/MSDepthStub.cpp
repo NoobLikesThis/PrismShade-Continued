@@ -585,7 +585,89 @@ bool is_readable(const void *address)
 
 ID3D11DepthStencilView *captured_view();
 static bool safe_sample();
-static void advance_relay();
+
+// The scene's render target, held the same way the depth view is held: AddRef in
+// the OM body, released when the next one arrives. The copy itself happens on the
+// producer thread, not on the client's render thread.
+static ID3D11RenderTargetView *gCapturedRtv = nullptr;
+static ID3D11Texture2D *gColorShared = nullptr;
+static std::uint64_t gColorFrame = 0;
+
+static void publish_captured_color()
+{
+   ID3D11RenderTargetView *target = gCapturedRtv;
+   if (target == nullptr || gDevice == nullptr || gContext == nullptr) return;
+   if (!gBridge.usable()) return;
+   const std::uintptr_t base = static_cast<std::uintptr_t>(gBridge.base);
+   if (gBridge.size < pw::BridgeSharedColorOffset + sizeof(pw::BridgeSharedColor)) return;
+
+   ID3D11Resource *raw = nullptr;
+   target->GetResource(&raw);
+   if (raw == nullptr) return;
+   ID3D11Texture2D *source = nullptr;
+   if (FAILED(raw->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&source))) || source == nullptr) {
+      raw->Release();
+      return;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   source->GetDesc(&desc);
+   if (desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0) {
+      source->Release();
+      raw->Release();
+      return;
+   }
+
+   bool recreate = gColorShared == nullptr;
+   if (!recreate) {
+      D3D11_TEXTURE2D_DESC have{};
+      gColorShared->GetDesc(&have);
+      recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
+   }
+   if (recreate) {
+      if (gColorShared != nullptr) {
+         gColorShared->Release();
+         gColorShared = nullptr;
+      }
+      D3D11_TEXTURE2D_DESC shared = desc;
+      shared.Usage = D3D11_USAGE_DEFAULT;
+      shared.BindFlags = 0;
+      shared.CPUAccessFlags = 0;
+      shared.MipLevels = 1;
+      shared.ArraySize = 1;
+      shared.SampleDesc.Count = 1;
+      shared.SampleDesc.Quality = 0;
+      shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      if (FAILED(gDevice->CreateTexture2D(&shared, nullptr, &gColorShared)) || gColorShared == nullptr) {
+         gColorShared = nullptr;
+         source->Release();
+         raw->Release();
+         return;
+      }
+   }
+
+   gContext->CopyResource(gColorShared, source);
+   source->Release();
+   raw->Release();
+
+   HANDLE handle = nullptr;
+   IDXGIResource *dxgi = nullptr;
+   if (SUCCEEDED(gColorShared->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&dxgi)))
+      && dxgi != nullptr) {
+      dxgi->GetSharedHandle(&handle);
+      dxgi->Release();
+   }
+   if (handle == nullptr) return;
+
+   auto *record = reinterpret_cast<volatile pw::BridgeSharedColor *>(base + pw::BridgeSharedColorOffset);
+   const std::uint64_t frame = ++gColorFrame;
+   record->sequence = frame * 2 + 1;
+   record->handle = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle));
+   record->frame = frame;
+   record->width = desc.Width;
+   record->height = desc.Height;
+   record->format = static_cast<std::uint32_t>(desc.Format);
+   record->sequence = frame * 2;
+}static void advance_relay();
 // Declared here because the capture request publishes this entry before the hook
 // itself is defined; without it the request carries a stale word and the host
 // installs a thunk that points nowhere.
@@ -631,7 +713,6 @@ static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t
 // Declared before the clear body: that detour is the only patched entry now, so
 // it is the one that samples, and the sampler sits further down the file.
 bool sample_bound_depth();
-static void publish_shared_color(ID3D11RenderTargetView *target);
 static DWORD gLastInlineSample = 0;
 static bool gInlineSampling = false;
 
@@ -774,10 +855,18 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
          return;
       }
    }
+   // Hold the scene's colour target exactly as the depth view is held: one
+   // reference, swapped, previous released. The publisher copies from it on its
+   // own thread.
+   if (targets != nullptr && count > 0 && targets[0] != nullptr) {
+      targets[0]->AddRef();
+      ID3D11RenderTargetView *previousColour = static_cast<ID3D11RenderTargetView *>(
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedRtv), targets[0]));
+      if (previousColour != nullptr) previousColour->Release();
+   }
    if (!nullDepth) {
       // 102: the client bound a depth view and the capture path is about to hold it.
-      if (gStage != nullptr) *gStage = 102;
-      // An unchanged view still has to sample.  Returning early because the view was
+      if (gStage != nullptr) *gStage = 102;      // An unchanged view still has to sample.  Returning early because the view was
       // already captured is what kept the no-trampoline route publishing nothing:
       // the first call captured the view and every later call left before the copy.
       if (depth != captured_view()) {
@@ -813,101 +902,6 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
          gInlineSampling = false;
       }
    }
-   // Colour rides the same gate as the depth sample: one copy per 16 ms, from the
-   // render target this very call was given.
-   if (!sampleOff && count > 0 && targets != nullptr
-       && gBodyStage >= 23 && gBodyStage <= 24) {
-      publish_shared_color(targets[0]);
-   }
-}
-
-// Colour for the overlay, published from the same body that already hands us the
-// depth view: this call receives the scene's render target as its first argument,
-// so no second hook and no second address are needed. 16 ms gate, single-sample
-// only - a multisampled target cannot be copied into a shared surface, and
-// graphics 9 and 10 render that way.
-static ID3D11Texture2D *gColorShared = nullptr;
-static std::uint64_t gColorFrame = 0;
-static DWORD gLastColor = 0;
-
-static void publish_shared_color(ID3D11RenderTargetView *target)
-{
-   if (target == nullptr || gDevice == nullptr || gContext == nullptr) return;
-   if (!gBridge.usable()) return;
-   const std::uintptr_t base = static_cast<std::uintptr_t>(gBridge.base);
-   if (gBridge.size < pw::BridgeSharedColorOffset + sizeof(pw::BridgeSharedColor)) return;
-
-   const DWORD now = GetTickCount();
-   if (gLastColor != 0 && now - gLastColor < 16) return;
-
-   ID3D11Resource *raw = nullptr;
-   target->GetResource(&raw);
-   if (raw == nullptr) return;
-   ID3D11Texture2D *source = nullptr;
-   if (FAILED(raw->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&source))) || source == nullptr) {
-      raw->Release();
-      return;
-   }
-   D3D11_TEXTURE2D_DESC desc{};
-   source->GetDesc(&desc);
-   if (desc.SampleDesc.Count != 1 || desc.Width == 0 || desc.Height == 0) {
-      source->Release();
-      raw->Release();
-      return;
-   }
-
-   bool recreate = gColorShared == nullptr;
-   if (!recreate) {
-      D3D11_TEXTURE2D_DESC have{};
-      gColorShared->GetDesc(&have);
-      recreate = have.Width != desc.Width || have.Height != desc.Height || have.Format != desc.Format;
-   }
-   if (recreate) {
-      if (gColorShared != nullptr) {
-         gColorShared->Release();
-         gColorShared = nullptr;
-      }
-      D3D11_TEXTURE2D_DESC shared = desc;
-      shared.Usage = D3D11_USAGE_DEFAULT;
-      shared.BindFlags = 0;
-      shared.CPUAccessFlags = 0;
-      shared.MipLevels = 1;
-      shared.ArraySize = 1;
-      shared.SampleDesc.Count = 1;
-      shared.SampleDesc.Quality = 0;
-      shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
-      if (FAILED(gDevice->CreateTexture2D(&shared, nullptr, &gColorShared)) || gColorShared == nullptr) {
-         gColorShared = nullptr;
-         source->Release();
-         raw->Release();
-         return;
-      }
-   }
-
-   gContext->CopyResource(gColorShared, source);
-   source->Release();
-   raw->Release();
-
-   HANDLE handle = nullptr;
-   IDXGIResource *dxgi = nullptr;
-   if (SUCCEEDED(gColorShared->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&dxgi)))
-      && dxgi != nullptr) {
-      dxgi->GetSharedHandle(&handle);
-      dxgi->Release();
-   }
-   if (handle == nullptr) return;
-
-   auto *record = reinterpret_cast<volatile pw::BridgeSharedColor *>(base + pw::BridgeSharedColorOffset);
-   const std::uint64_t frame = ++gColorFrame;
-   record->sequence = frame * 2 + 1;   // odd while the record is being written
-   record->handle = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle));
-   record->frame = frame;
-   record->width = desc.Width;
-   record->height = desc.Height;
-   record->format = static_cast<std::uint32_t>(desc.Format);
-   record->sequence = frame * 2;
-   gLastColor = now;
-   relay_count(6);
 }
 
 void STDMETHODCALLTYPE hook_om_set_targets(ID3D11DeviceContext *context, UINT count,
@@ -919,6 +913,7 @@ void STDMETHODCALLTYPE hook_om_set_targets(ID3D11DeviceContext *context, UINT co
       if (gStage != nullptr) *gStage = 122;   // 122: OM detour faulted outside the replay
    }
 }
+
 // The same capture on the UAV variant: the depth view is the fourth argument and
 // an engine that never calls slot 33 still binds its depth through here.
 static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext *context, UINT count,
@@ -1528,7 +1523,12 @@ static bool safe_sample()
 {
    if (gStage != nullptr) *gStage = 81;
    __try {
-      return sample_bound_depth();
+      const bool sampled = sample_bound_depth();
+      // Colour rides the same present edge as depth, on this thread, through the
+      // same publisher. Doing it inside the client's OM call - on its render
+      // thread, mid-frame - is what stopped depth publishing entirely.
+      publish_captured_color();
+      return sampled;
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       if (gStage != nullptr) *gStage = 78;
       return false;
