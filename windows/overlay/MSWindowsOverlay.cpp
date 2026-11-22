@@ -1,4 +1,4 @@
-#include "MSOverlayRender.h"
+﻿#include "MSOverlayRender.h"
 #include "MSRecorder.h"
 #include "../hardening/MSSpoof.h"
 #include "../platform/MSOverlayDepth.h"
@@ -479,7 +479,12 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
 // Input on takes the foreground so the menu gets keys; input off hands it
 // back to the game. A request to turn input off always clears the person's
 // wish, so a menu closed while the game was not in front stays closed.
-static void switch_input(HWND window, bool wanted)
+// `takeFocus` is false when the switch comes from the menu being on screen. Taking
+// focus from the game there made Windows mark the game inactive, our own loop hid the
+// overlay for it, the add-on stopped posting, the switch turned back off - a fight at
+// four changes a second, which is the flicker on Home. Clicks are what the menu needs;
+// the chord is there when someone wants to type.
+static void switch_input(HWND window, bool wanted, bool takeFocus = true)
 {
    if (!wanted) editingWanted = false;
    const HWND foreground = GetForegroundWindow();
@@ -491,7 +496,7 @@ static void switch_input(HWND window, bool wanted)
    if (!set_overlay_editing(window, wanted)) return;
    editing = wanted;
    editingWanted = editing;
-   SetForegroundWindow(editing ? window : targetWindow);
+   if (takeFocus) SetForegroundWindow(editing ? window : targetWindow);
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
@@ -1319,8 +1324,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // Before this, Home showed a menu nobody could touch unless they knew the
       // separate input chord.
       if (!preview && !check) {
-         const bool menuOnScreen = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 500;
-         if (menuOnScreen != editing) switch_input(window, menuOnScreen);
+         // Hysteresis, and a floor between attempts. The add-on posts once per drawn
+         // frame, and a frame it does not draw - a paused game, a stutter - used to
+         // look identical to "menu closed": the window flipped between taking clicks
+         // and not, and the style change on each flip is the flicker on Home.
+         const ULONGLONG menuAge = menuSeenAt == 0 ? ~0ULL : now - menuSeenAt;
+         const bool menuOnScreen = menuAge < (editing ? 1200 : 400);
+         static ULONGLONG lastMenuSwitch = 0;
+         if (menuOnScreen != editing && now - lastMenuSwitch >= 250) {
+            lastMenuSwitch = now;
+            switch_input(window, menuOnScreen, false);
+         }
       }
 
       if (!preview && !check) poll_input_shortcut(window);

@@ -317,6 +317,11 @@ if ($signingRequested) {
 Step "Building the installer"
 $nsi = Join-Path $root "tools/spoofed-installer.nsi"
 $icon = Join-Path $root "launcher/src-tauri/icons/icon.ico"
+
+# The setup's art, drawn in the app's palette rather than shipped as a picture.
+$art = Join-Path $env:TEMP "ps-installer-art"
+& powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root "tools/make-installer-art.ps1") -OutDir $art
+if ($LASTEXITCODE -ne 0) { throw "the installer art did not draw" }
 $makensis = Join-Path $env:LOCALAPPDATA "tauri/NSIS/makensis.exe"
 if (-not (Test-Path $makensis)) { $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS/makensis.exe" }
 if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run the launcher build once" }
@@ -327,7 +332,7 @@ $setup = Join-Path $destination "PrismShade-Setup.exe"
 # an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
 # shaders they did not ask for.
 $ansel = "C:\Program Files\NVIDIA Corporation\Ansel"
-$defines = @("/DOUTFILE=$setup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon")
+$defines = @("/DOUTFILE=$setup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art")
 if (Test-Path $ansel) {
     $defines += "/DANSEL_DIR=$ansel"
 } else {
