@@ -114,6 +114,28 @@ FunctionEnd
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; Runs first, before any file is written. An older PrismShade is stopped, its program
+; folder removed, and the kit it unpacked in LocalAppData deleted: that unpacked kit
+; is what made a fresh install keep running a broken payload, and no amount of
+; reinstalling the executable could change it.
+Section "-Before install"
+   ReadRegStr $0 HKLM "${UNINSTKEY}" "InstallLocation"
+   ${If} $0 != ""
+      nsExec::Exec 'taskkill /IM eurotrucks2.exe /F'
+      Pop $1
+      nsExec::Exec 'taskkill /IM injector.exe /F'
+      Pop $1
+      nsExec::Exec 'taskkill /IM prismshade-injector.exe /F'
+      Pop $1
+      Sleep 700
+      RMDir /r "$LOCALAPPDATA\PrismShade"
+      RMDir /r "$0"
+   ${Else}
+      ; A portable copy leaves no registry entry but still leaves its kit behind.
+      RMDir /r "$LOCALAPPDATA\PrismShade"
+   ${EndIf}
+SectionEnd
+
 Section "PrismShade" MainSection
    SetOutPath "$INSTDIR"
    File "/oname=PrismShade.exe" "${SOURCE_EXE}"
