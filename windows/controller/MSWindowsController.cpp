@@ -138,7 +138,7 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
 // setting is documented but ignored by 6.8 - a session with one enabled effect
 // still compiled 665 files here. The reliable lever is the search path: mirror only
 // the effects the current preset names, so what is not in use is never compiled.
-static void mirror_preset_effects(const std::filesystem::path &person,
+[[maybe_unused]] static void mirror_preset_effects(const std::filesystem::path &person,
    const std::filesystem::path &target, const std::filesystem::path &preset)
 {
    std::error_code error;
@@ -224,7 +224,7 @@ static void mirror_preset_effects(const std::filesystem::path &person,
 // Effects the person added from the in-game library. They live outside the preset
 // until they are enabled, but they were added on purpose, so they stay in the
 // search path across sessions.
-static void mirror_loaded_effects(const std::filesystem::path &person,
+[[maybe_unused]] static void mirror_loaded_effects(const std::filesystem::path &person,
    const std::filesystem::path &target)
 {
    wchar_t profile[32768]{};
@@ -337,8 +337,10 @@ static void defaults()
          }
       }
 
-      mirror_preset_effects(person, shaders / L"User", currentPreset);
-      mirror_loaded_effects(person, shaders / L"User");
+      // Every installed effect is visible and compiled again. The selective mirror
+      // kept startup small but made the library invisible in ReShade, which is the
+      // thing the overlay is for.
+      mirror_tree(person / L"Shaders", shaders / L"User");
       // Textures cost nothing until an effect samples them, and an effect that
       // needs one is already compiled only while it is in the preset.
       mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
@@ -388,7 +390,7 @@ static void defaults()
       std::fputs(wanted.c_str(), file);
       std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
                                "PresetPath=.\\PrismShadePreset.ini\n"
-                               "SkipLoadingDisabledEffects=1\nNoEffectCache=0\n"), file);
+                               "SkipLoadingDisabledEffects=0\nNoEffectCache=0\n"), file);
       if (!cacheValue.empty()) {
          std::fputs("IntermediateCachePath=", file);
          std::fputs(cacheValue.c_str(), file);
@@ -400,7 +402,7 @@ static void defaults()
    }
 
    set_value(MS_STR(0x0213, "EffectSearchPaths"), wanted);
-   set_value("SkipLoadingDisabledEffects", "1");
+   set_value("SkipLoadingDisabledEffects", "0");
    set_value("NoEffectCache", "0");
    set_value("IntermediateCachePath", cacheValue);
    if (!changed) return;

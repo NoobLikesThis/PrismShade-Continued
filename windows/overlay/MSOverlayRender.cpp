@@ -236,6 +236,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
       ownership_.Reset();
       colorView_.Reset();
       color_.Reset();
+      previousColorView_.Reset();
+      previousColor_.Reset();
       const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
       if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(shared_.GetAddressOf())))) return false;
       D3D11_TEXTURE2D_DESC descriptor{};
@@ -258,8 +260,18 @@ bool OverlayRender::import_color(const ColorFrame &color)
    if (copiedIndex_ == frame.index) return true;
    lastResult_ = ownership_->AcquireSync(frame.acquireKey, 0);
    if (lastResult_ != S_OK) return false;
-   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
-   context_->PSSetShaderResources(0, 2, empty);
+   // Keep the frame about to be overwritten: the interpolated present needs the
+   // pair. Without this the colour feed's frame generation blended a stale capture.
+   if (color_ && !previousColor_) {
+      D3D11_TEXTURE2D_DESC keep{};
+      color_->GetDesc(&keep);
+      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))) {
+         device_->CreateShaderResourceView(previousColor_.Get(), nullptr, previousColorView_.GetAddressOf());
+      }
+   }
+   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
+   context_->PSSetShaderResources(0, 3, empty);
+   if (previousColor_) context_->CopyResource(previousColor_.Get(), color_.Get());
    context_->CopyResource(color_.Get(), shared_.Get());
    context_->Flush();
    if (!succeeded(ownership_->ReleaseSync(frame.releaseKey))) return false;

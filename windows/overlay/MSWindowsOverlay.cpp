@@ -254,9 +254,11 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
       if (!control_exchange(request, session, directory)) {
          if (unavailableSince == 0) unavailableSince = GetTickCount64();
          if (GetTickCount64() - unavailableSince > 3000) {
+            // The launcher starts the watcher and this window at the same time, so a
+            // few seconds without a controller is normal. Log it; do not put a modal
+            // dialog over the game for a race the next frame can resolve.
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
-            MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
-               L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
+            std::fflush(log);
             return false;
          }
       } else {
@@ -930,7 +932,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
-      if (windowCapture) {
+      // One source at a time. The shared colour and the window capture have
+      // different latencies; importing both alternately put the UI at two
+      // positions - the double image. Capture pauses while the client colour is
+      // live and starts again the moment it stops.
+      if (windowCapture && colorFeedWanted && hasColor && capture.active()) {
+         capture.stop();
+         haveActiveRegion = false;
+         std::fputs("CAPTURE paused: client colour is live\n", log);
+         std::fflush(log);
+      }
+      if (windowCapture && !(colorFeedWanted && hasColor)) {
          HWND liveTarget = process_window(targetPid);
          // Joining a place starts a fresh client process on this build, so the tracked pid
          // dies and process_window answers null for ever.  Adopt the new client

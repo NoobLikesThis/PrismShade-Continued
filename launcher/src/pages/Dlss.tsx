@@ -1,6 +1,7 @@
 import {
    RiAlertLine,
    RiCheckLine,
+   RiCloseCircleLine,
    RiDownloadLine,
    RiExternalLinkLine,
    RiFolderOpenLine,
@@ -90,6 +91,18 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
             </div>
             <span className={status.installed ? "pill pill--good" : "pill"}>{status.installed ? `Installed · ${status.mode === "dlss45" ? "DLSS 4.5" : "DLSS 5"}` : "Not installed"}</span>
          </div>
+
+         {status.installed && kitDir ? (
+            <button
+               className="button button--danger dlss-off"
+               type="button"
+               disabled={busy !== ""}
+               onClick={() => void run("Removing", () => dlss5Remove(kitDir), "DLSS removed. The kit is back to its previous files.")}
+            >
+               <RiCloseCircleLine size={20} aria-hidden="true" />
+               {busy === "Removing" ? "Turning DLSS off…" : "Turn off DLSS and remove it from the kit"}
+            </button>
+         ) : null}
 
          {status.warning ? (
             <div className="banner banner--bad dlss-warning">
