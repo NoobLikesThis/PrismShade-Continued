@@ -91,7 +91,13 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
    let allowed: BTreeSet<_> = catalog.effects.iter().map(|entry| (entry.name.as_str(), entry.github_url.as_str())).collect();
    let mut packages: BTreeMap<PathBuf, Vec<(String, Source)>> = BTreeMap::new();
    let mut result = InstallResult { installed: Vec::new(), failed: Vec::new() };
+   // A selection can name the same effect from more than one list; installing it
+   // twice is wasted downloads and a doubled count in the result.
+   let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
    for shader in shaders {
+      if !seen.insert((shader.name.clone(), shader.github_url.clone())) {
+         continue;
+      }
       let source = if allowed.contains(&(shader.name.as_str(), shader.github_url.as_str())) {
          source_for(shader)
       } else { Err("This effect is not in the supplied catalog".into()) };
@@ -136,6 +142,13 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
          }
          Err(reason) => {
             streak += 1;
+            // The collection failed, not each effect in it. One line for the
+            // download, then one line per effect it cost, so a count of "failed"
+            // reads as effects rather than as repeated copies of the same error.
+            result.failed.push(FailedShader {
+               name: format!("{} (collection)", effects[0].1.namespace.display()),
+               reason: reason.clone(),
+            });
             result.failed.extend(effects.into_iter().map(|(name, source)| FailedShader { name: format!("{} ({})", name, source.namespace.display()), reason: reason.clone() }));
             if streak >= 3 {
                result.failed.push(FailedShader { name: "Remaining collections".into(), reason: "Stopped after three collections failed in a row. Press Install again to resume; finished collections are kept.".into() });
