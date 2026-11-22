@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.28)
+﻿cmake_minimum_required(VERSION 3.28)
 # RC builds the add-on's version resource, which ReShade reads and shows on
 # its Add-ons page.
 project(PrismShadeWindowsFoundation LANGUAGES CXX)
@@ -67,7 +67,15 @@ if(PRISMSHADE_SPOOF)
    message(STATUS "PrismShade: spoofed build")
    add_compile_definitions(PRISMSHADE_SPOOF=1)
 endif()
-add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp)
+add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp hardening/MSIntegrity.cpp)
+if(PRISMSHADE_SPOOF)
+   # End-to-end check of the guard: guard the binary, run it, patch .text, run it
+   # again and expect the refusal. Built only in the spoofed tree.
+   add_executable(prismshade_spoof_selftest tests/MSSpoofSelfTest.cpp)
+   target_link_libraries(prismshade_spoof_selftest PRIVATE prismshade_spoof)
+   target_compile_features(prismshade_spoof_selftest PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_spoof_selftest)
+endif()
 target_include_directories(prismshade_spoof PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/hardening")
 target_compile_features(prismshade_spoof PUBLIC cxx_std_17)
 prismshade_windows_warnings(prismshade_spoof)

@@ -13,6 +13,9 @@ crate-type = ["rlib"]
 [features]
 # Without this a release binary still loads devUrl instead of the bundled frontend.
 custom-protocol = ["tauri/custom-protocol"]
+# The spoofed distribution build: anti-debug and parent-process checks. Nothing
+# else turns it on, and a normal build never compiles guard.rs.
+spoof = []
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

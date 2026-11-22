@@ -2,6 +2,8 @@ mod captures;
 mod control;
 mod depth;
 mod elevation;
+#[cfg(feature = "spoof")]
+mod guard;
 mod kit;
 mod logs;
 mod offsets;
@@ -455,6 +457,13 @@ pub fn extract_kit_argument(args: &[String]) -> Option<Result<(), String>> {
    let folder = args.get(at + 1)?;
 
    Some(payload::extract_to(std::path::Path::new(folder)))
+}
+
+// The spoofed build's first move, before the window exists. A normal build has no
+// guard module and this is not compiled at all.
+pub fn start_guard() {
+   #[cfg(feature = "spoof")]
+   guard::start();
 }
 
 pub fn run() {

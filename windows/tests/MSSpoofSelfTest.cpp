@@ -1,0 +1,43 @@
+﻿#include <cstdio>
+#include <string>
+
+#include "MSIntegrity.h"
+
+// The spoofed build's self-check, runnable without the game and without elevation.
+//
+//     prismshade_spoof_selftest              # expects an intact image
+//     prismshade_spoof_selftest --tampered   # expects a patched one to be refused
+//
+// The build's verification does this: guard the test binary, run it once, patch a
+// byte inside .text, run it again and expect the refusal. That is the whole claim
+// the integrity guard makes, tested end to end.
+
+int main(int argc, char **argv)
+{
+   const bool expectTampered = argc > 1 && std::string(argv[1]) == "--tampered";
+
+   const bool armed = prismshade::windows::spoof::integrity::arm();
+   const bool intact = prismshade::windows::spoof::integrity::intact();
+
+   std::printf("armed=%s intact=%s crc=%08x\n", armed ? "yes" : "no", intact ? "yes" : "no",
+      prismshade::windows::spoof::integrity::expected_checksum());
+
+   if (expectTampered) {
+      // A file patched on disk fails arm() before it is ever asked about memory,
+      // which is exactly what the overlay does with it.
+      if (armed && intact) {
+         std::printf("FAIL: the patch was not noticed\n");
+         return 1;
+      }
+      std::printf("ok: the patch was refused\n");
+      return 0;
+   }
+
+   if (!armed || !intact) {
+      std::printf("FAIL: the image does not match its own guard\n");
+      return 1;
+   }
+
+   std::printf("ok: the image matches its guard\n");
+   return 0;
+}

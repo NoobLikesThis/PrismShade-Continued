@@ -72,13 +72,24 @@ foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
     }
 }
 
+# The guard trailer is computed over the linked .text, so it goes on right after the
+# link. The images refuse to start when the file and the trailer disagree.
+Step "Sealing .text with a guard checksum"
+Push-Location $root
+try {
+    & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $spoofArtifacts "injector.exe")
+    if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
+} finally {
+    Pop-Location
+}
+
 # --- the launcher ---------------------------------------------------------------
 
 if (-not $SkipLauncher) {
     Step "Building the launcher (frontend + exe, no installer)"
     Push-Location (Join-Path $root "launcher")
     try {
-        & npm run tauri -- build --no-bundle
+        & npm run tauri -- build --no-bundle --features spoof
         if ($LASTEXITCODE -ne 0) { throw "the launcher build failed" }
     } finally {
         Pop-Location

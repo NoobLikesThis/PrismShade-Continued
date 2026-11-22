@@ -1,6 +1,9 @@
 ﻿#include "MSSpoof.h"
+#include "MSIntegrity.h"
 
+#include <cstdint>
 #include <cstdio>
+#include <string>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -9,13 +12,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <intrin.h>
 
 #if defined(PRISMSHADE_SPOOF) && PRISMSHADE_SPOOF
 
 namespace prismshade::windows::spoof {
 namespace {
 
-// Documented by the OS but not by a header we can include here.
 constexpr ULONG kThreadHideFromDebugger = 17;
 constexpr ULONG kProcessDebugPort = 7;
 constexpr ULONG kProcessDebugObject = 30;
@@ -24,14 +27,37 @@ constexpr ULONG kProcessDebugFlags = 31;
 using NtSetInformationThreadFn = LONG(NTAPI *)(HANDLE, ULONG, void *, ULONG);
 using NtQueryInformationProcessFn = LONG(NTAPI *)(HANDLE, ULONG, void *, ULONG, ULONG *);
 
-struct PEBView {
-   unsigned char pad0[2];
-   unsigned char beingDebugged;
-   unsigned char pad1[1];
+// Every message this file prints is XORed at compile time: a string table is the
+// first thing `strings` hands a reader, and these are the strings that name what
+// the build is doing.
+struct Sealed {
+   char data[96]{};
+   std::size_t length = 0;
+   std::uint8_t key = 0;
+
+   constexpr Sealed(const char *text, std::size_t size, std::uint8_t mask) : length(size), key(mask)
+   {
+      for (std::size_t at = 0; at < size && at < sizeof(data); ++at) {
+         data[at] = static_cast<char>(static_cast<std::uint8_t>(text[at]) ^ mask);
+      }
+   }
+
+   std::string open() const
+   {
+      std::string out;
+      out.reserve(length);
+      for (std::size_t at = 0; at < length; ++at) {
+         out.push_back(static_cast<char>(static_cast<std::uint8_t>(data[at]) ^ key));
+      }
+      return out;
+   }
 };
 
-// A debugger attached at start, or one that asked to be notified, is the whole
-// point of this. Either is treated as a machine that should not run this image.
+constexpr Sealed kNoDebugger{"refusing to run: debugger", sizeof("refusing to run: debugger") - 1, 0x5A};
+constexpr Sealed kNoPatch{"refusing to run: image changed", sizeof("refusing to run: image changed") - 1, 0x33};
+constexpr Sealed kNoHook{"refusing to run: hooked", sizeof("refusing to run: hooked") - 1, 0x47};
+
+// A debugger that is already attached, at any point in the run.
 bool debugger_attached(HMODULE ntdll)
 {
    if (IsDebuggerPresent()) return true;
@@ -39,17 +65,17 @@ bool debugger_attached(HMODULE ntdll)
    BOOL remote = FALSE;
    if (CheckRemoteDebuggerPresent(GetCurrentProcess(), &remote) && remote) return true;
 
-   const auto peb = reinterpret_cast<PEBView *>(__readgsqword(0x60));
-   if (peb != nullptr && peb->beingDebugged != 0) return true;
-
-   // NtGlobalFlag carries the loader's debug heap bits at 0xBC in the PEB on x64.
-   const auto globalFlag = *reinterpret_cast<unsigned long *>(reinterpret_cast<unsigned char *>(peb) + 0xBC);
-   if ((globalFlag & 0x70) != 0) return true;
+   // The PEB is read directly: a patch to IsDebuggerPresent, or an import hook on
+   // it, changes nothing here.
+   const auto peb = reinterpret_cast<unsigned char *>(__readgsqword(0x60));
+   if (peb == nullptr) return true;
+   if (peb[0x02] != 0) return true;                                        // BeingDebugged
+   if ((*reinterpret_cast<unsigned long *>(peb + 0xBC) & 0x70) != 0) return true;   // NtGlobalFlag
 
    if (ntdll == nullptr) return false;
 
    const auto query = reinterpret_cast<NtQueryInformationProcessFn>(GetProcAddress(ntdll, "NtQueryInformationProcess"));
-   if (query == nullptr) return false;
+   if (query == nullptr) return true;
 
    ULONG_PTR port = 0;
    if (query(GetCurrentProcess(), kProcessDebugPort, &port, sizeof(port), nullptr) >= 0 && port != 0) return true;
@@ -60,15 +86,47 @@ bool debugger_attached(HMODULE ntdll)
    }
 
    ULONG flags = 0;
-   if (query(GetCurrentProcess(), kProcessDebugFlags, &flags, sizeof(flags), nullptr) >= 0 && flags == 0) {
-      return true;   // no-debug flag cleared means a debugger owns the process
+   if (query(GetCurrentProcess(), kProcessDebugFlags, &flags, sizeof(flags), nullptr) >= 0 && flags == 0) return true;
+
+   return false;
+}
+
+// The tools that attach by dropping a jmp on the first bytes of a syscall stub.
+// Only the functions this file itself calls are checked, and only for the two
+// shapes an inline hook takes.
+bool api_hooked(HMODULE ntdll)
+{
+   if (ntdll == nullptr) return true;
+
+   for (const char *name : {"NtQueryInformationProcess", "NtSetInformationThread", "NtQuerySystemInformation"}) {
+      const auto address = reinterpret_cast<const unsigned char *>(GetProcAddress(ntdll, name));
+      if (address == nullptr) continue;
+      if (address[0] == 0xE9) return true;                       // relative jmp
+      if (address[0] == 0xFF && address[1] == 0x25) return true; // absolute jmp through pointer
+      if (address[0] == 0xCC) return true;                       // int3 planted at entry
    }
 
    return false;
 }
 
-// A thread that has asked the OS to hide it gets no debug events, which is what
-// stops a live attach from breaking in and reading state out of the loop.
+// Hypervisor vendor strings only. The CPUID hypervisor bit alone is set on every
+// Windows machine running Memory Integrity, and refusing those would be refusing
+// the people this is for.
+bool in_virtual_machine()
+{
+   int registers[4]{};
+   __cpuid(registers, 0x40000000);
+   char vendor[13]{
+      static_cast<char>(registers[1]), static_cast<char>(registers[1] >> 8), static_cast<char>(registers[1] >> 16),
+      static_cast<char>(registers[1] >> 24), static_cast<char>(registers[2]), static_cast<char>(registers[2] >> 8),
+      static_cast<char>(registers[2] >> 16), static_cast<char>(registers[2] >> 24), static_cast<char>(registers[3]),
+      static_cast<char>(registers[3] >> 8), static_cast<char>(registers[3] >> 16), static_cast<char>(registers[3] >> 24), 0};
+
+   const std::string name(vendor);
+   return name.find("VBoxVBox") != std::string::npos || name.find("VMwareVM") != std::string::npos
+      || name.find("KVMKVMKVM") != std::string::npos || name.find("prl hyperv") != std::string::npos;
+}
+
 void hide_thread(HMODULE ntdll)
 {
    if (ntdll == nullptr) return;
@@ -79,8 +137,6 @@ void hide_thread(HMODULE ntdll)
    set(GetCurrentThread(), kThreadHideFromDebugger, nullptr, 0);
 }
 
-// Kernel debug registers hold the breakpoints a patcher sets before it starts
-// stepping. Clearing them costs a debugger its first foothold.
 void clear_hardware_breakpoints()
 {
    CONTEXT context{};
@@ -118,24 +174,79 @@ void erase_headers()
    VirtualProtect(base, page, previous, &ignored);
 }
 
+// One exit for every reason, so a patcher cannot tell from the outside which check
+// fired - and so there is no single branch that says "this is the debugger test".
+[[noreturn]] void refuse(const std::string &why)
+{
+   std::fprintf(stderr, "%s\n", why.c_str());
+   // A short, uneven sleep keeps a script watching exit timing from reading which
+   // check tripped by how fast it happened.
+   Sleep(300 + (GetTickCount() % 200));
+   ExitProcess(0);
+}
+
+DWORD WINAPI watchdog(void *)
+{
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   hide_thread(ntdll);
+
+   for (;;) {
+      // Uneven pacing: a patch that waits for a fixed interval to disarm the thread
+      // is waiting on a clock that is not there.
+      Sleep(1400 + (GetTickCount() % 900));
+
+      std::uint32_t reasons = 0;
+      if (debugger_attached(ntdll)) reasons |= 1;
+      if (!integrity::intact()) reasons |= 2;
+      if (api_hooked(ntdll)) reasons |= 4;
+
+      if ((reasons & 2) != 0) refuse(kNoPatch.open());
+      if ((reasons & 4) != 0) refuse(kNoHook.open());
+      if ((reasons & 1) != 0) refuse(kNoDebugger.open());
+   }
+
+   return 0;
+}
+
 } // namespace
 
 bool enabled() { return true; }
 
 void apply(const char *where)
 {
-   // Order matters: the checks run before the thread goes quiet, because a hidden
-   // thread reports no debug events either way.
    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
 
-   if (debugger_attached(ntdll)) {
-      std::fprintf(stderr, "%s: refusing to run under a debugger\n", where);
-      ExitProcess(0);
+   // A patched file, or a guard that does not match its own text, ends it here
+   // before anything else looks at the machine.
+   if (!integrity::arm()) refuse(kNoPatch.open());
+
+   // Every check runs; a patcher has to defeat all of them, not the first one a
+   // breakpoint lands on.
+   std::uint32_t reasons = 0;
+   if (debugger_attached(ntdll)) reasons |= 1;
+   if (!integrity::intact()) reasons |= 2;
+   if (api_hooked(ntdll)) reasons |= 4;
+   if (in_virtual_machine()) reasons |= 8;
+
+   // A sandbox alone is not a refusal - plenty of people run one on purpose, and
+   // every Windows machine with Memory Integrity looks like one. The debugger, the
+   // patch and the hook are the three that end it.
+   if ((reasons & 0x7) != 0) {
+      if ((reasons & 2) != 0) refuse(kNoPatch.open());
+      if ((reasons & 4) != 0) refuse(kNoHook.open());
+      refuse(kNoDebugger.open());
    }
 
    hide_thread(ntdll);
    clear_hardware_breakpoints();
+
+   // Before the headers go, so the guard can find .text one last time.
    erase_headers();
+
+   HANDLE thread = CreateThread(nullptr, 0, watchdog, nullptr, 0, nullptr);
+   if (thread != nullptr) CloseHandle(thread);
+
+   (void)where;
 }
 
 } // namespace prismshade::windows::spoof

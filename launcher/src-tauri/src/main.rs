@@ -13,6 +13,7 @@ fn main() {
       return;
    }
 
+   prismshade_windows_launcher_lib::start_guard();
    prismshade_windows_launcher_lib::ensure_elevated();
    prismshade_windows_launcher_lib::run();
 }
