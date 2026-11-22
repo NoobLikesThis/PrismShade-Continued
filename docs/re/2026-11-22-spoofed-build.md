@@ -9,12 +9,15 @@ A distribution shape, not a different program. Same features, same overlay, same
 launcher; the difference is how much of it sits on disk and how much a curious
 person gets for free.
 
-**One file.** The kit is zipped and appended to the launcher's own image, past the
-end of the PE. Windows ignores those bytes, so the executable still runs as
-itself. On first run it unpacks to `%LOCALAPPDATA%\PrismShade\kit` and every kit
-path in the app then points there. The trailer is:
+**One file.** The kit is zipped and carried inside the launcher's own image as a
+read-only section, `.pskit`. On first run it unpacks to
+`%LOCALAPPDATA%\PrismShade\kit` and every kit path in the app then points there.
 
-    [stub image][payload zip][size as u64 LE][b"PRISMSHADEKIT001"]
+The section, not a blob glued past the end of the PE, and that was a decision made
+by VirusTotal: the first installer built with appended data scored 8/65, every one
+of them a packed-dropper family (`Gen:Variant.Application.Lazy`). A section is what
+a program with a resource looks like, and the trailer reader stays in the code so an
+older build still finds its kit.
 
 `PrismShade.exe --extract-kit <folder>` writes the kit out without starting a
 window; the build's own smoke test uses it.
@@ -103,6 +106,8 @@ every hook to nothing, so development is never fighting its own guards.
 Every file the kit needs comes out: the overlay, the controller, the depth host
 and stub, the addon, the renderer, `dxgi.dll`, the effect library, the presets.
 
+To see the payload, `dumpbin /headers PrismShade.exe | findstr pskit`.
+
 To see the scrubbing, run `dumpbin /headers` on any shipped image: empty debug
 directory, no `RSDS`, no `Rich`, zero timestamp.
 
@@ -148,3 +153,38 @@ self-contained; it is one settings file away from running the old kit. So:
 - the welcome tour already skipped its kit step for a bundled build.
 
 A normal folder install keeps the chooser, because there the folder is the kit.
+## Signing
+
+There is no certificate here, and one cannot be made on this side: a code-signing
+certificate is issued by a CA after identity verification, and its private key has
+to belong to whoever ships the file. That is the only thing that turns "unsigned"
+into "signed by PrismShade" on a stranger's machine.
+
+The parts either side of it are here:
+
+    powershell -File tools/sign-spoofed.ps1 -SelfTest
+    powershell -File tools/sign-spoofed.ps1 -Pfx C:\path\codesign.pfx -PfxPassword ...
+    powershell -File tools/sign-spoofed.ps1 -Thumbprint 0123ABCD...
+    ... -SelfTest
+
+`build-spoofed.ps1 -Pfx ...` signs in the right order on its own: the kit images
+before they are zipped (they are what gets unpacked and run), the single-file
+launcher after the payload section is embedded (embedding changes the image), and
+the installer last.
+
+`-SelfTest` proves the plumbing with a throwaway self-signed certificate: sign,
+then verify. Verification says "certificate chain processed, but terminated in a
+root certificate which is not trusted" - which is exactly the answer a self-signed
+cert produces, and exactly what a real certificate replaces with a CA chain.
+
+What that costs, in the order worth considering:
+
+- **Azure Trusted Signing** - about ten dollars a month, identity verification once,
+  signatures trusted by Windows. The cheap legitimate route.
+- **OV code-signing certificate** - Certum and Sectigo sell these to individuals;
+  SmartScreen builds reputation over downloads rather than trusting it at once.
+- **EV certificate** - a hardware token, several hundred a year, and SmartScreen
+  trusts it immediately. That is what a distributor buys.
+
+Until one of those exists, VirusTotal will keep a couple of engines on any unsigned
+installer, and that is not something a build script can fix.

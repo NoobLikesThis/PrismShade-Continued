@@ -29,7 +29,13 @@ param(
     [string]$Build = "out/windows-x64-spoof",
     [string]$Kit = "out/launcher/target/release",
     [switch]$SkipWindows,
-    [switch]$SkipLauncher
+    [switch]$SkipLauncher,
+    # Signing is optional and needs a certificate that only the publisher can hold.
+    # Pass either a .pfx with its password, or the thumbprint of a certificate in
+    # the user's store.
+    [string]$Pfx,
+    [string]$PfxPassword,
+    [string]$Thumbprint
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,6 +46,23 @@ function Resolve-UnderRoot {
     param([string]$Path)
     if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
     return (Join-Path $root $Path)
+}
+
+$signingRequested = [bool]($Pfx -or $Thumbprint)
+
+function Invoke-Sign {
+    param([string]$Target)
+
+    if (-not $signingRequested) { return }
+
+    $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+        (Join-Path $root "tools/sign-spoofed.ps1"), "-Path", $Target)
+    if ($Pfx) { $arguments += @("-Pfx", $Pfx) }
+    if ($PfxPassword) { $arguments += @("-PfxPassword", $PfxPassword) }
+    if ($Thumbprint) { $arguments += @("-Thumbprint", $Thumbprint) }
+
+    & powershell @arguments
+    if ($LASTEXITCODE -ne 0) { throw "signing failed for $Target" }
 }
 
 function Step {
@@ -169,6 +192,13 @@ try {
     Pop-Location
 }
 
+# Signed before they are zipped: these are the files that will be unpacked and run,
+# and a signature added to the archive would be worthless.
+if ($signingRequested) {
+    Step "Signing the kit images"
+    Invoke-Sign $staging
+}
+
 # --- zip the kit and hang it off the launcher -----------------------------------
 
 Step "Packing the kit"
@@ -187,14 +217,23 @@ Copy-Item $launcherExe $exe -Force
 Push-Location $root
 try {
     & $python "tools/pe_scrub.py" $exe
-    & $python "tools/append_payload.py" $exe $zip $exe
-    if ($LASTEXITCODE -ne 0) { throw "append_payload failed" }
+    # A section, not a blob after the image: scanners flag appended data as a
+    # dropper, and 8 of 65 did exactly that on the first VirusTotal pass.
+    & $python "tools/embed_payload.py" $exe $zip "$exe.new"
+    if ($LASTEXITCODE -ne 0) { throw "embed_payload failed" }
+    Move-Item "$exe.new" $exe -Force
 } finally {
     Pop-Location
 }
 
 Remove-Item $zip -Force
 Remove-Item $staging -Recurse -Force
+
+# The payload section changes the outer image, so it is signed after embedding.
+if ($signingRequested) {
+    Step "Signing the single-file launcher"
+    Invoke-Sign $exe
+}
 
 # --- the installer --------------------------------------------------------------
 
@@ -210,6 +249,11 @@ if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run 
 $setup = Join-Path $destination "PrismShade-Setup.exe"
 & $makensis /V2 "/DOUTFILE=$setup" "/DSOURCE_EXE=$exe" "/DICON_FILE=$icon" $nsi
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setup)) { throw "the installer did not build" }
+
+if ($signingRequested) {
+    Step "Signing the installer"
+    Invoke-Sign $setup
+}
 
 # --- tell whoever opens the folder what they have -------------------------------
 

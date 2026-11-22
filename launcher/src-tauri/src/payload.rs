@@ -23,9 +23,68 @@ fn own_image() -> Option<Vec<u8>> {
    fs::read(exe).ok()
 }
 
-// The kit's bytes, when this image carries a payload.
+// The kit's bytes: first from a `.pskit` section, then from a trailer.
+//
+// A section is what the shipped build uses. Bytes glued past the end of a PE are
+// what droppers do, and several scanners say so; a read-only section named .pskit
+// is what a program with a resource looks like. The trailer stays supported so an
+// older build still finds its kit.
 pub fn payload_bytes() -> Option<Vec<u8>> {
    let image = own_image()?;
+
+   if let Some(bytes) = section_payload(&image) {
+      return Some(bytes);
+   }
+
+   trailer_payload(image)
+}
+
+// The `.pskit` section: virtual address, size, and the file offset the loader would
+// map it from. Everything here is read from the image's own section table.
+fn section_payload(image: &[u8]) -> Option<Vec<u8>> {
+   if image.len() < 0x40 || &image[0..2] != b"MZ" {
+      return None;
+   }
+
+   let pe = u32(image, 0x3C) as usize;
+   if pe + 24 > image.len() || &image[pe..pe + 4] != b"PE\0\0" {
+      return None;
+   }
+
+   let sections = u16(image, pe + 6) as usize;
+   let optional_size = u16(image, pe + 20) as usize;
+   let first = pe + 24 + optional_size;
+
+   for index in 0..sections {
+      let at = first + index * 40;
+      if at + 40 > image.len() {
+         return None;
+      }
+      if &image[at..at + 8] != b".pskit\0\0" {
+         continue;
+      }
+
+      let virtual_size = u32(image, at + 8) as usize;
+      let raw_pointer = u32(image, at + 20) as usize;
+      if virtual_size == 0 || raw_pointer + virtual_size > image.len() {
+         return None;
+      }
+
+      return Some(image[raw_pointer..raw_pointer + virtual_size].to_vec());
+   }
+
+   None
+}
+
+fn u16(bytes: &[u8], at: usize) -> u16 {
+   u16::from_le_bytes([bytes[at], bytes[at + 1]])
+}
+
+fn u32(bytes: &[u8], at: usize) -> u32 {
+   u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn trailer_payload(image: Vec<u8>) -> Option<Vec<u8>> {
    if image.len() <= TRAILER {
       return None;
    }
