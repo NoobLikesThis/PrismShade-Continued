@@ -37,6 +37,13 @@ public:
    // ghosting costs more than the smoothness buys.
    void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
    bool frame_generation() const { return frameGeneration_; }
+   // What the swapchain actually is. A menu laid out for one size and presented at
+   // another is the shape of a resize report.
+   void present_size(UINT &width, UINT &height) const
+   {
+      width = width_;
+      height = height_;
+   }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a

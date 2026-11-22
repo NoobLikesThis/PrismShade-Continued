@@ -583,7 +583,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // Bounded, and its result no longer selects a different surface: a dead
       // producer must not stall the consumer, and a live one must not be
       // replaced by a stand-in mid-session.
-      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 2));
+      // Six milliseconds rather than two. Two was short enough that a producer
+      // publishing late lost the key, the attachment kept the previous depth, and a
+      // depth-hungry effect (MXAO) smeared the difference across the frame as
+      // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
+      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
    }
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment

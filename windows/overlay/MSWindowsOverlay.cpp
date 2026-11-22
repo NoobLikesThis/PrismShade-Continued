@@ -29,6 +29,9 @@ using namespace prismshade::windows;
 // click-through so it never eats input it cannot show, and the menu comes
 // back when the overlay does.
 static bool editing = false;
+// Draw cost accumulator, reported once a second with the FRAME line.
+static double drawMsSum = 0.0;
+static unsigned drawCount = 0;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
@@ -1218,7 +1221,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          gameFramePending = false;
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
-         if (!renderer->draw(currentDepth, !windowCapture, driverDepthExposed)) {
+         // Cost of the draw, and the four numbers a resize can disagree about:
+         // client rect, swapchain, DPI, monitor. F11 changes the first two.
+         LARGE_INTEGER drawStart{};
+         QueryPerformanceCounter(&drawStart);
+         const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
+         LARGE_INTEGER drawEnd{};
+         QueryPerformanceCounter(&drawEnd);
+         {
+            static LARGE_INTEGER qpc{};
+            if (qpc.QuadPart == 0) QueryPerformanceFrequency(&qpc);
+            const double ms = 1000.0 * static_cast<double>(drawEnd.QuadPart - drawStart.QuadPart)
+               / static_cast<double>(qpc.QuadPart == 0 ? 1 : qpc.QuadPart);
+            drawMsSum += ms;
+            ++drawCount;
+         }
+
+         if (!drew) {
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
@@ -1246,6 +1265,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
+      {
+         static ULONGLONG frameLoggedAt = 0;
+         static RECT frameClient{};
+         static UINT frameSwapWidth = 0;
+         static UINT frameSwapHeight = 0;
+         static UINT frameDpi = 0;
+
+         RECT client{};
+         GetClientRect(window, &client);
+         UINT swapWidth = 0;
+         UINT swapHeight = 0;
+         renderer->present_size(swapWidth, swapHeight);
+         const UINT dpi = GetDpiForWindow(window);
+
+         if (now - frameLoggedAt >= 1000
+             && (!EqualRect(&client, &frameClient) || swapWidth != frameSwapWidth || swapHeight != frameSwapHeight
+                || dpi != frameDpi)) {
+            frameLoggedAt = now;
+            frameClient = client;
+            frameSwapWidth = swapWidth;
+            frameSwapHeight = swapHeight;
+            frameDpi = dpi;
+            MONITORINFO monitor{};
+            monitor.cbSize = sizeof(monitor);
+            GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
+            const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
+            drawMsSum = 0.0;
+            drawCount = 0;
+            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms\n",
+               client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
+               monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
+               drawAverage);
+            std::fflush(log);
+         }
+      }
+
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
