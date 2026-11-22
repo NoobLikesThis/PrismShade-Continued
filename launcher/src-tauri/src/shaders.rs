@@ -94,8 +94,16 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
    // A selection can name the same effect from more than one list; installing it
    // twice is wasted downloads and a doubled count in the result.
    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+   // The same file name from two repositories lands on the same path in the kit, so
+   // the second copy would overwrite the first after downloading a whole archive for
+   // it. One file, once.
+   let mut names: BTreeSet<String> = BTreeSet::new();
    for shader in shaders {
       if !seen.insert((shader.name.clone(), shader.github_url.clone())) {
+         continue;
+      }
+      let file = shader.name.rsplit('/').next().unwrap_or(&shader.name).to_ascii_lowercase();
+      if !names.insert(file) {
          continue;
       }
       let source = if allowed.contains(&(shader.name.as_str(), shader.github_url.as_str())) {

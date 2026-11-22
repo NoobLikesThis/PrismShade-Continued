@@ -44,12 +44,18 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
    }, []);
 
    const groups = useMemo(() => groupEffects(catalog), [catalog]);
-   // An effect is a .fx. The catalog also carries headers, includes and textures,
-   // which is how a library of a few hundred effects reads as two thousand files.
-   const effectCount = useMemo(
-      () => catalog.filter((entry) => entry.name.toLowerCase().endsWith(".fx")).length,
-      [catalog],
-   );
+   // An effect is an .fx *file name*, counted once. The catalog lists one entry per
+   // (repository, file), so the same effect carried by three collections read as
+   // three effects - and headers, includes and textures are not effects at all.
+   const effectCount = useMemo(() => {
+      const names = new Set<string>();
+      for (const entry of catalog) {
+         if (!entry.name.toLowerCase().endsWith(".fx")) continue;
+         const file = entry.name.split("/").pop() ?? entry.name;
+         names.add(file.toLowerCase());
+      }
+      return names.size;
+   }, [catalog]);
    const q = query.trim().toLowerCase();
    const visibleGroups = useMemo(() => groups.map((group) => ({
       group,
@@ -128,7 +134,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                {q && matches.length > 0 ? <button className="button button--small" type="button" onClick={() => choose(matches, true)}>Select {matches.length.toLocaleString()} matches</button> : null}
                <button className="button button--small" type="button" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>Clear selection</button>
             </fieldset>
-            <p className="effects-selection-count" role="status">{selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching effects` : ""}</p>
+            <p className="effects-selection-count" role="status">{selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}</p>
             {catalogError ? <div className="banner banner--bad" role="alert">{catalogError}</div> : null}
             {stateError ? <div className="banner banner--bad" role="alert">Could not read installed effects: {stateError}</div> : null}
             {catalog.length === 0 && !catalogError ? <p className="muted" role="status">Loading collections…</p> : null}
