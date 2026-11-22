@@ -143,7 +143,7 @@ fn trailer_payload(image: Vec<u8>) -> Option<Vec<u8>> {
    Some(image[size_at - size..size_at].to_vec())
 }
 
-fn target_folder() -> Option<PathBuf> {
+pub(crate) fn target_folder() -> Option<PathBuf> {
    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
    Some(base.join("PrismShade").join("kit"))
 }
@@ -249,10 +249,14 @@ impl std::ops::Deref for Wiped {
    }
 }
 
-// Anything in the kit's shader folder that the payload did not put there is someone's
-// own effect: it is moved out to `%LOCALAPPDATA%\PrismShade\user-effects`, which no
-// update, uninstall or reinstall touches. Runs after extraction, so an install that
-// replaces a broken one carries the person's work across without asking.
+// Anything in an old kit's library that the payload did not put there is someone's own
+// effect: it is moved out to `%LOCALAPPDATA%\PrismShade\user-effects`, which no update,
+// uninstall or reinstall touches.
+//
+// Two places are read. The kit itself, for the development shape where the library is a
+// folder. And `pending-effects`, where the installer stages the old kit's library before
+// it deletes the kit: on an upgrade that wipe runs before this process exists, so the
+// staged copy is the only way the person's files survive it.
 fn adopt_user_effects(bytes: &[u8], kit: &Path) {
    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
       return;
@@ -274,35 +278,71 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
       return;
    };
    let keep = profile.join("PrismShade").join("user-effects");
-   let shaders = kit.join("reshade-shaders").join("Shaders");
+   let pending = profile.join("PrismShade").join("pending-effects");
 
-   let Ok(entries) = fs::read_dir(&shaders) else {
-      return;
+   for root in [kit.join("reshade-shaders"), pending.clone()] {
+      harvest(&shipped, &root, &keep);
+   }
+
+   // Whatever was staged has been adopted; a copy left behind would be re-read forever.
+   let _ = fs::remove_dir_all(&pending);
+}
+
+// The same carry-across, for a caller that extracted the kit itself. The pending
+// folder is what the installer stages before it deletes an old kit, and reading it here
+// means an upgrade can be completed without starting the window first.
+pub fn adopt_pending() -> Result<(), String> {
+   let Some(bytes) = payload_bytes() else {
+      return Ok(());
    };
+   let Some(folder) = target_folder() else {
+      return Ok(());
+   };
+   adopt_user_effects(&bytes, &folder);
+   Ok(())
+}
 
-   for entry in entries.filter_map(Result::ok) {
-      let path = entry.path();
-      let Some(extension) = path.extension().map(|value| value.to_string_lossy().to_ascii_lowercase()) else {
+// Walks one library root and moves every file the payload did not ship into the
+// person's folder, keeping its relative place: `Shaders/Community/x.fx` arrives as
+// `user-effects/Shaders/Community/x.fx`, which is the layout the installer writes.
+fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path) {
+   let mut stack = vec![root.to_path_buf()];
+   while let Some(directory) = stack.pop() {
+      let Ok(entries) = fs::read_dir(&directory) else {
          continue;
       };
-      if extension != "fx" && extension != "fxh" {
-         continue;
-      }
+      for entry in entries.filter_map(Result::ok) {
+         let path = entry.path();
+         let Ok(kind) = entry.file_type() else {
+            continue;
+         };
+         if kind.is_dir() {
+            stack.push(path);
+            continue;
+         }
+         if !kind.is_file() {
+            continue;
+         }
 
-      let name = path.file_name().map(|value| value.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-      if shipped.contains(&name) {
-         continue;
-      }
+         let name = path.file_name().map(|value| value.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+         if shipped.contains(&name) {
+            continue;
+         }
 
-      if fs::create_dir_all(&keep).is_err() {
-         return;
+         let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+         };
+         let target = keep.join(relative);
+         if target.exists() {
+            continue;
+         }
+         if let Some(parent) = target.parent() {
+            if fs::create_dir_all(parent).is_err() {
+               continue;
+            }
+         }
+         let _ = fs::rename(&path, &target);
       }
-
-      let target = keep.join(path.file_name().unwrap_or_default());
-      if target.exists() {
-         continue;
-      }
-      let _ = fs::rename(&path, &target);
    }
 }
 
@@ -351,6 +391,31 @@ mod tests {
       assert_eq!(safe_relative(Path::new("C:/windows/system32/x.dll")), None);
       assert_eq!(safe_relative(Path::new("/rooted")), None);
       assert_eq!(safe_relative(Path::new("")), None);
+   }
+
+   #[test]
+   fn harvest_moves_only_what_the_payload_did_not_ship_and_keeps_the_layout() {
+      let base = std::env::temp_dir().join(format!("prismshade-harvest-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let from = base.join("pending-effects");
+      let keep = base.join("user-effects");
+      fs::create_dir_all(from.join("Shaders/Community/example")).unwrap();
+      fs::create_dir_all(from.join("Textures/example")).unwrap();
+      fs::write(from.join("Shaders/PrismShadeColor.fx"), "shipped effect").unwrap();
+      fs::write(from.join("Shaders/Community/example/Custom.fx"), "the person's own").unwrap();
+      fs::write(from.join("Textures/example/lut.png"), "texture").unwrap();
+      fs::write(from.join("licence.txt"), "not an effect, still theirs").unwrap();
+
+      let shipped: std::collections::HashSet<String> =
+         ["prismshadecolor.fx".to_string()].into_iter().collect();
+      harvest(&shipped, &from, &keep);
+
+      assert!(keep.join("Shaders/Community/example/Custom.fx").is_file());
+      assert!(keep.join("Textures/example/lut.png").is_file());
+      assert!(keep.join("licence.txt").is_file());
+      assert!(!keep.join("Shaders/PrismShadeColor.fx").exists());
+      assert!(!from.join("Shaders/Community/example/Custom.fx").exists());
+      let _ = fs::remove_dir_all(&base);
    }
 
    #[test]

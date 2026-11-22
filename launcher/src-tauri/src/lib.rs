@@ -530,8 +530,18 @@ fn open_place(app: AppHandle, place: String) -> Result<(), String> {
 pub fn extract_kit_argument(args: &[String]) -> Option<Result<(), String>> {
    let at = args.iter().position(|arg| arg == "--extract-kit")?;
    let folder = args.get(at + 1)?;
+   let target = std::path::Path::new(folder);
 
-   Some(payload::extract_to(std::path::Path::new(folder)))
+   Some(payload::extract_to(target).and_then(|()| {
+      // A real kit extraction is the moment after an upgrade: adopt whatever the
+      // installer staged before it removed the old kit. A scratch folder is not.
+      let wanted = payload::target_folder();
+      let same = match (wanted.as_deref(), std::fs::canonicalize(target)) {
+         (Some(wanted), Ok(actual)) => std::fs::canonicalize(wanted).map(|path| path == actual).unwrap_or(false),
+         _ => false,
+      };
+      if same { payload::adopt_pending() } else { Ok(()) }
+   }))
 }
 
 // The spoofed build's first move, before the window exists. A normal build has no

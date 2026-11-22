@@ -10,6 +10,7 @@
 Unicode true
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "nsDialogs.nsh"
 
 !ifndef OUTFILE
    !define OUTFILE "PrismShade-Setup.exe"
@@ -30,6 +31,14 @@ Unicode true
 !define PUBLISHER "PrismShade devs"
 !define VERSION "0.1.0"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
+
+; The uninstaller's answers. Set in un.onInit so a silent uninstall behaves like the
+; page's defaults rather than deleting a folder the page never asked about.
+Var UnKeepEffects
+Var UnBackupEffects
+Var UnKeepControl
+Var UnBackupControl
+Var UnEffectCount
 
 Caption "${APPNAME} setup"
 Name "${APPNAME}"
@@ -111,8 +120,97 @@ FunctionEnd
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW theme_page
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
+UninstPage custom un.effectsPage un.effectsPageLeave
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function un.onInit
+   StrCpy $UnKeepEffects 1
+   ${If} ${Silent}
+      ; A silent uninstall writes no copy anywhere: nobody asked, and a 300 MB write is
+      ; a poor surprise. Keeping the folder needs no prompt.
+      StrCpy $UnBackupEffects 0
+   ${Else}
+      StrCpy $UnBackupEffects 1
+   ${EndIf}
+FunctionEnd
+
+; The page the ticket asked for: see what is there, choose what survives.
+Function un.effectsPage
+   nsExec::ExecToStack 'cmd /c dir /s /b "$LOCALAPPDATA\PrismShade\user-effects\*.fx" 2>nul | find /c /v ""'
+   Pop $0
+   Pop $UnEffectCount
+   ${If} $UnEffectCount == ""
+      StrCpy $UnEffectCount "0"
+   ${EndIf}
+   ; nsExec hands back the line ending; a count reads better without it.
+   ${Do}
+      StrCpy $0 $UnEffectCount 1 -1
+      ${If} $0 != "$\r"
+      ${AndIf} $0 != "$\n"
+         ${ExitDo}
+      ${EndIf}
+      StrCpy $UnEffectCount $UnEffectCount -1
+   ${Loop}
+   ${If} $UnEffectCount == "0"
+      Abort
+   ${EndIf}
+
+   !insertmacro MUI_HEADER_TEXT "Your effects" "PrismShade found effects you installed yourself."
+
+   nsDialogs::Create 1018
+   Pop $0
+   ${If} $0 == error
+      Abort
+   ${EndIf}
+
+   ${NSD_CreateLabel} 0 0 100% 30u "$UnEffectCount effect file(s) live in your own folder. They are not part of PrismShade:$\r$\n$LOCALAPPDATA\PrismShade\user-effects"
+   Pop $0
+
+   ${NSD_CreateCheckbox} 0 38u 100% 12u "Keep my effects where they are (recommended)"
+   Pop $UnKeepControl
+   ${NSD_SetState} $UnKeepControl 1
+
+   ${NSD_CreateCheckbox} 0 56u 100% 12u "Save a backup copy in Documents\PrismShade Effects"
+   Pop $UnBackupControl
+   ${NSD_SetState} $UnBackupControl 1
+
+   ${NSD_CreateLabel} 0 76u 100% 32u "The backup is a second copy and is written before anything is removed. Untick Keep as well to have the folder deleted after the copy exists."
+   Pop $0
+
+   nsDialogs::Show
+FunctionEnd
+
+Function un.effectsPageLeave
+   ${NSD_GetState} $UnKeepControl $UnKeepEffects
+   ${NSD_GetState} $UnBackupControl $UnBackupEffects
+FunctionEnd
+
+; Copies the person's effects to Documents, beside a note that says where they came
+; from and how to put them back. Used by the installer's upgrade path and by the
+; uninstaller, so both leave the same kind of copy behind.
+!macro backup_effects SOURCE
+   nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "${SOURCE}" "$DOCUMENTS\PrismShade Effects"'
+   Pop $0
+   ClearErrors
+   FileOpen $1 "$DOCUMENTS\PrismShade Effects\where-this-came-from.txt" w
+   ${IfNot} ${Errors}
+      FileWrite $1 "PrismShade kept this copy of your effects when it was removed.$\r$\n$\r$\nOriginal folder: ${SOURCE}$\r$\nTo restore: reinstall PrismShade, then copy Shaders and Textures from here back to that path.$\r$\nNothing in this folder is encrypted; the files are plain .fx, .fxh and textures.$\r$\n"
+      FileClose $1
+   ${EndIf}
+!macroend
+
+; An upgrade deletes the kit before the launcher can read it, and the launcher is what
+; moves hand-installed effects into user-effects. The library is moved aside here, and
+; the launcher adopts it on the next start: a move, not a copy, so the payload does not
+; have to write the whole library out again.
+!macro stage_effects
+   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\kit\reshade-shaders\*.*"
+      RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
+      nsExec::Exec 'cmd /c move /Y "$LOCALAPPDATA\PrismShade\kit\reshade-shaders" "$LOCALAPPDATA\PrismShade\pending-effects"'
+      Pop $1
+   ${EndIf}
+!macroend
 
 ; Runs first, before any file is written. An older PrismShade is stopped, its program
 ; folder removed, and the kit it unpacked in LocalAppData deleted: that unpacked kit
@@ -128,6 +226,7 @@ Section "-Before install"
       nsExec::Exec 'taskkill /IM prismshade-injector.exe /F'
       Pop $1
       Sleep 700
+      !insertmacro stage_effects
       ; The kit only. user-effects is the person's own folder and outlives every
       ; install, update and uninstall.
       RMDir /r "$LOCALAPPDATA\PrismShade\kit"
@@ -193,7 +292,26 @@ Section "Uninstall"
    RMDir "$SMPROGRAMS\${APPNAME}"
    Delete "$DESKTOP\${APPNAME}.lnk"
 
-   ; The kit and the logs. user-effects stays: it is the person's own work.
+   ; An upgrade staged the old library instead of silently deleting it. Fold it into
+   ; the person's folder before the copy is taken.
+   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\pending-effects\*.*"
+      CreateDirectory "$LOCALAPPDATA\PrismShade\user-effects\Shaders\From an older kit"
+      nsExec::ExecToLog 'cmd /c xcopy /E /I /Y /Q "$LOCALAPPDATA\PrismShade\pending-effects" "$LOCALAPPDATA\PrismShade\user-effects\Shaders\From an older kit"'
+      Pop $0
+      RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
+   ${EndIf}
+
+   ; The person's own effects. Kept by default; the copy is written before the folder
+   ; is touched, and the folder is only removed when Keep was unticked.
+   ${If} $UnBackupEffects == 1
+   ${AndIf} ${FileExists} "$LOCALAPPDATA\PrismShade\user-effects\*.*"
+      !insertmacro backup_effects "$LOCALAPPDATA\PrismShade\user-effects"
+   ${EndIf}
+   ${If} $UnKeepEffects != 1
+      RMDir /r "$LOCALAPPDATA\PrismShade\user-effects"
+   ${EndIf}
+
+   ; The kit and the logs. user-effects is not touched here.
    RMDir /r "$LOCALAPPDATA\PrismShade\kit"
    RMDir /r "$LOCALAPPDATA\PrismShade\Logs"
 

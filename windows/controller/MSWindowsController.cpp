@@ -12,6 +12,7 @@
 
 #include <shellapi.h>
 #include <tlhelp32.h>
+#include <algorithm>
 #include <filesystem>
 #include <map>
 #include <thread>
@@ -69,6 +70,69 @@ static bool startup(bool enable)
    return success;
 }
 
+// One file, linked into the kit. A hard link is the person's own bytes under a second
+// name: nothing is copied, nothing is duplicated on disk, and removing the kit removes
+// only the name. Falls back to a copy when the two folders sit on different volumes.
+static void link_file(const std::filesystem::path &source, const std::filesystem::path &target)
+{
+   std::error_code stamp;
+   const bool current = std::filesystem::exists(target, stamp) && !stamp
+      && std::filesystem::last_write_time(target, stamp) >= std::filesystem::last_write_time(source, stamp);
+   if (current) return;
+
+   std::filesystem::remove(target, stamp);
+   if (!CreateHardLinkW(target.c_str(), source.c_str(), nullptr)) {
+      std::filesystem::copy_file(source, target, std::filesystem::copy_options::overwrite_existing, stamp);
+   }
+}
+
+// Every file under `from` gets a name under `to`, then names whose source is gone are
+// removed. Deleting an effect in the person's folder deletes it from the kit too, so a
+// search path never lists a file that no longer exists.
+static void mirror_tree(const std::filesystem::path &from, const std::filesystem::path &to)
+{
+   std::error_code walk;
+   std::filesystem::create_directories(to, walk);
+   if (walk) return;
+
+   std::vector<std::filesystem::path> folders;
+   if (std::filesystem::is_directory(from, walk)) {
+      for (std::filesystem::recursive_directory_iterator it(from, walk), end; !walk && it != end; it.increment(walk)) {
+         const std::filesystem::path relative = std::filesystem::relative(it->path(), from, walk);
+         if (walk || relative.empty()) break;
+
+         if (!it->is_regular_file(walk)) continue;
+         const std::filesystem::path target = to / relative;
+         std::error_code parent;
+         std::filesystem::create_directories(target.parent_path(), parent);
+         if (parent) continue;
+         link_file(it->path(), target);
+      }
+   }
+
+   for (std::filesystem::recursive_directory_iterator it(to, walk), end; !walk && it != end; it.increment(walk)) {
+      if (it->is_directory(walk)) {
+         folders.push_back(std::filesystem::relative(it->path(), to, walk));
+         continue;
+      }
+      const std::filesystem::path relative = std::filesystem::relative(it->path(), to, walk);
+      if (walk) break;
+      if (!std::filesystem::exists(from / relative, walk)) {
+         std::error_code ignored;
+         std::filesystem::remove(it->path(), ignored);
+      }
+   }
+
+   // Deepest first, so a folder emptied by the prune above can go too.
+   std::sort(folders.begin(), folders.end(), [](const auto &left, const auto &right) {
+      return left.native().size() > right.native().size();
+   });
+   for (const auto &folder : folders) {
+      std::error_code ignored;
+      std::filesystem::remove(to / folder, ignored);
+   }
+}
+
 static void defaults()
 {
    const auto preset = directory / L"PrismShadePreset.ini";
@@ -106,11 +170,51 @@ static void defaults()
       }
    }
 
-   // ReShade's entries are globs, not folders: a bare path matches nothing, which is
-   // why "no effects" appeared the moment the folder was added. `\**` covers the
-   // library's subfolders and the loose .fx an import drops at its root.
-   const std::string wanted = ".\\reshade-shaders\\Shaders\\**" +
-      (userEffectsUtf8.empty() ? std::string() : ";" + userEffectsUtf8 + "\\**");
+   // One path, the kit's own. This ReShade treats the whole value as a single glob -
+   // its log shows `...\Shaders\**;...\user-effects\**` failing to resolve as one
+   // path, error 123 - so the person's folder cannot be a second entry. It is mirrored
+   // into the kit under the one glob instead.
+   const std::string wanted = ".\\reshade-shaders\\Shaders\\**";
+
+   if (!userEffects.empty()) {
+      const std::filesystem::path person(userEffects);
+      const auto shaders = directory / L"reshade-shaders" / L"Shaders";
+
+      mirror_tree(person / L"Shaders", shaders / L"User");
+      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
+
+      // An import drops the .fx straight into the folder, not into Shaders. Those live
+      // beside the mirrored tree, in Imported, so pruning one never touches the other.
+      const std::filesystem::path imported = shaders / L"Imported";
+      std::error_code created;
+      std::filesystem::create_directories(imported, created);
+
+      std::vector<std::wstring> loose;
+      std::error_code scan;
+      for (std::filesystem::directory_iterator it(person, scan), end; !scan && it != end; it.increment(scan)) {
+         if (!it->is_regular_file(scan)) continue;
+         const std::wstring extension = it->path().extension().wstring();
+         if (_wcsicmp(extension.c_str(), L".fx") != 0 && _wcsicmp(extension.c_str(), L".fxh") != 0) continue;
+
+         const std::wstring name = it->path().filename().wstring();
+         loose.push_back(name);
+         link_file(it->path(), imported / name);
+      }
+
+      // A loose effect the person deleted leaves its name behind otherwise.
+      std::error_code walk;
+      for (std::filesystem::directory_iterator it(imported, walk), end; !walk && it != end; it.increment(walk)) {
+         if (!it->is_regular_file(walk)) continue;
+         const std::wstring name = it->path().filename().wstring();
+         const bool present = std::any_of(loose.begin(), loose.end(), [&](const std::wstring &kept) {
+            return _wcsicmp(kept.c_str(), name.c_str()) == 0;
+         });
+         if (!present) {
+            std::error_code ignored;
+            std::filesystem::remove(it->path(), ignored);
+         }
+      }
+   }
 
    const std::string key = "EffectSearchPaths=";
    const std::size_t line = text.find(key);

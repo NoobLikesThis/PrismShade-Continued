@@ -97,9 +97,9 @@ discipline on long labels.
 
 ## Hygiene and technical debt
 
-- `shaders::collection_tests::stages_selected_effects_headers_textures_and_licenses_without_extra_effects`
-  fails on `Shaders/Color.fx`. Pre-existing, untouched by this pass, and the only
-  failing Rust test.
+- The Rust suite is green (`cargo test --lib`: 42 passed, 1 ignored). The old
+  `Shaders/Color.fx` failure was the test comparing a Windows backslash path against a
+  slash string, not a staging bug.
 - No automated test covers the overlay frame path: it needs a GPU and a live capture.
   The depth probe, the recorder and the colour scaler do have tests.
 - `tools/stage-test-kit.ps1` is still run by hand between builds. Every packaging
@@ -132,3 +132,33 @@ draw cost).
 Redesigning that window and input layer properly is its own piece of work: it has to
 be designed against Windows.Graphics.Capture and the click-through requirement, not
 adjusted one gate at a time.
+
+## Where effects live, and what an uninstall may touch
+
+Every effect a person installs or imports lives in
+`%LOCALAPPDATA%\PrismShade\user-effects`. The kit is disposable: an update replaces
+it, and nothing in it belongs to the person.
+
+- The catalog installer writes `user-effects\Shaders\...`, `Textures\...` and
+  `Licenses\...`. **Import .fx** writes loose `.fx`/`.fxh` files at the folder's root.
+- This ReShade resolves `EffectSearchPaths` as **one glob**. Its log showed the
+  two-entry form (`...\Shaders\**;...\user-effects\**`) failing as a single path with
+  error 123, so `ReShade.ini` keeps the kit's original
+  `EffectSearchPaths=.\reshade-shaders\Shaders\**`.
+- The controller mirrors `user-effects\Shaders` to `kit\reshade-shaders\Shaders\User`
+  and `user-effects\Textures` to `...\Textures\User`, and loose files to
+  `...\Shaders\Imported`, once per session. Files are **hard-linked** where the
+  volumes agree - no copy, no extra disk - and copied otherwise. Deleted effects are
+  pruned from the mirror, so a search path never lists a file that no longer exists.
+  Removing the kit removes only the links.
+- An upgrade deletes the kit before the launcher runs, so the installer moves the old
+  `kit\reshade-shaders` to `%LOCALAPPDATA%\PrismShade\pending-effects`. The launcher
+  moves everything the payload did not ship into `user-effects`, then deletes the
+  staging folder. `PrismShade.exe --extract-kit <real kit folder>` does the same, which
+  is how that path is tested without opening a window.
+- The uninstaller has a page listing the count of installed effects with two boxes,
+  both on by default: keep them, and write a copy to `Documents\PrismShade Effects`.
+  The copy is written before anything is removed; unticking Keep deletes the folder
+  afterwards. A silent uninstall (`/S`) keeps the folder and writes no copy.
+- The installer and uninstaller delete `...\PrismShade\kit` and `...\PrismShade\Logs`
+  only. `user-effects` and the Documents copy are never removed by a wipe.

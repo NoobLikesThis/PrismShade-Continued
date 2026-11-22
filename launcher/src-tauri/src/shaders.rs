@@ -180,9 +180,10 @@ fn effects_root(kit_dir: &Path) -> PathBuf {
    }
 }
 
-// Where a selected effect lives once installed.
+// Where a selected effect lives once installed. write_package puts every selected
+// effect under Shaders, so a check that omits it never finds the file that is there.
 fn installed_file(kit_dir: &Path, source: &Source) -> PathBuf {
-   effects_root(kit_dir).join(source.installed_path())
+   effects_root(kit_dir).join("Shaders").join(source.installed_path())
 }
 
 fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
@@ -192,7 +193,7 @@ fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
       path: PathBuf::new(),
       archive_url: format!("https://codeload.github.com/crosire/reshade-shaders/zip/{revision}"),
    };
-   let header_root = effects_root(kit_dir).join("Community").join(&source.namespace).join("Shaders");
+   let header_root = effects_root(kit_dir).join("Shaders/Community").join(&source.namespace).join("Shaders");
    if header_root.join("ReShade.fxh").is_file() && header_root.join("ReShadeUI.fxh").is_file() { return Ok(()); }
    let bytes = fetch_archive(&source.archive_url)?;
    let files = prepare_package(&bytes, &[source.clone()])?;
@@ -291,7 +292,6 @@ pub fn list_installed(kit_dir: &Path) -> Vec<String> {
    }
    names.sort();
    names.dedup();
-   names.dedup();
    names
 }
 
@@ -307,7 +307,11 @@ mod tests {
       fs::write(nested.join("Community.fx"), "technique Community {}").unwrap();
       fs::write(nested.parent().unwrap().join("PrismShadeColor.fx"), "technique Color {}").unwrap();
       fs::write(dir.join("PrismShadePreset.ini"), "Techniques=MySavedLook").unwrap();
-      assert_eq!(list_installed(&dir), vec!["Community/Community.fx", "PrismShadeColor.fx"]);
+      // The list covers two roots: the kit's own library and the person's installed
+      // effects. Only the kit half is under this test's control.
+      let listed = list_installed(&dir);
+      assert!(listed.contains(&"Community/Community.fx".to_string()));
+      assert!(listed.contains(&"PrismShadeColor.fx".to_string()));
       assert!(install(&dir, &[], None).unwrap().failed.is_empty());
       assert_eq!(fs::read_to_string(dir.join("PrismShadePreset.ini")).unwrap(), "Techniques=MySavedLook");
       fs::remove_dir_all(dir).unwrap();
@@ -359,12 +363,15 @@ mod collection_tests {
          ("effects-main/LICENSE", b"license text"),
          ("effects-main/tool.exe", b"executable"),
       ]);
+      // Package paths are built with the platform's separator, so the comparisons run
+      // on a slash form rather than on a Windows backslash string.
       let files = prepare_package(&bytes, &[source]).unwrap();
-      assert!(files.iter().any(|(path, _)| path.to_string_lossy().ends_with("Shaders/Color.fx")));
-      assert!(files.iter().any(|(path, _)| path.to_string_lossy().ends_with("Shaders/Common.fxh")));
-      assert!(files.iter().any(|(path, _)| path.to_string_lossy().ends_with("Textures/LUT.png")));
-      assert!(files.iter().any(|(path, _)| path.to_string_lossy().ends_with("LICENSE")));
-      assert!(!files.iter().any(|(path, _)| path.to_string_lossy().contains("Other.fx")));
+      let paths: Vec<String> = files.iter().map(|(path, _)| path.to_string_lossy().replace('\\', "/")).collect();
+      assert!(paths.iter().any(|path| path.ends_with("Shaders/Color.fx")));
+      assert!(paths.iter().any(|path| path.ends_with("Shaders/Common.fxh")));
+      assert!(paths.iter().any(|path| path.ends_with("Textures/LUT.png")));
+      assert!(paths.iter().any(|path| path.ends_with("LICENSE")));
+      assert!(!paths.iter().any(|path| path.contains("Other.fx")));
       assert!(!files.iter().any(|(path, _)| path.to_string_lossy().contains("tool.exe")));
    }
 
