@@ -184,13 +184,30 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
           sizeof(header), nullptr)) {
       return;
    }
+   // The detour counters at 0x5A0 prove the stub's code runs at all; the ring
+   // proves the new recorder inside it runs. One without the other says which
+   // half is wrong, so both go in the file.
+   std::uint64_t counters[8]{};
+   ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + 0x5A0), counters, sizeof(counters), nullptr);
+   if (!notedEmpty) {
+      notedEmpty = true;
+      std::fprintf(file, "# counters om33=%llu om34=%llu clear=%llu views=%llu tries=%llu ok=%llu shader=%llu\n",
+         static_cast<unsigned long long>(counters[0]), static_cast<unsigned long long>(counters[1]),
+         static_cast<unsigned long long>(counters[2]), static_cast<unsigned long long>(counters[3]),
+         static_cast<unsigned long long>(counters[4]), static_cast<unsigned long long>(counters[5]),
+         static_cast<unsigned long long>(counters[6]));
+      std::fflush(file);
+   }
    if (header.write == last) {
       // A stub that is not recording leaves no trace at all, and "no entries"
       // and "no file" look the same after the fact. Say which one it is.
-      if (!notedEmpty && header.write == 0) {
-         notedEmpty = true;
-         std::fputs("# ring empty: the stub in this client is not recording\n", file);
-         std::fflush(file);
+      if (header.write == 0) {
+         static bool said = false;
+         if (!said) {
+            said = true;
+            std::fputs("# ring empty: the stub in this client is not recording\n", file);
+            std::fflush(file);
+         }
       }
       return;
    }
