@@ -42,7 +42,9 @@ configure_file(platform/MSWindowsHost.h.in "${CMAKE_BINARY_DIR}/generated/MSWind
 file(WRITE "${CMAKE_BINARY_DIR}/artifacts/windows-kit.json"
    "{\"overlay_executable\":\"${PRISMSHADE_WINDOWS_OVERLAY_NAME}\"}\n")
 
-add_library(prismshade_windows_transport STATIC transport/MSWindowsFrame.cpp transport/MSDepthPacket.cpp)
+add_library(prismshade_windows_transport STATIC transport/MSWindowsFrame.cpp transport/MSDepthPacket.cpp
+   transport/MSDepthCodec.cpp)
+target_link_libraries(prismshade_windows_transport PUBLIC ntdll)
 target_include_directories(prismshade_windows_transport PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/transport")
 target_compile_features(prismshade_windows_transport PUBLIC cxx_std_17)
 set_target_properties(prismshade_windows_transport PROPERTIES CXX_EXTENSIONS OFF)
@@ -420,6 +422,14 @@ if(BUILD_TESTING)
    target_link_libraries(prismshade_material_color_tests PRIVATE prismshade_menu_model)
    prismshade_windows_warnings(prismshade_material_color_tests)
    add_test(NAME prismshade_material_color COMMAND prismshade_material_color_tests)
+   # The recording depth codec: portable, no client needed, so it runs everywhere
+   # this tree builds.
+   add_executable(prismshade_depth_codec_tests tests/MSDepthCodecTests.cpp)
+   target_include_directories(prismshade_depth_codec_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/transport")
+   target_link_libraries(prismshade_depth_codec_tests PRIVATE prismshade_windows_transport)
+   target_compile_features(prismshade_depth_codec_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_depth_codec_tests)
+   add_test(NAME prismshade_depth_codec COMMAND prismshade_depth_codec_tests)
    add_executable(prismshade_foreign_struct_return_tests tests/MSForeignStructReturnTests.cpp)
    target_include_directories(prismshade_foreign_struct_return_tests SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/reshade-api"
