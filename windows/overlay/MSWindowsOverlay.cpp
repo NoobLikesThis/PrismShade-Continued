@@ -1223,7 +1223,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
-         const bool frameReady = currentColor && (windowCapture || currentDepth);
          // The game's main window is recreated during transitions - leaving a place,
          // opening the home page - and for a few passes there is no handle to ask.
          // Zeroing the bounds there hid the overlay mid-use; the last good rect is
@@ -1262,7 +1261,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool haveBounds = targetBounds.right > targetBounds.left && targetBounds.bottom > targetBounds.top;
          // With the menu on screen the window stays: no handle for a pass is not a
          // reason to take it away from the person using it.
-         if ((!frameReady && !menuOpenNow) || (!targetReady && !menuOpenNow) || (!active && !check && !menuOpenNow) || !haveBounds) {
+         // Shown whenever the game's rect is known - even with no colour yet, even
+         // with no 3D scene - because ReShade draws its menu through this window. A
+         // hidden window is a menu nobody can open, which is worse than an overlay
+         // showing a still frame.
+         if (!haveBounds || (!active && !check && !menuOpenNow)) {
             ShowWindow(window, SW_HIDE);
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
