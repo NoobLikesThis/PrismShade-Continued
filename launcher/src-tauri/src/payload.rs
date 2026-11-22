@@ -133,9 +133,10 @@ pub fn kit() -> Option<PathBuf> {
          let folder = target_folder()?;
          let stamp = folder.join(MARKER);
 
-         // A previous extraction of the same payload is reused: the size is the
-         // cheap identity, and a different build always differs in size.
-         let wanted = format!("{}", bytes.len());
+         // Identity of the payload: its length plus a hash of the first and last
+         // 64 KB. Size alone was enough until two builds came out the same length,
+         // and a stale kit is exactly the failure this marker exists to prevent.
+         let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
          if folder.join("injector.exe").is_file()
             && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
          {
@@ -159,6 +160,26 @@ pub fn extract_to(folder: &Path) -> Result<(), String> {
    let bytes = payload_bytes().ok_or("this build carries no kit")?;
    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
    extract(&bytes, folder)
+}
+
+// FNV-1a over the head and tail of the payload, plus its length. Cheap enough to
+// run on every start, and a different build changes it.
+fn payload_signature(bytes: &[u8]) -> u64 {
+   const WINDOW: usize = 64 * 1024;
+   let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+
+   let mut eat = |slice: &[u8]| {
+      for byte in slice {
+         hash ^= u64::from(*byte);
+         hash = hash.wrapping_mul(0x0100_0000_01b3);
+      }
+   };
+
+   eat(&bytes[..bytes.len().min(WINDOW)]);
+   let tail = bytes.len().saturating_sub(WINDOW);
+   eat(&bytes[tail..]);
+
+   hash
 }
 
 fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {
