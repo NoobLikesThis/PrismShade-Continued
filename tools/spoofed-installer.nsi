@@ -19,6 +19,11 @@ Unicode true
 !ifndef ICON_FILE
    !define ICON_FILE "icon.ico"
 !endif
+; The Ansel shader library, when the build had one to bundle. Without it the
+; section is not offered at all rather than offered and empty.
+!ifndef ANSEL_DIR
+   !define NO_ANSEL
+!endif
 
 !define APPNAME "PrismShade"
 !define PUBLISHER "PrismShade devs"
@@ -71,6 +76,18 @@ Section "Install"
    WriteRegDWORD HKLM "${UNINSTKEY}" "NoModify" 1
    WriteRegDWORD HKLM "${UNINSTKEY}" "NoRepair" 1
 SectionEnd
+
+; Optional, and off by default. NVIDIA owns this folder; the copy is additive -
+; SetOverwrite off means PrismShade never replaces a file that is already there, and
+; the uninstaller leaves the library behind for the same reason.
+!ifndef NO_ANSEL
+Section /o "NVIDIA Ansel shader library (44 MB)" AnselSection
+   SetOverwrite off
+   SetOutPath "$PROGRAMFILES64\NVIDIA Corporation\Ansel"
+   File /r "${ANSEL_DIR}\*.*"
+   SetOverwrite on
+SectionEnd
+!endif
 
 Section "Uninstall"
    Delete "$INSTDIR\PrismShade.exe"

@@ -202,3 +202,26 @@ had - `prismshade-reshade.dll`, `ReShade2.ini`, `reference20v113C3.ini` - and it
 copying `dxgi.dll` from the artifacts folder, where that name is the kit's own
 proxy, over the real ReShade install. Both are fixed: ReShade and the presets come
 from the kit, binaries come from the build.
+## Antivirus, honestly
+
+PrismShade is an injector with an anti-debug guard. That combination is flagged by
+heuristic engines on sight, unsigned, whoever wrote it. Nothing in this repository
+changes that: a signature is the only thing that does, and a signature needs a
+certificate that only the publisher can hold.
+
+What the build offers instead, in the order worth trying:
+
+**A portable folder.** `build-spoofed.ps1 -Portable` writes `PrismShade-portable.zip`:
+the kit as loose files beside `PrismShade.exe`, no payload section, no NSIS, nothing
+that unpacks itself. Self-extracting stubs are what installer heuristics look for;
+this shape has none of them.
+
+**A plain profile.** `build-spoofed.ps1 -NoGuard` builds without the spoof hooks -
+no anti-debug, no header wipe, no guard checksum - from the ordinary build tree. It
+is the same program with the parts that read as malware behaviour removed. Use it
+when someone's antivirus refuses the stealth build; the features do not change.
+
+**Submissions.** A false-positive report against the exact file hash is free and it
+works: <https://www.microsoft.com/wdsi/filesubmission> for Defender, and each vendor
+that flagged it has its own form. Eight of sixty-five engines is a clean case - no
+behaviour, one installer, one shader pack.

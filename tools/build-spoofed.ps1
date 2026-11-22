@@ -35,7 +35,14 @@ param(
     # the user's store.
     [string]$Pfx,
     [string]$PfxPassword,
-    [string]$Thumbprint
+    [string]$Thumbprint,
+    # A folder instead of one file: loose kit beside the launcher, zipped at the end.
+    # Nothing self-extracts, which is the shape antivirus heuristics dislike least.
+    [switch]$Portable,
+    # Build without the spoof hooks: no anti-debug, no stripped headers. For people
+    # whose antivirus refuses the stealth build, and for anyone who wants to attach a
+    # debugger on purpose.
+    [switch]$NoGuard
 )
 
 $ErrorActionPreference = "Stop"
@@ -78,7 +85,10 @@ $launcherExe = Join-Path $kitSource "prismshade-windows-launcher.exe"
 
 # --- the spoofed C++ images -----------------------------------------------------
 
-if (-not $SkipWindows) {
+if ($NoGuard) {
+    # The plain build: same features, no hooks. Its artifacts are the normal tree's.
+    $build = Resolve-UnderRoot "out/windows-x64"
+} elseif (-not $SkipWindows) {
     Step "Configuring the spoofed build tree"
     & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
@@ -97,13 +107,15 @@ foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
 
 # The guard trailer is computed over the linked .text, so it goes on right after the
 # link. The images refuse to start when the file and the trailer disagree.
-Step "Sealing .text with a guard checksum"
-Push-Location $root
-try {
-    & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $spoofArtifacts "injector.exe")
-    if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
-} finally {
-    Pop-Location
+if (-not $NoGuard) {
+    Step "Sealing .text with a guard checksum"
+    Push-Location $root
+    try {
+        & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $spoofArtifacts "injector.exe")
+        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
+    } finally {
+        Pop-Location
+    }
 }
 
 # --- the launcher ---------------------------------------------------------------
@@ -112,7 +124,11 @@ if (-not $SkipLauncher) {
     Step "Building the launcher (frontend + exe, no installer)"
     Push-Location (Join-Path $root "launcher")
     try {
-        & npm run tauri -- build --no-bundle --features spoof
+        if ($NoGuard) {
+            & npm run tauri -- build --no-bundle
+        } else {
+            & npm run tauri -- build --no-bundle --features spoof
+        }
         if ($LASTEXITCODE -ne 0) { throw "the launcher build failed" }
     } finally {
         Pop-Location
@@ -219,6 +235,34 @@ if ($signingRequested) {
     Invoke-Sign $staging
 }
 
+# --- portable: the kit as files, the launcher as itself -------------------------
+
+if ($Portable) {
+    Step "Assembling the portable folder"
+    # Not $portable: PowerShell variables are case-insensitive and that is the switch.
+    $portableDir = Join-Path $destination "PrismShade"
+    New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
+    Copy-Item (Join-Path $staging "*") $portableDir -Recurse -Force
+    Copy-Item $launcherExe (Join-Path $portableDir "PrismShade.exe") -Force
+
+    if ($signingRequested) { Invoke-Sign (Join-Path $portableDir "PrismShade.exe") }
+
+    $zipOut = Join-Path $destination "PrismShade-portable.zip"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path $zipOut) { Remove-Item $zipOut -Force }
+    [System.IO.Compression.ZipFile]::CreateFromDirectory($portableDir, $zipOut,
+        [System.IO.Compression.CompressionLevel]::Optimal, $true)
+
+    Remove-Item $staging -Recurse -Force
+    $size = "{0:N1} MB" -f ((Get-Item $zipOut).Length / 1MB)
+    Write-Host ""
+    Write-Host "portable build ready"
+    Write-Host "  folder : $destination"
+    Write-Host "  zip    : PrismShade-portable.zip  $size"
+    Write-Host "  sha256 : $((Get-FileHash $zipOut -Algorithm SHA256).Hash)"
+    return
+}
+
 # --- zip the kit and hang it off the launcher -----------------------------------
 
 Step "Packing the kit"
@@ -267,7 +311,19 @@ if (-not (Test-Path $makensis)) { $makensis = Join-Path ${env:ProgramFiles(x86)}
 if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run the launcher build once" }
 
 $setup = Join-Path $destination "PrismShade-Setup.exe"
-& $makensis /V2 "/DOUTFILE=$setup" "/DSOURCE_EXE=$exe" "/DICON_FILE=$icon" $nsi
+
+# The Ansel shader library travels in the installer when it is installed here, and is
+# an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
+# shaders they did not ask for.
+$ansel = "C:\Program Files\NVIDIA Corporation\Ansel"
+$defines = @("/DOUTFILE=$setup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon")
+if (Test-Path $ansel) {
+    $defines += "/DANSEL_DIR=$ansel"
+} else {
+    Write-Warning "no NVIDIA Ansel folder; the installer will not offer it"
+}
+
+& $makensis /V2 @defines $nsi
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setup)) { throw "the installer did not build" }
 
 if ($signingRequested) {
