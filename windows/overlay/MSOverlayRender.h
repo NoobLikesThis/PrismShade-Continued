@@ -37,13 +37,6 @@ public:
    // ghosting costs more than the smoothness buys.
    void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
    bool frame_generation() const { return frameGeneration_; }
-   // What the swapchain is, for the log: a menu laid out for one size and presented
-   // at another is the shape of a clipping report.
-   void present_size(UINT &width, UINT &height) const
-   {
-      width = width_;
-      height = height_;
-   }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
@@ -51,13 +44,6 @@ public:
    // adapter, dead producer), in which case the reconstruction stays in use.
    bool adopt_shared_depth(const DepthHeader &header);
    bool shared_depth_live() const { return sharedDepthSrv_ != nullptr; }
-   // Frames that carried a shared depth, and how many of those missed the key and
-   // kept the previous surface. A rising gap is depth falling behind.
-   void depth_copy_stats(std::uint64_t &frames, std::uint64_t &misses) const
-   {
-      frames = depthFrames_;
-      misses = depthMisses_;
-   }
    bool preview();
    // `waitForRefresh` presents on the next refresh; without it the frame goes
    // to the window at once and DWM shows the newest at its next composition,
@@ -133,8 +119,7 @@ private:
    Pointer<ID3D11Texture2D> color_;
    Pointer<ID3D11ShaderResourceView> colorView_;
    // One black pixel, sampled when no frame has arrived. ReShade draws its menu
-   // through this swapchain, so the overlay has to present even with nothing to
-   // show; without it a session with no colour is a menu that cannot open.
+   // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;
    Pointer<ID3D11ShaderResourceView> blankView_;
    // The previous captured frame, for the interpolated present.
@@ -160,8 +145,6 @@ private:
    // The capture is larger than the output: a downscale is a supersample, so it
    // must be filtered rather than point-sampled.
    bool downscale_ = false;
-   std::uint64_t depthFrames_ = 0;
-   std::uint64_t depthMisses_ = 0;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process

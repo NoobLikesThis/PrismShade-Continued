@@ -1,6 +1,5 @@
-﻿#include "MSOverlayRender.h"
+#include "MSOverlayRender.h"
 #include "MSRecorder.h"
-#include "../hardening/MSSpoof.h"
 #include "../platform/MSOverlayDepth.h"
 #include "MSFramePacer.h"
 #include "MSInputShortcut.h"
@@ -30,17 +29,9 @@ using namespace prismshade::windows;
 // click-through so it never eats input it cannot show, and the menu comes
 // back when the overlay does.
 static bool editing = false;
-// When the add-on last said its menu was on screen. A menu that is open has to be
-// clickable, and asking the person to press a chord they were never told about is
-// how the overlay ended up un-clickable for everyone who pressed Home instead.
-static ULONGLONG menuSeenAt = 0;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 static HWND targetWindow = nullptr;
-static ULONGLONG windowFoundAt = 0;
-// Draw cost accumulator, reported once a second with the FRAME line.
-static double drawMsSum = 0.0;
-static unsigned drawCount = 0;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
 static UINT inputKey = VK_HOME;
@@ -254,10 +245,7 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
       }
       if (!control_exchange(request, session, directory)) {
          if (unavailableSince == 0) unavailableSince = GetTickCount64();
-         // A first run unpacks the kit and Defender scans the fresh files, which on
-         // a cold machine is slower than the controller takes to open its pipe. The
-         // dialog is for a controller that is really not there.
-         if (GetTickCount64() - unavailableSince > 15000) {
+         if (GetTickCount64() - unavailableSince > 3000) {
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
             MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
                L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
@@ -363,11 +351,11 @@ static UINT requested_output_height()
 
 // Grow the overlay's rect around the game's centre so the window is the output
 // size and the capture keeps its aspect.
-static bool scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
+static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
 {
    const LONG width = bounds.right - bounds.left;
    const LONG height = bounds.bottom - bounds.top;
-   if (width <= 0 || height <= 0) return false;
+   if (width <= 0 || height <= 0) return;
 
    const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
    LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
@@ -386,18 +374,16 @@ static bool scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
       const double fit = std::min(1.0,
          std::min(static_cast<double>(availableWidth) / std::max(1L, scaledWidth),
             static_cast<double>(availableHeight) / std::max(1L, scaledHeight)));
-      // The display cannot show the size that was asked for. Shrinking to fit would
-      // leave an overlay smaller than the game, with the game showing around it -
-      // doubled edges and a shifted picture. Leaving the rect alone is the honest
-      // answer: no scaling this session.
-      if (fit < 1.0) return false;
+      if (fit < 1.0) {
+         scaledWidth = static_cast<LONG>(static_cast<double>(scaledWidth) * fit);
+         scaledHeight = static_cast<LONG>(static_cast<double>(scaledHeight) * fit);
+      }
    }
 
    bounds.left = centreX - scaledWidth / 2;
    bounds.right = bounds.left + scaledWidth;
    bounds.top = centreY - scaledHeight / 2;
    bounds.bottom = bounds.top + scaledHeight;
-   return true;
 }
 
 static bool near_byte(unsigned char observed, unsigned char expected)
@@ -482,12 +468,7 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
 // Input on takes the foreground so the menu gets keys; input off hands it
 // back to the game. A request to turn input off always clears the person's
 // wish, so a menu closed while the game was not in front stays closed.
-// `takeFocus` is false when the switch comes from the menu being on screen. Taking
-// focus from the game there made Windows mark the game inactive, our own loop hid the
-// overlay for it, the add-on stopped posting, the switch turned back off - a fight at
-// four changes a second, which is the flicker on Home. Clicks are what the menu needs;
-// the chord is there when someone wants to type.
-static void switch_input(HWND window, bool wanted, bool takeFocus = true)
+static void switch_input(HWND window, bool wanted)
 {
    if (!wanted) editingWanted = false;
    const HWND foreground = GetForegroundWindow();
@@ -499,22 +480,13 @@ static void switch_input(HWND window, bool wanted, bool takeFocus = true)
    if (!set_overlay_editing(window, wanted)) return;
    editing = wanted;
    editingWanted = editing;
-   if (takeFocus) SetForegroundWindow(editing ? window : targetWindow);
+   SetForegroundWindow(editing ? window : targetWindow);
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
-//
-// Disabled. The chord was the only way into the menu before the add-on started
-// saying when its menu was on screen, and it collided with ReShade's own overlay key:
-// the same press opened ReShade's window and switched our input, took focus from the
-// game, and made the overlay hide itself. The menu now owns the switch; this stays
-// as a shell so the wiring can come back if a chord is ever needed again.
+// This handles physical keyboard input even when WM_HOTKEY is not delivered.
 static void poll_input_shortcut(HWND window)
 {
-   (void)window;
-   return;
-#if 0
-
    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
    const bool modifiers = down(VK_CONTROL) == ((inputModifiers & MOD_CONTROL) != 0)
       && down(VK_SHIFT) == ((inputModifiers & MOD_SHIFT) != 0)
@@ -524,14 +496,7 @@ static void poll_input_shortcut(HWND window)
    // The chord has to work while the menu is closed - that is what it opens -
    // so the poll is live for as long as the overlay runs, not only while its
    // window is visible.
-   //
-   // While the menu is on screen the add-on owns the switch, and the chord is the
-   // same key as ReShade's own overlay toggle: acting on it there flipped input off
-   // and back several times a second, which is the menu that is more closed than
-   // open. The chord waits until the menu has been gone for a second.
-   const bool menuOwnsInput = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1200;
-   if (!menuOwnsInput && inputShortcut.poll(held, true)) switch_input(window, !editing);
-#endif
+   if (inputShortcut.poll(held, true)) switch_input(window, !editing);
 }
 
 // Registers the chord while the overlay is shown and releases it while it is
@@ -549,8 +514,6 @@ static void sync_input_hotkey(HWND window, bool shown, FILE *log)
    // Registered whether or not the menu is up: the chord is how the menu is
    // opened, so gating it on the menu being visible made it dead on arrival.
    (void)shown;
-   // Registered globally, because a click-through overlay never receives keys: the
-   // game holds focus. This is the only way the toggle reaches this process at all.
    const bool wanted = inputKey != 0;
    if (wanted && !inputHotkeyRegistered) {
       inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
@@ -570,12 +533,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
-      // ReShade lives in this process and only reads keys while this window has
-      // focus, and a click-through window never does. So: take focus, then hand the
-      // window the key it is listening for. That is the whole open path.
-      switch_input(window, true, true);
-      PostMessageW(window, WM_KEYDOWN, static_cast<WPARAM>(inputKey), 0);
-      PostMessageW(window, WM_KEYUP, static_cast<WPARAM>(inputKey), 0);
+      if (inputShortcut.message(true)) switch_input(window, !editing);
       return 0;
    }
    if (overlayMessage != 0 && message == overlayMessage) {
@@ -599,10 +557,6 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
             std::fflush(g_crashLog);
          }
-      } else if (key == OverlayMenu) {
-         // The add-on says its menu is on screen. Treat it as a request to take
-         // clicks until it stops saying so.
-         menuSeenAt = GetTickCount64();
       } else if (key == OverlayRecord) {
          if (data != 0) {
             if (!recorder.active()) {
@@ -623,8 +577,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                      recordWidth = static_cast<std::uint32_t>(client.right);
                      recordHeight = static_cast<std::uint32_t>(client.bottom);
                   }
-                  // The rate the take is written on. 30 is the default; 60 and 120
-                  // cost storage in proportion, which is the trade the setting names.
+                  // The rate the take is written on, set by the launcher.
                   std::uint32_t fps = 30;
                   {
                      wchar_t rate[16]{};
@@ -635,8 +588,6 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                      }
                   }
                   if (recorder.start(take, recordWidth, recordHeight, fps, problem)) {
-                     // What the take was written at, beside the files: the renderer
-                     // reads its cadence from here instead of guessing 30.
                      std::FILE *takeFile = nullptr;
                      if (_wfopen_s(&takeFile, (take / "take.json").c_str(), L"wb") == 0 && takeFile != nullptr) {
                         std::fprintf(takeFile, "{\n  \"fps\": %u,\n  \"width\": %u,\n  \"height\": %u\n}\n", fps,
@@ -689,11 +640,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       return 1;
    }
    g_crashLog = log;
-
-   // The guard runs once the log exists, so a build that refuses leaves a line
-   // saying which check fired. The ordinary build compiles this to nothing.
-   prismshade::windows::spoof::attach_log(log);
-   prismshade::windows::spoof::apply("overlay", false);   // ReShade lives here too
    PVOID veh = AddVectoredExceptionHandler(1, crash_handler);
    try {
    int count = 0;
@@ -730,11 +676,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!window) { std::fprintf(log, "ERROR CreateWindowEx error=%lu\n", GetLastError()); return 1; }
 
    // Keep our own window out of the capture. Windows.Graphics.Capture throttles a
-   // window it believes is occluded, and an overlay sitting on top of the game is
-   // exactly that: once the window stopped being click-through it began reporting
-   // the game as covered, the capture dropped to a crawl, and the menu - drawn into
-   // the same swapchain - went stale and ghosted. Excluding our window from capture
-   // is how a capture tool draws over its own source.
+   // window it believes is occluded, and an overlay on top of the game is exactly
+   // that.
    if (!preview) {
       const BOOL excluded = SetWindowDisplayAffinity(window, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
       std::fprintf(log, "CAPTURE overlay-excluded=%u\n", excluded ? 1U : 0U);
@@ -1131,36 +1074,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fprintf(log, "DEPTH dropped=external frame=%llu\n",
                   static_cast<unsigned long long>(depth.frame));
          }
-         {
+         if (log) {
             // `age` is how long ago the depth take was stamped when this pass
             // drew it. A steady small age means the producer is keeping up and a
             // lag is coming from the capture side; a large or growing age means
             // the producer itself is behind.
-            //
-            // Written once a second, or when the answer changes. It used to be
-            // written and flushed on every pass - a synchronous disk write per
-            // frame, and a log that grows by megabytes while someone plays.
-            static ULONGLONG writtenAt = 0;
-            static unsigned writtenReason = 0xFFFFFFFFu;
-            static bool writtenReady = false;
-
             const ULONGLONG nowTick = GetTickCount64();
-            const bool changed = static_cast<unsigned>(depth.reason) != writtenReason || depthReady != writtenReady;
-            if (log && (changed || nowTick - writtenAt >= 1000)) {
-               writtenAt = nowTick;
-               writtenReason = static_cast<unsigned>(depth.reason);
-               writtenReady = depthReady;
-
-               const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
-                  ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
-               // What a person needs to know and nothing more: the counts of uploaded,
-               // validated and shared frames named the mechanism, and the log is on a
-               // screen anyone can open.
-               std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u age=%llums\n",
-                  static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
-                  static_cast<unsigned long long>(depth.frame), depth.width, depth.height, depthAge);
-               std::fflush(log);
-            }
+            const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
+               ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
+            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n",
+               static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
+               static_cast<unsigned long long>(depth.frame),
+               depth.width, depth.height, depthReady ? 1U : 0U,
+               depthReady && renderer->depth_validated() ? 1U : 0U,
+               renderer->shared_depth_live() ? 1U : 0U, depthAge);
+            std::fflush(log);
          }
          if (check && colorControl && depthControl && depthRenderControl
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }
@@ -1185,13 +1113,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          GetClientRect(window, &rect);
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
       } else {
-         // Finding the game's window walks the top-level window list. It only has
-         // to be done when the handle is gone or a quarter of a second has passed,
-         // not on every frame of a 144 Hz pass.
-         if (targetWindow == nullptr || !IsWindow(targetWindow) || now - windowFoundAt >= 250) {
-            targetWindow = process_window(targetPid);
-            windowFoundAt = now;
-         }
+         targetWindow = process_window(targetPid);
          const bool refreshDue = windowCapture && targetWindow && now - refreshCheckedAt >= kRefreshCheckMilliseconds;
          if (refreshDue) {
             refreshCheckedAt = now;
@@ -1218,32 +1140,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             log_foreground(log, foregroundWindow, foreground, now - started);
             std::fflush(log);
          }
-         // While the add-on says its menu is on screen, the person is using our
-         // window - so the game is not in front, and "game inactive" is the normal
-         // state, not a reason to disappear. Hiding there is what made the menu
-         // blink: click, hide, click, show.
-         const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1200;
-         const bool focused = ownsForeground || unseenForeground || menuOpen;
+         const bool focused = ownsForeground || unseenForeground;
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
-         // The game's main window is recreated during transitions - leaving a place,
-         // opening the home page - and for a few passes there is no handle to ask.
-         // Zeroing the bounds there hid the overlay mid-use; the last good rect is
-         // kept instead, so the menu stays where the game was.
-         static RECT lastTargetBounds{};
-         RECT measured{};
-         const bool targetReady = target_client_bounds(targetWindow, measured);
-         if (targetReady) lastTargetBounds = measured;
-         targetBounds = targetReady ? measured : lastTargetBounds;
+         const bool frameReady = currentColor && (windowCapture || currentDepth);
+         const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
-         //
-         // A build that composed larger than the window and let Windows present it
-         // down was tried and reverted: ReShade's menu is drawn through the same
-         // swapchain, so the whole interface was scaled and clipped with it. A
-         // supersampled composition needs the menu on its own layer, which this
-         // overlay does not have.
          if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
@@ -1261,15 +1165,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          windowState = state;
          loggedBounds = targetBounds;
-         const bool menuOpenNow = menuSeenAt != 0 && now - menuSeenAt < 1200;
-         const bool haveBounds = targetBounds.right > targetBounds.left && targetBounds.bottom > targetBounds.top;
-         // With the menu on screen the window stays: no handle for a pass is not a
-         // reason to take it away from the person using it.
-         // Shown whenever the game's rect is known - even with no colour yet, even
-         // with no 3D scene - because ReShade draws its menu through this window. A
-         // hidden window is a menu nobody can open, which is worse than an overlay
-         // showing a still frame.
-         if (!haveBounds || (!active && !check && !menuOpenNow)) {
+         if (!frameReady || !targetReady || (!active && !check)) {
             ShowWindow(window, SW_HIDE);
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
@@ -1322,24 +1218,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          gameFramePending = false;
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
-         // Time the draw. Eleven frames a second with a menu open is either the
-         // overlay's own work or the effect chain's, and the log has to say which
-         // before anything gets changed again.
-         LARGE_INTEGER drawStart{};
-         QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
-         LARGE_INTEGER drawEnd{};
-         QueryPerformanceCounter(&drawEnd);
-         {
-            static LARGE_INTEGER frequency{};
-            if (frequency.QuadPart == 0) QueryPerformanceFrequency(&frequency);
-            const double ms = 1000.0 * static_cast<double>(drawEnd.QuadPart - drawStart.QuadPart)
-               / static_cast<double>(frequency.QuadPart == 0 ? 1 : frequency.QuadPart);
-            drawMsSum += ms;
-            ++drawCount;
-         }
-
-         if (!drew) {
+         if (!renderer->draw(currentDepth, !windowCapture, driverDepthExposed)) {
             std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
          }
@@ -1367,68 +1246,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
       }
-      // Once a second, and only when something moved: the client rect, the swapchain,
-      // the DPI and the monitor. A menu that clips or drifts is one of those four
-      // disagreeing with the others, and this is the line that says which.
-      {
-         static ULONGLONG frameLoggedAt = 0;
-         static RECT frameClient{};
-         static UINT frameSwapWidth = 0;
-         static UINT frameSwapHeight = 0;
-         static UINT frameDpi = 0;
-
-         RECT client{};
-         GetClientRect(window, &client);
-         UINT swapWidth = 0;
-         UINT swapHeight = 0;
-         renderer->present_size(swapWidth, swapHeight);
-         const UINT dpi = GetDpiForWindow(window);
-         std::uint64_t depthFrames = 0;
-         std::uint64_t depthMisses = 0;
-         renderer->depth_copy_stats(depthFrames, depthMisses);
-
-         if (now - frameLoggedAt >= 1000
-             && (!EqualRect(&client, &frameClient) || swapWidth != frameSwapWidth || swapHeight != frameSwapHeight
-                || dpi != frameDpi)) {
-            frameLoggedAt = now;
-            frameClient = client;
-            frameSwapWidth = swapWidth;
-            frameSwapHeight = swapHeight;
-            frameDpi = dpi;
-            MONITORINFO monitor{};
-            monitor.cbSize = sizeof(monitor);
-            GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
-            const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
-            drawMsSum = 0.0;
-            drawCount = 0;
-            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld depth=%llu missed=%llu draw=%.2fms\n",
-               client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
-               monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
-               static_cast<unsigned long long>(depthFrames), static_cast<unsigned long long>(depthMisses), drawAverage);
-            std::fflush(log);
-         }
-      }
-
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
-
-      // The add-on says when its menu is on screen. While it is, the window takes
-      // clicks; when it stops saying so, the window goes back to click-through.
-      // Before this, Home showed a menu nobody could touch unless they knew the
-      // separate input chord.
-      if (!preview && !check) {
-         // Hysteresis, and a floor between attempts. The add-on posts once per drawn
-         // frame, and a frame it does not draw - a paused game, a stutter - used to
-         // look identical to "menu closed": the window flipped between taking clicks
-         // and not, and the style change on each flip is the flicker on Home.
-         const ULONGLONG menuAge = menuSeenAt == 0 ? ~0ULL : now - menuSeenAt;
-         const bool menuOnScreen = menuAge < (editing ? 1200 : 400);
-         static ULONGLONG lastMenuSwitch = 0;
-         if (menuOnScreen != editing && now - lastMenuSwitch >= 250) {
-            lastMenuSwitch = now;
-            switch_input(window, menuOnScreen, false);
-         }
-      }
-
       if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor

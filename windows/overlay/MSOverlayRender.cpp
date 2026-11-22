@@ -536,6 +536,8 @@ bool OverlayRender::preview()
 
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
+   // ReShade draws its menu through this swapchain, so a session with no colour yet
+   // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
    if (!blankView_) {
       D3D11_TEXTURE2D_DESC blank{};
@@ -581,12 +583,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // Bounded, and its result no longer selects a different surface: a dead
       // producer must not stall the consumer, and a live one must not be
       // replaced by a stand-in mid-session.
-      //
-      // Six milliseconds rather than two. Two was short enough that a producer
-      // publishing late lost the key, the attachment kept the previous depth, and a
-      // temporal effect smeared the difference across the frame - the trailing
-      // ghosts in the report. A miss is still possible; it is now counted.
-      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
+      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 2));
    }
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
@@ -607,10 +604,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
          depthCopied = true;
       }
-   }
-   if (haveShared) {
-      ++depthFrames_;
-      if (!depthCopied) ++depthMisses_;
    }
    if (sharedHeld) {
       sharedDepthOwnership_->ReleaseSync(0);
