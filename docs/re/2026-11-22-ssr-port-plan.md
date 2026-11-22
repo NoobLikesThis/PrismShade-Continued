@@ -6,10 +6,19 @@ reflection fading out as the camera pitches up. Plan only.
 
 ## Why the engine and not a ReShade effect
 
-Temporal accumulation needs a history target that survives frames. A ReShade
-`.fx` shader cannot hold one: it samples the current frame and its own uniforms.
-The macOS engine solved this by owning the pass chain, the history texture and
-the resolve, and that is the only reason its version does not fade.
+ReShade runs inside our process already — `prismshade-reshade.dll` is loaded by
+the overlay, and the menu is its add-on — so "our engine" includes it. The
+constraint is narrower than that sounds: **a `.fx` effect cannot hold a history
+target.** It samples the current frame and its own uniforms, nothing that
+survives a frame, which is why the macOS version solved this by owning the pass
+chain and the history texture. The SSR chain therefore belongs to the overlay's
+own draw, beside ReShade rather than inside it.
+
+Ordering matters and is in our favour: the overlay draws the scene, then presents;
+ReShade's hook runs its chain on that present. So a reflection pass in the
+overlay's draw runs **before** ReShade, and the effects grade a frame that already
+has reflections. The reverse — asking ReShade to produce them — is what has no
+history.
 
 So: the overlay grows an SSR chain, and ReShade keeps the effects that do not
 need history.
