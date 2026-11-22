@@ -908,6 +908,17 @@ ShellLookChange shell_look_section(Prefs *prefs)
 
    ImGui::Dummy(ImVec2(0.0f, font * 0.3f));
 
+   // One switch for the look people ask for by name, with the slider still there for
+   // anyone who wants a different amount. Transparent is 0.72: enough game showing
+   // through to read the scene, enough panel left to read the text.
+   bool transparent = prefs->window_opacity < 0.95f;
+   if (shell_toggle_row("##transparent", "Transparent menu",
+          "Lets the game show through the whole window. The Opacity slider below is the amount.", &transparent)) {
+      prefs->window_opacity = transparent ? 0.72f : 1.0f;
+      change.apply = true;
+      change.save = true;
+   }
+
    bool opacity_changed = shell_slider_row("##opacity", "Opacity", &prefs->window_opacity, kMinOpacity, kMaxOpacity, "%.2f",
                                            "Lets the game show through the window");
    change.apply |= opacity_changed;
