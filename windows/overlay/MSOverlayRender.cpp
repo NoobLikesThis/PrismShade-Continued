@@ -39,6 +39,14 @@ extern "C" __declspec(dllexport) void *PrismShadeOverlayDepthView()
    return overlay_depth_shader_view();
 }
 
+// Whether that view is the client's own shared surface rather than a reconstructed
+// fallback. The add-on binds it first when it is: ReShade's generic depth can hold a
+// copy from before the overlay withheld the attachment, which reads as no depth.
+extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
+{
+   return gLive != nullptr && gLive->shared_depth_live() ? 1 : 0;
+}
+
 bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
 {
    Pointer<IDXGIFactory1> factory;

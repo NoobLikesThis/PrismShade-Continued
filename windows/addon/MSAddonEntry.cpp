@@ -27,6 +27,7 @@ namespace {
 // The overlay's depth handoff. The add-on and the overlay are the same process,
 // so this name is what the host module is found by, whatever the file is called.
 constexpr char kOverlayDepthExport[] = "PrismShadeOverlayDepthView";
+constexpr char kOverlayDepthSharedExport[] = "PrismShadeOverlayDepthShared";
 
 bool carries_depth_export(HMODULE module)
 {
@@ -173,10 +174,62 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
    static bool logged_real = false;
    static bool logged_bound = false;
    static bool logged_missing = false;
+   static bool logged_shared = false;
 
-   // Real depth first, always.  Overwriting this is what produced blocky depth:
-   // the effects then sampled a regenerated surface instead of the one ReShade
-   // resolved for them.
+   struct HostDepth {
+      void *(__cdecl *view)() = nullptr;
+      int (__cdecl *shared)() = nullptr;
+   };
+
+   // The overlay hosts this add-on, and its file name is a build option:
+   // eurotrucks2.exe is what the NVIDIA app resolves a profile for, while an
+   // older kit shipped overlay.exe. Resolve the host by the export it carries -
+   // its main module first, then every loaded module - so neither name is
+   // load-bearing and a rename cannot silently drop the handoff.
+   static const HostDepth host = []() -> HostDepth {
+      HostDepth found{};
+      HMODULE module = GetModuleHandleW(nullptr);
+      if (!carries_depth_export(module)) {
+         module = nullptr;
+         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+         if (snapshot != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry)) {
+               if (carries_depth_export(entry.hModule)) {
+                  module = entry.hModule;
+                  break;
+               }
+            }
+            CloseHandle(snapshot);
+         }
+      }
+      if (module == nullptr) return found;
+      found.view = reinterpret_cast<void *(__cdecl *)()>(GetProcAddress(module, kOverlayDepthExport));
+      found.shared = reinterpret_cast<int (__cdecl *)()>(GetProcAddress(module, kOverlayDepthSharedExport));
+      return found;
+   }();
+
+   // The client's own surface, when the overlay has one, is the real depth: it is the
+   // game's buffer, not a reconstruction and not ReShade's copy. Binding it first is
+   // what makes depth effects work on a machine where generic depth resolves a stale
+   // texture - the difference seen on the L4 VM.
+   if (host.shared != nullptr && host.view != nullptr && host.shared() != 0) {
+      void *view = host.view();
+      if (view != nullptr) {
+         if (!logged_shared) {
+            logged_shared = true;
+            reshade::log::message(reshade::log::level::info,
+               "PrismShade: bound the client's own shared depth to DEPTH.");
+         }
+         const reshade::api::resource_view handle{reinterpret_cast<std::uintptr_t>(view)};
+         runtime->update_texture_bindings("DEPTH", handle, handle);
+         return;
+      }
+   }
+
+   // Otherwise real depth first. Overwriting a resolved texture produced blocky
+   // depth when the overlay had only a regenerated surface to offer.
    reshade::api::resource_view real = named_depth(runtime);
    if (real.handle == 0) {
       RealDepthProbe enumerated;
@@ -193,33 +246,7 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
       return;
    }
 
-   using DepthView = void *(__cdecl *)();
-   static const DepthView depth_view = []() -> DepthView {
-      // The overlay hosts this add-on, and its file name is a build option:
-      // eurotrucks2.exe is what the NVIDIA app resolves a profile for, while an
-      // older kit shipped overlay.exe. Resolve the host by the export it
-      // carries - its main module first, then every loaded module - so neither
-      // name is load-bearing and a rename cannot silently drop the handoff.
-      HMODULE host = GetModuleHandleW(nullptr);
-      if (!carries_depth_export(host)) {
-         host = nullptr;
-         HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-         if (snapshot != INVALID_HANDLE_VALUE) {
-            MODULEENTRY32W entry{};
-            entry.dwSize = sizeof(entry);
-            for (BOOL more = Module32FirstW(snapshot, &entry); more; more = Module32NextW(snapshot, &entry)) {
-               if (carries_depth_export(entry.hModule)) {
-                  host = entry.hModule;
-                  break;
-               }
-            }
-            CloseHandle(snapshot);
-         }
-      }
-      if (host == nullptr) return nullptr;
-      return reinterpret_cast<DepthView>(GetProcAddress(host, kOverlayDepthExport));
-   }();
-   void *view = depth_view == nullptr ? nullptr : depth_view();
+   void *view = host.view == nullptr ? nullptr : host.view();
    if (view == nullptr) {
       if (!logged_missing) {
          logged_missing = true;
