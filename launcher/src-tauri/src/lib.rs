@@ -1,6 +1,7 @@
 mod captures;
 mod control;
 mod depth;
+mod dlss5;
 mod elevation;
 #[cfg(feature = "spoof")]
 mod guard;
@@ -562,6 +563,65 @@ pub fn extract_kit_argument(args: &[String]) -> Option<Result<(), String>> {
    }))
 }
 
+
+// ---------------------------------------------------------------------- DLSS 5
+
+fn dlss_kit(kit_dir: Option<String>) -> Option<PathBuf> {
+   kit_dir.map(PathBuf::from).filter(|path| path.is_dir())
+}
+
+#[tauri::command]
+fn dlss5_status(kit_dir: Option<String>) -> dlss5::DlssStatus {
+   dlss5::status(dlss_kit(kit_dir).as_deref())
+}
+
+#[tauri::command]
+async fn dlss5_download(kit_dir: Option<String>) -> Result<dlss5::DlssStatus, String> {
+   tauri::async_runtime::spawn_blocking(move || dlss5::download(dlss_kit(kit_dir).as_deref()))
+      .await
+      .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn dlss5_download_neural(kit_dir: Option<String>) -> Result<dlss5::DlssStatus, String> {
+   tauri::async_runtime::spawn_blocking(move || dlss5::download_neural(dlss_kit(kit_dir).as_deref()))
+      .await
+      .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn dlss5_add_files(paths: Vec<String>, kit_dir: Option<String>) -> Result<dlss5::DlssStatus, String> {
+   dlss5::add_files(&paths, dlss_kit(kit_dir).as_deref())
+}
+
+#[tauri::command]
+async fn dlss5_install(kit_dir: String) -> Result<dlss5::DlssStatus, String> {
+   let kit = PathBuf::from(kit_dir);
+   tauri::async_runtime::spawn_blocking(move || dlss5::install(&kit))
+      .await
+      .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn dlss5_remove(kit_dir: String) -> Result<dlss5::DlssStatus, String> {
+   let kit = PathBuf::from(kit_dir);
+   tauri::async_runtime::spawn_blocking(move || dlss5::remove(&kit))
+      .await
+      .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn dlss5_set_enabled(kit_dir: String, enabled: bool) -> Result<dlss5::DlssStatus, String> {
+   dlss5::set_enabled(Path::new(&kit_dir), enabled)
+}
+
+#[tauri::command]
+fn dlss5_open_folder() -> Result<(), String> {
+   let folder = dlss5::root_folder()?;
+   let _ = std::fs::create_dir_all(&folder);
+   control::reveal(&folder)
+}
+
 // The spoofed build's first move, before the window exists. A normal build has no
 // guard module and this is not compiled at all.
 pub fn start_guard() {
@@ -574,6 +634,14 @@ pub fn run() {
       .plugin(tauri_plugin_dialog::init())
       .invoke_handler(tauri::generate_handler![
          app_info,
+         dlss5_status,
+         dlss5_download,
+         dlss5_download_neural,
+         dlss5_add_files,
+         dlss5_install,
+         dlss5_remove,
+         dlss5_set_enabled,
+         dlss5_open_folder,
          account_name,
          roblox_targets,
          get_settings,

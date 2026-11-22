@@ -74,6 +74,13 @@ public:
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const
    {
+      // While the output is scaled, the colour on screen is one capture behind the
+      // depth the client just published. An effect that reads depth (a rim light,
+      // an AO pass) would draw against the next frame and sit one edge off. The
+      // mirror below keeps the pair on the same frame.
+      if (upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+         return previousDepthSrv_.Get();
+      }
       return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
    }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
@@ -110,6 +117,11 @@ private:
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;
    Pointer<ID3D11ShaderResourceView> sharedDepthSrv_;
+   // The previous frame's client depth, kept while the output is scaled. The
+   // upscaler holds the colour back a frame; this holds the depth with it.
+   Pointer<ID3D11Texture2D> previousDepth_;
+   Pointer<ID3D11ShaderResourceView> previousDepthSrv_;
+   bool previousDepthValid_ = false;
    // Present only when the producer published a keyed-mutex surface.  Held for
    // the length of one draw with a bounded wait: if the producer is gone the
    // frame falls back to the uploaded depth instead of blocking.

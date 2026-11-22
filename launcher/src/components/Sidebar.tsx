@@ -1,8 +1,8 @@
-import { RiBrushFill, RiBrushLine, RiHome5Fill, RiHome5Line, RiMovie2Fill, RiMovie2Line, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
+import { RiBrushFill, RiBrushLine, RiFlashlightFill, RiFlashlightLine, RiHome5Fill, RiHome5Line, RiMovie2Fill, RiMovie2Line, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
 
 import { Logo } from "./Logo";
 
-export type Page = "home" | "shaders" | "captures" | "diagnostics" | "settings";
+export type Page = "home" | "shaders" | "dlss" | "captures" | "diagnostics" | "settings";
 
 interface SidebarProps {
    page: Page;
@@ -39,6 +39,12 @@ const GROUPS: readonly { title: string; items: readonly Item[] }[] = [
             label: "Effects",
             icon: <RiBrushLine size={18} aria-hidden="true" />,
             active: <RiBrushFill size={18} aria-hidden="true" />,
+         },
+         {
+            page: "dlss",
+            label: "DLSS 5",
+            icon: <RiFlashlightLine size={18} aria-hidden="true" />,
+            active: <RiFlashlightFill size={18} aria-hidden="true" />,
          },
          {
             page: "captures",

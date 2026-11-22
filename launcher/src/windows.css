@@ -398,3 +398,88 @@
 .stage .button--ghost {
    height: 40px;
 }
+
+/* DLSS 5 page */
+.banner--good {
+   border-color: rgba(82, 214, 160, 0.35);
+   background: rgba(82, 214, 160, 0.08);
+   color: #bdf3d8;
+}
+.dlss-warning {
+   display: flex;
+   gap: 10px;
+   align-items: flex-start;
+}
+.dlss-grid {
+   display: grid;
+   grid-template-columns: minmax(130px, 190px) 1fr;
+   gap: 8px 18px;
+   align-items: center;
+   margin-top: 10px;
+}
+.dlss-grid > span {
+   color: var(--muted);
+   font-size: 13px;
+}
+.dlss-grid > strong {
+   font-weight: 500;
+}
+.dlss-file {
+   display: flex;
+   grid-column: 1 / -1;
+   gap: 8px;
+   align-items: center;
+   font-size: 13px;
+}
+.dlss-file em {
+   color: var(--muted);
+   font-style: normal;
+}
+.dlss-actions {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 10px;
+   align-items: center;
+   margin: 12px 0 14px;
+}
+.dlss-state {
+   display: inline-flex;
+   gap: 6px;
+   align-items: center;
+   color: var(--ok);
+   font-size: 13px;
+}
+.dlss-notice {
+   color: var(--ok);
+   margin-top: 10px;
+}
+.dlss-links {
+   display: flex;
+   flex-wrap: wrap;
+   gap: 14px;
+   align-items: center;
+   margin-top: 18px;
+   font-size: 12px;
+}
+.dlss-links span {
+   display: inline-flex;
+   gap: 5px;
+   align-items: center;
+}
+.link {
+   border: 0;
+   padding: 0;
+   background: none;
+   color: var(--accent);
+   font: inherit;
+   text-decoration: underline;
+   cursor: pointer;
+}
+kbd {
+   font-family: "Geist Mono Variable", ui-monospace, monospace;
+   font-size: 11px;
+   padding: 1px 5px;
+   border-radius: 4px;
+   border: 1px solid var(--line);
+   background: var(--raise);
+}

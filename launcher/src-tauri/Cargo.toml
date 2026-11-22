@@ -31,6 +31,8 @@ sysinfo = { version = "0.33", default-features = false, features = ["system"] }
 ureq = { version = "2", features = ["tls"] }
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 percent-encoding = "2"
+# DLSS 5 pieces are downloaded and checked against their published digest.
+sha2 = "0.10"
 # The payload the launcher carries is ciphertext: AES-256-GCM, key baked in at build
 # time. Obscurity with authentication - a modified payload fails the tag rather than
 # unpacking into something else.
@@ -38,6 +40,8 @@ aes-gcm = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# The DLSS 5 page names the adapter, from the display class registry key.
+winreg = "0.52"
 
 [profile.release]
 codegen-units = 1

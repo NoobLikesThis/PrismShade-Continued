@@ -98,6 +98,7 @@ constexpr wchar_t kImportTitle[] = L"Import custom presets";
 enum class Page {
    home,
    performance,
+   dlss5,
    settings,
    about,
 };
@@ -3445,6 +3446,107 @@ void draw_about()
    }
 }
 
+// The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
+// here can assume the add-on and the effect are on disk. It still has to say when
+// the card is not the one the model was built for, and when a runtime is missing.
+void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   const SystemSnapshot &system = system_stats();
+
+   const auto lower = [](std::string text) {
+      for (char &character : text) {
+         if (character >= 'A' && character <= 'Z') {
+            character = static_cast<char>(character - 'A' + 'a');
+         }
+      }
+      return text;
+   };
+
+   const std::string gpu = system.gpu_name;
+   const std::string name = lower(gpu);
+   const bool nvidia = name.find("nvidia") != std::string::npos || name.find("geforce") != std::string::npos
+      || name.find("rtx") != std::string::npos || name.find("quadro") != std::string::npos;
+   const bool series50 = gpu.find("RTX 50") != std::string::npos;
+
+   shell_section("The card");
+   ImGui::PushTextWrapPos();
+
+   if (gpu.empty()) {
+      ImGui::TextUnformatted("The adapter name was not reported.");
+   } else {
+      ImGui::TextUnformatted(gpu.c_str());
+   }
+
+   // A 50-series card gets no warning at all; 40 and below, and every non-NVIDIA
+   // card, gets the sentence that stops them chasing a broken picture.
+   if (!series50) {
+      ImGui::Spacing();
+      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.74f, 0.36f, 1.0f));
+      if (!nvidia) {
+         ImGui::TextWrapped("DLSS 5 needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
+            gpu.empty() ? "This adapter" : gpu.c_str());
+      } else {
+         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one: the plain DLAA "
+                            "pass may run, but the neural pass can fail to create.",
+            gpu.c_str());
+      }
+      ImGui::PopStyleColor();
+   } else {
+      ImGui::Spacing();
+      ImGui::TextDisabled("RTX 50 series: the card this model was built for.");
+   }
+
+   ImGui::PopTextWrapPos();
+
+   shell_section("Feed");
+   {
+      const TechniqueView *feed = nullptr;
+      for (const TechniqueView &technique : frame.techniques) {
+         if (lower(technique.effect_name) == "dlss5_feed.fx" || technique.name == "DLSS5_Feed") {
+            feed = &technique;
+            break;
+         }
+      }
+
+      if (feed == nullptr) {
+         ImGui::PushTextWrapPos();
+         ImGui::TextDisabled("The effect is not loaded in this session yet. Restart the overlay after installing.");
+         ImGui::PopTextWrapPos();
+      } else {
+         ImGui::TextUnformatted(feed->enabled ? "The feed is on." : "The feed is off.");
+         if (material_button(feed->enabled ? "Turn the DLSS 5 feed off" : "Turn the DLSS 5 feed on")) {
+            runtime->set_technique_state(feed->handle, !feed->enabled);
+            mark_preset_dirty();
+         }
+      }
+
+      ImGui::Spacing();
+      ImGui::TextDisabled("Motion vectors are the effect's own estimator (DLSS5_MV_PROVIDER=5).");
+      ImGui::TextDisabled("The feeder's panel, with neural rendering, preset and intensity: Alt+C.");
+   }
+
+   shell_section("What is on disk");
+   {
+      std::error_code error;
+      const auto present = [&](const char *file) {
+         return fs::exists(menu.addon_directory / file, error);
+      };
+
+      ImGui::Text("Feeder add-on: %s", present("dlss5-feed.addon64") ? "installed" : "missing");
+      ImGui::Text("Neural runtime: %s", present("winmm.dll") ? "installed" : "not installed");
+      ImGui::Text("nvngx_dlss.dll: %s", present("nvngx_dlss.dll") ? "present" : "missing");
+      ImGui::Text("nvngx_dlssnr.dll: %s", present("nvngx_dlssnr.dll") ? "present" : "missing");
+
+      if (!present("winmm.dll") || !present("nvngx_dlss.dll") || !present("nvngx_dlssnr.dll")) {
+         ImGui::PushTextWrapPos();
+         ImGui::TextDisabled("The launcher's DLSS 5 page downloads the neural runtime and takes the two NVIDIA "
+                             "DLLs you already have. Without them the feed runs plain DLAA.");
+         ImGui::PopTextWrapPos();
+      }
+   }
+}
+
 EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
 {
    EngineSummary summary;
@@ -3478,22 +3580,60 @@ void show_simple_view(effect_runtime *runtime)
    }
 }
 
-constexpr const char *kPageLabels[] = {"Effects", "Statistics", "Settings", "About"};
-constexpr const char *kPageTitles[] = {"Effects", "Statistics", "Settings", "About"};
-// One line under each title, the way the macOS overlay introduces a page. It is
-// what makes the window read as a designed surface rather than a settings form.
-constexpr const char *kPageDescriptions[] = {
-   "Your effect chain: switch effects on, reorder them and edit their settings.",
-   "What the game, the overlay and the display are doing.",
-   "Where the overlay sits, how it opens and what it does at start-up.",
-   "Version, credits and the folders this build reads.",
+// One page as the rail and the pivot draw it. The description is the line under
+// the title, the way the macOS overlay introduces a page.
+struct PageEntry {
+   Page page;
+   const char *label;
+   const char *title;
+   const char *description;
 };
-constexpr Page kPages[] = {Page::home, Page::performance, Page::settings, Page::about};
+
+constexpr PageEntry kBasePages[] = {
+   {Page::home, "Effects", "Effects",
+    "Your effect chain: switch effects on, reorder them and edit their settings."},
+   {Page::performance, "Statistics", "Statistics",
+    "What the game, the overlay and the display are doing."},
+   {Page::settings, "Settings", "Settings",
+    "Where the overlay sits, how it opens and what it does at start-up."},
+   {Page::about, "About", "About", "Version, credits and the folders this build reads."},
+};
+
+constexpr PageEntry kDlss5Page = {
+   Page::dlss5, "DLSS 5", "DLSS 5",
+   "Neural rendering for the frame the overlay already presents.",
+};
+
+// The DLSS 5 page exists only while the feeder is in this kit. A page that cannot
+// do anything is worse than no page, and a session without the feeder must not
+// show one.
+bool dlss5_installed()
+{
+   std::error_code error;
+   const fs::path folder = state().addon_directory;
+   const bool feeder = fs::exists(folder / "dlss5-feed.addon64", error);
+   const bool effect = fs::exists(folder / "reshade-shaders" / "Shaders" / "DLSS5_Feed.fx", error);
+
+   return feeder && effect;
+}
+
+std::vector<PageEntry> page_entries()
+{
+   std::vector<PageEntry> pages(kBasePages, kBasePages + IM_ARRAYSIZE(kBasePages));
+
+   if (dlss5_installed()) {
+      pages.push_back(kDlss5Page);
+   }
+
+   return pages;
+}
 
 int page_index(Page page)
 {
-   for (int index = 0; index < IM_ARRAYSIZE(kPages); index++) {
-      if (kPages[index] == page) {
+   const std::vector<PageEntry> pages = page_entries();
+
+   for (int index = 0; index < static_cast<int>(pages.size()); index++) {
+      if (pages[index].page == page) {
          return index;
       }
    }
@@ -3605,16 +3745,27 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    tell_host_menu_is_open();
    MenuState &menu = state();
 
+   // A page can disappear mid-session: the feeder removed from the kit, or a new
+   // kit unpacked under a session that was already up.
+   if (menu.page == Page::dlss5 && !dlss5_installed()) {
+      menu.page = Page::home;
+   }
+
+   const std::vector<PageEntry> pages = page_entries();
+   const PageEntry &entry = pages[page_index(menu.page)];
+
    const ImVec2 titleOrigin = ImGui::GetCursorScreenPos();
    const float titleRight = titleOrigin.x + ImGui::GetContentRegionAvail().x;
-   shell_page_title(kPageTitles[page_index(menu.page)]);
+   shell_page_title(entry.title);
    draw_depth_pill(titleOrigin, titleRight);
-   draw_page_description(kPageDescriptions[page_index(menu.page)]);
+   draw_page_description(entry.description);
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
    } else if (menu.page == Page::performance) {
       draw_performance();
+   } else if (menu.page == Page::dlss5) {
+      draw_dlss5(runtime, frame);
    } else if (menu.page == Page::settings) {
       draw_settings(runtime);
    } else {
@@ -3647,9 +3798,9 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
       ImGui::Dummy(ImVec2(0.0f, font * 0.5f));
    }
 
-   for (int index = 0; index < IM_ARRAYSIZE(kPages); index++) {
-      if (shell_nav_item(kPageLabels[index], menu.page == kPages[index])) {
-         menu.page = kPages[index];
+   for (const PageEntry &entry : page_entries()) {
+      if (shell_nav_item(entry.label, menu.page == entry.page)) {
+         menu.page = entry.page;
       }
    }
 
@@ -3678,10 +3829,17 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
    MenuState &menu = state();
    float font = ImGui::GetFontSize();
    float padding = font * 1.0f;
-   int pressed = shell_pivot(kPageLabels, IM_ARRAYSIZE(kPages), page_index(menu.page));
+   const std::vector<PageEntry> pages = page_entries();
+   std::vector<const char *> labels;
+   labels.reserve(pages.size());
+   for (const PageEntry &entry : pages) {
+      labels.push_back(entry.label);
+   }
+
+   int pressed = shell_pivot(labels.data(), static_cast<int>(labels.size()), page_index(menu.page));
 
    if (pressed >= 0) {
-      menu.page = kPages[pressed];
+      menu.page = pages[pressed].page;
    }
 
    bool page_scrolls_itself = menu.page == Page::home;

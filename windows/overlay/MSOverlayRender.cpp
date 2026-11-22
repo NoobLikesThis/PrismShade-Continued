@@ -179,6 +179,9 @@ bool OverlayRender::resize(UINT width, UINT height)
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
+   previousDepth_.Reset();
+   previousDepthSrv_.Reset();
+   previousDepthValid_ = false;
    controlDepthReadback_.Reset();
    if (!succeeded(swap_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return false;
    Pointer<ID3D11Texture2D> backbuffer;
@@ -206,6 +209,10 @@ bool OverlayRender::resize(UINT width, UINT height)
    depthSrv.Texture2D.MipLevels = 1;
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
+   // The frame-back depth lives beside the attachment, same shape so a copy is a
+   // copy: the client's surface is D32 or typeless.
+   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
+      || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
    width_ = width;
    height_ = height;
    return true;
@@ -473,6 +480,7 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       sharedDepthOwnership_.Reset();
       sharedDepthSrv_.Reset();
       sharedDepth_.Reset();
+      previousDepthValid_ = false;
       sharedDepthHandle_ = 0;
       Pointer<ID3D11Texture2D> opened;
       if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf())))) return false;
@@ -589,6 +597,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
       sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
    }
+   // Output scaling resamples the previous capture, so the depth that belongs to
+   // the colour on screen is the previous frame's, not this one's.
+   const bool delayDepth = upscale_ && previousDepth_ != nullptr;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
@@ -605,7 +616,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
       if (same) {
-         context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+         if (delayDepth) {
+            context_->CopyResource(outputDepth_.Get(),
+               previousDepthValid_ ? previousDepth_.Get() : sharedDepth_.Get());
+            context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
+            previousDepthValid_ = true;
+            depthInput = previousDepthSrv_.Get();
+         } else {
+            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+         }
          depthCopied = true;
       }
    }

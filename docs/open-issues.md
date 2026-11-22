@@ -162,3 +162,25 @@ it, and nothing in it belongs to the person.
   afterwards. A silent uninstall (`/S`) keeps the folder and writes no copy.
 - The installer and uninstaller delete `...\PrismShade\kit` and `...\PrismShade\Logs`
   only. `user-effects` and the Documents copy are never removed by a wipe.
+
+## Depth follows the frame when the output is scaled
+
+The capture path presents colour one frame after the client published the depth
+that belongs to it, and output scaling makes that visible: a depth-reading effect
+(a rim light, an AO pass) draws against the next frame and sits one edge off.
+
+`MSOverlayRender` keeps the previous client depth beside the attachment. While the
+output is scaled, the frame's depth and the view handed to effects and the add-on
+are the previous frame's, so colour and depth are the same frame again. The first
+frame after scaling starts has nothing to lag into, and uses the current depth.
+The uploaded (non-shared) depth path keeps its behaviour.
+
+## DLSS 5
+
+The launcher has a DLSS 5 page that downloads the feeder (pinned SHA-256), the
+neural runtime (release digest), and takes the two NVIDIA DLLs the person already
+has. Install writes a journal of every file it touches; Remove restores it. The
+in-game menu grows a DLSS 5 page only while `dlss5-feed.addon64` and
+`DLSS5_Feed.fx` are in the kit, and carries the RTX 50 warning for every other
+card. Nothing is bundled: the feeder and OptiScaler are other people's work, and
+the NVIDIA runtimes are not redistributable.

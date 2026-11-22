@@ -246,6 +246,72 @@ export function shaderState(): Promise<string[]> {
    return invoke<string[]>("shader_state");
 }
 
+export interface DlssFile {
+   name: string;
+   present: boolean;
+   detail: string;
+}
+
+export interface DlssStatus {
+   dir: string;
+   gpuName: string;
+   gpuVendor: string;
+   series50: boolean;
+   warning: string | null;
+   feederDownloaded: boolean;
+   feederVersion: string;
+   neuralDownloaded: boolean;
+   runtimes: DlssFile[];
+   installed: boolean;
+   enabled: boolean;
+   missing: string[];
+}
+
+export function dlss5Status(kitDir: string | null): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_status", { kitDir });
+}
+
+export function dlss5Download(kitDir: string | null): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_download", { kitDir });
+}
+
+export function dlss5DownloadNeural(kitDir: string | null): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_download_neural", { kitDir });
+}
+
+export function dlss5AddFiles(paths: string[], kitDir: string | null): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_add_files", { paths, kitDir });
+}
+
+export function dlss5Install(kitDir: string): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_install", { kitDir });
+}
+
+export function dlss5Remove(kitDir: string): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_remove", { kitDir });
+}
+
+export function dlss5SetEnabled(kitDir: string, enabled: boolean): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_set_enabled", { kitDir, enabled });
+}
+
+export function dlss5OpenFolder(): Promise<void> {
+   return invoke("dlss5_open_folder");
+}
+
+// The two NVIDIA runtimes are not redistributable; the person points at the copies
+// they already have and PrismShade keeps them beside its own download.
+export async function chooseRuntimeFiles(): Promise<string[]> {
+   const picked = await open({
+      title: "Choose nvngx_dlss.dll and nvngx_dlssnr.dll",
+      multiple: true,
+      filters: [{ name: "DLSS runtime", extensions: ["dll"] }],
+   });
+
+   if (typeof picked === "string") return [picked];
+   return Array.isArray(picked) ? picked : [];
+}
+
 export async function chooseKitFolder(): Promise<string | null> {
    const picked = await open({ title: "Choose the PrismShade kit folder", directory: true, multiple: false });
 

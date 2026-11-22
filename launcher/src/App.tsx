@@ -22,6 +22,7 @@ import { Backdrop } from "./components/Shader";
 import { Sidebar, type Page } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { Diagnostics } from "./pages/Diagnostics";
+import { Dlss } from "./pages/Dlss";
 import { Captures } from "./pages/Captures";
 import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
@@ -173,6 +174,8 @@ export default function App() {
                                  />
                               ) : page === "shaders" ? (
                                  <Shaders kitDir={kit.dir} />
+                              ) : page === "dlss" ? (
+                                 <Dlss kitDir={kit.dir} />
                               ) : page === "captures" ? (
                                  <Captures />
                               ) : page === "diagnostics" ? (
