@@ -515,7 +515,13 @@ static void poll_input_shortcut(HWND window)
    // The chord has to work while the menu is closed - that is what it opens -
    // so the poll is live for as long as the overlay runs, not only while its
    // window is visible.
-   if (inputShortcut.poll(held, true)) switch_input(window, !editing);
+   //
+   // While the menu is on screen the add-on owns the switch, and the chord is the
+   // same key as ReShade's own overlay toggle: acting on it there flipped input off
+   // and back several times a second, which is the menu that is more closed than
+   // open. The chord waits until the menu has been gone for a second.
+   const bool menuOwnsInput = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1200;
+   if (!menuOwnsInput && inputShortcut.poll(held, true)) switch_input(window, !editing);
 }
 
 // Registers the chord while the overlay is shown and releases it while it is
@@ -552,7 +558,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
-      if (inputShortcut.message(true)) switch_input(window, !editing);
+      const bool menuOwnsInput = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1200;
+      if (!menuOwnsInput && inputShortcut.message(true)) switch_input(window, !editing);
       return 0;
    }
    if (overlayMessage != 0 && message == overlayMessage) {
