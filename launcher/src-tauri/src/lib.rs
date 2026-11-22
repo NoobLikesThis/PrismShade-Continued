@@ -187,13 +187,13 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    let output_height = settings.output_scale.height();
 
    if running.injector {
-      open_overlay_soon(dir, output_height);
+      open_overlay_soon(dir, output_height, settings.frame_generation);
       return Ok(());
    }
 
    let started = control::start_watcher(&dir, settings.hook_capture);
    if started.is_ok() {
-      open_overlay_soon(dir, output_height);
+      open_overlay_soon(dir, output_height, settings.frame_generation);
    }
    started
 }
@@ -203,14 +203,14 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 // nothing.  The controller's control channel has to be up first, so the window
 // opens from a short-lived thread; an overlay that is already running is left
 // alone rather than doubled.
-fn open_overlay_soon(dir: PathBuf, output_height: u32) {
+fn open_overlay_soon(dir: PathBuf, output_height: u32, frame_generation: bool) {
    std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(2500));
       let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
       if processes::snapshot(name).overlay {
          return;
       }
-      if let Err(error) = control::open_overlay(&dir, output_height) {
+      if let Err(error) = control::open_overlay(&dir, output_height, frame_generation) {
          std::eprintln!("{error}");
       }
    });
@@ -257,7 +257,7 @@ async fn update_offsets(app: AppHandle) -> Result<offsets::OffsetsStatus, String
 #[tauri::command]
 fn open_overlay(app: AppHandle) -> Result<(), String> {
    let settings = load_settings(&app)?;
-   control::open_overlay(&kit_dir(&app)?, settings.output_scale.height())
+   control::open_overlay(&kit_dir(&app)?, settings.output_scale.height(), settings.frame_generation)
 }
 
 #[tauri::command]

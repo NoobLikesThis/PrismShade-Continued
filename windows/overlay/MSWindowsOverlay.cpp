@@ -575,6 +575,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::fprintf(log, "START mode=%s target=%lu\n", captureCheck ? "capture-check" : preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
    outputHeight = requested_output_height();
+   const bool frameGeneration = [] {
+      wchar_t value[8]{};
+      return GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", value,
+         static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
+   }();
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
    windowClass.hInstance = instance;
@@ -782,6 +787,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "1" : "default");
+            // One line to say which presentation shape this session uses: the
+            // output height when upscaling, and whether an interpolated frame goes
+            // out before each real one.
+            if (outputHeight != 0 || frameGeneration) {
+               std::fprintf(log, "OUTPUT upscale=%u framegen=%u\n", outputHeight, frameGeneration ? 1U : 0U);
+            }
+            renderer->set_frame_generation(frameGeneration);
             std::fflush(log);
          }
          if (preview) ShowWindow(window, SW_SHOW);

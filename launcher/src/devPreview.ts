@@ -45,6 +45,7 @@ const DEFAULTS: Settings = {
    animations: "full",
    quality: "high",
    outputScale: "off",
+   frameGeneration: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    settingsRevision: 0,

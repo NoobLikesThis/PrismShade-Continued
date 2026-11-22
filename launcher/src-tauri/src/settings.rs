@@ -60,6 +60,8 @@ pub struct Settings {
    pub animations: Animations,
    pub quality: Quality,
    pub output_scale: OutputScale,
+   // Present an interpolated frame before each real one. Capped at 2x.
+   pub frame_generation: bool,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
    pub hook_capture: bool,
@@ -75,6 +77,7 @@ impl Default for Settings {
          animations: Animations::Full,
          quality: Quality::High,
          output_scale: OutputScale::Off,
+         frame_generation: false,
          kit_dir: None,
          start_watcher_with_app: true,
          hook_capture: false,

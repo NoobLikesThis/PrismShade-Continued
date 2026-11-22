@@ -13,6 +13,7 @@ export interface Settings {
    animations: Animations;
    quality: Quality;
    outputScale: OutputScale;
+   frameGeneration: boolean;
    kitDir: string | null;
    startWatcherWithApp: boolean;
    hookCapture: boolean;

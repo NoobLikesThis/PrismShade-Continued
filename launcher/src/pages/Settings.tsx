@@ -176,6 +176,13 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(outputScale) => update({ outputScale })}
                />
             </Row>
+            <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">
+               <Toggle
+                  label="Frame generation"
+                  checked={settings.frameGeneration}
+                  onChange={(frameGeneration) => update({ frameGeneration })}
+               />
+            </Row>
             <Row title="Depth capture" text="Always on in this build: the capture DLL loads into Roblox so effects that read scene depth work.">
                <span className="pill">On</span>
             </Row>

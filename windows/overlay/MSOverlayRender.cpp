@@ -88,12 +88,13 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    const char *source = R"(
 Texture2D<float4> scene : register(t0);
 Texture2D<float> rawDepth : register(t1);
+Texture2D<float4> previous : register(t2);
 SamplerState linearSampler : register(s0);
 cbuffer Screen : register(b0) {
    float2 screenSize;
    float2 sharpen;
    float2 inverseTexel;
-   float2 unused;
+   float2 blend;
 };
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint index : SV_VertexID) {
@@ -120,6 +121,13 @@ P ps(V input) {
    }
    output.color = float4(base, 1);
    output.depth = rawDepth.Sample(linearSampler, uv);
+   // Interpolated present: the previous captured frame blended under this one.
+   // A cross-fade, not motion compensation - it smooths panning and shows a
+   // double image on anything fast, which is the quality gate this has to pass.
+   if (blend.x > 0.001) {
+      float3 earlier = previous.Sample(linearSampler, uv).rgb;
+      output.color.rgb = lerp(base, earlier, blend.x);
+   }
    return output;
 })";
    Pointer<ID3DBlob> vertexCode;
@@ -261,9 +269,21 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
       sharedHandle_ = 0;
       copiedIndex_ = 0;
       controlReadback_.Reset();
+      previousColorView_.Reset();
+      previousColor_.Reset();
    }
-   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
-   context_->PSSetShaderResources(0, 2, empty);
+   // Keep the frame that is about to be overwritten: it is the other half of the
+   // interpolated present.
+   if (color_ && !previousColor_) {
+      D3D11_TEXTURE2D_DESC keep{};
+      color_->GetDesc(&keep);
+      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))) {
+         device_->CreateShaderResourceView(previousColor_.Get(), nullptr, previousColorView_.GetAddressOf());
+      }
+   }
+   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
+   context_->PSSetShaderResources(0, 3, empty);
+   if (previousColor_) context_->CopyResource(previousColor_.Get(), color_.Get());
    const D3D11_BOX region{left, top, 0, left + width, top + height, 1};
    context_->CopySubresourceRegion(color_.Get(), 0, 0, 0, 0, frame, 0, &region);
    set_source_size(width, height);
@@ -524,22 +544,39 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
    context_->PSSetShader(pixel_.Get(), nullptr, 0);
-   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), haveShared ? depthInput : (depthReady ? depthInput : nullptr)};
-   context_->PSSetShaderResources(0, 2, resources);
+   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), haveShared ? depthInput : (depthReady ? depthInput : nullptr),
+      previousColorView_.Get()};
+   context_->PSSetShaderResources(0, 3, resources);
    ID3D11SamplerState *sampler = sampler_.Get();
    context_->PSSetSamplers(0, 1, &sampler);
    ID3D11Buffer *screenBuffer = screenBuffer_.Get();
    context_->PSSetConstantBuffers(0, 1, &screenBuffer);
-   D3D11_MAPPED_SUBRESOURCE mapped{};
-   if (SUCCEEDED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+
+   auto set_blend = [&](float blend) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
       const float sizes[8] = {static_cast<float>(width_), static_cast<float>(height_),
          upscale_ ? 1.0f : 0.0f, 0.0f,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
-         0.0f, 0.0f};
+         blend, 0.0f};
       std::memcpy(mapped.pData, sizes, sizeof(sizes));
-      context_->Unmap(screenBuffer_.Get(), 0);
+      context_->Unmap(screenBuffer, 0);
+   };
+
+   const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+
+   // Frame generation: the interpolated frame goes out first, then the real one.
+   // Two presents per captured frame, which is the whole 2x - the display does
+   // the rest.
+   if (frameGeneration_ && previousColorView_) {
+      set_blend(0.5f);
+      context_->RSSetViewports(1, &full);
+      context_->Draw(3, 0);
+      swap_->Present(0, 0);
    }
+
+   set_blend(0.0f);
    // ReShade's Generic Depth add-on builds its candidate list from the draws
    // that touch a depth-stencil, and copies a candidate before clear operations
    // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible
@@ -553,7 +590,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // write depth at thirty-two times the pixel count, which is what made the
    // frame expensive the moment a depth attachment was present.
    if (depthCopied) {
-      const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
    } else {

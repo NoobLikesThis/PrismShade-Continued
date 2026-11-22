@@ -36,7 +36,7 @@ pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
       .map_err(|error| format!("could not start injector.exe: {error}"))
 }
 
-pub fn open_overlay(kit_dir: &Path, output_height: u32) -> Result<(), String> {
+pub fn open_overlay(kit_dir: &Path, output_height: u32, frame_generation: bool) -> Result<(), String> {
    let name = kit::overlay_name(kit_dir).ok_or("the kit has no overlay executable")?;
 
    let mut command = Command::new(kit_dir.join(name));
@@ -48,6 +48,7 @@ pub fn open_overlay(kit_dir: &Path, output_height: u32) -> Result<(), String> {
    } else {
       command.env_remove("PRISMSHADE_OUTPUT");
    }
+   command.env("PRISMSHADE_FRAMEGEN", if frame_generation { "1" } else { "0" });
 
    command
       .spawn()

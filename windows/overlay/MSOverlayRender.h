@@ -29,6 +29,11 @@ public:
       sourceHeight_ = height;
       upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
    }
+   // Frame generation: present an interpolated frame before each real one, so the
+   // display sees two per captured frame. Capped at 2x by design - past that the
+   // ghosting costs more than the smoothness buys.
+   void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
+   bool frame_generation() const { return frameGeneration_; }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
@@ -104,6 +109,10 @@ private:
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
    Pointer<ID3D11ShaderResourceView> colorView_;
+   // The previous captured frame, for the interpolated present.
+   Pointer<ID3D11Texture2D> previousColor_;
+   Pointer<ID3D11ShaderResourceView> previousColorView_;
+   bool frameGeneration_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;
    Pointer<ID3D11Texture2D> controlReadback_;
