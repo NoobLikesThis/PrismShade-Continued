@@ -794,6 +794,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::vector<float> pixels;
    bool depthReady = false;
    std::uint64_t sharedDepthLogged = 0;
+   std::uint32_t loggedColorReason = MAXDWORD;
    bool colorControl = false;
    bool depthControl = false;
    bool depthRenderControl = false;
@@ -1103,6 +1104,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
       }
       if (feedWanted && feed.depth(depth, pixels)) {
+         // The client's colour lane reports why it refused, once per change.
+         // The mapped image has no log, so this is the only place the branch
+         // that stops it becomes visible.
+         if (log && depth.colorHandle == 0 && depth.colorReserved != 0
+            && depth.colorReserved != loggedColorReason) {
+            loggedColorReason = depth.colorReserved;
+            const unsigned reason = depth.colorReserved & 0xFFU;
+            const unsigned dxgi = (depth.colorReserved >> 8) & 0xFFFFU;
+            const unsigned samples = (depth.colorReserved >> 24) & 0xFU;
+            const char *why = "unknown";
+            switch (reason) {
+               case ColorReasonPublished: why = "published"; break;
+               case ColorReasonFormat: why = "format"; break;
+               case ColorReasonMultisample: why = "multisample"; break;
+               case ColorReasonCreate: why = "create-texture"; break;
+               case ColorReasonSharedHandle: why = "shared-handle"; break;
+               case ColorReasonAcquire: why = "acquire"; break;
+               case ColorReasonRelease: why = "release"; break;
+               default: break;
+            }
+            std::fprintf(log, "COLOUR none reason=%s dxgi-format=%u samples=%u\n",
+               why, dxgi, samples);
+            std::fflush(log);
+         }
          if (check && depth.reason == DepthReason::Candidate && depth.width == 640 && depth.height == 360) {
             depthControl = std::fabs(pixels[180U * 640U + 160U] - 0.2F) < 0.005F
                && std::fabs(pixels[180U * 640U + 480U] - 0.8F) < 0.005F;

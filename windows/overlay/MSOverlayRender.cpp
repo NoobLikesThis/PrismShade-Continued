@@ -13,6 +13,8 @@ static DXGI_FORMAT color_format(TextureFormat format)
    switch (format) {
       case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
       case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case TextureFormat::Rgb10a2: return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case TextureFormat::Rgba16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
       default: return DXGI_FORMAT_UNKNOWN;
    }
 }

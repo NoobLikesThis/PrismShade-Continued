@@ -558,6 +558,18 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
          header.colorFormat = bridge_field32(colour.format, key, BridgeLaneColorFormat);
       }
    }
+   // The reason the lane refused, for the log the overlay writes.  Zero when it
+   // published, so a live colour record never carries a refusal code.
+   BridgeColorStatus colorStatus{};
+   if (header.colorHandle == 0
+      && ReadProcessMemory(state.process,
+         reinterpret_cast<LPCVOID>(state.bridge + BridgeColorStatusOffset),
+         &colorStatus, sizeof(colorStatus), nullptr)
+      && colorStatus.sequence != 0 && (colorStatus.sequence & 1U) == 0) {
+      header.colorReserved = colorStatus.reason
+         | (colorStatus.dxgiFormat << 8)
+         | (colorStatus.samples > 15 ? 15U : colorStatus.samples) << 24;
+   }
    return true;
 }
 

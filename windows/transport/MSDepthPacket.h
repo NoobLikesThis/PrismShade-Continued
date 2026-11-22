@@ -34,7 +34,7 @@ struct DepthHeader {
    std::uint32_t colorWidth = 0;
    std::uint32_t colorHeight = 0;
    std::uint32_t colorFormat = 0;   // TextureFormat, not DXGI_FORMAT
-   std::uint32_t colorReserved = 0;
+   std::uint32_t colorReserved = 0;   // reason | dxgi format << 8 | samples << 24, when colorHandle is zero
 };
 
 constexpr std::size_t DepthHeaderSize = 96;
@@ -112,6 +112,31 @@ struct BridgeSharedColor {
 };
 constexpr std::size_t BridgeSharedOffset = 0x380;
 constexpr std::size_t BridgeSharedColorOffset = 0x1DC0;
+
+// Why the colour lane published or refused this frame.  The client's Present
+// thread cannot log (the mapped image runs without CRT), so the branch that
+// returns early leaves its number here instead.  0 means published; see
+// ColorStatusReason for the rest.
+struct BridgeColorStatus {
+   volatile std::uint64_t sequence;
+   std::uint32_t reason;
+   std::uint32_t dxgiFormat;
+   std::uint32_t samples;
+   std::uint32_t width;
+   std::uint32_t height;
+   std::uint32_t reserved;
+};
+constexpr std::size_t BridgeColorStatusOffset = 0x1E00;
+
+// One number per branch that can stop the colour lane, so the overlay log names
+// the refusal instead of showing an empty record.
+constexpr std::uint32_t ColorReasonPublished = 0;
+constexpr std::uint32_t ColorReasonFormat = 1;
+constexpr std::uint32_t ColorReasonMultisample = 2;
+constexpr std::uint32_t ColorReasonCreate = 3;
+constexpr std::uint32_t ColorReasonSharedHandle = 4;
+constexpr std::uint32_t ColorReasonAcquire = 5;
+constexpr std::uint32_t ColorReasonRelease = 6;
 
 // Trampoline handoff.  The runtime resolves the entry, reads its prologue and
 // publishes what it decoded; the host copies the bytes, rebases the RIP-relative

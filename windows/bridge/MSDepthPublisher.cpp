@@ -35,6 +35,25 @@ void publisher_set_bridge(unsigned long long base, unsigned long long size)
    bridgeSize = usable ? size : 0;
 }
 
+void publisher_color_status(std::uint32_t reason, std::uint32_t dxgiFormat,
+   std::uint32_t samples, std::uint32_t width, std::uint32_t height)
+{
+   // No key: this record names why the lane refused and carries no handle.
+   if (bridgeBase == 0 || bridgeSize < BridgeColorStatusOffset + sizeof(BridgeColorStatus)) return;
+   auto *record = reinterpret_cast<volatile BridgeColorStatus *>(
+      static_cast<std::uintptr_t>(bridgeBase) + BridgeColorStatusOffset);
+   record->sequence = record->sequence + 1;
+   MemoryBarrier();
+   record->reason = reason;
+   record->dxgiFormat = dxgiFormat;
+   record->samples = samples;
+   record->width = width;
+   record->height = height;
+   record->reserved = 0;
+   MemoryBarrier();
+   record->sequence = record->sequence + 1;
+}
+
 void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    std::uint32_t height, std::uint32_t format, std::uint64_t frame)
 {

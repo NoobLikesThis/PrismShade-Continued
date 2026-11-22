@@ -1,4 +1,4 @@
-#include "MSColorPublisher.h"
+﻿#include "MSColorPublisher.h"
 #include "MSDepthPublisher.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSWindowsPipe.h"
@@ -120,8 +120,35 @@ static TextureFormat texture_format(DXGI_FORMAT format)
    switch (format) {
       case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return TextureFormat::Rgba8;
       case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return TextureFormat::Bgra8;
+      // Roblox presents 10-bit on high quality and HDR, and 16-bit float when
+      // the client is in an extended range.  Both copy into a shared texture of
+      // the same format; the overlay converts when it samples.
+      case DXGI_FORMAT_R10G10B10A2_UNORM: return TextureFormat::Rgb10a2;
+      case DXGI_FORMAT_R16G16B16A16_FLOAT: return TextureFormat::Rgba16Float;
       default: return TextureFormat::Unknown;
    }
+}
+
+static DXGI_FORMAT export_format(TextureFormat format)
+{
+   switch (format) {
+      case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case TextureFormat::Rgb10a2: return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case TextureFormat::Rgba16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      default: return DXGI_FORMAT_UNKNOWN;
+   }
+}
+
+// Refusals and successes both land in the bridge page; the client's Present
+// thread has no log to write to.
+static void report(std::uint32_t reason, const D3D11_TEXTURE2D_DESC *desc)
+{
+   publisher_color_status(reason,
+      desc != nullptr ? static_cast<std::uint32_t>(desc->Format) : 0,
+      desc != nullptr ? desc->SampleDesc.Count : 0,
+      desc != nullptr ? desc->Width : 0,
+      desc != nullptr ? desc->Height : 0);
 }
 
 void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
@@ -135,10 +162,10 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
    D3D11_TEXTURE2D_DESC sourceDesc{};
    source->GetDesc(&sourceDesc);
    const auto format = texture_format(sourceDesc.Format);
-   if (format == TextureFormat::Unknown || sourceDesc.SampleDesc.Count != 1) return;
+   if (format == TextureFormat::Unknown) { report(ColorReasonFormat, &sourceDesc); return; }
+   if (sourceDesc.SampleDesc.Count != 1) { report(ColorReasonMultisample, &sourceDesc); return; }
    const auto session = connection.load();
-   const DXGI_FORMAT exportFormat = format == TextureFormat::Rgba8
-      ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+   const DXGI_FORMAT exportFormat = export_format(format);
    const bool rebuild = !shared || producer.Get() != device || resourceConnection != session
       || descriptor.Width != sourceDesc.Width || descriptor.Height != sourceDesc.Height
       || descriptor.Format != exportFormat;
@@ -155,6 +182,7 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
       descriptor.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
       if (FAILED(device->CreateTexture2D(&descriptor, nullptr, shared.GetAddressOf()))
          || FAILED(shared.As(&ownership))) {
+         report(ColorReasonCreate, &sourceDesc);
          shared.Reset();
          ownership.Reset();
          return;
@@ -168,6 +196,7 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
          || FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf())))
          || FAILED(dxgiDevice->GetAdapter(dxgiAdapter.GetAddressOf()))
          || FAILED(dxgiAdapter->GetDesc(&adapterDesc))) {
+         report(ColorReasonSharedHandle, &sourceDesc);
          shared.Reset();
          return;
       }
@@ -179,13 +208,15 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
    }
    const HRESULT acquired = ownership->AcquireSync(0, 0);
    if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) shared.Reset();
-   if (acquired != S_OK) return;
+   if (acquired != S_OK) { report(ColorReasonAcquire, &sourceDesc); return; }
    context->CopyResource(shared.Get(), source);
    context->Flush();
    if (FAILED(ownership->ReleaseSync(1))) {
+      report(ColorReasonRelease, &sourceDesc);
       shared.Reset();
       return;
    }
+   report(ColorReasonPublished, &sourceDesc);
    if (bridged) {
       publisher_shared_color(sharedHandle, descriptor.Width, descriptor.Height,
          static_cast<std::uint64_t>(format), adapter, frameIndex);
