@@ -3209,8 +3209,16 @@ void show_simple_view(effect_runtime *runtime)
    }
 }
 
-constexpr const char *kPageLabels[] = {"Effects", "Performance", "Settings", "About"};
-constexpr const char *kPageTitles[] = {"Effects", "Performance", "Settings", "About"};
+constexpr const char *kPageLabels[] = {"Effects", "Statistics", "Settings", "About"};
+constexpr const char *kPageTitles[] = {"Effects", "Statistics", "Settings", "About"};
+// One line under each title, the way the macOS overlay introduces a page. It is
+// what makes the window read as a designed surface rather than a settings form.
+constexpr const char *kPageDescriptions[] = {
+   "Your effect chain: switch effects on, reorder them and edit their settings.",
+   "What the game, the overlay and the display are doing.",
+   "Where the overlay sits, how it opens and what it does at start-up.",
+   "Version, credits and the folders this build reads.",
+};
 constexpr Page kPages[] = {Page::home, Page::performance, Page::settings, Page::about};
 
 int page_index(Page page)
@@ -3268,11 +3276,23 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
    ImGui::SetItemTooltip("ReShade's full editor");
 }
 
-void draw_page(effect_runtime *runtime, const FrameData &frame)
+// The one line under a page title. Wrapped disabled text, indented to the page
+// content edge, so it never competes with the title.
+void draw_page_description(const char *text)
 {
+   ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
+   ImGui::PushTextWrapPos();
+   ImGui::TextUnformatted(text);
+   ImGui::PopTextWrapPos();
+   ImGui::PopStyleColor();
+   ImGui::Spacing();
+}
+
+void draw_page(effect_runtime *runtime, const FrameData &frame){
    MenuState &menu = state();
 
    shell_page_title(kPageTitles[page_index(menu.page)]);
+   draw_page_description(kPageDescriptions[page_index(menu.page)]);
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
