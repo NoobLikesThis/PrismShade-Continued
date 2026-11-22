@@ -1,5 +1,6 @@
 #include "MSOverlayRender.h"
 #include "MSRecorder.h"
+#include "../hardening/MSSpoof.h"
 #include "../platform/MSOverlayDepth.h"
 #include "MSFramePacer.h"
 #include "MSInputShortcut.h"
@@ -632,6 +633,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
+   // A spoofed image refuses a debugger before it does anything else; the ordinary
+   // build compiles this to nothing.
+   prismshade::windows::spoof::apply("overlay");
+
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();

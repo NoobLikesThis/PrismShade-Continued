@@ -5,6 +5,7 @@ mod elevation;
 mod kit;
 mod logs;
 mod offsets;
+mod payload;
 mod processes;
 mod roblox;
 mod settings;
@@ -50,7 +51,14 @@ fn load_settings(app: &AppHandle) -> Result<Settings, String> {
    Ok(settings)
 }
 
+// A self-contained build wins over the stored folder: its payload is the kit it
+// shipped with, and pointing it at someone else's folder is how it stops being
+// self-contained. Everything else reads the folder the person chose.
 fn kit_dir(app: &AppHandle) -> Result<PathBuf, String> {
+   if let Some(embedded) = payload::kit() {
+      return Ok(embedded);
+   }
+
    load_settings(app)?
       .kit_dir
       .map(PathBuf::from)
@@ -82,9 +90,17 @@ struct RobloxStatus {
 
 #[tauri::command]
 fn app_info() -> AppInfo {
-   let beside = std::env::current_exe().ok().and_then(|exe| kit::find_beside(&exe));
+   let embedded = payload::kit();
+   let beside = embedded
+      .clone()
+      .or_else(|| std::env::current_exe().ok().and_then(|exe| kit::find_beside(&exe)));
 
-   AppInfo { version: env!("CARGO_PKG_VERSION").to_string(), windows: cfg!(windows), kit_beside: beside, bundled_kit: std::env::var_os("PRISMSHADE_BUNDLED_KIT").is_some() }
+   AppInfo {
+      version: env!("CARGO_PKG_VERSION").to_string(),
+      windows: cfg!(windows),
+      kit_beside: beside,
+      bundled_kit: embedded.is_some() || std::env::var_os("PRISMSHADE_BUNDLED_KIT").is_some(),
+   }
 }
 
 #[tauri::command]
@@ -430,6 +446,15 @@ fn open_place(app: AppHandle, place: String) -> Result<(), String> {
    }
 
    control::reveal(&target)
+}
+
+// `PrismShade.exe --extract-kit <folder>`: write the payload out and stop. Used by
+// the spoofed build's smoke test, and by anyone who wants the kit as files.
+pub fn extract_kit_argument(args: &[String]) -> Option<Result<(), String>> {
+   let at = args.iter().position(|arg| arg == "--extract-kit")?;
+   let folder = args.get(at + 1)?;
+
+   Some(payload::extract_to(std::path::Path::new(folder)))
 }
 
 pub fn run() {

@@ -59,6 +59,19 @@ endfunction()
 
 prismshade_windows_warnings(prismshade_windows_transport)
 
+# The spoofed variant. Off for every normal build: these are the hooks a
+# distribution image adds, and nothing in development should trip them. The
+# builder in tools/build-spoofed.ps1 configures its own tree with this on.
+option(PRISMSHADE_SPOOF "Build the spoofed variant: anti-debug, header wipe, scrubbed images" OFF)
+if(PRISMSHADE_SPOOF)
+   message(STATUS "PrismShade: spoofed build")
+   add_compile_definitions(PRISMSHADE_SPOOF=1)
+endif()
+add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp)
+target_include_directories(prismshade_spoof PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/hardening")
+target_compile_features(prismshade_spoof PUBLIC cxx_std_17)
+prismshade_windows_warnings(prismshade_spoof)
+
 # The menu's ReShade-free parts: which effects are listed, which widget a
 # uniform draws with, and the window preferences. Portable, so the unit tests
 # run wherever the repository builds.
@@ -125,7 +138,7 @@ if(WIN32)
    target_compile_definitions(injector PRIVATE PRISMSHADE_CONTROLLER)
    target_compile_features(injector PRIVATE cxx_std_17)
    target_include_directories(injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
-   target_link_libraries(injector PRIVATE prismshade_overlay_window prismshade_control_pipe prismshade_windows_transport prismshade_windows_pipe user32 shell32 advapi32)
+   target_link_libraries(injector PRIVATE prismshade_overlay_window prismshade_control_pipe prismshade_windows_transport prismshade_windows_pipe prismshade_spoof user32 shell32 advapi32)
    prismshade_windows_warnings(injector)
    prismshade_windows_harden(injector)
    add_executable(prismshade-depth overlay/MSDepthViewer.cpp)
@@ -151,7 +164,7 @@ if(WIN32)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
-   target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe user32 shell32 dwmapi)
+   target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe prismshade_spoof user32 shell32 dwmapi)
    prismshade_windows_warnings(overlay)
    prismshade_windows_harden(overlay)
    # These three read and write another process: the host needs a handle with

@@ -1,3 +1,4 @@
+#include "../hardening/MSSpoof.h"
 #include "../platform/MSWin32.h"
 #include "../loaders/MSWindowsLoader.h"
 #include "../loaders/MSLoaderPreflight.h"
@@ -688,6 +689,8 @@ static bool redirect_output(const std::filesystem::path &file)
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
+   prismshade::windows::spoof::apply("injector");
+
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();

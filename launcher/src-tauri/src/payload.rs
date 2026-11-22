@@ -1,0 +1,157 @@
+﻿use std::fs;
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+// A single-file build: the kit's files are zipped and appended to the launcher's
+// own image, past the end of the PE. Explorer shows one executable, the file still
+// runs as itself, and the kit never sits on disk until this code puts it there.
+//
+// Trailer at the very end of the image:
+//
+//     [zip payload][size as u64 little endian][b"PRISMSHADEKIT001"]
+//
+// Reading it needs the path of the running executable, so it survives being copied,
+// renamed, or installed by an installer that rewrites the outer file.
+
+const MAGIC: &[u8; 16] = b"PRISMSHADEKIT001";
+const TRAILER: usize = 8 + MAGIC.len();
+const MARKER: &str = ".payload";
+
+fn own_image() -> Option<Vec<u8>> {
+   let exe = std::env::current_exe().ok()?;
+   fs::read(exe).ok()
+}
+
+// The kit's bytes, when this image carries a payload.
+pub fn payload_bytes() -> Option<Vec<u8>> {
+   let image = own_image()?;
+   if image.len() <= TRAILER {
+      return None;
+   }
+   if &image[image.len() - MAGIC.len()..] != MAGIC {
+      return None;
+   }
+
+   let size_at = image.len() - TRAILER;
+   let size = u64::from_le_bytes(image[size_at..size_at + 8].try_into().ok()?) as usize;
+   if size == 0 || size > size_at {
+      return None;
+   }
+
+   Some(image[size_at - size..size_at].to_vec())
+}
+
+fn target_folder() -> Option<PathBuf> {
+   let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+   Some(base.join("PrismShade").join("kit"))
+}
+
+// Zip entries are data: a name with a drive, an absolute path or a `..` in it is a
+// refused order, not a file to write outside the folder we own.
+fn safe_relative(name: &Path) -> Option<PathBuf> {
+   let mut out = PathBuf::new();
+
+   for part in name.components() {
+      match part {
+         std::path::Component::Normal(segment) => out.push(segment),
+         std::path::Component::CurDir => {}
+         _ => return None,
+      }
+   }
+
+   (!out.as_os_str().is_empty()).then_some(out)
+}
+
+// Unpacks the payload. Returns the folder holding the kit, or None when this image
+// has no payload at all (a normal folder install, which is the development shape).
+pub fn kit() -> Option<PathBuf> {
+   static EXTRACTED: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+   EXTRACTED
+      .get_or_init(|| {
+         let bytes = payload_bytes()?;
+         let folder = target_folder()?;
+         let stamp = folder.join(MARKER);
+
+         // A previous extraction of the same payload is reused: the size is the
+         // cheap identity, and a different build always differs in size.
+         let wanted = format!("{}", bytes.len());
+         if folder.join("injector.exe").is_file()
+            && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
+         {
+            return Some(folder);
+         }
+
+         let _ = fs::remove_dir_all(&folder);
+         fs::create_dir_all(&folder).ok()?;
+
+         extract(&bytes, &folder).ok()?;
+         let _ = fs::write(&stamp, &wanted);
+         Some(folder)
+      })
+      .clone()
+}
+
+// Writes the payload's files into a folder of the caller's choosing. The window
+// never uses this; it is the escape hatch for a person who wants the kit loose, and
+// the build's own smoke test.
+pub fn extract_to(folder: &Path) -> Result<(), String> {
+   let bytes = payload_bytes().ok_or("this build carries no kit")?;
+   fs::create_dir_all(folder).map_err(|error| error.to_string())?;
+   extract(&bytes, folder)
+}
+
+fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {
+   let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+
+   for index in 0..archive.len() {
+      let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+      let Some(relative) = entry.enclosed_name().and_then(|name| safe_relative(&name)) else {
+         continue;
+      };
+      let destination = folder.join(relative);
+
+      if entry.is_dir() {
+         fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+         continue;
+      }
+
+      if let Some(parent) = destination.parent() {
+         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+      }
+
+      let mut file = fs::File::create(&destination).map_err(|error| error.to_string())?;
+      let mut buffer = [0u8; 64 * 1024];
+      loop {
+         let read = entry.read(&mut buffer).map_err(|error| error.to_string())?;
+         if read == 0 {
+            break;
+         }
+         file.write_all(&buffer[..read]).map_err(|error| error.to_string())?;
+      }
+   }
+
+   Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn tar_names_cannot_escape_the_folder() {
+      assert_eq!(safe_relative(Path::new("injector.exe")), Some(PathBuf::from("injector.exe")));
+      assert_eq!(safe_relative(Path::new("shaders/x.fx")), Some(PathBuf::from("shaders/x.fx")));
+      assert_eq!(safe_relative(Path::new("../escape.exe")), None);
+      assert_eq!(safe_relative(Path::new("C:/windows/system32/x.dll")), None);
+      assert_eq!(safe_relative(Path::new("/rooted")), None);
+      assert_eq!(safe_relative(Path::new("")), None);
+   }
+
+   #[test]
+   fn an_image_without_a_payload_says_so() {
+      // The test binary itself is a normal PE: no trailer, so no kit.
+      assert!(payload_bytes().is_none());
+   }
+}

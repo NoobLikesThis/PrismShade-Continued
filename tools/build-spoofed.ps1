@@ -1,0 +1,217 @@
+<#
+    Builds the spoofed distribution: one folder, out/spoofed, holding one
+    PrismShade.exe that carries the whole kit inside itself.
+
+    What "spoofed" means here, exactly:
+
+      * the overlay and the controller are compiled with PRISMSHADE_SPOOF, so they
+        refuse a debugger before doing anything, ask the OS to hide their thread
+        from debug events, clear the kernel debug registers, and wipe their own PE
+        headers from memory once the loader is done with them;
+      * every image in the kit has its debug directory, Rich header, build
+        timestamp and PDB path scrubbed (tools/pe_scrub.py);
+      * the kit travels zipped inside the launcher's own image, past the end of the
+        PE, and is unpacked into %LOCALAPPDATA%\PrismShade\kit on first run - one
+        file on disk until it runs, and nothing to point a disassembler at before
+        then.
+
+    None of this makes the build impossible to reverse; nothing does. It removes
+    the cheap routes and the free map - an attach, a dump with headers, a PDB
+    name, a build date, a compiler fingerprint.
+
+    Usage:
+        powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-spoofed.ps1
+        ... -SkipWindows   reuse the last spoofed C++ build
+        ... -SkipLauncher  reuse the last launcher build
+#>
+param(
+    [string]$Destination = "out/spoofed",
+    [string]$Build = "out/windows-x64-spoof",
+    [string]$Kit = "out/launcher/target/release",
+    [switch]$SkipWindows,
+    [switch]$SkipLauncher
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path $PSScriptRoot -Parent
+$python = "python"
+
+function Resolve-UnderRoot {
+    param([string]$Path)
+    if ([System.IO.Path]::IsPathRooted($Path)) { return $Path }
+    return (Join-Path $root $Path)
+}
+
+function Step {
+    param([string]$Text)
+    Write-Host ""
+    Write-Host "== $Text"
+}
+
+$destination = Resolve-UnderRoot $Destination
+$build = Resolve-UnderRoot $Build
+$kitSource = Resolve-UnderRoot $Kit
+$launcherExe = Join-Path $kitSource "prismshade-windows-launcher.exe"
+
+# --- the spoofed C++ images -----------------------------------------------------
+
+if (-not $SkipWindows) {
+    Step "Configuring the spoofed build tree"
+    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
+
+    Step "Building the overlay and the controller with the spoof hooks"
+    & cmake --build $build --config Release --target overlay injector --parallel
+    if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
+}
+
+$spoofArtifacts = Join-Path $build "artifacts"
+foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
+    if (-not (Test-Path (Join-Path $spoofArtifacts $name))) {
+        throw "missing from the spoofed build: $name"
+    }
+}
+
+# --- the launcher ---------------------------------------------------------------
+
+if (-not $SkipLauncher) {
+    Step "Building the launcher (frontend + exe, no installer)"
+    Push-Location (Join-Path $root "launcher")
+    try {
+        & npm run tauri -- build --no-bundle
+        if ($LASTEXITCODE -ne 0) { throw "the launcher build failed" }
+    } finally {
+        Pop-Location
+    }
+}
+
+if (-not (Test-Path $launcherExe)) {
+    throw "no launcher at $launcherExe. Run this without -SkipLauncher."
+}
+
+# --- assemble the kit -----------------------------------------------------------
+
+Step "Assembling the kit"
+if (Test-Path $destination) { Remove-Item $destination -Recurse -Force }
+$staging = Join-Path $destination "kit"
+New-Item -ItemType Directory -Force -Path $staging | Out-Null
+
+# Files that make a kit work, and nothing that only helped us build it.
+$wanted = @(
+    "prismshade-injector.exe",
+    "prismshade-depth.exe",
+    "prismshade-depth-host.exe",
+    "prismshade-render.exe",
+    "PrismShadeRuntime.dll",
+    "PrismShadeLoaderControl.dll",
+    "PrismShadeLoaderReject.dll",
+    "PrismShadeDepthStub.dll",
+    "PrismShade.addon",
+    "dxgi.dll",
+    "PrismShade.ini",
+    "PrismShadePreset.ini",
+    "ReShade.ini",
+    "windows-kit.json"
+)
+
+$normalArtifacts = Resolve-UnderRoot "out/windows-x64/artifacts"
+$normalRelease = Resolve-UnderRoot "out/windows-x64/Release"
+foreach ($name in $wanted) {
+    $candidates = @(
+        (Join-Path $kitSource $name),
+        (Join-Path $normalArtifacts $name),
+        (Join-Path $normalRelease $name)
+    )
+    $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($null -eq $source) {
+        Write-Warning "missing: $name"
+        continue
+    }
+    Copy-Item $source (Join-Path $staging $name) -Force
+}
+
+# The spoofed pair replaces the plain ones in the kit.
+Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
+Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
+
+# Effects and textures, whole: the shader library is most of what a kit is.
+$shaders = Join-Path $kitSource "reshade-shaders"
+if (Test-Path $shaders) {
+    Copy-Item $shaders (Join-Path $staging "reshade-shaders") -Recurse -Force
+} else {
+    Write-Warning "no reshade-shaders beside the kit; the distribution will have no effect library"
+}
+
+# --- scrub every image ----------------------------------------------------------
+
+Step "Scrubbing PE metadata"
+$images = Get-ChildItem $staging -Recurse -File | Where-Object { $_.Extension -in @(".exe", ".dll", ".addon") }
+$arguments = @("tools/pe_scrub.py") + ($images | ForEach-Object { $_.FullName })
+Push-Location $root
+try {
+    & $python @arguments
+    if ($LASTEXITCODE -ne 0) { throw "pe_scrub failed" }
+} finally {
+    Pop-Location
+}
+
+# --- zip the kit and hang it off the launcher -----------------------------------
+
+Step "Packing the kit"
+$zip = Join-Path $destination "kit.zip"
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $staging,
+    $zip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false)
+
+Step "Building the single-file launcher"
+$exe = Join-Path $destination "PrismShade.exe"
+Copy-Item $launcherExe $exe -Force
+
+Push-Location $root
+try {
+    & $python "tools/pe_scrub.py" $exe
+    & $python "tools/append_payload.py" $exe $zip $exe
+    if ($LASTEXITCODE -ne 0) { throw "append_payload failed" }
+} finally {
+    Pop-Location
+}
+
+Remove-Item $zip -Force
+Remove-Item $staging -Recurse -Force
+
+# --- tell whoever opens the folder what they have -------------------------------
+
+$readme = @"
+PrismShade - single-file build
+
+One executable. The kit travels inside it, zipped past the end of the PE, and is
+unpacked to %LOCALAPPDATA%\PrismShade\kit the first time it runs. Extracting it by
+hand, for the record:
+
+    PrismShade.exe --extract-kit <folder>
+
+Hardening in this build:
+  - the overlay and the controller refuse to start under a debugger;
+  - their threads ask the OS to hide them from debug events;
+  - kernel debug registers are cleared at startup;
+  - each image wipes its own PE headers from memory after the loader is finished;
+  - every image has no debug directory, no PDB path, no Rich header and no build
+    timestamp.
+
+That raises the cost of reading this build. It does not make it impossible, and
+nothing does: code that runs on someone else's machine can be observed on that
+machine. What is here removes the cheap routes and the free map.
+"@
+$readme | Set-Content (Join-Path $destination "README.txt") -Encoding UTF8
+
+$size = "{0:N1} MB" -f ((Get-Item $exe).Length / 1MB)
+$sha = (Get-FileHash $exe -Algorithm SHA256).Hash
+
+Write-Host ""
+Write-Host "spoofed build ready"
+Write-Host "  folder : $destination"
+Write-Host "  image  : PrismShade.exe  $size"
+Write-Host "  sha256 : $sha"
