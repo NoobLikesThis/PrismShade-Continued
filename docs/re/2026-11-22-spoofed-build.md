@@ -125,3 +125,15 @@ sees files, though: the part that can still draw a behaviour alert is an actual
 injection into a live client, which no rebuild can promise anything about. If a
 distribution is ever blocked, add the folder as an exclusion and say so in the
 release notes rather than pretending the scan measured more than it did.
+## The installer
+
+The build also produces `PrismShade-Setup.exe` in the same folder - one click, same
+single file. It installs to `$PROGRAMFILES64\PrismShade`, writes the Start menu and
+desktop shortcuts, registers an uninstaller, and asks for the elevation the app
+needs anyway. Nothing else is laid down: the kit still unpacks itself on first run,
+so an install is one executable and one shortcut.
+
+Compiled by `tools/spoofed-installer.nsi` with the `makensis` the launcher build
+already fetched, which is why `build-spoofed.ps1` needs no extra tooling. The
+uninstaller removes the program, the shortcuts, the registry keys and the unpacked
+kit under `%LOCALAPPDATA%\PrismShade`.

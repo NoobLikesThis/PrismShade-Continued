@@ -193,6 +193,21 @@ try {
 Remove-Item $zip -Force
 Remove-Item $staging -Recurse -Force
 
+# --- the installer --------------------------------------------------------------
+
+# Same folder, same content, one click: installs the single executable and the
+# shortcuts, and leaves the kit to unpack itself on first run.
+Step "Building the installer"
+$nsi = Join-Path $root "tools/spoofed-installer.nsi"
+$icon = Join-Path $root "launcher/src-tauri/icons/icon.ico"
+$makensis = Join-Path $env:LOCALAPPDATA "tauri/NSIS/makensis.exe"
+if (-not (Test-Path $makensis)) { $makensis = Join-Path ${env:ProgramFiles(x86)} "NSIS/makensis.exe" }
+if (-not (Test-Path $makensis)) { throw "no makensis found; install NSIS or run the launcher build once" }
+
+$setup = Join-Path $destination "PrismShade-Setup.exe"
+& $makensis /V2 "/DOUTFILE=$setup" "/DSOURCE_EXE=$exe" "/DICON_FILE=$icon" $nsi
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path $setup)) { throw "the installer did not build" }
+
 # --- tell whoever opens the folder what they have -------------------------------
 
 $readme = @"
@@ -225,4 +240,5 @@ Write-Host ""
 Write-Host "spoofed build ready"
 Write-Host "  folder : $destination"
 Write-Host "  image  : PrismShade.exe  $size"
+Write-Host "  setup  : PrismShade-Setup.exe  $("{0:N1} MB" -f ((Get-Item $setup).Length / 1MB))"
 Write-Host "  sha256 : $sha"
