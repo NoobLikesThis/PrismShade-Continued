@@ -132,6 +132,12 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
 
 #[tauri::command]
 fn kit_status(app: AppHandle) -> Result<KitStatus, String> {
+   // A self-contained build carries its kit, so that is what the window is told
+   // about. A stored folder from before it was installed is not its business.
+   if let Some(embedded) = payload::kit() {
+      return Ok(kit::inspect(Some(&embedded)));
+   }
+
    let settings = load_settings(&app)?;
 
    Ok(kit::inspect(settings.kit_dir.as_deref().map(Path::new)))
@@ -140,6 +146,10 @@ fn kit_status(app: AppHandle) -> Result<KitStatus, String> {
 // Remembers a folder as the kit only when it really holds the kit's watcher.
 #[tauri::command]
 fn set_kit_dir(app: AppHandle, path: String) -> Result<KitStatus, String> {
+   if payload::kit().is_some() {
+      return Err("This build carries its own kit. Reinstall it to change what ships with it.".to_string());
+   }
+
    let folder = PathBuf::from(&path);
 
    if !folder.join("injector.exe").is_file() {

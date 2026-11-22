@@ -78,6 +78,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
    }, []);
 
    const update = (change: Partial<SettingsValues>) => onChange({ ...settings, ...change });
+   const bundled = info?.bundledKit ?? false;
 
    async function changeKit() {
       try {
@@ -137,12 +138,20 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
          </Section>
 
          <Section title="PrismShade kit">
-            <Row title="Kit folder" text={kit.dir ?? "No folder chosen yet."}>
-               <button type="button" className="button" onClick={() => void changeKit()}>
-                  <RiFolderOpenLine size={14} aria-hidden="true" />
-                  Change
-               </button>
-            </Row>
+            {/* A self-contained build carries its kit inside itself; offering to
+                point it somewhere else is offering to break what it shipped as. */}
+            {bundled ? (
+               <Row title="Kit folder" text="Built in. This copy carries its own kit and unpacks it on first run, so there is nothing to choose.">
+                  <span className="pill">Built in</span>
+               </Row>
+            ) : (
+               <Row title="Kit folder" text={kit.dir ?? "No folder chosen yet."}>
+                  <button type="button" className="button" onClick={() => void changeKit()}>
+                     <RiFolderOpenLine size={14} aria-hidden="true" />
+                     Change
+                  </button>
+               </Row>
+            )}
             <Row title="Open a folder" text="Presets and effects live beside the overlay, where ReShade put them.">
                <button type="button" className="button" onClick={() => void open("kit")}>
                   Kit

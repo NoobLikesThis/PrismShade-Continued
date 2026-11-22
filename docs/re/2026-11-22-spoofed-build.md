@@ -137,3 +137,14 @@ Compiled by `tools/spoofed-installer.nsi` with the `makensis` the launcher build
 already fetched, which is why `build-spoofed.ps1` needs no extra tooling. The
 uninstaller removes the program, the shortcuts, the registry keys and the unpacked
 kit under `%LOCALAPPDATA%\PrismShade`.
+## The kit is not a choice in this build
+
+A self-contained install that lets someone point it at another folder is not
+self-contained; it is one settings file away from running the old kit. So:
+
+- `kit_status` reports the unpacked payload, never a stored folder;
+- `set_kit_dir` refuses - the window cannot move the kit in this build;
+- Settings shows the row as "Built in" with no button;
+- the welcome tour already skipped its kit step for a bundled build.
+
+A normal folder install keeps the chooser, because there the folder is the kit.
