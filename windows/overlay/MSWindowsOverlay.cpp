@@ -356,11 +356,10 @@ static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
    const LONG width = bounds.right - bounds.left;
    const LONG height = bounds.bottom - bounds.top;
    if (width <= 0 || height <= 0) return;
-   if (static_cast<UINT>(height) >= heightTarget) return;   // already at least that tall
 
    const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
    LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
-   LONG scaledHeight = static_cast<LONG>(heightTarget);
+   LONG scaledHeight = static_cast<LONG>(static_cast<double>(height) * factor + 0.5);
    const LONG centreX = (bounds.left + bounds.right) / 2;
    const LONG centreY = (bounds.top + bounds.bottom) / 2;
 

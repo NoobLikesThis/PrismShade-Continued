@@ -119,6 +119,15 @@ P ps(V input) {
       float3 blurred = (left + right + up + down) * 0.25;
       base = saturate(base + (base - blurred) * 0.6);
    }
+   // Downscale: four taps averaged, which is the cheap box filter. A single
+   // bilinear tap on a shrinking image is how supersampling turns into aliasing.
+   if (sharpen.y > 0.5) {
+      float3 a = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
+      float3 b = scene.Sample(linearSampler, uv + float2(inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
+      float3 c = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, inverseTexel.y) * 0.5).rgb;
+      float3 d = scene.Sample(linearSampler, uv + float2(inverseTexel.x, inverseTexel.y) * 0.5).rgb;
+      base = (a + b + c + d) * 0.25;
+   }
    output.color = float4(base, 1);
    output.depth = rawDepth.Sample(linearSampler, uv);
    // Interpolated present: the previous captured frame blended under this one.
@@ -608,7 +617,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
       const float sizes[8] = {static_cast<float>(width_), static_cast<float>(height_),
-         upscale_ ? 1.0f : 0.0f, 0.0f,
+         upscale_ ? 1.0f : 0.0f, downscale_ ? 1.0f : 0.0f,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
          blend, 0.0f};

@@ -27,7 +27,10 @@ public:
    {
       sourceWidth_ = width;
       sourceHeight_ = height;
+      // Scaling in either direction: up needs a sharpen, down needs a real filter
+      // or it aliases.
       upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
+      downscale_ = width != 0 && height != 0 && width > width_;
    }
    // Frame generation: present an interpolated frame before each real one, so the
    // display sees two per captured frame. Capped at 2x by design - past that the
@@ -135,6 +138,9 @@ private:
    UINT sourceWidth_ = 0;
    UINT sourceHeight_ = 0;
    bool upscale_ = false;
+   // The capture is larger than the output: a downscale is a supersample, so it
+   // must be filtered rather than point-sampled.
+   bool downscale_ = false;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process
