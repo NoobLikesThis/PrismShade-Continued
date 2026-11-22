@@ -260,24 +260,16 @@ bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
 }
 
 // NVIDIA's filter module and ReShade are two full-screen effect chains hooked to
-// the same swapchain. Running both costs both, which on a composited overlay
-// reads as a collapse in frame rate. NvCamera64 is injected into the process when
-// the driver has Ansel armed for it, so its presence is the signal: ReShade
-// effects start off once, and the menu's Effects switch is the override.
+// the same swapchain. Running both costs both, but switching ReShade off by
+// itself reads as "my effects are gone" on every launch, so the two are kept
+// exclusive without deciding for the person: whichever state Effects is in wins,
+// and the overlay is told which one that is.
 void on_init_effects_state(reshade::api::effect_runtime *runtime)
 {
-   static bool decided = false;
-   if (decided || runtime == nullptr) return;
-   if (GetModuleHandleW(L"NvCamera64.dll") == nullptr) return;
-   decided = true;
-   if (!runtime->get_effects_state()) return;
-   runtime->set_effects_state(false);
-   // ReShade off means the driver may have the depth attachment and run its
-   // filters; the overlay withholds it again the moment Effects is switched on.
-   tell_overlay_driver_depth(true);
-   reshade::log::message(reshade::log::level::info,
-      "PrismShade: NVIDIA's filter module is in this process, so ReShade effects start off; "
-      "the Effects switch in the menu turns them back on.");
+   static bool told = false;
+   if (told || runtime == nullptr) return;
+   told = true;
+   tell_overlay_driver_depth(!runtime->get_effects_state());
 }
 
 std::filesystem::path module_directory(HMODULE module)
