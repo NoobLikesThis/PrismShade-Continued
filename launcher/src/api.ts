@@ -279,6 +279,10 @@ export function dlss5DownloadNeural(kitDir: string | null): Promise<DlssStatus> 
    return invoke<DlssStatus>("dlss5_download_neural", { kitDir });
 }
 
+export function dlss5DownloadRuntimes(kitDir: string | null): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_download_runtimes", { kitDir });
+}
+
 export function dlss5AddFiles(paths: string[], kitDir: string | null): Promise<DlssStatus> {
    return invoke<DlssStatus>("dlss5_add_files", { paths, kitDir });
 }

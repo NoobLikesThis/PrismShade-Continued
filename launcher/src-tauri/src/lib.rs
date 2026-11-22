@@ -590,6 +590,13 @@ async fn dlss5_download_neural(kit_dir: Option<String>) -> Result<dlss5::DlssSta
 }
 
 #[tauri::command]
+async fn dlss5_download_runtimes(kit_dir: Option<String>) -> Result<dlss5::DlssStatus, String> {
+   tauri::async_runtime::spawn_blocking(move || dlss5::download_runtime_files(dlss_kit(kit_dir).as_deref()))
+      .await
+      .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn dlss5_add_files(paths: Vec<String>, kit_dir: Option<String>) -> Result<dlss5::DlssStatus, String> {
    dlss5::add_files(&paths, dlss_kit(kit_dir).as_deref())
 }
@@ -637,6 +644,7 @@ pub fn run() {
          dlss5_status,
          dlss5_download,
          dlss5_download_neural,
+         dlss5_download_runtimes,
          dlss5_add_files,
          dlss5_install,
          dlss5_remove,

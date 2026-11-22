@@ -13,6 +13,7 @@ import {
    dlss5AddFiles,
    dlss5Download,
    dlss5DownloadNeural,
+   dlss5DownloadRuntimes,
    dlss5Install,
    dlss5OpenFolder,
    dlss5Remove,
@@ -177,8 +178,20 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                   </span>
                )}
 
+               {status.runtimes.some((file) => !file.present) ? (
+                  <button
+                     className="button"
+                     type="button"
+                     disabled={busy !== ""}
+                     onClick={() => void run("Downloading the NVIDIA runtimes", () => dlss5DownloadRuntimes(kitDir), "NVIDIA runtimes downloaded.")}
+                  >
+                     <RiDownloadLine size={16} aria-hidden="true" />
+                     {busy === "Downloading the NVIDIA runtimes" ? "Downloading 139 MB…" : "Download NVIDIA DLLs"}
+                  </button>
+               ) : null}
+
                <button className="button button--ghost" type="button" disabled={busy !== ""} onClick={() => void addFiles()}>
-                  Add NVIDIA DLLs
+                  Use DLLs I already have
                </button>
             </div>
 
@@ -193,9 +206,10 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
             </div>
 
             <p className="muted">
-               The two NVIDIA DLLs are not redistributable. Point <strong>Add NVIDIA DLLs</strong> at the copies you
-               already have — <code>nvngx_dlss.dll</code> from any DLSS game or DLSS Swapper, and{" "}
-               <code>nvngx_dlssnr.dll</code> from the RenoDX Discord or the RHI repository.
+               The two NVIDIA DLLs are not redistributable with PrismShade, so they are fetched at install time from
+               the same RHI release archives the feeder's installer uses, each checked against a pinned SHA-256.
+               The neural build is the RTX 50 one (<code>310.8.Lecram</code>); on a 40-series or older card use{" "}
+               <strong>Use DLLs I already have</strong> with the build from the RenoDX Discord.
             </p>
             {status.missing.length > 0 && ready ? (
                <p className="muted">Still missing: {status.missing.join(", ")}.</p>

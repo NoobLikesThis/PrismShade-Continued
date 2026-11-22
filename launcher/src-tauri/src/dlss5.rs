@@ -30,8 +30,23 @@ const NEURAL_REPOSITORY: &str = "jlrouzies-fr/OptiScaler-DLSSNR-PreSR-Multipass"
 // The technique and the file it lives in, as they appear in a ReShade preset.
 const TECHNIQUE: &str = "DLSS5_Feed@DLSS5_Feed.fx";
 const MV_DEFINITION: &str = "DLSS5_MV_PROVIDER=5";
-const MAX_DOWNLOAD: u64 = 320 * 1024 * 1024;
+const MAX_DOWNLOAD: u64 = 420 * 1024 * 1024;
 const RUNTIMES: [&str; 2] = ["nvngx_dlss.dll", "nvngx_dlssnr.dll"];
+// The same two archive URLs the feeder's own installer uses, pinned here by whole-zip
+// SHA-256. Downloading at install time, never bundling, is the point: neither file is
+// ours to redistribute.
+const RUNTIME_SOURCES: [(&str, &str, &str); 2] = [
+   (
+      "nvngx_dlss.dll",
+      "https://github.com/RankFTW/rhi-repo/releases/download/dlss-310.9.1/nvngx_dlss_310.9.1.zip",
+      "aaba83b288bd145c3808e8d7a0ba03cc8c8676d18ad984b1bfa6563046a3ba37",
+   ),
+   (
+      "nvngx_dlssnr.dll",
+      "https://github.com/RankFTW/rhi-repo/releases/download/dlssnr-310.8.Lecram/nvngx_dlssnr_310.8.Lecram.zip",
+      "ddb64e5545ba3f217c32555d2eb8fdfe76b9510d2256f13e8a5ecb1a9650ca54",
+   ),
+];
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -341,6 +356,48 @@ fn fetch_neural() -> Result<(), String> {
          release.tag_name
       ));
    }
+   Ok(())
+}
+
+// Fetches both NVIDIA runtimes from the RHI release the feeder installer names, and
+// checks each archive against the SHA-256 pinned above before a byte is written out.
+fn download_runtimes() -> Result<(), String> {
+   let root = root()?;
+   let keep = files_dir(&root);
+   fs::create_dir_all(&keep).map_err(|error| error.to_string())?;
+
+   for (name, url, expected) in RUNTIME_SOURCES {
+      let bytes = fetch(url, MAX_DOWNLOAD)?;
+      if sha256_hex(&bytes) != expected {
+         return Err(format!("{name}: the archive did not match its pinned SHA-256"));
+      }
+
+      let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+      let mut written = false;
+      for index in 0..archive.len() {
+         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+         if entry.is_dir() {
+            continue;
+         }
+         let Some(path) = entry.enclosed_name() else {
+            continue;
+         };
+         let file = path.file_name().map(|value| value.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+         if file != name {
+            continue;
+         }
+         let mut contents = Vec::new();
+         entry.read_to_end(&mut contents).map_err(|error| error.to_string())?;
+         fs::write(keep.join(name), contents).map_err(|error| error.to_string())?;
+         written = true;
+         break;
+      }
+
+      if !written {
+         return Err(format!("{name} was not inside its archive"));
+      }
+   }
+
    Ok(())
 }
 
@@ -674,6 +731,11 @@ pub fn download_neural(kit: Option<&Path>) -> Result<DlssStatus, String> {
    Ok(status(kit))
 }
 
+pub fn download_runtime_files(kit: Option<&Path>) -> Result<DlssStatus, String> {
+   download_runtimes()?;
+   Ok(status(kit))
+}
+
 pub fn add_files(paths: &[String], kit: Option<&Path>) -> Result<DlssStatus, String> {
    add_runtimes(paths)?;
    Ok(status(kit))
@@ -718,6 +780,20 @@ mod tests {
 
    // Network test, run on purpose: proves the pinned hash, the extraction, the
    // journal and the rollback against the real release.
+   // Network test, run on purpose: the two NVIDIA archives are the ones upstream's
+   // installer names, and both are checked against the pins in this file.
+   #[test]
+   #[ignore]
+   fn live_runtime_download_matches_its_pins() {
+      download_runtimes().expect("runtime download");
+      let root = root().unwrap();
+      for (name, _, _) in RUNTIME_SOURCES {
+         let path = files_dir(&root).join(name);
+         assert!(path.is_file(), "{name} was not written");
+         assert!(fs::metadata(&path).unwrap().len() > 10_000_000, "{name} is too small");
+      }
+   }
+
    #[test]
    #[ignore]
    fn live_download_install_and_remove_round_trip() {

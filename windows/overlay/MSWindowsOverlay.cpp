@@ -66,6 +66,8 @@ static UINT outputHeight = 0;
 // post-processing. ReShade's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
 static bool driverDepthExposed = true;
+// One notice per process, not one per frame.
+static bool depthNoticeLogged = false;
 static OverlayFrameCounters counters;
 static OverlayDepthStatus sceneDepthStatus = OverlayDepthStatus::unknown;
 
@@ -558,11 +560,16 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          pacer.configure(pacing, pacingRate);
          pacingChanged = true;
       } else if (key == OverlayDriverDepth) {
-         driverDepthExposed = data != 0;
-         if (g_crashLog != nullptr) {
-            std::fprintf(g_crashLog, "DEPTH driver=%s\n", driverDepthExposed ? "exposed" : "withheld");
+         // The add-on re-states this whenever ReShade's effect state is set. Writing
+         // the same line every time buried the one line a failed depth session needs,
+         // so the log only moves when the answer does.
+         const bool expose = data != 0;
+         if (expose != driverDepthExposed && g_crashLog != nullptr) {
+            driverDepthExposed = expose;
+            std::fprintf(g_crashLog, "DEPTH driver=%s\n", expose ? "exposed" : "withheld");
             std::fflush(g_crashLog);
          }
+         driverDepthExposed = expose;
       } else if (key == OverlayMenu) {
          menuSeenAt = GetTickCount64();
       } else if (key == OverlayRecord) {
@@ -1184,6 +1191,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
          if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
+         // A depth session that never receives a shared surface has exactly one
+         // useful fact: the client never published one. Say it once, with what it
+         // depends on, instead of leaving the log with nothing but withheld lines.
+         if (log != nullptr && !preview && !depthNoticeLogged && GetTickCount64() - started > 4000
+            && !renderer->shared_depth_live()) {
+            depthNoticeLogged = true;
+            std::fprintf(log, "DEPTH none: no shared client surface after 4s; depth-reading effects will not run. "
+                              "The client must be Direct3D 11 and its shared handle must open on this adapter.\n");
+            std::fflush(log);
+         }
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
             : !targetReady ? "target-unavailable-or-minimized"
