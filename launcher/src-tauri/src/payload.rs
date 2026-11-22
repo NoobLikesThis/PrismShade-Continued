@@ -171,7 +171,7 @@ pub fn kit() -> Option<PathBuf> {
 
    EXTRACTED
       .get_or_init(|| {
-         let bytes = payload_bytes()?;
+         let bytes = Wiped(payload_bytes()?);
          let folder = target_folder()?;
          let stamp = folder.join(MARKER);
 
@@ -188,7 +188,11 @@ pub fn kit() -> Option<PathBuf> {
          let _ = fs::remove_dir_all(&folder);
          fs::create_dir_all(&folder).ok()?;
 
+         // Unpacked, and the plaintext buffer is wiped by `Wiped` however this
+         // returns. The extracted files are the only copy that outlives the call,
+         // because ReShade loads them from disk.
          extract(&bytes, &folder).ok()?;
+
          let _ = fs::write(&stamp, &wanted);
          Some(folder)
       })
@@ -222,6 +226,26 @@ fn payload_signature(bytes: &[u8]) -> u64 {
    eat(&bytes[tail..]);
 
    hash
+}
+
+// A buffer that wipes itself. The decrypted kit exists for the length of the
+// extraction call and is overwritten on every path out of it, including an error.
+struct Wiped(Vec<u8>);
+
+impl Drop for Wiped {
+   fn drop(&mut self) {
+      for byte in self.0.iter_mut() {
+         *byte = 0;
+      }
+   }
+}
+
+impl std::ops::Deref for Wiped {
+   type Target = [u8];
+
+   fn deref(&self) -> &Self::Target {
+      &self.0
+   }
 }
 
 fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {

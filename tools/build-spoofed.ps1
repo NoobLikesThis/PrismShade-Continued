@@ -30,6 +30,9 @@ param(
     [string]$Kit = "out/launcher/target/release",
     [switch]$SkipWindows,
     [switch]$SkipLauncher,
+    # Ship the kit unencrypted. The launcher works exactly the same; only the .pskit
+    # section is a readable archive instead of a PSA1 container.
+    [switch]$NoEncrypt,
     # Signing is optional and needs a certificate that only the publisher can hold.
     # Pass either a .pfx with its password, or the thumbprint of a certificate in
     # the user's store.
@@ -125,18 +128,23 @@ if (-not $NoGuard) {
 $keyFile = Join-Path $root "out/payload.key"
 $crypt = Join-Path $root "out/launcher/target/release/payload_crypt.exe"
 
-if (-not $SkipLauncher -or -not (Test-Path $crypt)) {
+if (-not $NoEncrypt -and (-not $SkipLauncher -or -not (Test-Path $crypt))) {
     Step "Building the payload tool"
     & cargo build --release --bin payload_crypt --manifest-path (Join-Path $root "launcher/src-tauri/Cargo.toml") | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $crypt)) { throw "payload_crypt did not build" }
 }
 
-if (-not (Test-Path $keyFile)) {
-    & $crypt keygen $keyFile | Out-Null
-    if (-not (Test-Path $keyFile)) { throw "the payload key was not created" }
-}
+if (-not $NoEncrypt) {
+    if (-not (Test-Path $keyFile)) {
+        & $crypt keygen $keyFile | Out-Null
+        if (-not (Test-Path $keyFile)) { throw "the payload key was not created" }
+    }
 
-$env:PRISMSHADE_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
+    $env:PRISMSHADE_PAYLOAD_KEY = (Get-Content $keyFile -Raw).Trim()
+} else {
+    Remove-Item Env:PRISMSHADE_PAYLOAD_KEY -ErrorAction SilentlyContinue
+    Write-Host "  encryption: off (the kit ships as a readable archive)"
+}
 
 # The key is compiled into the launcher and stays here. Two guards, because "never
 # leaves this machine" is a property of the build, not a promise: it must live under
@@ -353,17 +361,21 @@ Copy-Item $launcherExe $exe -Force
 
 # The kit leaves the build encrypted: "PSA1" container, AES-256-GCM, the build id as
 # authenticated data. The .pskit section is ciphertext, not a readable zip.
-$encrypted = Join-Path $destination "kit.psa"
-if (Test-Path $encrypted) { Remove-Item $encrypted -Force }
-& $crypt encrypt $zip $encrypted --version "build-$((Get-Date).ToString('yyyyMMddHHmmss'))" --key $keyFile
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path $encrypted)) { throw "the payload did not encrypt" }
+$payload = $zip
+if (-not $NoEncrypt) {
+    $encrypted = Join-Path $destination "kit.psa"
+    if (Test-Path $encrypted) { Remove-Item $encrypted -Force }
+    & $crypt encrypt $zip $encrypted --version "build-$((Get-Date).ToString('yyyyMMddHHmmss'))" --key $keyFile
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $encrypted)) { throw "the payload did not encrypt" }
+    $payload = $encrypted
+}
 
 Push-Location $root
 try {
     & $python "tools/pe_scrub.py" $exe
     # A section, not a blob after the image: scanners flag appended data as a
     # dropper, and 8 of 65 did exactly that on the first VirusTotal pass.
-    & $python "tools/embed_payload.py" $exe $encrypted "$exe.new"
+    & $python "tools/embed_payload.py" $exe $payload "$exe.new"
     if ($LASTEXITCODE -ne 0) { throw "embed_payload failed" }
     Move-Item "$exe.new" $exe -Force
 } finally {

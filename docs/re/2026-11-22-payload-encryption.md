@@ -75,3 +75,34 @@ the build's smoke test uses it.
 - the `.pskit` section begins with `PSA1`
 - a byte scan for `PK\x03\x04` (a plaintext zip) hits only `.text`, which is compiled
   code, never `.pskit`
+## Memory, and "cannot be reverse engineered"
+
+Two claims that cannot both be kept, stated plainly because a reviewer will ask:
+
+**"Encrypted in RAM" is not possible for a program that uses the data.** The overlay
+loads `.fx` files, DLLs and ReShade from disk; those have to be readable in the process
+that uses them. What this build does instead:
+
+- the payload is decrypted **once**, into one buffer
+- it is unpacked from that buffer directly
+- the buffer is overwritten in a `Drop` implementation, so every exit path - success,
+  early return, error - wipes it before anything else runs
+- no decrypted copy is written to a temporary file: extraction writes straight into
+  the kit folder, which is the only copy that outlives the call
+
+A memory dump taken later finds the extracted files, not a readable archive.
+
+**"Cannot be reverse engineered" is not a property any offline symmetric scheme has.**
+The key is compiled into the launcher, so someone who reads the launcher can find it.
+The alternative - fetching the key at run time - needs a server and an internet
+connection, and this tool has to work offline.
+
+What the scheme does buy, and what the build asserts:
+
+- the kit is not a readable archive inside a shipped executable
+- a payload altered by one byte fails the GCM tag rather than unpacking
+- a payload cannot be moved between builds, because the build id is authenticated data
+- casual extraction - open the exe, find the zip, look inside - stops working
+
+A build with no key at all still works: `build-spoofed.ps1 -NoEncrypt` ships the kit as
+a plain archive and the launcher behaves identically.
