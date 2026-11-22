@@ -1224,7 +1224,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
-         const bool targetReady = target_client_bounds(targetWindow, targetBounds);
+         // The game's main window is recreated during transitions - leaving a place,
+         // opening the home page - and for a few passes there is no handle to ask.
+         // Zeroing the bounds there hid the overlay mid-use; the last good rect is
+         // kept instead, so the menu stays where the game was.
+         static RECT lastTargetBounds{};
+         RECT measured{};
+         const bool targetReady = target_client_bounds(targetWindow, measured);
+         if (targetReady) lastTargetBounds = measured;
+         targetBounds = targetReady ? measured : lastTargetBounds;
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
          //
@@ -1250,7 +1258,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          windowState = state;
          loggedBounds = targetBounds;
-         if (!frameReady || !targetReady || (!active && !check)) {
+         const bool menuOpenNow = menuSeenAt != 0 && now - menuSeenAt < 1200;
+         const bool haveBounds = targetBounds.right > targetBounds.left && targetBounds.bottom > targetBounds.top;
+         // With the menu on screen the window stays: no handle for a pass is not a
+         // reason to take it away from the person using it.
+         if ((!frameReady && !menuOpenNow) || (!targetReady && !menuOpenNow) || (!active && !check && !menuOpenNow) || !haveBounds) {
             ShowWindow(window, SW_HIDE);
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
