@@ -1,0 +1,93 @@
+# Ray tracing — what is possible, and what is not
+
+Written 2026-11-22. Plan only. The short version: screen-space ray tracing is
+already reachable and partly shipped; hardware ray tracing is not reachable from
+this architecture at all.
+
+## The three things people mean by "ray tracing"
+
+| meaning | needs | ours |
+| --- | --- | --- |
+| Hardware RT (DXR / Vulkan RT) | the game's geometry as an acceleration structure, built inside the renderer | impossible — nothing outside the client owns the scene geometry |
+| Screen-space ray tracing | colour + depth, both of which we have | **buildable** |
+| Offline path tracing | the scene, for minutes per frame | not a real-time feature |
+
+Hardware RT is not a matter of effort. A bottom-level acceleration structure is
+built by the renderer from its own vertex buffers, updated per frame, and
+submitted with the draw. Roblox exposes none of it, and the capture path never
+sees geometry at all — only a finished image and a depth buffer.
+
+So the plan is screen-space, and it is worth doing because the depth we publish
+is the client's own surface rather than a guessed reconstruction. That is the
+input these techniques are poorest without.
+
+## What we have to trace with
+
+| input | ours |
+| --- | --- |
+| colour | the client's frame, full resolution |
+| depth | the client's own depth, one frame old at most |
+| normals | **not provided** — derived from depth by finite differences |
+| motion vectors | none |
+| materials, roughness, light data | none |
+| camera matrices | none |
+
+Everything a screen-space tracer does, it does by marching that depth buffer. The
+ceiling is the screen: anything off-screen cannot be reflected, and anything the
+camera cannot see cannot light the scene.
+
+## What is achievable, in order of value
+
+1. **Reflections (SSR).** March the depth buffer from each pixel, reflect, and
+   sample the colour at the hit. This is what `qUINT_ssr.fx` already does, and it
+   is in the shipped effect list — it works because the depth we bind is real.
+   What is worth building is not another SSR shader but a **better depth feed**:
+   normals derived at full resolution, a roughness estimate cheap enough for a
+   single pass, and a fallback for the pixels whose ray leaves the screen.
+2. **Contact shadows.** Ray-march toward the light direction in screen space to
+   catch the shadows ambient occlusion cannot: under objects, in corners, on the
+   ground plane. One pass, depth only, no colour.
+3. **Single-bounce GI.** Gather a few rays per pixel into the colour buffer with
+   a large radius and a temporal-ish blur. Expensive, and without motion vectors
+   the blur is what keeps it from boiling; treat it as a quality option, not a
+   default.
+4. **Ray-marched AO.** Replaces the hemispheric approximation with real occlusion
+   from the depth buffer. Cheap enough to run alongside 1 and 2.
+
+## What it costs
+
+- Every one of these is a full-resolution pass over the frame. At 1080p, an SSR
+  pass with 32 steps plus a thickness test is roughly 0.5–1.5 ms on this class of
+  hardware; contact shadows and AO are cheaper; GI is multiples of both.
+- They are additive to whatever ReShade already runs, and to the driver's filters
+  if those are on. The frame budget rule we settled on — one chain at a time —
+  applies here more than anywhere.
+- Artefacts are inherent, not bugs: screen-edge fade, reflections of things that
+  are not there, disocclusion smear without motion vectors. Every commercial
+  implementation has them; ours will too, and the settings should say so.
+
+## The ordering problem, again
+
+Reflections must not reflect the interface. That is the FX-under-UI question, and
+the answer there governs this: effects sample the scene, the interface is drawn
+after them. On the capture path the game's own UI is inside the image and will be
+reflected; that is a property of the route, not of the tracer.
+
+## Milestones
+
+1. **Verify the feed.** With a place loaded, confirm qUINT SSR produces coherent
+   reflections and note the failure cases (screen edges, flat surfaces). This
+   costs a session, not a build, and decides whether the rest is worth doing.
+2. **Normals.** A dedicated pass deriving normals from depth at full resolution,
+   published the way depth is published, so effects share one source instead of
+   each deriving its own.
+3. **Contact shadows.** One pass, depth only, own settings block.
+4. **Ray-marched AO.** Replaces the cheap approximation, same inputs.
+5. **GI**, only if 1–4 land within the frame budget.
+
+## The honest summary
+
+Screen-space "ray tracing" — reflections, contact shadows, occlusion — is
+achievable now and already half-working through the depth we publish. Hardware
+ray tracing is not achievable on this path and no amount of work changes that:
+the acceleration structure lives in a renderer we do not own.
