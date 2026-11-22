@@ -536,7 +536,25 @@ bool OverlayRender::preview()
 
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
-   if (!colorView_ || !output_) return false;
+   if (!output_) return false;
+   if (!blankView_) {
+      D3D11_TEXTURE2D_DESC blank{};
+      blank.Width = blank.Height = 1;
+      blank.MipLevels = blank.ArraySize = 1;
+      blank.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      blank.SampleDesc.Count = 1;
+      blank.Usage = D3D11_USAGE_IMMUTABLE;
+      blank.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      const std::uint32_t pixel = 0xFF000000u;
+      D3D11_SUBRESOURCE_DATA data{};
+      data.pSysMem = &pixel;
+      data.SysMemPitch = sizeof(pixel);
+      if (succeeded(device_->CreateTexture2D(&blank, &data, blank_.GetAddressOf()))) {
+         device_->CreateShaderResourceView(blank_.Get(), nullptr, blankView_.GetAddressOf());
+      }
+   }
+   const bool haveColour = colorView_ != nullptr;
+   ID3D11ShaderResourceView *colour = haveColour ? colorView_.Get() : blankView_.Get();
    const float clear[] = {0, 0, 0, 0};
    context_->ClearRenderTargetView(output_.Get(), clear);
    // The attachment is only wiped when there is no real surface to write into
@@ -614,7 +632,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
    context_->PSSetShader(pixel_.Get(), nullptr, 0);
-   ID3D11ShaderResourceView *resources[] = {colorView_.Get(), haveShared ? depthInput : (depthReady ? depthInput : nullptr),
+   ID3D11ShaderResourceView *resources[] = {colour, haveShared ? depthInput : (depthReady ? depthInput : nullptr),
       previousColorView_.Get()};
    context_->PSSetShaderResources(0, 3, resources);
    ID3D11SamplerState *sampler = sampler_.Get();

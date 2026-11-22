@@ -132,6 +132,11 @@ private:
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
    Pointer<ID3D11ShaderResourceView> colorView_;
+   // One black pixel, sampled when no frame has arrived. ReShade draws its menu
+   // through this swapchain, so the overlay has to present even with nothing to
+   // show; without it a session with no colour is a menu that cannot open.
+   Pointer<ID3D11Texture2D> blank_;
+   Pointer<ID3D11ShaderResourceView> blankView_;
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
