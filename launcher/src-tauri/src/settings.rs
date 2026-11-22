@@ -28,6 +28,26 @@ pub enum Quality {
    Low,
 }
 
+// What the overlay presents at. Off is the game's own size; the other two grow
+// the output and let the draw scale the captured frame.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputScale {
+   Off,
+   P1080,
+   P1440,
+}
+
+impl OutputScale {
+   pub fn height(self) -> u32 {
+      match self {
+         OutputScale::Off => 0,
+         OutputScale::P1080 => 1080,
+         OutputScale::P1440 => 1440,
+      }
+   }
+}
+
 // Bumped whenever a stored default has to change for a kit already on disk.
 const SETTINGS_REVISION: u32 = 1;
 
@@ -39,6 +59,7 @@ pub struct Settings {
    pub animated_background: bool,
    pub animations: Animations,
    pub quality: Quality,
+   pub output_scale: OutputScale,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
    pub hook_capture: bool,
@@ -53,6 +74,7 @@ impl Default for Settings {
          animated_background: true,
          animations: Animations::Full,
          quality: Quality::High,
+         output_scale: OutputScale::Off,
          kit_dir: None,
          start_watcher_with_app: true,
          hook_capture: false,

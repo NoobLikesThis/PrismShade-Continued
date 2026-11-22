@@ -45,6 +45,9 @@ static FramePacer pacer;
 static unsigned pacingMode = OverlayPacingDisplay;
 static unsigned pacingRate = 0;
 static bool pacingChanged = false;
+// The output height the overlay presents at, when the game's window is smaller.
+// Set once at start-up from PRISMSHADE_OUTPUT.
+static UINT outputHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
 // post-processing. ReShade's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
@@ -325,6 +328,36 @@ static bool client_area_region(UINT frameWidth, UINT frameHeight, CaptureRegion 
    return frameWidth > 0 && frameHeight > 0;
 }
 
+// PRISMSHADE_OUTPUT picks an output height the overlay presents at, larger than
+// the game's own window: 1080 for a 720p client, 1440 for a 1080p one. The frame
+// still comes from the capture; the draw scales it and sharpens in source pixels.
+static UINT requested_output_height()
+{
+   wchar_t value[16]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_OUTPUT", value,
+      static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return 0;
+   const UINT height = static_cast<UINT>(_wtoi(value));
+   return height >= 480 && height <= 4320 ? height : 0;
+}
+
+// Grow the overlay's rect around the game's centre so the window is the output
+// size and the capture keeps its aspect.
+static void scale_output_rect(RECT &bounds, UINT heightTarget)
+{
+   const LONG width = bounds.right - bounds.left;
+   const LONG height = bounds.bottom - bounds.top;
+   if (width <= 0 || height <= 0) return;
+   const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
+   const LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
+   const LONG centreX = (bounds.left + bounds.right) / 2;
+   const LONG centreY = (bounds.top + bounds.bottom) / 2;
+   bounds.left = centreX - scaledWidth / 2;
+   bounds.right = bounds.left + scaledWidth;
+   bounds.top = centreY - static_cast<LONG>(heightTarget) / 2;
+   bounds.bottom = bounds.top + static_cast<LONG>(heightTarget);
+}
+
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -541,6 +574,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    targetPid = launch.pid;
    std::fprintf(log, "START mode=%s target=%lu\n", captureCheck ? "capture-check" : preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+   outputHeight = requested_output_height();
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
    windowClass.hInstance = instance;
@@ -970,6 +1004,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
+         // Output scaling: the window is grown around the game's centre and the
+         // capture keeps its own region, so the draw is what scales.
+         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight);
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
             : !targetReady ? "target-unavailable-or-minimized"

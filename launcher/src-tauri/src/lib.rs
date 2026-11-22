@@ -183,15 +183,17 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // entirely and every session came up with no depth host at all.
    depth::start(dir.clone());
 
+   let settings = load_settings(&app)?;
+   let output_height = settings.output_scale.height();
+
    if running.injector {
-      open_overlay_soon(dir);
+      open_overlay_soon(dir, output_height);
       return Ok(());
    }
 
-   let settings = load_settings(&app)?;
    let started = control::start_watcher(&dir, settings.hook_capture);
    if started.is_ok() {
-      open_overlay_soon(dir);
+      open_overlay_soon(dir, output_height);
    }
    started
 }
@@ -201,14 +203,14 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 // nothing.  The controller's control channel has to be up first, so the window
 // opens from a short-lived thread; an overlay that is already running is left
 // alone rather than doubled.
-fn open_overlay_soon(dir: PathBuf) {
+fn open_overlay_soon(dir: PathBuf, output_height: u32) {
    std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(2500));
       let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
       if processes::snapshot(name).overlay {
          return;
       }
-      if let Err(error) = control::open_overlay(&dir) {
+      if let Err(error) = control::open_overlay(&dir, output_height) {
          std::eprintln!("{error}");
       }
    });
@@ -254,7 +256,8 @@ async fn update_offsets(app: AppHandle) -> Result<offsets::OffsetsStatus, String
 
 #[tauri::command]
 fn open_overlay(app: AppHandle) -> Result<(), String> {
-   control::open_overlay(&kit_dir(&app)?)
+   let settings = load_settings(&app)?;
+   control::open_overlay(&kit_dir(&app)?, settings.output_scale.height())
 }
 
 #[tauri::command]

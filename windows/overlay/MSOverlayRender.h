@@ -21,6 +21,14 @@ public:
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
    // `top` becomes the scene color. There is no depth on this path.
    bool import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height);
+   // The capture's own size, so the shader can sharpen in source pixels rather
+   // than output ones. Set whenever the frame is imported.
+   void set_source_size(UINT width, UINT height)
+   {
+      sourceWidth_ = width;
+      sourceHeight_ = height;
+      upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
+   }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
@@ -106,6 +114,9 @@ private:
    std::uint64_t session_ = 0;
    UINT width_ = 640;
    UINT height_ = 360;
+   UINT sourceWidth_ = 0;
+   UINT sourceHeight_ = 0;
+   bool upscale_ = false;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process

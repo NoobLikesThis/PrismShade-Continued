@@ -44,6 +44,7 @@ const DEFAULTS: Settings = {
    animatedBackground: true,
    animations: "full",
    quality: "high",
+   outputScale: "off",
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    settingsRevision: 0,

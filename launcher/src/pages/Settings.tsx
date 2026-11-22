@@ -164,6 +164,18 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
+            <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
+               <Segmented
+                  label="Output scale"
+                  value={settings.outputScale}
+                  options={[
+                     { value: "off", label: "Off" },
+                     { value: "p1080", label: "1080p" },
+                     { value: "p1440", label: "1440p" },
+                  ]}
+                  onChange={(outputScale) => update({ outputScale })}
+               />
+            </Row>
             <Row title="Depth capture" text="Always on in this build: the capture DLL loads into Roblox so effects that read scene depth work.">
                <span className="pill">On</span>
             </Row>

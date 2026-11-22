@@ -36,11 +36,20 @@ pub fn start_watcher(kit_dir: &Path, hook_capture: bool) -> Result<(), String> {
       .map_err(|error| format!("could not start injector.exe: {error}"))
 }
 
-pub fn open_overlay(kit_dir: &Path) -> Result<(), String> {
+pub fn open_overlay(kit_dir: &Path, output_height: u32) -> Result<(), String> {
    let name = kit::overlay_name(kit_dir).ok_or("the kit has no overlay executable")?;
 
-   Command::new(kit_dir.join(name))
-      .current_dir(kit_dir)
+   let mut command = Command::new(kit_dir.join(name));
+   command.current_dir(kit_dir);
+   if output_height > 0 {
+      // The overlay grows its window to this height and scales the captured frame
+      // into it; zero removes the variable so a previous session cannot leak in.
+      command.env("PRISMSHADE_OUTPUT", output_height.to_string());
+   } else {
+      command.env_remove("PRISMSHADE_OUTPUT");
+   }
+
+   command
       .spawn()
       .map(|_| ())
       .map_err(|error| format!("could not start {name}: {error}"))

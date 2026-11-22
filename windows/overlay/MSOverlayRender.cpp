@@ -89,7 +89,12 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
 Texture2D<float4> scene : register(t0);
 Texture2D<float> rawDepth : register(t1);
 SamplerState linearSampler : register(s0);
-cbuffer Screen : register(b0) { float2 screenSize; float2 screenPad; };
+cbuffer Screen : register(b0) {
+   float2 screenSize;
+   float2 sharpen;
+   float2 inverseTexel;
+   float2 unused;
+};
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint index : SV_VertexID) {
    V output;
@@ -101,7 +106,19 @@ struct P { float4 color : SV_Target; float depth : SV_Depth; };
 P ps(V input) {
    P output;
    float2 uv = input.position.xy / screenSize;
-   output.color = float4(scene.Sample(linearSampler, uv).rgb, 1);
+   float3 base = scene.Sample(linearSampler, uv).rgb;
+   // sharpen.x is 1 when the output is larger than the capture: a light unsharp
+   // mask over the bilinear upscale. Four extra taps, no extra target, and it puts
+   // back the edge definition bilinear alone loses at 1.5x and 2x.
+   if (sharpen.x > 0.5) {
+      float3 left = scene.Sample(linearSampler, uv - float2(inverseTexel.x, 0)).rgb;
+      float3 right = scene.Sample(linearSampler, uv + float2(inverseTexel.x, 0)).rgb;
+      float3 up = scene.Sample(linearSampler, uv - float2(0, inverseTexel.y)).rgb;
+      float3 down = scene.Sample(linearSampler, uv + float2(0, inverseTexel.y)).rgb;
+      float3 blurred = (left + right + up + down) * 0.25;
+      base = saturate(base + (base - blurred) * 0.6);
+   }
+   output.color = float4(base, 1);
    output.depth = rawDepth.Sample(linearSampler, uv);
    return output;
 })";
@@ -120,7 +137,7 @@ P ps(V input) {
    sampler.MaxLOD = D3D11_FLOAT32_MAX;
    if (!succeeded(device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()))) return false;
    D3D11_BUFFER_DESC screen{};
-   screen.ByteWidth = sizeof(float) * 4;
+   screen.ByteWidth = sizeof(float) * 8;
    screen.Usage = D3D11_USAGE_DYNAMIC;
    screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -249,6 +266,7 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    context_->PSSetShaderResources(0, 2, empty);
    const D3D11_BOX region{left, top, 0, left + width, top + height, 1};
    context_->CopySubresourceRegion(color_.Get(), 0, 0, 0, 0, frame, 0, &region);
+   set_source_size(width, height);
    ++copiedIndex_;
    lastResult_ = S_OK;
    return true;
@@ -514,7 +532,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    context_->PSSetConstantBuffers(0, 1, &screenBuffer);
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (SUCCEEDED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-      const float sizes[4] = {static_cast<float>(width_), static_cast<float>(height_), 0.0f, 0.0f};
+      const float sizes[8] = {static_cast<float>(width_), static_cast<float>(height_),
+         upscale_ ? 1.0f : 0.0f, 0.0f,
+         sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
+         sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
+         0.0f, 0.0f};
       std::memcpy(mapped.pData, sizes, sizeof(sizes));
       context_->Unmap(screenBuffer_.Get(), 0);
    }

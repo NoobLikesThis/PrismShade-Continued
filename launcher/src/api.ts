@@ -5,13 +5,14 @@ import { open } from "@tauri-apps/plugin-dialog";
 export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
-
+export type OutputScale = "off" | "p1080" | "p1440";
 export interface Settings {
    onboarded: boolean;
    accent: Accent;
    animatedBackground: boolean;
    animations: Animations;
    quality: Quality;
+   outputScale: OutputScale;
    kitDir: string | null;
    startWatcherWithApp: boolean;
    hookCapture: boolean;
