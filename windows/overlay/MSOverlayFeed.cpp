@@ -120,11 +120,33 @@ void OverlayFeed::receive_depth()
          const ULONGLONG staleMs = header.reason == DepthReason::DepthBytes ? 30000ULL : 1000ULL;
          if (header.frame <= lastFrame || now < header.capturedMilliseconds || now - header.capturedMilliseconds > staleMs) continue;
          lastFrame = header.frame;
-         std::lock_guard<std::mutex> guard(depthLock_);
-         depth_ = header;
-         pixels_.swap(pixels);
-         depthAvailable_ = true;
-         pipeDepthMilliseconds_.store(now);
+         {
+            std::lock_guard<std::mutex> guard(depthLock_);
+            depth_ = header;
+            pixels_.swap(pixels);
+            depthAvailable_ = true;
+            pipeDepthMilliseconds_.store(now);
+         }
+         // Colour published by the client on the same Present call. It rides the
+         // depth header, so there is no second pipe and no second hook.
+         if (header.colorHandle != 0 && header.colorWidth > 0 && header.colorHeight > 0) {
+            ColorFrame shared{};
+            shared.frame.flags = ColorValid | ViewportValid | KeyedMutex;
+            shared.frame.session = 1;
+            shared.frame.index = header.colorFrame;
+            shared.frame.generation = 1;
+            shared.frame.adapter = header.colorAdapter;
+            shared.frame.colorHandle = header.colorHandle;
+            shared.frame.colorWidth = header.colorWidth;
+            shared.frame.colorHeight = header.colorHeight;
+            shared.frame.colorFormat = static_cast<TextureFormat>(header.colorFormat);
+            shared.frame.acquireKey = 1;
+            shared.frame.releaseKey = 0;
+            shared.capturedMilliseconds = header.capturedMilliseconds;
+            std::lock_guard<std::mutex> guard(colorLock_);
+            color_ = shared;
+            colorConnected_ = true;
+         }
       }
       std::lock_guard<std::mutex> guard(depthLock_);
       depth_.reason = DepthReason::Stopped;

@@ -490,7 +490,8 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
       }
       DWORD size = 0;
       state.resolved = manual_map_bridge_address(pid, &state.bridge, &size)
-         && state.bridge != 0 && size > BridgeSharedOffset + sizeof(BridgeSharedDepth);
+         && state.bridge != 0
+         && size > BridgeSharedColorOffset + sizeof(BridgeSharedColor);
       if (!state.resolved) {
          static int resolveNoise = 0;
          if (resolveNoise++ < 3) { std::printf("EXTERNAL shared-read bridge-not-found pid=%u\n", pid);
@@ -535,6 +536,28 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
    header.capturedMilliseconds = GetTickCount64();
    // The handle rides in the field the pipe already carries as a 64-bit word.
    header.drawVertices = handle;
+
+   // Colour rides beside it, published on the same Present call. A record that is
+   // absent, mid-write or malformed simply leaves the fields zero and the overlay
+   // keeps its window capture.
+   BridgeSharedColor colour{};
+   if (ReadProcessMemory(state.process,
+      reinterpret_cast<LPCVOID>(state.bridge + BridgeSharedColorOffset),
+      &colour, sizeof(colour), nullptr)
+      && colour.sequence != 0 && (colour.sequence & 1U) == 0) {
+      const std::uint64_t colourHandle = bridge_field(colour.handle, key, BridgeLaneColorHandle);
+      const std::uint32_t colourWidth = bridge_field32(colour.width, key, BridgeLaneColorWidth);
+      const std::uint32_t colourHeight = bridge_field32(colour.height, key, BridgeLaneColorHeight);
+      if (colourHandle != 0 && colourWidth > 0 && colourHeight > 0
+         && colourWidth <= 8192 && colourHeight <= 8192) {
+         header.colorHandle = colourHandle;
+         header.colorAdapter = bridge_field(colour.adapter, key, BridgeLaneColorAdapter);
+         header.colorFrame = bridge_field(colour.frame, key, BridgeLaneColorFrame);
+         header.colorWidth = colourWidth;
+         header.colorHeight = colourHeight;
+         header.colorFormat = bridge_field32(colour.format, key, BridgeLaneColorFormat);
+      }
+   }
    return true;
 }
 

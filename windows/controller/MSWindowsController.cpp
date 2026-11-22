@@ -217,37 +217,66 @@ static void defaults()
       }
    }
 
-   const std::string key = MS_STR(0x0203, "EffectSearchPaths=");
-   const std::size_t line = text.find(key);
-   if (line != std::string::npos) {
-      const std::size_t end = text.find('\n', line);
-      const std::string current = text.substr(line + key.size(),
-         end == std::string::npos ? std::string::npos : end - (line + key.size()));
-      if (current == wanted) return;
-   } else if (text.empty()) {
-      // nothing to preserve; the block below writes a fresh file
+   // Effects are compiled at startup, one at a time. With a whole library mirrored
+   // into the kit that is hundreds of compiles before the first frame. ReShade can
+   // skip every effect the preset does not use and compile one the moment it is
+   // switched on; the cache lives beside the person's effects so an update that
+   // wipes the kit does not throw away everything already compiled.
+   wchar_t profilePath[32768]{};
+   std::wstring cacheFolder;
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profilePath, 32768) > 0) {
+      cacheFolder = std::wstring(profilePath) + L"\\PrismShade\\cache\\reshade";
+      std::error_code created;
+      std::filesystem::create_directories(cacheFolder, created);
    }
+   const std::string cacheValue = cacheFolder.empty()
+      ? std::string() : std::filesystem::path(cacheFolder).u8string();
+
+   const bool crlfFile = text.find("\r\n") != std::string::npos;
+   bool changed = false;
+   const auto set_value = [&](const std::string &name, const std::string &value) {
+      if (value.empty()) return;
+      const std::string prefix = name + "=";
+      const std::size_t at = text.find(prefix);
+      if (at != std::string::npos) {
+         const std::size_t end = text.find('\n', at);
+         const std::size_t stop = end == std::string::npos ? text.size() : end;
+         // Compare without the carriage return; a value that matches on CRLF must
+         // not rewrite the file on every session.
+         const bool crlf = stop > at && text[stop - 1] == '\r';
+         const std::size_t length = stop - at - prefix.size() - (crlf ? 1 : 0);
+         if (text.compare(at + prefix.size(), length, value) == 0) return;
+         text.replace(at, stop - at, prefix + value + (crlf ? "\r" : ""));
+      } else {
+         if (!text.empty() && text.back() != '\n') text += crlfFile ? "\r\n" : "\n";
+         text += prefix + value + (crlfFile ? "\r\n" : "\n");
+      }
+      changed = true;
+   };
 
    if (text.empty()) {
       FILE *file = open_file(config.c_str(), L"w");
       if (!file) return;
-      // Written in pieces: the template is a configuration map, and a format string
-      // with %s in it cannot be protected.
       std::fputs(MS_STR(0x0210, "[GENERAL]\nEffectSearchPaths="), file);
       std::fputs(wanted.c_str(), file);
       std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
-                               "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
+                               "PresetPath=.\\PrismShadePreset.ini\n"
+                               "SkipLoadingDisabledEffects=1\nNoEffectCache=0\n"), file);
+      if (!cacheValue.empty()) {
+         std::fputs("IntermediateCachePath=", file);
+         std::fputs(cacheValue.c_str(), file);
+         std::fputs("\n", file);
+      }
+      std::fputs(MS_STR(0x0212, "\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
       std::fclose(file);
       return;
    }
 
-   const std::size_t at = text.find(key);
-   if (at != std::string::npos) {
-      const std::size_t end = text.find('\n', at);
-      text.replace(at, end == std::string::npos ? std::string::npos : end - at, key + wanted);
-   } else {
-      text += MS_STR(0x0204, "\nEffectSearchPaths=") + wanted + "\n";
-   }
+   set_value(MS_STR(0x0213, "EffectSearchPaths"), wanted);
+   set_value("SkipLoadingDisabledEffects", "1");
+   set_value("NoEffectCache", "0");
+   set_value("IntermediateCachePath", cacheValue);
+   if (!changed) return;
 
    FILE *file = open_file(config.c_str(), L"w");
    if (!file) return;

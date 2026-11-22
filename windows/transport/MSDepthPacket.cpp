@@ -26,6 +26,13 @@ DepthPacket encode_depth(const DepthHeader &header)
    put(packet, 32, header.frame, 8);
    put(packet, 40, header.capturedMilliseconds, 8);
    put(packet, 48, header.drawVertices, 8);
+   put(packet, 56, header.colorHandle, 8);
+   put(packet, 64, header.colorAdapter, 8);
+   put(packet, 72, header.colorFrame, 8);
+   put(packet, 80, header.colorWidth, 4);
+   put(packet, 84, header.colorHeight, 4);
+   put(packet, 88, header.colorFormat, 4);
+   put(packet, 92, 0, 4);
    return packet;
 }
 
@@ -41,7 +48,7 @@ std::uint32_t depth_payload_bytes(const DepthHeader &header)
 bool decode_depth(const DepthPacket &packet, DepthHeader &header)
 {
    const bool identity = get(packet, 0, 4) == 0x50445350U && get(packet, 4, 4) == 1
-      && get(packet, 8, 4) == DepthHeaderSize && get(packet, 56, 8) == 0;
+      && get(packet, 8, 4) == DepthHeaderSize && get(packet, 92, 4) == 0;
    if (!identity) return false;
    DepthHeader candidate{};
    candidate.reason = static_cast<DepthReason>(get(packet, 12, 4));
@@ -52,6 +59,12 @@ bool decode_depth(const DepthPacket &packet, DepthHeader &header)
    candidate.frame = get(packet, 32, 8);
    candidate.capturedMilliseconds = get(packet, 40, 8);
    candidate.drawVertices = get(packet, 48, 8);
+   candidate.colorHandle = get(packet, 56, 8);
+   candidate.colorAdapter = get(packet, 64, 8);
+   candidate.colorFrame = get(packet, 72, 8);
+   candidate.colorWidth = static_cast<std::uint32_t>(get(packet, 80, 4));
+   candidate.colorHeight = static_cast<std::uint32_t>(get(packet, 84, 4));
+   candidate.colorFormat = static_cast<std::uint32_t>(get(packet, 88, 4));
    const bool knownReason = candidate.reason <= DepthReason::Stopped
       || candidate.reason == DepthReason::SharedDepth
       || candidate.reason == DepthReason::DepthBytes;

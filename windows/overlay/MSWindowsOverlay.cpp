@@ -769,7 +769,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
    }
    OverlayFeed feed(targetPid);
-   bool colorFeedWanted = !preview && !windowCapture; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
+   // The client publishes its own colour from the same Present hook that carries
+   // depth. Try that line first in every mode; window capture stays the fallback
+   // and keeps running underneath, so a producer that stops costs one frame.
+   bool colorFeedWanted = !preview; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
    OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
@@ -866,7 +869,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
-         const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
+         const std::uint64_t adapter = preview ? 0 : (hasColor ? color.frame.adapter : 0);
          // ReShade cannot live in the client (unsigned image, error 577), so it
          // runs here, in the overlay's own process, and hooks this window's
          // swapchain.  The add-on binds the depth the renderer publishes through

@@ -2,6 +2,7 @@
 #include "MSDepthPublisher.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSWindowsPipe.h"
+#include "../transport/MSDepthPacket.h"
 #include "../platform/MSProcessLog.h"
 
 #include <dxgi.h>
@@ -126,7 +127,11 @@ static TextureFormat texture_format(DXGI_FORMAT format)
 void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11Texture2D *source, std::uint64_t frameIndex, std::uint64_t capturedMilliseconds)
 {
-   if (!connected) return;
+   // The bridge path is the product path: one shared texture and a plain record
+   // on the client's Present thread. No worker, no pipe, nothing that can take
+   // the client down when the overlay is gone.
+   const bool bridged = publisher_bridge_active();
+   if (!bridged && !connected) return;
    D3D11_TEXTURE2D_DESC sourceDesc{};
    source->GetDesc(&sourceDesc);
    const auto format = texture_format(sourceDesc.Format);
@@ -172,8 +177,6 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
       resourceConnection = session;
       ++generation;
    }
-   std::unique_lock<SrwMutex> guard(mailbox, std::try_to_lock);
-   if (!guard) return;
    const HRESULT acquired = ownership->AcquireSync(0, 0);
    if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) shared.Reset();
    if (acquired != S_OK) return;
@@ -183,6 +186,13 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
       shared.Reset();
       return;
    }
+   if (bridged) {
+      publisher_shared_color(sharedHandle, descriptor.Width, descriptor.Height,
+         static_cast<std::uint64_t>(format), adapter, frameIndex);
+   }
+   if (!connected) return;
+   std::unique_lock<SrwMutex> guard(mailbox, std::try_to_lock);
+   if (!guard) return;
    ColorFrame frame{};
    frame.capturedMilliseconds = capturedMilliseconds;
    frame.frame.flags = ColorValid | ViewportValid | KeyedMutex;

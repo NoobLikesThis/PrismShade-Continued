@@ -53,6 +53,25 @@ void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    record->sequence = record->sequence + 1;
 }
 
+void publisher_shared_color(std::uint64_t handle, std::uint32_t width,
+   std::uint32_t height, std::uint32_t format, std::uint64_t adapter, std::uint64_t frame)
+{
+   if (bridgeBase == 0 || bridgeSize < BridgeSharedColorOffset + sizeof(BridgeSharedColor)) return;
+   auto *record = reinterpret_cast<volatile BridgeSharedColor *>(
+      static_cast<std::uintptr_t>(bridgeBase) + BridgeSharedColorOffset);
+   record->sequence = record->sequence + 1;
+   MemoryBarrier();
+   record->handle = bridge_field(handle, bridgeKey, BridgeLaneColorHandle);
+   record->frame = bridge_field(frame, bridgeKey, BridgeLaneColorFrame);
+   record->adapter = bridge_field(adapter, bridgeKey, BridgeLaneColorAdapter);
+   record->width = bridge_field32(width, bridgeKey, BridgeLaneColorWidth);
+   record->height = bridge_field32(height, bridgeKey, BridgeLaneColorHeight);
+   record->format = bridge_field32(format, bridgeKey, BridgeLaneColorFormat);
+   record->reserved = 0;
+   MemoryBarrier();
+   record->sequence = record->sequence + 1;
+}
+
 bool publisher_bridge_active()
 {
    return bridgeBase != 0;

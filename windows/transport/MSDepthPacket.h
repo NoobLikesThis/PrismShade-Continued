@@ -26,9 +26,18 @@ struct DepthHeader {
    std::uint64_t frame = 0;
    std::uint64_t capturedMilliseconds = 0;
    std::uint64_t drawVertices = 0;
+   // The client's own colour, published on the same Present hook as the depth.
+   // Zero means the client is not publishing it and the overlay keeps capturing.
+   std::uint64_t colorHandle = 0;
+   std::uint64_t colorAdapter = 0;
+   std::uint64_t colorFrame = 0;
+   std::uint32_t colorWidth = 0;
+   std::uint32_t colorHeight = 0;
+   std::uint32_t colorFormat = 0;   // TextureFormat, not DXGI_FORMAT
+   std::uint32_t colorReserved = 0;
 };
 
-constexpr std::size_t DepthHeaderSize = 64;
+constexpr std::size_t DepthHeaderSize = 96;
 
 // Frame block the runtime stores into the bridge page the injector commits in
 // the target.  The writer is the client's own render thread, so it performs
@@ -87,7 +96,22 @@ struct BridgeSharedDepth {
    std::uint32_t format;
    std::uint32_t reserved;
 };
+
+// The client's backbuffer, copied on the same Present call that publishes depth.
+// Same shape as the depth record, one more field for the adapter LUID so the
+// overlay opens it on the device that made it.
+struct BridgeSharedColor {
+   volatile std::uint64_t sequence;
+   std::uint64_t handle;
+   std::uint64_t frame;
+   std::uint64_t adapter;
+   std::uint32_t width;
+   std::uint32_t height;
+   std::uint32_t format;
+   std::uint32_t reserved;
+};
 constexpr std::size_t BridgeSharedOffset = 0x380;
+constexpr std::size_t BridgeSharedColorOffset = 0x1DC0;
 
 // Trampoline handoff.  The runtime resolves the entry, reads its prologue and
 // publishes what it decoded; the host copies the bytes, rebases the RIP-relative
@@ -149,7 +173,13 @@ enum BridgeLane : unsigned {
    BridgeLaneSharedHandle,
    BridgeLaneSharedWidth,
    BridgeLaneSharedHeight,
-   BridgeLaneSharedFormat
+   BridgeLaneSharedFormat,
+   BridgeLaneColorHandle,
+   BridgeLaneColorFrame,
+   BridgeLaneColorWidth,
+   BridgeLaneColorHeight,
+   BridgeLaneColorFormat,
+   BridgeLaneColorAdapter
 };
 
 
