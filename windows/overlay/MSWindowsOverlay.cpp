@@ -351,19 +351,40 @@ static UINT requested_output_height()
 
 // Grow the overlay's rect around the game's centre so the window is the output
 // size and the capture keeps its aspect.
-static void scale_output_rect(RECT &bounds, UINT heightTarget)
+static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
 {
    const LONG width = bounds.right - bounds.left;
    const LONG height = bounds.bottom - bounds.top;
    if (width <= 0 || height <= 0) return;
+   if (static_cast<UINT>(height) >= heightTarget) return;   // already at least that tall
+
    const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
-   const LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
+   LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
+   LONG scaledHeight = static_cast<LONG>(heightTarget);
    const LONG centreX = (bounds.left + bounds.right) / 2;
    const LONG centreY = (bounds.top + bounds.bottom) / 2;
+
+   // Fit the grown window to the display it is on. An overlay larger than the
+   // screen is an overlay with its edges cut off, and the person cannot see the
+   // whole frame to know why - the crash-free version of the same mistake.
+   MONITORINFO monitor{};
+   monitor.cbSize = sizeof(monitor);
+   if (GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor)) {
+      const LONG availableWidth = monitor.rcWork.right - monitor.rcWork.left;
+      const LONG availableHeight = monitor.rcWork.bottom - monitor.rcWork.top;
+      const double fit = std::min(1.0,
+         std::min(static_cast<double>(availableWidth) / std::max(1L, scaledWidth),
+            static_cast<double>(availableHeight) / std::max(1L, scaledHeight)));
+      if (fit < 1.0) {
+         scaledWidth = static_cast<LONG>(static_cast<double>(scaledWidth) * fit);
+         scaledHeight = static_cast<LONG>(static_cast<double>(scaledHeight) * fit);
+      }
+   }
+
    bounds.left = centreX - scaledWidth / 2;
    bounds.right = bounds.left + scaledWidth;
-   bounds.top = centreY - static_cast<LONG>(heightTarget) / 2;
-   bounds.bottom = bounds.top + static_cast<LONG>(heightTarget);
+   bounds.top = centreY - scaledHeight / 2;
+   bounds.bottom = bounds.top + scaledHeight;
 }
 
 static bool near_byte(unsigned char observed, unsigned char expected)
@@ -1104,7 +1125,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // Output scaling: the window is grown around the game's centre and the
          // capture keeps its own region, so the draw is what scales.
-         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight);
+         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
          const char *state = !currentColor ? "color-unavailable-or-stale"
             : !currentDepth ? "depth-unavailable-or-stale"
             : !targetReady ? "target-unavailable-or-minimized"
