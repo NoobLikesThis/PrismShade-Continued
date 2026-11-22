@@ -361,6 +361,185 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    record->sequence = record->sequence + 1;
 }
 
+
+// ── colour lane ──────────────────────────────────────────────────────────────
+// The client's own back buffer, copied on its Present thread and published
+// beside the depth.  The overlay imports it and stops window capture while it is
+// live, so the effects see the frame the game actually rendered - no borders, no
+// DWM scaling, no capture latency.
+//
+// This image has no CRT and cannot log, so every refusal leaves its branch
+// number in the bridge at BridgeColorStatusOffset, which the overlay prints.
+static ID3D11Texture2D *gColorShared = nullptr;
+static ID3D11Device *gColorDevice = nullptr;
+static D3D11_TEXTURE2D_DESC gColorDescription{};
+static std::uint64_t gColorHandle = 0;
+static std::uint64_t gColorAdapter = 0;
+static std::uint64_t gColorGeneration = 0;
+
+static std::uint32_t colour_format(DXGI_FORMAT format)
+{
+   switch (format) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 1;   // Rgba8
+      case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 2;   // Bgra8
+      case DXGI_FORMAT_R10G10B10A2_UNORM: return 3;                                      // Rgb10a2
+      case DXGI_FORMAT_R16G16B16A16_FLOAT: return 4;                                     // Rgba16Float
+      default: return 0;
+   }
+}
+
+static void publish_colour_status(std::uint32_t reason, const D3D11_TEXTURE2D_DESC *desc)
+{
+   if (!gBridge.usable()) return;
+   if (gBridge.size < pw::BridgeColorStatusOffset + sizeof(pw::BridgeColorStatus)) return;
+   auto *record = reinterpret_cast<volatile pw::BridgeColorStatus *>(
+      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeColorStatusOffset);
+   record->sequence = record->sequence + 1;
+   MemoryBarrier();
+   record->reason = reason;
+   record->dxgiFormat = desc != nullptr ? static_cast<std::uint32_t>(desc->Format) : 0;
+   record->samples = desc != nullptr ? desc->SampleDesc.Count : 0;
+   record->width = desc != nullptr ? desc->Width : 0;
+   record->height = desc != nullptr ? desc->Height : 0;
+   record->reserved = 0;
+   MemoryBarrier();
+   record->sequence = record->sequence + 1;
+}
+
+static void publish_colour_record(std::uint64_t handle, std::uint32_t width,
+   std::uint32_t height, std::uint32_t format, std::uint64_t adapter, std::uint64_t frame)
+{
+   if (!gBridge.usable()) return;
+   if (gBridge.size < pw::BridgeSharedColorOffset + sizeof(pw::BridgeSharedColor)) return;
+   auto *record = reinterpret_cast<volatile pw::BridgeSharedColor *>(
+      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeSharedColorOffset);
+   record->sequence = record->sequence + 1;
+   MemoryBarrier();
+   record->handle = pw::bridge_field(handle, gBridge.key, pw::BridgeLaneColorHandle);
+   record->frame = pw::bridge_field(frame, gBridge.key, pw::BridgeLaneColorFrame);
+   record->adapter = pw::bridge_field(adapter, gBridge.key, pw::BridgeLaneColorAdapter);
+   record->width = pw::bridge_field32(width, gBridge.key, pw::BridgeLaneColorWidth);
+   record->height = pw::bridge_field32(height, gBridge.key, pw::BridgeLaneColorHeight);
+   record->format = pw::bridge_field32(format, gBridge.key, pw::BridgeLaneColorFormat);
+   record->reserved = 0;
+   MemoryBarrier();
+   record->sequence = record->sequence + 1;
+}
+
+// Creates the shared surface, or nothing.  Called on the render thread, once per
+// size or device change rather than once per frame.
+static bool build_colour_shared(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
+{
+   if (gColorShared != nullptr) { gColorShared->Release(); gColorShared = nullptr; }
+   D3D11_TEXTURE2D_DESC description = source;
+   description.MipLevels = 1;
+   description.ArraySize = 1;
+   description.Usage = D3D11_USAGE_DEFAULT;
+   description.CPUAccessFlags = 0;
+   description.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+   description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+   description.SampleDesc.Count = 1;
+   description.SampleDesc.Quality = 0;
+   ID3D11Texture2D *created = nullptr;
+   if (FAILED(device->CreateTexture2D(&description, nullptr, &created)) || created == nullptr) {
+      publish_colour_status(3, &source);   // 3: create-texture
+      return false;
+   }
+   IDXGIResource *resource = nullptr;
+   HANDLE token = nullptr;
+   std::uint64_t adapter = 0;
+   if (SUCCEEDED(created->QueryInterface(__uuidof(IDXGIResource),
+          reinterpret_cast<void **>(&resource))) && resource != nullptr) {
+      resource->GetSharedHandle(&token);
+      resource->Release();
+   }
+   IDXGIDevice *dxgiDevice = nullptr;
+   IDXGIAdapter *dxgiAdapter = nullptr;
+   DXGI_ADAPTER_DESC adapterDesc{};
+   if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice),
+          reinterpret_cast<void **>(&dxgiDevice))) && dxgiDevice != nullptr) {
+      if (SUCCEEDED(dxgiDevice->GetAdapter(&dxgiAdapter)) && dxgiAdapter != nullptr) {
+         if (SUCCEEDED(dxgiAdapter->GetDesc(&adapterDesc))) {
+            std::memcpy(&adapter, &adapterDesc.AdapterLuid, sizeof(adapter));
+         }
+         dxgiAdapter->Release();
+      }
+      dxgiDevice->Release();
+   }
+   if (token == nullptr) {
+      created->Release();
+      publish_colour_status(4, &source);   // 4: shared-handle
+      return false;
+   }
+   gColorShared = created;
+   gColorDevice = device;
+   gColorDescription = description;
+   gColorHandle = reinterpret_cast<std::uint64_t>(token);
+   gColorAdapter = adapter;
+   ++gColorGeneration;
+   return true;
+}
+
+static void export_colour(ID3D11Device *device, ID3D11DeviceContext *context,
+   ID3D11Texture2D *source, std::uint64_t frame)
+{
+   if (device == nullptr || context == nullptr || source == nullptr) return;
+   D3D11_TEXTURE2D_DESC description{};
+   source->GetDesc(&description);
+   const std::uint32_t format = colour_format(description.Format);
+   if (format == 0) { publish_colour_status(1, &description); return; }          // 1: format
+   if (description.SampleDesc.Count != 1) { publish_colour_status(2, &description); return; }  // 2: multisample
+   const bool rebuild = gColorShared == nullptr || gColorDevice != device
+      || gColorDescription.Width != description.Width
+      || gColorDescription.Height != description.Height
+      || gColorDescription.Format != description.Format;
+   if (rebuild && !build_colour_shared(device, description)) return;
+   IDXGIKeyedMutex *ownership = nullptr;
+   if (FAILED(gColorShared->QueryInterface(__uuidof(IDXGIKeyedMutex),
+          reinterpret_cast<void **>(&ownership))) || ownership == nullptr) {
+      publish_colour_status(5, &description);   // 5: keyed-mutex
+      return;
+   }
+   const HRESULT acquired = ownership->AcquireSync(0, 0);
+   if (acquired != S_OK) {
+      ownership->Release();
+      publish_colour_status(6, &description);   // 6: acquire
+      return;
+   }
+   context->CopyResource(gColorShared, source);
+   context->Flush();
+   const HRESULT released = ownership->ReleaseSync(1);
+   ownership->Release();
+   if (FAILED(released)) {
+      publish_colour_status(7, &description);   // 7: release
+      return;
+   }
+   publish_colour_status(0, &description);      // 0: published
+   publish_colour_record(gColorHandle, gColorDescription.Width, gColorDescription.Height,
+      format, gColorAdapter, frame);
+}
+
+// Reads the swap chain's back buffer and hands it to the export.  The reference
+// is dropped before the real Present is called: DXGI refuses a chain whose
+// buffer is still held for rendering.
+static void export_back_buffer(IDXGISwapChain *swap, std::uint64_t frame)
+{
+   if (swap == nullptr || gDevice == nullptr || gContext == nullptr) return;
+   ID3D11Texture2D *back = nullptr;
+   __try {
+      if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+             reinterpret_cast<void **>(&back))) || back == nullptr) {
+         publish_colour_status(8, nullptr);   // 8: no back buffer
+         return;
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      publish_colour_status(9, nullptr);      // 9: back buffer faulted
+      return;
+   }
+   export_colour(gDevice, gContext, back, frame);
+   back->Release();
+}
+
 static void emit_absolute_jump(unsigned char *at, const void *target);
 
 // Copies the displaced prologue into the trampoline page and returns it, without
@@ -1742,6 +1921,10 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
    gFrame.fetch_add(1, std::memory_order_relaxed);
+   // The back buffer is complete at this point: this is the client's own colour,
+   // copied on its own render thread.  The overlay uses it instead of capturing
+   // the window while it is live.
+   export_back_buffer(swap, gFrame.load(std::memory_order_relaxed));
    const bool heartbeatOnly = gBodyStage == 1;
    if (heartbeatOnly)
       publish_record(gHandle, 0, 0, 0, gFrame.load(std::memory_order_relaxed));
