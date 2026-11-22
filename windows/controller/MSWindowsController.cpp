@@ -42,6 +42,14 @@ static bool hookCapture = false;
 // client goes with it.  Closing PrismShade used to leave an untethered client
 // running with a flipped context table and no owner.
 
+// Whether ending a session ends the game with it. Read from the environment the
+// launcher sets; both the job object and end_session consult this one value.
+static bool close_with_app()
+{
+   wchar_t flag[8]{};
+   return GetEnvironmentVariableW(L"PRISMSHADE_CLOSE_ROBLOX", flag, 8) > 0 && flag[0] == L'1';
+}
+
 static NOTIFYICONDATAW tray{};
 static constexpr wchar_t RunKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 
@@ -239,9 +247,7 @@ static bool begin(Session &session, bool control)
    // Whether closing PrismShade closes the game with it. The launcher passes the
    // person's choice in the environment; the default is to leave the game running.
    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-   wchar_t closeFlag[8]{};
-   const bool closeWithApp = GetEnvironmentVariableW(L"PRISMSHADE_CLOSE_ROBLOX", closeFlag, 8) > 0
-      && closeFlag[0] == L'1';
+   const bool closeWithApp = close_with_app();
    if (closeWithApp) {
       limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
    }
@@ -322,6 +328,15 @@ static void finish(Session &session)
          std::fprintf(stderr, "ERROR capture stop failed target=%lu; see loader output\n", session.pid);
    }
    session.started = false;
+   // Leaving the game running is the default. The launcher's switch decides, and it
+   // reaches here through the same variable the job object reads: before this,
+   // stopping a session closed the client whatever the switch said, because this
+   // function asked it to close and then killed it.
+   if (!close_with_app()) {
+      std::printf("TARGET left running pid=%lu close-with-app=0\n", session.pid);
+      return;
+   }
+
    // The job object only fires when this process's handle table closes, and the
    // controller deliberately keeps running between sessions - so a hung client
    // outlived it.  Ask first, kill only if asking fails: a hard TerminateProcess
