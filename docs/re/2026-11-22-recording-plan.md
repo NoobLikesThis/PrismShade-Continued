@@ -36,47 +36,47 @@ Media Foundation rather than bundling ffmpeg: it ships with Windows, no extra
 binary, no extra licence, and H.264 encoding is hardware accelerated on every GPU
 this build targets.
 
-## The problem the macOS file sizes hide
+## What the macOS build actually stores — the codec, read from source
 
-**Checked the macOS source rather than guessing:** it is not compressed. The blit
-writes the depth texture at its own size, `float32` per sample
-(`MSCapture.mm`, `destinationBytesPerRow: _depthWidth * sizeof(float)`). Takes
-stay small there only because the depth surface that engine sees is smaller than
-the colour frame — the game's own depth is lower resolution than its output. Ours
-arrives at full resolution, so copying the format exactly would make our takes
-**bigger** than the macOS ones, not the same.
+My first read was wrong and the source says so. `MSCapture.mm` blits raw `float32`
+into the staging buffer, but what reaches the file goes through
+`engine/capture/MSCaptureFormat.cpp`, which is a depth codec of its own:
 
-Colour at 1080p60 is about 12 Mbit/s — a few hundred megabytes a minute, fine.
+1. **Quantise.** Drop the lowest **5 bits** of the float's 23-bit mantissa, and map
+   anything that is not a positive finite number to zero. The header comment gives
+   the reason: a floor seen from above needs neighbouring-pixel differences of
+   about 0.05%, and 2^-18 is 0.0004% — enough to keep normals recoverable, smooth
+   enough to compress.
+2. **Predict.** Median-edge-detector — follow the continuing side along an edge,
+   the plane through three neighbours on a smooth surface — and zigzag the
+   residuals.
+3. **Split into four byte planes**, low byte first, so the high planes are nearly
+   constant and the low planes carry the detail.
+4. **Pack with LZFSE**, or store the planes as they are when packing does not make
+   them smaller.
 
-Depth is the problem. A 1080p `R32_FLOAT` frame is 8.3 MB; at 60 fps that is
-**500 MB per second**.
+That is the 60 MB per 15 seconds, and it is the thing to port. A generic compressor
+over raw floats would not come close.
 
-So the depth sidecar is where we improve on the reference rather than copy it:
+## Porting the codec to Windows
 
-| scheme | bytes/sample | 1080p frame | 60 fps |
-| --- | --- | --- | --- |
-| raw `R32_FLOAT` (what macOS writes) | 4 | 8.3 MB | 500 MB/s |
-| **`R16_UNORM`, quantised** | 2 | 4.1 MB | 250 MB/s |
-| `R16_UNORM` at half resolution | 2 | 1.0 MB | 62 MB/s |
-| `R16_UNORM` at quarter resolution | 2 | 0.26 MB | 15 MB/s |
+| macOS | Windows |
+| --- | --- |
+| quantise, MED, zigzag, byte planes | the same code; it is portable C++ |
+| `LZFSE` (`<compression.h>`) | **`RtlCompressBuffer`** (XPRESS / LZNT1), ntdll |
+| `MSCaptureHeader` / `MSCaptureFrame` | identical structs, same magic, same order |
+| `ms_capture_file_write_frame` | identical record layout |
 
-Recommendation: **`R16_UNORM` quantised in the buffer's own space, at half
-resolution by default, quarter selectable.** That is 8× smaller than the macOS
-equivalent at the same resolution, and the quantisation is honest: depth is
-already reversed-Z and the quantiser is applied per take to the observed range,
-which the header records.
+`RtlCompressBuffer` ships with Windows, needs no bundled library and no licence
+decision, and `RtlDecompressBuffer` reads it back. If its ratio disappoints
+against LZFSE, the fallback is to keep the byte planes uncompressed — still about
+4× smaller than raw floats, just not 60 MB per 15 seconds.
 
-Two optional extras, both cheap and both measurable before shipping:
-
-- **Per-frame RLE.** Sky and flat ground are long runs of the same value; a
-  fast RLE pass over the quantised rows buys a lot on outdoor scenes and costs
-  little CPU. Only if it measures faster than the disk it saves.
-- **Delta against the previous frame**, RLE'd. Motion in depth is slow, so the
-  deltas are mostly zero. More work, better ratio, and it makes random access
-  worse — only worth it if the user asks for longer takes.
-
-Default stays plain `R16_UNORM` rows: predictable size, seekable, no decode
-pass.
+**Size expectation to measure, not assume:** 60 MB over 900 frames is about 67 KB
+a frame. At 1080p that is ~0.03 bytes per pixel, which only predictor-plus-entropy
+reaches. First milestone encodes a fixed 300-frame capture and prints bytes per
+frame against that number. If it lands far off, the gap is the entropy stage, and
+the fix is a different `RtlCompressBuffer` format rather than a new codec.
 
 ## Shape of the feature
 
