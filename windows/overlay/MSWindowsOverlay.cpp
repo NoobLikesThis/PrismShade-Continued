@@ -503,9 +503,18 @@ static void switch_input(HWND window, bool wanted, bool takeFocus = true)
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
-// This handles physical keyboard input even when WM_HOTKEY is not delivered.
+//
+// Disabled. The chord was the only way into the menu before the add-on started
+// saying when its menu was on screen, and it collided with ReShade's own overlay key:
+// the same press opened ReShade's window and switched our input, took focus from the
+// game, and made the overlay hide itself. The menu now owns the switch; this stays
+// as a shell so the wiring can come back if a chord is ever needed again.
 static void poll_input_shortcut(HWND window)
 {
+   (void)window;
+   return;
+#if 0
+
    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
    const bool modifiers = down(VK_CONTROL) == ((inputModifiers & MOD_CONTROL) != 0)
       && down(VK_SHIFT) == ((inputModifiers & MOD_SHIFT) != 0)
@@ -522,6 +531,7 @@ static void poll_input_shortcut(HWND window)
    // open. The chord waits until the menu has been gone for a second.
    const bool menuOwnsInput = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1200;
    if (!menuOwnsInput && inputShortcut.poll(held, true)) switch_input(window, !editing);
+#endif
 }
 
 // Registers the chord while the overlay is shown and releases it while it is
@@ -539,7 +549,9 @@ static void sync_input_hotkey(HWND window, bool shown, FILE *log)
    // Registered whether or not the menu is up: the chord is how the menu is
    // opened, so gating it on the menu being visible made it dead on arrival.
    (void)shown;
-   const bool wanted = inputKey != 0;
+   // Never registered: a global hotkey on the same key as ReShade's overlay toggle
+   // swallows the press before ReShade sees it.
+   const bool wanted = false;
    if (wanted && !inputHotkeyRegistered) {
       inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
       if (!inputHotkeyRegistered && !inputFailureLogged) {
@@ -1202,7 +1214,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             log_foreground(log, foregroundWindow, foreground, now - started);
             std::fflush(log);
          }
-         const bool focused = ownsForeground || unseenForeground;
+         // While the add-on says its menu is on screen, the person is using our
+         // window - so the game is not in front, and "game inactive" is the normal
+         // state, not a reason to disappear. Hiding there is what made the menu
+         // blink: click, hide, click, show.
+         const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1200;
+         const bool focused = ownsForeground || unseenForeground || menuOpen;
          if (focused) inactiveSince = 0;
          else if (inactiveSince == 0) inactiveSince = now;
          const bool active = focused || now - inactiveSince < inactiveGraceMilliseconds;
