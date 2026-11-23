@@ -962,7 +962,7 @@ int prismshade_overlay_main(HINSTANCE instance)
       if (windowCapture && colorFeedWanted && hasColor && capture.active()) {
          capture.stop();
          haveActiveRegion = false;
-         std::fputs("CAPTURE paused: client colour is live\n", log);
+         std::fputs(MS_STR(0x0303, "CAPTURE paused: client colour is live\n"), log);
          std::fflush(log);
       }
       if (windowCapture && !(colorFeedWanted && hasColor)) {
@@ -1153,7 +1153,7 @@ int prismshade_overlay_main(HINSTANCE instance)
                case 255: why = "never-ran"; break;
                default: break;
             }
-            std::fprintf(log, "COLOUR none reason=%s dxgi-format=%u samples=%u\n",
+            std::fprintf(log, MS_STR(0x0304, "COLOUR none reason=%s dxgi-format=%u samples=%u\n"),
                why, dxgi, samples);
             std::fflush(log);
          }

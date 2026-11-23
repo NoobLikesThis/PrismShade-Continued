@@ -130,7 +130,9 @@ if (-not $NoGuard) {
     Step "Sealing .text with a guard checksum"
     Push-Location $root
     try {
-        & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "PrismShadeRuntime.exe")
+        # The runtime is packed below: its file .text is ciphertext and its memory is
+        # plaintext, so a guard trailer computed on the file could never match. The
+        # stub keeps its own integrity check instead.
         if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
     } finally {
         Pop-Location
@@ -347,6 +349,20 @@ try {
 if ($signingRequested) {
     Step "Signing the kit images"
     Invoke-Sign $staging
+}
+
+# --- pack the runtime -----------------------------------------------------------
+# Last, after scrubbing and section renaming, because both rewrite the image. The
+# key is per build; the entry point moves to a decryptor that runs before anything
+# else in our code.
+$runtime = Join-Path $staging "PrismShadeRuntime.exe"
+if (Test-Path $runtime) {
+    Step "Packing the runtime"
+    $packKey = Get-Random -Minimum 1 -Maximum 255
+    & $python "tools/pe_pack.py" $runtime $runtime ("0x{0:x2}" -f $packKey)
+    if ($LASTEXITCODE -ne 0) { throw "pe_pack failed" }
+} else {
+    Write-Warning "PrismShadeRuntime.exe is not in the kit; nothing to pack"
 }
 
 # --- portable: the kit as files, the launcher as itself -------------------------

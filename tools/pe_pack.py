@@ -1,0 +1,139 @@
+"""XOR-packs the .text of an x64 PE with a per-build key and prepends a decryptor.
+
+What this does, precisely:
+
+* the file's .text bytes are XOR-encrypted with a random key
+* .text is marked writable in memory (the loader has to be able to write the
+  decrypted bytes, and a stub cannot call VirtualProtect without an import)
+* a new section `.pks` is appended holding ~57 bytes of position-independent
+  machine code, and the entry point is moved to it
+* at run time the stub computes its image base, decrypts .text in place, then
+  jumps to the original entry
+
+Limits, stated plainly - this is not a commercial virtualiser:
+
+* the key sits in the stub, so a reader who finds the stub can decrypt the file
+* .text is writable while the image lives, which is itself a signal to a scanner
+* a debugger that breaks after the decrypt sees ordinary code
+
+It raises the cost of a static read; it does not make the image unreadable.
+"""
+
+import struct
+import sys
+
+
+def align(value, boundary):
+    return (value + boundary - 1) & ~(boundary - 1)
+
+
+def sections(data, pe, nsec, opt, optsz):
+    magic, = struct.unpack_from('<H', data, opt)
+    dirs = opt + (112 if magic == 0x20b else 96)
+    sbase = opt + optsz
+    out = []
+    for index in range(nsec):
+        at = sbase + index * 40
+        name = data[at:at + 8].rstrip(b'\0').decode('latin1')
+        vsize, va, rsize, raw = struct.unpack_from('<IIII', data, at + 8)
+        characteristics, = struct.unpack_from('<I', data, at + 36)
+        out.append({'at': at, 'name': name, 'vsize': vsize, 'va': va,
+                    'rsize': rsize, 'raw': raw, 'characteristics': characteristics})
+    return dirs, sbase, out
+
+
+def build_stub(stub_va, text_va, text_size, key, original_entry):
+    # 48 8D 1D 00 00 00 00   lea rbx,[rip+0]      rbx = address after this insn
+    # 48 81 EB imm32         sub rbx, imm32       rbx = image base
+    # 48 89 D9               mov rcx, rbx
+    # 48 81 C1 imm32         add rcx, text_va
+    # 48 BA imm64            mov rdx, text_size
+    # B0 key                 mov al, key
+    # 30 01                  xor [rcx], al
+    # 48 FF C1               inc rcx
+    # 48 FF CA               dec rdx
+    # 75 F6                  jnz -10
+    # 48 89 D8               mov rax, rbx
+    # 48 05 imm32            add rax, original_entry
+    # FF E0                  jmp rax
+    stub = bytearray()
+    stub += b'\x48\x8D\x1D\x00\x00\x00\x00'
+    stub += b'\x48\x81\xEB' + struct.pack('<I', (stub_va + 7) & 0xFFFFFFFF)
+    stub += b'\x48\x89\xD9'
+    stub += b'\x48\x81\xC1' + struct.pack('<I', text_va)
+    stub += b'\x48\xBA' + struct.pack('<Q', text_size)
+    stub += b'\xB0' + bytes([key])
+    stub += b'\x30\x01'
+    stub += b'\x48\xFF\xC1'
+    stub += b'\x48\xFF\xCA'
+    stub += b'\x75\xF6'
+    stub += b'\x48\x89\xD8'
+    stub += b'\x48\x05' + struct.pack('<I', original_entry & 0xFFFFFFFF)
+    stub += b'\xFF\xE0'
+    assert len(stub) == 57, len(stub)
+    return bytes(stub)
+
+
+def pack(source, target, key):
+    data = bytearray(open(source, 'rb').read())
+    pe, = struct.unpack_from('<I', data, 0x3c)
+    nsec, = struct.unpack_from('<H', data, pe + 6)
+    optsz, = struct.unpack_from('<H', data, pe + 20)
+    opt = pe + 24
+    magic, = struct.unpack_from('<H', data, opt)
+    if magic != 0x20b:
+        raise SystemExit('only PE32+ is packed')
+    entry, = struct.unpack_from('<I', data, opt + 16)
+    image_size, = struct.unpack_from('<I', data, opt + 56)
+    size_headers, = struct.unpack_from('<I', data, opt + 60)
+    dirs, sbase, secs = sections(data, pe, nsec, opt, optsz)
+
+    text = next((s for s in secs if s['name'] == '.text'), None)
+    if text is None or text['raw'] == 0:
+        raise SystemExit('no .text to pack')
+
+    if sbase + (nsec + 1) * 40 > size_headers:
+        raise SystemExit('no room for another section header')
+
+    # Encrypt the file bytes of .text.
+    span = text['vsize'] or text['rsize']
+    for offset in range(span):
+        data[text['raw'] + offset] ^= key
+
+    # .text must be writable for the stub; RX becomes RWX.
+    struct.pack_into('<I', data, text['at'] + 36, text['characteristics'] | 0xE0000020)
+
+    new_va = align(max(s['va'] + max(s['vsize'], s['rsize']) for s in secs), 0x1000)
+    raw_at = align(len(data), 0x200)
+    stub = build_stub(new_va, text['va'], span, key, entry)
+    raw_size = align(len(stub), 0x200)
+    data += b'\0' * (raw_at - len(data))
+    data += stub + b'\0' * (raw_size - len(stub))
+
+    name = b'.pks\0\0\0\0'
+    header = bytearray(40)
+    header[0:8] = name
+    struct.pack_into('<I', header, 8, len(stub))
+    struct.pack_into('<I', header, 12, new_va)
+    struct.pack_into('<I', header, 16, raw_size)
+    struct.pack_into('<I', header, 20, raw_at)
+    struct.pack_into('<I', header, 36, 0x60000020)
+    at = sbase + nsec * 40
+    if any(data[at:at + 40]):
+        raise SystemExit('section header slot is not empty')
+    data[at:at + 40] = header
+
+    struct.pack_into('<H', data, pe + 6, nsec + 1)
+    struct.pack_into('<I', data, opt + 16, new_va)
+    struct.pack_into('<I', data, opt + 56, align(new_va + raw_size, 0x1000))
+
+    open(target, 'wb').write(data)
+    return new_va, len(stub)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 4:
+        raise SystemExit('usage: pe_pack.py <in.exe> <out.exe> <key 0-255>')
+    key = int(sys.argv[3], 0) & 0xff
+    stub_va, stub_size = pack(sys.argv[1], sys.argv[2], key)
+    print(f'packed {sys.argv[2]} entry=0x{stub_va:x} stub={stub_size}B key=0x{key:02x}')

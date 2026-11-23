@@ -398,7 +398,11 @@ endif()
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
-   add_executable(prismshade-vm-test tests/MSVirtualMachineTests.cpp hardening/MSVirtualMachine.cpp)
+   # A console fixture for tools/pe_pack.py: packed, run, and the output compared.
+add_executable(prismshade-pack-selftest tests/MSPackSelftest.cpp)
+target_compile_features(prismshade-pack-selftest PRIVATE cxx_std_17)
+
+add_executable(prismshade-vm-test tests/MSVirtualMachineTests.cpp hardening/MSVirtualMachine.cpp)
 target_compile_features(prismshade-vm-test PRIVATE cxx_std_17)
 
 add_executable(prismshade-logcrypt-test tests/MSLogCryptoTests.cpp platform/MSLogCrypto.cpp)

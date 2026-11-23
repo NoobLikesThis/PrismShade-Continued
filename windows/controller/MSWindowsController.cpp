@@ -517,7 +517,7 @@ static void collect_renderers()
          }
       }
       controlState.detach(renderer.target, renderer.identity);
-      if (captureReady) std::printf("STATUS Open %s target=%u\n", utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
+      if (captureReady) std::printf(MS_STR(0x0301, "STATUS Open %s target=%u\n"), utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
       iterator = registeredRenderers.erase(iterator);
    }
 }
@@ -702,7 +702,7 @@ static void start_renderer(Session &session)
    }
    session.overlay.reset(process.hProcess);
    Handle thread(process.hThread);
-   std::printf("OVERLAY automatic start renderer=%lu target=%lu\n", process.dwProcessId, session.pid);
+   std::printf(MS_STR(0x0300, "OVERLAY automatic start renderer=%lu target=%lu\n"), process.dwProcessId, session.pid);
 }
 
 static BOOL CALLBACK close_window(HWND window, LPARAM pid)
@@ -1242,7 +1242,7 @@ int prismshade_controller_main(HINSTANCE instance)
    const bool incompleteKit = runtimeWanted
       && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
    if (!observation && incompleteKit) {
-      std::fputs("ERROR kit is incomplete: missing PrismShadeRuntime.dll\n", stderr);
+      std::fputs(MS_STR(0x0302, "ERROR kit is incomplete: missing PrismShadeRuntime.dll\n"), stderr);
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
       return 1;
    }
