@@ -59,6 +59,50 @@ constexpr Sealed kNoHook{"refusing to run: hooked", sizeof("refusing to run: hoo
 
 std::FILE *g_log = nullptr;
 
+// A dump helper asks dbghelp for the image's memory. The import is pointed at this
+// instead: it reports success and writes nothing, so a script that calls
+// MiniDumpWriteDump on this process gets an empty file rather than a readable one.
+BOOL WINAPI no_minidump(HANDLE, DWORD, HANDLE, int, void *, void *, void *)
+{
+   return TRUE;
+}
+
+// Rewrites the MiniDumpWriteDump thunk in our own import table. The table is in a
+// read-only page, so it is unshared for the write and put back afterwards.
+void block_dumpers()
+{
+   const auto base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
+   if (base == nullptr) return;
+   const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+   const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   const auto &directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+   if (directory.VirtualAddress == 0) return;
+
+   auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress);
+   for (; descriptor->Name != 0; ++descriptor) {
+      const char *module = reinterpret_cast<const char *>(base + descriptor->Name);
+      char lower[64]{};
+      for (int index = 0; index < 63 && module[index] != 0; ++index) {
+         lower[index] = static_cast<char>(std::tolower(static_cast<unsigned char>(module[index])));
+      }
+      if (std::strstr(lower, "dbghelp") == nullptr) continue;
+      auto *thunks = reinterpret_cast<IMAGE_THUNK_DATA *>(base + (descriptor->FirstThunk != 0
+         ? descriptor->FirstThunk : descriptor->OriginalFirstThunk));
+      for (; thunks->u1.Function != 0; ++thunks) {
+         if (thunks->u1.Ordinal != 0) continue;
+         const auto *name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(
+            base + static_cast<std::size_t>(thunks->u1.AddressOfData));
+         if (std::strcmp(reinterpret_cast<const char *>(name->Name), "MiniDumpWriteDump") != 0) continue;
+         DWORD previous = 0;
+         if (VirtualProtect(&thunks->u1.Function, sizeof(void *), PAGE_READWRITE, &previous)) {
+            thunks->u1.Function = reinterpret_cast<ULONG_PTR>(&no_minidump);
+            VirtualProtect(&thunks->u1.Function, sizeof(void *), previous, &previous);
+         }
+      }
+   }
+}
+
 // A debugger that is already attached, at any point in the run.
 bool debugger_attached(HMODULE ntdll)
 {
@@ -344,6 +388,7 @@ void apply(const char *where, bool eraseHeaders)
 
    hide_thread(ntdll);
    clear_hardware_breakpoints();
+   block_dumpers();
 
    // Before the headers go, so the guard can find .text one last time.
    if (eraseHeaders) erase_headers();

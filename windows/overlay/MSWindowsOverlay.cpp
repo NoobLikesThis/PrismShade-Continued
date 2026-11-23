@@ -11,6 +11,7 @@
 #include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
+#include "../hardening/MSSpoof.h"
 #include "MSWindowsHost.h"
 
 #include <shellapi.h>
@@ -651,6 +652,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const auto directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
    ProcessLog processLog({}, L"overlay");
+   // The overlay hosts ReShade and the frame generation; it gets the same refusal
+   // checks as the controller, without the header wipe (ReShade reads them).
+   prismshade::windows::spoof::attach_log(processLog.file());
+   prismshade::windows::spoof::apply("overlay", false);
    FILE *log = processLog.file();
    if (!log) {
       MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
