@@ -807,6 +807,8 @@ void draw_effect_uniforms(effect_runtime *runtime, const std::vector<UniformView
    }
 }
 
+void mirror_preset_effects(const fs::path &preset);
+
 void preset_picker(effect_runtime *runtime, float width)
 {
    MenuState &menu = state();
@@ -832,12 +834,89 @@ void preset_picker(effect_runtime *runtime, float width)
       bool is_current = file == current;
 
       if (ImGui::Selectable(file.stem().u8string().c_str(), is_current)) {
+         mirror_preset_effects(file);
          runtime->set_current_preset_path(file.u8string().c_str());
+         runtime->reload_effect_next_frame(nullptr);
          menu.preset_dirty = false;
       }
    }
 
    ImGui::EndCombo();
+}
+
+// Copies the effects a preset names from the installed library into the live
+// search path before the preset is loaded. ReShade only compiles what it can see,
+// so without this a preset switch shows techniques that never resolve.
+void mirror_preset_effects(const fs::path &preset)
+{
+   FILE *file = nullptr;
+   if (_wfopen_s(&file, preset.c_str(), L"rb") != 0 || file == nullptr) return;
+
+   std::string text;
+   char buffer[8192];
+   std::size_t read = 0;
+   while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
+   std::fclose(file);
+
+   std::vector<std::string> wanted;
+   const std::string key = "Techniques=";
+   const std::size_t at = text.find(key);
+   if (at != std::string::npos) {
+      const std::size_t end = text.find('\n', at);
+      std::string line = text.substr(at + key.size(),
+         end == std::string::npos ? std::string::npos : end - (at + key.size()));
+      std::size_t start = 0;
+      while (start < line.size()) {
+         const std::size_t comma = line.find(',', start);
+         std::string token = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+         const std::size_t nameAt = token.find('@');
+         if (nameAt != std::string::npos) {
+            std::string name = token.substr(nameAt + 1);
+            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+            if (!name.empty()) { for (char &c : name) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); } wanted.push_back(name); }
+         }
+         if (comma == std::string::npos) break;
+         start = comma + 1;
+      }
+   }
+   if (wanted.empty()) return;
+
+   wchar_t profile[32768]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
+   const fs::path library = fs::path(profile) / "PrismShade" / "user-effects" / "Shaders";
+   const fs::path search = state().addon_directory / "reshade-shaders" / "Shaders";
+   std::error_code walk;
+
+   for (std::filesystem::recursive_directory_iterator it(library, walk), last; !walk && it != last; it.increment(walk)) {
+      if (!it->is_regular_file(walk)) continue;
+      if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
+      std::string name = it->path().filename().u8string();
+      for (char &c : name) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); }
+      if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
+
+      const fs::path relative = it->path().lexically_relative(library);
+      const fs::path target = search / relative;
+      if (std::filesystem::exists(target, walk)) continue;
+      std::filesystem::create_directories(target.parent_path(), walk);
+      std::filesystem::copy_file(it->path(), target, std::filesystem::copy_options::overwrite_existing, walk);
+
+      // Headers an effect includes sit beside it or higher up the same tree.
+      fs::path directory = it->path().parent_path();
+      for (int depth = 0; depth < 4 && !directory.empty(); ++depth) {
+         std::error_code inner;
+         for (std::filesystem::directory_iterator header(directory, inner), lastHeader; !inner && header != lastHeader; header.increment(inner)) {
+            if (!header->is_regular_file(inner)) continue;
+            if (_wcsicmp(header->path().extension().c_str(), L".fxh") != 0) continue;
+            const fs::path headerRelative = header->path().lexically_relative(library);
+            const fs::path headerTarget = search / headerRelative;
+            if (std::filesystem::exists(headerTarget, inner)) continue;
+            std::filesystem::create_directories(headerTarget.parent_path(), inner);
+            std::filesystem::copy_file(header->path(), headerTarget, std::filesystem::copy_options::overwrite_existing, inner);
+         }
+         if (directory == library) break;
+         directory = directory.parent_path();
+      }
+   }
 }
 
 // The preset before or after the current one in its folder, wrapping round.
@@ -856,7 +935,9 @@ void step_preset(effect_runtime *runtime, int direction)
    std::size_t index = found == files.end() ? 0 : static_cast<std::size_t>(found - files.begin());
    std::size_t next = direction < 0 ? (index + count - 1) % count : (index + 1) % count;
 
+   mirror_preset_effects(files[next]);
    runtime->set_current_preset_path(files[next].u8string().c_str());
+   runtime->reload_effect_next_frame(nullptr);
    menu.preset_dirty = false;
 }
 
@@ -3809,8 +3890,6 @@ struct PageEntry {
 constexpr PageEntry kBasePages[] = {
    {Page::home, "Effects", "Effects",
     "Your effect chain: switch effects on, reorder them and edit their settings."},
-   {Page::library, "Library", "Library",
-    "Installed effects that are not loaded. Adding one compiles it, nothing else."},
    {Page::performance, "Statistics", "Statistics",
     "What the game, the overlay and the display are doing."},
    {Page::settings, "Settings", "Settings",
@@ -4211,6 +4290,11 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    if (menu.page == Page::dlss5 && !dlss5_installed()) {
       menu.page = Page::home;
    }
+   // The library lives inside the effects page now; an old preference that points
+   // at its own page would draw nothing.
+   if (menu.page == Page::library) {
+      menu.page = Page::home;
+   }
 
    apply_pending_enable(runtime, frame);
 
@@ -4225,8 +4309,6 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
-   } else if (menu.page == Page::library) {
-      draw_library(runtime, frame);
    } else if (menu.page == Page::performance) {
       draw_performance();
    } else if (menu.page == Page::dlss5) {

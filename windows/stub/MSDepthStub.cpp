@@ -608,6 +608,12 @@ static void export_target_view(ID3D11RenderTargetView *view, std::uint64_t frame
 
 static void export_colour_bind(std::uint32_t count, ID3D11RenderTargetView *const *targets)
 {
+   // Off unless the overlay asks. The lane was destabilising the client while it
+   // was always-on, and depth shares this detour; a word in the bridge page keeps
+   // the work off until the consumer is ready for it.
+   if (!gBridge.usable() || gBridge.size < 0x1E88) return;
+   if (*reinterpret_cast<volatile std::uint64_t *>(
+          static_cast<std::uintptr_t>(gBridge.base) + 0x1E80) == 0) return;
    if (!colour_due()) return;
    if (targets != nullptr && count > 0) {
       export_target_view(targets[0], gFrame.load(std::memory_order_relaxed));
