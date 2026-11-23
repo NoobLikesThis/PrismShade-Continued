@@ -4235,6 +4235,14 @@ static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entr
    menu.notice = "Loading " + entry.name + "...";
    menu.notice_at = ImGui::GetTime();
    menu.library_scanned = 0;
+   // ReShade 6.8 recompiles the effects it already knows on a reload; it does not
+   // rescan the search path for files that appeared after start-up. Re-selecting
+   // the preset is the full reload that does - the same one a preset switch does,
+   // which is why that path compiled and this one did not.
+   const std::string current = current_preset_path(runtime);
+   if (!current.empty()) {
+      runtime->set_current_preset_path(current.c_str());
+   }
    runtime->reload_effect_next_frame(nullptr);
    return true;
 }

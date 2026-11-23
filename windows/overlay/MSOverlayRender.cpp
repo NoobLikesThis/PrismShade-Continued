@@ -127,9 +127,13 @@ P ps(V input) {
       float3 up = scene.Sample(linearSampler, uv - float2(0, inverseTexel.y)).rgb;
       float3 down = scene.Sample(linearSampler, uv + float2(0, inverseTexel.y)).rgb;
       float3 blurred = (left + right + up + down) * 0.25;
-      // 0.6 put a visible halo on thin interface text at 1.33x and read as a
-      // doubled label. 0.2 recovers the edge bilinear loses without the ring.
-      base = saturate(base + (base - blurred) * 0.2);
+      // A fixed strength cannot serve every ratio: 0.2 is right at 1.33x, where 0.6
+      // rang like a doubled label, and too soft at 4x where Present throws most of
+      // the detail away on the way down. inverseTexel is 1/source size, so this is
+      // output pixels per source pixel.
+      const float ratio = screenSize.x * inverseTexel.x;
+      const float strength = clamp(0.2 + 0.06 * (ratio - 1.0), 0.2, 0.38);
+      base = saturate(base + (base - blurred) * strength);
    }
    // Downscale: four taps averaged, which is the cheap box filter. A single
    // bilinear tap on a shrinking image is how supersampling turns into aliasing.
