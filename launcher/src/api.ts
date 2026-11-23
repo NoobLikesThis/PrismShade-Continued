@@ -5,7 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
-export type OutputScale = "off" | "p1080" | "p1440";
+export type OutputScale = "off" | "p1080" | "p1440" | "p2160";
 export type CaptureFps = "thirty" | "sixty" | "oneTwenty";
 export interface Settings {
    onboarded: boolean;
