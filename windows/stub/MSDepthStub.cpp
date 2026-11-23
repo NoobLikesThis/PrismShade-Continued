@@ -1054,9 +1054,6 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    if (replayed && gStage != nullptr) *gStage = 105;   // 105: the real entry returned
    record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
 
-   // Colour rides this call.  Gated so a frame with many binds pays one copy,
-   // and only while nothing else has published recently.
-   export_colour_bind(count, targets);
    if (gOMNoTrampoline) rearm_om_on_self();
    // No validation and no reference churn on a call that runs thousands of times
    // a frame: this path only ever sees the view the client itself just bound, and
@@ -1140,9 +1137,6 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
    relay_count(1);
    record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
 
-   // Colour rides this call.  Gated so a frame with many binds pays one copy,
-   // and only while nothing else has published recently.
-   export_colour_bind(count, targets);
    const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
    // Same guard as the clear detour: this slot is the second relay entry the host
    // patches, and an unhandled fault in its trampoline takes the client with it.
@@ -1159,6 +1153,15 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
    if (previous != nullptr) previous->Release();
    relay_count(3);
+   // Colour last, and behind its own guard: a fault in the copy must never skip
+   // the client's bind or the depth capture above. Running it first did exactly
+   // that - one exception and the render targets were never bound, which killed
+   // the depth lane as well.
+   __try {
+      export_colour_bind(count, targets);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 124;
+   }
 }
 
 void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UINT count,

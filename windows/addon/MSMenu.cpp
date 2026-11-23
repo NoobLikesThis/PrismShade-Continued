@@ -3386,6 +3386,22 @@ std::string refresh_text(double refresh)
 
 // Frame generation is an environment switch set by the controller or the window,
 // so it is read once: it cannot change while the overlay is running.
+// The overlay renders above the window size when it supersamples; ReShade draws
+// the interface in swap-chain pixels, so its menu would come out smaller by that
+// ratio. The overlay publishes the ratio before ReShade loads and this brings the
+// menu back to the size the person expects.
+bool interface_scale(float &scale)
+{
+   static const float value = [] {
+      char text[32]{};
+      if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) return 0.0f;
+      const float parsed = static_cast<float>(std::atof(text));
+      return parsed > 1.0f && parsed < 4.0f ? parsed : 0.0f;
+   }();
+   scale = value;
+   return value > 0.0f;
+}
+
 bool frame_generation_on()
 {
    static const bool enabled = [] {
@@ -4567,10 +4583,13 @@ void draw_overlay(effect_runtime *runtime)
    }
 
    if (menu.simple_open || shows_launcher || shows_badge) {
-      bool scaled = menu.prefs.scale != 1.0f;
+      float uiScale = 0.0f;
+      const bool supersampled = interface_scale(uiScale);
+      const float scale = menu.prefs.scale * (supersampled ? uiScale : 1.0f);
+      bool scaled = scale != 1.0f;
 
       if (scaled) {
-         ImGui::PushFont(nullptr, ImGui::GetFontSize() * menu.prefs.scale);
+         ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
       }
 
       {
