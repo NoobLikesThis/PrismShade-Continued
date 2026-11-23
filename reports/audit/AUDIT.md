@@ -4,6 +4,725 @@ Generated from reports/audit/*.md. Each section is one auditor's report, unedite
 
 ---
 
+## 01-overlay-depth-colour
+
+# Audit 01 — Overlay host and bridge: shared depth adoption, colour lane, frame generation, supersampling, pacing
+
+Read-only audit. Nothing was edited, built, or run.
+
+## Scope
+
+| Item | Path |
+|---|---|
+| Overlay rendering | `windows/overlay/MSOverlayRender.cpp`, `MSOverlayRender.h` |
+| Overlay feed | `windows/overlay/MSOverlayFeed.cpp`, `MSOverlayFeed.h` |
+| Render loop / window | `windows/overlay/MSWindowsOverlay.cpp`, `MSOverlayWindow.cpp`, `MSOverlayCapture.cpp` |
+| Pacing | `windows/overlay/MSFramePacer.h` |
+| Capture sources | `windows/overlay/MSWindowCapture.cpp`, `MSDesktopCapture.cpp` |
+| Recorder readback | `windows/overlay/MSRecorder.cpp`, `MSRecorder.h` |
+| Bridge producers | `windows/bridge/MSSharedDepth.cpp`, `MSDepthPublisher.cpp`, `MSColorPublisher.cpp` |
+| Bridge layout / contract | `windows/bridge/MSBridgeLayout.h`, `windows/transport/MSDepthPacket.h`, `windows/transport/MSWindowsFrame.cpp` |
+| Colour consumer leg | `windows/external/MSExternalDepth.cpp:477-610` (relay into `DepthHeader`) |
+| Depth probe | `windows/overlay/MSDepthProbe.cpp`, `MSDepthSamples.cpp` |
+
+Method: full read of `MSOverlayRender.cpp`, `MSOverlayFeed.cpp`, `MSFramePacer.h`,
+`MSSharedDepth.cpp`, `MSDepthPublisher.cpp`, `MSColorPublisher.cpp`, `MSBridgeLayout.h`,
+`MSDepthPacket.h`, `MSWindowsFrame.cpp`, the two capture sources, and the render loop in
+`MSWindowsOverlay.cpp:840-1453`; targeted reads of the external relay and the stub colour
+lane to establish who writes and reads each bridge field. Findings are code-derived; none
+were reproduced live. Claims that depend on shipped driver or WinRT behaviour are marked
+**unverified**.
+
+`MSFramePacer.h` and `MSDepthSamples.cpp` were read against their tests
+(`windows/tests/MSFramePacerTests.cpp`) and produced no findings.
+
+---
+
+## Severity summary
+
+| # | Finding | Severity |
+|---|---|---|
+| 1 | Header-sourced colour can never import: viewport size stays zero and the refusal is silent | **Critical** |
+| 2 | Shared depth is sampled outside the keyed mutex on the primary path (effects, probe, band shader) | **High** |
+| 3 | Exact-size copy gate makes the supersampled session always take the unlocked path; `delayDepth` is dead code | **High** |
+| 4 | `read_frame` staging textures never resize: out-of-bounds row reads after a resolution change | **High** |
+| 5 | Colour updates ride the depth frame counter: a depth stall freezes colour and hides the overlay | **High** |
+| 6 | Window capture returns the previous frame to the pool without `IClosable::Close` | **High** |
+| 7 | Frame payload at `0x1000` is unbounded and overwrites the shared-colour record at `0x1DC0` | **High** |
+| 8 | Frame generation presents the interpolated frame unpaced; 2x cannot be observed | Medium |
+| 9 | Depth keyed-mutex key never alternates; 2 ms producer vs 6 ms consumer starves the producer | Medium |
+| 10 | A transient resize/Present failure is escalated to a fatal session exit | Medium |
+| 11 | Colour generation and session are pinned to `1`, so a recycled handle keeps a stale surface | Medium |
+| 12 | Exact DXGI format comparison rejects SRGB-typed producer descriptors | Medium |
+| 13 | Depth adoption debounce can lock onto the wrong view permanently | Medium |
+| 14 | Shared-depth producer refuses >4096, MSAA and typeless surfaces with no published reason | Medium |
+| 15 | `upload_depth` accepts a zero-dimension `DepthBytes` header and indexes an empty vector | Medium |
+| 16 | Desktop duplication wakes the render loop every 2 ms regardless of the pacer | Medium |
+| 17 | `import_color` / `adopt_shared_depth` leave `lastResult_` stale on refusal, hiding the cause | Medium |
+| 18 | `DepthProbe::validated()` latches across depth-source changes and feeds the menu status | Low |
+| 19 | Bridge fallback ignores `kGpuMode`, hardcodes the thumbnail layout, re-resolves the process every 16 ms | Low |
+| 20 | Dead code, double-counted capture metrics, permanent colour-publisher exit, first-frame UI scale | Low |
+
+---
+
+## 1. Colour lane (`stub → bridge → header → import`)
+
+### 1.1 Critical — the header colour frame is rejected by its own validator, every time
+
+`windows/overlay/MSOverlayFeed.cpp:132-149`
+
+When the depth pipe delivers a header carrying a colour handle, the feed builds a
+`ColorFrame` for `OverlayRender::import_color`:
+
+```cpp
+shared.frame.flags = ColorValid | ViewportValid | KeyedMutex;
+shared.frame.session = 1;
+shared.frame.index = header.colorFrame;
+shared.frame.generation = 1;
+shared.frame.adapter = header.colorAdapter;
+shared.frame.colorHandle = header.colorHandle;
+shared.frame.colorWidth = header.colorWidth;
+shared.frame.colorHeight = header.colorHeight;
+shared.frame.colorFormat = static_cast<TextureFormat>(header.colorFormat);
+shared.frame.acquireKey = 1;
+shared.frame.releaseKey = 0;
+```
+
+`viewportWidth` and `viewportHeight` are never assigned and default to zero.
+`validate()` (`windows/transport/MSWindowsFrame.cpp:112-120`) requires them to be non-zero
+whenever `ViewportValid` is set:
+
+```cpp
+const bool viewportMetadata = color && viewport && frame.viewportWidth > 0
+   && frame.viewportHeight > 0 && viewportFits;
+if (color ? !viewportMetadata : !emptyViewport) return Error::Viewport;
+```
+
+`import_color` gates on exactly that call (`windows/overlay/MSOverlayRender.cpp:255`), so every
+frame from the bridge/external relay is refused at `Error::Viewport`. The only producer that
+sets viewport dimensions is the development pipe publisher
+(`windows/bridge/MSColorPublisher.cpp:235-236`), which is compiled out unless
+`PRISMSHADE_ALLOW_PIPE_PUBLISHER` is defined (`MSColorPublisher.cpp:94-102`). The product
+colour lane therefore never imports.
+
+Impact: the whole shared-colour feature is dead. The overlay falls back to window capture
+after 1.5 s (`MSWindowsOverlay.cpp:867-876`) and logs "colour feed silent", which describes a
+pipe that is in fact delivering metadata. The game's own backbuffer (10-bit, HDR-capable,
+no capture border, no DWM latency) is never used.
+
+Fix: set `shared.frame.viewportWidth = header.colorWidth;` and `viewportHeight =
+header.colorHeight;` in the synthesized frame (the viewport is the whole surface), and add the
+one test that would have caught it: feed a synthetic `DepthHeader` with `colorHandle != 0`
+through the feed conversion and assert `validate(frame) == Error::None`.
+
+### 1.2 High — colour only advances when the depth frame advances
+
+`windows/overlay/MSOverlayFeed.cpp:112-149`
+
+The colour block sits inside the depth delivery guard:
+
+```cpp
+if (header.frame <= lastFrame || now < header.capturedMilliseconds
+    || now - header.capturedMilliseconds > staleMs) continue;   // :121
+...
+if (header.colorHandle != 0 && header.colorWidth > 0 && header.colorHeight > 0) { ... }  // :132
+```
+
+In the runtime route the header frame comes from `publisher_shared_depth`
+(`windows/bridge/MSDepthPublisher.cpp:57-73`), which is only called when a depth candidate
+exists and a readback is due (`windows/bridge/MSDepthCapture.cpp:633-688`, gated by
+`now - lastCopy >= 100`). `MSColorPublisher` publishes colour independently, every Present
+(`MSColorPublisher.cpp:220-223`). When the client binds no depth candidate — a menu, a loading
+screen, a pass that clears the depth target — the depth frame number freezes while colour keeps
+changing.
+
+Impact: colour stops updating, `color_fresh(...,1000)` expires, `hasColor` goes false and the
+overlay hides mid-game (`MSWindowsOverlay.cpp:877, 1204-1205, 1290`). One stalled lane takes the
+other down.
+
+Fix: move the colour update above the depth `continue`, dedupe it with its own
+`lastColorFrame`, and let each lane carry its own freshness.
+
+### 1.3 Medium — generation and session are constants
+
+`windows/overlay/MSOverlayFeed.cpp:135-137`, `windows/overlay/MSOverlayRender.cpp:256`
+
+`import_color` treats a change in handle, generation or session as the cue to reopen and
+rebuild the private colour texture. The feed pins `generation = 1` and `session = 1`.
+
+Impact: the kernel reuses handle values. If the client recreates its colour texture on a resize
+or format change and the new `GetSharedHandle` lands on the old numeric value, `changed` is
+false, `copiedIndex_` differs, and the overlay keeps copying into a texture whose producer
+surface is gone — frozen or black colour until the next rebuild that happens to change the
+handle.
+
+Fix: publish the stub's `gColorGeneration` (`windows/stub/MSDepthStub.cpp:382, 484`) through the
+bridge (a new `BridgeSharedColor` word, or the high bits of `colorReserved`) and use it as
+`frame.generation`.
+
+### 1.4 Medium — exact format match rejects SRGB-typed producers
+
+`windows/overlay/MSOverlayRender.cpp:268-271`, `windows/bridge/MSColorPublisher.cpp:132-141`,
+`windows/stub/MSDepthStub.cpp:436-451`
+
+The overlay requires the opened texture's format to equal `color_format(frame.colorFormat)`,
+which maps the enum to the UNORM families only. `MSColorPublisher` normalises the export format
+(`export_format`), so the runtime route passes. The stub creates its shared surface from the
+client's descriptor verbatim and only records an sRGB-less enum
+(`DXGI_FORMAT_R8G8B8A8_UNORM_SRGB` → `TextureFormat::Rgba8`), so an sRGB backbuffer is exported
+as `_SRGB` and then rejected by the comparison. Latent while 1.1 keeps the stub route dead;
+it will surface the moment 1.1 is fixed.
+
+Impact: silent colour-lane refusal on sRGB and HDR clients, with no log naming the format.
+
+Fix: create the shared surface in the UNORM family (as the publisher already does) or accept the
+sRGB counterpart in the comparison and build an `_SRGB` view deliberately; log the actual and
+expected formats once on mismatch.
+
+---
+
+## 2. Shared-depth adoption
+
+### 2.1 High — the client's depth surface is sampled outside the keyed mutex
+
+`windows/overlay/MSOverlayRender.cpp:640-704`, `MSOverlayRender.h:83-93`
+
+The key is acquired, the surface copied, and the key released before anything reads it:
+
+```cpp
+sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));   // :649
+...
+if (haveShared && sharedDepth_ && sharedHeld) { ... CopyResource(outputDepth_, sharedDepth_); }  // :660-681
+if (sharedHeld) { sharedDepthOwnership_->ReleaseSync(0); }          // :682-685
+if (haveShared || depthReady) probe_.tick(..., depthInput);         // :687, depthInput == sharedDepthSrv_
+ID3D11ShaderResourceView *resources[] = {colour, haveShared ? depthInput : ..., ...};  // :702
+```
+
+`depthInput` stays `sharedDepthSrv_` — the live cross-process surface — in three places after the
+release: the probe, the band draw's `SV_Depth` sampling, and `depth_shader_view()`
+(`MSOverlayRender.h:89-92`), which is what the ReShade add-on binds to the DEPTH semantic
+(`PrismShadeOverlayDepthView`, `MSOverlayRender.cpp:39-42`). The copy into `outputDepth_` is
+only used for the depth attachment.
+
+Impact: the producer copies into that surface on its own Present
+(`windows/bridge/MSSharedDepth.cpp:80`) at the same time ReShade's effects, the probe and the
+band shader read it. A torn read is a half-updated depth buffer: rim light / AO ghosting on
+moving edges, a probe that validates a frame no effect ever saw, and ReShade's generic depth
+copying a surface mid-write. The keyed mutex exists for precisely this and is released one
+statement too early.
+
+Fix: never hand out `sharedDepthSrv_`. `outputDepthSrv_` is an `R32_FLOAT` view of the
+attachment that was filled under the key — return that (or `previousDepthSrv_` when the pairing
+below is fixed), and bind it as `resources[1]` and to `probe_.tick`.
+
+### 2.2 High — the exact-size gate means supersampled sessions always take the unlocked path, and `delayDepth` can never run
+
+`windows/overlay/MSOverlayRender.cpp:653-681`
+
+```cpp
+const bool delayDepth = upscale_ && previousDepth_ != nullptr;
+...
+const bool same = source.Width == target.Width && source.Height == target.Height && ...;
+if (same) {
+   if (delayDepth) { ... previousDepthValid_ = true; depthInput = previousDepthSrv_.Get(); }
+   else { CopyResource(outputDepth_, sharedDepth_); }
+   depthCopied = true;
+}
+```
+
+`outputDepth_` is created at the **swap-chain** size (`MSOverlayRender.cpp:220-231`), which with
+`PRISMSHADE_OUTPUT` is larger than the window (`:196-203`). `upscale_` is true exactly when the
+captured colour differs from the swap-chain size (`MSOverlayRender.h:37`). The client's depth is
+at the game's render size. Therefore:
+
+- `upscale_ == true` ⇒ client depth size ≠ `outputDepth_` size ⇒ `same == false` ⇒ no keyed
+  copy, no `delayDepth` branch, `previousDepthValid_` stays false forever;
+- `upscale_ == false` ⇒ `delayDepth` is false by definition.
+
+`previousDepthValid_` is only ever set true at `:674`, inside the branch that requires
+`upscale_`, inside the gate that `upscale_` makes false. The frame-pairing fix described in the
+headers (`MSOverlayRender.h:85-91`, "the mirror below keeps the pair on the same frame") is
+unreachable code, and the only depth the GPU gets in a supersampled session is the unlocked
+sample from 2.1 written by 32 band draws.
+
+Impact: supersampling — the one configuration that needs a resampled, synchronised depth copy —
+is the one that never gets it. Effects read depth at the wrong resolution (bilinear-sampled from
+the full-res attachment UV) and without synchronisation. Removing the dead branch would be
+honest; implementing it means resampling, not copying.
+
+Fix: add a staging `D32_FLOAT` texture at the *source* size, copy into it under the key, and
+resample it into `outputDepth_` with the existing fullscreen pass (or a dedicated
+point/bilinear depth pass); set `previousDepthValid_` from that path. If resampling is out of
+scope, refuse shared depth whenever `source` and `target` differ and keep the reconstruction,
+rather than sampling the producer's surface unlocked.
+
+### 2.3 Medium — the key never alternates and the two timeouts are asymmetric
+
+`windows/bridge/MSSharedDepth.cpp:18, 78-81`, `windows/overlay/MSOverlayRender.cpp:649`
+
+```cpp
+const HRESULT acquired = ownership->AcquireSync(0, kAcquireTimeoutMilliseconds);  // 2 ms
+context->CopyResource(shared.Get(), depth);
+ownership->ReleaseSync(0);
+```
+
+Producer releases key 0; consumer acquires 0 and releases 0. The mutex is serialised but the key
+conveys nothing, so the producer can re-acquire immediately after the consumer releases and
+before the consumer's next draw. Meanwhile the consumer waits up to **6 ms** (a full refresh at
+165 Hz) while the producer waits only **2 ms**, so the producer loses the race it must win to
+keep the surface fresh. The colour lane does it correctly — producer 0→release 1, consumer
+1→release 0 (`MSColorPublisher.cpp:209-218`, `MSOverlayRender.cpp:284, 300`) and the bridge
+README documents that handoff.
+
+Impact: systematic skipped publishes; the overlay then samples whatever the surface last held
+(2.1) and effects trail. The comment at `MSOverlayRender.cpp:645-648` already describes this
+symptom ("trailing ghosts") and treats the 6 ms wait as the cure.
+
+Fix: use the alternating keys (`AcquireSync(0, t)` / `ReleaseSync(1)` in the producer,
+`AcquireSync(1, t)` / `ReleaseSync(0)` in the consumer), and make the producer's timeout at
+least the consumer's hold. Or double-buffer two shared surfaces and alternate, which removes the
+contention entirely.
+
+### 2.4 Medium — the debounce can pin the wrong depth view for the session
+
+`windows/overlay/MSOverlayRender.cpp:506-520`
+
+```cpp
+if (!first) {
+   if (pendingDepthHandle_ == header.drawVertices) ++pendingDepthSightings_;
+   else { pendingDepthHandle_ = header.drawVertices; pendingDepthSightings_ = 1; }
+   if (pendingDepthSightings_ < 3) return true;   // claims success, keeps the old surface
+}
+```
+
+The comment says some graphics levels alternate between two depth views, which is why a shape
+change needs three consecutive sightings. If the client alternates every frame, the count never
+reaches three, `adopt_shared_depth` returns true on every call, and the **first** surface ever
+adopted is used forever — even if that surface was a shadow atlas and the scene depth is the
+other one.
+
+Impact: permanently wrong depth (shadows or a cascade atlas) with no log, while the menu reports
+"shared".
+
+Fix: rank candidates by the header's vertex count (already carried in `drawVertices` before it
+was repurposed for the handle) or by size, and keep the best over a window; log
+`DEPTH adopted ... abandoned=<handle> sightings=<n>` when a pending surface is dropped.
+
+### 2.5 Medium — the producer refuses the common formats and sizes silently
+
+`windows/bridge/MSSharedDepth.cpp:28-42, 67-73`, `windows/bridge/MSDepthCapture.cpp:645-646`
+
+```cpp
+if (source.Width > 4096 || source.Height > 4096) return false;
+if (source.SampleDesc.Count != 1) return false;
+...
+D3D11_TEXTURE2D_DESC description = source;   // format copied verbatim, typeless included
+description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+```
+
+- 5K and super-ultrawide clients (5120 wide) publish nothing; the consumer's own limits are
+  8192 (`windows/external/MSExternalDepth.cpp:554`, `MSOverlayRender.cpp:191`), so the producer
+  is the tight one.
+- Typeless depth (`R32_TYPELESS`, `R24G8_TYPELESS` — the normal way games create depth) is
+  copied into a shared texture with the same typeless format. D3D11 shared resources are
+  restricted to non-typeless formats (**unverified** for this exact runtime, but the failure, if
+  it occurs, is a `CreateTexture2D` returning a failure once per frame with no record).
+- None of these branches writes anything to the bridge page, while the colour lane has a
+  dedicated `BridgeColorStatus` reason word and the overlay prints it
+  (`MSWindowsOverlay.cpp:1132-1159`).
+
+Impact: no shared depth on large or typeless clients, and nothing in the log or the page to
+explain it; the only clue is the generic 4 s "DEPTH none" notice
+(`MSWindowsOverlay.cpp:1267-1273`).
+
+Fix: raise the cap to 8192 (matching the reader), map typeless to a copyable typed format
+(`R32_TYPELESS → D32_FLOAT`, `R24G8_TYPELESS → D24_UNORM_S8_UINT`), publish a depth reason word
+(`BridgeSharedDepth` already has `reserved`), and cache the refusal so a failing format does not
+allocate once per Present.
+
+### 2.6 Low — the probe's validation latches across sources
+
+`windows/overlay/MSDepthProbe.h:34`, `windows/overlay/MSOverlayRender.cpp:494-568`
+
+`validated()` returns `verified_`, cleared only by `release()`/`reset()`, which the renderer
+never calls outside construction. Once a 640×360 reconstruction validated, the latch stays true
+after `adopt_shared_depth` replaces the source, after `upload_depth` rebuilds it, and after a
+resize. `MSWindowsOverlay.cpp:1214-1215` feeds that latch into `overlay_depth_status`.
+
+Impact: the menu says "validated" for a surface the probe never saw, and the 4 s "no shared
+surface" notice is suppressed by `shared_depth_live()` regardless.
+
+Fix: call `probe_.reset()` from `adopt_shared_depth` on every accepted handle change and from
+`upload_depth` when the texture is recreated.
+
+---
+
+## 3. Frame generation
+
+### 3.1 Medium (High if 2x is a claimed feature) — the interpolated frame is unpaced and unmeasurable
+
+`windows/overlay/MSOverlayRender.cpp:727-733, 763-765`, `MSWindowsOverlay.cpp:1357`
+
+```cpp
+if (frameGeneration_ && previousColorView_) {
+   set_blend(0.5f);
+   Draw(3, 0);
+   swap_->Present(0, 0);      // no wait
+   ++presented_;              // counts the Present call, not a displayed frame
+}
+set_blend(0.0f);
+...
+lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+```
+
+Three defects in eight lines:
+
+1. The interpolated present does not wait. The real present then runs microseconds later. DWM
+   composites the newest queued buffer, so the interpolated frame is usually overwritten before
+   any composition — the "2x" is extra GPU work.
+2. `waitForRefresh` is `!windowCapture` (`MSWindowsOverlay.cpp:1357`), so on the window-capture
+   path even the real present is immediate and both frames are guaranteed to collapse into one
+   composition.
+3. `presented_` counts `Present` calls, and the `FRAME`/`START` log lines never pair captured
+   frames with presented frames, so nothing in the session can show whether an interpolated
+   frame reached the display.
+
+The blend is a fixed 50/50 lerp (`set_blend(0.5f)`, shader `:152-155`) regardless of the actual
+interval between the two captures. On the stub colour route the colour index advances at 10 Hz
+(`MSDepthStub.cpp:584-588` `colour_due()`), so the blend spans up to 100 ms — a double image,
+not an interpolated frame.
+
+Impact: doubled fullscreen draws and presents per captured frame for a feature that usually
+does not reach the screen; visible ghosting when it does; and no instrumentation to tell either
+case apart.
+
+Fix: only enable generation when pacing is `display` and the source rate is below the refresh;
+present the interpolated frame and wait one refresh (waitable swap chain / `Present(1,0)`), then
+present the real frame on the next; set the blend from the measured capture interval, clamped;
+and log `FRAMEGEN captured=<n> presented=<n>` once a second so the ratio is observable. If the
+capture path keeps `Present(0)`, disable generation there explicitly.
+
+---
+
+## 4. Recorder readback
+
+### 4.1 High — staging textures never follow a resize, and the row loops trust the new size
+
+`windows/overlay/MSOverlayRender.cpp:354-404`, `resize()` `:208-215`
+
+`recordColor_` and `recordDepth_` are created once, from whatever `color_`/`outputDepth_` were
+at the first recording frame, and never invalidated:
+
+```cpp
+if (!recordColor_) { D3D11_TEXTURE2D_DESC staging = colour; ... CreateTexture2D(...); }
+...
+bool succeeded(CopyResource(recordColor_.Get(), color_.Get()))  // return value ignored
+...
+bgra.resize(width * height * 4);                               // width/height from colour_
+for (y < height) memcpy(..., mapped.pData + y * mapped.RowPitch, width * 4);  // staging is old size
+```
+
+`resize()` resets `outputDepth_`, `previousDepth_` and `controlDepthReadback_` but not
+`recordColor_`, `recordDepth_`, or `controlReadback_`. `import_color`'s rebuild path resets
+`controlReadback_` but not the recorder staging.
+
+After a window resize, an output-height change, or a client resolution change while recording:
+`CopyResource` fails (silently — the HRESULT is discarded), `Map` succeeds on the old allocation,
+and the loop reads `height` rows of `RowPitch` from a buffer sized for the old height. That is a
+read past the mapped staging allocation — garbage frames at best, an access violation at worst.
+The depth copy has the same shape, and `mappedDepth`'s `RowPitch` is the *swap-chain* pitch while
+`width` is the *colour* width, so on a supersampled session the depth rows are also a top-left
+crop of the wrong geometry even without a resize.
+
+Impact: overlay crash or corrupted `depth.bin` / `color.mp4` after any resolution change during a
+take; `read_depth` and colour disagree on size so the sidecar never lines up with the video.
+
+Fix: recreate each staging texture whenever its descriptor differs from the source
+(`recordColor_` from `colour`, `recordDepth_` from `outputDepth_`), check the `CopyResource`
+result and bail for that frame, and either resample depth to the colour size or return the
+swap-chain size for both and let the recorder downscale once. Reset all three staging handles in
+`resize()`.
+
+---
+
+## 5. Frame pacing and capture
+
+### 5.1 High — the returned capture frame is released without `Close()`
+
+`windows/overlay/MSWindowCapture.cpp:482, 488-497, 451`
+
+```cpp
+bool WindowCapture::next_frame(...)
+{
+   state.frame.Reset();          // :482 — previous frame dropped without IClosable::Close
+   while (...) { ... if (state.frame) close(state.frame.Get()); state.frame = candidate; }  // :493
+```
+
+The pool is created with three buffers (`:192, :400`). Superseded candidates are explicitly
+`close()`d, which shows the pool requires `IClosable::Close` to take a buffer back; the one
+frame held across calls is only released by `ComPtr::Reset`, and `stop()` (`:451`) does the same.
+Depending on when WinRT reclaims an unclosed frame (**unverified** — if the buffer returns at
+final release this is only a leak of the frame object), the pool starves after three passes and
+`TryGetNextFrame` returns null for the rest of the session.
+
+Impact: capture stops after a few frames on the shipping Roblox path — a black or frozen overlay
+with `CAPTURE frame failed` never logged.
+
+Fix: `close(state.frame.Get()); state.frame.Reset();` in both places, exactly as the candidate
+loop already does.
+
+### 5.2 Medium — desktop duplication wakes the loop every 2 ms regardless of the pacer
+
+`windows/overlay/MSDesktopCapture.cpp:24, 206-212, 328-331`, `MSWindowsOverlay.cpp:147-164, 1449-1452`
+
+The desktop source has no frame event, so it hands the loop a high-resolution 2 ms auto-reset
+timer as `frame_event()`. `wait_for_next_pass` waits on `{frameEvent, paceTimer}` and returns on
+the **first** signalled handle, so `untilDue` (the pacer's next draw, up to 10 ms away) is
+pre-empted by the capture timer every 2 ms. Each pass then calls `AcquireNextFrame(0, ...)`,
+which returns `WAIT_TIMEOUT` almost always.
+
+Impact: a 500 Hz loop for a 60 Hz source: constant timer wakeups, `AcquireNextFrame` churn and
+`GetTickCount64`/QPC calls on the render thread. Frame times gain jitter from the constant
+pre-emption; laptop battery suffers for no frame.
+
+Fix: return `nullptr` from `DesktopCapture::frame_event()` (the interface already allows it,
+`MSCaptureSource.h:42-44`) so the loop waits on the pacer timer only, and let `AcquireNextFrame(0)`
+poll after that wait; or set the timer period to one refresh as a floor and keep `untilDue`.
+
+### 5.3 Medium — resize and Present failures kill the session instead of retrying
+
+`windows/overlay/MSWindowsOverlay.cpp:1315-1318, 1369-1372`
+
+```cpp
+if (!renderer->resize(width, height, outputHeight)) { ... fatal = true; break; }
+...
+if (!drew) { ... fatal = true; break; }
+```
+
+`ResizeBuffers` fails with `DXGI_ERROR_INVALID_CALL` whenever any reference to a back buffer is
+outstanding. ReShade is loaded in this process and holds the swap chain's buffers in its own
+runtime (`MSWindowsOverlay.cpp:905-919`); a mode switch, an F11 transition, or a DPI move is
+exactly when that reference is live. The renderer releases only its own views
+(`MSOverlayRender.cpp:207-215`).
+
+Impact: a transient, recoverable resize failure ends the overlay process (`fatal = true`), and
+the user sees the "send the devs the log" dialog. The same is true of a `Present` that returns
+`DXGI_STATUS_OCCLUDED` on a hidden window.
+
+Fix: on resize failure hide the window, wait for the next pass (bounded, e.g. 2 s), and retry;
+treat only `DXGI_ERROR_DEVICE_REMOVED`/`DEVICE_RESET` as fatal. Log the HRESULT per attempt so
+`INVALID_CALL` (held reference) is distinguishable from a shape the swap chain refuses.
+
+---
+
+## 6. Bridge page layout
+
+### 6.1 High — the frame payload is unbounded and overwrites every record above `0x1000`
+
+`windows/transport/MSDepthPacket.h:62, 233`, `windows/bridge/MSDepthPublisher.cpp:110-139`,
+`windows/bridge/MSBridgeLayout.h:63-97`
+
+`BridgePayloadOffset` is `4096` and `bridge_write` copies `depth_payload_bytes(header)` bytes
+there whenever they fit in the 20 MB page:
+
+```cpp
+const bool fits = bytes != 0 && pixels.size() >= bytes / sizeof(float)
+   && bytes <= bridgeSize - BridgePayloadOffset;
+...
+if (fits) std::memcpy(bridgeBase + BridgePayloadOffset, pixels.data(), bytes);
+```
+
+Every field the layout header places above `0x1000` is inside that copy's range:
+
+| offset | field |
+|---|---|
+| `0x1500` | `kDsvTable` (8 × 6 words) |
+| `0x1688` | `kDepthProbeHeader` |
+| `0x16D0` | `kGpuHandle` / `kGpuWidth` / `kGpuHeight` / `kGpuFrame` |
+| `0x1700` | `kDepthProbe` grid (24 × 16 floats) |
+| `0x1DC0` | `BridgeSharedColor` (the colour lane's handle record) |
+| `0x1E00` | `BridgeColorStatus` |
+
+In the runtime route a completed 100 ms depth readback
+(`MSDepthCapture.cpp:669-678`, `publish_depth` → `bridge_write`) writes a full-resolution take:
+1280×720×4 = 3,686,400 bytes, `0x1000` through ~`0x385000`. That memcpy lands on the shared-colour
+record `MSColorPublisher` wrote on an earlier Present, so the external relay
+(`windows/external/MSExternalDepth.cpp:576-592`) can read a handle/format/size decoded from depth
+float bits. It also destroys the stub-route `kGpuHandle` and probe regions if both routes ever
+share a page.
+
+Impact: intermittent colour adoption failure in the runtime route, exactly when depth readbacks
+are running; any future field added above `0x1000` inherits the same silent corruption. The
+layout header's own premise — "a new field is an edit in one place" — is not enforced against the
+payload.
+
+Fix: declare the payload window in the layout header (`kPayloadBytes`), cap `BridgePayloadOffset
++ kPayloadBytes <= first record offset`, and `static_assert` every record against it. Since the
+page is 20 MB and the payload is the only variable-size region, move all records above the
+maximum payload (e.g. `0x100000`) and assert that too. Keep `publisher_shared_depth`'s missing
+`bridgeSize` check (`MSDepthPublisher.cpp:57-73` checks only `bridgeBase`) consistent with
+`publisher_shared_color`.
+
+---
+
+## 7. Silent failure paths
+
+### 7.1 Medium — `import_color` and `adopt_shared_depth` do not record why they refused
+
+`windows/overlay/MSOverlayRender.cpp:252-282, 494-568`, `MSWindowsOverlay.cpp:1115-1119`
+
+`import_color` returns false at the freshness/validation gate (`:255`), the open failure
+(`:265`), the metadata mismatch (`:272`) and the view creation (`:275-276`) without touching
+`lastResult_`. `adopt_shared_depth` records `sharedError_` only for the two GPU calls, not for
+the reason mismatch or the token/dimension checks. The overlay's only log line compares
+`renderer->last_result()` to the previous value:
+
+```cpp
+if (!imported && renderer->last_result() != loggedImportResult) { ... }
+```
+
+`lastResult_` is still `S_OK` from the previous successful draw, so the first failure after a
+successful frame never logs at all; a later failure logs an unrelated HRESULT left by something
+else. This is the mechanism that made 1.1 invisible for the life of the feature.
+
+Fix: set `lastResult_` to a named value at every refusal (`E_INVALIDARG` for validation,
+`DXGI_ERROR_NOT_FOUND` for the open, `E_FAIL` for a shape mismatch) and log the first failure
+per session with the handle and dimensions.
+
+### 7.2 Medium — `upload_depth` accepts a zero-dimension `DepthBytes` header
+
+`windows/overlay/MSOverlayRender.cpp:435-468`, `windows/transport/MSDepthPacket.cpp:39-46, 71-72`
+
+```cpp
+if ((reason != Candidate && reason != DepthBytes)
+   || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;
+...
+const bool bridgeTake = reason == DepthBytes && header.width <= 64 && header.height <= 64;
+```
+
+`depth_payload_bytes` returns 0 when either dimension is 0, and `0 == 0` passes the gate.
+`bridgeTake` is then true (0 ≤ 64), so the `scene_dimensions_match` gate is skipped and the
+resampler runs with `header.width == 0`:
+
+```cpp
+const std::uint32_t sourceX = std::min(header.width - 1, ...);   // 0xFFFFFFFF
+resampled[...] = pixels[0];                                      // empty vector
+```
+
+`decode_depth` accepts the same header because the dimensions bound only checks the upper limit.
+
+Impact: an out-of-bounds read in the overlay driven by a client-side record, then a full-frame
+`UpdateSubresource` of whatever was read. The external relay can produce a zero-size header when
+the record is cleared mid-write.
+
+Fix: reject `header.width == 0 || header.height == 0` before the payload comparison, and make
+`decode_depth` require non-zero dimensions for `DepthBytes` as well as `Candidate`.
+
+---
+
+## 8. Low findings
+
+### 8.1 `OverlayFeed` bridge fallback trusts the page
+
+`windows/overlay/MSOverlayFeed.cpp:258-263, 318-352, 354-369`
+
+- The thumbnail layout is hardcoded (`kThumb = 0xC00`, `kHeader = 0xB88`, 32 × 18) while
+  `psbridge::kDepthThumbHeader/kDepthThumb/kDepthThumbWidth/kDepthThumbHeight` exist
+  (`MSBridgeLayout.h:40-43`). A layout move updates the header and silently stops this reader.
+- `kGpuMode` (`0x16F0`, documented "0 = count only") is never read, so a mode-0 session still
+  adopts the legacy handle if one is left in the page.
+- The 40-byte header read and the 2304-byte grid read are separate `ReadProcessMemory` calls
+  with no sequence re-check, so the header can describe a different write than the grid.
+- The process is reopened, the temp file re-read, and `OpenProcess`/`CloseHandle` run every 16 ms
+  on the GPU path (`:308-325, 351`), where the external host caches its resolution once.
+
+Impact: diagnostic-only paths that can report a stale or torn thumbnail as depth; syscall churn
+at 60 Hz. No product-path effect while the external relay is present.
+
+Fix: use the layout constants, read `kGpuMode` and require `1`/`2`, bracket the header read with
+a sequence check, and cache `{base, process}` per pid.
+
+### 8.2 `OverlayCapture::frames()` double-counts across a backend switch
+
+`windows/overlay/MSOverlayCapture.cpp:104-107`, `MSWindowsOverlay.cpp:1040-1049`
+
+`frames()` sums the window and desktop counters, which both retain their totals when the active
+source switches. `captured_frames += capture.frames() - framesBefore` therefore jumps once per
+switch.
+
+Impact: the reported captured-frame count (and any rate derived from it in the add-on) spikes.
+Cosmetic.
+
+Fix: report the active source's counter, or keep a monotonic total updated on switch.
+
+### 8.3 `MSColorPublisher` worker exits for good on one pipe-creation failure
+
+`windows/bridge/MSColorPublisher.cpp:37-42` vs `MSDepthPublisher.cpp:145-150`
+
+The depth publisher retries pipe creation forever (it only exits on a stop event); the colour
+publisher `return`s from `serve()` on the first failure, leaving `connected` false and the lane
+dead for the process. A previous instance still owning the name at start-up is the normal way to
+hit it.
+
+Impact: colour never publishes for the session, with one log line. Depth keeps working, so the
+session looks half-alive.
+
+Fix: apply the depth publisher's bounded retry (250 ms) before giving up, and set `failure_` so
+the overlay can report it.
+
+### 8.4 `PRISMSHADE_UI_SCALE` is first computed against the initial 640×360 swap chain
+
+`windows/overlay/MSWindowsOverlay.cpp:897-904`, `MSOverlayRender.cpp:186, 248`
+
+The renderer's `window_height_` is 360 until the first real `resize`, so the ratio published
+before ReShade loads is `outputHeight / 360` rather than `outputHeight / clientHeight`. The
+add-on reads the variable per frame (`windows/addon/MSMenu.cpp:3510-3518`) and the loop corrects
+it at `MSWindowsOverlay.cpp:1299-1303`, so the effect is one frame of a wrongly scaled menu; a
+ratio of exactly 4.0 is also rejected by the add-on's `parsed < 4.0f` bound.
+
+Fix: compute the ratio from the target's client height (already available as `targetBounds`)
+before loading ReShade, not from `renderer->window_height()`.
+
+### 8.5 Dead code
+
+`windows/overlay/MSWindowsOverlay.cpp:363-398` — `scale_output_rect` is defined with a long
+comment about growing the overlay window and is never called (the loop deliberately keeps the
+window at client bounds, `:1261-1263`). Delete it; a reader looking for the supersample geometry
+finds a second, contradictory explanation instead of the real one.
+
+---
+
+## Verified sound
+
+- `MSFramePacer` matches its tests: display/match/limited semantics, the half-draw carry, the
+  idle slack, and `next_draw` agree with `MSFramePacerTests.cpp:118-231`. No findings.
+- The colour keyed-mutex handoff in the development publisher and `import_color` is correct
+  (producer 0→1, consumer 1→0) and is the model 2.3 should copy.
+- `import_capture`'s bounds check (`MSOverlayRender.cpp:310-311`) is correct and refuses a
+  region that does not fit the delivered frame.
+- `client_inside_monitor` (`MSCapturePolicy.h:84-97`) refuses a partially off-monitor client
+  rather than clipping it, which is the right call given the overlay is sized to the client.
+- `MSDepthSamples::has_scene_depth` handles NaN, constant frames and dominant buckets correctly.
+- The bridge writers' odd/even sequence ordering is correct on the write side (barriers between
+  every field group); see 8.1 for the reader side.
+
+## Tests worth adding
+
+1. Feed conversion: `DepthHeader{colorHandle, colorWidth, colorHeight, colorFormat}` →
+   `ColorFrame` → `validate()` returns `Error::None` (catches 1.1).
+2. Layout: `static_assert(BridgePayloadOffset + kMaximumPayloadBytes <= kDsvTable)` in
+   `MSBridgeLayout.h` (catches 6.1 by compilation).
+3. `read_frame`: import a 1280×720 colour, resize the output to 1920×1080, import again, and
+   assert the second read returns 1920×1080 or fails — never reads the 720 staging (catches 4.1).
+4. Adoption: 4 headers alternating between two handles; assert the higher-vertex-count handle
+   is adopted (catches 2.4).
+5. Frame generation: present count vs captured count over N frames with a fake swap chain;
+   assert the interpolated present is gated on `waitForRefresh` (catches 3.1).
+
+
+---
+
 ## 02-depth-stub
 
 # Audit 02 — Depth stub: detour safety, manual-map, bridge, colour, integrity, threads
@@ -2272,6 +2991,770 @@ Worth recording so the fixes stay proportionate:
 
 ---
 
+## 07-launcher
+
+# Audit 07 — Launcher backend: payload, kit, depth, control, DLSS, shaders, settings
+
+Read-only audit. No source file was edited. Nothing was built or run against a live
+session. Every finding names the file and line it lives on.
+
+Scope:
+
+| Area | Files |
+|---|---|
+| payload extraction / discard | `launcher/src-tauri/src/payload.rs`, `launcher/src-tauri/src/bin/payload_crypt.rs` |
+| kit detection | `launcher/src-tauri/src/kit.rs`, `launcher/src-tauri/src/processes.rs` |
+| depth supervisor | `launcher/src-tauri/src/depth.rs` |
+| control start / stop | `launcher/src-tauri/src/control.rs`, `launcher/src-tauri/src/lib.rs` |
+| DLSS 5 install / journal | `launcher/src-tauri/src/dlss5.rs`, `launcher/src-tauri/src/lib.rs` |
+| shaders and mirror | `launcher/src-tauri/src/shaders.rs`, `launcher/src-tauri/src/payload.rs`, `launcher/src/effects.ts` |
+| settings | `launcher/src-tauri/src/settings.rs`, `launcher/src-tauri/src/lib.rs`, `launcher/src/api.ts`, `launcher/src/App.tsx` |
+| supporting reads | `launcher/src-tauri/src/offsets.rs`, `launcher/src-tauri/src/elevation.rs`, `launcher/src-tauri/src/captures.rs` |
+
+Method: full read of every Rust file under `launcher/src-tauri/src`, every page and
+state file under `launcher/src`, and the `windows/` pieces each command drives. The
+packaged `.pskit` payload in `out/spoofed/PrismShade.exe` was decrypted with the
+build's own `out/payload.key` and listed, so the shipped kit contents below are not
+an assumption. No `cargo test`, `npm test`, typecheck or live run was performed.
+The existing UI and DLSS audits (`15-launcher-ui.md`, `16-dlss.md`) cover their
+areas in more depth; this report records the backend-side facts and cross-references
+them where a finding is shared.
+
+---
+
+## Ranked summary
+
+| # | Sev | Area | Finding |
+|---|---|---|---|
+| L1 | **High** | depth | The supervisor passes `host` instead of `--inject`; the merged runtime reads that as “no role” and starts a **controller**, so no stub is ever mapped — and if one is already running it exits 0, which the supervisor reads as a successful map |
+| L2 | **High** | kit | The shipped kit has no `injector.exe`, but the payload marker, `find_beside` and `set_kit_dir` all require one; a leftover kit is never accepted and a folder kit cannot be selected |
+| L3 | **High** | kit / status | `session_status` ignores the embedded kit and looks only at stored settings; on a single-file build it watches the wrong process name and never sees a session |
+| L4 | **High** | processes | `processes::snapshot` locks itself to the first overlay name it is given; callers pass different names, and `PrismShadeRuntime.exe` means controller, overlay and depth host all at once |
+| L5 | **High** | control | `clear_stale_overlays` can close the controller, but `start_session` keeps the pre-cleanup snapshot and early-returns as if it were still running |
+| L6 | **High** | payload / shutdown | Exit closes windows, then immediately deletes the kit without waiting; a held DLL makes `discard` fail silently, and a failed `kit()` is cached as “no kit” for the rest of the process |
+| L7 | **Med-High** | payload | `discard` deletes `%LOCALAPPDATA%\PrismShade\kit` on every exit, including when that folder is the kit the person selected |
+| L8 | **Med** | depth | Host commands have no timeout and `stop` cannot cancel a host that hangs; one stuck map freezes the supervisor permanently |
+| L9 | **Med** | offsets | Update offsets requires `prismshade-injector.exe`, which the shipped payload does not contain; the button fails immediately |
+| L10 | **Med** | kit | `reshade` is inferred from `dxgi.dll`, which in the shipped kit is the proxy, not ReShade; Start also checks only injector and overlay, not the runtime DLL, stub or addon |
+| L11 | **Med** | DLSS journal | Backup failure is silent and the target is overwritten anyway; Remove ignores restore errors and then deletes the journal, state and all backups |
+| L12 | **Med** | DLSS truth | The neural consumer is deliberately left inert, but the page and status call the result “DLSS 5 installed” |
+| L13 | **Med** | DLSS startup | Every extraction calls `reapply_if_installed`; with the kit discarded on exit this copies the cached DLSS pieces into the kit again on every launch |
+| L14 | **Med** | shaders | `shader_state` returns `Shaders/...` paths for the user root while the UI compares `Community/...` paths, so installed pills never match after a remount |
+| L15 | **Med** | shaders / adoption | Adoption keys on file basenames only, ignores rename failures, then deletes the pending folder; mirror cleanup deletes same-named user edits by presence, not content |
+| L16 | **Med** | settings | `setKitDir` writes the folder in Rust but not into the React settings object; the next settings save writes the old `kitDir` back and loses the choice |
+| L17 | **Low** | captures | A take with a truncated depth payload is counted as one frame and reported complete |
+| L18 | **Low** | depth | `logs/depth.txt` is written and cleared but nothing reads it; failures are invisible in Diagnostics |
+| L19 | **Low** | payload | An unencrypted `.pskit` is trusted as a plain zip with no per-entry size cap or total cap |
+| L20 | **Low** | elevation | ShellExecute quoting only handles spaces; empty or quoted arguments are lost or mangled |
+
+---
+
+## 1. Payload extraction and discard
+
+### 1.1 The container and section reader are sound
+
+`payload::payload_bytes` accepts a `.pskit` PE section first and a trailer second
+(`payload.rs:74-82`). The section reader validates MZ, PE, the section table and the
+raw range before copying (`payload.rs:86-119`). The container is AES-256-GCM with
+the build version as AAD (`payload.rs:19-66`), and a blob that is not `PSA1` is
+returned untouched (`payload.rs:45-48`), which is what the unencrypted build needs.
+Entry names go through `ZipArchive::enclosed_name` and then `safe_relative`, which
+rejects absolute, drive-relative and `..` components (`payload.rs:166-180`,
+`:430-461`). This part holds.
+
+### 1.2 High — the shipped kit has no `injector.exe`, so the marker never matches
+
+The evidence is concrete. Decrypting the `.pskit` section of the current
+`out/spoofed/PrismShade.exe` gives 64 entries, including:
+
+```
+PrismShadeRuntime.exe
+PrismShadeRuntime.dll
+PrismShadeDepthStub.dll
+dxgi.dll
+prismshade-reshade.dll
+PrismShade.addon
+PrismShadePreset.ini
+reshade-shaders/Shaders/...
+reshade-shaders/Textures/...
+```
+
+It does **not** contain `injector.exe`, `overlay.exe`, `prismshade-injector.exe`
+or `eurotrucks2.exe`. The build script agrees: `tools/build-spoofed.ps1:212-229`
+stages only those names, and `:271-276` says the merged image replaces every
+executable of ours in the kit.
+
+`payload::kit` accepts an existing extraction only when
+`folder.join("injector.exe").is_file()` is true (`payload.rs:196-200`). That is
+false for every shipped kit. The consequences:
+
+* A leftover kit (failed discard, crash, killed launcher) is never accepted. The
+  code removes the folder and unpacks again (`payload.rs:203-209`).
+* `kit::find_beside` looks for `injector.exe` (`kit.rs:107-113`), and
+  `set_kit_dir` refuses a folder without it (`lib.rs:161-165`). A merged kit
+  extracted beside the launcher cannot be selected, and `app_info.kit_beside` is
+  `null`.
+* The kit tests all create `injector.exe` first (`kit.rs:138-150`), so the test
+  suite confirms the old shape, not the shipped one.
+
+The marker check itself is reasonable; the predicate is wrong. It should accept
+`PrismShadeRuntime.exe` as the injector/marker evidence, or the marker should be
+written/checked independently of the binary name.
+
+### 1.3 High — a failed extraction is cached as “no kit” for the process lifetime
+
+`kit()` stores its result in a `OnceLock` and uses `?` inside the initializer:
+
+```rust
+EXTRACTED.get_or_init(|| {
+   let bytes = Wiped(payload_bytes()?);
+   ...
+   fs::create_dir_all(&folder).ok()?;
+   extract(&bytes, &folder).ok()?;      // payload.rs:209
+   ...
+})
+```
+
+If `extract` fails once — a locked `PrismShadeRuntime.exe`, a full disk, an AV
+quarantine — the `None` is cached. Every later `app_info`, `kit_status`,
+`kit_dir`, `start_session` and `session_status` sees “no embedded kit” until the
+launcher is restarted. The folder is left partially written because the earlier
+`remove_dir_all` is ignored (`payload.rs:203`). The UI then offers “Choose kit
+folder”, but `set_kit_dir` rejects the folder because `payload::kit()` is now
+`None` while the folder has no `injector.exe` (`lib.rs:157-165`). That is a dead
+end reachable from a single transient lock.
+
+### 1.4 High — discard runs before the processes that hold the files have exited
+
+The exit handler does:
+
+```rust
+depth::stop();
+let _ = control::stop_session();
+let _ = payload::discard();
+```
+
+(`lib.rs:681-690`). `control::stop_session` posts `WM_CLOSE` to the two window
+classes and returns immediately (`control.rs:71-101`). It does not wait for the
+controller or overlay to exit. `payload::discard` then calls `remove_dir_all` once
+and reports by checking the folder (`payload.rs:155-164`). Windows keeps an `.exe`
+or loaded DLL locked until the process exits, so this fails while the controller is
+still shutting down; the return value is discarded. The next launch re-extracts
+into a folder that may still be locked, which is exactly the failure in 1.3.
+
+The comment on `discard` says it is “called on the way out, after the controller
+and overlay have stopped” (`payload.rs:151-155`); the code does not enforce that
+ordering.
+
+### 1.5 Med-High — discard deletes a folder the person may have chosen
+
+`payload::discard` always removes `payload::target_folder()`, i.e.
+`%LOCALAPPDATA%\PrismShade\kit`, regardless of whether this build carries a payload
+or the folder was selected through `set_kit_dir`. If a folder-install user points
+the launcher at `%LOCALAPPDATA%\PrismShade\kit`, closing the launcher deletes their
+kit. The same function is the only cleanup for a leftover packaged kit, so the fix
+needs to distinguish “ours, extracted this session” from “a folder the person
+chose”.
+
+### 1.6 Low — the unencrypted path has no size ceiling
+
+`open_container` returns a non-`PSA1` blob untouched (`payload.rs:45-48`), and
+`extract` has no per-entry or total uncompressed limit (`payload.rs:430-461`). An
+unencrypted build (`build-spoofed.ps1 -NoEncrypt`) trusts its own `.pskit`; a
+tampered section could fill the profile with a zip bomb. The authenticated build is
+protected by the tag; the plain build is not. A cap on entries and total expanded
+bytes would close this.
+
+### 1.7 Low — `adopt_pending` and `extract_to` do not use the wiping wrapper
+
+`kit()` wraps the decrypted bytes in `Wiped` (`payload.rs:189`, `:248-266`), but
+`adopt_pending` (`payload.rs:365-374`) and `extract_to` (`payload.rs:222-226`) hold
+the plaintext in an ordinary `Vec`. These are not attacker-controlled paths, but the
+“decrypted buffer is wiped” claim is only true for the main path.
+
+---
+
+## 2. Kit detection and the merged runtime
+
+### 2.1 High — process identity still assumes `injector.exe`
+
+`processes::snapshot_fresh` sets `Running.injector` only for a process named
+`injector.exe` (`processes.rs:115-117`), and `watching()` does the same
+(`processes.rs:167-169`). The shipped kit runs the controller as
+`PrismShadeRuntime.exe` — `control::start_watcher` starts exactly that file
+(`control.rs:13-38`), and the controller launches the overlay from the same image
+(`windows/controller/MSWindowsController.cpp:640-700`). Therefore:
+
+* `running.injector` is false while the controller is running.
+* `session_status` filters the controller log through `running.injector`
+  (`lib.rs:193-199`), so the reading is always `Idle`.
+* `start_session` sees `running.injector == false` (`lib.rs:256-259`) and calls
+  `start_watcher` again on every Start, spawning a controller process that the
+  controller singleton immediately turns away (`MSWindowsController.cpp:1370-1382`).
+* `open_overlay_soon`'s `seen_injector` stop check (`lib.rs:366-380`) never fires.
+
+`Running.overlay` is equally coarse: it counts every process whose name equals the
+selected overlay name (`processes.rs:117-124`). For the merged image that includes
+the controller, the overlay, and a depth host invocation — three different roles
+with one filename. `clear_stale_overlays` compares only the image path
+(`lib.rs:277-283`), so it cannot tell them apart either.
+
+The launcher needs a role signal that does not depend on the filename: command
+line (`--overlay`), a named window, a pid file written by the controller, or a
+distinct copy name for the overlay.
+
+### 2.2 High — `session_status` never resolves the embedded kit
+
+```rust
+let dir = load_settings(&app)?.kit_dir.map(PathBuf::from);
+```
+
+(`lib.rs:188`). `start_session` uses `kit_dir(&app)`, which calls `payload::kit()`
+(`lib.rs:60-69`), but `session_status` does not. On a single-file build the stored
+settings have `kitDir = null`, so:
+
+* `overlay` falls back to `"overlay.exe"` (`lib.rs:191`), not
+  `PrismShadeRuntime.exe`;
+* `logs` is `None`, so no `injector-*` log is read;
+* the reading is `Idle`;
+* the UI never shows the running state and Home keeps offering Start.
+
+This is independent of 2.1 and makes the single-file build look dead even when the
+controller and overlay are running. `session_status` should use the same
+`kit_dir(&app)` resolution as `start_session`.
+
+### 2.3 High — `processes::snapshot` locks onto the first overlay name forever
+
+```rust
+REFRESHER.get_or_init(|| {
+   let name: &'static str = Box::leak(overlay_name.to_string().into_boxed_str());
+   refresher(name);
+});
+```
+
+(`processes.rs:50-56`). The background refresher keeps the name from the first
+call. Callers disagree:
+
+| Caller | Name |
+|---|---|
+| `session_status` | kit overlay name, or `"overlay.exe"` when settings are empty (`lib.rs:191`) |
+| `start_session` | kit overlay name (`lib.rs:218-224`) |
+| `offsets_status` | `"overlay.exe"` (`offsets.rs:104`) |
+| `roblox_status` | `"overlay.exe"` (`lib.rs:180`) |
+| `depth::supervise` | `"overlay.exe"` (`depth.rs:104`) |
+
+On a single-file build, whichever poll wins the startup race fixes the name. If
+`overlay.exe` wins, `PrismShadeRuntime.exe` is never seen as an overlay: `running.overlay`
+is false, `clear_stale_overlays` skips cleanup, and `open_overlay_soon` thinks no
+overlay is running and starts one — alongside the one the controller starts. If
+the kit name wins, `offsets_status` and `roblox_status` still get the right Roblox
+list (that part is name-independent), but the overlay decision is still based on a
+single shared snapshot.
+
+The cache also makes the answers up to 900 ms stale (`processes.rs:34`, `:58-65`),
+which matters for the “start then immediately check” paths in `start_session` and
+`clear_stale_overlays`.
+
+### 2.4 High — clearing a stale overlay can leave the session with no controller
+
+`start_session` takes one snapshot:
+
+```rust
+let running = spawn_blocking(... snapshot(&overlay_name)).await?;
+clear_stale_overlays(&dir, &running);
+...
+if running.injector {
+   open_overlay_soon(...);
+   return Ok(());
+}
+```
+
+(`lib.rs:220-259`). `clear_stale_overlays` calls `control::stop_session()`
+(`lib.rs:302`), which posts `WM_CLOSE` to both `PrismShadeShaderOverlay` and
+`PrismShadeController` (`control.rs:81-98`). It does not update `running`. If the
+cleanup closed a controller, `running.injector` is still true, so the early return
+opens an overlay without a controller. The UI then has a renderer process and no
+watcher, which is the opposite of the intended repair.
+
+The fix is to recompute both fields after cleanup (and before deciding whether the
+watcher is already running), and to stop the two roles separately rather than
+posting to both classes.
+
+### 2.5 Med — `reshade` is detected from the proxy, not ReShade
+
+`kit::inspect` sets `reshade = dxgi.dll || d3d11.dll` (`kit.rs:86`). In the shipped
+kit `dxgi.dll` is the PrismShade proxy (`build-spoofed.ps1:239-247`), so the field
+is true even if `prismshade-reshade.dll` is missing. `start_session` checks only
+`status.injector && status.overlay` (`lib.rs:212-214`), so a kit missing the
+explicit ReShade DLL, `PrismShadeRuntime.dll`, `PrismShade.addon` or the depth stub
+still passes the gate and fails later inside the overlay/controller. The field
+should reflect the explicit ReShade DLL (or be renamed), and Start should check the
+depth stub and runtime DLL it is about to depend on.
+
+### 2.6 Med — Update offsets asks for a file the shipped payload does not have
+
+`offsets::update` requires `kit_dir/prismshade-injector.exe` (`offsets.rs:179-181`).
+That file exists in the development kit (`out/launcher-kit/`) but not in the shipped
+payload (section 1.2). Clicking “Update offsets” in the single-file build fails at
+the first check with “prismshade-injector.exe is missing from the kit folder”. The
+merged runtime already contains the same commands under `--inject`; the launcher
+should use it when the standalone injector is absent.
+
+---
+
+## 3. Depth supervisor
+
+### 3.1 High — the host is invoked with the wrong role
+
+`run_host` builds:
+
+```rust
+let mut command = Command::new(&executable);
+command.arg("host");
+...
+.args(arguments)
+```
+
+(`depth.rs:122-135`), so the child sees:
+
+```
+PrismShadeRuntime.exe host mapdisguised <pid> <stub> C:\Windows\System32\d3d9.dll
+PrismShadeRuntime.exe host patchom <pid> <stub> 33
+```
+
+`windows/runtime/MSRuntimeMain.cpp:17-28` recognises exactly `--overlay`, `--host`,
+`--inject` and `--view`. A bare `host` matches none of them and falls through to
+`prismshade_controller_main`. The result is a controller process, not a mapper.
+(The `--host` role is also wrong: it is the fixture self-test host, which rejects
+`mapdisguised` and `patchom` as invalid arguments —
+`windows/tests/MSDepthHost.cpp:327-338`, `:630`.)
+
+The correct prefix for the injector commands is `--inject`; `patchom` and
+`mapdisguised` are parsed there (`windows/loaders/MSWindowsInjector.cpp:600`,
+`:825-862`). With the current call, no stub is mapped and no slot is written, and
+the visible behaviour depends on whether a controller already exists:
+
+* If one does — the normal Start case — the new child finds
+  `Local\PrismShadeWindowsController` already held and exits **0** with
+  “Controller already running” (`MSWindowsController.cpp:1370-1382`). `run_host`
+  sees a successful status, so `spawn` treats `mapdisguised` as done, waits 2 s,
+  runs `patchom`, gets another successful controller exit, and then sets
+  `ARMED(Some(pid))` and deletes `logs/depth.txt` (`depth.rs:182-215`). The
+  supervisor believes depth is armed; it never retries, and the session has no
+  stub.
+* If none exists, the child **is** the controller; `run_host` blocks in `.status()`
+  until that controller is closed (`depth.rs:143-153`), and the supervisor thread
+  is stuck with `ARMED` unset.
+
+Either way depth is absent, and `offsets::collect` waits/fails
+(`offsets.rs:130-146`). The false-success path is the worse of the two because it
+also writes a clean state.
+
+This is the single highest-impact launcher defect: the depth route is dead on the
+shipped image, and the failure looks like “PrismShade started nothing” because the
+spawned controller is the only visible result.
+
+### 3.2 Med — no timeout, and Stop cannot cancel a hanging host
+
+`run_host` uses `Command::status()` with no deadline. `depth::stop` only sets
+`STOPPING` (`depth.rs:81-83`); it does not kill a child, and `SUPERVISOR` remains
+true until the thread returns (`depth.rs:86-88`). A host that hangs in
+`mapdisguised` (the mapper's table scan, a suspended client, a driver stall) leaves
+the supervisor thread inside `.status()` forever. Stop does not free it, and a
+subsequent Start sees `SUPERVISOR == true` and returns without starting a new one
+(`depth.rs:69-71`). A timeout plus a kill on stop is needed; the host commands are
+one-shot by design.
+
+### 3.3 Low — the pid-only arm record
+
+`ARMED` stores only a pid (`depth.rs:54`, `:90-96`). Windows can reuse a pid after
+the old client exits. If the supervisor sees the same numeric pid for a new client,
+`armed() == Some(pid)` skips the map (`depth.rs:107-112`), leaving the new client
+without a stub. The bridge file's age check (`depth.rs:30-47`) protects the map
+path but is not consulted when the arm record matches. Store the process creation
+time with the pid.
+
+### 3.4 Low — `logs/depth.txt` is write-only
+
+`record` writes `logs/depth.txt` and a successful arm removes it
+(`depth.rs:211-223`). No launcher code reads it; Diagnostics only reads
+`injector-*` and `overlay-*` (`lib.rs:489-503`, `Diagnostics.tsx:240-263`). A depth
+failure is therefore invisible in the UI, and the file's comment (“The UI reads
+this file”) is stale.
+
+### 3.5 Positive
+
+The bridge age check (`depth.rs:30-47`), the map-once / patch-twice sequence
+(`depth.rs:160-216`), the `PRISMSHADE_BRINGUP=1` setting (`depth.rs:129-132`), and
+the 2 s/3 s settles all match the route documented in
+`docs/re/2026-11-20-mv-shared-depth.md:1141-1215`. The only broken part is the
+role/argument prefix.
+
+---
+
+## 4. Control start and stop
+
+### 4.1 Start is structured correctly for the merged image
+
+`control::start_watcher` starts `PrismShadeRuntime.exe` with `current_dir(kit_dir)`
+and `PRISMSHADE_CLOSE_ROBLOX` (`control.rs:13-38`). With no role argument the
+merged runtime defaults to the controller (`MSRuntimeMain.cpp:26-28`), which is the
+intended behaviour. `open_overlay` adds `--overlay` only when the chosen name is
+`PrismShadeRuntime.exe` (`control.rs:50-52`), and forwards `PRISMSHADE_OUTPUT`,
+`PRISMSHADE_FRAMEGEN` and `PRISMSHADE_RECORD_FPS` (`control.rs:53-62`). The
+controller reads those exact names and `Session.ini`
+(`windows/controller/MSWindowsController.cpp:597-644`), so the two routes agree.
+
+`stop_session` posts `WM_CLOSE` to `PrismShadeShaderOverlay` and
+`PrismShadeController` (`control.rs:81-98`); both class names exist in
+`windows/platform/MSWindowsHost.h.in:9-10`. It does not kill, which matches its
+comment.
+
+### 4.2 High — duplicate controller on every Start (compounded by 2.1)
+
+Because `running.injector` is false for `PrismShadeRuntime.exe`, `start_session`
+never takes the “already running” branch; it starts another controller process.
+The controller's own `Local\PrismShadeWindowsController` mutex turns the second one
+away with exit code 0 (`MSWindowsController.cpp:1370-1382`), so the launcher sees a
+successful start and still reports Start as available. This is the user-visible
+“Start does nothing / Start keeps spawning” failure.
+
+### 4.3 Med — overlay-start race
+
+`start_session` starts the controller, then `open_overlay_soon` sleeps 2.5 s and
+checks `processes::snapshot(name).overlay` (`lib.rs:352-390`). The controller opens
+its own overlay as part of bringing the session up
+(`MSWindowsController.cpp:640-700`). With the shared-name problem (2.3), the
+checker can see the controller as an overlay and skip, or see neither and start a
+second renderer. The comment in `lib.rs:335-338` says the controller starts first;
+the code does not enforce the order. A controller-owned “overlay ready” marker, or
+a role check, would remove the race.
+
+### 4.4 Med — `clear_stale_overlays` treats the controller as an overlay
+
+`running.overlay_path` is the path of whichever process matched the overlay name
+(`processes.rs:117-124`). For the merged image that is the controller path, which
+equals the expected overlay path, so `foreign` is false. The “unhealthy” branch can
+still close both windows (`lib.rs:285-302`), and the reset bug in 2.4 then leaves
+no controller. Even without the reset bug, the cleanup is operating on two roles
+with one identity.
+
+---
+
+## 5. DLSS 5 install and journal
+
+The full DLSS audit is `16-dlss.md`; the launcher-side facts that matter to this
+audit are below. The download pins for the feeder and both NVIDIA archives are
+correct (`dlss5.rs:25-53`), and the feeder extraction is allow-listed by basename
+(`:251-279`).
+
+### 5.1 Med-High — the journal fails open
+
+`Journal::remember` returns without adding an entry when the backup copy fails:
+
+```rust
+if fs::copy(target, &copy).is_err() {
+   return;
+}
+...
+self.entries.push(...)
+```
+
+(`dlss5.rs:456-471`). `copy_journaled` then copies over the target regardless
+(`:482-483`). On Remove, a target with no journal entry is not restored and is
+deleted by the caller (`:591-605`, `:685-695`). A full disk, a locked file or a
+permission error during backup turns a reversible install into an unrecoverable
+overwrite.
+
+### 5.2 Med-High — Remove ignores restore errors and then destroys the backups
+
+`remove` iterates the journal, ignores every `fs::copy`/`remove_file` result
+(`dlss5.rs:685-695`), then removes `journal.json`, `state.json` and the whole
+`backup` folder (`:697-699`). One locked target loses that file's original, and the
+backup that could have repaired it is then deleted. Remove should abort (and keep
+the journal) on the first failed restore.
+
+### 5.3 Med — install can report success with pieces missing
+
+`install` copies the feeder and optional neural/runtime files with
+`copy_journaled`, which returns `Ok(())` when the source is absent
+(`dlss5.rs:475-478`). It then writes state and returns `status`, whose `installed`
+field checks only the addon and the effect (`:774-787`). Missing
+`nvngx_dlss.dll`, `nvngx_dlssnr.dll` or `OptiScaler.dll` does not fail the install;
+the page can show “Installed · DLSS 5” with the pipeline incomplete. The missing
+list is computed (`:789-800`) but not enforced.
+
+### 5.4 Med — the neural pass is inert by design, but the UI says otherwise
+
+The mode 5 branch copies `OptiScaler.dll` beside the kit and writes
+`OptiScaler.ini`, but explicitly does not load it: the comment at
+`dlss5.rs:632-645` says it “ships beside the kit, inert, until a loader that works
+is found.” The page still says “Installed · DLSS 5” and “Restart the overlay”
+(`Dlss.tsx:92`, `:188-199`). This is a truthful-status problem as much as a
+technical one; either wire a loader or label the state as feeder-only.
+
+### 5.5 Med — reapply on every extraction copies the cached pieces back
+
+`payload::kit` calls `dlss5::reapply_if_installed(&folder)` (`payload.rs:213`).
+`reapply_if_installed` runs a full `install` when `state.json` exists and the kit
+has `prismshade-reshade.dll` (`dlss5.rs:705-713`). Because the kit is deleted on
+exit (section 1.4), every launch extracts the kit and then copies the cached DLSS
+files back — potentially ~147 MB before the window is interactive
+(`16-dlss.md` D15). It also rewrites `OptiScaler.ini` wholesale (`:642-645`,
+`:653-657`), so any settings the feeder wrote are lost on the next extraction.
+
+### 5.6 Low — neural download is an unpinned moving target
+
+`fetch_neural` requests `releases/latest` (`dlss5.rs:296-306`), takes the first
+`.zip` asset (`:308-312`), and verifies only if the API supplied a `digest`
+(`:317-323`). If GitHub omits `digest`, the archive is written and unpacked
+unverified. The page says “verified against the published digest”
+(`Dlss.tsx:226-229`); that is not true for every asset. Pinning the tag and a local
+SHA-256, as the feeder and runtimes do, would make the claim true.
+
+### 5.7 Low — journal/backup naming and containment
+
+Backup names are `{entries.len()}-{filename}` (`dlss5.rs:461`). Dropping an entry
+via `drop_journaled` (`:591-605`) can make a later `remember` reuse an index and
+overwrite an existing backup, so a later Remove can restore the wrong file. The
+journal stores absolute target paths (`:451`) and Remove acts on them without a
+containment check (`:686`); a hand-edited `journal.json` can direct a delete
+outside the kit. This is local-user data, but the file is in a writable profile
+folder and should still be treated as data, not permission.
+
+---
+
+## 6. Shaders and the mirror
+
+### 6.1 The install root is consistent with the controller's mirror
+
+The launcher writes installed effects under
+`%LOCALAPPDATA%\PrismShade\user-effects\Shaders\Community\...`
+(`shaders.rs:177-188`, `:354-368`). The controller mirrors the person's effects
+into the kit at `reshade-shaders\Shaders\User` and textures at
+`reshade-shaders\Textures\User`, and rewrites `ReShade.ini` to search only the
+kit's library (`windows/controller/MSWindowsController.cpp:300-358`). The
+launcher's adoption code deliberately excludes `shaders/user/`,
+`shaders/imported/` and `textures/user/` when harvesting the kit
+(`payload.rs:407-414`), which prevents the mirror from being adopted as the
+person's own work. That is the right shape.
+
+The path validation in `shaders::prepare_package` is also solid: symlinks are
+rejected, every component is checked, archive/expanded/file caps are enforced, and
+conflicting Windows paths are refused (`shaders.rs:313-352`). The archive fetch is
+capped (`:304-311`), and the catalog allow-list is checked before any network call
+(`:89-116`).
+
+### 6.2 Med — `shader_state` and the UI speak different path dialects
+
+`list_installed` walks both roots and returns paths relative to each root
+(`shaders.rs:370-392`). For the user root that is
+`Shaders/Community/<owner>/<repo>/<ref>/<file>`. The UI compares against
+`effectPath(entry)` (`effects.ts:44-46`), which returns
+`Community/<owner>/<repo>/<ref>/<file>` — no `Shaders/` prefix. After the page
+remounts and reloads `shader_state`, no installed effect matches its pill. The
+install result itself uses `Source::installed_path` (`shaders.rs:49-52`), which
+also has no `Shaders/` prefix, so the pills only appear immediately after an
+install and disappear on the next reload. This is the same finding as
+`15-launcher-ui.md` 4.1, with the backend evidence here.
+
+### 6.3 Med — adoption loses files in three ways
+
+1. `shipped` is a set of **basenames** from the payload (`payload.rs:281-291`).
+   `harvest` skips any file whose basename is shipped, regardless of its relative
+   path (`:398-401`). A person's edited `PrismShadeColor.fx` or a same-named
+   community effect is not adopted, and the old kit is then removed.
+2. `fs::rename` failures are ignored (`:425`). The pending folder is removed
+   unconditionally after the harvest (`:304`), so a file that could not be moved
+   (cross-volume, locked, permission) is deleted with it.
+3. `discard_mirror_copies` deletes a `Shaders/User` or `Textures/User` tree when
+   every file under it exists beside it (`:313-358`). It checks presence, not
+   content. A user's edited copy with the same relative name as the original is
+   deleted as “a mirror”.
+
+The mirror filter in `harvest` (`:407-414`) is a good guard, but the adoption
+logic still needs a path-aware key and a failure-preserving move.
+
+### 6.4 Low — basename dedupe hides 474 catalog entries
+
+`install` drops a selected effect when a file with the same basename was already
+seen (`shaders.rs:100-108`). The catalog has 2,049 entries; the UI reports
+“selected” in entries and “installed” in resulting paths. `15-launcher-ui.md` 4.2
+counts 474 dropped entries. Those effects stay selected because the result never
+names them, so a retry has the same outcome. This is a UI/selection contract issue,
+but the backend dedupe is where the drop happens.
+
+### 6.5 Low — first technique only
+
+`first_technique` (`shaders.rs:211-223`) enables only the first `technique` in a
+downloaded `.fx`. Effects with multiple techniques are installed with one enabled;
+the rest are visible in the ReShade UI but not in the preset. This may be
+intentional, but it is not stated in the result or the page.
+
+---
+
+## 7. Settings
+
+### 7.1 High — choosing a kit folder is lost on the next save
+
+`set_kit_dir` writes the new folder to disk and returns only `KitStatus`
+(`lib.rs:156-173`); it does not emit a settings-changed event or return the updated
+`Settings`. `App` holds a whole `Settings` object and saves that object on every
+change (`App.tsx:128-131`, `api.ts:124-130`). Onboarding and the Settings page call
+`setKitDir` and leave the in-memory `settings.kitDir` at its old value
+(`Onboarding.tsx:42-53`, `Settings.tsx:92-105`). The next toggle or accent change
+writes the old `kitDir` back — `null` on a first run, which `Settings::sanitized`
+turns into `None`, or a previously valid folder, which silently replaces the new
+choice (`settings.rs:130-142`). The chosen kit is lost either way. This is
+`15-launcher-ui.md` 1.1; the backend side is that `set_kit_dir` has no way to
+return or publish the new object.
+
+### 7.2 Med — a damaged settings file is silently replaced by defaults
+
+`Settings::load` returns `Settings::default()` when JSON parsing fails
+(`settings.rs:144-169`) and does not rename or preserve the damaged file. The next
+save overwrites it. A truncation or a manual edit loses every setting with no
+message. Keeping a `.bak` and surfacing a load error would be cheap.
+
+### 7.3 Low — save ordering and revision echo
+
+Every toggle triggers a whole-object save with no sequence guard
+(`App.tsx:128-131`). Two rapid changes can resolve out of order and the later
+response can overwrite the earlier UI state. `save_settings` returns `clean` before
+`Settings::save` stamps the revision (`lib.rs:133-139`, `settings.rs:171-182`), so
+the frontend can hold revision 0 while the file holds revision 2. Neither is
+dangerous, but both make the displayed state disagree with the file.
+
+### 7.4 Positive
+
+`sanitized` drops relative or non-existent kit folders (`settings.rs:130-142`);
+`save` writes a `.tmp` and renames (`:171-182`); the migration from revision 1
+clears a stored watcher flag that was never a choice (`:74-77`, `:160-166`); and
+the `PRISMSHADE_BUNDLED_KIT` branch checks four status flags before adopting the
+folder (`lib.rs:44-55`; the `reshade` flag has the proxy caveat from 2.5). The output-scale/capture-fps mappings
+(`settings.rs:53-72`) agree with the controller's `Session.ini`
+(`MSWindowsController.cpp:597-644`).
+
+---
+
+## 8. Other findings
+
+### 8.1 Low — a truncated depth payload is reported complete
+
+`captures::depth_frames` reads the 16-byte fixed record, takes the payload size,
+then `seek`s forward and increments `frames` (`captures.rs:64-75`). `Seek` past EOF
+succeeds; the next `read_exact` then fails and returns `(frames, true)`. A take cut
+in the middle of a frame's payload is therefore counted as a completed frame. The
+test only cuts the fixed header (`captures.rs:269-285`), so it does not catch this.
+Check the file length before seeking, or verify the position after the seek.
+
+### 8.2 Low — elevation argument quoting is narrow
+
+`quoted` adds quotes only when the argument contains a space and does not already
+start with `"` (`elevation.rs:20-27`). An empty argument becomes nothing, and an
+argument with an embedded quote is passed through unescaped. `--extract-kit` is
+handled before elevation (`main.rs:4-14`), so the common path is fine; the generic
+relaunch is still lossy for unusual arguments.
+
+### 8.3 Low — `read_log` / `read_overlay_log` depend on the log existing
+
+`read_log` returns “There is no injector log yet.” when no `injector-*` file is
+present (`lib.rs:489-503`); Diagnostics treats the error as an empty list
+(`Diagnostics.tsx:243-253`). That is acceptable, but for a single-file build the
+logs are under the extracted kit and are deleted at exit, so Diagnostics shows
+nothing after a restart even though the previous session failed. A copy of the
+last session's logs into a persistent folder would make post-mortem diagnostics
+possible.
+
+---
+
+## 9. Test coverage gaps that let these through
+
+| Gap | Current test | What is missing |
+|---|---|---|
+| merged kit shape | `kit.rs` tests create `injector.exe` (`:138-150`, `:191-198`) | a kit with only `PrismShadeRuntime.exe`, and `find_beside`/`set_kit_dir` accepting it |
+| payload marker | `payload.rs` tests only prove a test binary has no payload (`:537-541`) | a fixture `.pskit`/trailer, marker reuse, failed extraction retry |
+| depth arguments | none | an assertion that the host is started with `--inject`, and a timeout/kill test |
+| process identity | `processes.rs` tests only name predicates (`:207-228`) | controller run as `PrismShadeRuntime.exe`; overlay/controller distinction; sticky-name race |
+| session status | none | a bundled kit with `settings.kitDir = null` still reports `PrismShadeRuntime.exe` and reads its logs |
+| stale overlay reset | none | cleanup closes the controller; Start must restart it |
+| DLSS journal | `edit_list_line` test (`dlss5.rs:863-874`); network round-trip ignored (`:880-923`) | backup failure, locked restore, non-atomic journal |
+| shader state paths | `list_installed` is not tested across both roots | `Shaders/` prefix vs `effectPath` |
+| settings round-trip | backend round-trip (`settings.rs:268-277`) | frontend `setKitDir` then a settings toggle |
+| captures | header-only truncation (`captures.rs:269-285`) | payload truncation |
+
+---
+
+## 10. Smallest fixes, in order
+
+1. **Depth argument**: change `depth.rs:125` from `.arg("host")` to
+   `.arg("--inject")`. Add a `--self-test`-style assertion or a unit test on the
+   constructed argv. This alone restores the documented depth route.
+2. **Process identity**: resolve the controller name from the kit
+   (`PrismShadeRuntime.exe` vs `injector.exe`), use it in `processes.rs` and
+   `watching()`, and make `snapshot` accept a set of names or key its state by name.
+   Stop treating “any process with the overlay name” as an overlay.
+3. **Embedded kit in status**: make `session_status` use `kit_dir(&app)` and pass
+   the resolved overlay name; this removes the wrong-name race and restores the
+   bundled UI.
+4. **Marker and folder checks**: accept `PrismShadeRuntime.exe` wherever
+   `injector.exe` is currently required in `payload.rs:197`, `kit.rs:107-113` and
+   `lib.rs:161-165`; or write a role-neutral marker file.
+5. **Discard**: wait for the controller/overlay pids to exit (bounded), retry the
+   remove, report failure, and never delete a folder that was selected through
+   `set_kit_dir`.
+6. **Stale cleanup**: recompute `Running` after `clear_stale_overlays`, and close
+   the controller and overlay by pid/role rather than posting to both classes.
+7. **Offsets**: use `PrismShadeRuntime.exe --inject dump ...` when
+   `prismshade-injector.exe` is absent.
+8. **DLSS**: make `remember` return a `Result` and fail the install on backup
+   failure; make `remove` abort and keep the journal on a failed restore; pin the
+   neural tag/digest; label the inert mode truthfully.
+9. **Shaders**: return one path dialect from `list_installed` (or strip `Shaders/`
+   in the UI); key adoption by relative path; do not delete a mirror directory
+   based on presence alone; preserve a pending folder when a move fails.
+10. **Settings**: have `set_kit_dir` return the updated `Settings` (or emit the
+    saved object), and update the React state from it; keep a `.bak` on a damaged
+    load.
+
+---
+
+## Appendix — call graph used
+
+```
+main
+  extract_kit_argument  -> payload::extract_to / adopt_pending
+  ensure_elevated       -> elevation::relaunch_elevated_if_needed
+  start_guard (spoof)
+  run
+    app_info / kit_status / get_settings
+      load_settings -> Settings::load
+      payload::kit -> payload_bytes -> section/trailer -> open_container -> extract -> adopt_user_effects -> dlss5::reapply_if_installed
+    start_session
+      kit_dir -> payload::kit
+      kit::inspect
+      processes::snapshot(overlay_name)
+      clear_stale_overlays -> control::stop_session
+      write_session_file (Session.ini)
+      roblox::launch (optional)
+      depth::start -> supervisor -> run_host("host", ...)
+      control::start_watcher -> PrismShadeRuntime.exe (controller)
+      open_overlay_soon -> control::open_overlay -> PrismShadeRuntime.exe --overlay
+    session_status
+      load_settings (not kit_dir) -> processes::snapshot("overlay.exe") -> logs
+    stop_session
+      depth::stop; control::stop_session (WM_CLOSE)
+    Exit
+      depth::stop; control::stop_session; payload::discard
+```
+
+The two places the graph disagrees with the shipped image are the `host` argument
+in `depth::start` and the `injector.exe`/stored-settings assumptions in the status
+path.
+
+
+---
+
 ## 08-logs
 
 # Audit 08 — Log encryption, sealing, viewer and plaintext surface
@@ -2662,6 +4145,500 @@ it truncates data it did not read, it runs unsynchronised across processes, it d
 before the ciphertext is on disk, and one malformed header or one unlucky `file_size` call makes
 the whole history unreadable. Those are ordinary bugs with small fixes, and they are the ones that
 will actually lose a tester's log.
+
+
+---
+
+## 09-build
+
+# Audit 09 — Spoofed build and packaging
+
+Read-only audit of `tools/build-spoofed.ps1` (543 lines) and `windows/CMakeLists.txt` (644 lines).
+No code was edited and nothing was rebuilt. Where a claim could be checked against a file on disk it
+was checked by reading bytes; those checks are named in the finding.
+
+Scope reviewed:
+
+| Item | Path | Role |
+|---|---|---|
+| Builder | `tools/build-spoofed.ps1` | configure, build, assemble kit, scrub, pack, embed, install |
+| Build graph | `windows/CMakeLists.txt` | targets, outputs, protect/spoof/harden options |
+| Guard | `tools/pe_guard.py`, `windows/hardening/MSIntegrity.cpp` | `.text` trailer and self-check |
+| Packer | `tools/pe_pack.py` | `.text` XOR + decryptor entry |
+| Metadata | `tools/pe_scrub.py`, `tools/pe_obfuscate.py` | debug dir, Rich, timestamp, section names |
+| Embed | `tools/embed_payload.py`, `launcher/src-tauri/src/payload.rs` | `.pskit` section, PSA1 container |
+| Installer | `tools/spoofed-installer.nsi`, `tools/sign-spoofed.ps1` | what is installed, signing order |
+| Live outputs | `out/spoofed`, `out/windows-x64-spoof`, `out/windows-x64` | the 23 Nov 21:40 build |
+
+Live-artifact checks performed (no rebuild): kit extracted from `out/spoofed/PrismShade.exe`,
+decrypted with `out/payload.key` (12,782,284-byte PSA1 container, 12,782,230-byte zip, 64 entries), section tables,
+relocation directories, rich-header offsets, string counts. `msprotect.py check` was run read-only
+and reports "26 values up to date".
+
+---
+
+## Ranked summary
+
+| # | Sev | Finding |
+|---|---|---|
+| K1 | High | Only 2 of 8 shipped images come from the spoof tree; the mapped payload `PrismShadeRuntime.dll`, the add-on, the proxy and the producer are copied from the plain build |
+| K2 | High | `PrismShadeProducer.dll` is never built by the spoof tree and the kit ships the 17 Nov copy from the cargo output folder |
+| P1 | High | The guard step runs no command at all (`build-spoofed.ps1:129-140`); no shipped image has a trailer |
+| P2 | High | Guard placement is before kit assembly, so even a wired command could not touch the staged images |
+| P3 | High | Kit images are signed before they are packed; `pe_pack.py` rewrites `.text` and appends a section, so any signature made there is invalid |
+| G1 | High | `MSIntegrity::text_range` finds the code section by the name `.text`, which `pe_obfuscate.py` has already renamed — the guard could never arm even with a trailer present |
+| S1 | High | `pe_pack.py` zeroes the relocation directory of the DLL it packs; the manual mapper allocates wherever `VirtualAllocEx` lands and then has 0 relocations to apply to 16 absolute slots |
+| R1 | High | `pe_scrub.py` does not remove the Rich header on this toolchain: it searches for `DanS`, which the current linker does not emit; the encoded block and the `Rich` marker survive in every image |
+| R2 | Med | The shipped launcher carries 276 `C:\Users\Kai\.cargo\registry\...` panic-location strings; `pe_scrub` only knows PE/CodeView fields |
+| M1 | Med | `MSProtectData.h` is generated at configure and no target depends on it, so a literal edit plus an incremental build links stale ciphertext |
+| C1 | Med | The build is non-reproducible by construction and records no inputs; `-SkipWindows` lets a stale tree ship |
+| R3 | Med | Build date is written in plaintext in the PSA1 header (`build-20261123214023`) that ships inside `.pskit` |
+| V1 | Med | Nothing verifies the finished kit: no manifest, no smoke run, `test-single-exe.ps1` and `verify_distribution.py` cannot pass against it |
+| V2 | Low | Licences for ReShade/MinHook/ImGui that `package_windows.py` ships are absent from the spoofed kit |
+| T1 | Low | `PrismShade-LogView.exe` is copied beside the installer but never installed nor named in the README |
+| T2 | Low | `prismshade-injector.exe` is omitted from the kit while a launcher command requires it |
+
+---
+
+## 1. Kit composition and provenance
+
+The builder declares 15 wanted names (`build-spoofed.ps1:213-230`) and resolves each one against a
+candidate list whose first entry differs by file (`:250-263`):
+
+* binaries → `out/windows-x64/artifacts` (the **plain** tree) first;
+* ReShade and the ini files → `$Kit` (`out/launcher/target/release`) first.
+
+Only two names are overwritten from the spoof tree afterwards: `PrismShadeRuntime.exe` (`:276`) and
+`PrismShadeDepthStub.dll` (`:282`).
+
+### K1 — the spoofed kit is mostly the plain build (High)
+
+Kit contents, decrypted from the shipped `PrismShade.exe`:
+
+| Image | Shipped size | Origin | Spoof | Protect | Hardened |
+|---|---|---|---|---|---|
+| `PrismShadeRuntime.exe` | 647,168 | spoof tree | yes | yes | no |
+| `PrismShadeDepthStub.dll` | 51,200 | spoof tree | yes | yes (packed) | no |
+| `PrismShadeRuntime.dll` | 64,512 | `out/windows-x64/artifacts` | **no** | **no** | **no** |
+| `PrismShade.addon` | 534,016 | plain tree | **no** | **no** | **no** |
+| `dxgi.dll` | 30,720 | plain tree | **no** | **no** | **no** |
+| `PrismShadeProducer.dll` | 173,568 | cargo release dir | **no** | **no** | **no** |
+| `PrismShadeLoaderControl.dll` | 19,456 | plain tree | **no** | **no** | **no** |
+| `PrismShadeLoaderReject.dll` | 20,480 | plain tree | **no** | **no** | **no** |
+| `prismshade-reshade.dll` | 5,596,160 | ReShade 6.x, upstream | n/a | n/a | n/a |
+
+Sizes confirm the provenance: the runtime DLL is 60,416 bytes in `out/windows-x64/artifacts` and
+64,512 in the kit, i.e. plus `pe_obfuscate.py`'s 4,096-byte junk section and nothing else. The spoof
+tree contains no `PrismShadeRuntime.dll` at all.
+
+`PrismShadeRuntime.dll` is the image the manual mapper drives into the client
+(`MSWindowsController.cpp:443`, completeness check at `:1243`) and it exports the loader entry
+(`MSManualMap.h:60`). It is the one image that runs inside someone else's process, and it is the one
+image shipped without the spoof hooks, without literal protection and without the hardened flags.
+The README claim "each image wipes its own PE headers from memory" is false for it.
+
+`CMakeLists.txt:388-406` builds `PrismShadeRuntime` and never links `prismshade_spoof` or calls
+`prismshade_windows_harden`, which is consistent with the source and inconsistent with the audit
+claim in `docs/re/2026-11-22-spoofed-build.md:36-46`.
+
+### K2 — the producer is stale by six days (High)
+
+`build-spoofed.ps1:110` builds `overlay injector runtime PrismShadeDepthStub prismshade-logview`.
+`PrismShadeProducer` is not in that list.
+
+`CMakeLists.txt:531-533` also omits `PrismShadeProducer` (and `prismshade-logview`) from the
+`RUNTIME_OUTPUT_DIRECTORY` loop, so the producer lands in the build root, not `artifacts/`. It exists
+nowhere in `out/windows-x64-spoof`; the only copy on disk is
+
+```
+out/launcher/target/release/PrismShadeProducer.dll   168,960   17 Nov 2026 20:23
+```
+
+and the kit ships that one (plus 4,096 bytes of junk section). The 23 Nov distribution therefore
+contains a producer image built from 17 Nov sources. This is the same failure class the script's own
+comment at `:235-238` describes for the depth stub.
+
+`PrismShadeRuntime.dll` has the same problem in smaller form: built 22 Nov 20:19, one day behind the
+controller that maps it. No version or export check ties the two.
+
+---
+
+## 2. Packaging order
+
+Current order, from the script:
+
+```
+copy kit → scrub → obfuscate → sign kit dir → pack stub → pack runtime
+→ zip → copy viewer → copy launcher → scrub launcher → obfuscate launcher
+→ embed .pskit → delete zip → sign launcher → makensis → sign setup → README
+```
+
+Working order for the stated design (guard, scrub, obfuscate, pack, sign, embed) is not what the
+script does.
+
+### P1 — the guard step is a no-op (High)
+
+`build-spoofed.ps1:127-140`:
+
+```powershell
+if (-not $NoGuard) {
+    Step "Sealing .text with a guard checksum"
+    Push-Location $root
+    try {
+        # comment only
+        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
+    } finally {
+        Pop-Location
+    }
+}
+```
+
+There is no invocation between `try {` and the `if`. `$LASTEXITCODE` here is whatever the previous
+native command left (`cargo build`, or `cmake --build`), so the step can also fail spuriously on a
+stale non-zero code. Evidence it never ran: every image in the extracted kit ends in zeros, not
+`PSGUARD001`. Checked on `PrismShadeRuntime.exe`, `PrismShadeDepthStub.dll`, `PrismShade.addon`,
+`PrismShadeRuntime.dll` and the pre-distribution artifacts. `docs/re/2026-11-22-spoofed-build.md:63-71`
+states the opposite and cites `prismshade_spoof_selftest` as proof; the self-test guards its own
+binary and proves the mechanism, not the pipeline.
+
+### P2 — the guard block sits before the kit exists (High)
+
+The block is at line 129; the staging folder is created at line 209 and the images are copied into it
+at 234-282. Anything the block could have guarded would be `$spoofArtifacts` (2 images), not the
+staged copies that ship. Guarding after the copy is also wrong with the current script order: scrub
+and obfuscate rewrite the headers at 324-340, and rename every section.
+
+### P3 — signing happens before packing (High)
+
+`build-spoofed.ps1:344-347` signs `$staging` recursively; `:356-372` then XORs `.text` and appends a
+section to two of those signed files. Authenticode covers the whole file, so both signatures are
+invalid the moment `pe_pack.py` writes. A `-Pfx`/`-Thumbprint` build therefore produces a kit whose
+two most interesting images carry a broken signature.
+
+Two smaller points in the same area:
+
+* `sign-spoofed.ps1:100` signs only `.exe` and `.dll`; `PrismShade.addon` is never signed.
+* the kit directory is also the packer's input, so the script signs files that are deleted at
+  `:450-452` and never seen by the recipient.
+
+Correct order is: guard → scrub → obfuscate → pack → sign (kit) → zip → embed → sign (launcher).
+Signing is the last thing that may touch a file, in both directions.
+
+### What the order does get right
+
+* launcher scrub/obfuscate (`:439-440`) precedes `.pskit` embedding (`:443`) and signing (`:457`);
+* `embed_payload.py` is used instead of appending a blob, which is the right call for heuristics
+  (`tools/embed_payload.py:6-9`);
+* the stray-key scan (`:316-320`) runs over the staging folder before anything is zipped;
+* the destination cleanup (`:203-207`) is restricted to names the script owns.
+
+---
+
+## 3. Guard construction
+
+### G1 — the guard and the obfuscator disagree about section names (High)
+
+`MSIntegrity.cpp:88-99` locates the code section by name:
+
+```cpp
+for (WORD at = 0; at < nt->FileHeader.NumberOfSections; ++at, ++section) {
+   if (std::memcmp(section->Name, ".text", 5) != 0) continue;
+```
+
+`pe_obfuscate.py:78-83` renames every section to seven random lowercase characters. After that no
+section is called `.text`, `text_range` returns false, and `arm()` returns true at `:128` — "no guard
+in this build". The trailer would be ignored even if it existed.
+
+The same applies to `pe_pack.py`: it correctly falls back to entry-point containment (`:105-108`)
+because it knows names are gone, but `MSIntegrity` has no such fallback.
+
+### G2 — a trailer cannot survive the pack (High, by design)
+
+`pe_pack.py:122-125` XORs the file's code section. The guard's first test is a CRC over the file's
+`.text`, so a guarded-then-packed image can never pass. The script's comment at `:133-135`
+acknowledges this for the runtime and exempts it; but every image in the kit except the ini files is
+either packed (2) or comes from a tree that was never guarded (6). The guard as designed can only
+ever apply to the plain-tree images, and those are the ones with no trailer.
+
+### G3 — the trailer is the shape `embed_payload.py` was written to avoid
+
+`pe_guard.py:80-82` appends 28 bytes past the end of the image. `tools/embed_payload.py:6-9` says
+plainly that appended data is what droppers look like and why `.pskit` became a section. The guard's
+delivery method and the packer's delivery method are opposite bets. If the guard is restored it needs
+to live in a section, or the `.pskit` rationale needs to win and the guard needs a different anchor.
+
+### G4 — the self-test proves the wrong thing
+
+`CMakeLists.txt:90-97` builds `prismshade_spoof_selftest` only in the spoof tree. `MSSpoofSelfTest.cpp`
+guards its own binary with `pe_guard.py`, runs it, patches and expects the refusal. That validates
+`pe_guard.py` + `MSIntegrity.cpp` as a pair. It does not run over the kit, it does not run after
+obfuscate or pack, and the spoofed builder never invokes it (`ctest` is not in the script).
+
+---
+
+## 4. Stub packing versus the mapper
+
+### S1 — packing the stub removes the relocations its mapping depends on (High)
+
+`build-spoofed.ps1:356-362` packs `PrismShadeDepthStub.dll`. `pe_pack.py:119-121` clears
+`DYNAMIC_BASE` and zeroes the base-relocation directory:
+
+```python
+struct.pack_into('<II', data, dirs + 5 * 8, 0, 0)                        # no relocations
+```
+
+Measured before and after: the built stub has a relocation directory at RVA `0xF000`, size 48,
+**16 entries**; the shipped stub has RVA 0, size 0, and 6 sections where the built one had 4.
+
+`MSManualMap.cpp:3141-3162` allocates with `VirtualAllocEx(process, nullptr, ...)`, i.e. wherever the
+loader puts it, then computes `delta = remoteBase - ImageBase` and `apply_relocs` (`:591-600`) returns
+immediately when the directory is empty:
+
+```cpp
+if (delta == 0) return;
+if (relDir.VirtualAddress == 0 || relDir.Size == 0) return;
+```
+
+Nothing checks that the image actually landed at its preferred base, and nothing refuses the image
+when `delta != 0` and the directory is empty. A DLL with 16 absolute pointers will work only when
+`0x180000000` happens to be free in the client — likely, not guaranteed, and silent when it is not.
+The right guard is a refusal in the mapper (empty reloc dir + non-zero delta = fail) or leaving the
+stub unpacked.
+
+The same treatment is applied to `PrismShadeRuntime.exe` (234 entries wiped, `DYNAMIC_BASE` off at
+`build-spoofed.ps1:364-372`). For an EXE started by `CreateProcess` this relies on the loader honouring
+the preferred base; mandatory-ASLR policy or a base collision then fails at load with no pack-side
+check. Lower risk than the DLL, same root cause.
+
+### S2 — the pack is a speed bump, and the docs say so
+
+Single-byte XOR (`pe_pack.py:71-75`), key in the stub, `.text` left RWX (`:128`), entry moved to a new
+section. `pe_pack.py:13-19` is honest about all of it. Two consequences worth recording for the next
+audit: the RWX code section is the same invariant `reports/audit/03-manual-map.md` records as S1, and
+the pack key is `Get-Random -Minimum 1 -Maximum 255` per image, so two builds a year apart can share a
+key by accident with p ≈ 1/254 per image.
+
+---
+
+## 5. msprotect freshness
+
+### M1 — the header has no build dependency (Med)
+
+`CMakeLists.txt:37-50` runs `msprotect.py generate` inside `execute_process` at configure time and
+adds the include directory. No target depends on
+`${CMAKE_BINARY_DIR}/generated/MSProtectData.h`; there is no `add_custom_command`, no
+`OBJECT_DEPENDS`, no `CMAKE_CONFIGURE_DEPENDS` on the sources it scans. An incremental build after a
+literal edit recompiles what changed but does not re-run `generate`, so the binary can decode the old
+ciphertext for a string that now reads differently.
+
+The builder's check (`build-spoofed.ps1:113-118`) is a real control for the fresh-configure case and
+is skipped entirely with `-SkipWindows`. It compares sources against the header, not the header
+against the compiled objects, so it cannot see the incremental case either.
+
+Current state: `msprotect.py --root . check` passes, 26 values. All 26 sit in
+`MSWindowsOverlay.cpp` and `MSWindowsController.cpp`, which compile into `PrismShadeRuntime.exe` — the
+one image that is genuinely protected. `PrismShadeRuntime.dll`, the add-on and the proxy are compiled
+with `MS_PROTECT_ENABLED=0`.
+
+### M2 — the check has no memory of the key it checked
+
+`prismshade-logview` is compiled with `PRISMSHADE_LOG_KEY_HEX` (`CMakeLists.txt:447-450`) and
+`build-spoofed.ps1:101-105` generates a fresh random key per configure. The key is not written
+anywhere, not printed, and not stored next to the build. Re-running the builder overwrites the cache
+with a new key, after which the previous build's logs are unreadable even with the previous
+`PrismShade-LogView.exe`. The only durable artefact is the viewer itself, which ships outside the
+kit and is not installed (see T1).
+
+---
+
+## 6. Scrubbing efficacy
+
+### R1 — the Rich header survives (High)
+
+`pe_scrub.py:71-83` needs two markers:
+
+```python
+marker = blob.find(b"Rich", 0x40, pe_offset)
+start  = blob.rfind(b"DanS", 0x40, marker)
+if start < 0: return False
+```
+
+On this toolchain `DanS` is not emitted. Checked on three independent images in the tree, including
+CMake's own `CompilerIdCXX.exe`, which no project tool has touched:
+
+```
+out/windows-x64-spoof/CMakeFiles/.../CompilerIdCXX.exe   'Rich' at 216   'DanS' absent
+out/windows-x64-spoof/Release/prismshade_spoof_selftest.exe  'Rich' at 224   'DanS' absent
+out/windows-x64-spoof/artifacts/PrismShadeRuntime.exe    'Rich' at 248   'DanS' absent
+```
+
+Every shipped image still carries `Rich` plus the encoded entry block between offset `0x40` and the PE
+header (`PrismShadeRuntime.dll`: marker at `0xF0`, PE at `0x100`). The scrub reports "already clean"
+because the marker it looks for is missing, not because the data is gone. `docs/re/2026-11-22-spoofed-build.md:58-61`
+claims the Rich header is cleared in every shipped image.
+
+This is toolchain-dependent: with an older linker the same code works. The fix is to locate the
+header by its position and the `Rich` marker from the end (or validate that the PE magic immediately
+follows the block), not by `DanS`.
+
+### R2 — build-machine paths in the outer image (Med)
+
+`out/spoofed/PrismShade.exe` contains **276** occurrences of
+`C:\Users\Kai\.cargo\registry\src\index.crates.io-1949cf8c6b5b557f\...`. They are Rust panic-location
+strings: crate names, versions and the builder's home directory, in the image every recipient runs
+first. `pe_scrub.py` handles PE fields and CodeView only; `tools/harden/build.ps1:68-69` runs
+`pe_scrub.py --verify` precisely to catch this class, and the spoofed pipeline has no equivalent
+gate.
+
+The kit's text configs have the same smell, harmless but unnecessary: the shipped `ReShade.ini`
+carries `IntermediateCachePath=C:\Users\Kai\AppData\Local\Temp\ReShade`.
+
+### R3 — the encrypted payload carries its build time in the clear (Med)
+
+The container header is authenticated, not encrypted (`payload.rs:19-25`, AAD is the version string).
+A hexdump of the shipped `.pskit` payload starts:
+
+```
+PSA1 00 14 build-20261123214023 ...
+```
+
+So the date `pe_obfuscate.py` randomises in the PE header is printed anyway four bytes into the
+payload, and the string is a stable anchor to grep for. Either drop the timestamp from the build id or
+encrypt it.
+
+### Order note on scrub/obfuscate
+
+Scrub-then-obfuscate is the right way round: scrub zeroes the timestamp (`pe_scrub.py:40-44`),
+obfuscate replaces it with a plausible one (`pe_obfuscate.py:124-126`). The two files do not conflict.
+`pe_obfuscate.py` also renames before `pe_pack.py` runs, and the packer's entry-containment fallback
+handles it — the one place where an order dependency was thought through.
+
+---
+
+## 7. Runtime target and launch contract
+
+The merged image is coherent. `PrismShadeRuntime.exe` with no argument is the controller, `--overlay`
+is the overlay, `--host` is the depth host (`MSRuntimeMain.cpp:11-23`), and the launcher uses exactly
+those switches (`control.rs:20-51`). `kit::overlay_name` accepts `PrismShadeRuntime.exe` before the
+two legacy names (`kit.rs:35-47`), and `inspect` accepts it as the injector (`:97`). A decrypted kit
+passes the launcher's own completeness check (`lib.rs:49`): runtime, overlay name, `dxgi.dll`,
+`PrismShade.addon` are all present.
+
+### T1 — the log viewer is built, copied, and then dropped (Low)
+
+`build-spoofed.ps1:413-420` copies `PrismShade-LogView.exe` beside the installer for a reason it
+states ("the sealed logs will have no reader"). Then:
+
+* the installer's only `File` line is `PrismShade.exe` (`spoofed-installer.nsi:249`);
+* the README (`build-spoofed.ps1:512-532`) does not mention the viewer;
+* `PrismShade-LogView.exe` is not signed (signing covers `$staging`, the launcher and the setup).
+
+And `payload::discard()` deletes `%LOCALAPPDATA%\PrismShade\kit` on exit (`payload.rs:155-164`), so
+the extracted images the viewer would be pointed at do not survive the session either.
+
+### T2 — one launcher command needs a file the kit does not carry (Low)
+
+`launcher/src-tauri/src/offsets.rs:179-181` hard-requires `prismshade-injector.exe` in the kit and
+errors otherwise. The spoofed `$wanted` list does not include it. If that path is reachable from the
+UI it fails with "missing from the kit folder" on every spoofed install.
+
+---
+
+## 8. Reproducibility
+
+### C1 — non-reproducible by construction, and unrecorded (Med)
+
+Every run differs, deliberately:
+
+| Source | Change per run |
+|---|---|
+| `CMakeLists.txt:156-171` | `string(RANDOM)` stub export names |
+| `build-spoofed.ps1:101-104` | 32-byte log key |
+| `build-spoofed.ps1:359,367` | pack key per image |
+| `pe_obfuscate.py:48-53,101,125` | section names, junk bytes, timestamp |
+| `pe_pack.py:141` | decryptor section name |
+| zip and obfuscate | entry timestamps |
+
+That is a defensible policy. What is missing is the record: no manifest, no hash file, no log of the
+configure line, the log key or the pack keys. `build-spoofed.ps1:535-543` prints two SHA-256 values to
+the console and writes neither to disk; the previous console is the only build record. Two builds of
+the same commit cannot be compared, and a support report cannot be tied to a binary.
+
+`PRISMSHADE_BUILD_ID` is never passed, so every log line says `development` (`CMakeLists.txt:133-134`).
+
+### C2 — `-SkipWindows` ships whatever is in the tree (Med)
+
+With `-SkipWindows` the whole configure/build/check block (`:94-118`) is skipped, so the msprotect
+check and the artifact-existence check for `eurotrucks2.exe`/`injector.exe` are skipped too. A
+source change after the last build ships silently; only `PrismShadeRuntime.exe` and the stub are
+absence-checked later (`:273-281`).
+
+### C3 — provenance depends on other builds having happened
+
+The kit's content is a function of `out/windows-x64`, `out/windows-x64/Release`,
+`out/launcher/target/release` and `out/windows-x64-spoof` all being present and mutually consistent.
+There is no check that they come from the same commit, and K1/K2 show the result: images from 17, 21,
+22 and 23 Nov in one 23 Nov build.
+
+---
+
+## 9. Missing files and missing verification
+
+### V1 — nothing checks the finished kit (Med)
+
+The script ends with two `Write-Host` lines. It does not:
+
+* run `PrismShade.exe --extract-kit <tmp>` and compare the listing to `$wanted`;
+* run `prismshade_spoof_selftest`, `prismshade_stub_self`, `prismshade_proxy_self` or
+  `prismshade_map_bench`, all built by the same tree;
+* run `tools/test-single-exe.ps1` or `tools/verify_distribution.py`;
+* re-run `pe_scrub.py` in verify mode over the final images.
+
+`test-single-exe.ps1:13` requires `manifest.json` inside the kit; the spoofed kit has no
+`manifest.json` and no mechanism to make one (`$wanted`, `:213-230`). `verify_distribution.py:12-20`
+requires a different shape again (WebView2/vcruntime, `fonts/`, `reshade-shaders/Shaders/PrismShadeColor.fx`,
+`manifest.json`), so neither verification path can be pointed at this output. A kit that shipped
+without the add-on, or with a stale stub, would pass the builder and be discovered by a user.
+
+### V2 — licence files absent (Low)
+
+`package_windows.py:74-77` ships `LICENSE`, `MinHook-LICENSE.txt`, `ReShade-API-LICENSE.md` and
+`ImGui-LICENSE.txt` beside the binaries. The spoofed kit ships a 5.6 MB ReShade build
+(`prismshade-reshade.dll`) with no licence text of any kind and no product README. If the distribution
+is meant to be shippable, this is the one item that is not a technical trade-off.
+
+### V3 — README claims that the build does not deliver (Low, documentation)
+
+`build-spoofed.ps1:521-527` lists five hardening claims. Against the shipped kit:
+
+| Claim | Reality |
+|---|---|
+| overlay and controller refuse a debugger | true for `PrismShadeRuntime.exe` |
+| threads hidden from debug events | true for `PrismShadeRuntime.exe` |
+| kernel debug registers cleared | true for `PrismShadeRuntime.exe` |
+| each image wipes its PE headers | false — the runtime DLL, add-on, proxy and producer never call `MSSpoof` |
+| no debug dir, no PDB, no Rich header, no timestamp | PDB and debug dir true; Rich header false (R1); timestamp randomised, not absent |
+
+---
+
+## 10. Recommended order of work
+
+1. Wire the guard or delete it. If kept: guard → scrub → obfuscate → sign only un-packed images, and
+   teach `MSIntegrity` to find the code section by `IMAGE_SCN_MEM_EXECUTE`, not by name.
+2. Move signing after packing, and cover `.addon`.
+3. Add `PrismShadeProducer` and `prismshade-logview` to the artifacts output loop and to the spoof
+   build's target list; fail the script when a wanted file is missing instead of warning.
+4. Build `PrismShadeRuntime` in the spoof tree (link `prismshade_spoof`, `PRISMSHADE_PROTECT`), or
+   stop describing the kit as spoofed.
+5. Make the mapper refuse an image with an empty relocation directory and a non-zero delta; that is
+   the real safety net for the packed stub.
+6. Fix the Rich-header locator, and add a build-machine-path grep to the pipeline (the harden script
+   already has one).
+7. Add a post-build kit verification that extracts the payload, compares the listing to `$wanted`
+   and runs the three self-tests.
+8. Write a manifest (or at least a `.sha256` file) next to `PrismShade.exe`.
+
+Nothing in this report was changed on disk.
 
 
 ---
@@ -3124,6 +5101,593 @@ the log stops claiming an adoption that has not happened.
   `MSDepthPacket.cpp:39-46`), and the resample indices are clamped (`.cpp:462-466`).
 - Three-sighting adoption, bounded 6 ms key wait, and the "shared is the only source once live"
   policy are all reasonable; the problems above are in the details, not the design.
+
+
+---
+
+## 12-capture
+
+# Audit 12 — Capture sources and the overlay feed
+
+Read-only. Nothing was built, edited, or run.
+
+Scope:
+
+| Subject | Path | Lines |
+|---|---|---|
+| WGC window capture | `windows/overlay/MSWindowCapture.cpp` | 574 |
+| Desktop Duplication | `windows/overlay/MSDesktopCapture.cpp` | 338 |
+| Backend selection | `windows/overlay/MSOverlayCapture.cpp` | 109 |
+| Pipe + bridge feed | `windows/overlay/MSOverlayFeed.cpp` | 418 |
+
+Callers and contracts consulted: `MSCaptureSource.h`, `MSCapturePolicy.h`,
+`MSWindowsOverlay.cpp:690-1460` (the loop that consumes all four files),
+`transport/MSWindowsPipe.cpp`, `transport/MSWindowsFrame.cpp/.h`,
+`transport/MSColorPacket.h`, `transport/MSDepthPacket.cpp/.h`,
+`overlay/MSOverlayRender.cpp:252-568` (import/adopt/upload),
+`bridge/MSBridgeLayout.h`, `transport/MSBridgeRing.h`,
+`bridge/MSColorPublisher.cpp`, `stub/MSDepthStub.cpp:3100-3564`.
+The `MSWindowsOverlay.cpp` loop is out of the four-file scope but is where
+every capture/feed defect becomes visible, so it is cited where it matters.
+
+Producer conventions confirmed against the writers, not guessed:
+
+- WGC: free-threaded pool, 3 buffers, `B8G8R8A8_UNORM`, border and cursor
+  requested off; the frame-arrived handler is an `IAgileObject` holding a
+  duplicated auto-reset event.
+- Desktop: duplication is restricted to the renderer's own adapter,
+  `B8G8R8A8_UNORM` requested via `DuplicateOutput1`, rotation refused; the
+  overlay window is set to `WDA_EXCLUDEFROMCAPTURE` for the duration.
+- Bridge thumbnail: header at `0xB88` = `{width, height, format, tick,
+  samples}`, grid at `0xC00` = 32×18 `float32`; GPU handoff at `0x16D0` =
+  `{handle, width, height, frame}`. Both match `MSBridgeLayout.h` and
+  `publish_gpu_handoff` (`MSDepthStub.cpp:3119-3126`).
+- Pipe colour: `Frame` with session/generation/index, keyed-mutex key 1→0.
+  Pipe depth: frame counter + `capturedMilliseconds`, payload exactly
+  `width*height*4`, dimensions gated at 4096 by `depth_payload_bytes`.
+
+## Ranked findings
+
+| # | Sev | Area | One line |
+|---|---|---|---|
+| H1 | High | retry | A failed `capture.start` is retried on every loop pass, up to ~100 full WGC/duplication setups per second |
+| H2 | High | reanchor | A dead desktop source reports `active()` forever; the backend policy is never re-run |
+| H3 | High | feed | A published-but-unopenable GPU depth handle permanently starves the 32×18 thumbnail fallback |
+| M1 | Med | affinity | `DesktopCapture::stop` clears the overlay's own `WDA_EXCLUDEFROMCAPTURE`, and nothing restores it |
+| M2 | Med | reanchor | The reanchor path restarts the desktop source on a resize that source already handles, blanking it for ≥250 ms |
+| M3 | Med | teardown | A failed `StartCapture` leaves `WindowCapture` with a live session and `active() == true` |
+| M4 | Med | dedup | One `Error::Stale` colour frame tears down the colour pipe |
+| M5 | Med | reconnect | A rejected depth header reconnects and resets the log cap, so a protocol mismatch floods the log and the pipe |
+| M6 | Med | lifecycle | Feed state survives `stop()`; `start()` does not stop first |
+| M7 | Med | pairing | Pipe colour and pipe depth have no cross-lane correlation; the bridge pairs them by design |
+| M8 | Med | trust | The pipe server is unauthenticated and colour has no process check |
+| L1 | Low | frames | A frame is `Reset()` without `Close()` on three paths |
+| L2 | Low | feed | `bridgeFresh_` is dead; bridge exceptions never set `failure_` |
+| L3 | Low | feed | Bridge polling costs a temp read + `OpenProcess` + RPM every 16 ms; pass-ring RPM every iteration |
+| L4 | Low | feed | `drain_pass_ring` leaks its `FILE*` and keeps function-local statics |
+| L5 | Low | reanchor | Debounce statics survive a stop; `haveActiveRegion` is not reset on a target change |
+| L6 | Low | desktop | `EnumOutputs` loop is unbounded and ignores non-`NOT_FOUND` failures |
+| L7 | Low | bridge | GPU/thumbnail fields are cast and trusted without the pipe path's bounds gate; header/grid pair is torn |
+| L8 | Low | feed | `depth()` re-copies the whole byte take every overlay frame; the cap allows a 64 MB take |
+| L9 | Low | WGC | Hard-declared IIDs, one unverified; a wrong delegate IID costs the event, not frames |
+
+---
+
+## H1 — Capture start retried with no backoff (`MSWindowsOverlay.cpp:1025-1036`, `1447-1448`)
+
+```cpp
+1025: const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
+1026: if (startable) {
+1027:    if (capture.start(liveTarget, renderer->device())) { ... }
+1032:    } else if (capture.last_result() != loggedCaptureResult) { ... }
+...
+1447: if (!currentColor) {
+1448:    Sleep(10);
+```
+
+`OverlayCapture::start` (`MSOverlayCapture.cpp:14-39`) begins with `stop()`
+and rebuilds from scratch on every call: activation factory, capture item,
+`CreateFreeThreaded` pool, capture session, event handler, session properties.
+When every attempt fails — the normal outcome when the window cannot be
+captured (WGC refuses the window, the desktop has no output on the renderer's
+adapter, or the output is rotated) — the loop calls it again 10 ms later. That
+is up to 100 WGC/duplication setups a second for the whole session, with the
+log deduplicated by `loggedCaptureResult` so the cost is invisible except as
+CPU and COM churn.
+
+Fix: one retry clock at the call site.
+
+```cpp
+ULONGLONG nextCaptureAttempt = 0;
+const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget)
+   && GetTickCount64() >= nextCaptureAttempt;
+if (startable && !capture.start(liveTarget, renderer->device()))
+   nextCaptureAttempt = GetTickCount64() + 500;
+```
+
+While the game is minimised `!IsIconic` suppresses the start entirely; the
+retry resumes the moment it is restored, which the same clock covers.
+
+## H2 — A dead desktop source never yields (`MSDesktopCapture.cpp:236-239`, `246-267`; `MSOverlayCapture.cpp:48-51`)
+
+```cpp
+236: bool DesktopCapture::active() const
+237: {
+238:    return state_->window != nullptr;
+239: }
+...
+251: const bool monitorChanged = state.duplication && MonitorFromWindow(...) != state.monitor;
+257: if (!state.duplication) {
+258:    const ULONGLONG now = GetTickCount64();
+259:    const bool rebuildDue = state.lastRebuild == 0 || now - state.lastRebuild >= kRebuildMilliseconds;
+262:    const HRESULT opened = open_duplication(state);
+```
+
+`active()` tracks `window`, which is only cleared by `stop()`. `OverlayCapture`
+only calls start again when `!capture.active()` (`MSWindowsOverlay.cpp:1025`).
+The stops that can happen without a frame are `targetChanged` (which requires
+the window handle itself to change) and the colour-feed pause; neither fires on
+a monitor or adapter move, and the reanchor path is inside
+`if (capture.next_frame(...))`, so a source that returns no frames never reaches
+it.
+
+Consequences, all permanent until the user changes mode:
+
+- moving the game to a monitor on the other adapter makes `open_duplication`
+  return `kCaptureRefused` at line 92 every 250 ms;
+- moving it to a rotated monitor makes the upright check at 112-116 refuse;
+- a duplication that cannot be re-opened after a mode change keeps failing
+  with `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE`.
+
+The overlay hides the window (`currentColor` false) and logs
+`CAPTURE frame failed` once. The automatic policy's whole point is "else the
+desktop path, else window capture"; that fallback is only evaluated at initial
+start. A desktop-only session (`PRISMSHADE_CAPTURE=desktop`) and the Windows 10
+automatic path (border refused, so desktop first) both live here.
+
+Fix: track repeated open failures and expose them as death, not as activity.
+
+```cpp
+// add to DesktopCaptureState
+ULONGLONG failingSince = 0;
+// next_frame, after open_duplication fails:
+if (state.failingSince == 0) state.failingSince = GetTickCount64();
+// next_frame, after a successful open:
+state.failingSince = 0;
+...
+bool DesktopCapture::active() const
+{
+   return state_->window != nullptr
+      && !(state_->failingSince != 0 && GetTickCount64() - state_->failingSince > 2000);
+}
+```
+
+Any `active() == false` then sends the loop through `OverlayCapture::start`,
+which re-runs `capture_attempts` and can land on window capture.
+
+## H3 — GPU handoff starves the thumbnail fallback (`MSOverlayFeed.cpp:318-353`, `365-368`)
+
+```cpp
+323: if (gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0 && gpu[3] != lastGpuFrame) {
+...
+327:    frame.reason = DepthReason::SharedDepth;
+...
+332:    frame.frame = ++sequence;
+...
+351:    WaitForSingleObject(stopped_.get(), 16);
+352:    continue;
+353: }
+354: std::uint64_t header[5]{};
+...
+365: if (!ok || header[0] == 0 || header[4] == 0 || header[4] == lastSamples) { ... }
+```
+
+The GPU branch `continue`s before the thumbnail read. The overlay's
+`adopt_shared_depth` can fail for the whole session — wrong adapter, a
+surface the vGPU driver will not share, a typeless depth it cannot view
+(`MSOverlayRender.cpp:529-557`) — and while it keeps failing, the bridge keeps
+publishing `SharedDepth` on every new `gpu[3]`. The thumbnail path, written
+explicitly as the fallback for "a host that never got a surface", never runs
+because the GPU record is present, not absent. The comment at 314-317 says the
+grid is "only a fallback for a host that never got a surface" — the host that
+got a surface it cannot open is the case it misses.
+
+Fix: give the feed the one fact only the renderer has.
+
+```cpp
+// OverlayFeed.h
+std::atomic<ULONGLONG> sharedRejectedMilliseconds_{0};
+
+// overlay, when adopt_shared_depth returns false:
+feed.shared_rejected();
+
+// receive_bridge, before the GPU branch:
+const ULONGLONG rejected = sharedRejectedMilliseconds_.load();
+if (rejected != 0 && GetTickCount64() - rejected < 2000) { /* skip GPU, take grid */ }
+```
+
+The thumbnail publish uses `GetTickCount64()` for its timestamp and is a real
+DepthBytes take, so the overlay resumes with usable depth and retries the
+shared handle two seconds later. `adopt_shared_depth`'s own three-sighting rule
+is unaffected.
+
+---
+
+## M1 — Desktop stop removes the overlay's capture exclusion (`MSDesktopCapture.cpp:228-230`; `MSWindowsOverlay.cpp:709-712`)
+
+```cpp
+228: const bool restorable = state.affinityApplied && state.excluded && IsWindow(state.excluded);
+229: if (restorable) SetWindowDisplayAffinity(state.excluded, kNoDisplayAffinity);
+```
+
+The overlay sets the affinity for its own window before the capture object
+exists:
+
+```cpp
+709: if (!preview) {
+710:    const BOOL excluded = SetWindowDisplayAffinity(window, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
+```
+
+`DesktopCapture::stop` then unconditionally writes `WDA_NONE`. It assumes it
+owns a setting it did not create. The consequence is not cosmetic: the comment
+at `MSWindowsOverlay.cpp:706-708` says the exclusion exists so WGC does not
+treat the overlay as an occluder of the game; after any desktop stop the
+overlay is capturable and counts as an occluder again. This is hit by every
+reanchor, by a failed desktop attempt (the fail lambda calls `stop()`), and by
+the final teardown.
+
+Fix: restore what was there, not a constant.
+
+```cpp
+// add `DWORD priorAffinity = 0;` to DesktopCaptureState
+// start, before SetWindowDisplayAffinity
+DWORD previous = 0;
+if (!GetWindowDisplayAffinity(state.excluded, &previous)) previous = 0;
+state.priorAffinity = previous;
+// stop
+SetWindowDisplayAffinity(state.excluded, state.priorAffinity);
+```
+
+## M2 — Reanchor restarts a source that reanchors itself (`MSWindowsOverlay.cpp:1044-1045`, `1061-1085`; `MSDesktopCapture.cpp:122-164`)
+
+```cpp
+1044: const bool regionKnown = capture.frame_is_client_area() ? client_area_region(frameWidth, frameHeight, region)
+1045:    : capture_region(liveTarget, frameWidth, frameHeight, region);
+...
+1077: } else if (regionNow - pendingSince >= 300) {
+1082:    capture.stop();
+```
+
+For the desktop source `frame_is_client_area()` is true, so `region` is always
+`{0, 0, frameWidth, frameHeight}`. `frameWidth/Height` change on every client
+resize; `copy_client` already recomputes `target_client_bounds` per frame and
+recreates the crop texture on a size change, so a resize needs no restart at
+all. The 300 ms debounce nevertheless stops the duplication, which costs:
+the overlay keeps importing the *new* crop during the hold (correct image),
+then `capture.stop()` releases the duplication and `start` re-opens it; a
+re-open immediately after release can return
+`DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` and is then throttled by
+`kRebuildMilliseconds` (250 ms). A pure desktop resize therefore blanks the
+source for a quarter second to fix nothing.
+
+Fix: skip the branch for a source that is already client-cut.
+
+```cpp
+const bool shapeMatters = !capture.frame_is_client_area();
+...
+} else if (shapeMatters && (region.left != activeRegion.left || ...)) {
+```
+
+## M3 — A failed `WindowCapture::start` leaves a live session (`MSWindowCapture.cpp:371-374`, `442-445`)
+
+```cpp
+371: auto fail = [&state](HRESULT result) {
+372:    state.lastResult = result;
+373:    return false;
+374: };
+...
+442: result = state.session->StartCapture();
+443: if (FAILED(result)) return fail(result);
+...
+468: bool WindowCapture::active() const
+469: {
+470:    return state_->session != nullptr;
+471: }
+```
+
+`CreateCaptureSession` runs before the properties and `StartCapture`; any
+failure after it returns through `fail`, which does not call `stop()`. The
+session object, pool, item and device stay alive until the next `start()` or
+`stop()`, and `active()` reports true for a session that was never started.
+`DesktopCapture::fail` (`:182-186`) already does the right thing, so the two
+backends disagree about the meaning of a failed start. `OverlayCapture` masks
+this today because it only sets `current_` on success, but any health check or
+direct user of `WindowCapture` inherits a lie. It is also the exact shape of
+state H2 would need a health check for.
+
+Fix: call `stop()` from `fail`, preserving the result first.
+
+```cpp
+auto fail = [&state](HRESULT result) { stop(); state.lastResult = result; return false; };
+```
+
+`stop()` does not touch `lastResult`, so the order is safe. The borderless
+branch at 433-437 already does this by hand and can then use the same lambda.
+
+## M4 — A stale colour frame is fatal to the pipe (`MSOverlayFeed.cpp:56-69`)
+
+```cpp
+58: if (!pipe_transfer(...)) { colorError_ = GetLastError(); break; }
+59: ColorFrame frame{};
+60: const ULONGLONG now = GetTickCount64();
+61: if (!decode_color(packet, frame) || receiver.accept(frame.frame, now) != Error::None) {
+62:    colorError_ = ERROR_INVALID_DATA; break; }
+63: if (!color_fresh(frame, now, 1000)) continue;
+```
+
+`Receiver::accept` returns `Error::Stale` for a duplicate or out-of-order
+index and `Error::Generation` for a resource change without a generation bump
+(`MSWindowsFrame.cpp:166-186`). The depth lane treats an old frame as
+skippable (`:120-121`); the colour lane treats it as corruption and drops the
+connection. A single republished index costs a full pipe teardown and a log
+line; the receiver is created per connection, so the event is rare, but the
+cost when it happens is wrong for a dedup signal.
+
+Fix: separate protocol errors from ordering errors.
+
+```cpp
+const Error error = decode_color(packet, frame) ? receiver.accept(frame.frame, now) : Error::Size;
+if (error == Error::Stale) continue;
+if (error != Error::None) { colorError_ = ERROR_INVALID_DATA; break; }
+```
+
+## M5 — Rejected depth header floods the log and reconnects (`MSOverlayFeed.cpp:92-110`)
+
+```cpp
+98: openFailures = 0;
+...
+105: const bool decoded = decode_depth(packet, header);
+106: if (!decoded || header.process != process_) {
+107:    depthError_ = ERROR_INVALID_DATA;
+108:    if (openFailures++ < 3 && log_) { ... }
+110:    break;
+111: }
+```
+
+`openFailures` is reset on every successful open, so the three-message cap is
+three per connection, not three per session. A producer whose header this build
+rejects (version skew, a bad `colorReserved` word, a stale publisher on the same
+pid) produces: open → read → reject → log ×3 → close → open. Each read is
+served immediately by a live server, so the loop is limited only by the pipe
+round trip; the log gets three lines per iteration, which is the opposite of
+the intent stated at 82-85 ("walks past window after window").
+
+Fix: drop the reset at line 98 (or reset it only when a frame is accepted), so
+the cap is session-wide, and add a wait before the retry.
+
+```cpp
+if (!decoded || header.process != process_) {
+   depthError_ = ERROR_INVALID_DATA;
+   if (openFailures++ < 3 && log_) { ... }
+   WaitForSingleObject(stopped_.get(), 200);
+   break;
+}
+```
+
+## M6 — Feed lifecycle (`MSOverlayFeed.cpp:10-46`, `394-416`)
+
+```cpp
+10: bool OverlayFeed::start(FILE *log)
+11: {
+12:    log_ = log;
+13:    stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+...
+39: void OverlayFeed::stop()
+...
+45:    stopped_.reset();
+```
+
+Two defects in the class contract:
+
+1. `start()` does not call `stop()` first. Calling it twice replaces
+   `stopped_` while a worker may be blocked in `WaitForSingleObject` on the old
+   handle; closing that handle under the wait is a race on a recycled handle.
+   The overlay constructs the feed once, so this is latent, not live.
+2. `stop()` does not clear `color_`, `colorConnected_`, `depth_`, `pixels_`,
+   or `depthAvailable_`. After a stop/start, `depth()` returns the previous
+   session's take (`depthAvailable_` true, reason `SharedDepth` has no age
+   field to check) before the first worker frame. `color()` is protected by
+   its own freshness check, depth is not.
+
+Fix: `start()` begins with `stop()`, and `stop()` clears both payloads under
+their locks after the joins.
+
+## M7 — Pipe lanes are not paired (`MSOverlayFeed.cpp:48-70`, `72-157`)
+
+The colour pipe publishes colour, the depth pipe publishes depth. The overlay
+consumes both in one pass (`MSWindowsOverlay.cpp:1114-1128`) with no index
+comparison, so a colour frame from Present N and a depth frame from Present
+N−1 or N+1 composite together. The bridge lane solved this by putting the
+colour handle on the depth header (`MSOverlayFeed.cpp:130-149`), which is
+exactly the pairing the pipe path lacks. This matters only in a build with
+`PRISMSHADE_ALLOW_PIPE_PUBLISHER`; the bridge is the product path and has no
+such split. Note it as the reason the bridge shape is the better one.
+
+## M8 — Pipe server identity is unauthenticated (`MSOverlayFeed.cpp:51-53`, `58-61`; depth check `106`)
+
+```cpp
+51: Handle pipe(CreateFileW(color_pipe(process_).c_str(), GENERIC_READ, 0, nullptr,
+52:    OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+```
+
+`\\.\pipe\PrismShadeColor-<pid>` and `PrismShadeDepth-<pid>` are predictable.
+Any local process can create the name first; the client's publisher then fails
+its own `FILE_FLAG_FIRST_PIPE_INSTANCE` create and the overlay is fed by the
+squatter. The depth lane at least checks `header.process == process_`, which a
+squatter can forge; the colour lane has no process field to check at all. The
+bridge handoff (`%TEMP%\prismshade-bridge-<pid>.txt`) has the same property,
+already recorded as audit 03 H5. The exposure is drawing attacker-chosen
+colour/depth in the overlay (and forcing a large upload), not code execution —
+but the server side should still be checked.
+
+Fix, after the open:
+
+```cpp
+ULONG server = 0;
+if (!GetNamedPipeServerProcessId(pipe.get(), &server) || server != process_) { /* close, retry */ }
+```
+
+That does not stop a same-pid impostor before the real client exists, but it
+does stop the common case of a stale server from a previous session on a
+reused pid.
+
+---
+
+## Low
+
+- **L1 — frames released without `Close()`.** `MSWindowCapture.cpp:482`
+  (`next_frame` start), `:451` (`stop`), `:343-347` (destructor) all call
+  `state.frame.Reset()`. The drop path at `:493` correctly calls
+  `close(state.frame.Get())`. WGC's documented contract is that a taken frame
+  must be closed to return its buffer; COM release usually does it, but the
+  file's own pattern is `IClosable`, and a stretch of zero-content frames
+  (`contentValid` false, `:513-514`) can hold one buffer indefinitely. One
+  helper, used everywhere.
+
+- **L2 — dead/ignored failure surface.** `bridgeFresh_`
+  (`MSOverlayFeed.h:48`) is written at two places and read nowhere. The bridge
+  worker's catch blocks (`MSOverlayFeed.cpp:28-29`) log but never set
+  `failure_`, unlike colour/depth; if the bridge thread dies the overlay runs
+  with no depth and no failure code. Delete the field or use it; set
+  `failure_` in the bridge catch too.
+
+- **L3 — bridge polling cost.** The GPU path (`:318-353`) re-reads the temp
+  file, calls `OpenProcess`, drains the pass ring, reads the handoff and closes
+  the process every 16 ms. That is ~60 process opens a second on a worker (the
+  ring read itself is correctly skipped when the flag file is absent,
+  `:202-203`). Cache the base and a process handle, reopen on failure.
+
+- **L4 — `drain_pass_ring` state.** `static FILE *file`, `last`,
+  `lastCheck`, `notedEmpty`, `entries` (`:169-174`) are function-local statics
+  in a namespace; two feeds would share them, and the `FILE*` is never closed
+  on worker exit (`:198-200` closes it only when the flag disappears). Move the
+  state into the worker and close in a scope guard.
+
+- **L5 — reanchor state survives stops.** `pendingRegion`/`pendingSince`
+  (`MSWindowsOverlay.cpp:1054-1055`) are statics that are not cleared when
+  `capture.stop()` runs for a target change (`:1023-1024`) or a colour pause
+  (`:962-967`). `haveActiveRegion` is reset on the pause and on the two
+  reanchor paths but **not** on `targetChanged`, so the first frame from a new
+  window is compared against the old window's `activeRegion` and can trigger an
+  unneeded second restart after 300 ms. Reset `haveActiveRegion = false;
+  pendingSince = 0;` in every branch that calls `capture.stop()`.
+
+- **L6 — `EnumOutputs` loop.** `MSDesktopCapture.cpp:82-91` breaks only on
+  `DXGI_ERROR_NOT_FOUND`; any other persistent failure keeps incrementing the
+  index. Real adapters return `NOT_FOUND` past the end, but a faulty driver
+  should cost 16 probes, not a hang. Bound the loop and break on any failed
+  call.
+
+- **L7 — bridge fields trusted past the pipe gate.** `depth_payload_bytes`
+  refuses dimensions above 4096 (`MSDepthPacket.cpp:39-46`); the bridge's GPU
+  path casts `gpu[1]/gpu[2]` from `uint64_t` to `uint32_t` with no bound
+  (`MSOverlayFeed.cpp:329-330`) and `adopt_shared_depth` only checks non-zero
+  before opening. The real texture descriptor governs the open, so this is a
+  logging/validation asymmetry, not an overflow. The thumbnail pair is also
+  read as header-then-grid with no seqlock (`:354-363` vs the stub's
+  grid-then-header at `MSDepthStub.cpp:3545-3563`), so one frame can pair a new
+  sample counter with an old grid; the 2 Hz overwrite bounds it. Add the 4096
+  gate to the bridge path for symmetry, and accept the torn pair as a known
+  limit or add the seqlock the bridge frame record already uses.
+
+- **L8 — byte take copied every frame.** `depth()` returns a copy of
+  `pixels_` for every `DepthBytes` frame (`MSOverlayFeed.cpp:409-411`), and
+  the overlay re-uploads it every pass (`MSWindowsOverlay.cpp:1175-1176`).
+  A 640×360 take is ~0.9 MB per frame at display rate (~55 MB/s each way) for
+  a surface that changes slowly; the pipe header's `frame` is available to
+  gate it. The 4096² cap allows a 64 MB take, so a malicious/hostile producer
+  can force ~3.8 GB/s of copying. Both are bounded, both are waste; return a
+  generation/frame number from `depth()` and upload only when it changes.
+
+- **L9 — hard-declared WGC IIDs.** `kFrameArrivedHandlerIid`
+  (`MSWindowCapture.cpp:184`) and the `CaptureSessionUpdateInterval` IID
+  (`:177`) are literal constants rather than `__uuidof`, on both compilers, and
+  neither has a compile-time check. The frame event is an optimisation only —
+  `next_frame` drains the pool on the pacing timer regardless, so a wrong
+  delegate IID degrades pacing, not capture. Worth a one-line runtime log when
+  `add_FrameArrived` fails (`:415` currently stores the bool but logs nothing),
+  so a wrong IID is visible instead of silent.
+
+---
+
+## What is right, briefly
+
+- **Pool shape.** Three buffers, free-threaded creation, `B8G8R8A8_UNORM`,
+  one frame held and the rest drained oldest-first so a frame that waited never
+  reaches the screen late (`MSWindowCapture.cpp:478-496`). That is the correct
+  WGC pattern for an overlay.
+- **Teardown order.** Session close → handler removal → pool close
+  (`:448-457`). Stopping the producer before removing the callback is the
+  order that cannot race a pending `Invoke`.
+- **Event ownership.** The handler gets its own duplicated handle
+  (`:410-411`) and implements `IAgileObject` (`:279-290`), so it is safe on the
+  pool's threads and after the owner's handle closes. The event is also the
+  loop's wake handle (`MSWindowsOverlay.cpp:1452`), with the pace timer as the
+  fallback when registration failed.
+- **Resize handling.** `Recreate` is driven by the frame's content size, not
+  the item size (`:518-525`), which is the only way a window resize converges.
+- **Border contract.** `IsBorderRequired` is refused before `StartCapture`,
+  and `set_borderless_required` turns that into `kCaptureRefused` so the policy
+  can move to the desktop path before a border is ever drawn (`:428-437`).
+- **Desktop restriction.** The duplication is only opened on the renderer's
+  own adapter, with `DuplicateOutput1` requesting one 8-bit format and an
+  upright-rotation refusal (`MSDesktopCapture.cpp:82-116`). That removes the
+  cross-adapter and rotated-output failure classes at the only place they can
+  be detected cheaply.
+- **Affinity verification.** After setting the exclusion the code reads it
+  back (`:199-201`); a driver that ignores the request fails the start instead
+  of shading its own output.
+- **Frame release.** Every path that acquires a desktop frame releases it,
+  including the `imageUpdated == false` path (`:282-285`); the pointer-only
+  update is correctly not treated as an image (`:280-283`).
+- **Dedup.** Depth frames are gated on both `frame` monotonicity and
+  `capturedMilliseconds` age, with a 30 s window for a byte take and 1 s for a
+  live candidate (`MSOverlayFeed.cpp:115-122`). Colour reuses the same
+  `Receiver` the rest of the tree uses, so the validation rules are shared.
+- **Bridge handoff.** The stand-down is keyed on the pipe's own last accepted
+  frame (`:274-277`), which is the fix for the "available forever" latch
+  described at 269-273; the stale-`depth_` trap that motivated it is genuinely
+  gone.
+- **Locks.** Every mutable field in `OverlayFeed` is either under its mutex or
+  an atomic, and both readers copy out under the lock (`:394-416`). The only
+  cross-thread writes not under a lock are the atomics and the write-once
+  `log_`. No data race found in the feed.
+- **Pipe primitive.** `pipe_transfer` handles overlapped completions, stop
+  events, partial reads and cancellation with the correct
+  `GetOverlappedResult(..., TRUE)` wait after `CancelIoEx`
+  (`transport/MSWindowsPipe.cpp:7-58`). Feeding `packet.size()` and the exact
+  payload length means a short write cannot publish a half frame.
+- **Policy.** `MSCapturePolicy` is pure, unit-tested, and its attempt order
+  (borderless window → desktop → bordered window, with one sticky border
+  refusal) is the right shape for the three Windows generations it serves.
+
+## Not checked
+
+- No build, no run, no live capture session, no GPU. Every claim is
+  code-derived.
+- The WGC IIDs in the MinGW branch (L9) were not resolved against the Windows
+  metadata; the degradation path is what makes them low risk.
+- The claim that `WDA_EXCLUDEFROMCAPTURE` on the overlay is what prevents WGC
+  occlusion throttling is the code's own comment
+  (`MSWindowsOverlay.cpp:706-708`), not a measured result. M1 stands either
+  way: `stop()` removes a process-level setting it did not create.
+- Reanchor timings (300 ms, 1500 ms) are taken from the loop, not from a
+  recorded log. H2's monitor/adapter transition was reasoned from
+  `open_duplication`, not reproduced.
+- No test covers `MSOverlayFeed`, `MSWindowCapture`, `MSDesktopCapture`, or
+  `MSOverlayCapture`; `MSCapturePolicyTests` covers only the pure policy. The
+  three findings that most want a test are H1 (retry clock), M3 (failed start
+  state), and M6 (restart state).
 
 
 ---
@@ -3895,6 +6459,615 @@ correctness at the edges.
 
 ---
 
+## 15-launcher-ui
+
+# Audit 15 — Launcher UI: output scale, DLSS page, Effects page, Rust state sync
+
+Read-only audit. Nothing was edited, built, or run.
+
+## Scope
+
+| Item | Path |
+|---|---|
+| Settings page (output scale, enhancer, kit folder, capture rows) | `launcher/src/pages/Settings.tsx` |
+| DLSS page | `launcher/src/pages/Dlss.tsx` |
+| Effects page + helpers | `launcher/src/pages/Shaders.tsx`, `launcher/src/effects.ts`, `launcher/src/effects.css` |
+| Shell, settings state, polling | `launcher/src/App.tsx`, `launcher/src/api.ts`, `launcher/src/appearance.tsx` |
+| Onboarding (kit selection path) | `launcher/src/pages/Onboarding.tsx` |
+| Home/status copy | `launcher/src/status.ts`, `launcher/src/components/Sidebar.tsx` |
+| Rust counterpart, settings | `launcher/src-tauri/src/settings.rs`, `lib.rs`, `control.rs` |
+| Rust counterpart, DLSS | `launcher/src-tauri/src/dlss5.rs` |
+| Rust counterpart, effects | `launcher/src-tauri/src/shaders.rs` |
+| Behaviour behind output scale | `windows/overlay/MSOverlayRender.cpp:189-206`, `windows/overlay/MSWindowsOverlay.cpp:350-361`, `686`, `897`, `1299-1315` |
+| Tests present | `launcher/src/pages/Shaders.test.ts`, `status.test.ts`, `Diagnostics.test.ts`, `colour.test.ts` |
+
+Method: full read of every file above; targeted greps for `outputScale`, `outputHeight`,
+`PRISMSHADE_OUTPUT`, `kitDir`, `setKitDir`, `saveSettings`, `shader_state`, `effectPath`,
+`installed_path`, `list_installed`, `mode`, `feederVersion`, `series50`, `vendor_of`.
+Not done: no `npm run typecheck`, no `npm test`, no browser preview, no packaged build, no live
+DLSS download or install. Everything below is code-derived; the two claims that would benefit from
+a live run are marked.
+
+---
+
+## Severity summary
+
+| # | Finding | Severity |
+|---|---|---|
+| 1.1 | Choosing a kit folder is wiped by the next settings save (onboarding and Settings page) | **High** |
+| 2.1 | "1080p/1440p/4K" are target heights, not multipliers; both helper texts give the exact opposite advice | **Medium** |
+| 4.1 | Installed-effect pills never match after a remount: two path dialects for the same file | **Medium** |
+| 4.2 | Same-basename dedupe silently drops 474 of 2,049 selectable entries; they stay selected forever with no failure | **Medium** |
+| 3.1 | Green "DLSS 4.5 is supported" on a GTX card (vendor check only, no RTX check) | **Medium** |
+| 4.3 | Unvalidated catalog JSON + no error boundary: one bad URL blanks the window | **Medium** |
+| 2.2 | "Costs one extra draw" understates 4x pixel cost at 2160; no VRAM/perf note | **Medium** |
+| 2.3 | Output scale / frame generation / capture FPS changes apply only on the next overlay start; UI never says so | **Medium** |
+| 4.4 | Settings "Effects" folder opens `kit/reshade-shaders`; community effects live in `%LOCALAPPDATA%\PrismShade\user-effects` | **Medium** |
+| 1.2 | `saveSettings` rejection is unhandled; UI keeps an unsaved setting with no error | **Medium** |
+| 3.2 | "RTX 50 only — DLSS 5 warning" shown even in DLSS 4.5 mode, under a green supported banner | **Medium** |
+| 2.4 | Picking any output scale force-enables frame generation; turning the enhancer off destroys the chosen scale | **Low-Med** |
+| 3.3 | Download sizes 130 MB / 139 MB hardcoded | **Low** |
+| 3.4 | "Feeder 2.0.0 downloaded" is a constant; presence-only check, no upgrade path | **Low** |
+| 3.5 | DLSS mode radio is ephemeral and not persisted | **Low** |
+| 3.6 | "Turn DLSS 5 off/on" and "DLSS 5 off." shown in DLSS 4.5 mode; duplicate Remove controls | **Low** |
+| 3.7 | Picking runtime DLLs while another action runs silently discards them | **Low** |
+| 3.8 | "Still missing" / neural-download controls are computed for the stored mode, not the radio selection | **Low** |
+| 3.9 | Status failure leaves the page with an error and no retry | **Low** |
+| 4.5 | "1,575 effects" selector selects 2,049 entries; the counter reads entries | **Low** |
+| 4.6 | Catalog is parsed twice (fetched JS copy vs `include_str!` copy) with different validation | **Low** |
+| 5.1 | `invoke<T>` is unchecked everywhere; `DlssStatus.mode` is a union over a Rust `String` | **Low** |
+| 5.2 | Catalog JSON is cast, not validated; `parts[3]` in `effectPath` is unsound under the current tsconfig | **Low** |
+| 5.3 | `CustomEvent` cast and `next as T` casts in controls | **Low** |
+| 6.1 | ReShade instructions name `overlay.exe` while the merged kit's overlay is `PrismShadeRuntime.exe` | **Medium** |
+| 6.2 | `feederVersion`, download sizes, 4K advice are volatile copy held in code | **Low** |
+| 1.3 | No save ordering guard; whole-record saves every toggle | **Low** |
+| 1.4 | `save_settings` returns the pre-stamp revision while the file holds the stamped one | **Low** |
+| 6.3 | "Start with the launcher" starts the whole session (boots Roblox, opens the overlay), not just the watcher | **Low** |
+
+---
+
+## 1. State sync with Rust
+
+### 1.1 High — choosing a kit folder is wiped by the next settings save
+
+Three facts compose into a data-loss bug:
+
+1. `setKitDir` writes the folder in Rust and returns only `KitStatus`
+   (`launcher/src-tauri/src/lib.rs:154-173`). It does not emit `SETTINGS_CHANGED` and the
+   front-end never re-reads `getSettings` (`api.ts:136-138`).
+2. `App` holds the whole `Settings` object in React state and every change saves that entire
+   object (`App.tsx:85`, `128-131`).
+3. Onboarding and the Settings page both change the kit via `setKitDir` while leaving
+   `settings.kitDir` at its mount-time value (`Onboarding.tsx:42-53`, `Settings.tsx:92-105`).
+
+So this sequence is reachable on a first run:
+
+1. Fresh non-bundled install; `Settings.json` has no `kitDir`; `App` loads `kitDir: null`.
+2. Onboarding calls `setKitDir(folder)`. Rust writes the path. `App` still has `null`.
+3. "Let's go" calls `change({ ...settings, onboarded: true })` (`App.tsx:203-206`).
+4. `save_settings` receives `kitDir: null`, `sanitized()` keeps it null, and the file is
+   overwritten (`lib.rs:132-139`, `settings.rs:128-142`).
+5. The next `kit_status` poll reads `settings.kit_dir` and returns `dir: null`
+   (`lib.rs:141-152`), so Home drops back to "Setup needed".
+
+The same happens from Settings: change the kit folder, then flip any switch, and the stored folder
+reverts to whatever was loaded at mount (normally the previous folder, or null). Restarting
+onboarding from Settings has the same effect (`App.tsx:189`).
+
+The reason it is not caught by type checking is that both values are `string | null`; only the
+Rust file on disk knows which one is current.
+
+Fix shape, smallest first: have `set_kit_dir` return the stored `Settings` (or emit
+`SETTINGS_CHANGED` with it) and adopt it in `App`. Better: stop sending `kitDir` from the UI at all
+— make settings saves a patch of the fields the page actually edited. The whole-record save is the
+general hazard; this is its first casualty.
+
+Note for a self-contained build: `load_settings` overrides `kit_dir` from `PRISMSHADE_BUNDLED_KIT`
+(`lib.rs:44-55`), and the folder step is skipped, so the shipped EXE does not hit this. Any build
+where "Choose the kit folder" exists does.
+
+### 1.2 Medium — failed saves are invisible
+
+`change` optimistically sets state before the write and attaches only `.then` (`App.tsx:128-131`):
+
+```ts
+setSettings(next);
+void saveSettings(next).then(setSettings);
+```
+
+A rejected `save_settings` (read-only profile, disk full, settings folder removed) becomes an
+unhandled rejection. The switch stays flipped in the UI while the file still holds the old value;
+the next poll or restart silently reverts it. No banner is ever shown. `Settings.tsx` has a
+`problem` state for kit/place failures but nothing for the save path.
+
+### 1.3 Low — no ordering guard; a full record is written per toggle
+
+Two toggles in quick succession start two `invoke` calls. The command itself is synchronous, so in
+practice the replies are usually ordered, but nothing in the UI enforces it: whichever promise
+resolves last wins the state, and every payload is the full 14-field record including
+`settingsRevision`. If the transport ever interleaves, a stale response reverts the newer setting
+on screen while the newer write is already on disk. A sequence number compared before
+`setSettings`, or serialising saves through one in-flight promise, removes the class. No debounce
+also means one atomic temp-file rename per switch click (`settings.rs:171-182`); harmless, just
+worth knowing.
+
+### 1.4 Low — `save_settings` reports a different revision from the one it wrote
+
+`settings.save()` stamps `settings_revision.max(SETTINGS_REVISION)` into the file
+(`settings.rs:176`), but `save_settings` returns `clean`, the pre-stamp value
+(`lib.rs:133-138`). The UI never reads the revision, so nothing breaks today; the returned object
+is simply not the object on disk, which is exactly the shape that bites the next migration.
+
+### 1.5 What is correct
+
+- Every `Settings` field maps one-to-one, and the enum strings match exactly:
+  `OutputScale::P2160` → `"p2160"`, `CaptureFps::OneTwenty` → `"oneTwenty"`, `Animations`,
+  `Quality`, `Accent` all camelCase on both sides (`settings.rs:6-51`, `api.ts:5-25`).
+- Load tolerates partial files, defaults the rest, drops a missing or relative kit folder, and
+  migrates the revision-2 watcher default correctly (`settings.rs:144-169`, with tests).
+- Save is atomic temp + rename (`settings.rs:171-182`).
+
+---
+
+## 2. Settings — output scale, including 4K
+
+### 2.1 Medium — the labels are target heights; both helper texts are inverted
+
+`OutputScale::height()` returns 0 / 1080 / 1440 / 2160 (`settings.rs:63-72`), and the overlay grows
+its swap chain only when the requested height is **greater than the game window's height**
+(`MSOverlayRender.cpp:198-203`; the same comparison gates the UI-scale env at
+`MSWindowsOverlay.cpp:897` and `1299`). The window itself never grows, so a larger swap chain is
+presented down into the game-sized window — the core mechanism in the Settings copy is accurate.
+
+But that means the useful mapping is "one step above your window", not "your display":
+
+| Game window height | 1080p | 1440p | 4K |
+|---|---|---|---|
+| 720 | 1.5x supersample | 2x | 3x |
+| 1080 | no-op | 1.33x | 2x |
+| 1440 | no-op | no-op | 1.5x |
+| 2160 (fullscreen 4K) | no-op | no-op | **no-op** |
+
+The two helper paragraphs say the reverse:
+
+- `Settings.tsx:274-279`: "4K supersampling is only worth it on a 1440p or 4K display… On a 1080p
+  screen the frame is rendered at 4K and then thrown away by the downscale, so it costs GPU time
+  and buys nothing." A 1080p screen is exactly where 4K does supersample (2x2 pixels), and a
+  fullscreen 4K window is exactly where it does nothing. The downscale is not "throwing it away";
+  it is the downsample that produces the antialiasing.
+- `Settings.tsx:280-285`: "Best on a 1440p display." A 1440p display with a 1440-tall window takes
+  the no-op branch (`2160 > 1440` is true for 4K, but the 1440p option itself is equal). The 1440p
+  option is only meaningful on a 1080p or smaller window.
+
+There is no 4K-specific code path: `p2160` is the height 2160, and width is derived from the game
+aspect (`MSOverlayRender.cpp:200-202`). On a 21:9 window that is 5040x2160, which is fine but not
+"4K" in the 3840 sense. Worth one sentence of copy rather than a code change.
+
+### 2.2 Medium — "costs one extra draw" understates the cost, and nothing warns at 2160
+
+`Settings.tsx:259`: "Costs one extra draw, nothing in the client." The overlay's own full-screen
+pass is one draw at either size, but every effect, the sharpen pass, the depth-composite and the
+present stretch run over 4x the pixels at 2160 from a 1080 window. The swap chain alone is two
+BGRA buffers at 3840x2160 (33 MB each) plus the D32 depth target and two previous-frame resources
+held by the renderer (`MSOverlayRender.cpp:189-231`). There is no VRAM or frame-time note anywhere
+in the row or in the 4K paragraph.
+
+Two related pieces of copy are correct but easy to misread together:
+
+- Capture resolution is the game window's, not the supersampled present surface; output scale does
+  not raise capture detail.
+- The capture-FPS row's "120 fps at 1080p can run past 1 GB a minute"
+  (`Settings.tsx:295`) scales with the *captured* size, so a 4K game window is 4x that. The row
+  does not say so, and the 4K helper does not mention disk at all.
+
+### 2.3 Medium — changes apply at the next overlay start, silently
+
+Output height, frame generation and capture FPS are read by Rust once, when it writes `Session.ini`
+and starts the overlay (`lib.rs:253-265`, `339-350`; env at `control.rs:40-68`). The overlay reads
+`PRISMSHADE_OUTPUT` and `PRISMSHADE_FRAMEGEN` once at startup
+(`MSWindowsOverlay.cpp:353-361`, `686-689`). `start_session` with a watcher already running calls
+`open_overlay_soon`, which returns immediately if an overlay exists
+(`lib.rs:352-391`). So changing output scale mid-session changes nothing until Stop then Start, and
+pressing Start again while running does not apply it either. No row in the Settings page says
+"applies on the next session".
+
+### 2.4 Low-Medium — the enhancer switch overwrites independent choices
+
+The comment above the switch says the pair is "asked for together" and each keeps its own control
+(`Settings.tsx:237-239`). The handlers do not:
+
+- Turning the enhancer on sets `outputScale: "p1080"` when it was off, and forces
+  `frameGeneration: true` (`249-252`). A user who had 4K before turning it off gets 1080p back.
+- Turning it off sets both to off (`253-255`), so the previous scale choice is not remembered.
+- Selecting *any* non-off scale forces `frameGeneration: true` (`269-271`). There is no way to
+  enable supersampling alone from that row without then going to the frame-generation row and
+  turning it back off, and the Output scale row does not disclose the coupling.
+
+`qualityEnhancer` itself is a faithful OR of the two (`90`), so the switch's displayed state stays
+consistent; it is the write-back that is lossy.
+
+### 2.5 Low — a native-4K window cannot be supersampled at all
+
+Because growth requires `outputHeight > window_height` and the maximum offered is 2160, a game at
+2160 has no supersample option. If "4K" is the ceiling by design, fine; the copy should not imply
+that a 4K display benefits.
+
+---
+
+## 3. DLSS page
+
+### 3.1 Medium — green "DLSS 4.5 Super Resolution is supported" on a non-RTX NVIDIA card
+
+Rust sets a warning when the adapter name is empty, when the vendor is not NVIDIA, or when DLSS 5
+mode is selected on a non-50-series card (`dlss5.rs:734-749`). `vendor_of` returns `"NVIDIA"` for
+any name containing `nvidia`, `geforce`, `rtx` or `quadro` (`172-183`). A GTX 1650 or an MX450
+therefore has `warning: null` in DLSS 4.5 mode, and the page renders the green banner
+"Dell GeForce GTX 1650 — DLSS 4.5 Super Resolution is supported." (`Dlss.tsx:112-121`). DLSS
+requires RT cores. The page should either check for `RTX`/`GeForce RTX` explicitly or render the
+4.5 banner as "NVIDIA card detected; DLSS needs an RTX card" when the name is not RTX.
+
+Same root cause in the pipeline paragraph: "runs the 310.9.1 runtime for DLAA on any RTX card"
+(`Dlss.tsx:138`) is true, but the page never establishes that the card *is* an RTX.
+
+### 3.2 Medium — "RTX 50 only — DLSS 5 warning" in DLSS 4.5 mode
+
+The Graphics card table always renders `status.series50 ? "RTX 50 — supported" : "RTX 50 only —
+DLSS 5 warning"` (`Dlss.tsx:130-131`). On a 40-series card in DLSS 4.5 mode — a supported
+configuration, green banner directly above — the table still says "warning". The text is about the
+DLSS 5 pipeline, but it sits in a table about the adapter and reads as a warning about the current
+mode. Make it `status.mode === "dlss45" ? "Not required for DLSS 4.5" : ...`.
+
+Related default: `read_mode` returns `"dlss5"` when no state file exists (`dlss5.rs:558-580`), so a
+first visit on a 30/40-series card opens with the red neural-model warning and a radio preselected
+on the mode that card cannot run. Defaulting to 4.5 when `series50` is false would match the
+warning's own advice ("choose it above").
+
+### 3.3 Low — hardcoded download sizes
+
+"Downloading 130 MB…" and "Downloading 139 MB…" (`Dlss.tsx:235`, `252`) are literals. Rust never
+reports a content length and the archives are pinned releases; a version bump changes the real size
+and leaves both labels lying. Either drop the number or return a `Content-Length`/known size in
+`DlssStatus`.
+
+### 3.4 Low — the feeder version is a constant, and presence is not version
+
+`feederVersion` is `FEEDER_VERSION` (currently `2.0.0`, `dlss5.rs:25`, `809`), while
+`feederDownloaded` only checks that two files exist (`752`). After a release bump, a user with the
+old feeder still sees "Feeder 2.0.0 downloaded", and because the download button is hidden once
+`feederDownloaded` is true (`Dlss.tsx:171-181`) there is no in-page way to fetch the new one. The
+page is stale in the direction that matters. Check the version from the add-on/zip name, or always
+offer "Re-download feeder".
+
+### 3.5 Low — the mode radio is ephemeral
+
+`mode` is local state seeded from `status.mode` (`Dlss.tsx:34`, `46-48`) and never saved. Selecting
+DLSS 4.5 and navigating away resets to the stored mode; the primary button's label ("Switch to
+DLSS 4.5") is the only hint that a choice is pending. If the radio is meant as a setting, persist
+it; if it is meant as a one-shot install choice, label it as part of the install action.
+
+### 3.6 Low — DLSS 5 copy in DLSS 4.5 mode, and two Remove controls
+
+`run("Changing", ...)` announces "DLSS 5 off." / "DLSS 5 on." and the buttons read "Turn DLSS 5
+off/on" regardless of `status.mode` (`Dlss.tsx:202-206`). In 4.5 mode the thing being toggled is
+DLSS 4.5. Also, the page offers three destructive-looking controls for two operations: the top
+"Turn off DLSS and remove it from the kit" (`95-105`), "Turn DLSS 5 off" (technique only, `202`),
+and "Remove" (`207`). The top button duplicates Remove; drop one.
+
+### 3.7 Low — picked runtime files are discarded while busy
+
+`addFiles` opens the file dialog before `run` checks `busy` (`Dlss.tsx:50-53`, `65-70`). If another
+action is in flight, the dialog succeeds, the selection is thrown away by the early return, and
+nothing is said. Guard the click, or queue the paths.
+
+### 3.8 Low — mode-dependent status rows do not follow the radio
+
+`status.missing` and the runtime table are computed by Rust for the *stored* mode
+(`dlss5.rs:789-800`), not the radio selection. Picking DLSS 5 while 4.5 is stored shows "Still
+missing" for the wrong mode until an install runs. The neural-runtime download block is shown in
+4.5 mode too (`Dlss.tsx:224-280`), which is unnecessary 130 MB.
+
+### 3.9 Low — no retry after a failed status read
+
+If `dlss5Status` rejects, `status` stays null and the page shows the error string with no control
+to try again (`Dlss.tsx:36-44`, `72-79`). Navigating away and back is the only recovery.
+
+### 3.10 Verified correct on this page
+
+- `DlssStatus` camelCase fields match the Rust struct exactly, including `series50`, `feederVersion`,
+  `neuralDownloaded` (`dlss5.rs:63-81`, `api.ts:255-269`).
+- The install button is correctly gated on the feeder for **both** modes, because `install()`
+  returns "download DLSS 5 first" without it (`dlss5.rs:613-619`); the page's gate is not stricter
+  than the backend.
+- DLSS 4.5 correctly drops a neural consumer a previous 5 install left behind and writes
+  `Enabled=false`; DLSS 5 writes the two keys the neural pass needs (`dlss5.rs:630-663`).
+- Download verification is pinned by SHA-256 in Rust, and the copy saying nothing is bundled is
+  accurate (`dlss5.rs:42-53`, `Dlss.tsx:164-168`).
+- The in-game page visibility claim matches the add-on (`windows/addon/MSMenu.cpp:3955-3963`).
+
+---
+
+## 4. Effects page
+
+### 4.1 Medium — the "installed" pill can never match after a remount
+
+Two functions build the same logical path and disagree by one prefix:
+
+| Producer | Value |
+|---|---|
+| Rust `Source::installed_path` (returned by `install_shaders`) | `Community/owner/repo/branch/Shaders/File.fx` |
+| TS `effectPath` (used to test `installed.has(...)`) | `Community/owner/repo/branch/Shaders/File.fx` |
+| Rust `list_installed` (returned by `shader_state`) | `Shaders/Community/owner/repo/branch/Shaders/File.fx` |
+
+`write_package` writes under `effects_root/Shaders/Community/...`
+(`shaders.rs:354-362`), and `list_installed` strips `effects_root` itself, leaving the leading
+`Shaders/` in the key (`shaders.rs:370-392`). `effectPath` omits it (`effects.ts:44-47`). So:
+
+- Immediately after an install, the pill appears, because `setInstalled` is fed
+  `response.installed`, which uses the other dialect (`Shaders.tsx:87-88`).
+- After leaving the page or restarting, `shader_state` returns the `Shaders/...` form and no
+  catalog entry matches; every installed effect loses its pill and the page offers to install it
+  again.
+- `devPreview.ts:126-134` returns `effectPath` values from `shader_state`, so the browser preview
+  looks correct and hides the mismatch.
+
+Fix: one path builder on both sides. Either strip the root-relative prefix for the user-effects
+root in `list_installed`, or have `install_shaders`/`shader_state` return a stable id (the catalog
+`(name, url)` pair is already the identity) and let the UI key on that.
+
+### 4.2 Medium — same-basename dedupe silently drops 474 entries and leaves them selected forever
+
+The catalog has 2,049 entries but only **1,575 distinct `.fx` basenames**. Rust dedupes by lowercase
+basename before doing anything and `continue`s without recording a failure
+(`shaders.rs:100-108`):
+
+```rust
+let file = shader.name.rsplit('/').next()...to_ascii_lowercase();
+if !names.insert(file) { continue; }
+```
+
+The comment says two repositories' copies "land on the same path in the kit", but the path includes
+`namespace = owner/repo/branch` (`shaders.rs:49-52`, `74-78`), so they do not collide. The drop is
+therefore unnecessary as written, and the UI consequence is worse than the duplication it avoids:
+
+- Select all → `selected.size` is 2,049, the install sends 2,049, Rust installs 1,575 and reports
+  no failures for the other 474.
+- `Shaders.tsx:88-89` clears only entries whose `effectPath` appears in `installed`, so 474 remain
+  selected.
+- Pressing Install again re-sends them, Rust skips them again, the same 474 remain. The page shows
+  "474 selected · 1,575 installed · 0 failed" forever.
+
+Either dedupe by full source path (then all 2,049 install) or emit a `FailedShader`/`skipped` entry
+for the dropped names so the UI can clear them and say why.
+
+### 4.3 Medium — one bad catalog URL blanks the window
+
+`groupEffects` calls `new URL(entry.github_url)` in a `useMemo` during render (`effects.ts:18-27`,
+`Shaders.tsx:46`). The catalog is fetched and cast, not validated:
+
+```ts
+return response.json() as Promise<{ effects: FxEntry[] }>;
+```
+
+(`Shaders.tsx:39`). A single relative or malformed `github_url` throws during render. There is no
+error boundary anywhere under `App` (grep for `ErrorBoundary`/`componentDidCatch` finds nothing),
+so React unmounts the tree: sidebar, title bar, everything. The Rust side validates every URL at
+test time (`shaders.rs:432-439`) and its embedded copy is the one it installs from, but the page
+does not read that copy.
+
+Minimum fix: validate in the fetch handler (`Array.isArray`, `typeof name === "string"`, URL parse
+inside try) and skip bad entries with a line in `catalogError`. A small boundary around the routed
+page is worth having regardless.
+
+### 4.4 Medium — Settings "Effects" opens a folder the installer no longer uses
+
+`openPlace("shaders")` resolves to `kit/reshade-shaders` (`lib.rs:525-545`). Community effects are
+written to `%LOCALAPPDATA%\PrismShade\user-effects\Shaders\Community\...`
+(`shaders.rs:174-188`). The row text "Presets and effects live beside the overlay, where ReShade
+put them" (`Settings.tsx:164`) is from before that move. Pressing Effects now shows the kit's own
+`reshade-shaders` folder, which will not contain anything the Effects page installed. Either add a
+`user-effects` place or change the copy and the target.
+
+### 4.5 Low — the selector count and the selectable count are different numbers
+
+`effectCount` counts distinct basenames (1,575) and labels "Select all 1,575 effects"
+(`Shaders.tsx:50-58`, `133`), while the checkbox selects `catalog` (2,049 entries) and the status
+line reports `selected.size` (entries). Clicking it makes the adjacent counter jump from "1,575
+effects" to "2,049 selected", which is honest about different things but reads as a bug. Label the
+selector as files/entries, or select at the same granularity as the count.
+
+### 4.6 Low — the catalog is parsed twice with different rules
+
+The page fetches `public/fx-catalog.json` at runtime (`Shaders.tsx:34-44`); Rust compiles the same
+file with `include_str!` and only installs `(name, url)` pairs present in *its* copy
+(`shaders.rs:10`, `89-111`). In a normal build both are the same bytes, so this is a stale-asset
+hazard rather than a live bug: an edited or overridden web asset makes the page offer entries the
+backend rejects with "This effect is not in the supplied catalog". One source (an IPC command that
+returns the embedded catalog) removes it.
+
+### 4.7 Verified correct on this page
+
+- Selection helpers dedupe exact duplicates, keep same-name effects from different repositories,
+  and the tests cover select-all beyond the old 80-row limit (`Shaders.test.ts:9-38`).
+- Install is guarded against double-start (`installActive`), progress is per collection, failures
+  are listed with reasons and kept for retry (`Shaders.tsx:70-98`, `168-173`).
+- The Rust installer's allowlist, path-component validation, traversal/zip-bomb/symlink guards and
+  resume-by-existing-file behaviour are solid (`shaders.rs:55-79`, `304-352`).
+- The starter-effects claim and depth-availability claim in the page copy match the shipped menu
+  and the always-on depth host; not re-verified against the kit contents on this pass.
+
+---
+
+## 5. Type safety
+
+The project is `strict` (`launcher/tsconfig.json:8`). None of the following is caught by the
+compiler; that is the point.
+
+### 5.1 `invoke<T>` is an unchecked assertion at every boundary
+
+`api.ts` declares 30+ commands with `invoke<T>`, and Tauri performs no runtime validation. Two
+places where the declared type is wider than the data:
+
+- `DlssStatus.mode` is `"dlss45" | "dlss5"` (`api.ts:267`) but Rust serialises `String`
+  (`dlss5.rs:79`) produced by `read_mode`, which normalises to the two values today
+  (`558-580`). The union is a promise Rust does not make. A narrow helper at the boundary
+  (`const mode = raw === "dlss45" ? "dlss45" : "dlss5"`) would make it true.
+- `AppInfo.bundledKit` is optional (`api.ts:91`) while Rust always serialises it
+  (`lib.rs:71-78`, `105`). Optionality forces `?? false` (`Settings.tsx:88`) and hides a field
+  that is actually guaranteed; worse, an older backend that omitted it would silently present a
+  bundled build as non-bundled and show "Change kit folder", which then errors.
+
+### 5.2 Cast JSON, unguarded indexing, and a duplicated path rule
+
+- `response.json() as Promise<{ effects: FxEntry[] }>` (`Shaders.tsx:39`) is a cast, not a check;
+  see 4.3.
+- `noUncheckedIndexedAccess` is not enabled, so `parts[3]` in `effectPath` (`effects.ts:46`) is
+  typed `string` although a short URL makes it `undefined`; the join silently produces
+  `"undefined"`. With the current 2,049-entry catalog every URL is `/blob/`, so it cannot fire
+  today. The catalog is a data file that changes independently of this code.
+- `effectPath` and Rust `source_for` (`shaders.rs:64-79`) are two implementations of one rule
+  (owner/repo/branch/path, percent-decoding, `blob` segment). They have already diverged in the
+  value `list_installed` returns (4.1). One canonical function or one canonical returned id.
+
+### 5.3 Smaller casts
+
+- `(event as CustomEvent<SettingsValues>).detail` (`App.tsx:96`) — only this app dispatches the
+  event, so safe today.
+- `onChange(next as T)` in `Segmented` and `next as Accent` in `AccentPicker`
+  (`controls.tsx:41`, `81`) — ToggleGroup returns `string`; the casts are the only thing tying the
+  controls to their enums.
+- `Document` dataset writes (`App.tsx:108-112`) are untyped strings but only consumed by CSS.
+
+---
+
+## 6. Stale copy
+
+### 6.1 Medium — ReShade instructions name the wrong executable for the merged kit
+
+`status.ts:181` and `209` tell the person to browse to `overlay.exe` when re-running the ReShade
+installer. `kit::overlay_name` prefers `PrismShadeRuntime.exe`, then `overlay.exe`, then the NVIDIA
+`eurotrucks2.exe` (`kit.rs:31-47`), and `control::open_overlay` passes `--overlay` when the merged
+image is used (`control.rs:50-52`). The Home hero two functions above already interpolates
+`kit.overlayName` (`status.ts:68`); these two strings did not get the same treatment. On the
+current merged kit the instruction sends the user to a file that is not in the folder.
+
+### 6.2 Low — volatile facts held as literals
+
+| Fact | Where | What changes it |
+|---|---|---|
+| Feeder version 2.0.0 | `Dlss.tsx:179` via `DlssStatus.feederVersion` | `FEEDER_VERSION` bump, or a pre-bump file already on disk (3.4) |
+| 130 MB / 139 MB | `Dlss.tsx:235`, `252` | any release rebuild |
+| 310.9.1 / 310.8.Lecram / RenoDX advice | `Dlss.tsx:138`, `274-275` | runtime bump |
+| "Any RTX card" | `Dlss.tsx:138` | contradicted by 3.1 |
+| 4K / 1440p advice | `Settings.tsx:274-285` | contradicted by 2.1 |
+| `overlay.exe` | `status.ts:181`, `209` | merged kit (6.1) |
+| "Costs one extra draw" | `Settings.tsx:259` | 2.2 |
+| Effects live "beside the overlay" | `Settings.tsx:164` | `user-effects` (4.4) |
+
+`status.ts` is otherwise the best-behaved copy in the launcher: the ReShade-needed branch and the
+kit step both use observed state rather than assumptions. The two exception strings above stand
+out because of it.
+
+### 6.3 Low — "Start with the launcher" describes only the watcher
+
+The row says "Start the PrismShade watcher when this app opens… pressing Start is what puts the
+controller in the tray" (`Settings.tsx:185`). The effect starts `startSession()` (`App.tsx:116-126`),
+which also boots Roblox when `autoLaunchRoblox` is on and opens the overlay when a client appears
+(`lib.rs:240-265`). Composed with "Boot Roblox with Start", enabling this row means launching the
+launcher can launch the game. The text should say so.
+
+---
+
+## 7. Checked and clean
+
+- **OutputScale mapping** — four values, exact string agreement, save/load round-trip covered by
+  `settings.rs` tests.
+- **Supersampling mechanism** — blt-model swap chain (`DXGI_SWAP_EFFECT_DISCARD`,
+  `MSOverlayRender.cpp:85-96`) with a larger buffer than the window does present downscaled; the
+  Settings claim that the effect chain runs at the higher resolution is true.
+- **Overlay request parsing** — `PRISMSHADE_OUTPUT` is bounded to 480..4320 and zero on anything
+  malformed (`MSWindowsOverlay.cpp:353-361`), so a stale or hostile env cannot request a 100k-high
+  chain.
+- **Size guard** — `resize` refuses zero and >16384 in either dimension, and falls back to the
+  window size if the derived width is bad (`MSOverlayRender.cpp:191-203`).
+- **Settings sanitisation** — null/relative/missing kit folders are dropped before saving;
+  `set_kit_dir` refuses a folder without `injector.exe` and refuses entirely in a self-contained
+  build (`lib.rs:154-173`).
+- **DLSS status shape** — camelCase and field set match; the warning logic for AMD/Intel and for
+  DLSS 5 on non-50 cards is right.
+- **DLSS install journal** — every copy is journaled, remove restores backups, and files the
+  person supplied are not deleted (`dlss5.rs:589-713`).
+- **Effects installer security** — allowlist before any network access, per-component validation,
+  traversal and symlink refusal, download and expanded-size ceilings, and a single write per file
+  (`shaders.rs:55-79`, `304-352`).
+- **Effects UI state** — selection is stable across search/filter, indeterminate state is set via
+  the DOM property, and the install button is disabled with no kit or no selection.
+
+---
+
+## 8. Tests
+
+Present and useful: catalog dedupe/grouping/select-all (`Shaders.test.ts`), hero/step copy
+(`status.test.ts`), diagnostics and colour helpers.
+
+Missing, in order of what the findings depend on:
+
+1. **No `effectPath` test at all.** It is the one TS function that must agree with Rust, and it is
+   where 4.1 lives. A table test over a few real catalog rows (nested path, encoded space, `master`
+   vs `main`) is cheap.
+2. **No cross-language parity test for installed keys.** A Rust unit that prints
+   `list_installed` for a synthetic effects root, mirrored against `effectPath`, would have caught
+   the `Shaders/` prefix.
+3. **No test for same-basename selection.** 4.2 only appears when the input has duplicate
+   basenames across repositories; the helper tests use one name per repo.
+4. **No test for the Settings handlers.** The enhancer round-trip and the scale→frame-generation
+   coupling are pure functions in the component today; extracting and testing them would pin the
+   intended semantics before changing the copy.
+5. **No runtime validation tests for the API boundary.** No test parses a malformed catalog or a
+   `DlssStatus` with an unexpected `mode`.
+6. **No test for the kit-folder save path.** It is a component/integration flow, but it is the only
+   data-loss bug in this report and deserves one.
+
+---
+
+## 9. Priority
+
+| # | Fix | Effort |
+|---|---|---|
+| 1 | Adopt the stored Settings after `set_kit_dir` (or stop sending `kitDir` from the UI) — 1.1 | small |
+| 2 | Handle `saveSettings` rejection (1.2) | one `.catch` + banner |
+| 3 | One installed-path dialect for effects, or key by catalog id — 4.1 | small, both sides |
+| 4 | Correct the 1440p/4K helper text and add the "applies next session" line — 2.1, 2.3 | copy only |
+| 5 | Fix same-basename dedupe or report the skips — 4.2 | small |
+| 6 | Validate the catalog at the fetch and add a page-level error boundary — 4.3 | small |
+| 7 | RTX check for the DLSS 4.5 banner and mode-aware table/warning copy — 3.1, 3.2 | small |
+| 8 | Point "Effects" at `user-effects` and fix the row text — 4.4 | small |
+| 9 | Choose the overlay name from `kit.overlayName` in both ReShade strings — 6.1 | two lines |
+| 10 | Remove volatile literals (sizes, version) or source them from status — 3.3, 3.4 | small |
+| 11 | Decouple the enhancer from the output-scale write-back, or state the coupling — 2.4 | small |
+| 12 | Tighten the boundary types (`mode` guard, non-optional `bundledKit`, catalog validation) — 5 | small |
+
+Items 1 and 3 are the two that change behaviour for a normal user on a normal day. Item 2 is the
+one that turns a disk error into a wrong-looking switch instead of a message.
+
+---
+
+## 10. Bottom line
+
+The launcher's settings model is correct at rest and wrong in motion. Every enum and field agrees
+with Rust, save/load is atomic and sanitised, and the four output-scale values are exactly the
+heights the overlay expects. The failures are in the transitions: a kit folder written by one
+command and forgotten by the next save; an output-scale label that describes the opposite of what
+the overlay's `>` check does; an effects page that writes one path dialect and reads another; and a
+DLSS page that treats "NVIDIA" as "RTX" while hardcoding the numbers a release will change.
+
+None of these need new architecture. The kit-folder bug is the only one that loses a user's
+configuration; the rest cost support time and trust in the copy. The strongest structural fix is
+the one that prevents the first three: make settings saves a patch of the fields the page edited,
+and make installed effects carry the same id from Rust to the pill.
+
+
+---
+
 ## 16-dlss
 
 # Audit 16 — DLSS 5 installer, modes, journal and reapply
@@ -4383,6 +7556,619 @@ Bottom line: the download pins and the preset/edit mechanics are solid, and the 
 removal was right. The journal currently promises more than it delivers once a write
 fails, and mode 5 currently promises a neural pass that nothing in the kit loads. Fix
 those two and the feature is honest; the remaining findings are ordinary hardening.
+
+
+---
+
+## 17-installer
+
+# Audit 17 — Spoofed installer: install, upgrade, uninstall
+
+Read-only audit of `tools/spoofed-installer.nsi` and the launcher paths that touch the
+same folders. Nothing was compiled, installed, upgraded or uninstalled; every claim is
+static and names its file and line. NSIS page/section/uninstaller semantics are taken
+from the NSIS 3 documentation, not observed on a live setup.
+
+There is no updater and no in-app uninstaller in the launcher. "Upgrade" means running
+`PrismShade-Setup.exe` again; "uninstall" means the generated `Uninstall.exe` plus the
+NSIS `Uninstall` section. The launcher's only install-shaped work is unpacking its
+embedded kit at each start (`payload::kit`) and deleting it at each exit
+(`payload::discard`), which is why its paths matter to this audit.
+
+## Scope
+
+| Area | Files | Lines |
+|---|---|---|
+| Setup / uninstaller | `tools/spoofed-installer.nsi` | 336 |
+| Payload extract, adopt, discard | `launcher/src-tauri/src/payload.rs` | 542 |
+| Launch order, exit hook, kit lookup | `launcher/src-tauri/src/main.rs`, `lib.rs` | 19 / 692 |
+| Elevation | `launcher/src-tauri/src/elevation.rs` | 68 |
+| Kit contents and child processes | `control.rs`, `depth.rs`, `processes.rs`, `kit.rs` | 127 / 232 / 228 / 200 |
+| User effects, presets, DLSS, offsets | `shaders.rs`, `dlss5.rs`, `offsets.rs`, `captures.rs` | 24 k / 32 k / 9.5 k / 10 k |
+| Native per-user paths | `windows/controller/MSWindowsController.cpp` | — |
+| What the setup actually contains | `tools/build-spoofed.ps1`, `windows/CMakeLists.txt`, `tauri.conf.json` | — |
+
+Not examined: the live payload archive (encrypted, never unpacked), an installed copy on
+disk, NSIS-generated uninstaller bytes, the WebView2 profile, multi-user elevation.
+Claims that depend on those are marked **verify**.
+
+## Where each folder is owned and removed
+
+| Path | Written by | Deleted by |
+|---|---|---|
+| `%ProgramFiles%\PrismShade` | setup `File` (`nsi:247-259`) | setup pre-clean (`nsi:239`), uninstaller (`nsi:302-304`) |
+| `%LOCALAPPDATA%\PrismShade\kit` | launcher extract (`payload.rs:203-214`) | launcher exit (`payload.rs:155-164`), setup (`nsi:238,242`), uninstaller (`nsi:331`) |
+| `...\pending-effects` | setup stage (`nsi:207-213`) | setup stage next run (`nsi:209`), launcher adopt (`payload.rs:304`), uninstaller (`nsi:317`) |
+| `...\user-effects` | launcher Effects page (`shaders.rs:174-188`), controller | uninstaller only, and only when Keep is unticked (`nsi:326-328`) |
+| `...\dlss5` | launcher DLSS page (`dlss5.rs:97-125`) | **never** |
+| `...\cache\reshade` | controller (`MSWindowsController.cpp:365-373`) | **never** |
+| `...\offsets` | launcher / injector (`offsets.rs:66-68`) | **never** |
+| `...\Logs` | controller fallback log (`MSWindowsController.cpp:1173`) | uninstaller only (`nsi:332`); survives upgrades |
+| `%APPDATA%\<identifier>\Settings.json` | launcher (`lib.rs:34-42`) | **never** |
+| `%USERPROFILE%\Documents\PrismShade Effects` | uninstaller backup (`nsi:192-201`) | never (intended) |
+| `%USERPROFILE%\Videos\PrismShade Captures` | launcher (`captures.rs:27-30`) | never (user content) |
+
+`%LOCALAPPDATA%` is used throughout because the kit and effects are per-user; the setup
+and uninstaller are per-machine and elevated (`nsi:46-48`). The two contexts are mixed,
+which is the root of several findings below.
+
+## Ranked summary
+
+| # | Sev | Finding |
+|---|---|---|
+| A1 | High | In-game presets and ReShade settings live in the kit and are lost on every start and every upgrade; the kit is re-extracted even after a clean exit |
+| A2 | High | Uninstall backup ignores `xcopy` failure, writes "kept this copy", then deletes `user-effects` |
+| A3 | High | `stage_effects` deletes the previous `pending-effects` before staging; effects from an upgrade that was never launched are destroyed |
+| B1 | High | The elevated launcher runs the kit from user-writable `%LOCALAPPDATA%`; files are not verified after extraction |
+| C1 | High | The installer kills names the merged kit does not ship and never kills the names it does; a locked kit breaks the next launch |
+| C2 | High | `taskkill /IM eurotrucks2.exe /F` kills the actual Euro Truck Simulator 2 game |
+| C3 | High | The installer never stops the client; a mapped add-on or runtime DLL blocks the kit delete |
+| C4 | High | The uninstaller kills nothing and deletes the registry anyway; uninstall while running leaves an orphan folder with no uninstall entry |
+| C5 | High | Pre-clean deletes the old program folder before the new exe is proven writable; a failed `File` leaves no install and a dead uninstall entry |
+| D1 | High | Every kit delete is fire-and-forget; the "stale kit" failure the section exists to prevent returns silently |
+| A4 | Med | Multiple uninstalls overwrite the same Documents snapshot; the note is rewritten each time |
+| A5 | Med | The effects page counts only `*.fx`; when it is skipped the backup still runs by default, and the user is never offered Keep-off |
+| A6 | Med | A portable or unregistered kit is deleted with no staging |
+| A7 | Med | Adoption identifies shipped files by basename; same-named user files are skipped and then deleted |
+| B2 | Med | Over-the-shoulder elevation resolves `$DOCUMENTS`, `$LOCALAPPDATA`, Start Menu and Desktop to the administrator's profile |
+| B3 | Med | Every app launch prompts for UAC; a standard user cannot use the installed app |
+| C6 | Med | `$0` from `InstallLocation` is deleted recursively with no validation |
+| C7 | Med | Kill and delete results are ignored, with a fixed 700 ms wait and no verification |
+| D2 | Med | `Silent` success is reported even when `WriteUninstaller`, shortcuts or registry writes fail |
+| D3 | Med | Upgrade does not remove the controller's fallback `Logs` folder |
+| E1 | Med | The distribution omits helper exes the launcher still calls (`prismshade-injector.exe`, `prismshade-render.exe`, `injector.exe`) |
+| E2 | Med | Process detection and the installer kill list are keyed to `injector.exe`; the merged host is `PrismShadeRuntime.exe` |
+| X1 | Med | Uninstall leaves up to ~420 MB of DLSS downloads, the ReShade cache, offsets, launcher settings and the WebView2 profile |
+| X2 | Med | File-delete failures do not stop registry deletion, removing the only retry path |
+| X3 | Med | Uninstaller `Delete`/`RMDir`/`DeleteRegKey` results are all ignored; no reboot handling |
+| A8 | Low | Mirror cleanup compares namesakes, not content |
+| B4 | Low | The one artifact that asks for admin is optionally unsigned |
+| E3 | Low | One image plays controller, overlay and depth host; stop must be sequenced, not name-killed |
+| E4 | Low | `PrismShade-LogView.exe` is built but not installed; sealed logs have no reader in the installed app |
+| X4 | Low | No `SetRegView 64`; the uninstall entry lives in the 32-bit view |
+| X5 | Low | Empty `%LOCALAPPDATA%\PrismShade` root, permanent Ansel copy, hard-coded version strings |
+| X6 | Low | Silent uninstall keeps effects and writes no backup — intended, but undocumented for deployment |
+
+---
+
+## 1. Keep and backup of effects
+
+The separation itself is right: effects, textures and licences live in
+`%LOCALAPPDATA%\PrismShade\user-effects` (`shaders.rs:174-188`,
+`MSWindowsController.cpp:296-303`), and neither the setup nor the launcher deletes that
+folder on upgrade. The defects are in what else is treated as disposable, and in what
+happens when a copy fails.
+
+### A1 — Presets and ReShade settings live in the kit and do not survive (High)
+
+The ReShade preset is `PrismShadePreset.ini` in the kit. The controller creates it there
+when missing (`MSWindowsController.cpp:288-294`), `ReShade.ini` names it relatively
+(`PresetPath=.\PrismShadePreset.ini`, kit fixture `dlss5.rs:901-905`), and the in-game
+menu saves parameter changes and **Save preset as** into the current preset's parent
+folder, which is the kit (`MSMenu.cpp:561-569`, `946-970`).
+
+The kit is then removed on two independent paths:
+
+- every install/upgrade: `nsi:238` (registered) and `nsi:242` (unregistered);
+- every launcher exit: `lib.rs:681-690` calls `payload::discard`, which removes the kit
+  (`payload.rs:155-164`).
+
+Even a crash-restart does not preserve it, because the reuse check requires
+`kit\injector.exe` (`payload.rs:197`) and the merged kit never ships that file
+(`build-spoofed.ps1:213-230`, `276`). So `payload::kit` takes the wipe-and-extract branch
+(`payload.rs:203-212`) on every start.
+
+Consequence: effects are kept, but the look is not. Technique selection and order, every
+tuned parameter, every saved look under the kit's preset folder, and the user's
+`ReShade.ini` edits are gone at the next launcher start, long before an uninstaller could
+back them up. This contradicts `docs/open-issues.md:139-140` ("nothing in [the kit]
+belongs to the person").
+
+Fix: give presets and the user-tunable part of `ReShade.ini` a per-user home beside
+`user-effects` (for example `%LOCALAPPDATA%\PrismShade\preset`), point `PresetPath` at
+it, and seed it once from the shipped default. Change the reuse marker to a file the
+merged kit actually ships (`PrismShadeRuntime.exe` or the DLL) or to a manifest, so a
+normal restart does not re-extract. Treat the kit as disposable only for files the
+payload owns.
+
+### A2 — The backup result is ignored, then the source is deleted (High)
+
+`backup_effects` runs `xcopy`, pops the exit code into `$0` and never reads it
+(`nsi:192-195`). It then opens `where-this-came-from.txt` and writes "PrismShade kept
+this copy" regardless of whether anything was copied (`nsi:196-200`). In the uninstall
+section the call is followed by `RMDir /r "$LOCALAPPDATA\PrismShade\user-effects"`
+whenever Keep is unticked (`nsi:322-328`).
+
+Failure modes that reach the delete: destination full, a file open in another program,
+a path over 260 characters, OneDrive placeholder errors, permissions on Documents,
+`xcopy` returning 4/5 for locked files. `xcopy` copies what it can and returns non-zero;
+the uninstaller still deletes the source. A user who ticked "Save a backup" can end with
+a partial copy and no originals.
+
+Fix: capture the exit code and require zero; on failure, either abort the deletion with a
+message naming the files, or move (not copy-then-delete) each file and only delete the
+source tree after a byte/entry count matches. Never write the note before the copy has
+been proven.
+
+### A3 — `pending-effects` is deleted before it is merged (High)
+
+`stage_effects` begins with `RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"`
+(`nsi:209`) and only then moves the current kit's library into it (`nsi:210`). The only
+consumer is the launcher's `adopt_user_effects`, which harvests pending on the first
+start of the new build and then deletes it (`payload.rs:276-307`).
+
+If the person runs two upgrades without launching between them — or the first upgrade
+fails after staging but before the app is usable (`nsi:249-257`) — the second run's
+`RMDir /r` destroys the previous run's staged library. Those files came out of the old
+kit and were never copied anywhere else; they are the hand-installed effects the staging
+exists to save.
+
+Fix: fold pending into `user-effects` (or a dated backup) before touching it, or refuse
+to stage when pending is non-empty and the launcher has not adopted it. `RMDir /r` of the
+only copy is the wrong first step.
+
+### A4 — The backup is a single mutable folder (Med)
+
+`backup_effects` always targets `$DOCUMENTS\PrismShade Effects` and `xcopy /E /I /Y`
+overwrites same-named files without prompting (`nsi:193`). The origin note is opened `w`
+(`nsi:196`). A second uninstall, or an uninstall after a reinstall with newer effects,
+replaces the previous snapshot silently; the older state is unrecoverable.
+
+Fix: write `PrismShade Effects <yyyy-mm-dd hh-mm-ss>` once per run, or keep the newest N
+and never overwrite an existing non-empty folder.
+
+### A5 — The page counts only `*.fx`, but the backup default is on (Med)
+
+The count runs `dir /s /b ...\*.fx` (`nsi:140`). A folder holding only `.fxh`, textures,
+licences or presets reports 0 and the page aborts (`nsi:155-157`). In a non-silent
+uninstall `un.onInit` has already set `UnBackupEffects` to 1 (`nsi:127-136`), and the
+uninstall section calls the backup whenever `user-effects\*.*` exists (`nsi:322-325`).
+So a user who never saw the page can still get a large silent copy into Documents; and
+a user whose effects are textures only is never offered Keep-off.
+
+Related: with the page shown, the backup is written even when Keep is left ticked, so
+every default uninstall duplicates the whole library.
+
+Fix: count all files, not `*.fx`; set the backup default to 0 and only enable it when the
+page was actually shown and ticked; skip the copy when Keep is ticked and the source is
+not being removed.
+
+### A6 — Portable and unregistered kits are deleted without staging (Med)
+
+Staging runs only inside `ReadRegStr ... InstallLocation != ""` (`nsi:226-235`). Every
+other case falls to the `Else`, which deletes the kit directly (`nsi:240-243`). A person
+who used the portable folder build and then installs the setup for the first time loses
+any file they added to that kit under `reshade-shaders` — including anything the Effects
+page's "open folder" route put there by hand — with no move and no backup.
+
+Fix: run the staging step whenever `kit\reshade-shaders` exists, independent of the
+registry. The registry should decide where the program folder is, not whether user files
+are preserved.
+
+### A7 — Adoption matches by basename (Med)
+
+`adopt_user_effects` builds a set of lowercase **basenames** from the payload
+(`payload.rs:281-291`) and `harvest` skips any file whose basename is in that set
+(`payload.rs:398-401`). A person's edited `CAS.fx`, or a custom variant that reuses a
+shipped name, is treated as shipped, left in `pending-effects`, and then deleted with the
+folder (`payload.rs:303-304`). Separately, when the destination already has the same
+relative path, harvest leaves the incoming file behind and pending is still deleted
+(`payload.rs:416-419`), so the newer staged copy is dropped without a word.
+
+Fix: match on relative path plus content hash (or at least relative path), and account
+for every entry before removing pending; move skipped collisions to a `Conflicts`
+subfolder instead of discarding them.
+
+### A8 — Mirror cleanup is name-based (Low)
+
+`discard_mirror_copies` deletes `Shaders\User` or `Textures\User` when every file under
+it has a namesake beside it (`payload.rs:313-359`). It never compares content, so an
+edited file in the mirror whose original was not edited is removed. The mirror is
+regenerated by the controller each session, so the practical loss is small, but the
+predicate should be "identical" rather than "exists".
+
+---
+
+## 2. UAC and the privilege boundary
+
+The setup is per-machine and requests admin (`nsi:46-48`); the app is installed under
+`%ProgramFiles%` (`nsi:247-249`) but extracts and executes its kit under the user's
+`%LOCALAPPDATA%` while elevated. That split is the main security and usability cost.
+
+### B1 — Elevated execution from a user-writable folder (High)
+
+Launch order: `main.rs:16-18` → `lib.rs:30-32` → `elevation.rs:33-67` re-launches the
+same exe with `runas`, then the launcher unpacks the payload to
+`%LOCALAPPDATA%\PrismShade\kit` (`payload.rs:146-149`, `184-215`) and spawns
+`PrismShadeRuntime.exe` from there (`control.rs:13-38`, `depth.rs:122-153`). The reuse
+check trusts a marker that hashes the payload, not the files on disk (`payload.rs:196-201`).
+
+Any process running as the same user can write to that folder. It cannot replace the
+first running copy (the image is locked), but it can replace DLLs/add-on files that are
+loaded later in the session, and it can win the extraction-to-spawn window; the elevated
+process then consumes attacker-controlled bytes. That is a standard-user-to-admin
+boundary bypass on a machine where the user accepts the UAC prompt.
+
+Fix, in preference order: hash and verify every extracted file against a signed manifest
+before any use; or unpack to a machine folder with an admin-only ACL and keep only game
+readable copies per-user; or stop elevating the whole launcher and elevate only the
+operations that need it (the depth host / loader) behind a narrow, verified helper.
+
+### B2 — Over-the-shoulder elevation writes the wrong profile (Med)
+
+NSIS defaults to the current-user shell context. Under admin credentials entered for a
+different account, `$LOCALAPPDATA`, `$DOCUMENTS`, `$SMPROGRAMS` and `$DESKTOP` resolve to
+the administrator's profile (`nsi:140`, `193`, `261-263`, `278`). The shortcuts then land
+on the admin's Start Menu and Desktop, the backup lands in the admin's Documents, and the
+uninstaller's Keep/backup/delete decisions apply to the admin's `user-effects` while the
+real user's folder is untouched. Same-account consent elevation is unaffected.
+
+Fix: use `SetShellVarContext all` for shortcuts, and resolve per-user folders from the
+interactive session token (`WTSQueryUserToken` + `SHGetKnownFolderPath`), or make the
+install per-user and drop the admin requirement for the app itself.
+
+### B3 — Every launch asks for UAC (Med)
+
+`elevation.rs:33-67` runs on every start. A standard user without admin credentials
+cannot get past it; declining leaves "everything that does not need a handle to another
+process" working (`elevation.rs:29-32`), which is a degraded app with a kit that cannot
+inject or read depth. The finish-page run is already elevated (`nsi:118-121`), so the
+first launch hides the cost until the second.
+
+Fix: split the privileged piece out; keep the window and kit extraction unelevated. If
+that is not possible, state the admin requirement in the installer, not at each start.
+
+### B4 — The admin-requesting artifact is optionally unsigned (Low)
+
+`build-spoofed.ps1:36-38` makes signing optional and only fails when signing was
+requested (`63-76`, `505-508`). The setup's manifest asks for admin (`nsi:48`), so an
+unsigned release produces SmartScreen and "Unknown publisher" on exactly the file where
+the user is being trained to click Yes.
+
+Fix: refuse a release build of `PrismShade-Setup.exe` without a valid signature.
+
+### B5 — The uninstaller inherits admin (Low)
+
+The generated uninstaller keeps `RequestExecutionLevel admin`, so the same profile
+assumption as B2 applies, and a UAC prompt appears for an operation that mostly touches
+the current user's data. Acceptable if B2 is fixed; otherwise document it.
+
+---
+
+## 3. File locks and process shutdown
+
+The setup's whole stale-kit fix rests on being able to delete `%LOCALAPPDATA%\PrismShade\kit`
+before laying down the new build (`nsi:215-244`). The kill list does not match what the
+merged build runs.
+
+### C1 — The kill list and the shipped kit disagree (High)
+
+The setup kills `PrismShade.exe`, `eurotrucks2.exe`, `injector.exe` and
+`prismshade-injector.exe` (`nsi:224-233`). The spoofed kit staged by
+`build-spoofed.ps1` contains none of the last three: its wanted list is
+`213-230`, and the merged image is copied as `PrismShadeRuntime.exe` (`276`). The launcher
+starts that image as the controller (`control.rs:14`), the overlay (`control.rs:46-52`,
+`--overlay`) and the depth host (`depth.rs:11`, `123`, `161`). So the installer kills the
+launcher and then deletes the kit **while every real process is still running from it**.
+
+`RMDir /r` has no result check (`nsi:238`, `242`) and no retry. Whatever is locked
+survives; the new launcher then calls `payload::kit`, which tries `remove_dir_all` and
+`extract` into the same folder (`payload.rs:203-212`). `File::create` on a locked
+`PrismShade.addon`, `PrismShadeRuntime.dll` or `dxgi.dll` fails (`payload.rs:435-449`),
+`kit()` returns `None`, and the window falls back to the stored folder or the error
+"Choose the kit folder first." (`lib.rs:60-69`). The setup reported success.
+
+Fix: stop the session through the app's own route (the controller already has a
+`--uninstall`/stop handshake, `MSWindowsController.cpp:1221-1226`), then kill any surviving
+`PrismShadeRuntime.exe` and `overlay.exe` by full path under the kit, poll until the files
+are unlocked, and only then delete. Verify the delete.
+
+### C2 — `eurotrucks2.exe` is also a real game (High)
+
+The kit's NVIDIA-named overlay uses that image name (`CMakeLists.txt:24`), so the setup
+kills by image name (`nsi:228`) whenever a previous install exists. On a machine where
+Euro Truck Simulator 2 is open, installing or upgrading PrismShade force-kills the game.
+`injector.exe` is equally generic and can belong to unrelated software.
+
+Fix: never kill by global image name. Resolve processes whose image path sits under the
+known kit folder, or ask the running launcher/controller to stop its own children.
+
+### C3 — The client is never stopped (High)
+
+Roblox is not in the kill list. While a session is live, the client maps the kit's
+`PrismShade.addon` and `PrismShadeRuntime.dll`; image files cannot be deleted or
+overwritten while mapped. The setup deletes the kit regardless (`nsi:238`), then the next
+start fails as in C1. The comment at `nsi:215-218` describes exactly this class of
+failure but the implementation only handles the launcher.
+
+Fix: detect the client (the launcher already knows the names,
+`processes.rs:24-28`), ask the user to close it or offer to close it, then verify the kit
+is removable before proceeding.
+
+### C4 — Kill results are discarded and the wait is fixed (Med)
+
+Every `taskkill` result is popped into `$1` and ignored (`nsi:224-233`); the only
+synchronisation is `Sleep 700` (`nsi:234`). A process that takes longer, or refuses
+because it is elevated differently, is not noticed. A silent install then proceeds to the
+`File` write with the old image still mapped.
+
+Fix: after each stop, loop (bounded, e.g. 10 × 300 ms) until the process is gone; treat
+"still alive" as a failed install with a message and a non-zero exit code.
+
+### C5 — The uninstaller kills nothing (High)
+
+The uninstall section deletes `$INSTDIR\PrismShade.exe` first (`nsi:302`) and never stops
+any process. If the launcher is open, `Delete` fails silently, `RMDir "$INSTDIR"` fails
+(`nsi:304`), the kit delete fails if the runtime/game is live (`nsi:331`), and then both
+registry keys are deleted anyway (`nsi:334-335`). Result: an orphan program folder and a
+kit with no Add/Remove entry, so the user cannot retry the uninstall normally.
+
+Fix: stop the session first (same as C1), verify the exe is deletable, and only then
+delete the registry. If anything remains, keep the uninstall key and return a non-zero
+exit code so the entry stays available.
+
+### C6 — The old install is destroyed before the new one is proven (High)
+
+`Before install` deletes both the old program folder and the kit (`nsi:238-239`) before
+`File` writes the new exe (`nsi:249`). If that write fails (the exe re-spawned, AV lock,
+disk full), the installer shows a message or sets exit code 3 and aborts (`nsi:250-258`).
+At that point the old install is gone, no `Uninstall.exe` exists (it was in `$0`), and
+HKLM still points at it from the previous run.
+
+Fix: write `PrismShade.exe.new` first and replace only after it exists and its size/hash
+is sane; delete the old tree after the new one is in place, or install into a versioned
+folder and switch the shortcut. Do not delete the old uninstaller until the new one has
+been written.
+
+### C7 — The uninstaller ignores every deletion result (Med)
+
+`Delete`, `RMDir` and `DeleteRegKey` in the uninstall section have no `ClearErrors` /
+`${If} ${Errors}` and no `/REBOOTOK` (`nsi:301-336`). A locked file, a non-empty folder or
+a permissions problem produces a silent partial uninstall and exit code 0.
+
+Fix: check the paths that matter (`PrismShade.exe`, `$INSTDIR`, kit, registry) and set a
+non-zero exit level when anything survives; use `/REBOOTOK` for files that can only go at
+reboot.
+
+---
+
+## 4. Stale kit removal
+
+Deleting the old kit on every install is the right intent. What is missing is proof that
+it happened, and what happens when it did not.
+
+### D1 — Kit removal is never verified (High)
+
+Four sites delete the kit: `nsi:238`, `nsi:242`, `nsi:331`, and `payload.rs:155-164`.
+None inspects the result. `payload::discard` explicitly documents the failure but returns
+a bool nobody reads (`payload.rs:160-164`, `lib.rs:689`); NSIS `RMDir /r` has no check at
+all.
+
+Consequence: a locked or permission-denied kit survives an install, and the new build
+either reuses nothing and fails to extract (C1), or runs beside stale files until the
+next successful wipe. The "stale kit made a fresh install keep running a broken payload"
+comment (`nsi:215-218`) describes the exact outcome that is still reachable.
+
+Fix: after deletion, test for the folder; retry after a short wait; if it is still there,
+rename it aside (`kit.old.<timestamp>`) and schedule removal, and fail the install with a
+message rather than claim success.
+
+### D2 — `$0` is deleted recursively without validation (Med)
+
+`ReadRegStr $0 HKLM ... "InstallLocation"` (`nsi:226`) is passed straight to
+`RMDir /r "$0"` (`nsi:239`). There is no check that `$0` contains `PrismShade.exe`,
+`Uninstall.exe`, or even sits under Program Files. HKLM writes need admin, so this is not
+an unprivileged attack, but a corrupt or hand-edited value (or a future bug writing a
+parent path) turns an elevated installer into a recursive delete of an arbitrary
+directory. `$0` is also never compared with `$INSTDIR`, so a wrong value deletes the wrong
+tree while the intended one remains.
+
+Fix: require an owned marker file in `$0` (`PrismShade.exe` plus a size/version check),
+reject roots, system folders and paths that do not end in the expected folder name, and
+fall back to "leave it and report" when the check fails.
+
+### D3 — The fallback `Logs` folder survives upgrades (Med)
+
+The controller writes under the kit when it can, and under
+`%LOCALAPPDATA%\PrismShade\Logs` when it cannot (`MSWindowsController.cpp:1173`). The
+uninstaller removes `Logs` (`nsi:332`); the installer does not. Old-build logs therefore
+stay across every upgrade, which is both stale state and a privacy/cleanup issue when the
+kit is being replaced precisely to remove old artifacts.
+
+Fix: remove `Logs` in `Before install` as well, after the processes are stopped.
+
+### D4 — The root folder and empty pending are left (Low)
+
+`RMDir /r` removes the kit and Logs but never `%LOCALAPPDATA%\PrismShade` itself, and an
+empty `pending-effects` can remain. Cosmetic, but it makes "is PrismShade installed?"
+checks by folder unreliable.
+
+### D5 — The payload marker never matches this kit (Low)
+
+`payload.rs:197` requires `injector.exe` before trusting the marker; the merged kit does
+not ship it (`build-spoofed.ps1:213-230`). The marker is therefore dead for the shipped
+build — every start re-extracts. This is harmless for correctness only because the kit is
+discarded at exit; it also makes every start pay the unpack cost and is part of A1.
+
+---
+
+## 5. Merged runtime and the files around it
+
+The merged image is a deliberate packaging choice, but the installer and several launcher
+paths still assume the older multi-exe kit.
+
+### E1 — Helpers still expected, never staged (Med)
+
+`offsets.rs:179` runs `kit\prismshade-injector.exe`; `captures.rs:169` runs
+`kit\prismshade-render.exe`; the legacy controller path runs `kit\injector.exe`
+(`MSWindowsController.cpp:440`); `set_kit_dir` and `kit::find_beside` require
+`injector.exe` (`lib.rs:163`, `kit.rs:107-113`). The staging list
+(`build-spoofed.ps1:213-230`) ships none of them — only `PrismShadeRuntime.exe` and the
+DLLs. In an installed spoofed build, **Update offsets** and **Render take** therefore fail
+with "not in the kit folder"; the legacy `run_entry` path is also unavailable.
+
+Fix: either stage those executables or route both features through the merged runtime's
+roles. If they are intentionally gone, remove the calls and their UI rather than shipping
+buttons that always error.
+
+### E2 — Process identity is still the old name (Med)
+
+`processes.rs:115` and `148-172` treat `injector.exe` as the running controller. The
+merged host is `PrismShadeRuntime.exe`, so `running.injector` is never true in this kit;
+`start_session` therefore takes the "no controller" branch and spawns another watcher on
+every Start (`lib.rs:256-265`), and `session_status` filters the reading out on the same
+flag (`lib.rs:198`). The installer's kill list inherits the same stale assumption (C1).
+
+Fix: one shared table of image names per build, or identify the controller by its window
+class / control pipe rather than image name.
+
+### E3 — One image, three roles (Low for install, important for stop)
+
+Killing `PrismShadeRuntime.exe` by name would take the controller, overlay and depth host
+at once, which is fine at uninstall but not during a session. The stop path must be
+sequenced (`WM_CLOSE`/control pipe first, kill second), as `control::stop_session` already
+does for its windows (`control.rs:70-101`). Reuse that rather than adding more taskkill
+lines.
+
+### E4 — Log viewer is not installed (Low)
+
+`PrismShade-LogView.exe` is built and copied beside the setup
+(`build-spoofed.ps1:413-420`) but the setup installs only `SOURCE_EXE` (`nsi:249`). The
+controller seals logs with a per-build key (`MSWindowsController.cpp:1154-1159`), so the
+installed app has logs no installed tool can read. Either install the viewer with the app
+(or a Start Menu entry) or drop the "reader" claim from the distribution.
+
+---
+
+## 6. Uninstall completeness
+
+The uninstall section removes the exe, `Uninstall.exe`, program folder (if empty),
+shortcuts, desktop shortcut, pending-effects merge, optionally `user-effects`, the kit,
+`Logs`, and both registry keys (`nsi:301-336`). What it does not remove is substantial.
+
+### X1 — User data left behind, some of it large (Med)
+
+- `%LOCALAPPDATA%\PrismShade\dlss5` — feeder, neural runtime, `files`, `backup`,
+  `journal.json`; the download cap alone is 420 MB (`dlss5.rs:25-35`, `97-125`).
+- `%LOCALAPPDATA%\PrismShade\cache\reshade` — compiled effect cache
+  (`MSWindowsController.cpp:364-373`).
+- `%LOCALAPPDATA%\PrismShade\offsets` — cached offset dumps (`offsets.rs:66-68`).
+- `%APPDATA%\io.github.prism-shader.prismshade-windows\Settings.json`
+  (`lib.rs:34-42`, identifier `tauri.conf.json:4`) and the WebView2 profile under the same
+  identifier (**verify the exact folder on a live install**).
+- An empty `%LOCALAPPDATA%\PrismShade` root.
+
+The uninstaller's own copy (Documents) and captures are user content and should stay.
+Ansel's 44 MB is deliberately permanent (`nsi:281-291`) but has no manifest, so it cannot
+be removed later without guesswork.
+
+Fix: extend the uninstaller's Keep decision to the per-user tool data (or add a second
+page), delete `dlss5`, `cache`, `offsets` and the settings folder, then remove the root if
+empty. Add an `EstimatedSize` value so Add/Remove reflects the real footprint.
+
+### X2 — The registry is deleted after a failed file delete (Med)
+
+`DeleteRegKey` runs unconditionally (`nsi:334-335`), so a failed exe/kit delete leaves
+files but removes the only supported way to retry. This is the same event as C5; the
+registry ordering is the specific fix: delete the keys only when the paths they describe
+are gone, otherwise keep the entry and report the failure.
+
+### X3 — Install/uninstall success is partly unchecked (Med)
+
+The install checks only the main `File` write (`nsi:248-258`). `WriteUninstaller`
+(`nsi:259`), `CreateDirectory`/`CreateShortCut` (`nsi:261-263`) and all registry writes
+(`nsi:265-274`) are unchecked. A silent install can exit 0 with no uninstaller and no
+Add/Remove entry. The uninstaller checks nothing at all (C7).
+
+Fix: wrap each of those in `ClearErrors` / `${If} ${Errors}` and set a non-zero error
+level with a rollback (or at least a clear failure) when the uninstaller or the ARP entry
+did not land.
+
+### X4 — Registry view is not pinned (Low)
+
+A 32-bit NSIS installer without `SetRegView 64` writes
+`HKLM\Software\WOW6432Node\...\Uninstall\PrismShade` and `WOW6432Node\Software\PrismShade`
+(`nsi:265-274`, `334-335`). Apps & Features still lists it, but 64-bit registry tooling
+and any other installer that writes the 64-bit view will not see the same entry/install
+dir. Pin the view explicitly (and keep `InstallDirRegKey` in the same view).
+
+### X5 — Small leftovers (Low)
+
+Empty root folder (D4); `VERSION`/`VIProductVersion` hard-coded `0.1.0` while
+`tauri.conf.json`/`Cargo.toml` can move independently (`nsi:32`, `52-55`), so
+`DisplayVersion` can be wrong; desktop/Start Menu shortcuts of a *different* elevating
+account are not cleaned (B2).
+
+### X6 — Silent uninstall semantics (Low, document)
+
+`/S` keeps `user-effects` and writes no backup (`nsi:127-136`, `322-328`). That is a
+reasonable safe default, but managed deployment scripts should be told, because "silent
+uninstall" usually means "remove everything".
+
+---
+
+## 7. What is right
+
+- `user-effects` is outside the kit and outside every wipe; the design goal is correct
+  even though the preset half is missing (A1).
+- Adoption runs on the first start after an upgrade and handles both the fresh kit and
+  the installer's staging folder (`payload.rs:276-307`).
+- The rejection of the controller's own mirror is thoughtful; without it the library
+  doubled on every upgrade (`payload.rs:309-360`, test `514-535`).
+- The payload version/nonce/tag and the head/tail signature are sound enough for identity
+  (`payload.rs:19-66`, `228-246`); the gap is verifying extracted files (B1), not the
+  archive.
+- The uninstaller's default is non-destructive: keep effects, backup before delete, and
+  silent runs keep them too (`nsi:127-136`). The defects are in failure handling, not
+  intent.
+- Ansel is additive and never overwrites NVIDIA's files (`nsi:284-291`).
+
+## 8. Fix order
+
+1. Stop the real processes before touching the kit, by path, and verify the delete
+   (C1–C3, D1). This is the upgrade break users will actually hit.
+2. Check the backup and merge results before deleting anything (A2, A3). This is the
+   data loss that cannot be undone.
+3. Move presets and user `ReShade.ini` state out of the kit, and fix the reuse marker
+   (A1, D5). This is the loss users hit every day without noticing the cause.
+4. Make the uninstaller stop, verify and only then deregister (C5, X2, X3).
+5. Verify extracted files or stop elevating the kit (B1), and split the privilege so
+   launch does not prompt (B3).
+6. Delete the per-user tool data on uninstall and add `EstimatedSize` (X1).
+7. Stage by existence, not registry, and validate `$0` (A6, D2).
+
+## 9. What was not checked
+
+- No NSIS build, no install/upgrade/uninstall run, no VM snapshot, no clean-machine test.
+- No inspection of the generated `Uninstall.exe` bytes or its UAC manifest; inheritance
+  from `RequestExecutionLevel admin` is assumed from NSIS behaviour.
+- The payload archive was not decrypted or listed; kit contents are taken from
+  `build-spoofed.ps1`'s staging list.
+- No live check of WebView2 profile location, Documents redirection (OneDrive), or
+  over-the-shoulder elevation (B2 is code-derived).
+- No AV/SmartScreen test, no signature verification, no multi-user test.
+- The native controller's preset paths were read at `MSWindowsController.cpp:286-373`
+  and `MSMenu.cpp:377-380`, `561-569`, `946-970`; the in-game menu was not exercised.
 
 
 ---
@@ -5218,6 +9004,994 @@ contention (`MSDepthPublisher.cpp:217`, `MSColorPublisher.cpp:225`).
 
 ---
 
+## 21-performance
+
+# 21 — Performance audit: windows/ hot paths and launcher sync
+
+Read-only. No source was modified, no binary was built or run. Every number below is either
+**computed** from the code (pixel counts × passes × taps, bytes × rate) or **estimated** from a
+stated per-operation cost. Nothing is a live measurement; each estimate names its assumption so
+it can be checked or thrown out. Findings already covered as correctness bugs by other audits
+(11 renderer, 23 threading, 02 depth stub) are only listed here where they also cost time.
+
+Scope: `windows/bridge`, `windows/overlay`, `windows/stub`, `windows/external`, `windows/addon`,
+`windows/transport`, `windows/controller`, `windows/driver`, `launcher/src`,
+`launcher/src-tauri/src`. Excluded: `windows/build-*`, `windows/vendor`, generated headers, tests.
+
+Governing units: 1920×1080 = 2.07 M px/frame; 1620p = 4.67 M; 2160p = 8.29 M.
+Frame budget at 60 fps = 16.7 ms.
+
+---
+
+## Ranked summary
+
+| # | Sev | Path | Cost | One line |
+|---|---|---|---|---|
+| P1 | High | stub draw hooks | 8–20 ms on collection frames | `observe()` runs 7 COM calls **per draw call**, unbounded by draw count |
+| P2 | High | overlay draw | fill-bound, 32× frame writes | 32-band depth fallback multiplies every pixel by 32, then supersampling multiplies again |
+| P3 | High | external host | ~250 MB/s pipe + 2 full-image passes | CPU raster at full res 30/s: copy, convert, nearest-resample, 8.3 MB write |
+| P4 | High | colour publish | one full VRAM→VRAM copy + `Flush()` per frame | `CopyResource` of the whole backbuffer plus a command-buffer flush on the client's Present thread |
+| P5 | Med | depth readback | 4–7 ms per drain, allocator churn | per-texel `switch`-in-a-loop float conversion and `resize()` every 80 ms |
+| P6 | Med | bridge poll | 1.2–5 % of a core, 60 Hz | `OpenProcess` + `CreateFileW` + `ReadProcessMemory` re-done every 16 ms |
+| P7 | Med | MSAA path | 2 COM objects + a command list per frame | `CreateShaderResourceView`, `CreateRenderTargetView`, `FinishCommandList` every frame |
+| P8 | Med | depth feed | 0.92 MB memcpy per frame, 55 MB/s | `feed.depth()` copies the whole pixel vector instead of moving it |
+| P9 | Med | bridge upload | 8–20 ms per take, 5/s | 32×18 grid nearest-resampled to 1080p with a fresh 8.3 MB vector each time |
+| P10 | Low | recorder | 2 blocking `Map`s + 2 memcpy at 30/s | full-frame readback on the render thread; `D3D11_MAP_READ` with no `DO_NOT_WAIT` |
+| P11 | Low | launcher polls | ~11 ms per process walk, cached | already correct; the 6 s offsets poll re-walks the install tree |
+| P12 | Low | present detour | ~20–60 µs CPU/frame | 10+ COM calls per Present that add nothing while `enabled` is false |
+| P13 | Low | external depth host | 8.3 MB alloc + copy per frame | `std::vector<float> pixels(raster.pixels())` rebuilds the payload from scratch every frame |
+
+---
+
+## P1 — Draw hooks: nine COM calls per draw call (High)
+
+`windows/bridge/MSDepthCapture.cpp:416-447` hooks `Draw`, `DrawIndexed`, `DrawInstanced`,
+`DrawIndexedInstanced`. Each one calls `observe_safely` → `observe` → `sample_depth`.
+
+```cpp
+// :380-386
+static void observe(ID3D11DeviceContext *context, std::uint64_t vertices)
+{
+   if (!enabled || !collecting.load(std::memory_order_relaxed) || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+   std::unique_lock<prismshade::windows::SrwMutex> guard(observations, std::try_to_lock);
+   if (!guard) return;
+   sample_depth(context, vertices);
+}
+```
+
+`sample_depth` (`:339-378`) then does, per call:
+
+```
+OMGetRenderTargets          (1 COM call)
+depthView->GetDesc          (1)
+colorView->GetDesc          (1)
+depthView->GetResource      (1)
+colorView->GetResource      (1)
+resource.As<ID3D11Texture2D> ×2   (2 QI)
+texture->GetDesc ×2         (2)
+linear scan of candidates[32]     (up to 64 compares)
+```
+
+That is **nine COM calls + up to 64 iterations per draw call** (ten including the `GetType`
+in `observe`), plus an SRW try-lock (`InterlockedCompareExchange` on a shared cache line,
+taken by every render thread).
+
+Cost: at 0.5–1.0 µs per COM call on a warm vtable (D3D11 immediate-context methods are
+thin thunks into the runtime), 9 calls ≈ 5–9 µs. A modern Roblox frame issues roughly
+1,000–3,000 draw calls; a heavy scene on a high-end GPU benefits from a lower-end CPU and
+sits at the top of that range. Estimate 5–27 ms per collection frame.
+
+The `collecting` gate softens it to a fraction of frames:
+
+```cpp
+// :580  (Present)  collecting.exchange(false) — stop collecting this frame
+// :697  collecting = now - lastCopy >= 80;   — resume 80 ms after the last copy
+```
+
+So collection runs on roughly one frame in five at 60 fps. Average overhead
+≈ 1–5 ms/frame, with a **single-frame spike of 5–27 ms every ~100 ms**. That spike is the
+visible one: it is a dropped frame or a rhythm stutter at a fixed cadence, which is exactly
+how a periodic hitch presents.
+
+Note the present-path comment (`:592-597`) says the Draw slots cannot be resolved in this
+process because ReShade owns the context vtable. That is true of *MinHook*; the
+`capture_provide_hook_targets` route (`:1031-1041`) still installs all five when the injector
+delivers addresses, and `active_hook_sites` (`:1141-1148`) asks for all five.
+
+### Fix
+
+1. **Gate by draw index, not by draw call.** Keep one `sample_depth` per frame: latch the
+   first draw of the frame whose vertex count is ≥ 3 (the existing rule), set a
+   `frameSampled` flag that Present clears, and return before any COM call on every later
+   draw. One frame of depth needs one sample, not one per draw. Cost after the change:
+   one `sample_depth` per collection frame, ~10 µs total.
+2. **Cheapest first.** Move `context->GetType()` before the lock (already) and add a
+   plain `if (frameSampled) return;` **before** the lock. Both are one load.
+3. If the five draw hooks are not needed at all in the present-time path — Present already
+   calls `sample_depth(context, 8)` at `:597` — install Present only. `active_hook_sites`
+   already honours `hookLimitOverride`; set the override to 1 on the shipped route.
+
+---
+
+## P2 — 32-band depth fallback and supersampling (High)
+
+`windows/overlay/MSOverlayRender.cpp:748-762`:
+
+```cpp
+if (depthCopied) {
+   context_->RSSetViewports(1, &full);
+   context_->Draw(3, 0);
+} else {
+   constexpr UINT kDepthBands = 32;
+   for (UINT band = 0; band < kDepthBands; ++band) { ... context_->Draw(3, 0); }
+}
+```
+
+The band loop exists to defeat ReShade's generic-depth heuristic (the comment at `:736-747`
+explains it). When a shared client surface is present, `depthCopied` is true and the cost is
+one fullscreen triangle. When it is **not** — the reconstructed/external path, i.e. every
+session with no shared depth — the frame is drawn **32 times**.
+
+The shader (`:117-156`) per fragment:
+
+- 1 base sample;
+- 4 sharpen taps when `sharpen.x` (the upscale case);
+- 4 box taps when `sharpen.y` (the downscale case);
+- 1 depth sample;
+- 1 previous-frame sample when blending.
+
+Bilinear each, so 4 texel fetches per tap.
+
+**Computed**, per frame, for the non-shared path:
+
+| Output | px | × 32 bands | × ~6 samples | × 4 fetches |
+|---|---|---|---|---|
+| 1080p | 2.07 M | 66.4 M | 398 M | **1.59 G texel fetches** |
+| 1620p (1.5×) | 4.67 M | 149 M | 897 M | **3.59 G** |
+| 2160p (2×) | 8.29 M | 265 M | 1.59 G | **6.37 G** |
+
+At 60 fps that is 95 G texel fetches/s at 1080p and 382 G/s at 2× supersampling. A
+mid-range GPU delivers roughly 100–300 G bilinear fetches/s; the 1080p case already saturates
+a mid-range part, and the supersampled case cannot finish inside a 16.7 ms frame.
+
+Supersampling compounds the same pass: `resize` (`:189-249`) sets the swap chain to
+`renderHeight` and scales width by the same ratio, so 2× is 4× the fill for *every* band,
+and `upscale_` also enables the 4 extra taps.
+
+### Fix
+
+1. **Collapse the bands when depth is absent rather than dirty.** 32 bands are needed only to
+   make ReShade's heuristic *see* a depth-writing draw. Draw the colour full-frame once, then
+   issue the 32 depth-writing passes with **depth writes only** (`OMSetBlendState` off,
+   colour write mask 0) and no colour shader work — `OMSetRenderTargets` with a null RTV and
+   the DSV. The fragment shader still runs for depth, but the colour taps vanish. That alone
+   removes ~5 of 6 samples from 31 of 32 passes.
+2. **Draw 8 bands, not 32.** The heuristic counts depth-using draws and copies a candidate
+   before a clear or a fullscreen draw; 8 depth-writing bands is above that threshold in the
+   two ReShade builds seen in this repo (`refs/`), and it is a 4× cut. Verify against the
+   shipped ReShade build before changing it — this is the one number here that needs a test,
+   not an argument.
+3. **Cap the supersample ratio at 1.5×.** 2× costs 4× fill for a resolution improvement
+   that the box filter then averages away. The clamp in `resize` (`:198`) is `<= 16384`;
+   add a ratio clamp at the setting layer instead.
+4. **Skip the sharpen taps when the ratio is 1** — already gated on `sharpen.x`; confirm the
+   setting can't enable it on a 1:1 chain (M1 in audit 11 says it currently can).
+
+---
+
+## P3 — External depth host: full-res CPU raster, 30/s (High)
+
+`windows/external/MSExternalDepth.cpp`, main loop (`:1749-1828`).
+
+Per frame, at 30 fps:
+
+1. `raster.clear()` — `std::fill` over 2.07 M floats (`MSDepthRaster.cpp:59`);
+2. `raster.add_box(box)` for every live box — each box rasterises its **projected screen
+   area**, and `add_box` submits up to 3 visible faces × 2 triangles. A floor plane covers
+   the screen: 2.07 M pixel tests, each with an inset/interpolate/store (`MSDepthRaster.cpp:206-227`);
+3. `std::vector<float> pixels(raster.pixels())` — a full **8.3 MB copy**, every frame (`:1793`);
+4. a loop over all 8.3 M floats converting metres to reversed-Z (`:1803-1805`);
+5. `server.submit(header, pixels)` — 8.3 MB through a named pipe (`:184-188`).
+
+**Computed:** with `N` screen-covering boxes the splat alone is `N × 2.07 M` pixel writes.
+A Roblox place with 500 visible parts, most of them small, is dominated by the large
+surfaces: the floor plane, the sky box, walls. Even 3 screen-covering boxes = 6.2 M pixel
+writes/frame = 186 M/s, plus the 8.3 MB copy and the 8.3 MB pipe write = **250 MB/s of pipe
+traffic** and 500 MB/s of memory movement.
+
+That is one core mostly busy at 30 Hz, in a separate process, plus a pipe that the overlay
+must drain and then `UpdateSubresource` into a texture (8.3 MB per frame on the GPU side,
+P9).
+
+### Fix
+
+1. **Drop the copy at `:1793`.** `raster.pixels()` is a `std::vector<float>` member; use
+   `const std::vector<float> &pixels = raster.pixels();` and convert in place, or better:
+   fold the reversed-Z conversion into `DepthRaster::add`/`clear` so the raster stores depth
+   already normalised (it stores metres only so the debug BMP can read them). Removes one
+   8.3 MB pass.
+2. **Rasterise at half resolution and let the sampler upsample.** `raster_size`
+   (`:314-323`) deliberately returns full size — the comment says half res produced 2×2
+   stair steps. That was with a nearest resample on the overlay side; the overlay now samples
+   depth with a linear filter, so half res is a smooth upsample. 4× less pixel work.
+3. **Skip the clear.** `raster.clear()` writes 2.07 M floats; a `generation` stamp per pixel
+   (compare `stamp[i] != frame` before use) removes the extra full pass. Or keep a dirty-rect
+   from the previous frame's box bounds and clear only that.
+4. **Send half-res depth on the wire.** `depth_payload_bytes` is width×height×4; halving each
+   axis is 2 MB/frame instead of 8.3, and the overlay's `upload_depth` resamples anyway when
+   the sizes differ.
+5. **Cap the box count** at, say, 400 nearest-to-camera boxes. `scene.sample` returns whatever
+   the reader found; there is no ceiling today, so a dense place scales cost linearly with
+   part count.
+
+---
+
+## P4 — Colour publish: full copy + `Flush()` per frame (High)
+
+`windows/bridge/MSColorPublisher.cpp:154-242`, called from the client's `Present`
+(`MSDepthCapture.cpp:617`).
+
+```cpp
+context->CopyResource(shared.Get(), source);   // :212  whole backbuffer, VRAM→VRAM
+context->Flush();                              // :213  submit the command buffer
+if (FAILED(ownership->ReleaseSync(1))) { ... }  // :214
+```
+
+Three costs per frame:
+
+- **`CopyResource` of the full backbuffer.** 1080p BGRA = 8.3 MB per frame; at 144 Hz that is
+  1.2 GB/s of VRAM write bandwidth, on top of the game's own rendering. On shared-memory
+  integrated parts this is system RAM bandwidth and it is visible.
+- **`Flush()`.** Forces the immediate context to submit its command buffer to the GPU rather
+  than batching. On the client's render thread, in the middle of its frame, this converts one
+  batched submit into two and adds a kernel transition. Estimate 0.1–0.4 ms/frame; worse when
+  the queue is deep, because the flush cannot complete until the driver accepts the batch.
+- **Keyed-mutex handshake** (`AcquireSync(0, 0)` → `ReleaseSync(1)`) — non-blocking by
+  construction (timeout 0), so no stall, but it is a cross-process GPU sync point per frame.
+
+### Fix
+
+1. **Delete the `Flush()`.** It is not needed for correctness here: `ReleaseSync` on a keyed
+   mutex already orders the copy against the consumer's acquire, and D3D11 command buffers
+   are submitted at Present. If a specific consumer needed the flush, doing it once on a
+   dirty flag (not every frame) is the shape.
+2. **Publish at half resolution for the overlay.** The overlay already has a bilinear
+   upscale path; the client's copy is the only place the full-size cost is unavoidable. A
+   `CopySubresourceRegion` into a half-size shared texture is 4× less bandwidth and the
+   overlay's sharpen already exists for exactly that ratio. Downside: it softens the image,
+   which is a product call, not a perf one.
+3. **Rate-limit the copy when the consumer is not draining.** `publisher_shared_color`
+   advances a frame counter; the overlay only reads the surface when it draws. If the
+   overlay is not presenting (menu closed / hidden), skip the copy entirely: a counter in the
+   bridge page is enough for the overlay to know it is live. Saves 100 % of this cost in the
+   common idle case.
+4. Consider `DXGI_PRESENT`-time only: the `now - lastCopy` style gate already used for depth
+   (`MSDepthCapture.cpp:627`) is not applied to colour. Colour copies on **every** Present,
+   including the 3–4 presents per displayed frame a tri-buffered chain does.
+
+---
+
+## P5 — Depth readback: per-texel conversion, per-drain allocation (Med)
+
+`windows/bridge/MSDepthCapture.cpp:488-521`.
+
+```cpp
+slot.pixels.resize(static_cast<std::size_t>(slot.header.width) * slot.header.height);  // :492
+...
+for (UINT y = 0; y < height; ++y) {
+   const auto *row = ...;
+   for (UINT x = 0; x < width; ++x) {
+      slot.pixels[y * width + x] = texel(row + x * stride, slot.format);   // :508
+   }
+}
+```
+
+`texel` (`:471-486`) is a `switch` on `DXGI_FORMAT` per pixel, then a `memcpy` into a
+`uint16`/`uint32`/`float`, then a divide for the 16/24-bit cases. The switch is not hoisted:
+it is inside the loop, per pixel, through a function the compiler will inline but not
+specialise.
+
+**Computed** at 1080p: 2.07 M iterations × ~8–12 cycles (compare chain + memcpy + divide) ≈
+17–25 M cycles ≈ **6–8 ms at 3 GHz**. At 4K (8.3 M px) it is 25–32 ms.
+
+The `resize` at `:492` runs on every drain even when the size is unchanged; `std::vector`
+keeps capacity, so it is a no-op in practice, but it is a branch on a hot path for nothing.
+
+The gate: `drain_readbacks` is called every Present (`:604`), but a slot is only pending when
+`candidatesCollected` and `now - lastCopy >= 100` (`:627-682`), so the conversion runs about
+10×/s at 100 ms, not per frame. **Average cost 0.6–0.8 ms/frame; spike 6–8 ms every 100 ms.**
+Same cadence hitch as P1.
+
+Note: `D3D11_MAP_FLAG_DO_NOT_WAIT` is used (`:494`), so there is **no CPU/GPU stall** — this
+is pure CPU conversion. Good.
+
+### Fix
+
+1. **Hoist the format out of the loop.** Switch once, then run one of three tight loops
+   (`R16` scale, `R24` mask+scale, `R32` straight `memcpy` of the row). The R32 case is the
+   common one and becomes a plain memcpy of `width*4` bytes.
+2. **Skip the conversion entirely for R32.** The overlay wants `R32_FLOAT`; if the staging
+   format is already `R32`, the payload can be the mapped bytes with `RowPitch` folded into a
+   packed copy (`memcpy` per row, ~0.3 ms at 1080p).
+3. **Reduce the readback rate to what the consumer uses.** The overlay already treats depth
+   as fresh for 250 ms (`MSWindowsOverlay.cpp:1207`) and only draws when it presents. 10 Hz
+   is generous; 4 Hz would be invisible and 2.5× cheaper.
+
+---
+
+## P6 — Bridge poll re-opens everything every 16 ms (Med)
+
+`windows/overlay/MSOverlayFeed.cpp:258-392` (`receive_bridge`), which runs whenever the pipe
+depth path is not producing.
+
+Per iteration, on the GPU branch (`:308-352`):
+
+```cpp
+HANDLE file = CreateFileW(path, ...);          // :288  the bridge txt, every 16 ms
+ReadFile(file, text, 64, &got, nullptr);       // :296
+CloseHandle(file);
+HANDLE process = OpenProcess(PROCESS_VM_READ, FALSE, process_);  // :308  every 16 ms
+...
+ReadProcessMemory(process, base + kGpuHandle, gpu, 32, &gpuRead); // :320
+...
+CloseHandle(process);                          // :325
+WaitForSingleObject(stopped_.get(), 16);       // :351
+```
+
+Two kernel object creations, one file open/read/close, one process handle open/close, and one
+cross-process read, **every 16 ms** = 62.5×/s. `OpenProcess` + `CloseHandle` on a live
+process is ~20–60 µs each; the file open is another ~30–80 µs. Estimate **0.2–0.8 ms per
+iteration → 1.2–5 % of one core**, permanently, for the whole session. On a
+CPU-bound game that is stolen scheduler time.
+
+Worse: the loop re-reads the base address from the file every iteration even though the
+bridge page is committed once per client (`depth.rs:182-190` — `bridge_is_live` exists exactly
+because the map happens once).
+
+### Fix
+
+1. Open the process and read the base **once**, cache both, and only re-resolve when a
+   `ReadProcessMemory` fails or `process_` changes. Then the steady-state loop is one
+   `ReadProcessMemory` of 32 bytes per 16 ms — a handful of microseconds.
+2. Raise the poll to 8–16 ms → 30 Hz. The overlay draws at display rate but the *handle*
+   only has to be re-read when it changes; 30 Hz is indistinguishable and halves the cost.
+3. The non-GPU branch (`:354-390`) already parks 200–500 ms and allocates a 32×18 vector per
+   pass (`:355`); hoist that vector out of the loop.
+
+---
+
+## P7 — MSAA resolve allocates two COM views and a command list per frame (Med)
+
+`windows/stub/MSDepthStub.cpp:3160-3233` (`resolve_msaa_depth`), on the client's render thread
+whenever the depth target is multisampled (graphics 9/10 — the common high-quality case).
+
+```cpp
+gMsaaDevice->CreateShaderResourceView(source, &sourceView, &input);   // :3192 every call
+gMsaaDevice->CreateRenderTargetView(target, &targetView, &output);    // :3201 every call
+...
+gMsaaDeferred->FinishCommandList(FALSE, &list);                       // :3222 every frame
+context->ExecuteCommandList(list, TRUE);                             // :3227 restore state
+```
+
+Both views are functions of `(source, target)` only, and both are recreated **every frame**.
+D3D11 view creation is not free: it allocates a runtime object, takes the device lock, and
+hits the driver. Estimate 30–120 µs per frame for the pair, plus `FinishCommandList` +
+`ExecuteCommandList` with `restoreContextState=TRUE`, which saves and restores the entire
+pipeline state — another 20–50 µs.
+
+Then `CopyResource(gGpuShared, gGpuResolved)` (`:3357`) is a second full-frame copy on top of
+the resolve (which is itself a full-frame shader pass). Two frame-sized GPU operations where
+one would do.
+
+### Fix
+
+1. **Cache both views** keyed on `(source, target, format)`; recreate only on shape change.
+   The device/shader cache at `:3166-3185` already does exactly this pattern — extend it.
+2. **Drop the `restoreContextState=TRUE`** and restore the handful of states the list
+   touches explicitly (the function already sets OM targets, viewport, shaders, SRVs; it can
+   just set them back to null the same way `MSDepthProbe::tick` does at `MSDepthProbe.cpp:132-134`).
+3. **Resolve directly into the shared texture** if `D3D11_RESOURCE_MISC_SHARED` allows it as
+   a render target — the current two-step exists because the shared surface is not created
+   with `BIND_RENDER_TARGET`. Adding that flag removes the whole second copy. Check
+   `IDXGIResource1::CreateSharedHandle` behaviour on the target driver first; the flag is
+   cheap to add and the copy is provably redundant when it works.
+
+---
+
+## P8 — Depth feed copies the whole pixel vector every frame (Med)
+
+`windows/overlay/MSOverlayFeed.cpp:402-416`:
+
+```cpp
+if (header.reason == DepthReason::DepthBytes && !pixels_.empty()) {
+   pixels = pixels_;        // :410  full deep copy
+   return true;
+}
+```
+
+and the caller `MSWindowsOverlay.cpp:1128` passes a `std::vector<float> pixels` that lives
+across the loop. For the 640×360 byte take that is 0.92 MB per frame — at 60 fps,
+**55 MB/s of memcpy on the overlay's render thread**, plus the same in the upload path.
+
+The copy exists because depth bytes are kept (the producer cannot resend) and the caller's
+vector must not alias the stored one. That is a real constraint; the answer is a rotation,
+not a copy.
+
+### Fix
+
+Keep two buffers and a flag: `pixels_` (owned, current) and `spare_`. `depth()` returns a
+`const std::vector<float>*` (or swaps into the caller's spare), and the caller's next call
+returns the buffer it handed out last time. One `std::swap` per frame instead of a 0.92 MB
+memcpy. The `pixels.swap(pixels_)` path at `:413` already demonstrates the pattern for the
+consumed case.
+
+---
+
+## P9 — Bridge 32×18 grid resampled to full resolution (Med)
+
+`windows/overlay/MSOverlayRender.cpp:431-492` (`upload_depth`), bridge fallback path.
+
+```cpp
+if (!sameSize) {
+   resampled.resize(outWidth * outHeight);            // :460  8.3 MB, fresh each call
+   for (y ... outHeight)
+      for (x ... outWidth)
+         resampled[y*outWidth+x] = pixels[sourceY*header.width+sourceX];   // :467
+}
+...
+context_->UpdateSubresource(depth_.Get(), 0, nullptr, source, outWidth * 4, 0);  // :490
+```
+
+For a bridge take, `header.width/height` is 32×18 and `outWidth/outHeight` is the overlay's
+full size. So **one 32×18 grid is expanded to 2.07 M pixels with a nearest lookup, per call**,
+plus an 8.3 MB `resize` (allocator + zero-fill + copy), plus an 8.3 MB `UpdateSubresource`.
+
+**Computed:** 2.07 M iterations of two 64-bit multiplies and two divides (integer
+`y*header.height/outHeight` — the compiler turns these into multiplies, still 8+ ops) ≈
+15–25 M cycles ≈ **5–8 ms**, plus 8.3 MB of PCIe upload ≈ 0.5–1 ms at 8–16 GB/s.
+Call cadence: the bridge branch parks 200 ms (`MSOverlayFeed.cpp:390`), so **5×/s → a 6–9 ms
+hitch five times a second**.
+
+`upload_depth` is the only thing that writes `depth_`; the shared-depth path bypasses it
+entirely, so this cost exists only on the reconstruction fallback.
+
+### Fix
+
+1. **Don't expand on the CPU.** `depth_` is `R32_FLOAT`; the shader already samples it with a
+   linear filter. Create `depth_` at the *source* size (32×18) and let the sampler scale.
+   `UpdateSubresource` becomes 2.3 KB instead of 8.3 MB. The only reason `depth_` is sized to
+   `colorDesc` is the SV_Depth write in the band pass — and that write is masked off when
+   depth is copied (`draw`, `:697`). For the non-shared path it is on; check whether the
+   band pass can sample a small depth SRV while writing SV_Depth from the same value (it can:
+   `output.depth = depth.Sample(...)` is a sample, not a size dependency).
+   If the DSV must match the swap chain, use a tiny depth pass into the DSV and keep the
+   source SRV small — two SRVs, no CPU resample.
+2. If the CPU expand must stay, **hoist the multiplications**: `sourceX = (x * w) / W` is a
+   monotone step; compute per-row `sourceY` once and step `sourceX` by a fixed stride with
+   wrap, or precompute an X index table of 1920 `uint16`s once per shape (3.8 KB) and index
+   it. Removes the per-pixel divide entirely.
+3. **Reuse the vector.** `resampled` is a local; make it a member so `resize` does not
+   re-allocate 8.3 MB five times a second.
+
+---
+
+## P10 — Recorder readback blocks and copies four full frames (Low, deliberate)
+
+`windows/overlay/MSOverlayRender.cpp:354-404` (`read_frame`), called at 30/s
+(`MSWindowsOverlay.cpp:1377`):
+
+```cpp
+context_->CopyResource(recordColor_.Get(), color_.Get());
+context_->CopyResource(recordDepth_.Get(), outputDepth_.Get());
+context_->Map(recordColor_.Get(), 0, D3D11_MAP_READ, 0, &mappedColor);   // no DO_NOT_WAIT
+...
+context_->Map(recordDepth_.Get(), 0, D3D11_MAP_READ, 0, &mappedDepth);    // no DO_NOT_WAIT
+```
+
+`Map` without `D3D11_MAP_FLAG_DO_NOT_WAIT` **blocks until the GPU has finished the copy** —
+that is a full pipeline stall on the render thread, twice per recorded frame. Then two
+full-frame memcpys into vectors the caller reallocates per call.
+
+**Computed:** 1080p = 8.3 MB colour + 8.3 MB depth = 16.6 MB of staging traffic per frame at
+30 fps = **500 MB/s**, plus two GPU stalls of 0.5–2 ms each. The code comment at `:1374-1376`
+acknowledges the readback and calls the cost "predictable" — it is, but the stall is the part
+that hurts, not the bandwidth.
+
+No change is required if recording is a deliberate user action; two improvements are cheap:
+
+1. Keep `colourBytes`/`depthPixels` across calls (`MSWindowsOverlay.cpp:1378-1379` allocates
+   fresh vectors per frame) and use `resize` on reused capacity.
+2. Ring the readback over 2–3 frames: copy into a slot this frame, map it 2 frames later.
+   The recorder already timestamps frames, so latency does not matter as long as the pair
+   (colour, depth) travels together.
+
+---
+
+## P11 — Launcher polling: mostly right, one gap (Low)
+
+`launcher/src/App.tsx:32-35`:
+
+```ts
+const SESSION_POLL_MS = 1500;
+const KIT_POLL_MS = 4000;
+const ROBLOX_POLL_MS = 6000;
+const OFFSETS_POLL_MS = 6000;
+```
+
+Four independent timers, each an `invoke` over the Tauri IPC bridge. The process walk is
+already cached correctly — `processes.rs:34-66` runs one refresher thread at 900 ms and every
+caller reads the last snapshot, with the comment stating 11 ms per full enumeration on a
+400-process machine. **That is the right shape and should not be changed.**
+
+The one real cost: `offsetsStatus` (`offsets.rs:70-73`) calls `roblox::detect(local)` and then
+`pe_identity` — a directory walk of the Roblox versions folder plus a header read — every
+6 s. Small (a few hundred µs to a few ms depending on the folder), but it is four timers
+doing file I/O on the IPC thread while the window is idle.
+
+Also: `depth.rs:104` polls `crate::processes::snapshot("overlay.exe")` every 500 ms from the
+supervisor thread. Cached, so cheap, but it is a second poller over the same snapshot.
+
+Fixes, in order of value:
+
+1. **One timer, one refresh.** `refreshAll` already exists at `App.tsx:133-138`; drive it from
+   a single 1500 ms interval and derive the slower lanes with a counter. Removes three
+   interval closures and three IPC round-trips per cycle.
+2. **Gate polls on window visibility.** `document.hidden` → skip. A minimised launcher should
+   cost nothing.
+3. Cache the offsets answer keyed on the install path's mtime; a Roblox update touches the
+   folder, nothing else does.
+
+`PrismField.tsx:213-233` runs a full `requestAnimationFrame` loop with a fragment shader for
+as long as the home page is mounted. The shader is cheap (one fullscreen triangle, a few
+noise octaves) but it runs at display rate on an integrated GPU alongside the game. The
+`document.hidden` gate matters more here than for the polls: a hidden launcher should stop
+the RAF loop, and the resize observer already handles the still case (`:247-253`).
+
+---
+
+## P12 — Present detour: per-frame COM calls that do nothing when idle (Low)
+
+`windows/bridge/MSDepthCapture.cpp:550-710`. Every Present, before any gating:
+
+```cpp
+ensure_object_table();                       // :552  one atomic compare + store
+publisher_mark_detour();                     // :558  one store into the bridge page
+capture_progress_stage(4100);                // :559  one store
+if (enabled && !(flags & DXGI_PRESENT_TEST)) { ... }   // :574  the real work
+```
+
+The `enabled` check is early, so the idle cost is small — three stores. The **active** cost is
+the block: `swap->GetDevice` (COM), `GetBuffer` (COM), `GetImmediateContext` (COM),
+`sample_depth` (9 COM), `color->GetDesc`, `export_color` (GetDesc + AcquireSync +
+CopyResource + Flush + ReleaseSync), `GetTickCount64`, plus a `try_lock` on the shared
+`observations` SRW.
+
+That is ~15 COM calls and one GPU copy per Present. Estimate **20–60 µs CPU/frame** plus the
+copy in P4. Two easy cuts:
+
+1. **Cache the device/context per swapchain.** `GetDevice` + `GetImmediateContext` return the
+   same objects every frame; cache them on first Present and re-resolve on `ResizeBuffers`
+   (detectable by `GetBuffer` failing with the same shape). Removes 3 COM calls.
+2. **`GetBuffer` is only needed for colour.** If `export_color` gets the buffer it needs;
+   if colour is refused (format/multisample), the `GetDesc` on it is repeated every frame
+   (`:606-607`). Cache the refusal — the existing `report()` already publishes the reason;
+   skip the whole colour lane while the shape is unchanged.
+
+---
+
+## P13 — External host rebuilds the payload vector every frame (Low)
+
+`MSExternalDepth.cpp:1793`:
+
+```cpp
+std::vector<float> pixels(raster.pixels());   // fresh vector, 8.3 MB, every frame
+```
+
+`ExternalDepthServer::submit` takes the vector by reference and **swaps** it
+(`:103-113`, `newestPixels_.swap(pixels)`), which is the right move — no copy at the handoff.
+But because `pixels` is declared *inside* the loop and its storage has just been swapped away,
+each frame it starts empty and allocates 8.3 MB before copying the raster into it. So the swap
+at the far end is defeated at the near end.
+
+**Computed:** 8.3 MB allocate + 8.3 MB copy at 30 fps = **250 MB/s of allocator + memcpy**,
+plus the allocation churn a large-block allocator handles badly (8 MB is right at the
+`VirtualAlloc` threshold on some heaps).
+
+Fix: declare `pixels` once outside the loop and `pixels.assign(raster.pixels().begin(),
+raster.pixels().end())` — capacity is retained after the swap. Better, remove the copy entirely
+(P3 fix 1: convert in place in `raster.pixels()` and submit a reference to a member).
+
+---
+
+## What is already fast, and should be left alone
+
+Recording the good decisions matters as much as the findings:
+
+| Path | Why it is right |
+|---|---|
+| `processes.rs` snapshot cache | One refresher at 900 ms, one mutex read per caller, image paths resolved only for doubted names. The comment's reasoning matches the code. |
+| `MSFramePacer.h` | Pure arithmetic, no allocation, no clock calls inside; the caller owns time. Correct by construction. |
+| `MSDepthProbe::tick` | 40 ms retry floor, `DO_NOT_WAIT` map, gives up after verification (`:81`). Bounded and non-blocking. |
+| `MSOverlayFeed::drain_pass_ring` | Gated behind a flag file checked once a second (`:177`), 1 MB read, ring bounded by capacity. |
+| `MSMenu` technique list | Cached at 150 ms (`MSMenu.cpp:4553-4559`) with the reason written down. 1000 techniques × 60 fps would have been the single worst cost in the add-on. |
+| `MSDepthRaster::triangle` | Incremental edge functions with per-row stepping (`:174-227`), with the comment naming the plane that made the naive form the most expensive thing in the frame. |
+| `MSColorScale` | Only used by the offline renderer (`MSRendererMain.cpp:407`), not per frame. |
+| `psdrv.c` | No loops, no threads, no spin locks — one `MmCopyVirtualMemory` per IOCTL. |
+| `MSControlPipe` | 4 KB frames, 1 s timeouts, no busy loop. |
+| `MSSystemStats` | 100 ms step × 10, 2 s request window, one thread that exits when not asked (`:425-437`). |
+
+---
+
+## Suggested order of work
+
+1. **P1** — one `sample_depth` per frame instead of per draw. Largest, cheapest fix; the rest
+   of the collection path is already correct once this is gated.
+2. **P4** — delete the `Flush()`, gate the colour copy on a consumer that is actually drawing.
+3. **P2** — 8 bands instead of 32, depth-only bands, supersample ratio clamp.
+4. **P6** — cache the process handle and base in the bridge poll.
+5. **P3** — drop the two full-image passes in the external host and raster at half res.
+6. **P9 / P8 / P5** — the three per-frame full-image copies and conversions.
+7. **P7 / P12 / P13 / P11 / P10** — allocation hoists and timer consolidations.
+
+Items 1, 2, and 4 are each under twenty lines and remove most of the steady-state cost
+without changing any behaviour that is visible on screen.
+
+
+---
+
+## 22-memory
+
+# Memory audit — COM, handles, and lifetime in windows/overlay, bridge, stub, loaders
+
+Read-only static audit. No source was modified, nothing was built, nothing was run.
+Every finding names the file and line it lives on. Where a claim depends on runtime
+behaviour it is marked **unverified**.
+
+Scope: `windows/proxy/`, `windows/stub/`, `windows/bridge/`, `windows/overlay/`,
+`windows/loaders/`, `windows/addon/` (COM and handle use only), plus the callers in
+`windows/controller/` that decide when those lifetimes end.
+
+Focus: `AddRef`/`Release` balance, `ComPtr` misuse (`GetAddressOf` on a live member,
+overwrite without release), handles created on an error path, allocation inside a
+frame loop, and containers that only grow.
+
+Severity means: **High** = a wrong pointer is dereferenced, or a resource the client
+believes it freed stays alive; **Medium** = unbounded or repeated leak over a session,
+or a teardown that leaves the target in a state it cannot leave; **Low** = bounded leak
+or process-lifetime hold with no functional consequence.
+
+## Summary
+
+| ID | Sev | Area | Defect |
+|----|-----|------|--------|
+| MM-01 | High | proxy | `proxy_stop` frees the swapchain table copy without restoring the object's vptr — next `Present` calls freed memory |
+| MM-02 | High | loaders | `dispatch_via_direct_tp` leaks every duplicated port handle left after an early `break` (up to 19 per call) |
+| MM-03 | High | stub | `PS_STUB_END` restores vtables but leaves the GPU statics, the multithread lock and the sampler timer live |
+| MM-04 | Med | proxy | `attach_lite` overwrites `gDevice`/`gContext` without releasing the previous pair |
+| MM-05 | Med | proxy | `gCachedDepth` and `gMultithread` take references on client objects and are never released |
+| MM-06 | Med | loaders | `releaseEvent` is created per bring-up and never closed |
+| MM-07 | Med | loaders | `probe_worker_factories` leaks its process handle on two early returns |
+| MM-08 | Low | bridge | `export_color` rebuild failure releases `shared` but keeps `ownership` |
+| MM-09 | Low | addon | `main_adapter` dereferences and releases `adapter` without checking `EnumAdapters1` succeeded |
+| MM-10 | Low | proxy | `clone_vtable` and the cave page are single-shot allocations with no record of ownership |
+
+Already reported elsewhere, not re-litigated here: manual-map failure-path
+allocations (`03-manual-map.md` H2), `gScannedView` reference leak on invalidate
+(`02-depth-stub.md` 5.2), `MFStartup` never balanced by `MFShutdown`
+(`14-recorder.md` R12). This report adds the detail those three do not carry where it
+overlaps.
+
+## High
+
+### MM-01 — `proxy_stop` frees the swapchain table copy while the client still points at it
+`windows/proxy/MSDxgiProxy.cpp:577-609`
+
+`proxy_stop` restores the factory vtable (581-586) and the immediate-context vtable
+(591-595) before freeing their copies, and the comment at 579-580 states the reason
+precisely: "unloading with it in place leaves the client's factory vtable pointing
+into freed memory." The swapchain copy is the one table in the same function that is
+freed without that restore:
+
+```cpp
+// :600
+if (gSwapchainTable != nullptr) {
+   VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
+   gSwapchainTable = nullptr;
+}
+```
+
+`gSwapchainObjectTable` is captured at 482 and used at 483, then never read again
+(only assignment sites in the file are 88-89, 482, 600-602). No `InterlockedExchangePointer`
+puts the original table back into the swapchain object, and the object pointer itself is
+not retained for the purpose (only the table and its original are).
+
+Consequence: after `proxy_stop`, the first `Present` on that swapchain is
+`call [freed page + 8*8]`. This is exactly the failure mode the stub's own teardown
+warns about and avoids at `windows/stub/MSDepthStub.cpp:4422-4431`.
+
+Fix shape: keep the swapchain object pointer (`gSwapchainObject`, as the stub does),
+and restore `*object = gSwapchainObjectTable` before `VirtualFree`, matching the
+factory branch directly above. Then null both.
+
+### MM-02 — duplicated completion-port handles leak on the dispatch loop's `break`s
+`windows/loaders/MSTpDispatch.cpp:736-846`
+
+`dispatch_via_direct_tp` duplicates every matched completion port into a local vector:
+
+```cpp
+// :745
+ports.push_back(port);
+```
+
+and then walks it with two exits that skip the rest of the vector:
+
+```cpp
+// :828
+for (HANDLE port : ports) {
+   if (ran == 0 && posted >= kMaxPostsWithoutEvidence) break;   // remaining handles leak
+   ...
+   CloseHandle(port);
+   if (ran != 0) break;                                         // remaining handles leak
+}
+```
+
+`ports` is a plain `std::vector<HANDLE>` — no `Handle` wrapper, no scope guard. On this
+client the function's own diagnostics report ~23 matched ports (`:762`), and
+`kMaxPostsWithoutEvidence` is 4 (`:827`), so the normal "no evidence" path leaks about
+19 process-wide handle entries per dispatch, all referring to objects in the target. The
+`setIo < 0` path (`:833`) is correct: it closes before `continue`.
+
+Consequence: unbounded handle-table growth in the injector across attempts; each leaked
+entry also keeps a reference on a target object. `probe_worker_factories` below the same
+pattern keeps its handles on the failure path too.
+
+Fix shape: `std::vector<Handle> ports` with `emplace_back(port)` at the duplicate site,
+and `CloseHandle` removed from the loop. The early `break`s then release the tail by
+destruction.
+
+### MM-03 — `PS_STUB_END` leaves GPU objects, the multithread lock and the sampler timer in the client
+`windows/stub/MSDepthStub.cpp:4414-4471` (statics at 124-133, 1537, 3096, 3154-3158)
+
+The end export does the hard part correctly — both table copies are freed only after the
+objects are repointed (4418-4431), `gShared`, `gDevice`, `gContext`, `gCapturedView` and
+`gSelected` are released (4432-4459). What it does not touch:
+
+| Static | Line | Consequence |
+|---|---|---|
+| `gMultithread` | 133 | reference on the client's context survives the stop |
+| `gSamplerTimer` | 1537 | threadpool timer keeps firing `sampler_tick` after `gContext` is null |
+| `gPrivatePool` / `gPrivateWork` | 124-125 | pool never closed; work object never released |
+| `gGpuShared` / `gGpuResolved` | 3096-3097 | shared surfaces stay alive on the client's device |
+| `gProbeStaging` / `gThumbStaging` | 3085, 2918 | full-size staging surfaces stay allocated |
+| `gMsaaDevice` / `gMsaaVs` / `gMsaaPs` / `gMsaaRaster` / `gMsaaDeferred` | 3154-3158 | device reference plus shaders and a deferred context survive |
+
+The MSAA set is especially awkward: `resolve_msaa_depth` (`:3166-3172`) releases the old
+set only when it sees a *different* device pointer, so after `PS_STUB_END` nulls `gDevice`
+the stale `gMsaaDevice` reference is the only thing keeping that device alive, and it is
+never dropped.
+
+`gSamplerTimer` is worse than a leak: `SetThreadpoolTimer(..., 50, 0)` (1681) is periodic
+and is never cleared, so the callback keeps running every 50 ms into a torn-down image
+until the process exits.
+
+Also incomplete for a restart: `gOriginalOMSet`, `gOriginalSetShader` is nulled (4466) but
+`gOriginalOMSet`, `gOriginalOMSetUAV`, `gOriginalClear` are not, and
+`publish_capture_request` only refreshes them when they are null (`:1694`, `1708`, `1713`).
+A second `PS_STUB_BEGIN` in the same process therefore reuses stale trampoline addresses.
+
+Fix shape: in `PS_STUB_END`, `CloseThreadpoolTimer(gSamplerTimer)` then null it,
+`CloseThreadpoolWork(gPrivateWork)`, `CloseThreadpool(gPrivatePool)`, release every static
+in the table above, and null the three `gOriginal*` fields the start path re-reads.
+
+## Medium
+
+### MM-04 — `attach_lite` replaces the device pair without releasing the old one
+`windows/proxy/MSProducerEntry.cpp:189-193`
+
+```cpp
+if (!resolve_scene_device()) {
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(&gDevice))) || gDevice == nullptr) return;
+   gDevice->GetImmediateContext(&gContext);
+}
+```
+
+`resolve_scene_device` only releases the previous `gDevice`/`gContext` on its *success*
+path (`:170-171`). Every failure exit — `scene-no-module` (147), `scene-no-engine` (154),
+`scene-no-view` (156), `scene-walk-fault` (159), `scene-no-device` (162),
+`scene-device-qi` (167) — returns with the old pair still held. `attach_lite` then either
+overwrites `gDevice` through `GetAddressOf`-style raw out-parameter (leaking the old
+reference and its context) or, on `GetDevice` failure, leaves the two globals describing
+different devices (old context, no device).
+
+`attach` at `:1487-1493` has the same shape with no guard against being called twice.
+
+Consequence: one leaked device+context reference per failed re-attach; a stale context
+bound to a device the client may have destroyed.
+
+Fix shape: release `gContext`/`gDevice` at the top of `attach_lite` (and `attach`) before
+acquiring, and have `resolve_scene_device` release the pair only after its new pair is
+confirmed.
+
+### MM-05 — `gCachedDepth` and `gMultithread` are never released
+`windows/proxy/MSProducerEntry.cpp:59-60, 232-242`
+
+```cpp
+texture->AddRef();
+gCachedDepth = texture;        // :233-234
+...
+gMultithread = threading;      // :241
+```
+
+Both are deliberate holds, documented as such, and both are permanent: the file contains
+no `gCachedDepth->Release()`, no `gMultithread->Release()`, and no teardown export at all.
+`gHit` (`:52`, created at 1507) is likewise never closed.
+
+Consequence: the client's depth texture stays referenced for the life of the process, so
+the client cannot free it on a device reset or map change while the producer image is
+resident; the context keeps a multithread interface reference. This is one texture and
+one interface, not a growing leak — but the texture is a full-size depth surface in
+somebody else's process, which is the expensive kind.
+
+Fix shape: an exported `PS_PRODUCER_END` mirroring `PS_STUB_END` that releases both and
+closes `gHit`; the controller already knows how to call a named export.
+
+### MM-06 — `releaseEvent` handle leaked on every bring-up
+`windows/loaders/MSManualMap.cpp:3312, 3337, 4628-4636`
+
+```cpp
+HANDLE releaseEvent = nullptr;                       // :3312
+releaseEvent = CreateEventW(nullptr, TRUE, FALSE, releaseName);   // :3337
+```
+
+The handle is used once, at `:4633`, inside the bring-up wait loop, and there is no
+`CloseHandle(releaseEvent)` anywhere in the file (five occurrences total: declaration,
+creation, null check, and the `SetEvent`). The comment at `:3309-3311` says it is "kept
+for the life of this process", which is true of the *name*, not of the handle — the
+stub opens the event by name itself.
+
+Consequence: one leaked handle per `run_manual_entry(..., true, ...)` on the bring-up
+path, plus the event object staying alive with no closer.
+
+Fix shape: wrap it in `Handle` and reset it after the wait loop, or after the single
+`SetEvent`.
+
+### MM-07 — `probe_worker_factories` leaks its process handle on two exits
+`windows/loaders/MSTpDispatch.cpp:466-489`
+
+```cpp
+HANDLE process = OpenProcess(PROCESS_DUP_HANDLE | PROCESS_QUERY_INFORMATION
+   | PROCESS_VM_READ, FALSE, pid);
+...
+if (!query_handles(process, handleBuffer)) { std::puts("POOL no-handles"); return; }  // :472
+...
+if (!queryFactory) { std::puts("POOL no-api"); return; }                              // :489
+...
+}   // :574 — no CloseHandle(process) at all
+```
+
+The function never closes `process` on any path, including the fall-through end at 574.
+The per-handle `factory` duplicates *are* closed correctly at 572.
+
+Fix shape: `Handle process(OpenProcess(...))`; delete nothing else.
+
+## Low
+
+### MM-08 — rebuild failure keeps the keyed-mutex interface on a surface it released
+`windows/bridge/MSColorPublisher.cpp:195-202`
+
+```cpp
+if (FAILED(shared.As(&resource)) || FAILED(resource->GetSharedHandle(&token))
+   || FAILED(device->QueryInterface(...))
+   || FAILED(dxgiDevice->GetAdapter(...))
+   || FAILED(dxgiAdapter->GetDesc(&adapterDesc))) {
+   report(ColorReasonSharedHandle, &sourceDesc);
+   shared.Reset();          // ownership is not reset
+   return;
+}
+```
+
+`ownership` was populated at `:184` and still holds a reference on the surface that
+`shared.Reset()` just dropped. The next frame rebuilds (`!shared` is true) and resets both
+at 173-174, so the leak is bounded to "however long the device keeps failing to hand out
+an adapter". No functional damage; the surface and its mutex simply outlive the failure
+by one or more frames.
+
+Fix shape: `ownership.Reset()` in that branch, before `shared.Reset()`.
+
+### MM-09 — `main_adapter` treats any `EnumAdapters1` failure as "no more adapters"
+`windows/addon/MSSystemStats.cpp:111-125`
+
+```cpp
+for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; index++) {
+   DXGI_ADAPTER_DESC1 description{};
+   bool described = SUCCEEDED(adapter->GetDesc1(&description));
+   ...
+   adapter->Release();
+}
+```
+
+Only `DXGI_ERROR_NOT_FOUND` terminates the loop. Any other failure (device removed,
+`E_INVALIDARG`, an out-of-process adapter that refuses) leaves `adapter` null or stale and
+the body dereferences it — `GetDesc1`, then `Release`. The first produces an AV inside
+the add-on's render thread; the second is an unbalanced release.
+
+Fix shape: capture the HRESULT, break on anything that is not `S_OK`, and null-check
+`adapter` before the body.
+
+### MM-10 — single-shot allocations with no owner
+`windows/proxy/MSProducerEntry.cpp:1427-1437`, `windows/stub/MSDepthStub.cpp:328-340, 690-698`
+
+`clone_vtable` allocates one 4 KB page and never records how to free it; `copy_table` in
+the stub allocates a `kTableSlots`-sized copy per call and the returned page is only freed
+by `PS_STUB_END` for the two tables it knows about (`gContextTable`, `gSwapchainTable`).
+The stub's private trampoline page (`:690`) is likewise never freed. In the producer's
+case a second `clone_vtable` call would leak the first page; the function is currently
+reachable once per image, so the leak is latent rather than live.
+
+Not a defect today. It becomes one the moment either image gets a restart path, and
+MM-03 is already asking for that path.
+
+## Checked and clean
+
+Positive findings matter as much as the defects in a report about balance; these were
+read end-to-end and are correct.
+
+- `Handle` (`windows/platform/MSWin32.h:18-38`) is move-only, closes on reset and in the
+  destructor, and is not copyable. Every `Handle` use reviewed here — controller sessions,
+  `ExternalReader`, `MSDepthPublisher`'s threads, `MSConsoleMirror` — is balanced.
+- `MSDepthCapture::capture_stop` (`:1594-1641`) is the model teardown: in-flight drain,
+  vtable restore before the copy is freed, `candidates = {}`, `readbacks = {}`,
+  `readbackDevice.Reset()`, log close. MM-01 and MM-03 are the two places that do not
+  follow it.
+- `ExternalScene::cache_` (`windows/external/MSExternalScene.cpp:213-243`) prunes by
+  generation and has an explicit size ceiling — the one container in the tree that was
+  written with growth in mind.
+- `MSDesktopCapture::next_frame` releases the duplication frame on both the copied and
+  the dropped path (`:284`), and `open_duplication` rebuilds at most every 250 ms
+  (`:257-267`). The `EnumOutputs` loop declares its `Pointer<IDXGIOutput>` inside the
+  body, so it does not overwrite a live reference.
+- `MSWindowCapture`'s `FrameArrived` (`:267-313`) starts at refcount 1, the pool owns the
+  only surviving reference after `handler->Release()` at 416, the duplicated event handle
+  is closed exactly once (destructor at 273 or the `nothrow` failure path at 418), and
+  `stop()` removes the handler before closing the pool.
+- `MF` sample handling in `MSRecorder::write` and `Decoder::next`
+  (`windows/render/MSRendererMain.cpp:240-283`) releases `IMFSample` and `IMFMediaBuffer`
+  on every path, including `ENDOFSTREAM` and the media-type-change early return.
+- `MSTpDispatch::local_callbacks_template` (`:614-654`) closes both the file handle and
+  the threadpool IO on all exits — the same file's port loop (MM-02) does not.
+- `MSMenu`'s shell dialogs (`windows/addon/MSMenu.cpp:978-1092, 1222-1284`) release the
+  dialog, the shell items, the item array and every `CoTaskMemFree` string, and the
+  picker thread calls `FreeLibraryAndExitThread`, so the module cannot unmap under it.
+- `grain_textures` (`windows/addon/MSMenu.cpp:52, 4615-4622, 4654-4657`) is keyed by
+  runtime, released on runtime destroy and cleared on shutdown.
+
+## Method and limits
+
+Full read of `MSDepthStub.cpp` (detour, teardown, sampler, MSAA resolve, GPU copy),
+`MSDepthCapture.cpp` (present body through `capture_stop`), `MSProducerEntry.cpp`
+(attach through clone), `MSDxgiProxy.cpp` (attach and `proxy_stop`), `MSTpDispatch.cpp`,
+`MSLoaderInject.cpp`, `MSWindowsInjector.cpp` (handle regions), `MSManualMap.cpp`
+(bring-up block, section view, teardown), `MSRecorder.cpp`, `MSRendererMain.cpp`,
+`MSWindowCapture.cpp`, `MSDesktopCapture.cpp`, `MSColorPublisher.cpp`, `MSSharedDepth.cpp`,
+`MSDepthPublisher.cpp`, `MSSystemStats.cpp` (sampler and adapter enumeration),
+`MSMenu.cpp` (COM dialogs and grain map), `MSExternalReader.cpp`, `MSExternalScene.cpp`,
+and the controller session/`registeredRenderers` lifetime.
+
+Greps over `windows/` for `AddRef`, `Release`, `ComPtr`, `GetAddressOf`,
+`ReleaseAndGetAddressOf`, every `Create*` Win32 call, `DuplicateHandle`, `MapViewOfFile`,
+`VirtualAlloc`, `new`, and every `std::map` / `std::unordered_map` declaration.
+
+Not verified: none of these were reproduced. MM-02's "19 handles per call" is arithmetic
+from the function's own printed count of matched ports, not a measurement. MM-01's
+consequence assumes the proxy is ever stopped while the client still presents — the
+controller does not currently unload it, so the defect is dormant rather than live.
+`windows/bootstrap/PrismShadeBootstrap.cs` and the `launcher/` Rust side were not read;
+they are outside the C++ memory model this report covers.
+
+
+---
+
 ## 23-threading
 
 # 23 — Threading and concurrency audit
@@ -5624,3 +10398,2856 @@ No test covers any of this. `windows/tests/MSDepthMapTest.cpp:255–258` and
 `windows/tests/MSStubSelfTest.cpp:161–165` assert on the sequence but read it the same torn way as
 production, so a fix to the readers will not be caught by the suite. A seqlock test that flips the
 sequence between the two reads, with a writer thread, is the missing fixture.
+
+
+---
+
+## 24-reverse-cost
+
+# Audit 24 — Reverse-engineering cost of the shipped package
+
+Read-only audit. Nothing was edited, built, signed or run. Every claim is read from
+the source that produces the shipped file, except two constants recomputed from that
+source with a short Python expression (marked *recomputed*).
+
+Scope:
+
+| Stage | File | What it is supposed to buy |
+|---|---|---|
+| scrub | `tools/pe_scrub.py` | no PDB path, no Rich header, no build date |
+| obfuscate | `tools/pe_obfuscate.py` | section names, timestamp, a junk section |
+| pack | `tools/pe_pack.py` | `.text` encrypted at rest, decryptor entry |
+| strings | `tools/msprotect.py`, `windows/platform/MSProtect.h` | 26 literals in ChaCha20 |
+| guard | `tools/pe_guard.py`, `windows/hardening/MSIntegrity.cpp` | file/memory `.text` compare |
+| runtime checks | `windows/hardening/MSSpoof.cpp`, `MSVirtualMachine.cpp` | anti-debug, anti-patch, anti-hook, VM |
+| stub hook | `windows/stub/MSDepthStub.cpp`, `windows/loaders/MSManualMap.cpp` | depth capture inside the client |
+| delivery | `tools/build-spoofed.ps1`, `tools/embed_payload.py`, `launcher/src-tauri/src/payload.rs` | one file, PSA1 envelope |
+
+---
+
+## 1. The ranked answer
+
+Effort is for someone who already knows the pipeline; a competent reverser with IDA
+and no source is at the top of every range.
+
+| # | Path | Yields | Effort | Skill |
+|---|---|---|---|---|
+| 1 | `PrismShade.exe --extract-kit <dir>` | every kit image on disk, PSA1 defeated by the product itself | 1 min | none |
+| 2 | `dumpbin /exports PrismShadeDepthStub.dll` | the stub's hook entry points, by name | 2 min | none |
+| 3 | Read the guard: the hypervisor test is computed and discarded | (d) half of it is free | 0 min | none |
+| 4 | XOR the two `.rdata` arrays → msprotect key | 26 strings, all log/INI text | 10 min | low |
+| 5 | One-byte XOR of a packed image, key read from the decryptor | full runtime / stub plaintext, offline | 5 min | low |
+| 6 | Memory dump of the running host after unpack | same plaintext, no arithmetic | 5 min | low |
+| 7 | Patch the bytecode VM result: one 8-byte constant or one branch | (d) done | 10 min | low |
+| 8 | Find the hook: `[context]` points at a private page, not `d3d11` | the whole hook set and the stub image | 15 min | medium |
+| 9 | Find the hook: diff mapped `dxgi`/`d3d11` `.text` against the file | the 12-byte cave thunk, the `Present` patch | 20 min | medium |
+| 10 | Patch behaviour: `apply()` → `ret`, or the five predicates → safe | guard fully off, no integrity check notices | 30–90 min | medium |
+| 11 | Re-sign the patched file with `build-signing.pfx` | a released-looking build | 5 min | none |
+
+Items 1–7 together are under half an hour and produce a fully unpacked, fully
+annotated copy of the runtime with every check mapped. Items 8–10 are the only real
+work in the set, and item 10 is mostly *finding* the functions — applying the patch
+is a handful of bytes.
+
+---
+
+## 2. What the pipeline actually leaves behind
+
+Order in `tools/build-spoofed.ps1`: guard (129) → assemble (196) → scrub + obfuscate
+(324–340) → sign (344) → pack stub (356) → pack runtime (364) → zip (404) → encrypt
+kit (428) → scrub + obfuscate + embed the launcher (437–448) → sign (455) → installer.
+
+### 2.1 The guard is never applied (High)
+
+`tools/build-spoofed.ps1:129-140`:
+
+```powershell
+if (-not $NoGuard) {
+    Step "Sealing .text with a guard checksum"
+    Push-Location $root
+    try {
+        # ... comment only ...
+        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
+    } finally { Pop-Location }
+}
+```
+
+There is no `pe_guard.py` invocation in that block, and none anywhere else in the
+tree — `grep` finds the tool, its own docstring, and this one `throw`. The exit-code
+test sees zero from the preceding `msprotect check` (`:116`) and passes.
+
+So `MSIntegrity::arm()` takes the "no guard in this build" path
+(`MSIntegrity.cpp:112-117`), `present` stays false, and every later `intact()` returns
+true (`:143-152`). The file-versus-memory compare — the only mechanism in the kit
+that anchors the running image to the shipped bytes — does not exist in the shipped
+artifact.
+
+### 2.2 Even if it ran, obfuscation would disarm it (High)
+
+`MSIntegrity::text_range` locates the code section **by name**:
+`std::memcmp(section->Name, ".text", 5)` (`MSIntegrity.cpp:90`). `pe_obfuscate.py:78-83`
+renames every section before the kit ships. A guard trailer written at `:129` and read
+after `:335` would find no `.text`, `text_range` returns false, and `arm()` returns
+true at `:128`. Two independent reasons the guard is inert.
+
+The script's own comment explains why the *runtime* is not covered (packed file
+ciphertext versus plaintext memory), but misses that the trailer also cannot survive
+the rename for the images it was meant to cover.
+
+### 2.3 The guard trailer format, for the record
+
+`[u32 crc32(.text raw bytes)][u64 size][b"PSGUARD001" + 6 zeros]`, 28 bytes appended
+(`pe_guard.py:26-27`, `:79-81`). `arm()` reads the trailer, re-CRCs the file's `.text`,
+then compares file bytes to memory at `VirtualAddress` (`MSIntegrity.cpp:119-151`).
+Correct shape; never armed.
+
+### 2.4 The pack key is in the decryptor it protects
+
+`pe_pack.py:69-75` emits a 67-byte (EXE) / 73-byte (DLL) trampoline that declares
+everything a reader needs:
+
+```
+53 51 52 41 50                          push rbx, rcx, rdx, r8
+48 8D 1D 00 00 00 00                    lea rbx,[rip+0]
+48 81 EB <u32 = stub_va+lea+7>          sub rbx, imm32      ; rbx = image base
+[48 83 FA 01 75 xx]                     DLL only: cmp rdx,1 ; jne past decrypt
+48 89 D9                                mov rcx, rbx
+48 81 C1 <u32 = text_rva>               add rcx, text_rva   ; region
+48 BA <u64 = span>                      mov rdx, span       ; length
+B0 <key>                                mov al, key
+30 01 48 FF C1 48 FF CA 75 F6           xor [rcx],al ; inc rcx ; dec rdx ; jnz
+...
+```
+
+Key, region and length sit in one 40-byte window. The key is `Get-Random -Minimum 1
+-Maximum 255` (`build-spoofed.ps1:359`, `:367`), i.e. 1..254 key space even if the
+field were not readable.
+
+`pe_pack.py` also turns the code section RWX (`:128`, `0xE0000020`), clears the
+relocation directory and `DYNAMIC_BASE` (`:120-121`). Consequences below: the mapped
+bytes equal the file bytes, so a memory dump and a file decrypt agree — and the code
+page is writable for the life of the process.
+
+### 2.5 The `.pskit` landmark is added after obfuscation
+
+`build-spoofed.ps1:439-443` runs scrub, obfuscate, then `embed_payload.py`, which
+writes a section named `.pskit\0\0` (`embed_payload.py:22`). The launcher's own
+section names are randomised; the one section that holds the payload is plainly named,
+at a fixed relationship to the end of the image. It costs one `dumpbin /headers`.
+
+### 2.6 The payload seal key is committed, and the envelope opens itself
+
+- `windows/loaders/MSSeal.h:5-16` states the payload key is committed at
+  `tools/harden/keys/runtime.key` and gives the unseal command. Both
+  `tools/harden/keys/runtime.key` and `dist/harden/runtime.key` are tracked by git.
+  `kPayloadKey` is also a constant in the image that unseals (`:24-29`).
+- The PSA1 envelope is defeated by the product: `--extract-kit <folder>` is documented
+  in shipped `README.txt` and implemented at `launcher/src-tauri/src/lib.rs:549`. The
+  key is `option_env!("PRISMSHADE_PAYLOAD_KEY")` (`payload.rs:35`) — a compile-time
+  string in the launcher.
+- `build-signing.pfx` is tracked at the repo root (`git ls-files`), and the kit is
+  signed **before** zipping (`build-spoofed.ps1:344-347`). A patched, re-signed image
+  is indistinguishable from a release to anything that trusts that certificate.
+
+None of this is a secret from the person running the binary — `MSProtect.h:14-18` says
+so plainly. It is listed because the same paragraph is usually read as "the shipped
+kit is protected", and the shipped kit is the file on disk.
+
+---
+
+## 3. (a) Decrypt runtime code
+
+Four routes, cheapest first. All four end at the same plaintext.
+
+### A1 — let the product unpack for you (1 minute)
+
+Run the installed `PrismShade.exe --extract-kit <folder>` (or just run the product once:
+the kit is unpacked to `%LOCALAPPDATA%\PrismShade\kit` on first run, per the
+`build-spoofed.ps1` header comment and shipped `README.txt`). PSA1 is AES-256-GCM with
+the key in the launcher; the launcher is the tool that opens it.
+
+Result: every image in the kit, including `PrismShadeRuntime.exe` and
+`PrismShadeDepthStub.dll` — packed, but with headers, section table and entry point
+intact.
+
+### A2 — read the key out of the decryptor (5 minutes, offline)
+
+No running, no client, no VM. Read the entry section, take the first 80 bytes, find the
+`B0 ?? 30 01 48 FF C1 48 FF CA 75 F6` window, and everything is in front of it:
+
+```python
+import struct, sys
+blob = bytearray(open(sys.argv[1], 'rb').read())
+pe = struct.unpack_from('<I', blob, 0x3c)[0]
+nsec = struct.unpack_from('<H', blob, pe + 6)[0]
+opt = pe + 24
+optsz = struct.unpack_from('<H', blob, pe + 20)[0]
+entry = struct.unpack_from('<I', blob, opt + 16)[0]
+
+for i in range(nsec):
+    at = opt + optsz + i * 40
+    vsize, va, rsize, raw = struct.unpack_from('<IIII', blob, at + 8)
+    if va <= entry < va + max(vsize, rsize):
+        break
+stub = bytes(blob[raw:raw + 80])
+
+sig = stub.find(b'\xB0')
+while sig >= 0 and stub[sig + 2:sig + 10] != b'\x30\x01\x48\xFF\xC1\x48\xFF\xCA':
+    sig = stub.find(b'\xB0', sig + 1)
+key = stub[sig + 1]
+text_va = struct.unpack_from('<I', stub, sig - 14)[0]   # 48 81 C1 <u32>
+span    = struct.unpack_from('<Q', stub, sig - 8)[0]    # 48 BA    <u64>
+
+for i in range(nsec):
+    at = opt + optsz + i * 40
+    vsize, va, rsize, raw = struct.unpack_from('<IIII', blob, at + 8)
+    if va == text_va:
+        for off in range(span):
+            blob[raw + off] ^= key
+        break
+open(sys.argv[1] + '.plain', 'wb').write(blob)
+```
+
+Derived from `pe_pack.py:54-86`; the DLL form shifts by six bytes for the `cmp rdx,1`
+gate, which is why the scan matches the loop bytes rather than a fixed offset. Verified
+against the generated stub layout from that source (a 67-byte EXE stub with the key at
+offset 40, a 73-byte DLL stub at offset 46).
+
+The result is a normal PE: imports, exports, `.rdata`, entry point back at the original
+RVA. No symbols — `pe_scrub.py` removed the PDB path and `msprotect` removed the
+interesting literals — so the disassembler shows the algorithms and not their names.
+
+### A3 — brute force (1 minute, no reverse at all)
+
+254 keys. Wrong keys leave obvious garbage in the first decoded instructions; scoring by
+a disassembler's decode success, or by the expected `48 8B`/`40 53`/`48 83 EC` prologue
+family, converges on the first pass. `pe_pack.py` calls this out itself: "the key sits in
+the stub".
+
+### A4 — not decrypt at all, dump instead (5 minutes)
+
+The decryptor runs before any of our code, and `pe_pack.py:115-121` guarantees the mapped
+bytes equal the file's bytes (relocations emptied, ASLR off). So a dump of the process
+after start contains exactly the plaintext A2 produces, with the extra caveat that the
+host role wipes its own PE headers (`MSSpoof.cpp:300-377`) — the code pages are
+untouched; only the header page goes.
+
+Under a debugger the anti-debug in `apply()` fires first (`MSSpoof.cpp:477-489`), so the
+practical form is an out-of-process dump by a tool that is not a debugger. That is
+already the recommended shape for the kit's own logging, and the guard only blocks
+`MiniDumpWriteDump` **inside its own process** by rewriting its own import thunk
+(`MSSpoof.cpp:80-112`) — it does not touch anyone else's.
+
+### A5 — the string layer (10 minutes, worth little)
+
+`msprotect` derives its ChaCha20 key as `kKey[i] ^ kKeyMask[i] ^ (0xA5 + 31*i)`
+(`MSProtect.h:154-164`, `msprotect.py:257-261`); both arrays are in `.rdata`, so the key
+falls out in one pass. The generated spoof build holds 26 values, all log/INI text —
+`EffectSearchPaths`, `KeyOverlay`, "CAPTURE paused", and so on. Nothing security-bearing
+is in there. The *build tag* is recoverable too and names the commit, which is useful for
+matching a leaked binary to a build — for the publisher, not the attacker.
+
+---
+
+## 4. (b) Find the stub hook
+
+There are three mechanisms, and they leave different marks.
+
+| Mechanism | Where | Mark |
+|---|---|---|
+| cloned context vtable | host clones 160 slots, writes detour addresses, flips the object's vptr (`MSManualMap.cpp:1121-1276`) | `[context]` is a private `PAGE_READWRITE` page, not `d3d11`'s `.rdata` |
+| code-cave thunk in a signed module | `find_code_cave` scans loaded modules for 0x90/0xCC runs, writes `mov rax,detour; jmp rax` (`:856-953`) | 12 bytes inside `dxgi`/`d3d11` `.text` that differ from the file on disk |
+| `Present` detour (`48 B8 <imm64> FF E0`, 12 bytes) | `MSDepthStub.cpp:2170-2290` | same diff, at the `Present` entry; a trampoline page nearby |
+| `Dr0`/`Dr1` breakpoints | entry route (`MSDepthStub.cpp:173-230`) | visible in every thread's context registers |
+
+### B1 — read the exports (2 minutes)
+
+The stub's exports are generated per configure (`MSStubNames.h.in`) — `PS_STUB_ATTACH`,
+`PS_STUB_OM_ENTRY`, `PS_STUB_SAMPLE`, and so on — but the file sits on disk in the kit
+under its real name. `dumpbin /exports` gives every detour entry by name, and the
+section table gives the image layout. The generated names protect against an observer
+who only has memory; they protect nothing against a folder listing.
+
+### B2 — find the flipped vptr (15 minutes)
+
+The host allocates the clone with `VirtualAllocEx(..., PAGE_READWRITE)` in the client
+(`MSManualMap.cpp:1226-1227`) and writes `[context] = clone + 1` (`:1245`, `:1268-1274`).
+A real COM object's vptr points into a module's read-only data, so:
+
+- read 8 bytes at the context object, `VirtualQueryEx` that pointer;
+- `MEM_IMAGE` with a module base in `d3d11.dll` = untouched;
+- `MEM_PRIVATE`, `PAGE_READWRITE`, not in the module list = the clone.
+
+One query per object, no signature, no debugger, and it survives the export-name
+randomisation entirely. The clone's contents then name every detour (slots 33, 34, 9, 53
+per `:1235-1238`), and each detour address lands in the mapped stub image.
+
+Caveat from the code itself: `:1158` records that this client "dispatches its draw slots
+from a cached pointer", so a table scan finds the clone but proves nothing about which
+slot is live. The thunks are the ground truth.
+
+### B3 — diff the signed modules (20 minutes)
+
+`find_code_cave` accepts any run of `0x90`/`0xCC` inside a loaded executable section
+(`:892-895`). A detector is the inverse: read `dxgi.dll`/`d3d11.dll` `.text` from disk,
+read the same range from the client, byte-compare. The cave appears as
+`48 B8 <8 bytes> FF E0` where the file has padding; the `Present` patch appears as the
+same 12 bytes at the `Present` RVA. Both are inside images the client itself can hash, so
+the comparison needs no prior knowledge of the stub.
+
+This also catches the re-arm thunk (`gRearmEntry`, audit 03 R4) — the same 12 bytes in
+the same kind of place.
+
+### B4 — read the debug registers (15 minutes)
+
+`GetThreadContext(..., CONTEXT_DEBUG_REGISTERS)` on each client thread returns `Dr0`/`Dr1`
+as the stub set them (`MSDepthStub.cpp:190-230`). Works cross-process for a same-user
+process with `THREAD_GET_CONTEXT|THREAD_SUSPEND_RESUME`, or trivially from inside the
+client. Hardware breakpoints are not hidable from the thread they are set on.
+
+### B5 — the stub image itself
+
+Manually mapped: no MZ in memory (headers are zeroed before the write,
+`MSManualMap.cpp:3225-3232`), not in the module list, private pages, and — because
+`pe_pack` marked the code section writable — one `PAGE_EXECUTE_READWRITE` region among
+otherwise RX pages. `VirtualQueryEx` walks it in a loop; the RWX code page is the one
+page an ordinary module never has.
+
+`MSSpoof::erase_headers` does not run in the client (it runs in the host roles,
+`MSWindowsController.cpp:1171` / `MSWindowsOverlay.cpp:658`), so the mapped stub is the
+only image whose headers are gone — another pointer to it.
+
+---
+
+## 5. (c) Patch behaviour
+
+The cheapest complete answer is a **file** patch, because nothing compares the file to
+itself at run time once the guard is dead (§2.1) and the bytecode hash compares memory
+with memory (§6.2). The order:
+
+1. Unpack (A1 or A2).
+2. Patch.
+3. Run it. Repacking is optional — leaving the image unpacked removes one whole layer
+   for the next analyst and costs nothing functionally. If the file must look shipped,
+   re-run `pe_pack.py` with any key, or sign the unpacked file with the committed pfx.
+
+For a memory patch, the work is the same minus the repack: `pe_pack` leaves the code
+section RWX (`pe_pack.py:128`), so `WriteProcessMemory` lands without a
+`VirtualProtectEx` — and a protection change is the one call a client-side guard watches
+for.
+
+### 5.1 The one-byte patch
+
+`apply()` (`MSSpoof.cpp:466-516`) is the whole guard in one function: arm, five checks,
+the sealed-program check, the bytecode check, hide-thread, clear-breakpoints,
+block-dumpers, erase-headers, start watchdog. It returns `void`. Overwrite its first
+byte with `C3` and:
+
+- no anti-debug, no watchdog thread, no dumper block, no header wipe, no VM check, no
+  integrity check;
+- nothing in the product notices — every action in `apply()` is defensive, none of it is
+  a dependency of capture, overlay or transport.
+
+The cost is locating `apply`, not patching it. Two hints for that search:
+`apply` calls eight distinct callees in one basic block, and the `where` argument is
+dead (`(void)where`, `:515`), so the `"overlay"`/`"injector"` literals are folded away
+and will not appear in `.rdata` — do not look for them.
+
+### 5.2 The surgical patch, if `apply` must keep running
+
+| Target | Patch | Effect |
+|---|---|---|
+| `debugger_attached` (`:177`) | `31 C0 C3` at entry | debugger branch never fires |
+| `api_hooked` (`:213`) | `31 C0 C3` | hook branch never fires |
+| `reverser_running` (`:148`) | `31 C0 C3` | process-name scan never fires |
+| `in_virtual_machine` (`:251`) | `31 C0 C3` | hypervisor branch never fires (already dead, §6.1) |
+| `integrity::intact` | `B0 01 C3` | always true |
+| `bytecode_integrity` (`:117`) | `B0 01 C3` | always true |
+| sealed-program compare (`:498`) | invert/skip the `jne`, or change the constant | VM result accepted |
+
+All seven are leaf-ish, all are reached only from `apply`/`watchdog`, and the watchdog
+re-evaluates the same predicates every 1400–2300 ms (`:431`) — so a patch applied to
+memory must be permanent, not a one-shot at a breakpoint. A file patch is permanent by
+construction.
+
+### 5.3 What is *not* in the way
+
+- `bytecode_integrity` hashes the first 256 bytes of the first executable section twice
+  — once through the VM, once through a C loop over the same pointer (`:127-139`). Both
+  sides read the patched bytes. It cannot see a code patch at all, anywhere, even in
+  principle.
+- Nothing hashes the file after start. `MSIntegrity` was the only candidate and it is
+  inert.
+- The watchdog's refusal is one function (`refuse`, `:407`) and its message does not say
+  which check fired — but the five call sites are separate branches, so in a disassembly
+  each check is `call <pred>; test al,al; jne <refuse>`, and patch targets are obvious
+  once `apply` is found.
+- `.text` is RWX after packing, and the mapped stub's code page is RWX by design (the
+  mapper's `section_prot` gives EXEC|WRITE sections RWX — audit 03 S1).
+- The one thing that does bite: if the artifact is signed and the consumer checks the
+  signature, a patch needs resigning — and the pfx is in the tree (§2.6).
+
+### 5.4 Effort
+
+Finding `apply` in a stripped, unpacked image: 30–60 minutes with FLIRT-less IDA and
+the callee set as a guide. Forty lines of Python to apply the patch, five minutes to
+re-sign. A full "disable every guard" patch set is an afternoon; the one-byte version is
+the same afternoon minus the surgery.
+
+---
+
+## 6. (d) Defeat the VM check
+
+The phrase covers two different things in this tree, and they have different costs.
+
+### 6.1 The hypervisor test costs nothing because it is not enforced
+
+`in_virtual_machine()` (`MSSpoof.cpp:251-264`) reads CPUID leaf `0x40000000` and matches
+four vendor substrings: `VBoxVBox`, `VMwareVM`, `KVMKVMKVM`, `prl hyperv`.
+
+`apply()` computes it into bit 8 of `reasons` (`:480`) and then tests only `reasons & 0x7`
+(`:485`) and `reasons & 16` (`:490`). **Bit 8 is never read.** The watchdog
+(`:428-443`) does not call it at all. `diagnose()` returns it (`:461`) and only the self
+test prints that.
+
+So the check is decoration. Should a future build act on it:
+
+- run under Hyper-V (`"Microsoft Hv"`), AWS Nitro (`"AWS Nitro"`), or any hypervisor that
+  reports nothing at leaf `0x40000000` — none of the four strings match;
+- or patch `in_virtual_machine` to `31 C0 C3` (§5.2) — it has exactly one caller and no
+  inlined copy.
+
+The comment at `:248-250` explains why the CPUID hypervisor bit alone was not used
+(Memory Integrity sets it on ordinary machines) — the reasoning is sound, the result is
+just never consulted.
+
+### 6.2 The bytecode check is one equality against a constant
+
+Two things run at `apply()`:
+
+1. `vm::run(sealed_program, 10, 0x5EED5EED5EED5EED, value)` and
+   `value != kExpectedResult` → refuse (`MSSpoof.cpp:494-501`).
+2. `bytecode_integrity()`: VM-compute FNV over the first 256 bytes of the first
+   executable section, compare with a C loop over the same bytes (`:117-142`).
+
+`kExpectedResult` = `mix(0x5EED5EED5EED5EED)` (`MSVirtualMachine.cpp:33-51`). Recomputed
+from the table in that file:
+
+```
+kExpectedResult = 0xBF5854E65631DD53
+```
+
+The comment above the table (`:10-16`) says the final step adds `0x94D049BB133111EB`; the
+table and `mix()` both add `r3 = 0xBF58476D1CE4E5B9`. The comment is stale — recomputing
+the comment's version gives `0x94D057344C7E0985`, which is *not* the shipped constant. A
+reader who trusts the comment looks for the wrong number; the `.rdata` value is
+`0xBF5854E65631DD53`.
+
+Cheapest defeat, in order:
+
+1. Overwrite the 8-byte constant in `.rdata` with the value the VM actually returns
+   after whatever else you patched. One search, one write, no code patch.
+2. Invert the conditional jump after the compare (`:498`). Two bytes.
+3. Patch `vm::run` to `mov [rdx], <expected>; mov al,1; ret` — more work for less.
+
+`bytecode_integrity` then passes regardless, because both of its sides read the same
+memory (§5.3). The only way this check could ever catch a patch is if one side read the
+file — it does not, and the structure of the function makes that unambiguous: the VM's
+`Load8` window and the C loop are both handed `code`, the pointer to live memory.
+
+### 6.3 Effort
+
+Ten minutes including the search, once the image is unpacked (A1/A2). Zero if the target
+is the hypervisor half, which was never wired to anything.
+
+---
+
+## 7. What would actually move the cost
+
+Ranked by effect per line changed.
+
+| # | Change | Effect |
+|---|---|---|
+| 1 | Invoke `pe_guard.py` in the guard block, and locate `.text` by entry point rather than name | restores the only file↔memory anchor; one script call, one function |
+| 2 | Test `reasons & 8` if the VM check is meant to exist | turns dead code into a check, or delete it and stop claiming it |
+| 3 | Remove `build-signing.pfx` and the `*.key` files from the tree; rotate | a patched image can no longer be resigned with the publisher's identity |
+| 4 | Stop shipping `PrismShade-LogView.exe` (or its key) beside the installer | closes the free map of stage numbers that names every failing branch |
+| 5 | Do not derive the PSA1 key from data in the shipped launcher | `--extract-kit` would stop being the cheapest path |
+| 6 | Rename `.pskit` after embedding, or embed before obfuscation | removes the one named landmark in the launcher |
+| 7 | Do not leave `.text` RWX after the decryptor runs | removes the free write window and the clearest stub signature |
+
+Items 1 and 3 are the two that change the *class* of the artifact: today a patched build
+needs no integrity work and no key material, because neither exists in the shipped file.
+Everything else is a speed bump whose cost is already documented honestly by the tool
+docstrings.
+
+---
+
+## 8. Checked, and what was not
+
+Checked by reading, with line references above: the six pipeline tools, the build
+script's step order, `MSIntegrity`, `MSSpoof` (both `apply` and `watchdog`),
+`MSVirtualMachine` (table, `mix`, `run`, `fingerprint`), the stub's slot constants and
+detour installers, the mapper's vtable clone and cave thunk, `MSSeal.h`, the launcher's
+PSA1 path and `--extract-kit`, and `git ls-files` for key material.
+
+Recomputed from source, not observed: `kExpectedResult` (`0xBF5854E65631DD53`) and the
+pack-stub byte layout / key offsets (67-byte EXE, 73-byte DLL).
+
+Not done: nothing was built, signed, packed, unpacked or run; no live client was touched;
+no binary was disassembled. The effort estimates are engineering judgement, not
+measurements — the ordering between them is the claim, not the minutes. The client's own
+anti-cheat is out of scope and is not part of this pipeline; nothing here says anything
+about it.
+
+
+---
+
+## 25-effects-storage
+
+# Audit 25 — Effect storage: mirroring, adoption, `loaded-effects.txt`, presets, library Load, duplicates
+
+Read-only static audit. Nothing was edited, built, deployed or run. Every claim is read
+from the source at HEAD `6bcf557` (2026-11-23 21:36), with `git status` clean for the files
+below. No ReShade session, installer or launcher was executed.
+
+Scope:
+
+| File | Role |
+|---|---|
+| `windows/controller/MSWindowsController.cpp` | writes `ReShade.ini`; mirrors `user-effects` into the kit (`Shaders\User`, `Textures\User`) each session; parses the active preset |
+| `windows/addon/MSMenu.cpp` | preset picker/step/import/save/export; **Import .fx**; effect library list and **Load**; `loaded-effects.txt` writer; duplicate scan UI |
+| `windows/addon/MSEffectFiles.{h,cpp}` | search paths, `.fx` discovery, duplicate grouping, set-aside store + `moved.txt` |
+| `windows/addon/MSMenuModel.{h,cpp}` | preset recognition, import naming, folder switch |
+| `launcher/src-tauri/src/payload.rs` | kit unpack; `adopt_user_effects` / `harvest`; mirror-copy discard |
+| `launcher/src-tauri/src/shaders.rs` | catalog install root (`user-effects`); enables installed effects in the preset |
+| `tools/spoofed-installer.nsi` | upgrade staging of `reshade-shaders`; uninstall fold/copy |
+
+Severity means: **Critical** = destroys files that the product cannot recreate;
+**High** = a supported flow ends with the person's effects missing or doubled, or user
+files are silently deleted; **Medium** = a supported flow silently does the wrong thing
+with recoverable data or configuration; **Low** = cleanup/diagnostic/edge-case defect.
+
+## Intended model (docs) versus what the code does
+
+`docs/open-issues.md:136-164` says: user effects live in
+`%LOCALAPPDATA%\PrismShade\user-effects`; the controller mirrors `user-effects\Shaders` to
+`kit\reshade-shaders\Shaders\User`, textures to `Textures\User`, and **loose files to
+`Shaders\Imported`**, once per session, hard-linked where possible.
+
+What is actually built:
+
+| Writer | Destination under `kit\reshade-shaders\Shaders` |
+|---|---|
+| controller, preset effects (`MSWindowsController.cpp:142-223`) | `User\<layout>` (walks only `user-effects\Shaders`) |
+| controller, `loaded-effects.txt` (`:228-276`) | `User\<layout>` (resolves against `user-effects\Shaders`, falls back to `user-effects`) |
+| addon preset switch (`MSMenu.cpp:850-920`) | `<layout>` — the search **root**, not `User` |
+| addon Library **Load** (`MSMenu.cpp:4197-4257`) | `<layout>` — the search **root** |
+| addon **Import .fx** (`MSMenu.cpp:1289-1367`) | copy to `user-effects\<name>`, live copy to `User\<name>` |
+| controller, textures (`:357`) | `Textures\User\<layout>` |
+
+The addon and the controller therefore write the same effect to two different places, and
+**Import .fx** writes a loose file where neither mirror looks. That divergence is the root
+of the most serious findings below.
+
+## Summary
+
+| ID | Severity | Area | Finding |
+|----|----------|------|---------|
+| ES-01 | Critical | controller mirror | A `loaded-effects.txt` line that resolves to `user-effects\<name>` yields mirror root `..`; `mirror_tree` then prunes the kit's whole `Shaders` tree, deleting shipped effects and the `User` mirror |
+| ES-02 | High | import + controller | **Import .fx** puts loose `.fx` in `user-effects` root, but the controller mirrors only `user-effects\Shaders`; the effect disappears after a restart and preset techniques naming it never compile |
+| ES-03 | High | mirror roots | Addon preset switch and **Load** copy into the search root while the controller copies into `User`; both are searched → every such effect loads twice and duplicates return after each switch |
+| ES-04 | High | payload adoption | `harvest` skips a staged file when the destination exists or its **basename** matches any shipped file, then deletes `pending-effects`; skipped files are lost silently |
+| ES-05 | High | installer | `stage_effects` deletes an existing `pending-effects` before staging and deletes the kit even if the move failed; two installers before the first launch destroy the first staged library |
+| ES-06 | Medium | duplicate store | `Duplicate effects` and `moved.txt` live inside the disposable kit; an update destroys set-aside copies and the "Put them back" record. Record is written after the moves, so a write failure loses both |
+| ES-07 | Medium | presets | **Save preset as** overwrites an existing preset with no confirmation |
+| ES-08 | Medium | presets | Import preset, folder switch and typed preset change neither mirror nor save pending edits; imported presets can load with unresolved effects, and up to a second of edits is dropped |
+| ES-09 | Medium | controller config | `EffectSearchPaths` is rewritten to the single kit glob every launch; user-added search paths are silently discarded |
+| ES-10 | Medium | encoding | UTF-8 written (`u8string`) is read back as ANSI (`path(std::string)`); non-ASCII effect names and profile paths silently fail to mirror |
+| ES-11 | Medium | pack root | The "first four path components" pack root becomes the file itself for `Community\<pack>\<file>.fx`; `mirror_tree` creates an empty directory named `x.fx` and links nothing |
+| ES-12 | Medium | library Load | Library lists kit effects too; loading one can copy a file onto itself, flatten a nested file, or copy a whole pack while the UI says only one effect is loaded |
+| ES-13 | Low | adoption cleanup | `discard_mirror_copies` deletes a `User` mirror when the path exists beside it, without comparing content; a newer edited copy can be removed |
+| ES-14 | Low | addon mirror | In-session mirror skips any existing target, so an updated effect is not refreshed; it never prunes |
+| ES-15 | Low | loaded list | Dedupe is a substring search; "AA.fx" is suppressed by "FXAA.fx"; stale lines are never pruned |
+| ES-16 | Low | import | **Import .fx** silently refuses to replace an existing same-name file and drops folder structure, breaking relative includes |
+| ES-17 | Low | mirror reads | Preset and loaded-list reads are unbounded |
+| ES-18 | Low | uninstall | Pending library is folded into `user-effects\Shaders\From an older kit` including mirrors and shipped files; the restore note points at the wrong layout |
+| ES-19 | Low | hard-link mirror | Refresh compares mtime only and removes the old target before the new link/copy exists |
+
+---
+
+## Critical
+
+### ES-01 — `loaded-effects.txt` can make the controller prune the kit's entire Shaders tree
+
+`windows/controller/MSWindowsController.cpp:243-275`, `:94-136`.
+
+```cpp
+const auto shaders = person / L"Shaders";          // :243
+...
+std::filesystem::path source = shaders / std::filesystem::path(line);
+if (!std::filesystem::exists(source)) source = person / std::filesystem::path(line);
+if (!std::filesystem::is_regular_file(source)) continue;
+
+const std::filesystem::path relative = source.lexically_relative(shaders);
+std::filesystem::path root;
+if (!relative.empty() && *relative.begin() == L"Community") { ... }
+else { root = relative.parent_path(); }            // :265
+
+if (root.empty()) { ... link_file ... }
+mirror_tree(shaders / root, target / root);        // :274
+```
+
+`target` is `...\reshade-shaders\Shaders\User`. For a line `name.fx` that exists only at
+`%LOCALAPPDATA%\PrismShade\user-effects\name.fx`:
+
+- `source` = `...\user-effects\name.fx`
+- `relative` = `../name.fx`
+- `root` = `..`
+- `to` = `...\Shaders\User\..` = **`...\reshade-shaders\Shaders`**
+
+`mirror_tree` (`:94-136`) then (a) hard-links every file under `user-effects` into the
+kit's `Shaders` tree and (b) walks the **whole** `Shaders` tree and deletes every file
+whose counterpart under `user-effects` does not exist:
+
+```cpp
+if (!std::filesystem::exists(from / relative, walk)) {
+   std::filesystem::remove(it->path(), ignored);   // :122-125
+}
+```
+
+That removes `PrismShadeColor.fx`, `PrismDepthFeed.fx`, any community pack the payload
+shipped, and the freshly built `User` mirror. The payload marker still matches on the next
+launch, so the kit is not re-extracted; the library stays gutted until an update or
+reinstall.
+
+**Reachable path** (all supported UI):
+
+1. **Import .fx** a loose effect — it is written to `user-effects\<name>.fx`
+   (`MSMenu.cpp:1296-1299`), not under `Shaders`.
+2. Restart. The controller wipes `Shaders\User` (`:146`) and does not mirror the root
+   file; ReShade no longer compiles it, so it appears under "Installed, not loaded"
+   (`MSMenu.cpp:4133-4173`, which scans `user-effects` root with `scan_flat`).
+3. Press **Load** on it (`MSMenu.cpp:2363-2366` → `add_library_effect` `:4197-4257`).
+   `append_loaded(relative)` writes `name.fx` (`:4180-4195`).
+4. Restart. `mirror_loaded_effects` takes step 2's missing file from the root, computes
+   `root = ".."`, and the kit library is deleted.
+
+Any hand-written line in `loaded-effects.txt` for a file at the root of `user-effects`
+does the same. Lines containing `..` do it directly.
+
+**Fix:** treat `loaded-effects.txt` as untrusted input.
+
+- Reject absolute lines and any component equal to `..`; require the resolved `source` to
+  be lexically inside `user-effects` (prefer inside `user-effects\Shaders`).
+- Handle a root-level `name.fx` explicitly: link `user-effects\name.fx` to
+  `target\name.fx` and never derive a directory root from its relative path.
+- Give `mirror_tree` an explicit prune root and refuse any path outside the intended
+  mirror subtree before the remove loop.
+
+---
+
+## High
+
+### ES-02 — Loose imports live where the controller does not look
+
+`MSMenu.cpp:1296-1299`:
+
+```cpp
+fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
+if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
+   folder = fs::path(profile) / "PrismShade" / "user-effects";
+}
+```
+
+Loose `.fx` goes to `user-effects\<name>.fx`. The controller's preset mirror walks only
+`person / L"Shaders"` (`MSWindowsController.cpp:186`), so the file is never mirrored, no
+matter that the preset names it. The `loaded-effects.txt` mirror can see it
+(`:253` fallback), but nothing writes a line for an import — only **Load** does.
+
+The addon's own in-session backup is not correct either: with
+`library = user-effects\Shaders`, `relative` for a root-level file is `../name.fx`, so
+`target = search / relative` is `kit\reshade-shaders\name.fx` — **outside** the
+`Shaders\**` search path (`MSMenu.cpp:897-901`).
+
+Result: importing a loose effect and enabling it in the preset works for the session, then
+the technique is unresolved on every later launch. The file is still in `user-effects`, so
+the data survives, but the feature silently stops working and the effect appears "gone".
+
+The asymmetry inside the controller is visible at `:218-222`: the root-level `.fxh` loop
+mirrors headers from `user-effects` root, but the `.fx` loop never does.
+
+**Fix:** write loose imports to `user-effects\Shaders` (matching the catalog layout), or
+teach both mirrors to map `user-effects\<name>` to `target\<name>` without a `..` root.
+Prefer the first — one layout, one rule.
+
+### ES-03 — Two mirror roots: effects load twice and duplicates regenerate
+
+Addon preset switch (`MSMenu.cpp:837`, `:938`) calls `mirror_preset_effects(file)`
+(`:850-920`), which copies into `search` = `kit\reshade-shaders\Shaders` with the library's
+relative layout (`:887`, `:897-901`). Library **Load** was changed to the same root
+(`b9eca47`, `MSMenu.cpp:4200-4203`).
+
+The controller mirrors the same preset effects and every `loaded-effects.txt` line into
+`kit\reshade-shaders\Shaders\User\<layout>` (`MSWindowsController.cpp:353-354`).
+
+Both are inside the one recursive search path (`ReShade.ini`, `.\reshade-shaders\Shaders\**`),
+so the same file name exists at two paths. ReShade loads both; the preset token
+(`Technique@file.fx`) switches both on. That is exactly the doubled-effect symptom the
+duplicate scanner exists for (`windows/addon/README.md:43-58`).
+
+It is also self-repairing in the wrong direction: after the user presses **Keep one
+copy**, `set_aside` removes the root copy; the next in-session preset switch copies it back
+from `user-effects`, because the addon mirror only checks `if (exists(target)) continue`
+(`MSMenu.cpp:899`) and the target no longer exists. Duplicates return.
+
+**Fix:** pick one destination. Either the controller mirrors into the search root (matching
+the addon) and prunes by its own record, or the addon writes into `User`. Keep the prune
+and mtime refresh in one place. Until then, the duplicate card is treating a symptom the
+mirrors recreate.
+
+### ES-04 — Adoption drops files and then deletes the staging folder
+
+`launcher/src-tauri/src/payload.rs:379-428`:
+
+```rust
+let name = path.file_name()...to_ascii_lowercase();
+if shipped.contains(&name) { continue; }          // :399-401
+...
+let target = keep.join(relative);
+if target.exists() { continue; }                  // :417-419
+...
+let _ = fs::rename(&path, &target);               // :425
+```
+
+`shipped` is built from **file names only**, across the whole payload
+(`:281-291`). Then `:304` removes `pending-effects` unconditionally:
+
+```rust
+let _ = fs::remove_dir_all(&pending);
+```
+
+Three silent-loss paths:
+
+1. A user file whose basename matches any shipped file is skipped — not just shader
+   names. The payload also ships `LICENSE`, font licences, `ReShade.ini`, executables and
+   DLLs, so a pack's `LICENSE` or any same-named file is dropped. A self-built effect that
+   deliberately replaces a shipped one is dropped the same way.
+2. A user file whose relative path already exists in `user-effects` is skipped, even if
+   the staged copy is newer or differs. It is then deleted with the staging folder.
+3. `fs::rename` errors are discarded. A locked or permission-denied file is counted as
+   handled and deleted.
+
+None of this is logged. `harvest` also silently skips directories it cannot read
+(`:381-384`).
+
+**Fix:** skip only when the destination content is identical (size + hash); otherwise move
+to a free name or keep the staging folder and report. Never `remove_dir_all(pending)`
+unless every entry was moved or proven identical. Compare shipped entries by **relative
+path**, not basename. Log the outcome.
+
+### ES-05 — Installer deletes a staged library before adopting it
+
+`tools/spoofed-installer.nsi:207-213`:
+
+```nsis
+${If} ${FileExists} "$LOCALAPPDATA\PrismShade\kit\reshade-shaders\*.*"
+   RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
+   nsExec::Exec 'cmd /c move /Y "...\kit\reshade-shaders" "...\pending-effects"'
+   Pop $1
+${EndIf}
+```
+
+then `:238` deletes the kit regardless of the move result.
+
+- If a previous upgrade staged `pending-effects` and the launcher has not run yet, a second
+  installer run deletes that staged library without adoption. Anything the old kit held
+  that was not shipped is gone.
+- If the move fails, the kit is removed next, with the same loss.
+- The uninstaller folds `pending-effects` into `user-effects` (`:313-318`), but only if the
+  installer did not already delete it.
+
+**Fix:** before staging, adopt or fold an existing `pending-effects` into `user-effects`
+(or abort with a message). Check `$1` from `move`; only remove the kit when it succeeded.
+
+---
+
+## Medium
+
+### ES-06 — The duplicate store lives in the disposable kit
+
+`MSMenu.cpp:2179`:
+
+```cpp
+scan.store = scan.base / kDuplicateFolderName;   // "<kit>\Duplicate effects"
+```
+
+`scan.base` is ReShade's base path, i.e. the kit folder. The upgrade path stages only
+`reshade-shaders` (`spoofed-installer.nsi:210`) and then removes the whole kit
+(`:238`). So after an update:
+
+- every file moved by **Keep one copy** is deleted;
+- `moved.txt` is deleted, so **Put them back** has nothing to put back;
+- if the kit is moved (portable copy), the absolute paths in `moved.txt` no longer resolve
+  and `put_back` silently drops the lines while the files sit in the old store.
+
+The record is also written after the moves (`MSEffectFiles.cpp:387-417`): if
+`write_record` fails, the copies are already moved and there is no way back. The same is
+true of `put_back` writing the kept lines (`:449-456`).
+
+**Fix:** put the store under `%LOCALAPPDATA%\PrismShade\effects-set-aside` (outside the
+kit), and write/append the record before or with each move, so no move exists without a
+record.
+
+### ES-07 — Save preset as overwrites without asking
+
+`MSMenu.cpp:965-971`:
+
+```cpp
+const fs::path target = folder / fs::u8path(clean + ".ini");
+runtime->set_current_preset_path(target.u8string().c_str());
+runtime->save_current_preset();
+```
+
+No existence check. Typing the name of an existing preset (default is
+`"<current> copy"`, but the field is editable) replaces that preset's contents with the
+current ones. ReShade's own save-as path is not consulted.
+
+**Fix:** if the target exists and is not the current preset, refuse or ask. Then
+`set_current_preset_path` + save.
+
+### ES-08 — Three preset-switch paths skip the mirror and pending edits
+
+Matching paths that **do** mirror and save: `preset_picker` (`:837-840`) and `step_preset`
+(`:938-941`). Paths that do not:
+
+- `import_presets` (`:1496-1497`): sets the imported preset as current, sets
+  `preset_dirty = false`; no `mirror_preset_effects`, no `save_before_reload`.
+- `switch_to_preset` (`:3141-3145`), used by `change_presets_folder` (`:3202`) and the
+  typed-preset path (`:3166`): same, no mirror, `preset_dirty = false`.
+- `save_preset_as` (`:969-971`): switches, then saves; no mirror needed for the new file
+  but any pending edits are carried into the new preset (acceptable) — the old file keeps
+  its last saved state.
+
+Consequences: an imported or typed preset whose effects live in `user-effects` loads with
+unresolved techniques until the next controller start, because only the controller and the
+two picker paths populate the search path. A value changed within the 1-second save
+debounce (`kPresetSaveDelaySeconds`, `:65`) is dropped by `preset_dirty = false` without a
+save.
+
+**Fix:** one `load_preset(runtime, path)` helper: `save_before_reload`, `mirror_preset_effects`,
+`set_current_preset_path`, reload, clear dirty. Use it from all five call sites.
+
+### ES-09 — `EffectSearchPaths` is rewritten every launch
+
+`MSWindowsController.cpp:323-327`, `:415`:
+
+```cpp
+const std::string wanted = MS_STR(0x020f, ".\\reshade-shaders\\Shaders\\**");
+set_value("EffectSearchPaths", wanted);
+```
+
+Any path the person added through ReShade's own settings or the add-on's advanced editor
+(ADR 0041 retains search-path editing) is replaced on the next controller start, together
+with `SkipLoadingDisabledEffects` and `NoEffectCache`. The effects in those folders vanish
+and are also invisible to the duplicate scan, which reads the same (now rewritten) value.
+
+**Fix:** preserve extra entries somewhere the single-glob workaround can still work — copy
+their `.fx` into the mirror, or park them in `PrismShade.ini` and tell the person. At
+minimum, log that the value was replaced.
+
+### ES-10 — UTF-8 written, ANSI read
+
+`append_loaded` writes `relative.u8string()` (`MSMenu.cpp:4185`). The controller reads it
+as bytes and builds `std::filesystem::path(line)` (`:252-253`), which on Windows interprets
+a narrow string in the active code page. The same pattern is used for `PresetPath` from
+`ReShade.ini` (`:340-346`).
+
+Any effect name or profile path outside ASCII (`C:\Users\José\...`,
+`Éclat.fx`) fails `exists` and is skipped without a notice. A non-ASCII `PresetPath`
+makes the preset mirror empty, so even ASCII effects lose their mirror for that session.
+
+**Fix:** `std::filesystem::u8path(line)` and `u8path(value)` everywhere a UTF-8 string
+becomes a path; keep the decoding in one helper.
+
+### ES-11 — The four-component pack root can be the file
+
+`MSWindowsController.cpp:196-214` and `:256-274`:
+
+```cpp
+int parts = 0;
+for (const auto &part : relative) {
+   root /= part;
+   if (++parts == 4) break;
+}
+```
+
+The catalog layout is `Community\<vendor>\<repo>\<rev>\...` (four or more components), so
+this works there. A hand-made layout `Community\<pack>\<file>.fx` has three components;
+the loop appends the **file name**, `root` becomes `Community\pack\file.fx`, and
+`mirror_tree(source/root, target/root)` calls `create_directories` on a directory named
+`file.fx`, finds `from` is not a directory, and links nothing. The preset effect is never
+mirrored; an empty directory is left in the kit.
+
+**Fix:** take the pack root only while it is a directory; if the accumulated path ends at a
+file, use its parent. Or match the known `Community\<vendor>\<repo>\<rev>` shape
+explicitly and fall back to the file's own folder.
+
+### ES-12 — Library Load can copy a file onto itself, flatten it, or copy a whole pack
+
+`refresh_library` scans both roots (`MSMenu.cpp:4167-4173`): `user-effects\Shaders`,
+`user-effects` (flat), and **the kit's own `reshade-shaders\Shaders`**. Any loaded
+technique is filtered out, but a kit effect that failed to compile (or is disabled in a
+way that hides its techniques) is listed as "not loaded".
+
+`add_library_effect` (`:4197-4257`):
+
+- Community entry: `fs::copy(entry.root / root, target / root, recursive | overwrite)`
+  (`:4215-4216`) — copies the whole pack root, not the chosen effect, while the UI says
+  "compiles just that effect" (`:4297-4298`).
+- Non-Community, nested entry: `copy_file(entry.source, target / entry.source.filename())`
+  (`:4218-4219`) — writes a flat copy in the search root, so the same name now exists at
+  two depths (see ES-03).
+- Non-Community, kit-root entry: source and target are the same path. The standard says
+  the result of copying a file onto itself is undefined; on Windows `CopyFile` fails with a
+  sharing violation. Either way **Load** cannot do what the button promises for that row.
+
+**Fix:** list only effects outside the search path; for a chosen effect copy its own file
+plus pack headers (or the pack root when the effect needs siblings), never onto itself;
+make the UI text match.
+
+---
+
+## Low
+
+### ES-13 — `discard_mirror_copies` compares paths, not content
+`payload.rs:313-360`. A `User` mirror is removed when every file exists beside it. If the
+mirror copy was edited later (the mirror is a copy in some migration paths, not a link), the
+newer content is deleted. Compare size/hash, or leave the folder alone and let the duplicate
+scanner handle it.
+
+### ES-14 — Addon mirror never refreshes and never prunes
+`MSMenu.cpp:899` skips any existing target; `:890-919` has no prune. Replacing an effect in
+`user-effects` does not update the in-session copy, so a preset switch can compile stale
+content until the next controller start (which replaces the whole `User` tree). Fix: compare
+mtime (the controller's `link_file` already does) and prune per pack.
+
+### ES-15 — `loaded-effects.txt` dedupe by substring, no pruning
+`MSMenu.cpp:4186-4187`: `existing.find(line)` treats `AA.fx` as present when `FXAA.fx` is
+listed, and a path that is a prefix of another. Lines are never removed when the effect is
+deleted. Split lines and compare trimmed entries; prune on delete or during the controller
+mirror.
+
+### ES-16 — Import refuses replacements and loses layout
+`MSMenu.cpp:1317-1324`: an existing target counts as `present` and is never replaced, so a
+new version of an effect cannot be imported (message: "already in the shaders folder").
+`:1317` also flattens every file into one folder, so `#include "..\Shared\X.fxh"` breaks.
+Accept a folder import or at least report the clash and offer replace.
+
+### ES-17 — Unbounded mirror reads
+`MSWindowsController.cpp:153-158` and `:236-241` read a preset or `loaded-effects.txt` to
+the end with no cap. The import path already has a 4 MiB bound (`MSMenuModel.cpp:350`).
+A corrupted file can exhaust memory before the first frame. Reuse the same limit.
+
+### ES-18 — Uninstaller folds the entire staged library into the user folder
+`tools/spoofed-installer.nsi:313-318` copies all of `pending-effects` to
+`user-effects\Shaders\From an older kit`, including the shipped library and the controller's
+`User` mirror. The result is a large duplicated library, including mirror copies that
+`discard_mirror_copies` does not recognise under that name (`payload.rs:313-317` only looks
+at `Shaders\User` and `Textures\User`). Fold only files the payload did not ship and skip
+the mirror folders, as `harvest` tries to do.
+
+### ES-19 — Hard-link refresh is mtime-only and removes before it writes
+`MSWindowsController.cpp:78-89`. `current` is decided by target mtime ≥ source mtime, so a
+file replaced with an older timestamp is never refreshed. If `CreateHardLinkW` fails and
+`copy_file` also fails, the old target was already removed (`:85`) and the effect disappears
+for the session. Link to a temporary name and replace on success, or at least compare size
+before returning "current".
+
+### Observation — `remove_all` failure is cleared
+`MSWindowsController.cpp:145-148`: the error from `remove_all(target)` is reset by the
+following `create_directories(target, error)`. If the old `User` tree cannot be removed, the
+mirror proceeds over stale files; the preset mirror only prunes per pack, so deleted effects
+can linger. Check both results and skip the mirror on failure.
+
+---
+
+## What is solid
+
+- `MSEffectFiles::search_folders` merges duplicate entries and upgrades a folder listed with
+  and without `**` to recursive; NUL and comma separators are both handled and tested
+  (`MSMenuModelTests.cpp:667-681`).
+- Duplicate grouping matches ReShade's exact-name rule, keeps the newest copy, and prefers
+  the pack's own copy when timestamps tie (`MSEffectFiles.cpp:297-351`; test `:683-737`).
+- `put_back` never overwrites a file that has taken the old place; it keeps the record line
+  and reports the first error (`:419-459`).
+- `keep_one_copy` refuses to move anything when the store itself would be searched
+  (`MSMenu.cpp:2196-2203`).
+- Payload extraction is path-safe (`enclosed_name` + `safe_relative`, tests at
+  `payload.rs:467-475`), the extraction marker is length + head/tail hash (`:230-246`), and
+  the mirror folders are excluded from adoption (`:407-414`, test `:477-512`).
+- Preset import is bounded at 4 MiB, refuses files that do not look like presets, and
+  numbers a name clash instead of overwriting (`MSMenuModel.cpp:407-511`).
+- User effects are stored outside the kit, and the texture mirror prunes only names
+  (`MSWindowsController.cpp:357`).
+
+## Test gaps
+
+- No portable test for `mirror_preset_effects` / `mirror_loaded_effects` /
+  `mirror_tree`: the `..` root, the root-level loose effect, the three-component
+  Community path, prune behaviour and the `remove_all` failure are all untested.
+- No test for `add_library_effect` layout (`User` versus root versus flat), or for a Load
+  of an entry scanned from the kit.
+- `payload.rs` tests cover the mirror exclusion and the unique-file keep, but not a
+  shipped-basename collision, a `target.exists()` collision, or a rename failure.
+- No test for `append_loaded` dedupe/pruning, Save preset as overwrite, or the preset-switch
+  paths that skip the mirror.
+- `MSEffectFiles` has no test for a record-write failure or an absolute/`..` path in
+  `moved.txt`.
+
+## Not checked
+
+- No live ReShade run, no Windows execution, no build. The single-glob `EffectSearchPaths`
+  behaviour is taken from `docs/open-issues.md:144-147` and the comments in
+  `MSWindowsController.cpp`; whether ReShade rescans after a preset re-select is taken from
+  the code comment at `MSMenu.cpp:4247-4250`.
+- The encrypted payload contents were not inspected; "shipped" means what the archive
+  builder writes, as read through `payload.rs`.
+- The Rust unit tests were not run.
+- `MSMenuShell` rendering, the launcher Effects page and the installer UI were not opened;
+  only their effect-file paths and writes were read.
+
+
+---
+
+## 26-updates
+
+# Audit 26 — Update and version path
+
+Read-only audit of the Windows distribution's update and version semantics: what
+identifies a build, how a re-run setup replaces the previous one, what survives it,
+and what happens to the kit, the person's effects, DLSS and the uninstall state.
+
+Date: 2026-11-23. No code was changed. Two evidence bases:
+
+- static reading of `tools/spoofed-installer.nsi`, `tools/build-spoofed.ps1`,
+  `launcher/src-tauri/src/{payload,kit,lib,control,dlss5,shaders,settings,offsets,processes}.rs`,
+  `windows/controller/MSWindowsController.cpp`, `windows/addon/MSMenu.cpp`, and the
+  git history of the payload gate;
+- the shipped artefact `out/spoofed/PrismShade.exe` (24,808,448 bytes), unpacked with
+  the build's own `--extract-kit` into a temp folder: 15 files plus
+  `reshade-shaders/` (49 files, 9.44 MB). No `injector.exe` is present.
+
+Where a finding's mechanism is already audited in detail by a sibling report
+(`16-dlss.md`, `17-installer.md`, `25-effects-storage.md`), this report cites it and
+records only the update-specific delta. Nothing here repeats a sibling finding
+verbatim.
+
+---
+
+## Scope
+
+| Area | Files |
+|---|---|
+| Build identity and packaging | `tools/build-spoofed.ps1`, `launcher/src-tauri/Cargo.toml`, `launcher/package.json`, `tauri.conf.json` |
+| Payload container, stamp, extract | `launcher/src-tauri/src/payload.rs` |
+| Installer / upgrade / uninstall | `tools/spoofed-installer.nsi` |
+| Kit lifecycle and exit | `launcher/src-tauri/src/{lib,control,kit}.rs` |
+| Effects adoption and staging | `payload.rs`, `spoofed-installer.nsi`, `shaders.rs`, `25-effects-storage.md` |
+| DLSS reapply and journal | `launcher/src-tauri/src/dlss5.rs` |
+| Per-user state outside the kit | `settings.rs`, `offsets.rs`, `captures.rs`, `MSWindowsController.cpp` |
+
+Not examined: a live install, an NSIS-produced uninstaller run, multi-user
+elevation, and the signed-release path (there is no signing key here). Claims that
+depend on those are marked **verify**.
+
+---
+
+## What "update" means in this product
+
+There is no updater. There is no update check, no manifest and no in-app repair.
+An update is: the person runs a newer `PrismShade-Setup.exe` over the old install.
+The kit itself is not updated in place — it is unpacked from the new executable at
+each start and deleted at each exit.
+
+```
+build      kit -> zip -> PSA1 (AES-256-GCM, build id as AAD) -> .pskit section
+setup      kill some names; stage old shaders -> pending-effects; RMDir kit;
+           write PrismShade.exe; write HKLM uninstall entry (DisplayVersion 0.1.0)
+first run  read own .pskit; authenticate; extract to %LOCALAPPDATA%\PrismShade\kit;
+           write .payload; adopt pending; reapply DLSS
+exit       stop_session() posts WM_CLOSE (no wait); discard() removes the kit
+```
+
+Consequences that shape every finding below:
+
+- "installed" state that lives inside the kit is session state, not user state.
+- the only durable stores are `user-effects`, `loaded-effects.txt`, `dlss5`,
+  `cache`, `offsets`, `Settings.json`, `Videos\PrismShade Captures`, and Documents.
+- the payload stamp is a cache marker for a folder that is deleted by design at
+  the end of every run; it can only ever matter after an abnormal exit.
+
+---
+
+## Version surface
+
+| Surface | Value now | Source | Consequence |
+|---|---|---|---|
+| Launcher package | 0.1.0 | `package.json:4`, `tauri.conf.json:4`, `Cargo.toml:3` | identical for every build |
+| App info | `CARGO_PKG_VERSION` = 0.1.0 | `lib.rs:102` | the UI cannot name the build |
+| Setup `DisplayVersion` | 0.1.0 | `spoofed-installer.nsi:32`, `:268` | Apps list never changes |
+| `VIProductVersion` | 0.1.0.0 | `:52` | file properties frozen |
+| Payload build id | `build-<yyyyMMddHHmmss>` | `build-spoofed.ps1:432` | used only as AEAD associated data (`payload.rs:61`); never parsed |
+| Kit identity | length + FNV-1a over first/last 64 KB | `payload.rs:196`, `230-246` | content-shaped, not a version |
+| Client build key | `<TimeDateStamp>-<SizeOfImage>` | `offsets.rs:37-39` | correct, and unrelated to app version |
+
+The setup receives only `OUTFILE`, `SOURCE_EXE`, `ICON_FILE`, `ART_DIR` and
+`ANSEL_DIR` from the build script (`build-spoofed.ps1:486-491`). No version flows
+from the build to the installer, and nothing flows back from the payload to the
+app.
+
+`reports/Software protection at scale.md` recommends a signed manifest with
+`{version, sha256, min_version, expires_at}`. None of that exists. The practical
+effects are in U1.
+
+---
+
+## Survival matrix
+
+What happens to each kind of state on each event. "Kit" means
+`%LOCALAPPDATA%\PrismShade\kit`.
+
+| State | Normal exit | Crash / kill | Upgrade, new build launched | Upgrade, never launched | Reinstall | Uninstall, Keep on | Uninstall, Keep off |
+|---|---|---|---|---|---|---|---|
+| Kit binaries | removed (partial if a child is slow — 17 D1) | left; re-extracted next start | replaced | still old until launch | replaced | removed | removed |
+| Installed effects (`user-effects`) | kept | kept | kept, plus adopted legacy | kept; legacy sits in `pending-effects` until the next setup wipes it (17 A3 / 25 ES-05) | kept | kept | deleted after optional copy |
+| Loose imports at `user-effects` root | kept | kept | kept | kept | kept | kept | deleted with the folder |
+| Effects enabled from the in-game menu (`loaded-effects.txt`) | kept | kept | kept | kept | kept | **kept** | **kept** (orphan) |
+| Effects enabled by the launcher Effects page | **lost** (written into the kit preset) | lost | lost | n/a | lost | lost | lost |
+| Fixed look / saved presets | **lost** (kit preset and preset folder — 17 A1) | lost | lost | lost | lost | lost | lost |
+| User `ReShade.ini` edits in the kit | **lost** | lost | lost | lost | lost | lost | lost |
+| DLSS install (files + technique) | removed with the kit, re-applied next start | removed, re-applied next start | re-applied from cache | still old until launch | re-applied if `dlss5\state.json` survived (see U2) | **re-applied** if state survived | same |
+| DLSS downloads and journal (`dlss5`) | kept | kept | kept | kept | kept | **kept** | **kept** |
+| Offsets cache | kept | kept | kept (keyed by client build) | kept | kept | kept | kept |
+| Captures (`Videos\PrismShade Captures`) | kept | kept | kept | kept | kept | kept | kept |
+| Launcher settings (`%APPDATA%`) | kept | kept | kept, including a stale `kitDir` | kept | kept | **kept** | **kept** |
+| Kit logs (`kit\logs`) | removed with the kit | left until next start | lost | n/a | lost | removed | removed |
+| Fallback logs (`PrismShade\Logs`) | kept | kept | kept | kept | kept | removed | removed |
+
+Two rows are the whole update story for a person: the look is disposable, the
+effects are not. That is the intended split, but only one half of it is written
+down (`docs/open-issues.md:136-164`), and the preset half has no surviving
+mechanism at all (17 A1, U7).
+
+---
+
+## Findings
+
+Ranked by what they cost a person during an update. U2, U3 and U5 are additions
+to the sibling reports; U1 and U4 expand findings recorded there.
+
+### U1 — Medium — no build identity, so no update can be reasoned about
+
+Expands `17-installer.md` X5 (hard-coded version strings) into the version path.
+
+- Setup, app and file properties all say 0.1.0 forever (table above). Windows'
+  Apps list cannot tell a 2025 build from a 2026 build, and neither can a support
+  conversation.
+- The payload's build id is authenticated but never read after decryption
+  (`payload.rs:45-66`); nothing compares the payload the exe carries with the kit
+  on disk, because the kit is always regenerated.
+- No manifest, no signature over a manifest, no `min_version`, no monotonic
+  check, no downgrade warning. Running an older setup over a newer install simply
+  replaces the exe (`spoofed-installer.nsi:246-275`); the payload stamp then
+  mismatches and the older kit is extracted. That is a working downgrade with no
+  notice.
+- The uninstall entry carries no `DisplayVersion` that changes, so a "newer
+  version installed" prompt is not possible either.
+
+This is not a security finding on its own — there is no update channel to attack —
+but it blocks every future update mechanism, and it makes "which build is this?"
+unanswerable from inside the product. The fix is small: one version constant
+injected into `Cargo.toml`, the NSIS defines and the payload build id, surfaced in
+`AppInfo`, and a stored installed-build id under `%LOCALAPPDATA%\PrismShade\`.
+
+**verify:** whether `build-spoofed.ps1` is ever invoked with a version argument
+from CI; nothing in the tree does.
+
+### U2 — Medium — the DLSS enabled flag is not update state, so reapply turns it back on
+
+`state.json` records `{"installed":true,"mode":"..."}` only
+(`dlss5.rs:582-587`). `set_enabled` patches the preset and writes nothing
+(`:715-718`). `install` always finishes with `set_technique(kit, true)`
+(`:674-677`), and `reapply_if_installed` calls `install` (`:705-713`) whenever the
+kit has been extracted — which, because the payload gate never matches (U4), is
+every start.
+
+So:
+
+1. person installs DLSS 5;
+2. presses "Turn DLSS 5 off" (`Dlss.tsx:204`);
+3. closes and reopens the app;
+4. `reapply_if_installed` re-adds `DLSS5_Feed@DLSS5_Feed.fx` to `Techniques=`
+   and the page shows it on again.
+
+The same happens on every real update. `16-dlss.md` covers reapply failures (D9)
+and the wholesale `OptiScaler.ini` rewrite (D13/D15); this is the missing piece:
+the person's on/off choice has no durable record, so update recovery cannot
+respect it.
+
+Fix: add `enabled` to `state.json`, have `set_enabled` write it, and have
+`install` take the desired technique state instead of assuming on.
+
+### U3 — Medium — the DLSS journal is not scoped to a build, so an update makes old backups current
+
+`Journal::remember` dedupes by absolute target path (`dlss5.rs:450-472`). The kit
+path is constant across builds (`payload.rs:146-149`), so after an update every
+target is "already journaled" and no new backup is taken. `reapply_if_installed`
+then copies the new build's files over targets whose backups were taken from the
+**previous** build.
+
+Remove after an update therefore restores:
+
+- the previous build's `PrismShadePreset.ini` — technique list and order from
+  the old build, including entries the new build may not ship;
+- the previous build's `ReShade.ini` — every key the controller does not own
+  (`MSWindowsController.cpp:377-419` rewrites only `EffectSearchPaths`,
+  `SkipLoadingDisabledEffects`, `NoEffectCache`, `IntermediateCachePath`), so
+  input bindings and window state revert;
+- an `OptiScaler.ini` from before the first install, which is at least intended.
+
+`16-dlss.md` D9 records the within-one-install version of this ("a restore is a
+snapshot, not a merge"). The update case is worse: the snapshot is from a
+different build, and the person has no way to tell.
+
+Fix: stamp the journal with the payload identity and either re-backup on mismatch
+or drop the journal on upgrade (the kit is regenerated anyway; only the
+person's own files need preserving, and they are not journal targets).
+
+### U4 — Medium — the payload stamp gate is dead, and the marker is not an integrity check
+
+`payload::kit()` reuses an extracted kit only when
+
+```text
+folder.join("injector.exe").is_file()
+   && fs::read_to_string(&stamp) == wanted
+```
+
+(`payload.rs:197-201`)
+
+The gate was written when the kit shipped `injector.exe` (`d42fea6`, 2026-11-22,
+whose build script copied it). `df35ae8` (2026-11-23) replaced the six kit
+executables with `PrismShadeRuntime.exe` and dropped it from the staging list
+(`build-spoofed.ps1:213-230`). The extraction above confirms it: no
+`injector.exe`.
+
+So the marker is written at `payload.rs:211` and never honoured. A kit left by a
+crash, a killed process or a failed discard is always wiped and re-extracted. Safe,
+but the cache path exists in the code and has never run in the shipped shape.
+
+Two things matter for the fix:
+
+- the marker is `length + FNV-1a(first 64 KB + last 64 KB)` (`:230-246`). Same
+  length with a different middle collides. It is a cache key, not a signature.
+- it lives in a user-writable folder next to the files it validates. Right now the
+  always-false gate accidentally prevents a planted kit from being executed by the
+  elevated launcher; restoring the gate without an integrity check would remove
+  that accident. `17-installer.md` B1 already records the general exposure of
+  running the kit from `%LOCALAPPDATA%`.
+
+Fix direction: key reuse on a file the kit actually ships, and derive the key from
+the authenticated payload (or store it outside the kit). Do not treat a matching
+marker as proof the folder is intact.
+
+Cross-ref: `17-installer.md` A1 and E2 (the same stale name), `17-installer.md`
+D1 (every kit delete is fire-and-forget).
+
+### U5 — Low — session status reads the pre-update kit folder
+
+`session_status` reads `load_settings(&app)?.kit_dir` directly (`lib.rs:188`),
+while `kit_status` and `start_session` prefer the embedded payload
+(`lib.rs:145`, `:61`). Upgrading a folder install to the single-file build leaves
+`Settings.json`'s `kitDir` pointing at the old folder for as long as that folder
+still exists: `sanitized` drops a `kitDir` only when it is absent or not a
+directory (`settings.rs:128-142`), and nothing clears a path that is still valid.
+
+On a clean single-file install the setting is `None`, so `session_status` falls
+back to the name `overlay.exe` and a null dir (`lib.rs:191-199`) instead of the
+kit it is actually running from.
+
+Fix: one resolver (`kit_dir`) for every command.
+
+### U6 — Low — extraction has no lock and no staging
+
+`EXTRACTED` is a `OnceLock` (`payload.rs:185`): one process only. Two launcher
+instances over the same folder run `remove_dir_all` + `create_dir_all` + `extract`
+concurrently (`:203-209`), with one deleting while the other writes. `--extract-kit`
+into the live folder has the same exposure.
+
+ADR-0048 asked for a file lock and a staged replacement (`docs/adr/0048-...md:16-18`).
+Neither exists. The crash-left kit makes a retry common enough that a double launch
+is not exotic. No single-instance plugin is registered (`lib.rs:639-691`), so two
+copies can run; **verify** on a live build.
+
+### U7 — Low — effects enabled by the launcher die with the kit, but menu-enabled ones do not
+
+`install_shaders` adds each installed technique to the kit preset
+(`shaders.rs:193-209`, `259-283`). The preset is inside the disposable kit, so the
+enabling is lost at exit or upgrade. The in-game menu's enable path persists to
+`%LOCALAPPDATA%\PrismShade\loaded-effects.txt` (`MSMenu.cpp:4180-4195`), which the
+controller mirrors every session (`MSWindowsController.cpp:233`, `349-357`).
+
+Same product, two records, one of them disposable. `17-installer.md` A1 covers
+the preset loss generally and `25-effects-storage.md` ES-06/ES-08 the store split;
+the update-specific consequence is that a launcher install looks successful and
+silently stops applying on the next start.
+
+Fix: write launcher enables into `loaded-effects.txt` (or move the preset out of
+the kit), not into the kit's preset.
+
+### U8 — Info — the update path has no test
+
+`cargo test --lib` covers `safe_relative`, `harvest`, `discard_mirror_copies` and
+the "no payload" case (`payload.rs:463-541`), and the DLSS list-line editor
+(`dlss5.rs:843-932`). Not covered:
+
+- the stamp gate matching or not matching;
+- extraction failure leaving no stamp;
+- `adopt_pending` / `--extract-kit` idempotency;
+- `reapply_if_installed` across a simulated update (new kit, same `dlss5` root);
+- a failed journal backup;
+- the NSIS staging, the pending fold, or the uninstall.
+
+The only live DLSS test is `#[ignore]` and network-bound (`dlss5.rs:892-923`).
+The installer has no test in `tools/`. The update path is the one part of the
+product where a defect only shows up after the previous build is gone, so it is
+also the most expensive place to have no simulation.
+
+---
+
+## Owned elsewhere
+
+Mechanics this report depends on but does not restate. Listed so a reader of the
+consolidated audit can find the detail once.
+
+| Mechanism | Where it is audited |
+|---|---|
+| Installer kill list omits `PrismShadeRuntime.exe`; locked kit breaks the next launch | `17-installer.md` C1 |
+| `taskkill /IM eurotrucks2.exe` kills the actual game; generic names | `17-installer.md` C2 |
+| Client is never stopped before the kit delete | `17-installer.md` C3 |
+| `stage_effects` deletes `pending-effects` before staging | `17-installer.md` A3, `25-effects-storage.md` ES-05 |
+| Adoption matches shipped files by basename, then deletes staging | `17-installer.md` A7, `25-effects-storage.md` ES-04 |
+| Portable/unregistered install is deleted without staging | `17-installer.md` A6 |
+| Uninstaller folds the whole staged library into `user-effects\Shaders\From an older kit` | `25-effects-storage.md` ES-18 |
+| Uninstaller kills nothing; deletes the registry anyway | `17-installer.md` C4/C5 (IDs differ between its summary and body) |
+| Uninstall leaves DLSS downloads, cache, offsets, settings, WebView2 | `17-installer.md` X1 |
+| Effects page counts only `*.fx` | `17-installer.md` A5 |
+| Every kit delete ignores its result | `17-installer.md` D1 |
+| DLSS journal fails open on backup error; restore errors ignored | `16-dlss.md` D3, D2 |
+| DLSS journal is not durable during install; reapply swallows errors | `16-dlss.md` D4, D9 |
+| Reapply rewrites `OptiScaler.ini`; copies the runtime set every launch | `16-dlss.md` D13, D15 |
+| No serialisation for DLSS install/remove/download | `16-dlss.md` D16 |
+| Presets and ReShade settings live in the kit and do not survive | `17-installer.md` A1 |
+| Mirror cleanup compares names, not content | `17-installer.md` A8, `25-effects-storage.md` ES-13 |
+
+Nothing in this audit contradicts those reports; U2, U3, U5 and U6 are additions,
+U1 and U4 are expansions, and U7 is a consequence of a mechanism recorded there.
+U8 is the coverage gap that would have caught the update-specific ones.
+
+---
+
+## What is right
+
+- The payload is authenticated, not just obfuscated: a modified byte fails the GCM
+  tag, the build id is associated data, and the plaintext is zeroed on every exit
+  path (`payload.rs:45-66`, `248-266`). An update cannot smuggle files past the
+  container.
+- Extraction is ordered so a failed attempt is retried: files first, marker last
+  (`:203-211`).
+- Archive paths cannot escape the kit (`:168-180`, `:435`), with unit coverage.
+- `pending-effects` is a move, not a copy (`nsi:210`), so the migration costs no
+  extra disk and the launcher can finish it without the window (`payload.rs:365-374`).
+- Adoption preserves the relative layout and excludes the controller's mirror
+  (`:410-414`), which is the difference between a library and a duplicate tree.
+- The uninstaller asks before deleting and writes the Documents copy before it
+  touches the folder (`nsi:127-136`, `301-328`); a silent uninstall keeps
+  everything and writes nothing.
+- The offsets cache is keyed to the Roblox build and stored outside the kit
+  (`offsets.rs:37-39`, `66-73`), which is exactly how update-surviving state should
+  be shaped.
+- DLSS journals before overwriting (`dlss5.rs:450-485`), so the rollback exists in
+  principle even where the update scoping is wrong (U3).
+
+---
+
+## Release checklist for this path
+
+What to run against a real build before it ships, because none of it is automated
+(U8). Each line is one failure mode above.
+
+1. `PrismShade.exe --extract-kit %TEMP%\k`; list it. Confirm every file the launcher
+   gates on is present (this catches U4 class of bug).
+2. Install over a live session (launcher open, overlay running). Expect a refusal
+   or a clean stop — never a half kit and "Choose the kit folder first."
+3. Put a legacy effect named `Bloom.fx` in the kit's `reshade-shaders`, upgrade,
+   launch. It must arrive in `user-effects` at its original relative path.
+4. Upgrade twice without launching between. The first upgrade's staged library must
+   still be there for the second to adopt.
+5. Install DLSS 5, press "Turn DLSS 5 off", close, reopen. It must still be off.
+6. Install DLSS, upgrade, then Remove. No previous-build `ReShade.ini` or preset
+   may be restored into the new kit.
+7. Uninstall with effects. Check: `user-effects` kept, Documents copy written,
+   `dlss5` gone (or state cleared), registry gone, program folder gone.
+8. Reinstall after an uninstall. Nothing must reinstall itself without a click.
+9. Launch two copies at once from a cold start. No interleaved extraction.
+10. Record the version shown by Apps, the file properties and the launcher. They
+    must be the same string, and it must be the build's.
+
+---
+
+## Not verified
+
+- A live NSIS run: every staging, kill and uninstall claim is static plus the NSIS
+  semantics in the script's own comments.
+- The elevated install's `%LOCALAPPDATA%` when the invoking account differs from the
+  administrator account (`17-installer.md` B2 covers the risk).
+- Whether a running `PrismShadeRuntime.exe` actually blocks `File::create` for each
+  kit file in the order extraction reaches them. The sharing behaviour is standard
+  Windows image mapping; the exact set that survives a partial delete is not
+  measured here.
+- Whether Tauri's `RunEvent::Exit` can be delayed by a child process. `discard` runs
+  in the handler; the observed timing assumption (that children may still hold
+  files) is inferred from `PostMessageW` semantics, not timed.
+
+---
+
+## Fix order
+
+1. U4 with U1: make the reuse key real and make the build name real. They are the
+   two ends of the same "what is on disk" question.
+2. U3 then U2: scope the DLSS journal to a build, then make `enabled` durable.
+   Both are small and both prevent a silent state change after an update.
+3. U5 and U7: one kit resolver, and one effect-enable record.
+4. U6: a lock file plus extract-to-staging, as ADR-0048 already specifies.
+5. U8: a scripted upgrade test from a fixture kit, run in `tools/`, covering the
+   checklist above.
+
+
+---
+
+## 27-architecture
+
+# 27 — Merged PrismShadeRuntime design review
+
+Read-only review of `C:\Users\Kai\Windows-prism-shade`. No source was modified. One command was run
+(`PrismShadeRuntime.exe` with the exact argument vector `depth.rs` builds — exit code only, no client
+touched); everything else is a static read of the cited lines.
+
+Scope: the role merge landed in `df35ae8` ("One image for every role"), its callers in
+`launcher/src-tauri/src/`, the IPC between the roles, the identity checks those channels rely on,
+and the kit definitions that decide what ships. Manual-map, stub and hook internals are covered by
+audits 02 and 03 and are not repeated here.
+
+Severity: **S1** the shipped path cannot work · **S2** works only under a narrow condition, or
+silently selects the wrong object · **S3** latent, documentation or code-health.
+
+---
+
+## Verdict
+
+The merge holds as a **source-level refactor** and does not hold as a **shipped system**.
+
+- The role functions are cleanly separated and the single image builds: `out/windows-x64/artifacts/
+  PrismShadeRuntime.exe` exists (624,640 bytes, 23 Nov 22:01), while `windows/build-msvc` was never
+  re-configured for it (no `runtime.dir` in `CMakeFiles/TargetDirectories.txt`).
+- Every consumer of the image — the launcher, the overlay's control channel, the packaging gates,
+  the bootstrap and the docs — still speaks the six-binary language. In the kit that exists today
+  (`out/launcher/target/release` has `injector.exe`, `eurotrucks2.exe`, no
+  `PrismShadeRuntime.exe`), the merged design is not present at all.
+- Where the launcher was updated, two role tokens are wrong and the depth supervisor cannot arm.
+  Where the launcher was not updated, the control channel rejects the merged controller.
+
+**Minimal coherent version:** one role-token table shared by C++ and Rust, one kit manifest read by
+every gate, and one depth transport. Details under *Simplifications*.
+
+---
+
+## Summary
+
+| # | Severity | Axis | Finding |
+|---|---|---|---|
+| 1 | S1 | roles | `depth.rs` runs `PrismShadeRuntime.exe host …`; the merged image only knows `--host`, so the controller takes the call and rejects the arguments (measured exit 2). |
+| 2 | S1 | roles | Even with the token fixed, `mapdisguised`/`patchom` live in the **inject** role, not the host role; `--host` is the test fixture. Depth still would not arm. |
+| 3 | S1 | identity / IPC | The overlay's control client accepts only a server whose image is `kit\injector.exe`. A merged controller is `PrismShadeRuntime.exe`, so the control session is refused. |
+| 4 | S1 | kit | Five kit definitions (packager, verifier, bootstrap, msdev, staging) require the old six binaries and never copy the merged image. No gate can produce or accept a merged kit. |
+| 5 | S1 | kit | `payload::kit()` uses `injector.exe` as its completeness marker, so a merged install deletes and re-extracts the whole kit on every launch. |
+| 6 | S1 | roles | The merged image carries the controller/inject roles but is not in the `requireAdministrator` manifest list; elevation now depends on who started it. |
+| 7 | S2 | identity | Every role is the same process name. Launcher state keyed on `injector.exe` never matches, and every same-named process counts as "the overlay". |
+| 8 | S2 | kit | Kit completeness has no single authority: the stub is optional in the packager and absent from `kit::inspect`, but hard-required by the depth supervisor. |
+| 9 | S2 | identity | `offsets.rs` still calls `prismshade-injector.exe dump`, keyed to the installed (not running) client, and reports a cached key it never read. |
+| 10 | S2 | IPC | Depth has four transports and three discovery mechanisms; the declared contract (bridge page) is not the one the overlay reads first (pipe). |
+| 11 | S2 | IPC | The bridge page is described by two headers; the static asserts cover one short range, so a new field is still a two-file edit. |
+| 12 | S2 | identity | The control protocol has a version byte but no build identity; mixed kit versions pass the 72-byte schema. |
+| 13 | S2 | build | Two targets output `PrismShadeRuntime` (`.exe` and `.dll`) into one artifacts directory; the linker PDB name collides in non-hardened builds. |
+| 14 | S3 | roles | Seven executable targets still build around the one image; duplication has already drifted (`depth.rs` updated, `offsets.rs` not). |
+| 15 | S3 | identity | The bridge discovery file is pid-keyed with no creation time; pid reuse can point the overlay at the wrong process. |
+| 16 | S3 | kit | The merged image is in no signing list, and Smart App Control has refused unsigned images on this machine. |
+| 17 | S3 | docs / tests | No ADR for the merge, the ADR index is stale, the kit test still asserts `injector.exe`, and user docs say `injector.exe`. |
+
+---
+
+## 1. S1 — the depth supervisor calls a role the image does not have
+
+The merged image dispatches on the literal `--host` (`windows/runtime/MSRuntimeMain.cpp:19-29`).
+The launcher passes the bare word:
+
+```rust
+// launcher/src-tauri/src/depth.rs:11
+const HOST: &str = "PrismShadeRuntime.exe";
+// :125
+command.arg("host");
+```
+
+`MSRuntimeMain` sees `arguments[1] == L"host"`, falls through to
+`prismshade_controller_main` (`:28`), and the controller's argument validator rejects
+`host mapdisguised …` with `ERROR invalid launch arguments` (`windows/controller/
+MSWindowsController.cpp:1228`).
+
+Measured, not inferred: the built `out/windows-x64/artifacts/PrismShadeRuntime.exe` was started with
+`host mapdisguised 1234 C:\kit\PrismShadeDepthStub.dll C:\Windows\System32\d3d9.dll` and exited
+**2** with empty stdout/stderr. `supervise()` turns that into a recorded error and returns
+(`depth.rs:108-112`), so the supervisor stops for that Start, and every later Start repeats it.
+
+Fix direction: pass `--inject` (see finding 2) and keep the token in one place (see
+*Simplifications*).
+
+## 2. S1 — `--host` is the test fixture, not the depth route
+
+The map/patch verbs are in the **inject** role:
+
+- `patchom` / `restoreom` — `windows/loaders/MSWindowsInjector.cpp:825-842`
+- `mapdisguised` — `:843-863`
+- `mapsection` — `:864-884`
+- fall-through to `runtime_command` — `:895`
+
+`prismshade_host_main` contains only self-tests (`--self-test`, `--manual-self-test`, …) and writes
+its fault log to a hard-coded `C:/Users/Public/ps_host_fault.log`
+(`windows/tests/MSDepthHost.cpp:630-647`, `:619`). That translation unit is linked **into the
+shipped merged image** (`windows/CMakeLists.txt:186`). So `--host` in production is a fixture
+runner, and the route the launcher wants is `--inject mapdisguised/patchom`.
+
+Fixing only the `--` prefix therefore still leaves depth dead. The role vocabulary, not just the
+prefix, is split.
+
+## 3. S1 — the control channel rejects a merged controller
+
+The overlay's client side verifies the pipe server by image path:
+
+```cpp
+// windows/controller/MSControlPipe.cpp:107
+!process_image_matches(server.get(), kit / L"injector.exe")
+```
+
+The controller's server side was updated to its own image
+(`windows/controller/MSWindowsController.cpp:806`, `runtime_image()`), but the client side was not.
+`std::filesystem::equivalent` requires the same file, so even a byte-identical copy named
+`injector.exe` would not satisfy it unless it is the same file object.
+
+The dependency is documented as a contract in the pre-merge record
+(`docs/re/2026-11-20-mv-shared-depth.md:1043-1049`) and repeated in `tools/stage-test-kit.ps1:6-7`.
+Consequence: the controller can identify the overlay, the overlay refuses the controller, and every
+manual / attach / preview session fails at discovery. `control_request` and `control_exchange` are
+now asymmetric.
+
+Fix direction: verify a **kit identity**, not an image name — a build id exchanged in the control
+packet, checked against the kit manifest. The pipe ACL (`D:P(A;;GA;;;<user SID>)`,
+`MSControlPipe.cpp:79-86`) plus pid+creation already provides the security; the path check adds
+"same kit", which a build id does better.
+
+## 4. S1 — no gate produces or accepts a merged kit
+
+The merged image is in **none** of the five kit definitions:
+
+| Definition | What it demands | Merged exe |
+|---|---|---|
+| `tools/package_windows.py:32-34` | `injector.exe`, `overlay`, `PrismShadeRuntime.dll`, `prismshade-injector.exe`, `prismshade-depth.exe`, `prismshade-depth-host.exe`, … | absent |
+| `tools/verify_distribution.py:12-20` | same list plus `PrismShade.exe`, loader DLLs | absent |
+| `windows/bootstrap/PrismShadeBootstrap.cs:15-23` | same list | absent |
+| `tools/msdev.ps1:52-60` | launcher-kit copy list | absent |
+| `tools/stage-test-kit.ps1:55-67` | test kit copy list | absent |
+| `tools/build-zip.sh:45-55` | `KIT_FILES` | absent |
+
+The one image exists only as a CMake target and a build artifact. `out/launcher/target/release`
+still holds the six old files (plus `eurotrucks2.exe`), so the launcher that is installed today
+cannot start a merged kit and the merged kit cannot be packaged.
+
+This is not only a copy-list problem: `windows/tests/test_windows_package.py:33-35` asserts the old
+names, so the packaging test ratifies the pre-merge shape.
+
+## 5. S1 — a merged install re-extracts the kit on every launch
+
+`launcher/src-tauri/src/payload.rs:197-213` treats `injector.exe` as proof that the embedded payload
+is already unpacked:
+
+```rust
+if folder.join("injector.exe").is_file()
+   && fs::read_to_string(&stamp)…
+{ return Some(folder); }
+let _ = fs::remove_dir_all(&folder);
+…
+extract(&bytes, &folder)…
+```
+
+A merged kit has no `injector.exe`, so the fast path never matches: every launch deletes the kit
+folder, re-extracts the payload, re-adopts user effects and reapplies DLSS. That is both a startup
+cost and a window in which the kit is incomplete while another role may be reading it.
+
+Fix direction: the payload marker must name the role image, or better, validate the manifest's
+files rather than one sentinel.
+
+## 6. S1 — the merged image lost the elevation guarantee
+
+The three binaries that open a handle to the client carry
+`/MANIFESTUAC:level='requireAdministrator'`:
+
+```cmake
+# windows/CMakeLists.txt:248-251
+foreach(elevated_target prismshade-injector injector overlay)
+   target_link_options(${elevated_target} PRIVATE "/MANIFESTUAC:level='requireAdministrator'")
+endforeach()
+```
+
+`runtime` is not in that list (`:178-194`), yet it now contains the controller and inject roles that
+call `OpenProcess` on a Hyperion-protected client and spawn `--inject` children. When started by the
+elevated Tauri launcher the token is inherited and the gap is invisible; a double-click of
+`PrismShadeRuntime.exe` produces a controller that cannot attach and a host that fails with
+`ERROR_ACCESS_DENIED` several layers down. The comment above the `foreach` states the intent that is
+now false for the only shipped image.
+
+## 7. S2 — role identity is invisible to the OS
+
+Every role is `PrismShadeRuntime.exe`, and the launcher still identifies roles by process name:
+
+- `processes.rs:115` — `injector` is true only for `injector.exe`.
+- `processes.rs:117-124` — any process named like the overlay counts as the overlay; with the merged
+  name that includes the controller, `--host` fixture and `--inject` children.
+- `lib.rs:197` — session reading is filtered by `running.injector`, so the UI never shows a stage.
+- `lib.rs:256` — `running.injector` is false, so Start spawns a second controller each time.
+- `lib.rs:273-316` — stale-overlay cleanup can `taskkill /F /T` the controller and its host children.
+- `lib.rs:384` — the "is an overlay already running" guard is satisfied by any role, including an
+  `--inject` child, so the launcher may skip opening the overlay.
+
+A merged image needs a role marker the OS exposes: the command line (read it via WMI/NtQuery, not
+just the image name), a window class, or a named object per role. Name equality is no longer an
+identity.
+
+## 8. S2 — there is no single kit manifest
+
+The stub is the clearest case:
+
+- `package_windows.py:39-41` copies `PrismShadeDepthStub.dll` only **if it exists**.
+- `kit.rs:97-99` reports `injector`, `overlay`, `addon_file`, `reshade` — never the stub.
+- `depth.rs:165-168` hard-fails at Start when the stub is missing.
+
+So a kit can pass `inspect`, packaging and verification without the one file the depth route cannot
+run without; the failure appears in the user's session instead of the build. `docs/open-issues.md`
+already records the same class ("exactly how the depth stub went out with two exports missing") and
+says `stage-test-kit.ps1` is run by hand.
+
+One manifest — role image, stub, add-on, ReShade proxy, optional components, hashes — read by all
+six gates, is the structural fix.
+
+## 9. S2 — offsets identity is split from the merged image
+
+`offsets.rs` still invokes the pre-merge binary and subcommand:
+
+```rust
+// :179
+let host = kit_dir.join("prismshade-injector.exe");
+// :111
+command.arg("dump").arg(pid.to_string()).arg(entry);
+```
+
+The merged role is `--inject dump …` (`MSWindowsInjector.cpp:612`). A merged-only kit fails this
+path exactly as it fails depth, with a different error message.
+
+Two identity weaknesses are independent of the merge:
+
+- The key is read from the **installed** client on disk (`offsets.rs:70-73`), not from the running
+  process; a portable client (this repo's test clients live in `Downloads`) can be a different build
+  from the installed one, and the dump is still filed under the installed key.
+- `describe()` sets `cached` to the installed key whenever any route file exists
+  (`offset.rs:92`), without reading the dump's own key. The UI can say "cached for this build" about a
+  file written for another build. `outdated` is computed separately and correctly, so this is a
+  reporting lie rather than a wrong binary, but it is the same identity surface.
+
+The PE key itself (`TimeDateStamp-SizeOfImage`) is the right choice and matches the injector's
+validation; keep it.
+
+## 10. S2 — depth has four transports and three discovery paths
+
+Carriers:
+
+1. `\\.\pipe\PrismShadeDepth-<pid>` — `DepthHeader` + payload (`MSDepthPacket.h:20-40`,
+   `MSOverlayFeed.cpp:75-121`).
+2. Bridge page `BridgeFrame` / `BridgeSharedDepth` (`MSDepthPacket.h:45-117`), read via
+   `%TEMP%\prismshade-bridge-<pid>.txt` (`MSOverlayFeed.cpp:286`).
+3. Proxy named section `Local\PrismShadeProxyDepth-<pid>` (`windows/proxy/MSProxyDepth.cpp`).
+4. Shared texture NT handle carried in the bridge record (GPU payload).
+
+The build declares the bridge the only publisher — `PRISMSHADE_ALLOW_PIPE_PUBLISHER` defaults OFF
+and `windows/CMakeLists.txt:384-387` says "the bridge page is the only publisher" — while the
+overlay's primary read loop is the pipe, with the bridge as a stand-down-when-pipe-is-fresh fallback
+(`MSOverlayFeed.cpp:270-275`). Both paths are live in the current shipped shape.
+
+This is the largest structural weight in the subsystem: four readers, four failure modes, and the
+repo's history shows each one being debugged separately (`docs/re/2026-11-20-mv-shared-depth.md
+§12h.11`, `HANDOFF.md:1066-1087`).
+
+## 11. S2 — the bridge page has two descriptions
+
+`windows/bridge/MSBridgeLayout.h` exists because fields collided twice, and it says "every offset
+lives here now" (`:1-8`). It does not: the older shared-depth/colour block is still in
+`windows/transport/MSDepthPacket.h`:
+
+- `BridgeSharedOffset = 0x380` (`MSDepthPacket.h:117`) vs `psbridge::kFaultRecord = 0x760`,
+  `kSharedColorPage = 0x1DC0` (`MSBridgeLayout.h:14,97`).
+- `BridgeSharedColorOffset = 0x1DC0` (`MSDepthPacket.h:118`) duplicates
+  `psbridge::kSharedColorPage`.
+
+The compile-time overlap checks only cover `0xB60..0xB88` (`MSBridgeLayout.h:48-57`). Every other
+block is trusted by arithmetic. A new field still requires editing two headers, which is the
+condition the header was written to end.
+
+## 12. S2 — the control protocol has no build identity
+
+The packet is 72 bytes with a magic and a version byte (`MSControlState.h:40-45`); decoding accepts
+version 1 and validates flags/stage (`:58-79`). Nothing carries a kit build id, protocol revision
+beyond that byte, or the sender's role. A launcher from one build and a kit from another will
+handshake as long as the struct shape matches — and kit skew is exactly the failure the packaging
+notes keep recording.
+
+## 13. S2 — two targets, one output name
+
+`windows/CMakeLists.txt` produces both:
+
+- `PrismShadeRuntime.dll` — `add_library(PrismShadeRuntime SHARED …)`, `PREFIX ""` (`:388-396`).
+- `PrismShadeRuntime.exe` — `add_executable(runtime WIN32 …)`, `OUTPUT_NAME "PrismShadeRuntime"`
+  (`:178-187`).
+
+Both land in `${CMAKE_BINARY_DIR}/artifacts` (`:531-538`). MSVC's linker writes
+`$(OutDir)$(TargetName).pdb`, so the two Debug/Release builds contend for one `PrismShadeRuntime.pdb`;
+whichever links last wins and a debugger attached to the other image loads the wrong symbols. The
+hardened build suppresses PDBs (`prismshade_windows_harden`, `:117-131`), which hides it there.
+Give the images distinct names; the merged image replacing the legacy runtime name is also a human
+hazard (`kit.rs` looks for `PrismShadeRuntime.exe`, the controller requires
+`PrismShadeRuntime.dll`).
+
+## 14. S3 — the merge added a shape without retiring the old ones
+
+Seven executable targets remain: `prismshade-injector`, `injector`, `prismshade-depth-host`,
+`prismshade-depth`, `overlay`, `runtime`, `prismshade-render` (`CMakeLists.txt:150,196,214,226,233,
+357,178`). They compile the same role mains three ways: `MSRoleEntry.cpp` (single role),
+`MSRuntimeMain.cpp` (all roles), and test-only hosts. The merge was landed in the launcher and the
+role dispatch but not in the build graph or the kit, and the two halves have already drifted:
+`depth.rs` was changed, `offsets.rs` was not.
+
+`runtime` also contains the fixture harness (`tests/MSDepthHost.cpp` at `:186`), which means the
+shipped image carries self-test entry points and a write to `C:/Users/Public/ps_host_fault.log`
+(finding 2). Role images should be built from role sources, not from the test tree.
+
+## 15. S3 — bridge discovery has no process identity
+
+The mapper writes `%TEMP%\prismshade-bridge-<pid>.txt` (`windows/loaders/MSManualMap.cpp:3355`,
+`:6109`, `:6315`, `:6838`). The overlay reads it and opens `PROCESS_VM_READ` on that pid
+(`MSOverlayFeed.cpp:286-313`). The file carries no creation time, and `bridge_is_live` in the
+launcher compensates by comparing the file's mtime against the process start (`depth.rs:30-47`) —
+a heuristic over two clocks. A recycled pid with a stale file points the overlay at a different
+process; `ReadProcessMemory` then fails safely, but the route reports "no bridge" rather than "wrong
+process". Put the target creation time in the file, as the control protocol already does.
+
+## 16. S3 — signing identity does not include the new image
+
+`sign-build.ps1:4-11` and `sign-fresh.ps1:14` sign `prismshade-injector.exe`, `overlay.exe`,
+`PrismShadeProducer.dll` and the probe hosts. `PrismShadeRuntime.exe` is in neither list.
+`HANDOFF.md:2718-2724` records Smart App Control refusing an unsigned host on this machine. If SAC
+is strict, the merged image — the only entry point of the merged product — is the one file that is
+not signed.
+
+## 17. S3 — the decision and the docs were not updated
+
+No ADR covers the role merge; the index in `docs/README.md` still stops at 0039/0049 and omits
+0040-0048. `windows/TESTING.md` and `windows/README.md` instruct the user to run `injector.exe`
+(`TESTING.md:7,88,212`; `README.md:46,55,85`). The Rust kit test still creates `injector.exe`
+(`kit.rs:141`), so the test suite asserts the pre-merge contract. The rationale comment in
+`MSRuntimeModes.h:5-14` — "that is what MV does and it is the only way to keep our own code out of a
+folder" — is not supported: MV ships a separate external overlay and an in-client DLL, and the old
+multi-binary kit also kept code out of the client folder. The real reason is fewer files, which is
+fine; state that instead.
+
+---
+
+## What holds
+
+These are worth keeping as-is; the merge did not damage them.
+
+- **Role separation inside the image.** Each role owns its subsystem, role functions take no shared
+  mutable state, and argv dispatch is the right shape for one image
+  (`MSRuntimeModes.h`, `MSRuntimeMain.cpp`). Nothing in the merge mixes controller and overlay
+  globals.
+- **Process identity on the control channel.** pid + creation time + same account + same session,
+  checked on both ends, with a user-scoped pipe ACL
+  (`MSControlPipe.cpp:21-57,79-86`, `MSControlState.h:10-14`). This is stronger than the image-path
+  check that sits beside it; the path check is the part that broke, not the identity model.
+- **PE identity for offsets.** `TimeDateStamp-SizeOfImage` is stable across a rebuild of the client
+  and matches the injector's own validation (`offsets.rs:37-64`, `:230-232`). Auto-harvest keyed to
+  it is the right mechanism.
+- **The bridge layout header and its compile-time asserts.** The idea is correct even though the
+  coverage is incomplete (finding 11).
+- **The kit boundary.** Nothing is written into the client folder; the stub is mapped from the kit;
+  the ReShade proxy and add-on are loaded by name (`README.md`, `docs/re/2026-11-20-mv-shared-depth.md
+  §12h.11`). This survived the merge and should not be reopened.
+- **The merged image builds.** It exists in `out/windows-x64/artifacts` and links all role functions;
+  the blocker is downstream of CMake.
+
+---
+
+## Simplifications, in dependency order
+
+1. **One role-token table, two languages.** Define the tokens once (`controller`, `overlay`,
+   `inject`, `view`; drop `host` from the image) in a small header and a generated Rust constant,
+   and make every caller use it. Today `depth.rs` guesses `host`, `offsets.rs` calls a different
+   binary, and `kit.rs` has a third name. This one change fixes findings 1, 2, 9 and most of 7.
+2. **One kit manifest.** A `kit.json` naming the role image, stub, add-on, ReShade proxy, optional
+   components and hashes; `kit.rs`, `package_windows.py`, `verify_distribution.py`, the bootstrap,
+   `msdev.ps1`, `stage-test-kit.ps1`, `build-zip.sh` and `test_windows_package.py` all read it.
+   Delete the five lists. This fixes 4, 5, 8, 16 (sign whatever the manifest names) and the
+   "stale staging folder" class in `docs/open-issues.md`.
+3. **Control identity by build id.** Put the manifest's build id in `ControlMessage` and check it
+   with pid+creation; remove the `kit\injector.exe` path comparison. This fixes 3 and 12 and makes
+   kit skew fail with a named error instead of "controller unavailable".
+4. **One depth transport.** Keep the bridge page as the contract (the mapper owns it, the stub
+   writes it, the overlay reads it), carry the shared handle inside the record, and retire the pipe
+   publisher and the proxy-section fallback from the shipped read path — or make the pipe canonical
+   and delete the bridge reader. Do not keep both live. This collapses 10 and reduces 11 to one
+   header.
+5. **One build target for every role.** Ship `PrismShadeRuntime.exe` plus `PrismShadeDepthStub.dll`,
+   `PrismShade.addon`, `dxgi.dll` and ReShade's files. Build the legacy single-role targets and the
+   fixture host only under `BUILD_TESTING`, and keep `MSDepthHost.cpp` out of the shipped image.
+   This fixes 13, 14 and the shipped-fixture part of 2.
+6. **A role marker the OS can see.** Until the launcher stops identifying roles by process name,
+   give each role a window class or named object (`PrismShadeRole-controller-<pid>`), and match on
+   the command line during enumeration. This fixes 7 and the `--host`-counts-as-overlay class in
+   finding 15's neighbourhood.
+7. **One page layout.** Move the remaining `BridgeSharedOffset`/`BridgeSharedColorOffset` constants
+   into `MSBridgeLayout.h`, include it from `MSDepthPacket.h`, and add a static assert per block
+   against its neighbour. This finishes 11.
+
+---
+
+## Not checked
+
+- The merged image was not built here from source (`windows/build-msvc` predates it), not mapped
+  into a client, and not exercised against ReShade. The only execution was the argument-vector check
+  in finding 1.
+- Manual-map, stub, hook and profile internals are outside this review; see
+  `reports/audit/02-depth-stub.md`, `03-manual-map.md`, `23-threading.md`.
+- The Tauri side was read for role and kit wiring only; the React window and installer pages were
+  not reviewed.
+
+
+---
+
+## 28-style
+
+# Audit 28 — Style: dead code, duplication, naming, function length, comments
+
+Read-only audit of `windows/` and `launcher/`. Nothing was edited, built, or run.
+Every finding names the file and line it sits on. Method: full read of the large
+translation units (`MSManualMap.cpp`, `MSMenu.cpp`, `MSDepthStub.cpp`,
+`MSExternalDepth.cpp`, `MSWindowsOverlay.cpp`, `MSWindowsController.cpp`,
+`MSLoaderInject.cpp`, `MSWindowsInjector.cpp`, `launcher/src-tauri/src/*.rs`,
+`launcher/src/*`), plus repository-wide `git grep` for every symbol a finding
+claims is unused or duplicated. Build output under `windows/build-*` was ignored
+(it is untracked and `.gitignore`d, correctly).
+
+Assessment up front: the code is more disciplined than most at this size. Comments
+are overwhelmingly *why* comments, naming inside `windows/` is consistent per
+module (`ms_*` / snake_case in the add-on, `ps_*` in the proxy, PascalCase only on
+Win32 entry points), and the launcher UI is factored into real components. The ten
+items below are the exceptions worth paying for — five of them remove code outright.
+
+---
+
+## Ranked findings
+
+| # | Value | Area | One line |
+|---|---|---|---|
+| 1 | High | `MSManualMap.cpp` | `map_internal` is 2,532 lines in one function; ten banner-delimited stages already name the split |
+| 2 | High | Preset list I/O | The `Techniques=` reader/writer and library mirror exist four times, with three different behaviours |
+| 3 | High | Loaders | Remote read/write/protect and module/export lookup exist in three loaders under three names |
+| 4 | High | Dead code | 181 lines of functions with no caller in the repository, plus their forward declarations |
+| 5 | Med | Case folding | ASCII lowercase is hand-rolled 12 times in 5 files; a helper already exists in one of them |
+| 6 | Med | Entry points | Nine functions average 416 lines (`external_command` 843, `prismshade_overlay_main` 821) |
+| 7 | Med | Launcher UI | Five exported components/functions are never imported; one dead local in `start_session` |
+| 8 | Med | Launcher HTTP | `dlss5::fetch` and `shaders::fetch_archive` are the same function twice |
+| 9 | Med | Comments | Stale `[[maybe_unused]]` on live code, one comment on the wrong function, doc comments that restate the signature |
+| 10 | Low | Launcher naming | Tauri commands mix three verb schemes; three places resolve the kit folder with different rules |
+
+---
+
+## 1 — `map_internal` is 2,532 lines and already knows its own stages
+
+`windows/loaders/MSManualMap.cpp:3058-5590`
+
+Ten stages are marked with banner comments and local scopes. Their sizes:
+
+| Stage | Lines | Span | Size |
+|---|---|---|---|
+| 1 read file | 3060-3118 | 59 |
+| 2 create section + map | 3119-3168 | 50 |
+| 3 virtual-layout shadow | 3169-3192 | 24 |
+| 4 entry RVA | 3193-3215 | 23 |
+| 5 relocs/imports/export erase/cookie | 3216-3249 | 34 |
+| 6 completion event | 3250-3258 | 9 |
+| 7 payload + entry stub | 3259-3301 | 43 |
+| bridge page | 3302-3626 | 325 |
+| trampoline page (holds stage 8, "start the entry" at 4200) | 3627-4561 | 935 |
+| 9 wait for completion | 4562-4650 | 89 |
+| 10 restore the thread (`--dump` handling inside) | 4651-5590 | 940 |
+
+Stages 9 and 10 are inflated by diagnostic branches that only run under
+`PRISMSHADE_DUMP_*`-style flags; they are the reason the tail is 940 lines rather
+than 60. The file's own header comment (`:35-46`) already lists the algorithm as
+nine steps — the code outgrew the comment.
+
+Cleanup: a `MapContext` holding `process`, `pid`, `image`, `nt`, `remoteBase`,
+`control`, `bridge`, `trampolineBase`, `doneSequence`, then one function per stage
+returning `bool`. Target roughly: `map_image`, `build_payload`, `start_entry`,
+`wait_and_restore`. No behaviour change is needed to do it; the stages already do
+not fall through except by shared locals.
+
+Risk: this is the hottest, most fragile path in the repo. Extract mechanically,
+one stage per commit, with `prismshade_map_bench` in between.
+
+---
+
+## 2 — The preset `Techniques=` list is parsed/written four times
+
+| Site | What it does | Divergence |
+|---|---|---|
+| `windows/addon/MSMenu.cpp:850-920` | reads `Techniques=`, lowercases the filename after `@`, walks `user-effects`, copies matches into the live search path | copies, checks `exists` first |
+| `windows/controller/MSWindowsController.cpp:142-223` | same parse and lowercase, same walk, links instead of copies, different root | `link_file` + `mirror_tree`, duplicate of the add-on logic |
+| `launcher/src-tauri/src/dlss5.rs:489-527` | `split_list` / `edit_list_line`: add or remove one token, preserve order and line endings | removes, dedupes exact match, no case handling |
+| `launcher/src-tauri/src/shaders.rs:225-257` | `add_preset_token`: append only, reimplemented with `replace_range` | never removes; case-sensitive; does not dedupe differently-cased duplicates |
+
+Both C++ copies are named `mirror_preset_effects` and do different jobs (one
+per-preset mirror, one per-session mirror); one is `static` in the controller, the
+other is a file-scope function in the add-on. A reader grepping the name gets two
+answers.
+
+The behavioural gap is real, not cosmetic: the launcher can write
+`Techniques=MyEffect@MyEffect.fx` while the C++ side matches by lowercased
+filename. That only works because Windows is case-insensitive on the filesystem;
+the string comparison itself is not.
+
+Cleanup: one C++ helper (`preset_techniques(path)` returning
+`vector<string>` of lowercased filenames) used by both mirrors; one Rust helper
+(`edit_technique_list(&mut String, token, present)`) used by `dlss5` and
+`shaders`. `edit_list_line` is already the more complete of the two Rust copies —
+delete `add_preset_token` and call it.
+
+---
+
+## 3 — Remote process primitives are duplicated across three loaders
+
+| Primitive | `MSManualMap.cpp` | `MSLoaderInject.cpp` | `MSWindowsInjector.cpp` |
+|---|---|---|---|
+| read | `read_remote` `:165-171` (NtReadVirtualMemory) | `read_remote` `:70-77` (ReadProcessMemory) | — |
+| write | `write_remote` `:152-163` (NtWriteVirtualMemory) | `write_remote` `:79-86` | — |
+| protect | `protect_remote` `:184-185` | `protect_remote` `:88-95` (VirtualProtectEx) | — |
+| module base | `remote_module_base(pid, wchar_t*)` `:1337-1349` | same name, same body `:97-115` | `module_base(process, wstring, exactPath, error, retries)` `:30-54` |
+| export | `remote_export_address(pid, module, name, out)` `:1354+` | `remote_export(process, base, name)` `:117+` | — |
+
+The two `remote_module_base` bodies are the same toolhelp loop written with two
+handle idioms (`Handle` RAII vs raw `CloseHandle`). The two export resolvers take
+different inputs and return different types, so neither can replace the other as
+written, but they answer the same question. `MSWindowsInjector`'s `module_base`
+is the only one with retry/backoff and exact-path matching — the other two can
+return 0 on a snapshot race and do.
+
+Cleanup: one `windows/loaders/MSRemote.h/.cpp` owning a `RemoteProcess` handle and
+`base(name)`, `export(base, name)`, `read`, `write`, `protect`. Pick one memory
+primitive for the shared path (the direct-syscall layer is the stated posture,
+`MSNtSyscall.h:5-15`), keep the raw-Win32 variant only where the syscall stub is
+not linked in.
+
+Naming: one function called `remote_module_base` and one called `module_base`
+doing the same thing is how a future reader picks the wrong one.
+
+---
+
+## 4 — 181 lines of dead functions, all with zero callers
+
+Verified with `git grep -w <name>` across `windows/`, `launcher/`, `tools/`,
+`docs/`: each name appears only at its definition (plus the forward declaration
+where noted).
+
+| Function | Location | Lines | Notes |
+|---|---|---|---|
+| `draw_library` | `MSMenu.cpp:4278-4331` | 53 | superseded by `library_rows` `:2337-2374`; forward decl at `:2330` is `[[maybe_unused]]` |
+| `draw_status_foot` | `MSMenu.cpp:4015-4034` | 19 | its own banner says the foot was removed; `:4050` says "the foot went away with the rest of the old chrome" |
+| `scale_output_rect` | `MSWindowsOverlay.cpp:365-398` | 33 | `requested_output_height` is used, this consumer of it is not |
+| `is_readable` | `MSDepthStub.cpp:871-879` | 8 | the stub's real checks are `SEH`-guarded reads, not `IsBadReadPtr` |
+| `resolve_format` | `MSDepthStub.cpp:1239-1247` | 8 | `resolves_to_r32` at `:1225` is the live path |
+| `put_u64` / `get_u64` | `MSDepthCodec.cpp:92`, `:102-108` | 1 + 6 | `put_u32`/`get_u32` are used; the 64-bit pair never was |
+| `find_pool_callbacks_template` | `MSTpDispatch.cpp:656-704` | 48 | `dispatch_via_direct_tp` `:706` uses a different route |
+
+Also dead with `draw_library`: the `library_search[64]` field
+(`MSMenu.cpp:269`), read only inside the dead function, and the `[[maybe_unused]]`
+forward declaration at `:2330` that exists solely to silence its own warning.
+
+None of these are called from tests either, so removal is zero-risk. `is_readable`
+and `resolve_format` sit inside the stub's file-wide anonymous namespace, so no
+external consumer can exist.
+
+---
+
+## 5 — ASCII case folding is hand-rolled 12 times in 5 files
+
+| File | Lines |
+|---|---|
+| `windows/addon/MSMenu.cpp` | 876, 894, 2349, 3785, plus `ascii_lower` defined at 4094 (after all its callers) |
+| `windows/addon/MSMenuModel.cpp` | 304, 335, 339, 371, 856 |
+| `windows/addon/MSEffectFiles.cpp` | 23-30 (`lowercase`) |
+| `windows/controller/MSWindowsController.cpp` | 177, 192 |
+| `windows/hardening/MSSpoof.cpp` | 95 |
+
+Two idioms: the `c >= 'A' && c <= 'Z'` loop and `std::tolower` with an `unsigned
+char` cast. They agree on ASCII, so this is duplication rather than a bug — except
+that `MSMenuModel.cpp:335` and `:371` mutate in place and `:304` compares, so the
+copies are not even the same operation with different names.
+
+`MSMenuModel` is already a static library (`CMakeLists.txt:105`) linked into the add-on at `CMakeLists.txt:464`, and owns
+`same_ignoring_case`; `MSMenu::ascii_lower` belongs there as `lower_ascii`, with
+`MSEffectFiles::lowercase` and the controller's inline loops calling it. MSSpoof
+is a separate static library and can keep its own (one copy).
+
+Note: `MSMenu.cpp:4094` defining the helper 700 lines after the first hand-rolled
+copy at `:876` is the tell — the helper was added later and the old sites were
+never revisited.
+
+---
+
+## 6 — Nine functions over 170 lines; three command entry points over 800
+
+| Function | Location | Lines |
+|---|---|---|
+| `external_command` | `MSExternalDepth.cpp:1056-1899` | 843 |
+| `prismshade_overlay_main` | `MSWindowsOverlay.cpp:648-1469` | 821 |
+| `capture_start` | `MSDepthCapture.cpp:1150-1592` | 442 |
+| `run_init` | `MSDepthStub.cpp:3908-4282` | 374 |
+| `prismshade_controller_main` | `MSWindowsController.cpp:1147-1447` | 300 |
+| `prismshade_inject_main` | `MSWindowsInjector.cpp:600-896` | 296 |
+| `install_context_capture` | `MSManualMap.cpp:1050-1301` | 251 |
+| `resolve_remote_hook_targets` | `MSManualMap.cpp:2384-2624` | 239 |
+| `watch` | `MSWindowsController.cpp:881-1059` | 178 |
+
+`external_command` is a linear script (parse args → attach → start server → load
+ReShade → wait for swapchain → loop → dumps) with no subcommands, so the split is
+by phase, not by dispatch. `prismshade_inject_main` is one long `if` chain over verbs (`dump`, `rehunt`,
+`arm`, `hold`, `poolprobe`, `loadlib`, `launchsection`, `bringup`, `setmode`,
+`manual`, `probe`, `runtime`, `watch`) and would read better as a
+`{name, function}` table plus one function per verb — the argument parsing of
+each verb is already separable. `prismshade_controller_main` is the same problem
+with flags (`--watch`, `--observe`, `--attach`, `--prepare`, `--depth`, …)
+instead of verbs.
+
+`watch` is the one to do first: its 178 lines contain a process-exit branch, a
+windowless watchdog, adoption of new clients, preparation, and renderer restart,
+all inside one `while` and one `try`. Extracting the body of the per-session
+`else` branch alone removes about 70 lines.
+
+Do not split `prismshade_overlay_main` purely by line count — it is one window's
+lifetime and the locals are shared. It already has one clean boundary: setup runs
+to `:843`, the frame loop begins at `:844`. Extract the setup half into
+`open_overlay_window` and leave the loop as the function's body.
+
+---
+
+## 7 — Launcher: five exports nobody imports, one dead local
+
+| Symbol | Location | Lines |
+|---|---|---|
+| `Modal` | `launcher/src/components/Modal.tsx:15-62` | 48 | never imported; `styles.css:1524` keeps its styles alive |
+| `Aurora` | `launcher/src/components/Shader.tsx:49-72` | 24 | `Backdrop` and `Panel` are used, `Aurora` is not |
+| `Tip` | `launcher/src/components/controls.tsx:111-124` | 14 | no caller; `@radix-ui/react-tooltip` is imported only for it |
+| `useNow` | `launcher/src/hooks/useNow.ts:3-9` | 7 | whole file unused |
+| `colourOfImage` | `launcher/src/colour.ts:52-90` | 39 | `dominantColour` is used, this wrapper is not |
+
+In `launcher/src-tauri/src/lib.rs:219-221`:
+
+```rust
+let scanning = dir.clone();
+let running = tauri::async_runtime::spawn_blocking(move || {
+   let _ = scanning;
+```
+
+`scanning` is cloned only to be dropped. The closure does not need `dir`, so both
+lines can go.
+
+Not dead, despite looking it: `devPreview.ts` and `DemoBar.tsx` — both are
+dynamically imported behind a flag at `main.tsx:18-19`.
+
+---
+
+## 8 — Two Rust HTTP fetchers with the same shape
+
+`launcher/src-tauri/src/dlss5.rs:194-214` and
+`launcher/src-tauri/src/shaders.rs:304-311`.
+
+Identical structure: `ureq::AgentBuilder::new().timeout(..).build()`, `.get(url)`,
+`.set("User-Agent", ..)`, `.into_reader().take(limit + 1).read_to_end`,
+length check, `Ok(bytes)`. Differences: 120 s vs 60 s timeout, different UA
+strings, different error wording, and the limit is a parameter in one and the
+module constant in the other.
+
+Cleanup: `launcher/src-tauri/src/http.rs` with
+`fetch(url, user_agent, limit, timeout)`. Both call sites keep their own error
+prefix. This also gives the two download paths one place to add retry or proxy
+handling later.
+
+---
+
+## 9 — Comments and attributes that now lie
+
+The codebase passes the "why not what" test almost everywhere; these are the
+places where a comment actively misleads.
+
+1. `MSWindowsController.cpp:142` and `:228` — `[[maybe_unused]] static void
+   mirror_preset_effects` / `mirror_loaded_effects`. Both are called at `:353-354`
+   inside the live `apply_session_settings` path. The attribute suppresses a
+   warning that cannot fire, and tells every reader these are dead. Remove the
+   attribute, not the functions.
+2. `MSMenu.cpp:2330` and `:4278` — the same attribute on genuinely dead
+   `draw_library`. Here the fix is the opposite: delete the function (finding 4).
+   Two opposite meanings for the same marker in one repo is the actual defect.
+3. `launcher/src-tauri/src/lib.rs:114-117` — "The name the greeting uses. The
+   Windows account name is what a person sees on their own machine…" sits directly
+   above `fn roblox_targets()`. The comment for `account_name` (`:125`) is at
+   `:114`; a second comment ("What can be booted…") is also at `:117`. Move the
+   greeting comment down one function.
+4. `MSMenu.cpp:4013-4014` — doc comment describing the pane foot, on
+   `draw_status_foot`, which nothing calls. The live `draw_depth_pill` comment at
+   `:4048-4050` explains the foot "went away with the rest of the old chrome",
+   which contradicts the comment 34 lines above it.
+5. `MSMenuShell.h:151` and `:155` — two adjacent row helpers carry the identical
+   doc line "Returns true when `value` changed." `shell_combo_row` additionally
+   clamps `*value` into `[0, count-1]` before drawing
+   (`MSMenuShell.cpp:1080`), which the doc does not mention and a caller passing
+   a stale index needs to know. Same pattern at `MSDepthProbe.h:40` ("Returns
+   true when the depth is validated") and `MSNtSyscall.h:88` ("Returns the number
+   written (0 on failure)") — the signature already says this; the failure mode
+   is what a caller needs.
+
+No action needed on the rest: `MSManualMap.cpp`'s 362 `log()` lines and the long
+run-history comments (e.g. `:3450`, `:3790`, `:5409`) are why-comments recording
+measurements, which is exactly what the house style asks for. Removing them would
+cost the next debugger the most valuable thing in the file.
+
+---
+
+## 10 — Launcher naming drift and two kit-folder resolvers
+
+Command names in `lib.rs` use three schemes side by side:
+
+| Scheme | Examples |
+|---|---|
+| `get_`/`save_` | `get_settings` `:110`, `save_settings` `:133` |
+| noun + `_status` | `kit_status` `:142`, `session_status` `:187`, `roblox_status` `:176`, `offsets_status` `:394` |
+| noun + verb | `captures_list` `:449`, `capture_presets` `:454`, `capture_set_preset` `:462` |
+| verb + bare | `open_overlay` `:432`, `stop_session` `:443`, `open_place` `:526` |
+
+`captures_list` vs `capture_presets` is the sharpest: one pluralises the noun, the
+other does not, and they are adjacent. The frontend mirrors both names in
+`api.ts`, so any rename touches two files per command and nothing else.
+
+Three ways to resolve the kit folder:
+
+```rust
+fn kit_dir(app: &AppHandle) -> Result<PathBuf, String>            // :60  payload first
+async fn session_status(...)  let dir = load_settings(&app)?.kit_dir  // :188 payload ignored
+fn dlss_kit(kit_dir: Option<String>) -> Option<PathBuf>           // :569 raw dir check
+```
+
+`start_session` uses `kit_dir` (the embedded payload wins); `session_status`
+reads the stored setting directly, so on a self-contained build it can look for
+logs in a folder the session is not using; `dlss5_status`, `dlss5_download` and
+`dlss5_install` use whatever path the UI sent through `dlss_kit`. `session_status`
+calling `kit_dir(&app)?` makes all three agree, and the DLSS commands should take
+`kit_dir(app)?` rather than a UI-supplied path — one line each.
+
+Also in the launcher: `colour.ts`/`dominantColour`/`AccentPicker`'s "Accent
+colour" use British spelling, while user-facing copy (`Onboarding.tsx:99`,
+"choose colors") uses American. The C++ side is uniformly `color`
+(`MSColorScale`, `MSMaterialColor`). Pick one for user-visible strings; the
+module name is not worth a rename on its own.
+
+---
+
+## Checked and clean
+
+- No checked-in build artefacts: `windows/build-msvc/` and
+  `windows/build-hardened/` are untracked and ignored (`.gitignore:7-8`).
+- No duplicate selectors across `styles.css` / `theme.css` / `windows.css` /
+  `effects.css` (411 selectors, none defined in more than two files).
+- The launcher pages (`Settings.tsx`, `Diagnostics.tsx`, `Dlss.tsx`) use the
+  shared `controls.tsx`/`Dropdown`/`WizardShell` components rather than
+  re-implementing rows; no copy-paste markup of size.
+- `api.ts` is a thin, consistent invoke wrapper; the only defect is the command
+  naming it mirrors (finding 10).
+- Per-module prefixes (`ms_`, `ps_`, `MS*`) are applied consistently; no mixed
+  PascalCase/snake_case *within* a module outside the sites in finding 5.
+- Tests are not audited for style here; `windows/tests/test_repository_coverage.py`
+  already enforces its own coverage rules.
+
+
+---
+
+## 30-regressions
+
+# Audit 30 — Regressions since `4cc99a6`
+
+Read-only regression audit. No code was changed. History read: `git log 4cc99a6..HEAD`,
+49 commits, 2026-11-22 22:55 to 2026-11-23 (all times UTC). Findings cross-reference
+`reports/audit/AUDIT.md` (defect detail) rather than repeating it.
+
+Line references are the tracked files at `HEAD` (`6bcf557`). The working tree was
+dirty during the read; two uncommitted edits to `MSMenu.cpp` and
+`MSWindowsController.cpp` are noted where they change a conclusion (§2.5).
+Everything else below is about committed history.
+
+Question asked: which features regressed **repeatedly** — depth, colour,
+supersampling, UI scale, effects visibility, frame generation — and what shared
+cause links them.
+
+Short answer: none of the six regressed on their own. Every one of them sits on
+top of the same four seams: the swap-chain size, the single OM detour, the
+user-effects/kit-mirror split, and a settings chain with no single owner. Each
+feature has been fixed several times because each fix was verified in a live
+session rather than against the contract it was breaking.
+
+---
+
+## 1. Timeline — the churn in order
+
+Chronological, base first. Feature tags: **D** depth, **C** colour, **S**
+supersampling/output scale, **U** UI scale, **E** effects visibility, **F** frame
+generation.
+
+| Time | Commit | What happened | Tags |
+|---|---|---|---|
+| 22:55 | `8a1ff95` | Colour exporter moved into the stub (it had been compiled into a DLL the client never carries) | C |
+| 23:02 | `3460063` | Colour published from the OM detour — Present is not hooked on this route | C |
+| 23:19 | `63fad9c` | Colour moved to slot 33, "the body that actually runs" | C |
+| 16:08 | `df06181` | Frame gen/output scaling never reached the overlay: `start_renderer` skipped `apply_session_settings` | F |
+| 16:41 | `621cc7a` | Frame gen motion gate added (32×32 readback, skip while moving) | F |
+| 16:43 | `7ae6c5e` | Motion gate reverted, two minutes later; sharpen softened | F |
+| 16:45 | `a715d52` | Supersampling: swap chain renders above the window | S D |
+| 17:29 | `6d1a605` | **Revert supersampling** — menu shrank to ¾, depth copy stopped matching | S U D |
+| 17:37 | `9024f86` | Supersampling back with `PRISMSHADE_UI_SCALE`; "depth had been dying with the colour lane" | S U D C |
+| 17:50 | `73b4dc2` | **Revert supersampling again** — depth is native-only until the effect chain can be inserted after the upscale | S D |
+| 18:07 | `230d67e` | Colour lane switched off behind a bridge word: "it was destabilising depth" | C D |
+| 18:32 | `8684cb8` | Supersampling back (third time), `SV_Depth` path for the size difference | S U D |
+| 18:44 | `06e8953` | UI scale was published before the window had a size, so the add-on never saw it | U S |
+| 19:21 | `1417ba6` | Library rows moved into the effects scroll; 400-row cap | E |
+| 19:27 | `4752ff6` | 4K supersampling option + "wasted on 1080p" warnings | S |
+
+Pre-base commits in the same loop (still the reason the window starts where it
+does):
+
+| Commit | What happened | Tags |
+|---|---|---|
+| `1ea33a0` | Compose larger, present at window | S |
+| `19163dd` | **Revert** — it scaled the menu with the picture | S U |
+| `4e4973f` | Frame gen: interpolated present at 2×, behind a switch | F |
+| `d76a335` | Frame gen was never reaching the controller-started overlay | F |
+| `7054f9f` | Mirror only the preset's effects (startup was compiling 665 files) | E |
+| `f3e3645` | Library page lists installed-but-unloaded effects | E |
+| `4cc99a6` | **Revert to full mirror** — "the selective mirror made the library invisible" | E |
+
+---
+
+## 2. Regression ledger, feature by feature
+
+### 2.1 Depth — 3 losses, 1 still open
+
+Losses in the window:
+
+1. **`6d1a605`** — the supersampled swap chain made the depth attachment a
+   different size from the client's shared surface, so the copy no longer matched
+   and depth disappeared. `resize()` had already been changed to set
+   `width_/height_` to the buffer size, so nothing downstream could tell the two
+   sizes apart.
+2. **`230d67e`** — the colour copy was killing the bind that depth rides on. The
+   commit says it plainly: colour "was destabilising depth from its own detour,
+   and depth matters more than a lane that has never published." Colour was
+   switched off by default.
+3. **`9024f86`** — the actual mechanism: the colour copy ran **before** the
+   client's own `OMSetRenderTargets`, and one exception there skipped the bind
+   *and* the depth capture for that frame. Moved last, behind its own guard.
+
+Defensive work that is really regression containment: `73b4dc2` pinned the swap
+chain to the window so depth could not be lost to a size mismatch; `8684cb8`
+added a second depth path (`SV_Depth` sampled from the client surface when the
+copy cannot match).
+
+Current state at HEAD:
+
+- copy path only when `source.Width == target.Width && source.Height ==
+  target.Height` (`windows/overlay/MSOverlayRender.cpp:665-680`); otherwise the
+  draw runs as **32 fullscreen bands** (`:748-762`) so ReShade's Generic Depth
+  heuristic sees depth-using draws. That is the price of supersampling with
+  depth on: 32 draws at the *render* resolution.
+- shared surface, once seen, is the only source; a missed key costs a frame of
+  the same surface (`:640-650`), 6 ms `AcquireSync`.
+- `open-issues.md` §1 is still open: MXAO trailing ghosts, waiting on a `FRAME`
+  line from an affected machine.
+
+So depth has been lost twice by the colour lane and twice by geometry, and its
+last two "fixes" were reverts of the feature that broke it.
+
+### 2.2 Colour — 11 code commits, "has never published"
+
+Order of attempts, each one a different theory of which code runs:
+
+1. `8a1ff95` — exporter lived in `bridge/MSDepthCapture.cpp`, compiled into the
+   runtime and the injector, **not** into the image the client carries. The record
+   stayed empty.
+2. `3460063` — moved to the OM detour because Present is not hooked on the
+   read-only route. Added a separate frame counter because the shared frame
+   number never moved.
+3. `63fad9c` — the host patches slot 33
+   (`OMSetRenderTargetsAndUnorderedAccessViews`), not `OMSetRenderTargets`; the
+   new body was in code the client never calls.
+4. `32370d5` — the OM detour returned early when the depth argument was null,
+   which is the normal call in this client, so the copy never ran and wrote no
+   refusal either.
+5. `230d67e` — switched off behind a bridge word because it was destabilising
+   depth.
+6. `74df84f`, `eaeca90` — log the gate, the missing bridge and the detached
+   context.
+7. `58a657d` — colour branch number rides the depth record so a refusal cannot
+   stay silent.
+8. `df36ae9`, `569772a` — accept 10-bit/16-bit-float, record the shape of each
+   bind target.
+
+Current state at HEAD:
+
+- enabled only while the consumer writes 1 at bridge `0x1E80`
+  (`windows/stub/MSDepthStub.cpp:623-627`);
+- one copy per 100 ms (`colour_due`, `:584-588`) — separate from the frame rate;
+- first render target of a bind, only if its shape matches the swap chain
+  (`:590-612`); falls back to the back buffer, then to the bound target
+  (`:535-574`);
+- refusal codes 0–13 written to `BridgeColorStatus`.
+
+Latent bug in the same lane: the request word is written **once per host
+lifetime**, not once per target process — `static bool asked` survives a pid
+change in `windows/external/MSExternalDepth.cpp:498-504`. A second client in the
+same host session never gets a colour request, and the lane stays off with no
+error.
+
+`open-issues.md` §"Open work: effects under the UI" is still open. Colour has been
+"fixed" more times than any other feature in the window and has still never been
+confirmed publishing in a live session by the record itself.
+
+### 2.3 Supersampling / output scale — on, off, on, off, on in 107 minutes
+
+| Commit | Direction | Reason |
+|---|---|---|
+| `a715d52` 16:45 | on | window was grown then clamped to the monitor, so 1440 on 1080 never upscaled |
+| `6d1a605` 17:29 | off | menu at ¾ size; depth copy stopped matching |
+| `9024f86` 17:37 | on | UI scale handshake + `SV_Depth` depth |
+| `73b4dc2` 17:50 | off | "depth is native-only until upscaling can be inserted after the effect chain" |
+| `8684cb8` 18:32 | on | same restore as `9024f86`, with more logging |
+| `06e8953` 18:44 | on (fix) | UI scale was published before the window had a size |
+| `4752ff6` 19:27 | on (extend) | 4K option and the wasted-on-1080p warnings |
+
+The same block of `resize()` was added, deleted, re-added, deleted, re-added.
+Diff `a715d52` against `8684cb8`: the second restore is the first one plus
+`windowHeight_` and `window_height()`. Two features' worth of state was bolted
+onto a function that had one job, to make the same feature work a second time.
+
+Current state at HEAD:
+
+- `resize(w,h,renderHeight)` scales the buffer, keeps `windowHeight_`
+  (`MSOverlayRender.cpp:189-206`);
+- the early-out compares the **scaled** size (`:206`), so a change of the
+  requested height with an unchanged window still resizes — correct, but only
+  because both values are computed at the top;
+- Present downscales; the shader applies the unsharp mask at the *upscale* ratio
+  and the box filter on the *downscale* path (`:121-146`);
+- notes in the UI state when a 4K request is wasted on a 1080p display
+  (`launcher/src/pages/Settings.tsx`);
+- turning output scale on silently turns frame generation on
+  (`onChange` couples them).
+
+### 2.4 UI scale — 6 fixes, and one branch that has never run
+
+Broken by:
+
+1. `19163dd` (pre-base) — composing larger scaled the menu with the picture.
+2. `6d1a605` — menu drawn in swap-chain pixels came out at three quarters.
+3. `06e8953` — the ratio was published before the window had a size, so the
+   add-on read nothing.
+4. `e748158` — not scale at all: OptiScaler shipped as `winmm.dll`, the overlay
+   imports winmm, so a second presenter drew on top of ours: "the doubled UI."
+
+Current state at HEAD, and this is a live defect:
+
+- `MSWindowsOverlay.cpp:897-904` publishes the ratio **before**
+  `renderer->initialize` (`:921`), when `window_height()` is still 0. The
+  condition can never be true; the `else` always runs and clears the variable.
+  It is dead code that reads as the real handshake.
+- The real publish is per frame at `:1299-1306`, and the add-on reads it live
+  (`MSMenu.cpp:3510-3518`).
+- ReShade's own pages still draw at swap-chain scale — accepted in `9024f86`
+  and never fixed; the pinned-overlay note in `open-issues.md` still applies.
+
+Two implementations of the same publish, one of them dead, with a comment
+claiming it is the one that matters.
+
+### 2.5 Effects visibility — mirror policy flipped 3×, page moved 4×
+
+Mirror policy:
+
+| Commit | Policy | Stated reason |
+|---|---|---|
+| `7054f9f` | preset-only | 665 files compiled in 95 s; `SkipLoadingDisabledEffects` ignored by ReShade 6.8 |
+| `4cc99a6` | full | "the selective mirror made the library invisible" |
+| `e748158` | preset-only + `loaded-effects.txt` | 3-minute startup; `DLSS5_Feed.fx` alone took 48 s |
+
+Page placement:
+
+| Commit | Placement |
+|---|---|
+| `f3e3645` | separate Library page with Add |
+| `6d1a605` | "Installed, not loaded" section under the loaded list |
+| `230d67e` | separate tab removed; list inside the effects page |
+| `1417ba6` | rows moved into the same scroll, 400-row cap, Load per row |
+
+Path mismatch "fixed" twice, in opposite directions: `b9eca47` moved the Load
+button's destination from `Shaders\User` to the search root, on the stated
+grounds that the preset mirror writes to the root. It does not: the controller's
+`defaults()` has passed `shaders / L"User"` to the mirror since `7054f9f`, and a
+preset effect lands at `Shaders\User\Community\…`. HEAD therefore has the same
+effect copied to two different parents — `Shaders\…` from Load,
+`Shaders\User\…` from the mirror — both visible under the one recursive glob,
+which is a duplicate load, not a missing one. The uncommitted working tree flips
+the Load target back to `User`. The two justifications cannot both be true, and
+nothing in the tree can settle it except a test.
+
+Also in this lane: `326aef4` (Load reloads but ReShade does not rescan the
+search path — reselecting the preset is the full reload).
+
+Current state at HEAD:
+
+- `refresh_library` scans `user-effects\Shaders`, `user-effects` flat, and the
+  kit's live `Shaders` tree by hand (`MSMenu.cpp:4133-4178`);
+- `library_rows` renders it inside the effects scroll (`:2337-2373`);
+- `draw_library` still exists with its own search box and an "Add" button and is
+  `[[maybe_unused]]` — dead, but compiled and still a plausible landing site for
+  the next edit;
+- `add_library_effect` copies to the search root — the disagreement above — and
+  reselects the preset;
+- the controller mirrors `mirror_preset_effects` + `mirror_loaded_effects` (both
+  called from `defaults()`), and both are marked `[[maybe_unused]]` despite being
+  called, plus `mirror_tree` for textures.
+
+The durable truth (`user-effects`) and the disposable truth (the kit mirror)
+live in two directories with two lifetimes — the kit is deleted on exit
+(`3abc5ba`). Every "library is empty" report is one of those two being read
+while the other was meant.
+
+Note that a tested module already exists for exactly this: `MSEffectFiles.h`
+(`search_folders`, `find_effect_files`, `searched`, `duplicate_effects`) with
+tests at `MSMenuModelTests.cpp:667-723`. The library scanner does **not** use
+it; it re-implements a recursive walk with its own dedupe.
+
+### 2.6 Frame generation — propagation fixed twice; heuristic lasted 2 min
+
+1. `d76a335` (pre-base) — launcher passed the flags to an overlay the controller
+   had already started. Launcher now writes `Session.ini`; controller reads it
+   before creating the overlay.
+2. `df06181` — same class again on the automatic path: `start_renderer` never
+   called `apply_session_settings`, so `frameGeneration=1` stayed in the file.
+   "The overlay log had no OUTPUT line at all, which is the tell."
+3. `621cc7a` → `7ae6c5e` — a 32×32 centre readback decided whether the
+   interpolated present was safe; reverted two minutes later as too coarse.
+4. `402ce89` — a Statistics card, so the presented rate is measured, not
+   inferred.
+
+Current state at HEAD: two presents per captured frame whenever
+`frameGeneration_ && previousColorView_` (`MSOverlayRender.cpp:727-733`); no
+motion gate; the cross-fade at 0.5 is the documented limit
+(`open-issues.md` §6). Propagation at HEAD has two writers — `Session.ini` for
+the controller (`MSWindowsController.cpp:603-644`, called at `:660` and `:692`)
+and direct env in `launcher/src-tauri/src/control.rs:60`. The renderer reads the
+env once at start (`MSWindowsOverlay.cpp:687-689`), the add-on reads it once
+statically (`MSMenu.cpp:3520-3527`).
+
+---
+
+## 3. Root causes
+
+Six. The first four are seams; the last two are why the seams keep reopening.
+
+### RC1 — One number serves four contracts: the swap-chain pixel size
+
+`width_/height_` are simultaneously:
+
+1. the effect/UI coordinate space (ReShade draws in swap-chain pixels),
+2. the depth attachment size, and therefore the key that decides whether the
+   client's shared surface can be copied at all,
+3. the comparison key for the "nothing to do" early-out in `resize()`,
+4. the space the capture is presented into.
+
+Changing it to implement supersampling therefore silently rescales the menu and
+silently breaks the depth copy. That is exactly `6d1a605` and `19163dd`, and the
+reason `9024f86` and `8684cb8` had to invent two separate compensations
+(`PRISMSHADE_UI_SCALE`, `SV_Depth`) in the same commit.
+
+The fix shape is not another compensation: the buffer size and the presentation
+rect are different concepts, and the depth key should be the *client surface*
+size, not the attachment size.
+
+Evidence: `a715d52`, `6d1a605`, `9024f86`, `73b4dc2`, `8684cb8`, `06e8953`,
+`4752ff6`; `MSOverlayRender.cpp:189-206`, `:665-680`.
+
+### RC2 — One detour, four jobs, no isolation
+
+`OMSetRenderTargets*` carries: the depth sample, the colour copy, the pass-ring
+record, and the relay to the client. A fault or an early return in any one job
+takes the others with it. Colour was added to a body depth already depended on,
+and depth paid for it twice.
+
+Evidence: `8a1ff95` (wrong module), `3460063` (wrong hook), `63fad9c` (wrong
+slot), `32370d5` (early return on a normal call), `230d67e` ("destabilising
+depth"), `9024f86` ("depth had been dying with the colour lane"). Current code
+still nests the jobs in one function (`MSDepthStub.cpp:1047+`), with colour
+after depth and behind a bridge word — ordered correctly, not isolated.
+
+### RC3 — Two directory truths, one of them disposable
+
+`%LOCALAPPDATA%\PrismShade\user-effects` is the person's; `<kit>\reshade-shaders`
+is the session's and is deleted on exit. Compilation reads the second; the
+library list reads the first; the preset mirror and the Load button write the
+second by two different rules — and have disagreed about the subdirectory twice,
+in opposite directions. Any change to the mirror policy or the target
+path changes what "installed" appears to mean.
+
+Evidence: `7054f9f`, `4cc99a6`, `e748158` (policy flips), `b9eca47` (target
+path), `326aef4` (no rescan), `3abc5ba` (kit removed on exit), `f3e3645`,
+`230d67e`, `1417ba6` (listing moved). The tested `MSEffectFiles` module exists
+and is bypassed.
+
+### RC4 — Settings have no single owner
+
+The same three values travel launcher settings → `Session.ini` → controller env
+→ overlay env, and are read at four different times: once in the launcher, once
+per session in the controller, once at overlay start, once statically in the
+add-on. Miss one hop and the feature runs on defaults with no error — which is
+`d76a335` (22 Nov 17:31) and `df06181` (23 Nov 16:08) in the same class,
+twenty-two hours apart.
+
+The UI scale has the same shape inside one file: published at `:897` (dead,
+before initialisation) and at `:1299` (live), with the add-on reading it live.
+
+Evidence: `d76a335`, `df06181`, `06e8953`, `9024f86`, `4752ff6`; `control.rs:60`
+vs `lib.rs:342-347`; `MSWindowsOverlay.cpp:897` vs `:1299`.
+
+### RC5 — Verification is a session log, not a contract
+
+Every fix in this window ships with a new log line and a sentence about what a
+session should show: `OUTPUT upscale=… framegen=…`, `COLOUR none reason=…`,
+`FRAME client=… swap=… dpi=… monitor=…`, `COUNTERS om33=…`. Useful, and still
+not a test. `open-issues.md` says it outright: "No automated test covers the
+overlay frame path: it needs a GPU and a live capture."
+
+What exists: packet codecs, colour scaler, menu model, frame pacer, window
+rules. What is missing: anything that runs `resize()`, `draw()`, the mirror, or
+the settings hop. So the first evidence that a fix worked is the next person's
+screen, and the first evidence it broke something else is also the next
+person's screen.
+
+The churn intervals make the point: `621cc7a`→`7ae6c5e` 2 minutes;
+`a715d52`→`6d1a605` 44 minutes; `6d1a605`→`9024f86` 8 minutes;
+`9024f86`→`73b4dc2` 13 minutes; `73b4dc2`→`8684cb8` 42 minutes.
+
+### RC6 — Duplicated implementations survive the pivot
+
+Each pivot leaves the old copy behind, still compiled, still plausible:
+
+- `library_rows` (live) and `draw_library` (dead, `[[maybe_unused]]`) — two
+  library UIs, two scan triggers, two search fields;
+- `mirror_tree`, `mirror_preset_effects`, `mirror_loaded_effects` — three
+  mirror policies in one file, the last two marked `[[maybe_unused]]` although
+  they are called;
+- UI scale published in two places, one impossible;
+- colour export called from both OM bodies, which is how `63fad9c` happened;
+- `interface_scale` sits under a comment that still says "read once: it cannot
+  change while the overlay is running" — the reader is now live.
+
+A fix lands in the copy the author was looking at. The other copy is what the
+next bug report hits.
+
+### The link between all six
+
+> A feature is only as reliable as the *contract* it was written against, and
+> here every contract is a side effect of another feature's implementation.
+
+Depth depends on the swap-chain size (supersampling), on the detour body
+(colour), and on the settings hop (output scale on/off). Colour depends on the
+same detour and on a handshake word. UI scale depends on the same size. Effects
+visibility depends on a mirror that supersampling does not touch but the kit
+lifetime does. Frame generation depends on the settings hop and shares the
+present path with supersampling. Four of six sit on the swap chain (depth,
+supersampling, UI scale, frame generation); three of six share the detour and
+the present path (depth, colour, frame generation); three share the settings hop
+(depth, supersampling, frame generation).
+
+---
+
+## 4. Tests that would have caught each
+
+Proposed, not written. Each names the earliest commit it would fail on, so it
+can be checked against history (`git checkout <commit>`, apply the test, expect
+red).
+
+### T1 — Swap-chain geometry contract
+**Catches:** `a715d52`, `6d1a605`, `9024f86`, `1ea33a0`/`19163dd`,
+`8684cb8`, `06e8953`, `4752ff6`.
+
+Extract the size decision from `OverlayRender::resize` into a pure function
+(window w/h, requested render height) → (buffer w/h, window h, ratio). Table
+test:
+
+- `(1920,1080,0)` → buffer 1920×1080, ratio 0;
+- `(1920,1080,1440)` → buffer 2560×1440, window 1080, ratio 1.3333;
+- `(1920,1080,2160)` → buffer 3840×2160, ratio 2.0;
+- `(1920,1080,720)` → unchanged (never downscale by request);
+- `(1920,1080,20000)` → unchanged (bound);
+- same request twice → early-out true;
+- window resize with unchanged request → early-out false.
+
+Plus the ratio check: publish function returns 0 until the client height is
+known, then the ratio. **The second assertion alone fails `06e8953`**, and the
+early-out assertion fails `6d1a605`/`73b4dc2` because two different contracts are
+being compared in one integer.
+
+Where: `windows/tests/MSOverlayGeometryTests.cpp`, new target linked against a
+small header. No GPU.
+
+### T2 — Depth survives the size difference
+**Catches:** `6d1a605`, `73b4dc2`, `8684cb8`, `9024f86`.
+
+WARP `ID3D11Device` + hidden window + blt-model swap chain (both exist in
+`MSDepthHost.cpp` already). Feed a 320×180 synthetic shared depth with a
+gradient; request a 2× render height; draw; read back the depth attachment.
+Assert: every pixel is in `(0,1)`, the gradient is monotonic along the axis it
+was built on, and depth is not the cleared `1.0`. Second case: same size →
+copy path taken (assert one draw, not 32). Third case: pointer-surfaces where
+the client publishes nothing → attachment keeps the previous frame, not the
+uploaded stand-in.
+
+This is the single test that would have caught the two reverts and proved the
+compensation works, instead of "depth went away" being discovered on a screen.
+
+### T3 — Frame generation present shape
+**Catches:** `621cc7a`, `7ae6c5e`, `df06181`.
+
+Same harness as T2. Import two frames differing by a known constant. Draw with
+generation on. Assert: `presented_` increases by 2 per draw; the first present's
+readback is the 0.5 blend of the two frames (within 1/255); the **count is
+identical whether the two frames are equal or differ** — that last assertion is
+the motion gate's epitaph, and it also pins the documented behaviour so nobody
+re-introduces a heuristic without deciding to.
+
+Propagation half, in T4.
+
+### T4 — Session settings reach the overlay
+**Catches:** `d76a335`, `df06181`, `4752ff6`.
+
+Extract the `Session.ini` parse into a pure function (it nearly is: keyword →
+env). Test: given `frameGeneration=1`, `outputHeight=1440`, `captureFps=sixty`,
+the resulting environment map has the three variables. Then a control-flow test
+that **every** path that creates the overlay calls it: `start()` and
+`start_renderer()` (or, cheaper and more honest, a repository test asserting
+`CreateProcess` for the overlay is reachable from only one helper that applies
+settings first). Add `p2160 → 2160` to the Rust mapping so the launcher enum
+cannot drift from the Windows parser.
+
+This is the only way the same bug cannot ship twice: `d76a335` and `df06181`
+were both "one start path missed the settings."
+
+### T5 — Mirror and library agree
+**Catches:** `7054f9f`/`4cc99a6`/`e748158` (policy), `f3e3645`/`230d67e`/
+`1417ba6` (visibility), `b9eca47` (path), `326aef4` (reload), `3abc5ba`
+(lifetime), and the duplicate scanners.
+
+Filesystem test in temp dirs, using `MSEffectFiles` rather than a new walker:
+
+1. library has `A.fx`, `B.fx`; preset names `A`. Mirror contains `A` only.
+   Listing contains `B` and not `A`.
+2. `add(B)` → mirror contains `A` and `B` at the **same relative paths** the
+   preset mirror produces — specifically, under `Shaders\User`, so one effect
+   file exists at one path. This assertion fails on HEAD in both directions:
+   `b9eca47` moved Load to the root while the controller still mirrors under
+   `User`.
+3. wipe the kit directory (simulated exit), rescan → listing still contains
+   `A` and `B` from `user-effects`, nothing is reported as installed-but-not-
+   loaded that is actually loaded.
+4. preset switched to `B` only → `A` pruned from the mirror, still listed.
+5. `B.fx` present in both `user-effects\Shaders\Pack` and
+   `user-effects\Shaders` — one row, not two, matching `find_effect_files`.
+
+Assertion 2 fails `b9eca47` and still fails on HEAD (Load writes to
+`Shaders`, the mirror to `Shaders\User`). Assertion 3 fails the
+full-mirror/`4cc99a6` configuration (nothing to list) and the selective one
+(`e748158`) if the persisted list is empty. Assertion 5 is the tester already in
+the repo, applied to the real path.
+
+### T6 — Detour jobs are isolated
+**Catches:** `8a1ff95`, `3460063`, `63fad9c`, `32370d5`, `230d67e`, `9024f86`.
+
+Extend `prismshade_stub_self_test` (`MSStubSelfTest.cpp` already drives the stub
+in-process). Call the OM body with:
+
+- a null depth view (the client's normal call) → depth record still advances,
+  colour status has a **reason**, not silence (`32370d5`);
+- a render target whose `GetResource` faults → depth record and pass ring still
+  advance for that call (`9024f86`);
+- a bind with no targets → back-buffer fallback taken, status written;
+- ask word 0 → no colour copy, depth unaffected (`230d67e`);
+- ask word written → exactly one copy inside 100 ms, two binds do not copy
+  twice;
+- a new pid in the host → the ask word is written again (current latent bug).
+- a call through each patched slot asserts the same colour status — this is the
+  test that makes `63fad9c` impossible.
+
+The harness reaches the body, so it does not need the client. Faulting views are
+the hard part; a vtable thunk in the test that throws from `GetResource` is
+enough for the `__try` path.
+
+### T7 — Log contract, for the paths T2/T3 cannot reach
+**Catches:** "dead on the automatic path" (`df06181`, `d76a335`), silent colour
+(`32370d5`), silent UI scale (`06e8953`).
+
+Run the overlay in `--check`/preview mode with a synthetic feed. Assert the log
+contains `OUTPUT upscale=<n> framegen=<n>`, one `COLOUR` line whose reason is a
+number, and one `FRAME` line with four fields. Not a substitute for T2, but it
+turns "no OUTPUT line at all, which is the tell" into a failing test instead of a
+post-mortem. Cheap, and it runs in the existing `prismshade_windows_*` ctest
+family.
+
+### T8 — Repository gate: no duplicate implementations
+**Catches:** RC6 — and therefore a large share of everything above.
+
+`tools/verify_repository.py` already checks CMake coverage and script modes.
+Add three checks, each a handful of lines:
+
+1. no `static` function marked `[[maybe_unused]]` that has a call site (fails
+   today on `mirror_preset_effects`, `mirror_loaded_effects`, `draw_library` is
+   correctly unused and must be deleted instead);
+2. exactly one definition of the library scan (a name/pattern allowlist), so the
+   dead `draw_library` cannot come back;
+3. `SetEnvironmentVariableA("PRISMSHADE_UI_SCALE"` appears once — one publish
+   site, or the test fails.
+
+This is the one test that pays for itself immediately: it fails on HEAD, in
+three places.
+
+### Mapping summary
+
+| Root cause | Tests | Earliest failing commit |
+|---|---|---|
+| RC1 swap-chain size as four contracts | T1, T2 | `a715d52` |
+| RC2 shared detour | T6 | `8a1ff95` |
+| RC3 two directory truths | T5 | `b9eca47` (and `4cc99a6` for policy) |
+| RC4 settings with no owner | T4, T1 (ratio) | `d76a335`, `06e8953` |
+| RC5 verification is a log | T2, T3, T7 | `621cc7a` |
+| RC6 duplicate implementations | T8, T5.2 | `63fad9c` (colour in two bodies), `1417ba6` (two scanners) |
+
+---
+
+## 5. What is still broken or fragile at HEAD
+
+Ordered by how likely it is to regenerate a report like this one.
+
+1. **Dead UI-scale publish** at `MSWindowsOverlay.cpp:897-904` — cannot run
+   (called before `initialize`), and its comment says it is the handshake.
+   Delete it or move the publish after the first resize; T8.3 enforces one.
+2. **Colour request is one-shot per host, not per process**
+   (`MSExternalDepth.cpp:498-504`). Second client in a host session: colour
+   silently off. T6 covers it.
+3. **Supersampling + depth = 32 fullscreen draws at render resolution**
+   (`MSOverlayRender.cpp:748-762`). Correct, expensive, and undocumented in the
+   UI: the 4K option doubles that cost again. `21-performance.md` should own the
+   number; nothing measures it.
+4. **Two library UIs**, one dead (`MSMenu.cpp:4278`). Any future library change
+   can land in the dead one.
+5. **Two mirror-policy functions marked unused but called**
+   (`MSWindowsController.cpp:142`, `:228`) — the attribute is a lie that hides
+   which path is live.
+6. **Effects page bypasses `MSEffectFiles`**, the only tested implementation of
+   "which files does ReShade see." This is how `b9eca47` and the duplicate-copy
+   problems came back. The Load destination is currently `Shaders\` while the
+   mirror writes `Shaders\User\` — one effect, two copies, both in the glob.
+7. **ReShade's own pages are still unscaled** under supersampling — accepted
+   limitation, stated in `9024f86`, never listed in `open-issues.md`.
+8. **Depth trails (open-issues §1)** are still open on a real machine. T2 would
+   not catch a producer-timing trail; that needs the `FRAME … missed=` line the
+   doc already asks for.
+
+---
+
+## 6. Priority
+
+If only three tests get written:
+
+1. **T2** (depth survives supersampling). It is the one that unblocks the
+   feature that has been reverted three times, and the harness exists.
+2. **T5** (mirror and library agree). It closes the longest-running loop in the
+   project — three mirror flips and four page moves.
+3. **T4** (settings reach the overlay). Two identical bugs, six weeks apart, both
+   invisible until a log was read.
+
+Then **T8**, because the duplicate-implementation pattern is what turns each of
+these fixes into the next regression.
+
+---
+
+## 7. Commit index
+
+Base: `4cc99a6`. Range audited: `4cc99a6..HEAD` (`6bcf557`), 49 commits.
+
+Colour: `8a1ff95` `3460063` `63fad9c` `32370d5` `230d67e` `74df84f`
+`eaeca90` `9024f86` `58a657d` `df36ae9` `569772a` `2dfef96`
+
+Depth: `df36ae9` `569772a` `bb068bd` `58a657d` `73b4dc2` `6d1a605`
+`8684cb8` `9024f86` `230d67e` `32370d5`
+
+Supersampling / output scale: `a715d52` `6d1a605` `9024f86` `73b4dc2`
+`8684cb8` `06e8953` `4752ff6` `326aef4`
+
+UI scale: `6d1a605` `9024f86` `8684cb8` `06e8953` `e748158`
+
+Effects visibility: `7054f9f` `f3e3645` `4cc99a6` `6d1a605` `230d67e`
+`1417ba6` `06e8953` `e748158` `b9eca47` `326aef4`
+
+Frame generation: `d76a335` `4e4973f` `4cc99a6` `df06181` `402ce89`
+`621cc7a` `7ae6c5e`
+
+Pre-base commits cited: `1ea33a0` `19163dd` `4e4973f` `d76a335` `7054f9f`
+`f3e3645` `cfb4ccf` `bed1e68` `4f79ec8`

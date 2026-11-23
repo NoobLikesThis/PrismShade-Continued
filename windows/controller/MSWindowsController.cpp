@@ -249,11 +249,31 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
       start = end == std::string::npos ? text.size() : end + 1;
       if (line.empty()) continue;
 
-      std::filesystem::path source = shaders / std::filesystem::path(line);
-      if (!std::filesystem::exists(source)) source = person / std::filesystem::path(line);
+      // A line from loaded-effects.txt is data, not a path to obey. Absolute paths
+      // and any `..` component are refused: a bare name resolved against the
+      // person's root produces `..` as the mirror root, and mirroring that prunes
+      // the kit's whole Shaders tree.
+      const std::filesystem::path entry(line);
+      if (entry.is_absolute()) continue;
+      bool escapes = false;
+      for (const auto &part : entry) {
+         if (part == L"..") { escapes = true; break; }
+      }
+      if (escapes) continue;
+
+      std::filesystem::path source = shaders / entry;
+      if (!std::filesystem::is_regular_file(source)) source = person / entry;
       if (!std::filesystem::is_regular_file(source)) continue;
 
       const std::filesystem::path relative = source.lexically_relative(shaders);
+      if (relative.empty() || *relative.begin() == L"..") {
+         // A loose file beside the library rather than inside it: one file and its
+         // headers, never a tree above the root.
+         std::error_code error;
+         std::filesystem::create_directories(target, error);
+         if (!error) link_file(source, target / source.filename());
+         continue;
+      }
       std::filesystem::path root;
       if (!relative.empty() && *relative.begin() == L"Community") {
          int parts = 0;

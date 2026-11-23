@@ -139,6 +139,10 @@ void OverlayFeed::receive_depth()
             shared.frame.colorHandle = header.colorHandle;
             shared.frame.colorWidth = header.colorWidth;
             shared.frame.colorHeight = header.colorHeight;
+            // ViewportValid without dimensions is rejected by validate(), which is
+            // why every bridge colour frame was dropped before import.
+            shared.frame.viewportWidth = header.colorWidth;
+            shared.frame.viewportHeight = header.colorHeight;
             shared.frame.colorFormat = static_cast<TextureFormat>(header.colorFormat);
             shared.frame.acquireKey = 1;
             shared.frame.releaseKey = 0;

@@ -122,7 +122,7 @@ fn supervise(kit_dir: &Path) {
 fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<std::process::ExitStatus, String> {
    let executable = kit_dir.join(HOST);
    let mut command = Command::new(&executable);
-   command.arg("host");
+   command.arg("--inject");
    command
       .current_dir(kit_dir)
       // The mapper only commits the bridge page and starts the stub's own entry

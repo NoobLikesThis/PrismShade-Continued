@@ -627,7 +627,7 @@ static LONG WINAPI report_fault(EXCEPTION_POINTERS *info)
    return EXCEPTION_EXECUTE_HANDLER;
 }
 
-int wmain(int count, wchar_t **arguments)
+int prismshade_host_main(int count, wchar_t **arguments)
 {
    SetUnhandledExceptionFilter(report_fault);
    try {

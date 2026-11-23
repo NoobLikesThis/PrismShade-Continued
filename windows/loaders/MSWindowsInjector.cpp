@@ -597,7 +597,7 @@ static int watch_command(int count, wchar_t **arguments)
    return 0;
 }
 
-int wmain(int count, wchar_t **arguments)
+int prismshade_inject_main(int count, wchar_t **arguments)
 {
    // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
    // is searched before System32 for a dependency.  Loading d3d11.dll then pulls

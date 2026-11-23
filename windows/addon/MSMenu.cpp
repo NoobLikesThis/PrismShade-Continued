@@ -1295,7 +1295,7 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
    wchar_t profile[32768]{};
    fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
-      folder = fs::path(profile) / "PrismShade" / "user-effects";
+      folder = fs::path(profile) / "PrismShade" / "user-effects" / "Shaders";
    }
    std::error_code created;
    fs::create_directories(folder, created);
@@ -1343,6 +1343,10 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
    }
 
    if (copied > 0) {
+      // Re-selecting the preset is the full reload that rescans the search path;
+      // a plain reload only recompiles what ReShade already knows.
+      const std::string current = current_preset_path(runtime);
+      if (!current.empty()) runtime->set_current_preset_path(current.c_str());
       runtime->reload_effect_next_frame(nullptr);
    }
 
@@ -4200,7 +4204,9 @@ static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entr
    // Same destination shape the preset mirror uses: the search root, with the
    // library's own relative layout under it. Copying into a "User" subfolder looked
    // equivalent and was not - ReShade never picked those files up on reload.
-   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders";
+   // The controller mirrors loaded-effects.txt into Shaders\User; this must write
+   // there too, or the same effect exists twice under the search glob.
+   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
    std::error_code error;
    fs::create_directories(target, error);
 
