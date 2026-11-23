@@ -1145,12 +1145,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // The previous session's logs are sealed with this build's key at start-up;
    // PrismShade-LogView.exe beside the installer reads them back. Nothing in a
    // distribution leaves the machine as readable text.
-   g_log_folder = directory / L"logs";
+   g_log_folder = prismshade::windows::fallback_logs();
    if (prismshade::logging::available()) {
       prismshade::logging::encrypt_previous(g_log_folder);
       std::atexit(seal_logs_at_exit);
+      // Idle for 500 ms and the file locks: the pass runs while the session is
+      // live, not only when it ends, so a kill costs at most half a second of text.
+      std::thread([] {
+         for (;;) {
+            Sleep(500);
+            prismshade::logging::encrypt_previous(g_log_folder);
+         }
+      }).detach();
    }
-   ProcessLog processLog(directory, L"injector");
+   ProcessLog processLog({}, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
    prismshade::windows::spoof::apply("injector", true);
    if (!processLog.file()) {

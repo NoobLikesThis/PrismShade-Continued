@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <string>
+#include <fstream>
 
 #pragma comment(lib, "comdlg32.lib")
 
@@ -127,6 +128,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          MB_OK | MB_ICONERROR);
       return 1;
    }
+
+   // --decrypt <in.plog> <out.txt>: the same reader without a window, for support
+   // and for checking that a sealed file really is ciphertext.
+   int arguments = 0;
+   LPWSTR *command = CommandLineToArgvW(GetCommandLineW(), &arguments);
+   if (command != nullptr && arguments >= 4 && _wcsicmp(command[1], L"--decrypt") == 0) {
+      std::string text;
+      const bool ok = prismshade::logging::decrypt_file(command[2], text);
+      if (ok) {
+         std::ofstream out(command[3], std::ios::binary | std::ios::trunc);
+         if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+      }
+      LocalFree(command);
+      return ok ? 0 : 2;
+   }
+   if (command != nullptr) LocalFree(command);
 
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = proc;

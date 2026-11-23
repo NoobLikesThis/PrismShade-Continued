@@ -650,7 +650,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
-   ProcessLog processLog(directory, L"overlay");
+   ProcessLog processLog({}, L"overlay");
    FILE *log = processLog.file();
    if (!log) {
       MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
@@ -1276,6 +1276,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
+            // ReShade draws in swap-chain pixels; tell the add-on how much larger
+            // the chain is than the window so its pages keep their size.
+            if (outputHeight > height && height != 0) {
+               char ratio[32]{};
+               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
+                  static_cast<double>(outputHeight) / static_cast<double>(height));
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
+            } else {
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
+            }
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)

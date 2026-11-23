@@ -638,7 +638,7 @@ int wmain(int count, wchar_t **arguments)
          return 1;
       }
       const auto directory = std::filesystem::path(executable).parent_path();
-      ProcessLog processLog(directory, L"depth-host");
+      ProcessLog processLog({}, L"depth-host");
       FixtureDiagnostics diagnostics(processLog.file());
       diagnostics.write("LOGS %s\n", processLog.directory().u8string().c_str());
       diagnostics.write("TEST LOG %s\n", processLog.path().u8string().c_str());

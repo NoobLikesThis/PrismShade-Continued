@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <mutex>
 #include <vector>
 
 #pragma comment(lib, "bcrypt.lib")
@@ -171,15 +172,30 @@ bool decrypt_file(const std::filesystem::path &source, std::string &text)
 unsigned encrypt_previous(const std::filesystem::path &folder)
 {
    if (!available()) return 0;
+   static std::mutex guard;
+   const std::lock_guard<std::mutex> lock(guard);
    std::error_code walk;
    unsigned sealed = 0;
    for (std::filesystem::directory_iterator it(folder, walk), last; !walk && it != last; it.increment(walk)) {
       if (!it->is_regular_file(walk)) continue;
       if (_wcsicmp(it->path().extension().c_str(), L".log") != 0) continue;
+      std::error_code sizeError;
+      if (std::filesystem::file_size(it->path(), sizeError) < 1 || sizeError) continue;
       std::filesystem::path target = it->path();
       target.replace_extension(L".plog");
       if (encrypt_file(it->path(), target)) {
-         DeleteFileW(it->path().c_str());
+         // The writer holds this file open, so a delete usually fails. Truncating
+         // it to zero is what removes the plaintext: the next append continues
+         // past the new end and the following pass seals that too.
+         if (!DeleteFileW(it->path().c_str())) {
+            HANDLE handle = CreateFileW(it->path().c_str(), GENERIC_WRITE,
+               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle != INVALID_HANDLE_VALUE) {
+               SetEndOfFile(handle);
+               CloseHandle(handle);
+            }
+         }
          ++sealed;
       }
    }

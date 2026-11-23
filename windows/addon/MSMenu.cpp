@@ -2396,7 +2396,7 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    // search path and reloads, which compiles just that effect.
    ImGui::Spacing();
 
-   if (ImGui::CollapsingHeader("Installed, not loaded")) {
+   if (ImGui::CollapsingHeader("Installed, not loaded", ImGuiTreeNodeFlags_DefaultOpen)) {
       draw_library(runtime, frame);
    }
 }
@@ -3473,14 +3473,12 @@ std::string refresh_text(double refresh)
 // menu back to the size the person expects.
 bool interface_scale(float &scale)
 {
-   static const float value = [] {
-      char text[32]{};
-      if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) return 0.0f;
-      const float parsed = static_cast<float>(std::atof(text));
-      return parsed > 1.0f && parsed < 4.0f ? parsed : 0.0f;
-   }();
-   scale = value;
-   return value > 0.0f;
+   char text[32]{};
+   if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) return false;
+   const float parsed = static_cast<float>(std::atof(text));
+   if (!(parsed > 1.0f && parsed < 4.0f)) return false;
+   scale = parsed;
+   return true;
 }
 
 bool frame_generation_on()
