@@ -337,10 +337,12 @@ static void defaults()
          }
       }
 
-      // Every installed effect is visible and compiled again. The selective mirror
-      // kept startup small but made the library invisible in ReShade, which is the
-      // thing the overlay is for.
-      mirror_tree(person / L"Shaders", shaders / L"User");
+      // Compile only what the session uses. ReShade 6.8 compiles every effect it
+      // can see, and the full mirror made startup 3 minutes long - one effect on
+      // its own took 48 s. Everything installed still shows on the Library page and
+      // can be added there, which writes it into loaded-effects.txt.
+      mirror_preset_effects(person, shaders / L"User", currentPreset);
+      mirror_loaded_effects(person, shaders / L"User");
       // Textures cost nothing until an effect samples them, and an effect that
       // needs one is already compiled only while it is in the preset.
       mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");

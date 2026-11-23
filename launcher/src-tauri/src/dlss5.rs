@@ -630,7 +630,12 @@ pub fn install(kit: &Path, mode: &str) -> Result<DlssStatus, String> {
    let neural = neural_dir(&root).join("OptiScaler.dll");
    let ini = kit.join("OptiScaler.ini");
    if mode == MODE_5 && neural.is_file() {
-      copy_journaled(&mut journal, &root, &neural, &kit.join("winmm.dll"))?;
+      // Not winmm.dll: the overlay imports winmm, so a local copy is loaded into
+      // its own process, where OptiScaler reported it could not reach the NGX
+      // consumer - and the frame it presented on top of ours is what doubled the
+      // UI. It ships beside the kit, inert, until a loader that works is found.
+      drop_journaled(&mut journal, &kit.join("winmm.dll"));
+      copy_journaled(&mut journal, &root, &neural, &kit.join("OptiScaler.dll"))?;
       journal.remember(&root, &ini);
       // A fresh OptiScaler reads what it knows and fills the rest; these are the two
       // keys without which the neural pass is off.
