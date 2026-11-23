@@ -5,6 +5,7 @@
 // read back the same way the external host reads it.
 
 #include "../loaders/MSManualMap.h"
+#include "MSStubNames.h"
 #include "../transport/MSDepthPacket.h"
 
 #include <d3d11.h>
@@ -51,9 +52,9 @@ int main(int argc, char **argv)
    }
    using Begin = DWORD(WINAPI *)(void *);
    using SampleNow = int(WINAPI *)();
-   const auto begin = reinterpret_cast<Begin>(reinterpret_cast<void *>(GetProcAddress(stub, "DxCacheBegin")));
+   const auto begin = reinterpret_cast<Begin>(reinterpret_cast<void *>(GetProcAddress(stub, PS_STUB_BEGIN_NAME)));
    const auto sampleNow = reinterpret_cast<SampleNow>(
-      reinterpret_cast<void *>(GetProcAddress(stub, "MsDxProbeSampleOnce")));
+      reinterpret_cast<void *>(GetProcAddress(stub, PS_STUB_SAMPLE_NAME)));
    require(begin != nullptr, "The stub must export the manual-map entry");
    require(sampleNow != nullptr, "The stub must export the sample seam");
 
@@ -190,7 +191,7 @@ int main(int argc, char **argv)
    // with stage 67 and no crash.  This is the guard the 22:55 crash needed.
    using Probe = int(WINAPI *)(void *, void *, unsigned long, unsigned long *);
    const auto probe = reinterpret_cast<Probe>(reinterpret_cast<void *>(
-      GetProcAddress(stub, "MsDxProbeTrampoline")));
+      GetProcAddress(stub, PS_STUB_TRAMPOLINE_NAME)));
    require(probe != nullptr, "The stub must export the trampoline probe");
    auto *trampolinePage = static_cast<unsigned char *>(VirtualAlloc(nullptr, 65536,
       MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));

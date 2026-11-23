@@ -796,7 +796,7 @@ static void *build_call_trampoline(unsigned char *target)
 // Export names are the loudest string in a mapped image: a loader can read them
 // from the export directory without executing a byte.  Four neutral names, no
 // product word anywhere.
-extern "C" __declspec(dllexport) int WINAPI MsDxProbeTrampoline(
+extern "C" __declspec(dllexport) int WINAPI PS_STUB_TRAMPOLINE(
    void *target, void *page, unsigned long size, unsigned long *stage)
 {
    unsigned char *savedCursor = gTrampolineCursor;
@@ -4332,7 +4332,7 @@ static void open_release_event()
 // for its own clock.  The queue is private and the callback runs on the timer
 // thread, so the work owns that thread for as long as it lives and never touches
 // the client's own pool again.
-extern "C" __declspec(dllexport) DWORD WINAPI DxCacheStartThread(void *arg)
+extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_START_THREAD(void *arg)
 {
    auto *a = static_cast<pw::ManualMapArg *>(arg);
    if (a == nullptr) return ERROR_INVALID_PARAMETER;
@@ -4371,7 +4371,7 @@ InitializeThreadpoolEnvironment(&gPrivateEnv);
 
 // Synchronous entry, kept because the self-test has to see the work finished
 // before it asserts on the installed hook.
-extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
+extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_BEGIN(void *arg)
 {
    auto *a = static_cast<pw::ManualMapArg *>(arg);
    if (a == nullptr) return ERROR_INVALID_PARAMETER;
@@ -4385,7 +4385,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
 // one RW page for the bridge, one static argument, then the same bring-up the
 // manual map runs.  Called by the injector right after the load, while the
 // client is still in the loader.
-extern "C" __declspec(dllexport) DWORD WINAPI MsDxProbeAttach(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_ATTACH(void *)
 {
    static pw::ManualMapArg argument{};
    static void *bridge = nullptr;
@@ -4401,17 +4401,17 @@ extern "C" __declspec(dllexport) DWORD WINAPI MsDxProbeAttach(void *)
    argument.bodyStage = 24;
    argument.sampleOnPresent = 1;
    argument.patchSwapchain = 0;
-   return DxCacheBegin(&argument);
+   return PS_STUB_BEGIN(&argument);
 }
 
 // Test seam: samples whatever depth is bound, so the publish path can be
 // exercised without waiting for a real sky pass.
-extern "C" __declspec(dllexport) int MsDxProbeSampleOnce()
+extern "C" __declspec(dllexport) int PS_STUB_SAMPLE()
 {
    return sample_bound_depth() ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_END(void *)
 {
    InterlockedExchange(&gProducerStop, 1);
    gProducerMode = false;
