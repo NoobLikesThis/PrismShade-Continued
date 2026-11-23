@@ -149,10 +149,18 @@ if(WIN32)
    prismshade_windows_warnings(prismshade_overlay_window)
    add_executable(prismshade-injector runtime/MSRoleEntry.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
+   target_include_directories(prismshade-injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    target_compile_definitions(prismshade-injector PRIVATE PS_ROLE_INJECT)
    prismshade_windows_warnings(prismshade-injector)
-   # One image, every role. The controller relaunches this same file with --overlay,
+   string(RANDOM LENGTH 10 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_OM)
+string(RANDOM LENGTH 10 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_SEED)
+set(PS_STUB_OM_ENTRY "z${PS_STUB_OM}")
+set(PS_STUB_SEED_BLOCK "s${PS_STUB_SEED}")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/MSStubNames.h.in"
+   "${CMAKE_BINARY_DIR}/generated/MSStubNames.h" @ONLY)
+
+# One image, every role. The controller relaunches this same file with --overlay,
 # and the depth supervisor calls it with --host, so our own binaries are one file
 # on disk instead of six.
 add_executable(runtime WIN32 runtime/MSRuntimeMain.cpp
@@ -273,7 +281,7 @@ add_executable(injector WIN32 runtime/MSRoleEntry.cpp controller/MSWindowsContro
    add_library(PrismShadeDepthStub SHARED stub/MSDepthStub.cpp proxy/MSSkyCluster.cpp
       ../third_party/minhook/src/hde/hde64.c)
    target_include_directories(PrismShadeDepthStub PRIVATE
-      ../third_party/minhook/src/hde)
+      ../third_party/minhook/src/hde "${CMAKE_BINARY_DIR}/generated")
    if(MSVC)
       # Vendored length decoder: its warnings are not this project's, and the
       # project builds with warnings as errors.

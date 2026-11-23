@@ -30,6 +30,7 @@
 
 #include <tlhelp32.h>
 #include "hde64.h"
+#include "MSStubNames.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -2881,14 +2882,14 @@ struct HostSeed {
    std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
    std::uint64_t reserved;
 };
-extern "C" __declspec(dllexport) HostSeed Rt4Wm9SeedBlock{};
+extern "C" __declspec(dllexport) HostSeed PS_STUB_SEED_BLOCK{};
 
 static void publish_om_record()
 {
-   const std::uint64_t base = Rt4Wm9SeedBlock.bridgeBase != 0
-      ? Rt4Wm9SeedBlock.bridgeBase : gBridge.base;
-   const std::uint64_t size = Rt4Wm9SeedBlock.bridgeBase != 0
-      ? Rt4Wm9SeedBlock.bridgeSize : gBridge.size;
+   const std::uint64_t base = PS_STUB_SEED_BLOCK.bridgeBase != 0
+      ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base;
+   const std::uint64_t size = PS_STUB_SEED_BLOCK.bridgeBase != 0
+      ? PS_STUB_SEED_BLOCK.bridgeSize : gBridge.size;
    if (base == 0 || size <= ::psbridge::kOmClear + 8) return;
    auto *page = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(base));
@@ -2940,8 +2941,8 @@ struct DsvCandidate {
 
 static std::uint64_t dsv_base_size(std::uint64_t *base, std::uint64_t *size)
 {
-   *base = Rt4Wm9SeedBlock.bridgeBase != 0 ? Rt4Wm9SeedBlock.bridgeBase : gBridge.base;
-   *size = Rt4Wm9SeedBlock.bridgeBase != 0 ? Rt4Wm9SeedBlock.bridgeSize : gBridge.size;
+   *base = PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base;
+   *size = PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeSize : gBridge.size;
    return *base;
 }
 
@@ -3566,7 +3567,7 @@ static void sample_depth_thumb(ID3D11DeviceContext *context,
 // Exported so the host can write its address into slot 33 without creating a
 // thread in the client: every remote-thread attempt from this image has been
 // accepted and never executed, so the install is done from outside.
-extern "C" __declspec(dllexport) void STDMETHODCALLTYPE Nq7Vt2OmEntry(
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE PS_STUB_OM_ENTRY(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
    ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
@@ -3584,8 +3585,8 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE Nq7Vt2OmEntry(
       }
    }
    auto original = gOriginalOmRecord;
-   if (original == nullptr && Rt4Wm9SeedBlock.originalOm != 0)
-      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(Rt4Wm9SeedBlock.originalOm);
+   if (original == nullptr && PS_STUB_SEED_BLOCK.originalOm != 0)
+      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(PS_STUB_SEED_BLOCK.originalOm);
    if (original != nullptr)
       InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
    publish_om_record();
@@ -3618,7 +3619,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE Nq7Vt2OmEntry(
       gPublishedView = depth;
       if (frameArea > gBestArea) gBestArea = frameArea;
       const std::uintptr_t page = static_cast<std::uintptr_t>(
-         Rt4Wm9SeedBlock.bridgeBase != 0 ? Rt4Wm9SeedBlock.bridgeBase : gBridge.base);
+         PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base);
       // 0 (an untouched page) means the GPU path: it is the shape that should
       // run when nobody has chosen.  3 is count-only, the baseline for the
       // frame-rate measurement; 2 adds the CPU readback on top of the GPU copy.
@@ -3653,7 +3654,7 @@ static bool install_om_record(ID3D11DeviceContext *context)
    void **object = *reinterpret_cast<void ***>(context);
    if (object == nullptr) return false;
    return patch_live_slot(object, kOMSetUAVSlot,
-      reinterpret_cast<void *>(&Nq7Vt2OmEntry),
+      reinterpret_cast<void *>(&PS_STUB_OM_ENTRY),
       reinterpret_cast<void **>(&gOriginalOmRecord));
 }
 

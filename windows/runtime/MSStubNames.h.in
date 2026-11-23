@@ -1,0 +1,7 @@
+﻿#pragma once
+// Generated per configure. Identifiers, not strings, so the stub and the mapper
+// cannot disagree.
+#define PS_STUB_OM_ENTRY @PS_STUB_OM_ENTRY@
+#define PS_STUB_OM_ENTRY_NAME "@PS_STUB_OM_ENTRY@"
+#define PS_STUB_SEED_BLOCK @PS_STUB_SEED_BLOCK@
+#define PS_STUB_SEED_BLOCK_NAME "@PS_STUB_SEED_BLOCK@"
