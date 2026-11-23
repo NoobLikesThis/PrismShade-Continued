@@ -1,0 +1,3907 @@
+# PrismShade audit, consolidated
+Generated from reports/audit/*.md. Each section is one auditor's report, unedited.
+
+
+---
+
+## 02-depth-stub
+
+# Audit 02 — Depth stub: detour safety, manual-map, bridge, colour, integrity, threads
+
+Read-only audit. Nothing was edited, built, or run.
+
+## Scope
+
+| Item | Path |
+|---|---|
+| Subject | `windows/stub/MSDepthStub.cpp` (4477 lines) |
+| Bridge contract | `windows/bridge/MSBridgeLayout.h`, `windows/transport/MSDepthPacket.h`, `windows/transport/MSBridgeRing.h` |
+| Argument contract | `windows/loaders/MSManualMap.h` |
+| Cluster helper | `windows/proxy/MSSkyCluster.h` |
+| Consumer (colour/depth) | `windows/external/MSExternalDepth.cpp:490-610`, `windows/overlay/MSWindowsOverlay.cpp:1132-1159` |
+| Host counterpart | `windows/loaders/MSManualMap.cpp:2753-2777`, `3314-3320` |
+| Build wiring | `windows/CMakeLists.txt:160-173`, `293-336` |
+| Self-test | `windows/tests/MSStubSelfTest.cpp:105-211` |
+
+Method: full read of the subject and both contracts, plus targeted greps for `kOmClearSlot`,
+`BridgeColorStatusOffset`, `restore_patched_site`, `ResolveSubresource`, `is_readable`,
+`CreateTimerQueueTimer`, `0x1E80` and `PS_STUB_*`. Findings are code-derived; none were
+reproduced live. Where a claim depends on shipped behaviour it is marked **unverified**.
+
+Build note, not a defect: `MSStubNames.h` is generated (`CMakeLists.txt:172`) into
+`${CMAKE_BINARY_DIR}/generated` and is absent from the source tree. The `.cpp` only compiles
+through the CMake target.
+
+---
+
+## Severity summary
+
+| # | Finding | Severity |
+|---|---|---|
+| 1 | `kOmClearSlot` is 53 = GenerateMips, not ClearDepthStencilView (52) | **Critical** |
+| 2 | `restore_patched_site` writes a read-only page | **High** |
+| 3 | `ResolveSubresource` cannot convert depth; single-sample D32 never publishes | **High** |
+| 4 | `hook_set_shader` is the only detour with no SEH guard | **High** |
+| 5 | Cross-thread use-after-free on `gSelected` / `gCapturedView` | **High** |
+| 6 | `copyBusy` / `gInlineSampling` latch after a swallowed fault | **High** |
+| 7 | `hook_present` and the colour lane under it are unguarded | **High** |
+| 8 | Prologue patch writes are not ordered safely | **High** |
+| 9 | Trampoline promotion range is 7 bytes short of the relay | **High** |
+| 10 | Trampoline page promoted to RX, then reused by later rebinds | Medium |
+| 11 | Colour reason numbers diverge from the shared enum | Medium |
+| 12 | Colour copy is unthrottled on the null-render-target branch | Medium |
+| 13 | Magic bridge words `0x1E80`/`0x1E88` outside the layout header | Medium |
+| 14 | `record_target_shape` reads `views[0]` without checking `count` | Medium |
+| 15 | Self-integrity check cannot see the attack it names | Medium |
+| 16 | `gScannedView` reference leaked on invalidate | Medium |
+| 17 | Candidate `GetDesc`/`GetResource` unguarded after only a vptr check | Medium |
+| 18 | Present rebind leaves stale Dr0 on every other thread | Medium |
+| 19 | Relay install nulls `gOriginalPresent` | Medium |
+| 20 | Unguarded vptr derefs in the install path | Medium |
+| 21 | Unguarded prologue decode in `install_present_detour` | Medium |
+| 22 | Null `gOriginalOMSet` silently swallows the client's bind | Medium |
+| 23 | Non-atomic sequence / ring writes from two writers | Medium |
+| 24 | `PS_STUB_ATTACH` reports success having installed nothing | Medium |
+| 25 | `PS_STUB_SAMPLE` crosses the export boundary unguarded | Medium |
+| 26 | `is_readable` is dead code using `IsBadReadPtr` | Low |
+| 27 | `kDepthProbeHeader` documented 7 words, writes 9 | Low |
+| 28 | Silent colour refusals contradict the "every branch leaves a number" rule | Low |
+| 29 | Per-frame `QueryInterface` in the colour path | Low |
+| 30 | `PS_STUB_END` tears nothing down | Low |
+| 31 | Duplicate stage 84; shape fault resets to 0 | Low |
+| 32 | `reserved` in `BridgeSharedDepth` means two different things | Low |
+| 33 | Header-blank branch is a stage word only | Low |
+
+---
+
+## 1. OM detour safety
+
+### 1.1 Critical — `kOmClearSlot` points at GenerateMips
+
+`MSDepthStub.cpp:2872`
+
+```cpp
+constexpr std::size_t kOmClearSlot = 53;
+```
+
+The file's own slot map says otherwise twice: `kClearDepthSlot = 52` with a seven-line
+justification (`:63-66`), and the comment at `:2870` claims "53 is ClearDepthStencilView".
+
+`ClearDepthStencilView` is slot 52 and `GenerateMips` is 53. The file is right in one place
+and wrong in the other, and the wrong one is the one that leaves the process.
+
+Consequences, all on the host side:
+
+- `PS_STUB_OM_ENTRY` publishes `liveTable[53]` into `kOmClear` (`:3584`, `:2907-2909`).
+- `MSManualMap.cpp:2759-2773` reads that word and records it as `omClearRva`, logging it as
+  "clear-rva". The offset dumper, and anything anchoring a table search on it, is anchored on
+  GenerateMips.
+- `publish_relay_patch` correctly uses `kClearDepthSlot` (`:2588`), so the *detour* installs on
+  52 while the *published anchor* is 53. Two different entries are described by one name.
+
+Fix: delete `kOmClearSlot` and use `kClearDepthSlot` at `:3584`. Keep one constant per slot;
+the pair existing at all is the defect.
+
+### 1.2 Medium — a null `gOriginalOMSet` silently eats the client's bind
+
+`MSDepthStub.cpp:1082-1091`
+
+```cpp
+const auto original = reinterpret_cast<OMSetRenderTargetsFn>(gOriginalOMSet);
+volatile bool replayed = original == nullptr;
+if (original != nullptr) { __try { original(...); replayed = true; } ... }
+```
+
+A null original is treated as "nothing to forward" rather than a refusal. The detour then
+records the shape, samples, and returns — the client's render targets were never bound. The
+frame renders into whatever was bound last, and every downstream symptom reads as a game bug.
+
+This is reachable: `attach_context` (`:3697-3700`) installs the hook through
+`patch_live_slot`, which only writes `*original` when it was null (`:2841`), and the host-side
+`manual_map_patch_om` install can seed the slot with nothing.
+
+Fix: if `original == nullptr`, forward nothing but also publish a distinct stage and
+uninstall/refuse — do not stand in for the client's bind. A detour that cannot call through
+must not be installed.
+
+### 1.3 High — `hook_set_shader` has no guard anywhere
+
+`MSDepthStub.cpp:1944-2016`
+
+Every other detour has an outer `__try` (`:1037`, `:1162`, `:1211`). Slot 9 has none, and in
+the body:
+
+- `:1960-1961` dereferences the incoming `context` vptr twice, unguarded.
+- `:2015` calls `sample_bound_depth()` — the whole capture path — unguarded.
+- `:1949` calls the original with no guard, so a trampoline fault takes the thread.
+
+Slot 9 runs thousands of times per frame. A single wild pointer here ends the session with no
+stage word, which is the failure mode the rest of the file spent a hundred stages avoiding.
+
+Fix: split into `hook_set_shader_body` + a guarded `hook_set_shader`, exactly the shape used at
+`:1034-1042`.
+
+### 1.4 High — two detour entry paths, one of which is unguarded
+
+`MSDepthStub.cpp:2057-2166`
+
+`hook_present` has no `__try` at all. Everything it calls is likewise unguarded on that path:
+
+- `export_back_buffer` (`:535-574`): the `GetResource` at `:559` and the `QueryInterface` at
+  `:561` sit outside the guarded block that surrounds only `OMGetRenderTargets`.
+- `export_colour` (`:488-530`): `GetDesc` (`:493`), `QueryInterface` (`:504`), `CopyResource`
+  (`:515`), `Flush` (`:516`) — none guarded.
+- `follow_chain_entry` (`:2032`), which calls `restore_patched_site` (finding 2).
+
+The colour lane is guarded on the OM-UAV route (`:1200-1204`) and unguarded on the Present
+route. Same code, two postures.
+
+Fix: wrap the body of `hook_present` the way `:1034` does, and give `export_colour` its own
+guard so both callers inherit it.
+
+### 1.5 Medium — relay install destroys the Present trampoline
+
+`MSDepthStub.cpp:2764-2765`
+
+```cpp
+gPatchedSite = nullptr;
+gOriginalPresent = nullptr;
+```
+
+`gOriginalPresent` is the Present route's trampoline, installed by `install_present_detour`
+(`:2392`, `:2506`, `:2569`). Nulling it here means a live `hook_present` returns
+`DXGI_ERROR_INVALID_CALL` instead of presenting (`:2162-2163`) — a frozen renderer, not a
+crash.
+
+On the current call path (`run_init` 18..24, `:4105-4110`) the Present detour has not been
+installed yet, so the ordering happens to save it. That is luck, not design.
+
+Fix: drop both assignments. This function owns the OM/clear entries; it does not own Present's.
+
+### 1.6 Medium — the Dr0 route leaves stale arms and stomps the client's registers
+
+`MSDepthStub.cpp:235-277`, `:2032-2055`
+
+`arm_thread_breakpoint` (`:247-248`) clears `Dr7` bits `L0|G0` and sets `L0`, and overwrites
+`Dr0` unconditionally. It never saves or restores what the client had there. A client that
+keeps its own debug registers — the same class of client this file spends its comments
+avoiding — loses them silently.
+
+`follow_chain_entry` (`:2041-2048`) re-installs on a moved entry without disarming the old
+address. Every other thread still has `Dr0` on the previous entry, so it raises `#DB` at an
+address the handler no longer recognises (`:205`) and the client receives an
+`EXCEPTION_SINGLE_STEP` it did not ask for, inside `dxgi`.
+
+Threads created after the walk are never armed either — noted in the comment at `:279-282`,
+but the consequence (silently missed frames from every late thread) is not.
+
+Fix: read `Dr0`/`Dr7` before writing and keep them per-thread for restore; and on rebind, walk
+the threads again with the *old* address to clear it before arming the new one.
+
+---
+
+## 2. Manual-map constraints
+
+### 2.1 Medium — unguarded vptr reads in the install path
+
+`MSDepthStub.cpp:324-340`, `:3802-3826`, `:2834-2847`
+
+- `copy_table` reads `*reinterpret_cast<void ***>(object)` at `:326` **before** its `__try`,
+  which only covers the `memcpy`.
+- `hook_factory` does the same at `:3807`, on an address the host supplied in
+  `a->factoryObjects[i]`.
+- `patch_live_slot` dereferences `*cell` at `:2838` and again at `:2841`.
+
+All three are called from `run_init` (`:4001` `install_factory_hooks`, `:3697` inside
+`attach_context`) with no enclosing guard. An AV here happens on the threadpool callback and
+takes the process down — the exact failure the file documents at `:866-870` as "the one habit
+worth taking".
+
+Fix: move the deref inside the `__try`, and return a stage on the `__except` path.
+
+### 2.2 Medium — unguarded prologue decode on the host-supplied entry
+
+`MSDepthStub.cpp:2278-2286`, `:2408-2414`
+
+`build_call_trampoline` learned this lesson and guards its read (`:715-721`, stage 67). The
+Present installer decodes straight out of the live entry, twice, with no guard. `present`
+comes from `a->hookTargets[0]` or the chain's own slot (`:4249-4263`) — host-supplied.
+
+Fix: copy 32 bytes into a local buffer under `__try` first, then decode the buffer, as
+`:711-731` already does.
+
+### 2.3 Medium — `PS_STUB_ATTACH` returns success with nothing installed
+
+`MSDepthStub.cpp:4388-4405`
+
+It commits a 0x1000 bridge, writes the key at offset **0** (`:4395`) while every other writer
+and reader uses `BridgeKeyOffset` 0x3F0, then calls `run_init` with `patchSwapchain = 0`.
+
+`run_init`'s no-patch path requires `gBridge.size > 0xA58` *and* the mode word at `0xA58 == 2`
+(`:4029`). 0x1000 passes the size test; the word is zero. It falls to `:4047-4048`: stage 6,
+`ERROR_SUCCESS`.
+
+So the export's contract — "the same bring-up the manual map runs" (`:4385-4387`) — is never
+honoured. And even if the sampler armed, `publish_colour_status` (0x1E00), the pass ring
+(0x28008) and the colour record (0x1DC0) are all outside a 0x1000 page.
+
+Fix: commit `kBridgeBytes` (1 MB, matching `MSManualMap.cpp:60`), write the key at
+`BridgeKeyOffset`, and return `ERROR_NOT_SUPPORTED` when the mode word is not armed rather
+than 6.
+
+### 2.4 Medium — `PS_STUB_SAMPLE` crosses the export boundary unguarded
+
+`MSDepthStub.cpp:4409-4412`
+
+An exported call straight into `sample_bound_depth`, whose hazards are named at `:1760-1764`
+and which the internal callers reach only through `safe_sample` (`:1823-1832`). The comment
+says nothing in the live route calls it; a loader does not read comments.
+
+Fix: route it through `safe_sample`, or delete the export.
+
+---
+
+## 3. Bridge publishing
+
+### 3.1 Medium — magic words outside the layout header
+
+`MSDepthStub.cpp:619-627`
+
+```cpp
+if (!gBridge.usable() || gBridge.size < 0x1E88) { publish_colour_status(10, nullptr); return; }
+if (*reinterpret_cast<volatile std::uint64_t *>(
+       static_cast<std::uintptr_t>(gBridge.base) + 0x1E80) == 0) { ... }
+```
+
+The owner of `0x1E80` is `MSExternalDepth.cpp:503`, which writes it as the "the overlay wants
+colour" word. It is not in `MSBridgeLayout.h`, so it has no `static_assert` against its
+neighbours — and the header's whole preamble (`MSBridgeLayout.h:4-8`) exists because two
+features collided twice for exactly this reason.
+
+The gap 0x1E20..0x1E80 is otherwise unused and free to collide.
+
+Fix: add `kColorRequest = 0x1E80` to `MSBridgeLayout.h` and assert it clears
+`kSharedColorPage`, `BridgeColorStatusOffset` and `kMsaaNote`.
+
+### 3.2 Medium — non-atomic sequence and ring writes with two writers
+
+`MSDepthStub.cpp:352-365`, `:402-411`, `:916-928`
+
+`record->sequence = record->sequence + 1` is a read-modify-write from a page two threads can
+own: the render thread (OM/clear detours) and the producer/timer path (`:1884`, `:1601`). Two
+racing writers can leave the sequence **odd** with no writer coming back to finish, and every
+reader discards the record from that point on (`MSExternalDepth.cpp:578-600`).
+
+`record_pass_shape`'s `header->write = write + 1` (`:928`) is the same shape: two detour
+threads lose entries silently.
+
+Fix: `InterlockedIncrement64` on the sequence (it is 8-byte aligned at 0x380), and
+`InterlockedIncrement` on the ring's `write`.
+
+### 3.3 Low — `reserved` carries two meanings
+
+`MSDepthStub.cpp:362` writes the frame period into `BridgeSharedDepth::reserved`.
+`MSDepthPublisher.cpp:70` writes 0 into the same field. `BridgeSharedDepth` (`MSDepthPacket.h:90-102`)
+documents neither. A consumer cannot tell a real 0-period from a producer that does not publish it.
+
+Fix: give the frame period its own word (0x1E78 is free) or name the field.
+
+### 3.4 Low — bounds arithmetic that is correct but one word from breaking
+
+`MSDepthStub.cpp:3465-3476` fills `header[0..8]` at `kDepthProbeHeader` 0x1688, ending at
+0x16D0 — exactly `kGpuHandle`. `MSBridgeLayout.h:73` documents the header as "7 x u64".
+One more header word silently overwrites the GPU shared handle.
+
+Fix: `static_assert(kDepthProbeHeader + 9 * 8 <= kGpuHandle)` and correct the comment.
+
+---
+
+## 4. Colour export
+
+### 4.1 High — a depth resolve that D3D11 does not have
+
+`MSDepthStub.cpp:1421-1425`
+
+```cpp
+if (source.Format != DXGI_FORMAT_R32_FLOAT || source.SampleDesc.Count > 1) {
+   gContext->ResolveSubresource(gShared, 0, depth, 0, DXGI_FORMAT_R32_FLOAT);
+} else {
+   gContext->CopyResource(gShared, depth);
+}
+```
+
+`ResolveSubresource` is a **colour** operation. D3D11 defines no depth resolve; on a depth
+resource the call is invalid and does nothing (silently, without the debug layer).
+
+The file states this itself, twice:
+
+- `:3148-3152` — "D3D11 has no depth resolve, so ResolveSubresource did nothing and the surface
+  stayed constant", which is why the shader pass at `MSMsaaResolve.hlsl` exists.
+- `:3349-3351` — "A shader pass, not ResolveSubresource: that one is the colour path and leaves
+  a depth resource untouched."
+
+`publish_depth_texture` never got that memo. Its `CopyResource` branch only fires when the
+client's depth is already `DXGI_FORMAT_R32_FLOAT`, and a client whose depth is `D32_FLOAT`
+(`depth_score` at `:1298` explicitly accepts it) takes the resolve branch and publishes
+nothing. The stage will read 85 or 148 — "published" — over a surface that was never written.
+
+**Unverified live**: whether the client's depth is `D32_FLOAT` or `R32_FLOAT` on this build. If
+it is the former, this is why the overlay's `adopt_shared_depth` returns "rejected" on runs
+whose stage word says it published.
+
+Fix: for a `D32_FLOAT`/`R32_TYPELESS` source, create the shared surface as `R32_TYPELESS`, copy
+through a typeless view, or route it through the existing MSAA shader pass. Do not call
+`ResolveSubresource` on depth anywhere.
+
+### 4.2 Medium — colour reason numbers do not match the shared enum
+
+`MSDepthStub.cpp:496-523` vs `MSDepthPacket.h:137-143` vs `MSWindowsOverlay.cpp:1139-1152`
+
+| Stub publishes | Stub means | Header enum | Overlay prints |
+|---|---|---|---|
+| 5 | keyed-mutex refused (`:506`) | `ColorReasonAcquire` | "acquire" |
+| 6 | `AcquireSync` failed (`:512`) | `ColorReasonRelease` | "release" |
+| 7 | `ReleaseSync` failed (`:520`) | *no such value* | "unknown" |
+
+Every "acquire" line in a log is a keyed-mutex failure, and a genuine acquire failure is
+labelled "release". This is a diagnostic, so it costs nothing at runtime — and it costs the
+whole bisect when it is the only channel.
+
+Fix: add `ColorReasonKeyedMutex = 7`, shift Acquire/Release to 8/9, and update the overlay
+switch in the same commit. Or renumber the stub to the header and use a new value for
+keyed-mutex.
+
+### 4.3 Medium — the colour copy is unthrottled on the branch it actually takes
+
+`MSDepthStub.cpp:584-588`, `:610`, `:649-657`
+
+`colour_due()` gates on `gColourPublishedAt`. That word is only updated in
+`export_target_view` (`:610`). The fallback branch at `:656` (`export_back_buffer`) never
+updates it, so `colour_due()` stays true forever on that path.
+
+The file says this client calls the slot with a null depth and "passes nullptr to
+OMSetRenderTargets nearly every time" (`:1101-1104`, `:1726`). So the common case takes the
+branch with no gate: a full `CopyResource` + `Flush` per bind, up to twice per frame
+(`:1201` and `:572`), on the render thread.
+
+Fix: set `gColourPublishedAt` in `export_back_buffer` too, or move it into `export_colour` so
+every publish stamps it.
+
+### 4.4 Low — silent refusals
+
+`:495` returns on a swap-shape mismatch with no `publish_colour_status`. `:502` relies on
+`build_colour_shared` to publish. Both contradict the file's own rule at `:375-376` ("every
+refusal leaves its branch number"). A resolution mismatch is invisible.
+
+### 4.5 Low — per-frame `QueryInterface`
+
+`:504` queries `IDXGIKeyedMutex` every publish. Cache the interface beside `gColorShared` and
+release it in `build_colour_shared` (`:438`).
+
+---
+
+## 5. Self-integrity
+
+### 5.1 Medium — the check cannot see the attack it describes
+
+`MSDepthStub.cpp:1540-1568`
+
+```cpp
+const auto *bytes = reinterpret_cast<const unsigned char *>(
+   reinterpret_cast<const void *>(&hook_om_set_targets_uavs_body));
+for (int index = 0; index < 64; ++index) { hash ^= bytes[index]; hash *= ...; }
+```
+
+The comment says this catches a patch that stops the lane. What actually gets patched on this
+client is the **entry** — a vtable slot (the host's clone) or the first bytes of the entry
+function — never the body's first 64 bytes. `detour_hash` can only fire if something rewrites
+the body itself, which nothing in this tree does.
+
+Three further problems:
+
+- 64 bytes may cross the end of `.text`. `CMakeLists.txt:328` merges `.rdata` and `.pdata`
+  into `.text`, so the read is usually safe, but it is unverified and unguarded (it is called
+  from inside `sampler_tick_body`, which is guarded, so a fault lands as stage 145 — acceptable).
+- The response is `gBridge.base = 0` (`:1575`). That permanently disables every publisher in
+  the image — depth, colour, counters, pass ring — on a *suspicion*, with no recovery and no
+  signal beyond stage 146.
+- The baseline is taken at the first tick. If the lane is armed after the host has already
+  patched, the patched bytes *are* the baseline.
+
+Fix: hash the **entry** the host was told to patch (`gOriginalOMSet`'s owner slot) plus the
+body, and on change publish a reason word and stop publishing depth only — do not zero the
+base.
+
+### 5.2 Medium — `gScannedView` reference leak
+
+`:1650-1651` `AddRef`s the scanned view. `:1591-1599` invalidates it by setting it to null
+with no `Release`. One leaked reference per view invalidation, forever, inside the client.
+
+Fix: `gScannedView->Release()` before nulling.
+
+### 5.3 Medium — the candidate loop names the hazard, then walks into it
+
+`MSDepthStub.cpp:1605-1641`
+
+The comment is explicit: "a freed view still wears its vtable … the first GetDesc on a freed
+object is what took the 20:5x live client down." The mitigation offered is a vptr comparison —
+but a freed object's vptr still matches, because the vtable lives in d3d11's image (which is
+the same observation).
+
+`view->GetDesc` (`:1628`) and `view->GetResource` (`:1641`) are then called unguarded. A freed
+candidate faults inside the vtable call, in `sampler_tick`, and lands as stage 145 with the
+lane dead.
+
+Fix: put the whole per-candidate block (`:1626-1658`) in one `__try`; on fault, strike the
+candidate (`base[0xA08/8 + i] = 0`), advance the cursor and continue.
+
+---
+
+## 6. Threads and lifetime
+
+### 6.1 High — `gSelected` released across threads
+
+`MSDepthStub.cpp:1304-1328`, `:1790-1794`, `:1601`
+
+`consider_depth_candidate` does `gSelected->Release()` (`:1322`) before storing the new
+selection. `gSelected` is a plain pointer with no lock. Two callers exist:
+
+- the timer thread (`sampler_tick` → `sampler_tick_body` → `safe_sample` → `sample_bound_depth`);
+- the render thread (`hook_clear_depth_body:1015`, `hook_om_set_targets_body:1153`,
+  `hook_set_shader:2015`).
+
+`sample_bound_depth` checks `if (gSelected == nullptr)` and then calls
+`publish_depth_texture(gSelected)` (`:1794`). Between the check and the call the timer thread
+can release and replace it. `publish_depth_texture`'s first act is `depth->GetDesc` (`:1333`)
+on freed memory.
+
+Fix: take the reference under an interlocked swap and release it after publish, or gate the
+whole selection with a small spinlock. The pointer is the one piece of shared state in the
+capture path that is not atomic.
+
+### 6.2 High — `captured_view()` returns a borrowed pointer that another thread releases
+
+`MSDepthStub.cpp:1447-1451`, `:1017-1021`
+
+```cpp
+ID3D11DepthStencilView *captured_view()
+{
+   return static_cast<ID3D11DepthStencilView *>(InterlockedCompareExchangePointer(
+      reinterpret_cast<void *volatile *>(&gCapturedView), nullptr, nullptr));
+}
+```
+
+The CAS is atomic; the *lifetime* is not. `hook_clear_depth_body` (`:1018-1021`) does
+`AddRef`, swap, `previous->Release()`. A sampler tick that read the pointer a nanosecond
+earlier now holds a view whose last reference just went away, and calls `GetDesc` on it.
+
+On the render-thread-only routes the two are the same thread, so it is safe. The read-only
+sampler (`:1673-1682`) makes it unsafe.
+
+Fix: `captured_view` should `AddRef` under the exchange (return a reference the caller owns) or
+take the pointer plus a reference in one interlocked step.
+
+### 6.3 High — two latches that never clear after a swallowed fault
+
+`MSDepthStub.cpp:1373-1383`, `:1443` and `:976`, `:1148`, `:1154`
+
+```cpp
+static std::atomic_flag copyBusy = ATOMIC_FLAG_INIT;
+...
+if (copyBusy.test_and_set(std::memory_order_acquire)) { ... return true; }
+```
+
+`copyBusy` is cleared at `:1443` (and `:1401`, `:1429`). A fault between `test_and_set` and the
+clear — the copy is the one D3D call in the file the comments call a stall risk — is swallowed
+by an outer `__except` (`:1039`, `:1668`, `:1828`), and the flag stays set. Every later publish
+returns at `:1381` with stage 89, which reads identically to "same frame, nothing new".
+
+`gInlineSampling` (`:976`, `:1148`, `:1154`) has the same shape: a fault inside
+`safe_sample()` leaves it true and inline sampling is dead forever.
+
+Fix: clear both in a `__finally`, or clear them on the `__except` path in every caller. A latch
+guarding a fault-prone section needs its clear on the unwind path, not after it.
+
+### 6.4 Low — nothing is torn down
+
+`MSDepthStub.cpp:4414-4471`
+
+`PS_STUB_END` restores the two copied tables, releases surfaces and clears globals. It does not:
+
+- delete `gSamplerTimer` (`:1676`) or the private pool (`:4346`);
+- remove either vectored handler (`:295`, `:1524`);
+- remove an entry patch the host installed;
+- close `gProducerTimer`.
+
+After END the tick returns early on `gDevice == nullptr` (`:1579`), so this is mostly benign —
+but the handlers stay registered in a client that is expected to outlive us, and the pool
+holds a thread.
+
+Fix: `CloseThreadpoolTimer`, `WaitForThreadpoolWorkCallbacks` + `CloseThreadpool`, and
+`RtlRemoveVectoredExceptionHandler` for both handles.
+
+---
+
+## 7. SEH guards — the pattern, and where it breaks
+
+The file's rule is consistent where it is applied: detour body in a helper, `__try` in the
+detour, stage number on the unwind path (`:1034-1042`, `:1159-1167`, `:1207-1217`,
+`:1664-1671`, `:1823-1832`, `:2800-2814`).
+
+Applied everywhere except:
+
+| Site | Line | What is unguarded |
+|---|---|---|
+| `hook_set_shader` | `1944-2016` | whole function (finding 1.3) |
+| `hook_present` | `2057-2166` | whole function (finding 1.4) |
+| `export_colour` | `488-530` | everything (findings 1.4, 4.1) |
+| `restore_patched_site` | `2820-2826` | the write (finding 8) |
+| `install_present_detour` decode | `2278-2286`, `2408-2414` | client prologue (finding 2.2) |
+| `copy_table` vptr read | `326` | host-supplied object (finding 2.1) |
+| `hook_factory` vptr read | `3807` | host-supplied object (finding 2.1) |
+| candidate `GetDesc`/`GetResource` | `1628`, `1641` | freed DSV (finding 5.3) |
+| `PS_STUB_SAMPLE` | `4409` | export boundary (finding 2.4) |
+
+`__try` cannot coexist with objects that need unwinding (C2712), which the file notes at
+`:938-940`. The rule it should keep: **no SEH-protected function may construct a C++ object with
+a destructor**. `export_colour` is currently pure-POD and can be guarded as-is.
+
+---
+
+## 8. Bounds and arithmetic
+
+Checked and sound:
+
+- `copy_table` refuses a short table whole rather than truncating (`:333-338`); 160 slots covers
+  `ID3D11DeviceContext4`.
+- `emit_absolute_jump` and every trampoline path bound `stolen` before the copy
+  (`:732`, `:2288`, `:2620`), and `build_call_trampoline` checks `gTrampolineRemaining < 64`
+  (`:707`) before the subtraction at `:732`, so no size_t underflow.
+- `record_pass_shape` refuses a page shorter than the ring (`:913`), and
+  `kPassRingOffset + kPassRingBytes` = 0x28008 fits the mapper's 1 MB page
+  (`MSManualMap.cpp:60`).
+- `publish_colour_status`/`publish_colour_record` gate before every write.
+- `depth_score`'s aspect test promotes to `unsigned long long` (`:1275-1276`).
+- `publish_depth_texture` bounds the source at 320x200..8192x8192 (`:1337-1344`).
+- `relay_count`'s last slot ends exactly at its gate (`:897-901`).
+
+### 8.1 High — the trampoline promotion stops seven bytes short of the relay
+
+`MSDepthStub.cpp:2441-2458`
+
+```
+prologue copy   [0, stolen)
+jump back       [stolen, stolen+12)
+relay           [32, 44)          // emit_absolute_jump at :2446
+make_executable(trampoline, stolen + 32)   // :2454
+```
+
+When `stolen < 12` the promoted range ends before the relay does. `stolen` is the byte count
+covering at least 5 bytes of whole instructions — commonly 5 to 8 on an x64 prologue. At
+`stolen = 6` the page is executable to offset 38 and the relay's `mov rax, imm64` runs from 32
+to 43. The decode crosses into non-executable memory and the first relay jump faults.
+
+Fix: promote `stolen + 44` (round to the page), not `stolen + 32`.
+
+### 8.2 High — `restore_patched_site` writes a page it never made writable
+
+`MSDepthStub.cpp:2820-2826`
+
+```cpp
+static void restore_patched_site()
+{
+   if (gPatchedSite == nullptr || gSavedLength == 0) return;
+   std::memcpy(gPatchedSite, gSavedBytes, gSavedLength);
+   FlushInstructionCache(...);
+```
+
+`gPatchedSite` was set at `:2568`, *after* `restore_page(access)` at `:2563` put the page back
+to `access.oldProtect` — `PAGE_EXECUTE_READ` for dxgi's text. The memcpy is a write to a
+read-only page: an access violation.
+
+Reached from `follow_chain_entry` (`:2052`), which runs inside `hook_present` — unguarded
+(finding 1.4). The failure is a dead client on a chain rebind, with the last stage word being
+whatever the previous frame left.
+
+Fix: `PageAccess a = make_writable(gPatchedSite, gSavedLength);` around the memcpy and
+`restore_page(a)` after, exactly as the install does.
+
+### 8.3 Medium — the trampoline page is promoted once, then reused
+
+`MSDepthStub.cpp:2453-2458` promotes the page to `PAGE_EXECUTE_READ`. Later rebinds write into
+the next 64-byte slot of the *same* page (`:2400-2406`) with no `make_writable`, so the copy
+faults and the install refuses at stage 60.
+
+The page is write-once by construction after the first successful install. A client that
+rebinds Present (which `follow_chain_entry` exists because DXGI does) silently stops being
+hooked.
+
+Fix: track the page and its current protection; `make_writable` before each write, promote
+after. Or keep the page RWX, which is what `build_call_trampoline` does at `:690-691`.
+
+### 8.4 High — the prologue patch is not ordered safely
+
+`MSDepthStub.cpp:2543-2562`
+
+Absolute form:
+
+```cpp
+std::memcpy(present + 2, patch + 2, 10);   // target bytes land first
+std::memcpy(present, patch, 2);            // then 48 B8
+```
+
+Relative form:
+
+```cpp
+*reinterpret_cast<std::int32_t *>(present + 1) = delta;   // displacement first
+present[0] = 0xE9;                                        // opcode last
+```
+
+The comment at `:2537-2542` claims "the displacement lands first and the opcode last, so a
+fault mid-way leaves a decodable instruction". Decodable is not the property that matters: on
+the relative form, a thread that decodes between the two stores sees **the original opcode with
+a rewritten displacement** — a valid instruction of the wrong semantics, often a jump to
+garbage. On the absolute form it sees the original first two bytes followed by the tail of
+`mov rax, imm64; jmp rax`.
+
+Neither sequence is safe without stopping the threads that execute it. The file rejects
+suspension for good reasons (`:2483-2489`), which leaves two honest options:
+
+1. the hardware-breakpoint route, which writes nothing (`:2496-2511`), or
+2. a two-byte `EB xx` short jump to a relay within ±127 bytes, written as one aligned 16-bit
+   store, then the longer form behind it.
+
+Fix: on the write route, refuse unless a single atomic store covers the whole patch. A
+12-byte patch cannot be atomic; a 2-byte patch can. Anything else is a coin flip per frame.
+
+---
+
+## 9. Where the file's own comments are the finding
+
+Three places where the prose is right and the code is not. Listed because the prose is what a
+maintainer trusts.
+
+| Line | Comment says | Code does |
+|---|---|---|
+| `:66` vs `:2872` | ClearDepthStencilView is slot 52 | one constant says 53 (finding 1.1) |
+| `:3148-3152`, `:3349-3351` | ResolveSubresource leaves depth untouched | `:1422` uses it on depth (finding 4.1) |
+| `:1605-1609` | the first GetDesc on a freed object killed 20:5x | `:1628` is that GetDesc, unguarded (finding 5.3) |
+| `:2537-2542` | displacement first, opcode last, therefore safe | therefore a valid wrong instruction (finding 8.4) |
+
+---
+
+## 10. Fix order
+
+If this is worked through, this order costs the least re-testing:
+
+1. `kOmClearSlot` (1.1) — one line, and everything the host logs about the clear entry is
+   wrong until it changes.
+2. `restore_patched_site` protection (8.2) and the relay promotion range (8.1) — two small,
+   local, no design change.
+3. The guards: `hook_set_shader` (1.3), `hook_present` + `export_colour` (1.4), candidate block
+   (5.3), install-path derefs (2.1), prologue decode (2.2). All additive, all the same pattern
+   already in the file.
+4. Lifetime: `gSelected` (6.1), `captured_view` (6.2), the two latches (6.3). These change
+   ownership, so they land together.
+5. Colour: reason numbers (4.2), throttle (4.3), then the depth resolve (4.1). The resolve is
+   the largest change because it needs a typeless path or the shader pass.
+6. Everything else as it comes.
+
+Not checked on this pass: no build, no run, no debugger attach, no live client. The two claims
+that most want a live confirmation are 4.1 (is the client's depth `D32_FLOAT`?) and 8.4 (does
+the relative route actually tear? — it is `bodyStage == 12` only, so it may have been retired
+by reachability rather than by reasoning).
+
+
+---
+
+## 03-manual-map
+
+# Audit 03 — Manual map and loader delivery
+
+Read-only audit of `windows/loaders/*.cpp` and `windows/loaders/*.h`.
+Static read only: nothing was built, nothing was run against a live target.
+Every finding names the file and line it lives on.
+
+Scope reviewed:
+
+| File | Lines | Role |
+|---|---|---|
+| `MSManualMap.cpp` | 6910 | the mapper: PE layout, relocs, imports, sections, entry, hooks |
+| `MSManualMap.h` | 139 | `ManualMapArg` layout and the public delivery surface |
+| `MSNtSyscall.cpp/.h` | 398 / 99 | direct syscall stub builder |
+| `MSLoaderInject.cpp/.h` | 595 / 24 | LoadLibrary route + DLL-notification mute |
+| `MSTpDispatch.cpp/.h` | 855 / 26 | thread-pool dispatch (`NtSetIoCompletion`, TP_DIRECT) |
+| `MSSeal.h` | 80 | payload unseal |
+| `MSWindowsInjector.cpp` | ~1000 | commands, architecture/mitigation preflight |
+| `MSDebugHold.cpp/.h` | 67 / 19 | debug-object soak holder |
+| `MSOffsetDump.h`, `MSLoaderPreflight.h`, `MSWindowsLoader.h` | — | records and preflight helpers |
+
+---
+
+## Ranked summary
+
+| # | Sev | Finding |
+|---|---|---|
+| M1 | High | A second `start` on a live pid maps a second image and orphans the first |
+| M2 | High | Cached base is reused on `start` with no image-identity check |
+| M4 | High | `resolve_imports` binds imports against the **injector's** DLLs, not the target's |
+| S1 | High | `section_prot` emits RWX; the "no RWX" invariant is false for packed payloads |
+| S2 | High | Protections land before the entry, so a self-unpacking DLL faults on its own `.text` |
+| S3 | High | Protection walk is unbounded: a crafted section table flips pages outside the mapping |
+| N1 | High | The "every primitive goes through the syscall layer" claim is false |
+| N2 | High | SSNs come from the on-disk ntdll with no cross-check — one servicing shift calls wrong services |
+| L1 | High | `MSLoaderInject` hard-codes `NtCreateSection` SSN `0x4A` |
+| H2 | High | Every failure path leaks the private, bridge, trampoline, stub and clone allocations |
+| R1 | High | The per-pid records are unguarded `std::map` globals in a threaded host |
+| R4 | High | `manual_map_rearm_clear` writes into a pid with no creation-time check |
+| H5 | Med | Temp-file handoff is trusted: any local process can redirect the runtime's argument page |
+| H6 | Med | The loader route writes the **unsealed** PE to `%TEMP%` and never deletes it |
+| H7 | Med | `TerminateThread` on a stuck `LoadLibraryW` can leave the target's loader lock held |
+| M7 | Med | Out-of-range sections are skipped silently; the image still runs with holes |
+
+---
+
+## 1. Manual map correctness
+
+### M1 — a second `start` stacks a second image (High)
+
+`MSManualMap.cpp:3127`
+
+```cpp
+if (!start) {
+   const auto cached = remoteBases.find(targetPid);
+   ...
+}
+```
+
+The cache is consulted only on `stop`. `start` never asks whether this pid already carries a
+map, and the success path unconditionally overwrites the record:
+
+```cpp
+// MSManualMap.cpp:5560
+remoteBases[targetPid] = CachedBase{ ... };
+```
+
+A repeated `start` therefore maps a fresh view, runs a fresh entry, installs a second Present
+hook and a second OM relay, and drops the pointer to the first image. The first image stays
+resident and executable with no record, so nothing can ever unmap it and `stop` will only
+address the second. On a target that is already sensitive to a standing mapped image, this
+doubles the surface for no gain.
+
+Fix: at the top of `map_internal`, when `start` is true, refuse if a record exists and its
+creation time still matches (`return false` with a named stage), or unmap the old one first.
+Silently replacing is the one option that must not exist.
+
+### M2 — the cached base is not proven to still be ours (High)
+
+`MSManualMap.cpp:3128-3138`
+
+The reuse check compares the process creation time, which proves the *process* is the same.
+It does not prove the view at `cached->second.base` is still committed, still ours, or still
+the image we mapped. `image_identity` (`:2645`) already exists and is used by the offsets
+path to read a PE timestamp and `SizeOfImage` from a remote base; it is not called here.
+
+A start that reuses a stale base writes the payload, the control block and the entry stub
+into whatever now occupies that address. Failures are not detected — `write_remote` will
+happily succeed into another allocation.
+
+Fix: before reusing, `RemoteQuery` the base, require `MEM_COMMIT`, require
+`AllocationBase == base`, and require the record's own stamped identity to match
+(store `SizeOfImage` + `TimeDateStamp` alongside `creation`).
+
+### M3 — `stop` with no valid cache maps and enters a second copy (High)
+
+`MSManualMap.cpp:3143-3158`, `:5562-5567`
+
+When `stop` finds no cache, or finds it stale, control falls through to `VirtualAllocEx` and
+maps the image so it has something to call `DxCacheEnd` in. That is a *second* mapping
+created at teardown time, entered on a target thread, purely to run a stop export — and
+`mappedNow` is then true, so the `else` branch at `:5566` (`if (!mappedNow) VirtualFreeEx`)
+does not free it. The image is left resident.
+
+Fix: `stop` must refuse when there is no valid record. That is not a degraded stop, it is
+the correct answer: nothing was mapped by this process, so there is nothing to call.
+
+### M4 — imports bind to the wrong process's modules (High)
+
+`MSManualMap.cpp:552-588`
+
+```cpp
+HMODULE mod = LoadLibraryA(dllName);          // :560
+...
+fn = GetProcAddress(mod, ibn->Name);          // :578
+...
+iatThunk->u1.Function = reinterpret_cast<ULONGLONG>(fn);   // :584
+```
+
+`LoadLibraryA` runs in the **injector**. The handle returned, and every address
+`GetProcAddress` produces, is an address in the injector's address space. Those values are
+then written into the target's IAT and called by the target.
+
+This is correct only when every imported module in the target is byte-identical to the
+injector's copy *and* mapped at the same preferred base. Both assumptions fail routinely:
+
+- a system DLL updated between the injector's load and the target's (or a redirected copy);
+- a target that already had a module loaded at a different base than the injector picks;
+- a target-only dependency (a client-specific DLL not present in the injector at all) —
+  in which case `LoadLibraryA` fails and the whole map is refused for a dependency that
+  exists in the target.
+
+The codebase already has the right primitive: `remote_export_address` (`:1354`) resolves an
+export out of the *target's* module. It is used for `ntdll`, `kernel32`, `d3d11` and `dxgi`,
+and `resolve_imports` is the one place that does not use it.
+
+Fix: `remote_module_base(dllName)` in the target, then `remote_export_address`, and refuse
+when the remote module is absent rather than loading locally.
+
+Three adjacent gaps in the same function:
+
+- **Bound imports.** `desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk`
+  (`:568`) assumes `FirstThunk` holds RVAs when `OriginalFirstThunk` is zero. For a bound
+  image (`TimeDateStamp != 0`) the thunks hold build-machine VAs, which are then read as
+  `IMAGE_IMPORT_BY_NAME` RVAs. A packer or a build with `/BIND` trips this.
+- **Delay-load imports.** `IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT` is never resolved. The target
+  runs `__delayLoadHelper2`, which calls `LoadLibrary`/`GetProcAddress` inside injected code
+  — precisely the call the guard terminates the thread over.
+- **TLS.** `IMAGE_DIRECTORY_ENTRY_TLS` is never called. Packers commonly do their unpacking in
+  the TLS callback, so a protected payload will map successfully and then do nothing.
+
+### M5 — no optional-header magic check (Medium)
+
+`:3096` validates `Signature` and `FileHeader.Machine` but never
+`OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC`. `NumberOfSections` and
+`SizeOfImage` bounds catch most malformed input afterwards, but the header is trusted before
+those checks run (`:3101`).
+
+### M6 — the mapped entry RVA is never range-checked (Medium)
+
+`:3204` → `:3214`
+
+`find_export_rva` (`:632`) returns whatever the export function table holds. There is no
+check that the result is `< SizeOfImage`, and forwarders (`rva` pointing inside the export
+directory) are not rejected — `remote_export_address` *does* reject them at `:1397`, so the
+two lookups disagree about the same file.
+
+`remoteEntry = base + entryRva` can therefore name an address outside the image, and the entry
+stub calls it (`:4244`).
+
+### M7 — an out-of-range section is skipped and the image still runs (Medium)
+
+`:3185-3186` and `:3239-3240` both `continue` when a section does not fit. The image is then
+mapped with a hole where that section should be, protections are not applied to it
+(`:1307`), and the entry still runs. A truncated or deliberately malformed file should be
+refused at the header stage, not half-mapped.
+
+### M8 — the exception directory is passed unchecked (Medium)
+
+`:3279-3295`
+
+`excDirRva`/`excDirSize` come straight from the disk header and are handed to
+`RtlAddFunctionTable` with `count = size / 12`. Nothing verifies the range lies inside
+`SizeOfImage` or inside a written section. A malformed file gives the target's unwinder a
+table over arbitrary memory.
+
+### M9 — metadata scrub order is right, but partial (Low)
+
+`scrub_image_metadata` (`:731`) correctly runs after `resolve_imports`, and correctly zeroes
+the debug directory, import DLL names, and relocation blocks. It does not touch the export
+name strings when `erase_export_directory` bails out early (`:690-696`: the directory is
+out of range, so only the data-directory entry is cleared — the names stay). Not exploitable,
+just an inconsistency in what "scrubbed" means.
+
+---
+
+## 2. Section protections vs packed DLLs
+
+### S1 — RWX is reachable and the comment says it is not (High)
+
+`MSManualMap.cpp:41` claims "no RWX", `:813` repeats it. The implementation:
+
+```cpp
+// :814
+if (executable && writable) return PAGE_EXECUTE_READWRITE;
+```
+
+A packed or protected payload routinely marks a section `MEM_EXECUTE | MEM_WRITE` (the
+unpacker stub's own section). That section becomes RWX and stays RWX for the session. The
+guarantee in the header is false for exactly the payload class this audit was asked about.
+
+Decide which it is: either refuse `EXEC|WRITE` sections, or make the comment say what the
+code does.
+
+### S2 — protections land before the entry, so unpacking cannot happen (High)
+
+`:4171` applies per-section protections. `:4490` dispatches the entry.
+
+A self-unpacking DLL writes decrypted bytes into its own `.text` (now `PAGE_EXECUTE_READ`)
+on first entry. The first store faults. The only way out would be `VirtualProtect` from
+inside the target, which the guard kills — the file's own comments record that
+(`:3516-3518`, `:826-831`).
+
+So the loader supports *unpacked on disk* payloads only. That is a legitimate design
+constraint for the shipped runtime, but it is not stated anywhere, and the header comment
+implies the opposite.
+
+### S3 — the protection walk has no upper bound (High)
+
+`:1303-1317`
+
+```cpp
+const DWORD vsize = section->Misc.VirtualSize ? ... ;
+const DWORD pages = (vsize + 0xFFFU) & ~0xFFFU;
+protect_remote(process, base + section->VirtualAddress, pages, section_prot(...));
+```
+
+No check that `VirtualAddress + pages <= SizeOfImage`. The section-copy loop has exactly that
+check (`:3239`); the protection loop does not. `NtProtectVirtualMemory` will protect from the
+given base for the given length across allocation boundaries in the target, so a section table
+claiming `VirtualAddress = SizeOfImage - 0x1000`, `VirtualSize = 0x100000` flips protection on
+the slack page (which holds the live entry stub at `remoteBytes + imageSize`) and on whatever
+follows.
+
+Fix: clamp to `SizeOfImage` exactly as the write loop does, and refuse the whole map if a
+section does not fit.
+
+### S4 — page-shared sections: last writer wins (Medium)
+
+Sections are section-aligned in well-formed images, so `align(VirtualSize)` never crosses into
+the next section and the loop is equivalent to the loader. A packer that emits a
+non-page-aligned `VirtualAddress` makes two sections claim one page; the second
+`protect_remote` wins, so a code page can end up `PAGE_READONLY`. Refuse non-page-aligned
+`VirtualAddress` rather than silently mis-protecting.
+
+### S5 — the slack stays writable (Medium)
+
+The whole view is `VirtualAllocEx(..., PAGE_READWRITE)` (`:3148`) and only mapped sections are
+re-protected. The gap between the last section and `SizeOfImage`, plus the two slack pages,
+stays `PAGE_READWRITE`. A normal load would not have a private RW region glued to the image
+tail. Since the stub page lives there it has to be writable at some point — but it is
+`PAGE_EXECUTE_READ` after `:4166`, and the region *between* the last section and the slack
+could be `PAGE_NOACCESS` at no cost.
+
+### S6 — `PAGE_NOACCESS` for a section with no access bits (Low)
+
+`:823`. A section with `Characteristics & (READ|WRITE|EXECUTE) == 0` becomes `PAGE_NOACCESS`
+in the target, where the loader would map it readable. Cosmetic, but it is a crash if it ever
+happens.
+
+---
+
+## 3. Export lookup
+
+### E1 — two copies of the same parser, already divergent (Medium)
+
+`MSManualMap.cpp:632` `find_export_rva` and `MSNtSyscall.cpp:67` `read_export_rva` do the same
+job. They already differ: the syscall copy checks `in_bounds(size, nameRva, 1)` before touching
+the name, the mapper copy clamps with `min(128, size - nameRva)`; the mapper copy caps counts
+at 65536, the syscall copy at the same value but different ordering. Two parsers over
+attacker-controlled data means two places to get it wrong. Collapse to one.
+
+### E2 — `erase_export_directory` is only half effective (Medium)
+
+`:685-724` zeroes the module name, every export name, and the directory struct, then clears the
+data-directory entry **in the shadow header**. For the manual-map route the header is zeroed
+anyway (`:3228`), so the directory entry write is redundant. For the section route
+(`manual_map_section`, `:6143`) the header is the kernel's and is never erased, so the
+directory entry stays live while its contents are zeros in the target — a zeroed export
+directory at a valid RVA is a scanner signature in its own right.
+
+### E3 — `find_export_rva` reads `wanted[c]` without a length (Low)
+
+`:663`. Safe today: both call sites pass a NUL-terminated literal or `PS_OBF` string. It is a
+latent out-of-bounds read the moment someone passes a counted buffer.
+
+### E4 — remote export names are read with one fixed-size read (Low)
+
+`remote_export_address` `:1391` reads 127 bytes from `base + nameRvas[i]`. A name that ends
+within the last 127 bytes of a page fails the read and is skipped — a correct export silently
+missed. Retry with a shorter read (or page-clamped length).
+
+---
+
+## 4. Syscall layer
+
+### N1 — coverage claim vs. reality (High)
+
+`MSNtSyscall.h:8-16` and `MSManualMap.cpp:48-49` both claim every memory, process and thread
+primitive crosses the direct-syscall layer. It does not. Direct Win32 calls in the mapper
+alone:
+
+| API | Uses (approx) |
+|---|---|
+| `ReadProcessMemory` | 60+ |
+| `WriteProcessMemory` | 20+ |
+| `VirtualAllocEx` / `VirtualFreeEx` | 15+ |
+| `VirtualProtectEx` / `VirtualQueryEx` | 20+ |
+| `CreateRemoteThread` | 1 |
+| `CreateToolhelp32Snapshot` / `Module32*` | 8 |
+| `OpenProcess` / `OpenThread` | 6 |
+| `DuplicateHandle`, `DebugActiveProcess` | dispatch, debug hold |
+
+`ProcessSuspension` (`:1007-1016`) resolves `NtSuspendProcess`/`NtResumeProcess` by
+`GetProcAddress` — the exact user-mode surface the layer exists to avoid. `MSTpDispatch` uses
+`NtQueryInformationProcess`, `NtQueryObject`, `NtSetIoCompletion`, `NtQueryInformationWorkerFactory`
+and `DuplicateHandle` straight off the import table.
+
+This is a documentation defect more than a functional one — the operations still work — but it
+is the difference between "no user-mode hook sees the operation" and "most of them do", and
+the anti-cheat analysis in the comments is written as if the former were true.
+
+### N2 — SSNs from the on-disk file with no validation (High)
+
+`MSNtSyscall.cpp:142-185`. The numbers are read from `%SystemRoot%\System32\ntdll.dll` on disk
+and used verbatim. They are correct only while the disk file and the mapped image are the same
+build. Windows servicing can leave the on-disk file updated and the loaded image old until
+reboot; a staged update, a WOW64 redirection, or a system directory that has been touched by
+anything at all shifts every number by one. The failure mode is not an error return — it is a
+*different syscall* being invoked with the intended syscall's arguments.
+
+Nothing verifies this: no call to the loaded `ntdll`'s own stub to compare numbers, no
+`IsProcessorFeaturePresent`/version gate, no probe of a harmless syscall before use.
+
+Cheap mitigation: call one stub (e.g. `NtClose(nullptr)`) and require
+`STATUS_INVALID_HANDLE`; on anything else, refuse to initialize.
+
+### N3 — all-or-nothing initialization (Medium)
+
+`:174-182`. One missing export or one unrecognized prologue returns `false` and disables the
+whole layer, including the eleven stubs that resolved fine. Falling back per-symbol to the
+loaded `ntdll` address would degrade rather than break.
+
+### N4 — no shadow space in the emitted stubs (Medium)
+
+`:192-203`. `mov r10, rcx; mov eax, ssn; syscall; ret` with no `sub rsp, 0x28`. Correct for NT
+calls in practice (the kernel does not read the shadow), wrong the moment one of these stubs is
+reused for a Win32 wrapper. Worth a comment so the next person does not extend it.
+
+### N5 — dead surface that reads like coverage (Medium)
+
+`NtClose`, `NtCreateSection`, `NtMapViewOfSection`, `NtUnmapViewOfSection` are declared,
+implemented and essentially unused: `map_internal` uses `VirtualAllocEx` (`:3148`), and
+`manual_map_section` (`:6148-6151`) resolves the same two calls by `GetProcAddress`. The mapper
+header comment (`MSManualMap.cpp:37`) still describes the `NtCreateSection` route as step 2.
+Delete the dead wrappers or use them.
+
+### N6 — `kFailure` is indistinguishable from a real refusal (Low)
+
+`:36`, `:274`. `STATUS_UNSUCCESSFUL` when the layer never initialized looks exactly like a
+kernel refusal. `initialize()` should be checked once by the caller and reported as a distinct
+stage.
+
+---
+
+## 5. Error handling
+
+### H1 — `GetLastError()` after an `Nt*` call reports nothing (High)
+
+`write_remote` (`:152-163`) discards the NTSTATUS into a `DEBUG` line and returns `bool`.
+Every caller then logs `GetLastError()`:
+
+```cpp
+// :3165-3167, and ~40 more
+if (!write_remote(...)) {
+   log("MANUALMAP write-section-failed section=%u error=%lu\n", i, GetLastError());
+```
+
+`NtWriteVirtualMemory` does not set the Win32 last error, so those `error=%lu` values are
+whatever the *previous* Win32 call left behind. The one number that explains the failure is
+printed only by the `DEBUG` line, which goes to stderr in a different format.
+
+Fix: have `write_remote`/`read_remote`/`protect_remote` return or out-param the NTSTATUS, and
+log that.
+
+### H2 — allocations leak on every failure path (High)
+
+`bail()` (`:3164`) frees the view and nothing else. Live allocations at the time of the first
+plausible failure:
+
+| Allocation | Size | Freed by |
+|---|---|---|
+| `privateData` (`:3268`) | 8 KB | nothing |
+| bridge page (`:3314`) | 1 MB | nothing |
+| trampoline (`:3660`, `:3677`) | 32 KB | nothing |
+| context clone (`:5327`) | 544 B | nothing |
+| `ownStub` / `fakePage` (`:4433-4436`) | 2 × 4 KB | nothing |
+| code cave (`:932`) | 12 B in a signed module's `.text` | nothing |
+
+None of these are freed by `stop` either. `stop` frees the view and erases the record; the
+1 MB bridge, the trampoline page, the private argument page and any cave thunk in `dxgi` stay
+committed until the target exits. On a client that runs for hours that is a standing footprint
+and a standing detection surface.
+
+### H3 — two teardown paths are compiled out (High)
+
+```cpp
+// :5535
+static volatile LONG kClearSlackAfterEntry = 0;
+// :5552
+static volatile LONG kDropViewOnFailure = 0;
+```
+
+Both comments describe what *would* happen. Neither can run. `:5544-5554` returns `false` for
+a failed start and leaves the entire mapping resident, which the comment at `:5546` states
+plainly — but the comment above `bail()` still promises the opposite. Pick one behaviour and
+make the two comments agree.
+
+### H4 — `log()` is the only observability and it is a console (Medium)
+
+`:110-117`. ~200 call sites, unbuffered `stdout`/`stderr`, no sink indirection, no severity, no
+file. Several format strings carry stray escapes (`"MANUALMAP exec-region ... %s\x0a"` at
+`:4193`). A GUI or service build has no console and loses everything. The `MANUALMAP watch`
+spin at `:4755-5076` exists purely because the log is the only record — that loop is a
+debugger written as a printf.
+
+### H5 — the temp-file handoff is a trust boundary (Medium)
+
+Three files in `%TEMP%`, keyed by pid only:
+
+- `prismshade-maparg-<pid>.txt` (`:3994`) — the address the runtime reads to find its argument
+  page.
+- `prismshade-bridge-<pid>.txt` (`:3355`, `:6109`, `:6315`) — bridge base read back by
+  `manual_map_bridge_address` (`:6838`).
+
+Problems:
+
+1. `%TEMP%` for the current user is writable by that user's other processes. Anything running
+   as the same user can pre-create or rewrite `prismshade-maparg-<pid>.txt` and point the
+   runtime at a page it chose. That is arbitrary argument struct delivery into the client.
+2. No creation-time or PID-reuse guard on either file. A stale file from an earlier process
+   with the same pid is accepted as current.
+3. `manual_map_bridge_address` parses with `std::strtoull` and checks only `end != nullptr &&
+   *end != 0` (`:6849-6852`) — a file containing `zz` parses as 0 and is then rejected, but
+   `"0x41414141 junk"` is accepted with `end` past the junk and the size field parsed from
+   whatever follows. No digit validation, no format check, no length check.
+4. Neither file is ever deleted.
+
+Given the runtime *only* learns where its argument page is from this file, this is the weakest
+link in the delivery chain.
+
+### H6 — the loader route leaves the unsealed payload on disk (Medium)
+
+`MSLoaderInject.cpp:343-370`. When the payload is sealed, it is unsealed and written to
+`%TEMP%\ps-loader-<pid>\<name>`, and that path is what `LoadLibraryA` is given. Nothing removes
+it — not on success, not on failure, not at process exit. The entire point of the seal
+(`MSSeal.h:4-15`) is that no PE exists on disk; this route puts one there permanently.
+
+The same route narrows the path at `:434` (`imagePath.string()`) and passes it to
+`LoadLibraryA`. A non-ANSI-representable user profile path fails with no distinct stage.
+
+### H7 — `TerminateThread` on a stuck loader call (Medium)
+
+`MSWindowsInjector.cpp:77-84`:
+
+```cpp
+if (waited == WAIT_TIMEOUT) TerminateThread(thread.get(), 0);
+```
+
+The thread is inside `LoadLibraryW`/`LoadLibraryA`. Terminating a thread that holds the
+loader lock leaves that lock held forever: the target does not fail, it hangs, and every
+subsequent module operation in the client deadlocks. A bounded wait is right; killing the
+thread is the one way to turn a timeout into a permanent hang.
+
+### H8 — the notification restore ignores failure (Low)
+
+`MSLoaderInject.cpp:221-234`. Every `write_remote` result is discarded. A failed restore
+leaves the client's DLL-notification list unlinked — its own load monitor silently off — with
+no log line and no stage. The mute window is also the entire 10-second module wait (`:528`),
+so an anti-cheat notification queue sees nothing for that whole period.
+
+### H9 — bisect routes leak on several branches (Low)
+
+`install_context_capture` (`:1050-1301`) frees the clone only on explicit failure
+(`:1242`, `:1272`); the `noFlip` return at `:1259` leaves both the clone and both cave thunks
+live. `wrapper_spy` (`:2072`) returns at `:2141` with the page committed. These are behind
+flag files, not on the default route, but the bisect switches are exactly what gets used when
+something goes wrong.
+
+---
+
+## 6. One map per pid
+
+Four separate records, all keyed by `DWORD pid`:
+
+```cpp
+// MSManualMap.cpp:92-102
+std::map<DWORD, CachedBase>  remoteBases;    // base + creation time
+std::map<DWORD, std::uintptr_t> progressWords;  // no identity
+std::map<DWORD, BridgePage>  bridgePages;    // no identity
+// :175-181
+DWORD gRearmPid; void *gRearmEntry; unsigned char gRearmPatch[12], gRearmOriginal[12];
+```
+
+### R1 — no synchronization at all (High)
+
+`grep -E "std::mutex|lock_guard|unique_lock|CreateMutex|std::atomic"` over
+`windows/loaders/` returns nothing. The host is a console **and** tray controller with
+background work (`README.md:29-35`), so `start`, `stop` and `watch` can be in flight
+concurrently. `std::map` mutation during a concurrent read is a data race, and the failure mode
+is not a wrong answer — it is a corrupted map.
+
+### R2 — `start` does not refuse, it overwrites (High)
+
+Covered as M1. Recorded here because it is the core of the one-map invariant: the record is
+written unconditionally on success and the previous entry is dropped without teardown.
+
+### R3 — two of the three maps have no process identity (High)
+
+`CachedBase` carries `creation` (`:86-88`) and is checked on reuse (`:3131`). `progressWords`
+and `bridgePages` carry a bare address. After Windows recycles the pid:
+
+- `manual_map_progress_address(pid)` (`:6858`) returns a pointer into a **stranger's** address
+  space, and the caller reads it as a stage word.
+- `manual_map_bridge_address(pid)` (`:6823`) returns a 1 MB region in a stranger's address
+  space, and the reader treats it as depth frames.
+
+Neither map is erased when a `start` fails partway, so a failed start leaves records for an
+image that never ran.
+
+### R4 — `manual_map_rearm_clear` writes by pid, unchecked (High)
+
+`:6871-6892`
+
+```cpp
+if (!gRearmReady || pid == 0 || pid != gRearmPid) return false;
+HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
+...
+protect_remote(process, gRearmEntry, ..., PAGE_EXECUTE_READWRITE, &previous);
+write_remote(process, gRearmEntry + 2, gRearmPatch + 2, 10);
+write_remote(process, gRearmEntry, gRearmPatch, 2);
+```
+
+`gRearmPid` is a pid and nothing else — no creation time, unlike `CachedBase`. If the target
+exits and the pid is reused, `pid != gRearmPid` passes, and this writes a 12-byte jump into the
+new process's code at an address that used to be the old process's `d3d11` entry. It does not
+read back the bytes at `gRearmEntry` to confirm they still match `gRearmOriginal` before
+patching.
+
+Also single-slot: two live target pids, one rearm state. The second map wins and the first can
+never be re-armed.
+
+### R5 — `stop` erases before it knows the outcome (Medium)
+
+`:5562-5576`. `remoteBases`, `progressWords` and `bridgePages` are all erased before `:5590`
+returns, and the erase happens regardless of whether `DxCacheEnd` returned `ERROR_SUCCESS` at
+`:5543`. A failed stop leaves a live image with no record, so no later stop, watch or read can
+find it.
+
+### R6 — the record does not name the payload (Medium)
+
+`CachedBase` holds base and creation time. It does not hold the DLL path, the image
+`TimeDateStamp`, `SizeOfImage`, or the export that was used. A `start` of a *different* DLL
+against a pid that already has a base reuses that base and writes the new image over the old
+one (M2), then `stop` calls whatever export the new image happens to carry. There is no point
+at which the code can answer "which image is mapped in this pid".
+
+---
+
+## What is right
+
+Worth recording so the fixes above stay proportionate:
+
+- Header parsing is bounded: `e_lfanew` range (`:3087-3094`), section count and `SizeOfImage`
+  ceilings (`:3101-3108`), 64 MB file cap (`:126`).
+- Relocations refuse a directory that points outside the image (`:599-600`) and bound every
+  block against the remaining bytes (`:605-607`).
+- Headers are zeroed **before** they cross the process boundary in the private route
+  (`:3226-3232`), so no `MZ`/`PE` signature is ever resident.
+- Export erasure, metadata scrub, CFG clear and cookie seeding all happen in the shadow image
+  before it is written — the ordering is correct (`:3217-3223`).
+- `ManualMapArg` carries `structSize` and the stub gates on it, which is the right way to
+  survive a host/runtime version skew.
+- The entry tail is located by pattern rather than by a hard-coded offset (`:4265-4282`), and
+  the code refuses to dispatch when it is not found. That comment records a real bug and the
+  fix is the right shape.
+- `CachedBase`'s creation-time check (`:3131`) is the correct idea — it is applied in one of
+  four places that need it.
+- The entry wait drops out when the target exits (`:4618`) instead of sitting out the timeout.
+- `NtProtectVirtualMemory` is used for the section protections rather than `VirtualProtectEx`,
+  and the trampoline page is allocated writable-only and flipped around each write (`:3660`,
+  `:3671-3676`) — the "no standing RWX in the client" rule is genuinely followed on the
+  trampoline and the syscall stub page.
+- `MSDebugHold` sets `DebugSetProcessKillOnExit(FALSE)` before anything else (`:53`), which is
+  the correct order.
+
+## Style and build hygiene (Low)
+
+- `MSManualMap.cpp` includes `<cwchar>` twice (`:24`, `:27`) and `<tlhelp32.h>` twice
+  (`:11`, `:1892`).
+- Two separate `namespace prismshade::windows {` blocks close and reopen at `:6867-6869`.
+- `:4382` logs `"stub-image entry=%llu"` with a literal `0`.
+- `:456-464` contains an empty `if` branch with only a comment
+  (`// present relay: not the entry the re-arm writes`) followed by a bare `else` — the
+  condition is inverted relative to its comment and the block does nothing on one side.
+
+## Not verified
+
+- Nothing was compiled; there is no build check behind any of this.
+- No live target was used, so every claim about runtime behaviour is read from the code and
+  from the comments in it, not observed.
+- `MSWindowsInjector.cpp` was read selectively (~340 of ~1000 lines); the findings attributed
+  to it are the ones in the sections read.
+
+
+---
+
+## 08-logs
+
+# Audit 08 — Log encryption, sealing, viewer and plaintext surface
+
+Read-only audit. Nothing was edited, built, or run.
+
+## Scope
+
+| Item | Path |
+|---|---|
+| Crypto + sealing | `windows/platform/MSLogCrypto.h`, `windows/platform/MSLogCrypto.cpp` |
+| Log sink | `windows/platform/MSProcessLog.h` |
+| Live reader | `windows/platform/MSConsoleMirror.h` |
+| Sealing call sites | `windows/controller/MSWindowsController.cpp:1123-1170`, `1134-1143` |
+| Viewer | `windows/tools/MSLogView.cpp` |
+| Test | `windows/tests/MSLogCryptoTests.cpp`, `windows/tests/MSProcessLogTests.cpp` |
+| Build wiring | `windows/CMakeLists.txt:178-196`, `434-450` |
+| Key generation | `tools/build-spoofed.ps1:96-118`, `410-420` |
+| Raw diagnostics | `windows/bridge/MSDepthCapture.cpp:16-154`, `windows/runtime/MSWindowsRuntime.cpp:10-27` |
+
+Method: full read of every file above, plus targeted greps for `encrypt_previous`, `decrypt_file`,
+`PRISMSHADE_LOG_KEY_HEX`, `plog`, `LogView`, `ProcessLog`, `diag_step`, `attach_log`.
+Not done: no binary was built or inspected, no `.plog` was generated on this pass. Claims about
+shipped-image behaviour (key discoverability, console desync) are code-derived and marked for a
+live check where it matters.
+
+---
+
+## 1. Record format
+
+### 1.1 On disk
+
+```
+"PSL2"                          4 bytes   magic, written once per .plog
+then 1..N records, append-only:
+
+  uint32 length                 LE, host byte order
+  uint8  iv[16]                 BCryptGenRandom, one per record
+  uint8  ciphertext[length]     AES-256-CBC, PKCS#7 padded
+```
+
+Written by `encrypt_file` (`MSLogCrypto.cpp:148-160`). Read by `decrypt_file` (`163-194`).
+The `.plog` is a concatenation of independently keyed-by-IV records, so a reader joins
+them in order and gets the text of every segment since the file was created.
+
+Cipher: `BCRYPT_AES_ALGORITHM` with `BCRYPT_CHAIN_MODE_CBC` (`51-63`), 32-byte key, `BCRYPT_BLOCK_PADDING`
+on encrypt and manual PKCS#7 stripping on decrypt (`87`, `188-190`). There is no hash, MAC or AEAD
+anywhere in the file — no `BCryptCreateHash`, no GCM.
+
+### 1.2 What is not covered
+
+- `PSL2` and the `length` field are outside the ciphertext and unauthenticated.
+- The IV is stored in clear (correct for CBC) but the plaintext is not bound to the file name,
+  the record index, or the build.
+- Nothing distinguishes a complete record from a replayed one; two copies of the same record
+  decrypt to duplicated text.
+
+### 1.3 Reader behaviour on damage
+
+`decrypt_file` refuses the **whole file** on the first bad record (`180`, `186`, `189`). One torn or
+flipped record destroys read access to every record before it. There is no resync, no per-record
+checksum, and no way for the viewer to say which record failed.
+
+Trailing bytes of 1..3 are silently ignored (`176`: loop exits, function returns `true` at `193`).
+So a torn tail is an error at 4+ bytes and invisible at 1..3. The caller cannot tell a complete
+log from a torn one.
+
+---
+
+## 2. Sealing cadence
+
+`prismshade_controller_main` only:
+
+| When | Where | Note |
+|---|---|---|
+| Start-up, before `ProcessLog` is constructed | `MSWindowsController.cpp:1157-1158` | No writer holds the files yet, so `DeleteFileW` usually succeeds here |
+| Every 500 ms, detached thread, forever | `1162-1167` | No stop flag, no join |
+| `atexit`, after stdout/stderr are moved to `NUL` | `1134-1143`, registered `1159` | **No op**
+
+Each pass: `encrypt_previous(folder)` → for every `*.log` byte > 0 → `encrypt_file` → then
+`DeleteFileW`, and on failure `CreateFileW` + `SetEndOfFile(0)` (`196-227`).
+
+`encrypt_previous` is called from exactly one process role. The overlay
+(`MSWindowsOverlay.cpp:654`) and the capture publishers (`MSColorPublisher.cpp:77`,
+`MSDepthPublisher.cpp:173`) write logs and never seal anything themselves.
+
+The 500 ms claim in the source comment ("a kill costs at most half a second of text") is true
+for a single controller and no other writer. It is not true for the files the sealer does not own
+(§4.2) nor across the truncation window (§4.1).
+
+---
+
+## 3. Findings, ranked
+
+Severity is practical impact on a tester's machine, not theoretical crypto strength.
+Finding 3.1 and 3.2 are the two that will be hit on an ordinary bad day.
+
+### 3.1 HIGH — Sealing destroys unsealed log lines (read/encrypt/truncate race)
+
+`MSLogCrypto.cpp:140` reads the source. `:219` truncates it. Everything the writer appends in
+between is encrypted by nobody and then set to zero length. The window is the whole
+encryption of the file, run twice a second, while the log is being written line by line
+(`_IONBF`, `MSProcessLog.h:51`).
+
+Consequence: log lines vanish. Not rarely — a busy log with a 500 ms sweep and a multi-millisecond
+encrypt has a real per-pass hit rate. Nothing reports it; the sealer returns a count of files, not
+bytes, and `encrypt_previous` increments `sealed` for a pass that may have eaten the tail.
+
+Fix shape: truncate exactly what was read, not to zero. Record the source size before reading,
+then `SetFilePointerEx(size)` + `SetEndOfFile` on the writer's handle, and skip the pass if the
+size changed underneath. That is the only correct form of this algorithm.
+
+### 3.2 HIGH — Two processes sealing one folder corrupt and duplicate records
+
+`static std::mutex guard` (`199`) is process-local. Nothing serialises `encrypt_previous` across
+processes, and the target `.plog` is opened with a plain append `ofstream` (`153`) that takes no lock.
+
+Two failures:
+
+- **Duplicate**: process A and process B both read the same `overlay-*.log` before either
+  truncates it. Both append identical plaintext under different IVs. The viewer prints the
+  segment twice.
+- **Interleave**: the record is written as three separate `file.write` calls (`157-159`). Two
+  appenders can land a `length` field from one process against an IV and body from another. The
+  record is then unreadable, and by §1.3 that kills the whole `.plog`.
+
+Reachable in normal use: `runtime` links `MSWindowsController.cpp` and `platform/MSLogCrypto.cpp`
+(`CMakeLists.txt:178-179`), so every role that enters `prismshade_controller_main` starts its own
+sweeper. `injector` is a separate image with the same code (`196`). Controller plus injector, or
+controller plus a second launch, is two sweepers on `%LOCALAPPDATA%\PrismShade\Logs`.
+
+Fix shape: one `CreateFileW` on a lock file in the folder with `FILE_SHARE_READ` only, or
+`LockFileEx` on the `.plog` for the duration of a record write, and buffer the record into a single
+`WriteFile`.
+
+### 3.3 HIGH — The controller truncates logs it does not own
+
+`g_log_folder` is `fallback_logs()` (`MSWindowsController.cpp:1156`), and that is the same folder
+`ProcessLog({}, L"overlay")` (`MSWindowsOverlay.cpp:654`), `ProcessLog({}, L"injector")`
+(`1169`) and the depth host (`tests/MSDepthHost.cpp:641`) all write to. The controller's sweeper
+truncates the overlay's live log and the depth host's live log every 500 ms.
+
+The writers survive it because `_wfsopen(..., "a")` is `O_APPEND` and re-seeks each write, so no
+sparse hole appears. They do not survive the loss of whatever they appended inside the window —
+that is §3.1 applied to a process that is not the sealer.
+
+Fix shape: the sealer must skip files it did not open, or the owner must seal its own log. A
+per-process log handle in `ProcessLog` plus a `seal()` on that handle is the small version.
+
+### 3.4 HIGH — One transient `file_size` error permanently bricks a log
+
+`MSLogCrypto.cpp:151-152`:
+
+```
+const bool fresh = std::filesystem::file_size(target, sizeError) == 0 || sizeError;
+```
+
+Any error from `file_size` — sharing violation, ACL, a path longer than the API accepts — sets
+`fresh`, and a second `PSL2` magic is written **after** the first record. `decrypt_file` only
+checks the first four bytes (`169`) and then parses the second magic as a `length`:
+`'P','S','L','2'` little-endian is `0x324C5350` = 844,090,192. That exceeds the file size, so
+`180` fails and the entire history after that point is refused.
+
+Fix shape: `fresh` only when the file really does not exist (`std::filesystem::exists` with an
+error code), and treat a failed `file_size` as "do not write".
+
+### 3.5 HIGH (design) — The key ships inside the viewer, so the `.plog` is not confidential
+
+`kKeyHex` is a plain `constexpr char[]` (`MSLogCrypto.cpp:26-30`) compiled into both the controller
+and `PrismShade-LogView.exe` (`CMakeLists.txt:447-450`). It is not marked for the
+`PRISMSHADE_PROTECT` literal scrambler, and cannot usefully be: the viewer must recover it at run
+time to do its job.
+
+So the threat model is exactly:
+
+| Adversary | Protected? |
+|---|---|
+| Someone else on the machine opening the file in Notepad | Yes |
+| Any user with the installer (`--decrypt in.plog out.txt`, `MSLogView.cpp:136-145`) | No |
+| Anyone who copies the `.plog` off the machine and later gets the same build | No |
+| The tester running the product | No — by design, he is the intended reader |
+
+That is a legitimate product decision (support can read logs). What is not legitimate is
+`MSLogCrypto.h:8-12` and `MSWindowsController.cpp:1153-1155` claiming *"Nothing in a distribution
+leaves the machine as readable text."* With the viewer on disk beside the installer, the sentence
+is false on the same machine and false off it. Fix the claim, or bind the key to something the
+viewer is not carrying.
+
+Any future per-machine binding has one hard constraint: the key must not be derivable from data
+in the shipped kit, or §3.5 returns unchanged.
+
+### 3.6 HIGH — Plaintext the sealing design does not cover
+
+| Surface | Where | Sealed? |
+|---|---|---|
+| `capture-depth-*.log`, `capture-color-*.log` under `<module dir>\logs` | `MSColorPublisher.cpp:77`, `MSDepthPublisher.cpp:173` via `module_directory` | **Never.** Only `fallback_logs()` is swept |
+| `%TEMP%\dxc.log` crash log (faulting module + RIP) | `MSDepthCapture.cpp:134-154`, always compiled | **Never** |
+| `C:\Users\Public\ps_rt.log` step log | `MSWindowsRuntime.cpp:19`, `MSDepthCapture.cpp:33` | Only with `PRISMSHADE_RUNTIME_DIAG=ON` (default OFF); `Users\Public` is world-readable |
+| `--decrypt` output | `MSLogView.cpp:140-141` | Plaintext file, never removed |
+| GUI "Save as text..." | `MSLogView.cpp:76-87` | Plaintext file, never removed |
+| Console mirror | `MSConsoleMirror.h:46-58` | Prints plaintext into console scrollback |
+| Live tail of any log | by definition | Plaintext for up to 500 ms, and permanently if every process is killed inside the window |
+
+The publisher case is the one that matters: the kit directory is exactly where a distribution
+puts its files, and those two logs are the ones with the most diagnostic detail (frame sizes,
+formats, sample counts, errors). Under manual map `module_directory` fails and they fall back to
+`%LOCALAPPDATA%` (`21-29`), which *is* swept — so the leak depends on load method, which makes it
+easy to miss in testing.
+
+Fix shape: one line at each publisher call site, `ProcessLog({}, L"capture-depth")`, so every
+production log lands in the one swept folder.
+
+### 3.7 MEDIUM — The "live status" console desyncs after the first seal
+
+`ConsoleMirror` keeps one read handle and lets its file pointer advance (`MSConsoleMirror.h:50`).
+The sealer truncates that same file to zero every 500 ms. The read offset does not reset, so
+`ReadFile` at an offset past the new end returns 0 forever; the loop treats that as "no data",
+waits 100 ms, and retries at the same offset (`56`). When the log finally regrows past the old
+offset the console resumes **mid-file**, printing a suffix of the log and nothing before it.
+A read that lands inside a multi-byte UTF-8 sequence is also converted per-block
+(`53`), so split characters become replacement glyphs.
+
+This is the channel the source comment calls "the live console mirror ... keep this console open"
+(`MSWindowsController.cpp:1184-1190`). In a keyed build it degrades as soon as the first sweep
+lands. Worth a five-minute live check before writing it up as observed rather than derived.
+
+Fix shape: mirror the `.plog`-less way — have the console read from a pipe, or detect truncation
+(`GetFileSizeEx` smaller than the current offset → seek 0) and resync on the last complete line.
+
+### 3.8 MEDIUM — No durability barrier before the plaintext is destroyed
+
+`encrypt_file` writes through `std::ofstream` (`153`) and returns `file.good()` (`160`). The stream
+destructor flushes to the OS cache; nothing calls `FlushFileBuffers`. `encrypt_previous` then
+truncates the source (`219`). A power loss, a bugcheck or a forced reboot between the two leaves
+the `.plog` content in the page cache and the source at zero length.
+
+Combined with §1.3, a *partial* `.plog` is worse than a missing one: the whole segment history is
+refused, not just the tail.
+
+Fix shape: one buffer, one `WriteFile`, one `FlushFileBuffers`, then truncate the source. Or write
+each segment to `.plog.tmp` and `MoveFileEx` — but append semantics make the flush the cheaper fix.
+
+### 3.9 MEDIUM — `available()` fails silently to plaintext
+
+A key with the wrong length or a non-hex character makes `key_bytes` return false (`35`, `45`),
+`available()` returns false (`126-130`), and every entry point no-ops: `encrypt_file` (`138`),
+`decrypt_file` (`165`), `encrypt_previous` (`198`). The build then logs in plain text and shows no
+warning, no `BUILD` line difference, nothing.
+
+`CMakeLists.txt:447` only checks that the variable is non-empty. `build-spoofed.ps1:101-106`
+generates 64 lowercase hex characters correctly, so the happy path is safe; a hand-typed
+`-DPRISMSHADE_LOG_KEY_HEX` is not.
+
+Fix shape: at configure time, `string(LENGTH ...)` + regex, `message(FATAL_ERROR)` on mismatch. At
+run time, one `BUILD logkey=none` line in `ProcessLog` so the state is observable.
+
+### 3.10 LOW — Key material handled unevenly
+
+- `MSLogCrypto.cpp:34` — `static_assert(sizeof(kKeyHex) - 1 == 0 || true, ...)` is always true and
+  asserts nothing. It reads like a guard and is not one.
+- `encrypt_file:143-144` and `decrypt_file:171-172` decode the key into a stack buffer and never
+  zero it. `aes_crypt` does zero its copy (`76`), which shows the intent exists in one place and
+  not the others.
+- The key is identical in controller and viewer by construction; no rotation, no per-install
+  value, nothing to revoke if one build's key leaks.
+
+### 3.11 LOW — Detached sealer outlives the exit pass
+
+`std::thread(...).detach()` with `for(;;)` (`MSWindowsController.cpp:1162-1167`) has no stop
+signal. The `atexit` handler (`1134-1143`) runs a final pass and returns; the detached thread may
+still be inside `encrypt_previous`, holding the function-local `static std::mutex` (`199`) and
+touching `std::filesystem` while the CRT tears down. Practical damage is small because the process
+is exiting, but it is undefined behaviour at exactly the moment the last records are written, and
+it contradicts the ordered-teardown standard the rest of the tree follows.
+
+Fix shape: keep the thread joinable, one `std::atomic<bool>` stop flag, join before the final pass.
+
+### 3.12 LOW — Viewer CLI edges
+
+- `--decrypt in.plog in.plog` is accepted. Decryption happens first, then the output stream
+  truncates the input (`MSLogView.cpp:140`) — the sealed file is replaced by its own plaintext.
+  No guard against `command[2] == command[3]`.
+- A failed output write is ignored: `ok` is from `decrypt_file` only, and the process returns 0
+  (`141-144`). A support script sees success with no file.
+- The output is created with default ACL and ordinary attributes; no cleanup, no delete-on-close.
+- Extra arguments past the fourth are ignored; there is no `--help` and no usage line.
+- `show_text` builds a `std::string` copy of the whole log before handing it to the edit control
+  (`20-30`); fine at log sizes here, doubles peak memory for a large file.
+
+### 3.13 LOW — Notes on the writer (`MSProcessLog.h`)
+
+- Timestamp uses `GetSystemTime` (UTC) at `38`; a tester comparing to a wall clock sees an offset.
+  Not wrong, just cost a support email.
+- `_SH_DENYNO` (`50`) means any process on the machine can read the plaintext log — required for
+  the mirror, so it is a design cost, not a defect, but it belongs in the leak inventory.
+- Filename `role-stamp-pid.log` is unique enough; two processes started in the same millisecond
+  differ by pid.
+- `kit` is only ever `{}` or `module_directory(...)`; the `kit / "logs"` branch (`42`) is what
+  produces the unsealed publisher logs in §3.6.
+- `MSWindowsController.cpp:1123` and `:1125` are the same `#include` twice. Harmless under
+  `#pragma once`; a merge artefact.
+
+### 3.14 INFO — No retention policy
+
+`.plog` files accumulate in `%LOCALAPPDATA%\PrismShade\Logs` forever. Every session appends to its
+own `.plog` once the `.log` is gone, and nothing prunes. On a long-lived install this is a slow
+disk leak and a growing pile of sealed diagnostics. One line: delete `.plog` older than N days in
+`encrypt_previous`, or accept it and write it down.
+
+---
+
+## 4. What was checked and came out clean
+
+- **IV generation** — `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG`, fresh per record,
+  never reused (`146`). No fixed-IV bug.
+- **IV restore after the size query** — `102-103` correctly re-copies the original IV before the
+  real call. The comment at `102` is accurate about why.
+- **CBC primitive selection** — encrypt and decrypt call the right BCrypt function; the comment at
+  `88-89` documents a real past bug, now fixed.
+- **Length bound on read** — `180` checks `at + kIvBytes + length > bytes.size()` before allocating.
+  `at` is `std::size_t`, so no 32-bit wrap on the `length` field. A hostile file cannot force a
+  multi-gigabyte allocation beyond its own size.
+- **Pad validation** — `pad == 0`, `pad > 16`, `pad > plain.size()` all rejected (`189`). The pad
+  bytes are not verified equal (a valid PKCS#7 strip should), which is a missed tamper check, not a
+  crash.
+- **Handle hygiene in `aes_crypt`** — every early return destroys the key handle and closes the
+  algorithm provider (`77-80`, `95-98`, `111-112`). No leak on the error paths.
+- **Empty-file behaviour** — `encrypt_file` returns `true` on an empty source (`141`); the caller
+  has already filtered size < 1 (`207`), so nothing is truncated for nothing.
+- **Path traversal in the sweeper** — `directory_iterator` is non-recursive (`203`), extension is
+  compared with `_wcsicmp` against `.log` (`205`), target is `replace_extension` on the same path
+  (`209`). A `.plog` cannot escape the folder.
+- **`ProcessLog` negative controls** — `MSProcessLogTests.cpp` covers writable kit, fallback, and
+  total failure (`22-29`). Good.
+
+---
+
+## 5. Test coverage
+
+`MSLogCryptoTests.cpp` covers one path: two records, round-trip, no readable plaintext, file grew.
+That is the right happy path and it is the only path.
+
+Untested, all of which the findings above depend on:
+
+1. wrong key → `decrypt_file` false
+2. truncated final record → behaviour (currently whole-file false)
+3. torn tail of 1..3 bytes → currently silently accepted
+4. a second `PSL2` magic mid-file (§3.4)
+5. tampered ciphertext / tampered `length`
+6. `encrypt_previous` actually deletes or truncates the source, and only on success
+7. two concurrent `encrypt_previous` calls on one folder (§3.2)
+8. writes appended between the read and the truncate (§3.1)
+9. a build with no key leaving logs plaintext, and `available()` returning false on a malformed key
+10. `--decrypt` refusing a foreign `.plog` and returning a non-zero code
+
+`prismshade-logcrypt-test` is defined in CMake (`434`) but no script invokes it — grep finds no
+reference outside the target itself. It is a manual executable, not a gate.
+
+---
+
+## 6. Priority
+
+| # | Fix | Effort |
+|---|---|---|
+| 1 | Truncate to the read size, not to zero (§3.1) | small, one function |
+| 2 | `fresh` only when the target does not exist (§3.4) | one line |
+| 3 | Buffer a record into one write + `FlushFileBuffers` (§3.8) | small |
+| 4 | Move publisher logs to the swept folder (§3.6) | two call sites |
+| 5 | Cross-process lock, or seal only your own log (§3.2, §3.3) | medium |
+| 6 | Correct the "readable text" claim in the two comments (§3.5) | one line each |
+| 7 | Configure-time key validation + one `BUILD logkey=` line (§3.9) | small |
+| 8 | Console truncation resync (§3.7) | small |
+| 9 | Make the sealer thread joinable (§3.11) | small |
+| 10 | `--decrypt` same-path guard and exit code on write failure (§3.12) | one line each |
+
+Items 1, 2 and 4 together remove the silent data loss and the unsealed publisher logs. That is the
+whole practical improvement; the rest is hardening a scheme whose confidentiality is bounded by the
+viewer shipping its own key.
+
+---
+
+## 7. Bottom line
+
+The encryption is correct AES-256-CBC with proper random IVs and no leaks in the file handling. It
+is not authenticated, and the key travels with the reader, so it is an obfuscation layer with a
+clean implementation — not confidentiality. The risk is not the cipher; it is the sealing loop:
+it truncates data it did not read, it runs unsynchronised across processes, it destroys plaintext
+before the ciphertext is on disk, and one malformed header or one unlucky `file_size` call makes
+the whole history unreadable. Those are ordinary bugs with small fixes, and they are the ones that
+will actually lose a tester's log.
+
+
+---
+
+## 11-renderer
+
+# Audit 11 — Overlay renderer
+
+Scope: `windows/overlay/MSOverlayRender.h`, `windows/overlay/MSOverlayRender.cpp`.
+Read-only. Callers consulted: `windows/overlay/MSWindowsOverlay.cpp`,
+`windows/overlay/MSOverlayFeed.cpp`, `windows/overlay/MSDepthProbe.cpp`,
+`windows/bridge/MSSharedDepth.cpp`, `windows/bridge/MSColorPublisher.cpp`,
+`windows/transport/MSDepthPacket.cpp`.
+
+Producer conventions confirmed against the bridge, not guessed:
+- colour: producer writes under key 0, releases to 1; consumer acquires 1, releases 0.
+- depth: producer writes under key 0, releases to 0; consumer acquires 0, releases 0.
+- depth handle travels in `DepthHeader::drawVertices`.
+
+## Ranked findings
+
+| # | Sev | Area | One line |
+|---|---|---|---|
+| H1 | High | frame lag | Depth attachment is one frame stale whenever the source size differs from the swap chain, while colour is current |
+| H2 | High | keyed mutex | Shared depth is bound to the shader/probe even when `AcquireSync` failed |
+| H3 | High | resource lifetime | `CopyResource` into a depth texture still bound as the DSV |
+| H4 | High | resource lifetime | `R32_TYPELESS` → `D32_FLOAT` copy is not a legal `CopyResource` |
+| H5 | High | recording | `read_frame` reuses stale staging textures: OOB read after a size change, cropped depth when supersampling |
+| H6 | High | SV_Depth | Unbound depth SRV makes the shader write depth 0.0 over the whole attachment |
+| H7 | High | resource lifetime | Capture path copies `source.Format` verbatim and passes a null SRV desc → typeless capture dies |
+| M1 | Med | scaling | `upscale_` means "any mismatch"; sharpen and box filter both run on a downscale, sharpen runs on supersampling |
+| M2 | Med | scaling | `sourceWidth_`/`sourceHeight_` and both flags never updated on the colour path or on resize |
+| M3 | Med | scaling | Downscale taps fixed at ±0.5 texel: correct only at exactly 2× |
+| M4 | Med | shader | Depth sampled with a linear filter; probe samples point → the validated value is not the written value |
+| M5 | Med | frame lag | Frame generation adds a present that steals a refresh slot; the *second* present is the one that waits |
+| M6 | Med | HRESULT | One `ResizeBuffers` failure ends the session, including the retryable ReShade-holds-backbuffer case |
+| M7 | Med | resource lifetime | Failed depth re-adopt retries `OpenSharedResource` every frame forever |
+| M8 | Med | scaling | Shared depth of a different size is silently stretched and written as if aligned |
+| M9 | Med | keyed mutex | Three-sighting rule reports success for the pending handle while drawing the old surface |
+| L1 | Low | HRESULT | `ReleaseSync`, `As(&keyed)`, three `CreateShaderResourceView` results ignored |
+| L2 | Low | HRESULT | Extra frame-gen `Present` result ignored; `presented_` increments anyway |
+| L3 | Low | HRESULT | `set_blend` `Map` failure draws with the previous frame's constants |
+| L4 | Low | API | `read_color` assumes 4-byte pixels and allocates staging per call |
+| L5 | Low | depth | `check_depth` can never pass once the attachment holds real depth |
+| L6 | Low | lifetime | `depth_shader_view()` hands a raw pointer across the export without a lock |
+| L7 | Low | scaling | Nearest resample in `upload_depth` is blocky for large ratios |
+| L8 | Low | HRESULT | `D3DCompile` error blob is dropped; a shader failure is undiagnosable |
+
+---
+
+## H1 — Depth is one frame behind the colour (`.cpp:653-675`)
+
+```cpp
+653: const bool delayDepth = upscale_ && previousDepth_ != nullptr;
+670: if (delayDepth) {
+671:    context_->CopyResource(outputDepth_.Get(),
+672:       previousDepthValid_ ? previousDepth_.Get() : sharedDepth_.Get());
+673:    context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
+674:    previousDepthValid_ = true;
+675:    depthInput = previousDepthSrv_.Get();
+```
+
+The comment in `.h:129-130` says "the upscaler holds the colour back a frame". There is no
+upscaler and no colour delay: `import_capture` (`.cpp:347`) and `import_color` (`.cpp:298`)
+both land in this frame's colour texture, and the shader draws it in the same pass. The only
+frame-to-frame colour blend is frame generation (`.cpp:152-155`), which is off by default.
+So the attachment gets the *previous* frame's depth and this frame's colour.
+
+`upscale_` is true for any source/swapchain mismatch (`.h:37`), which includes the extremely
+common "game renders at 67–90 % and the output is the window" case. Every depth-reading effect
+then sees depth one capture older than the image it is shading.
+
+Fix: delete `delayDepth` and the `previousDepth_` chain, or delay the colour by the same frame
+in the same branch. Do not delay one and not the other. Note that `depthInput` at 675 is already
+pointing at the just-refreshed `previousDepth_` (current frame) while the attachment holds the
+old one, and `depth_shader_view()` (`.h:89`) returns that same current-frame view to ReShade —
+so the add-on and the attachment disagree about which frame they are on. That inconsistency is
+the clearest evidence the branch is wrong.
+
+## H2 — Producer surface sampled without the key (`.cpp:649-654`)
+
+```cpp
+649: sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
+...
+654: ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
+```
+
+`depthInput` ignores `sharedHeld`. On a missed key the shader (`rawDepth.Sample`, `.cpp:148`),
+the probe (`.cpp:687`) and the copy at 677 all touch a surface the producer may be writing —
+which is exactly what the mutex exists to prevent. The rest of the comment at 641-648 says a
+missed key must cost "one frame of the same surface", but it currently costs one frame of a
+torn surface.
+
+Fix:
+
+```cpp
+ID3D11ShaderResourceView *depthInput = haveShared
+   ? ((sharedDepthOwnership_ && !sharedHeld) ? depthView_.Get() : sharedDepthSrv_.Get())
+   : depthView_.Get();
+depthInput = depthInput ? depthInput : blankDepthView_.Get();  // see H6
+```
+
+and gate the copy at 677 on `sharedHeld` (already gated) *and* on `depthInput` being the shared
+view. The add-on export (`.h:92`) has the same hole: `depth_shader_view()` returns
+`sharedDepthSrv_` with no key held. While `exposeDriverDepth` is false the acquire block is
+skipped entirely (`.cpp:625`, `640`), so the add-on samples an unlocked surface every frame.
+That is the path ReShade actually uses, so it is the more common of the two.
+
+## H3 — Copy into the bound depth target (`.cpp:660-681`)
+
+`draw()` binds `outputDepthView_` at `.cpp:694` and never unbinds it. The next call to `draw()`
+reaches `CopyResource(outputDepth_, ...)` at 671/677 with that DSV still bound to the output
+merger. `import_color` and `import_capture` both unbind slots 0-2 before their copies
+(`.cpp:295`, `343`); `upload_depth` unbinds slot 1 before `UpdateSubresource` (`.cpp:489`).
+The depth copy is the one place that does not follow the pattern.
+
+D3D11 requires copy destinations to be unbound; the debug layer flags it and drivers are not
+obliged to be kind.
+
+Fix: one line before the copy:
+
+```cpp
+context_->OMSetRenderTargets(0, nullptr, nullptr);
+```
+
+(the draw re-binds at 694 anyway). Same for `read_frame`'s `CopyResource(recordDepth_, outputDepth_)`
+at `.cpp:380` when called right after a draw that left the DSV bound.
+
+## H4 — Typeless depth copies (`.cpp:665-677`, `.cpp:244-245`)
+
+```cpp
+665: const bool same = source.Width == target.Width && source.Height == target.Height
+666:    && (source.Format == target.Format
+667:       || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
+668:       || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
+```
+
+The check deliberately accepts a typeless↔typed pair, then calls `CopyResource`, which requires
+identical formats. The bridge shares whatever the client chose (`MSSharedDepth.cpp:30-40`), so a
+typless client depth is a normal input, not a corner case. `previousDepth_` is created as
+`D32_FLOAT` (`.cpp:229`, `244`) and `any` shared surface can be `R32_TYPELESS`.
+
+Result: debug-layer error, and on some drivers the copy does not happen — the attachment keeps
+the previous frame, which then reads as depth lag on top of H1.
+
+Fix: make `outputDepth_` and `previousDepth_` `DXGI_FORMAT_R32_TYPELESS` and reach them only
+through the views already created (`D32_FLOAT` DSV, `R32_FLOAT` SRV, `.cpp:232-241`). Then every
+copy in the file is typeless→typeless and the `same` check reduces to width/height. The comment
+at `.cpp:224-229` about the NVIDIA driver scanning the resource format needs re-testing; if the
+driver really needs `D32_FLOAT` on the attachment, keep the attachment typed and copy through a
+scratch typeless texture instead of relaxing the format check.
+
+## H5 — `read_frame` staging lifetime and cropping (`.cpp:354-404`)
+
+```cpp
+360: if (!recordColor_) { ...CreateTexture2D(&staging...) }
+368: if (!recordDepth_) { ...CreateTexture2D(&staging...) }
+379: context_->CopyResource(recordColor_.Get(), color_.Get());
+380: context_->CopyResource(recordDepth_.Get(), outputDepth_.Get());
+384: width = colour.Width;
+```
+
+Three separate defects:
+
+1. **Lifetime.** `recordColor_`/`recordDepth_` are created once from the *first* frame's
+   descriptor and never invalidated. `import_capture` (`.cpp:315-333`) and `resize`
+   (`.cpp:189-250`) both change the colour/depth size without touching them. `CopyResource`
+   then fails (return ignored), `Map` succeeds on the old texture, and the `memcpy` loop at
+   387-391 reads `height` rows from a buffer that has the old height — a heap over-read as
+   soon as the frame grows. The same applies to `recordDepth_` at 397-401.
+2. **Cropping.** `depth` is filled with `width`/`height` taken from the *colour* descriptor
+   while the source is `outputDepth_`, which is swap-chain sized. With `outputHeight` set
+   (supersampling), 1920×1080 colour is recorded with the top-left 1920×1080 corner of a
+   2560×1440 depth — misaligned by 33 % in both axes, silently.
+3. **Ignored failures.** Both `CopyResource` calls discard their HRESULT, so (1) and (2) are
+   invisible in the log.
+
+Fix: key the staging pair on `{width, height, format}` and recreate on mismatch; check both
+`CopyResource` results; and resample the depth rows/columns into the colour size while copying,
+or record `depth_` (which `upload_depth` already sizes to the colour). Suggested shape:
+
+```cpp
+if (!recordColor_ || stagingWidth_ != colour.Width || stagingHeight_ != colour.Height
+   || stagingFormat_ != colour.Format) { /* recreate both, store the key */ }
+```
+
+## H6 — Depth 0.0 written when no depth is ready (`.cpp:694-704`, `.cpp:148`)
+
+```cpp
+694: context_->OMSetRenderTargets(1, &output, exposeDriverDepth ? outputDepthView_.Get() : nullptr);
+697: context_->OMSetDepthStencilState(depthCopied ? depthKeepState_.Get() : depthState_.Get(), 0);
+702: ID3D11ShaderResourceView *resources[] = {colour, haveShared ? depthInput : (depthReady ? depthInput : nullptr),
+```
+
+`depthState_` has `DepthWriteMask = ALL` and `DepthFunc = ALWAYS` (`.cpp:178-182`), so the
+shader writes `SV_Depth` on every pixel. When `!haveShared && !depthReady` (the entire
+window-capture path, and the interval before the first take) slot 1 is null and
+`rawDepth.Sample` returns 0.0. The clear at `.cpp:626` to 1.0 is immediately overwritten with
+0.0 across the frame, so the driver's post-processing (the reason the attachment is bound at
+all, per the comment at 690-693) sees a scene where everything is at the near plane.
+
+Fix: keep a 1×1 `R32_FLOAT` texture holding 1.0 and bind it for slot 1, or select
+`depthKeepState_` whenever no depth source exists (nothing to write, clear stays 1.0).
+The second is one line and matches the existing intent of `depthCopied`:
+
+```cpp
+const bool haveDepthInput = haveShared || (depthReady && depthView_);
+context_->OMSetDepthStencilState(depthCopied || !haveDepthInput ? depthKeepState_.Get() : depthState_.Get(), 0);
+```
+
+## H7 — Capture format not sanitised (`.cpp:314-327`)
+
+```cpp
+314: const bool matches = color_ && descriptor.Width == width && descriptor.Height == height && descriptor.Format == source.Format;
+...
+324: descriptor.Format = source.Format;
+326: if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, color_.GetAddressOf()))
+327:    || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
+```
+
+Desktop duplication frames are commonly `B8G8R8A8_UNORM` (fine) but the interface also hands out
+`*_TYPELESS` and sRGB variants. `CreateShaderResourceView(texture, nullptr, ...)` fails on a
+typeless texture, so the capture path returns false on every frame with no diagnostic, and the
+caller (`MSWindowsOverlay.cpp:1046`) just `continue`s.
+
+Fix: map to a typed format before creating and pass an explicit SRV desc:
+
+```cpp
+D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+view.Format = dxgi_typed(source.Format);      // *_TYPELESS -> UNORM/_SRGB
+view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+view.Texture2D.MipLevels = 1;
+```
+
+The colour path is already safe because `.cpp:269` requires the shared texture to be exactly one
+of `color_format()` (`Rgba8/Bgra8/Rgb10a2/Rgba16Float`).
+
+---
+
+## M1 — `upscale_` is "anything that is not 1:1" (`.h:31-39`)
+
+```cpp
+37: upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
+38: downscale_ = width != 0 && height != 0 && width > width_;
+```
+
+- A downscale sets `upscale_` too, so the shader runs the 4-tap sharpen *and* the 4-tap box
+  filter (`.cpp:124-146`). Sharpening before the box filter puts back the aliasing the filter
+  was supposed to remove.
+- A vertical-only mismatch (`width == width_`, `height > height_`) sets `upscale_` but not
+  `downscale_`, and the ratio at `.cpp:134` uses x only → strength 0.2 for a 2× vertical stretch.
+- Supersampling (swap chain larger than the window, `resize(..., renderHeight)`) is treated as
+  an upscale against `width_`, so the capture is sharpened at 1440 and then `Present` throws
+  the detail away on the way down to 1080. The sharpen only pays for itself against the
+  *window*, and the shader is never told the window size.
+
+Fix, lazy version: delete both flags and let the shader decide from what it already has.
+
+```hlsl
+float2 ratio = screenSize * inverseTexel;            // output px per source px
+if (any(ratio > 1.02))  { /* sharpen, strength from max(ratio.x, ratio.y) */ }
+if (any(ratio < 0.98))  { /* box filter */ }
+```
+
+If supersampling should not sharpen, pass `windowHeight_`/window width in the spare
+`blend.y` slot and use `displayRatio` for the sharpen test instead of `ratio`.
+
+## M2 — Source size and flags go stale (`.cpp:189-250`, `.cpp:252-303`)
+
+`set_source_size` is called from exactly one place: `import_capture` (`.cpp:348`). So:
+
+- `import_color` (the hook path, the primary path) never updates `sourceWidth_`/`sourceHeight_`
+  or the two flags. A session that starts on window capture and then gets colour keeps the
+  capture's flags and inverse-texel for the rest of the run.
+- `resize` changes `width_`/`height_` but leaves `sourceWidth_`, `upscale_`, `downscale_`
+  untouched, so a window resize is interpreted against the old output size until the next
+  capture import.
+
+Fix: call `set_source_size(descriptor.Width, descriptor.Height)` at the end of the
+`changed` block in `import_color` (`.cpp:277-281`), and clear `sourceWidth_ = sourceHeight_ = 0;
+upscale_ = downscale_ = false;` in `resize`. The shader-side fix in M1 makes this
+class of bug impossible.
+
+## M3 — Downscale footprint (`.cpp:140-146`)
+
+```cpp
+141: float3 a = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
+```
+
+Four bilinear taps at ±0.5 source texel cover a 2×2 source footprint — exactly a 2× downscale,
+which is the only ratio where this is a box filter. At 4× the 4×4 footprint is sampled in its
+central 2×2 only, so the "supersample" claim in `.h:174-176` holds only up to 2×.
+
+Fix: scale the offsets with the ratio, `d = 0.5 * (ratio - 1)` in source texels (0 at 1×,
+0.5 at 2×, 1.5 at 4×), and clamp `ratio` to 4; above that, chain a mip or add a second ring
+of taps.
+
+## M4 — Depth is bilinearly filtered (`.cpp:148`)
+
+```hlsl
+148: output.depth = rawDepth.Sample(linearSampler, uv);
+```
+
+Averaging depth across a silhouette produces values that belong to neither surface, and those
+values are then written into the depth attachment that effects sample. `DepthProbe` uses
+`SceneDepth.Load` (`MSDepthProbe.cpp:22`), i.e. point, so "validated" is verified on a
+different value than the shader writes.
+
+Fix: `.Load(int3(uv * depthSize, 0))` (pass the depth dimensions, or call
+`rawDepth.GetDimensions`), or a second `D3D11_FILTER_MIN_MAG_MIP_POINT` sampler. Point sampling
+also removes the need for the depth texture to be in a filterable format.
+
+## M5 — Frame generation steals refresh slots (`.cpp:727-733`, `.cpp:82`)
+
+```cpp
+82:  frameLatencyLimited_ = ... SetMaximumFrameLatency(1);
+727: if (frameGeneration_ && previousColorView_) {
+728:    set_blend(0.5f); ... swap_->Present(0, 0); ++presented_;
+731: }
+735: set_blend(0.0f);
+763: lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+```
+
+The loop is paced to one draw per refresh (`pacers`, `MSWindowsOverlay.cpp:1346-1348`), and
+frame latency is 1. With a 60 Hz client on a 60 Hz panel the extra `Present(0)` consumes the
+only free queue slot, the following `Present(1)` blocks for the next vblank, and the loop then
+sees a full refresh interval elapsed and draws again. Net effect: one real frame per two
+refreshes plus one 50/50 blend of that frame and the one before — the capture rate halves and
+the display shows a permanent half-frame smear. The cap at 2× is documented (`.h:40-42`) but the
+precondition "display refresh ≥ 2× capture rate" is never checked.
+
+Fix: enable frame generation only when the measured present rate can exceed the refresh, e.g.
+compare `presented_` against the client frame index over a second before turning it on; or
+present the ghost only when the previous `Present(1)` returned in under half a refresh.
+`frame_generation()`/`set_frame_generation` are already there — this is a policy change at the
+menu, not new renderer code.
+
+## M6 — Resize failure is fatal (`.cpp:216`, `MSWindowsOverlay.cpp:1315-1318`)
+
+`ResizeBuffers` returns `DXGI_ERROR_INVALID_CALL` when any reference to a backbuffer remains.
+ReShade is loaded into this process and hooks this swap chain (`MSWindowsOverlay.cpp:891-911`),
+so a transient hold during a resize is expected, and the caller treats the first failure as
+fatal (`fatal = true; break;`) — the overlay exits on an F11.
+
+Fix: on `DXGI_ERROR_INVALID_CALL` retry the resize a bounded number of times on the next pass
+(keep the old swap chain, return `false`, and have the caller log-and-continue for a few
+consecutive failures before giving up). `resize` already resets the RTV before calling, so the
+only missing piece is backoff at the call site.
+
+Related, smaller: `resize` releases `output_` and the depth resources but returns before
+restoring `width_`/`height_`, so `present_size()` reports the old chain after a failed resize.
+Harmless if the retry lands, confusing in the log at `.cpp:1425`.
+
+## M7 — Dead producer costs an open per frame (`.cpp:511-535`)
+
+```cpp
+511: const bool first = sharedDepth_ == nullptr;
+512: if (!first) {
+...
+519:    if (pendingDepthSightings_ < 3) return true;
+520: }
+```
+
+On a failed open (`.cpp:530-534`) the function returns `false` after resetting
+`sharedDepth_`/`sharedDepthSrv_`, but `pendingDepthHandle_`/`pendingDepthSightings_` keep their
+values. Every subsequent frame sees `pendingDepthSightings_ >= 3` and calls
+`OpenSharedResource` + `CreateShaderResourceView` again. A dead producer or a wrong-adapter
+session therefore pays an open and a view creation per frame for the whole run.
+
+Fix: on failure set `pendingDepthSightings_ = 0;` and `pendingDepthHandle_ = 0;`, or keep a
+timestamp and back off to one attempt per second. `sharedError_` is already logged on change
+(`MSWindowsOverlay.cpp:1169-1174`), so backing off loses no diagnostics.
+
+## M8 — Size-mismatched shared depth is silent (`.cpp:665-681`)
+
+If the client renders at a different resolution than the client area (render scale, dynamic
+resolution), `same` is false, `depthCopied` stays false, and the shader samples
+`sharedDepthSrv_` at screen uv and *writes it* through `SV_Depth` (`depthState_`, write mask
+ALL). The depth attachment therefore holds a stretched depth over colour that is not stretched,
+with no log line. This is the same mismatch `upload_depth` refuses at `.cpp:447`
+(`scene_dimensions_match`); the shared path has no equivalent gate.
+
+Fix: when `!same`, log once per handle (`DEPTH shared-size-mismatch src=%ux%u dst=%ux%u`) and
+either fall back to the uploaded depth / keep-state, or resample the copy through a scratch
+texture with `CopySubresourceRegion` into a matching-size target (the copy cannot resample by
+itself).
+
+## M9 — Pending handle reported as adopted (`.cpp:513-520`)
+
+```cpp
+513: if (pendingDepthHandle_ == header.drawVertices) { ++pendingDepthSightings_; }
+...
+519: if (pendingDepthSightings_ < 3) return true;
+```
+
+Returning `true` on sightings 1 and 2 tells the caller (`depthReady = adopt_shared_depth(...)`,
+`MSWindowsOverlay.cpp:1167`) that the new surface is live while the old one is still bound.
+Combined with the size check in M8 that is exactly the 3-frame stretched/stale depth window after
+a client resize or view switch. The intent (avoid flicker) is right; the return value is not.
+
+Fix: return `sharedDepth_ != nullptr` on those frames — the pending surface is not used, but
+the existing one is still valid, so the caller does not need to flip `depthReady` to false and
+the log stops claiming an adoption that has not happened.
+
+---
+
+## Low
+
+- **L1 — unchecked results.** `sharedDepthOwnership_->ReleaseSync(0)` (`.cpp:683`) and
+  `opened.As(&sharedDepthOwnership_)` (`.cpp:560`) ignore failure: a producer that publishes
+  keyed but whose `As` fails is sampled unlocked (H2 with no way to tell). `CreateShaderResourceView`
+  at `.cpp:292`, `340`, `614` can fail and leave a texture without a view; frame generation then
+  silently skips (`.cpp:727`), which is acceptable behaviour but should be recorded. Fix: `succeeded()`
+  on each, and on the `As` failure treat the surface as un-keyed *and* log it once.
+- **L2 — ghost present result** (`.cpp:731`): `swap_->Present(0,0)` is not checked and `presented_`
+  increments regardless, so `presented()` (the number the menu and the log report) can overcount
+  after a device loss. Fix: `if (SUCCEEDED(swap_->Present(0,0))) ++presented_;`.
+- **L3 — constant buffer** (`.cpp:710-720`): `Map` failure returns from the lambda and the draw
+  still runs with the previous constants. After a resize that means one frame drawn with the old
+  `screenSize`, which shows as a squashed image. Fix: `bool set_blend(float)` and `return false`
+  from `draw` on failure.
+- **L4 — `read_color`** (`.cpp:406-427`): allocates and destroys a staging texture per call
+  (twice per frame in `run_capture_check`, with a 500 ms warm-up), and its 4-byte pixel math is
+  only correct for `B8G8R8A8`/`R8G8B8A8`. HDR captures (`R10G10B10A2`) read the wrong byte and
+  fail the check with no message. Fix: reuse one staging texture keyed on size/format, and
+  return false for formats other than the two 8-bit ones (or decode properly).
+- **L5 — `check_depth`** (`.cpp:790-811`): compares the *attachment* against the preview pattern.
+  Once the attachment holds shared or copied depth (H3/H4 path, or `run_capture_check`) the values
+  are game depth, so the test returns false forever. Also `controlDepthReadback_` is sized from
+  `outputDepth_` at first use only and is not invalidated when `outputDepth_` is recreated
+  (`.cpp:231`) — only `resize` resets it (`.cpp:215`). Fix: test `depth_` (the uploaded take) or
+  document the precondition; invalidate on the same key as M/H5.
+- **L6 — export lifetime** (`.h:83-93`): `depth_shader_view()` returns a raw pointer and
+  `overlay_depth_shader_view()` dereferences `gLive` with no lock; `adopt_shared_depth` resets the
+  view on the render thread (`.cpp:523-525`). Safe only while the add-on callback runs on the
+  thread that calls `Present`, which is the current arrangement. Fix: add a comment naming that
+  assumption, or hand the add-on its own `ComPtr` via the real interface instead of a raw view.
+- **L7 — `upload_depth` resample** (`.cpp:459-472`): nearest-neighbour for all ratios. Correct for
+  the 32×18 bridge grid, blocky for a 960×540 take into 1920×1080. Fix: nearest when
+  `header.width <= 64` (the `bridgeTake` flag already exists), 2×2 average otherwise.
+- **L8 — compile diagnostics** (`.cpp:161-164`): the `errors` blob is never printed. A shader
+  failure at start-up yields one HRESULT with no reason. Fix: on failure, `fprintf(stderr, "%s", ...)`
+  from `errors->GetBufferPointer()`.
+
+---
+
+## What is right, briefly
+
+- Colour key ping-pong matches the publisher (`AcquireSync(1)` / `ReleaseSync(0)` against
+  `MSColorPublisher.cpp:209-218`); depth key 0 matches `MSSharedDepth.cpp:78-81`.
+- Ordering in `import_color`/`import_capture` is correct: previous colour is preserved before
+  the current texture is overwritten (`.cpp:297-298`, `345-347`), and the SRV slots are unbound
+  before the copy.
+- Constant buffer layout matches the HLSL exactly: four `float2` = 32 bytes (`.cpp:173`,
+  `104-108`, `713-717`).
+- Fullscreen-triangle vertex shader and per-band viewport split are sound; `SV_Position` is
+  absolute, so `uv = position / screenSize` stays correct across band viewports (`.cpp:119`,
+  `752-761`).
+- `upload_depth` validates payload size and bounds before touching `pixels` (`.cpp:435-447`,
+  `MSDepthPacket.cpp:39-46`), and the resample indices are clamped (`.cpp:462-466`).
+- Three-sighting adoption, bounded 6 ms key wait, and the "shared is the only source once live"
+  policy are all reasonable; the problems above are in the details, not the design.
+
+
+---
+
+## 14-recorder
+
+# Audit 14 — Media Foundation recorder, take format, offline renderer
+
+Read-only audit. Nothing was edited, built, or run against Media Foundation.
+
+## Scope
+
+| Item | Path | Lines |
+|---|---|---|
+| Recorder | `windows/overlay/MSRecorder.cpp` / `.h` | 307 / 66 |
+| Sidecar format | `windows/transport/MSRecording.cpp` / `.h` | 71 / 37 |
+| Depth codec | `windows/transport/MSDepthCodec.cpp` / `.h` | 262 / 44 |
+| Offline renderer | `windows/render/MSRendererMain.cpp` | 473 |
+| Resampler | `windows/render/MSColorScale.cpp` / `.h` | 164 / — |
+| Frame readback | `windows/overlay/MSOverlayRender.cpp:354-404` | — |
+| Live call site | `windows/overlay/MSWindowsOverlay.cpp:51-56`, `578-630`, `1373-1387` | — |
+| Render call site | `windows/render/MSRendererMain.cpp:383-470` | — |
+| Build wiring | `windows/CMakeLists.txt:178-194`, `226-241` | — |
+
+Method: full read of every file above, plus greps for `Recorder`, `submit_at`, `captureFps`,
+`recording::`, `depthcodec::`, `recordColor_`, and for any test that touches them.
+Not done: no image was built, no take was recorded, no `.mp4` was inspected with a container
+probe. Every claim about encoder behaviour is read from the API contract in the code, not observed.
+
+**Test coverage: none.** `grep` for `Recorder`, `recording::`, `depthcodec::` across
+`windows/tests/*` returns zero hits. The recorder, the sidecar writer/reader and the depth codec
+have no unit test, no round-trip test, and no fixture take. Every finding below sits in code that
+nothing checks.
+
+---
+
+## Ranked summary
+
+| # | Sev | Finding |
+|---|---|---|
+| R1 | High | A frame-size mismatch silently produces a take with an empty `color.mp4` still labelled `h264` |
+| R2 | High | `ptsMicroseconds` is written in 100 ns units — the sidecar timestamps are 10× the format |
+| R3 | High | The live path captures at 30 fps but can build a 60/120 fps timeline; the take plays at half or quarter speed |
+| R4 | High | `read_frame` caches staging textures by first size; a resize or `preview()` mid-take reads out of bounds |
+| R5 | High | Colour is copied raw, so an RGBA source is encoded as RGB32 — red and blue swapped |
+| R6 | Med | A failed video open leaves a truncated `color.mp4` on disk, which makes the take unrenderable |
+| R7 | Med | The renderer pairs depth by position, not by `record.index`, so one dropped sidecar frame shifts every later frame |
+| R8 | Med | Every `WriteSample` and `Finalize` HRESULT is discarded; a full disk reports success |
+| R9 | Med | `videoState_` is decided once at start and never demoted, so it cannot report a dead take |
+| R10 | Med | `expand_depth` then `median4` is not the identity the comment claims when the render changes size |
+| R11 | Med | 12 Mbit/s and no profile/pixel-format limits: 1080p120 is starved and >4096-wide is accepted then refused |
+| R12 | Med | `MFStartup` is called per `Video` and never balanced by `MFShutdown` |
+| R13 | Low | `fps` rounding goes **up** (90 → 120), which changes playback length rather than frame size |
+| R14 | Low | `start()` returns false while already active with no `problem` set |
+| R15 | Low | `median4` is not a median and carries two dead variables |
+| R16 | Low | The sidecar is only flushed at `stop`; a crash loses the buffered tail |
+| R17 | Low | `frames_` counts frames that were neither encoded nor written |
+| R18 | Low | Depth dims are `colour/2` with no evenness or minimum contract |
+| R19 | Low | `bytes_` is depth bytes only but is logged as the take's byte count |
+
+---
+
+## 1. Media Foundation setup
+
+### 1.1 What is correct
+
+- `MFSTARTUP_NOSOCKET` (`MSRecorder.cpp:80`) — the right flag for a writer that opens no network
+  source. The default startup drags in the socket stack for no reason.
+- `MF_SINK_WRITER_DISABLE_THROTTLING` (`:92`) is set before `MFCreateSinkWriterFromURL`, which is
+  the only order that works; attributes are read at creation.
+- Attributes object is released on both branches (`:94`) and the early-return paths release
+  nothing that was not created. The `Video` destructor calls `close()` (`:71`), and `close()`
+  releases the writer (`:172`), so the COM surface has no leak on the normal path.
+- `MFCreateSinkWriterFromURL` with a `.mp4` path picks the MPEG-4 file sink by extension; no
+  container type attribute needed.
+
+### R12 — `MFStartup` is unbalanced (Medium)
+
+`MSRecorder.cpp:80`, `MSRendererMain.cpp:177`, `MSRendererMain.cpp:469`
+
+`Video::open` calls `MFStartup` every time a recorder starts. There is no `MFShutdown` anywhere in
+`MSRecorder.cpp`. Three consequences:
+
+- The overlay starts a take, stops it, starts another: the MF refcount climbs by one per take and
+  never comes down. Long sessions leak the platform for the life of the process.
+- The renderer calls `MFStartup` in `Decoder::open` (`:177`) and again inside `Recorder::start`
+  (`:384` → `MSRecorder.cpp:80`), then calls `MFShutdown` **once** (`:469`). Refcount ends at 1.
+- The early-return paths in `MSRendererMain.cpp` (`:463`, and the `status < 0` branch) return
+  without calling `MFShutdown` at all.
+
+`MFStartup` is idempotent and cheap per call, so this is a leak, not a failure. But the process
+that owns the platform should be the one that opens and closes it once, not each object.
+
+Fix shape: `MFStartup`/`MFShutdown` around the lifetime of the role (overlay main, renderer main),
+not inside `Video`. If it stays inside `Video`, add the matching `MFShutdown` in `close()` after
+`Finalize`, and stop calling `MFStartup` in `Decoder`.
+
+### 1.2 Startup ordering in the renderer
+
+`Decoder::open` runs before `Recorder::start` (`MSRendererMain.cpp:355`, `:384`). That is the right
+order — the decoder tells you the source size before a sink writer is pinned to a target size —
+and the comment at `:175-176` says so. `CoInitializeEx(COINIT_APARTMENTTHREADED)` at `:350`
+precedes both. No MTA/STA conflict: `IMFSinkWriter` is agile, and the renderer touches no window.
+
+One wrinkle: `comOwned` is `SUCCEEDED(com)`, so `RPC_E_CHANGED_MODE` (already initialised as MTA)
+is treated as "not owned" and correctly not uninitialised. Good.
+
+---
+
+## 2. Format negotiation
+
+### 2.1 Output type
+
+`MSRecorder.cpp:100-117`
+
+| Attribute | Value | Note |
+|---|---|---|
+| `MF_MT_MAJOR_TYPE` | `Video` | correct |
+| `MF_MT_SUBTYPE` | `MFVideoFormat_H264` | correct |
+| `MF_MT_AVG_BITRATE` | 12,000,000 | see R11 |
+| `MF_MT_INTERLACE_MODE` | `Progressive` | correct |
+| `MF_MT_FRAME_SIZE` | width × height | correct |
+| `MF_MT_FRAME_RATE` | fps / 1 | correct |
+| `MF_MT_PIXEL_ASPECT_RATIO` | 1 / 1 | correct |
+
+Missing: `MF_MT_MPEG2_PROFILE`, `MF_MT_VIDEO_PRIMARIES`, `MF_MT_TRANSFER_FUNCTION`,
+`MF_MT_YUV_MATRIX`, `MF_MT_VIDEO_NOMINAL_RANGE`. The MPEG-4 sink defaults to Baseline/Main with
+BT.709 limited range, which is right for an SDR capture and wrong the moment a source is
+wide-gamut or HDR. Not a bug today; it is the reason a take can look washed out without anything
+in the log saying why.
+
+### R11 — bitrate and size caps are not tied to the format's limits (Medium)
+
+`MSRecorder.cpp:31`, `:107`
+
+`kVideoBitrate` is a flat 12 Mbit/s for every size and rate. At 640×360@30 it is roughly 20×
+more than needed; at 1920×1080@120 it is about 2 bits per pixel-pair and will band on any motion;
+at 4K it is unusable. The bitrate should be derived from `width * height * fps` with a floor and
+a ceiling (0.06–0.12 bits/pixel is the usual H.264 range).
+
+More serious: `MSRendererMain.cpp:369` accepts a target up to **7680×4320**, and
+`MSOverlayRender.cpp:191` accepts a swapchain up to 16384. The Windows H.264 MFT (and the
+MPEG-4 sink's H.264 encoder) tops out at 4096×2304 for the common hardware and 4096×4096 for the
+software encoder. A render at 8K wide therefore fails in `AddStream` or `SetInputMediaType`, lands
+in the `video unavailable` branch (R9), and produces a depth-only take the user asked to have
+video. The renderer should cap its target at what the encoder will take, and say so, rather than
+accept the size and fail downstream with "the encoder refused this frame size".
+
+### 2.2 Input type
+
+`MSRecorder.cpp:119-136`
+
+`MFVideoFormat_RGB32` with `MF_MT_DEFAULT_STRIDE = width * 4` and progressive, matching frame size
+and rate. That is the correct way to hand CPU BGRA rows to the sink writer: RGB32 in MF is BGRX
+byte order in memory with a positive stride meaning top-down, which is exactly what
+`OverlayRender::read_frame` produces.
+
+**R5 — the bytes are not necessarily BGRA (High).**
+
+`MSOverlayRender.cpp:354-391` copies `color_` to a staging texture and then memcpy's rows
+unchanged. `color_` is created with `source.Format` (`MSOverlayRender.cpp:314-328`) or
+`color_format(frame.colorFormat)` (`:269`), and `color_format` maps `TextureFormat::Rgba8` to
+`DXGI_FORMAT_R8G8B8A8_UNORM` (`:14`). An RGBA8 source therefore reaches the encoder as
+R,G,B,A bytes labelled RGB32, which interprets byte 0 as blue. Red and blue come out swapped.
+
+The code already knows this distinction: `read_color` checks `descriptor.Format ==
+DXGI_FORMAT_R8G8B8A8_UNORM` and swaps (`MSOverlayRender.cpp:422-426`). `read_frame` does not, and
+neither does `Recorder`. The two paths disagree about the same texture.
+
+Which format arrives depends on the producer: the swap-chain / shared-texture path uses the game's
+own format, and an RGBA8 game (or the `preview()` path at `MSOverlayRender.cpp:576`, which is
+explicitly `R8G8B8A8_UNORM`) takes this branch. Fix at the boundary: have `read_frame` normalise to
+BGRA (one branch on the desc format, same as `read_color`), or have `Recorder` accept a
+`bool rgbaOrder` and swap during the copy into the media buffer.
+
+### 2.3 Stride
+
+`MF_MT_DEFAULT_STRIDE = width * 4` is a positive stride. `Recorder::write` memcpy's exactly
+`width * height * 4` bytes from a tightly packed source (`:148-153`), so stride and layout agree
+as long as the caller is tight. `read_frame` writes tight rows (`MSOverlayRender.cpp:387-391`),
+and the renderer writes tight rows (`MSRendererMain.cpp:270-274`). Consistent today.
+
+A negative-stride source would be silently wrong — MF would read the rows bottom-up from a
+top-down buffer. The renderer's decoder *does* handle negative stride explicitly (`:271`), so the
+knowledge exists in the tree; `Recorder::write` has no equivalent guard and no assertion that the
+caller is tight. One line in `Recorder::submit` refusing a source it cannot prove is tight would
+be cheaper than a take that plays upside down.
+
+---
+
+## 3. fps and capture rate
+
+### R3 — the timeline rate and the capture rate are set independently (High)
+
+`MSWindowsOverlay.cpp:598-608`, `MSWindowsOverlay.cpp:1377`, `MSRecorder.cpp:190`
+
+Two rates exist and nothing reconciles them.
+
+The timeline rate comes from `PRISMSHADE_RECORD_FPS` (the controller's `captureFps` setting,
+`MSWindowsController.cpp:644`): 30 by default, 60 for `>= 45`, 120 for `>= 90`
+(`MSWindowsOverlay.cpp:602-606`). That value is passed to `Recorder::start` and becomes
+`MF_MT_FRAME_RATE` (`MSRecorder.cpp:110`), `frameDuration` (`:79`), and the sample duration on
+every sample (`:161`).
+
+The capture rate is a hard 30: `GetTickCount64() - lastRecordedAt >= 33` (`MSWindowsOverlay.cpp:1377`),
+with the comment at `:1374-1376` stating plainly "the video is 30 fps".
+
+So with `captureFps = 60`, the encoder is told 60 fps and receives 30 frames per second of wall
+time. Every sample is stamped 16.67 ms apart while arriving 33.3 ms apart. Playback runs at half
+speed; the audio-free take is twice as long as the session. At `captureFps = 120` it is quarter
+speed. This is not a subtle drift — it is a factor, and it is silent: `videoState_` says `h264`,
+`take.json` says 120, the file plays in slow motion.
+
+Second problem: `>= 33` with a 60 Hz or 144 Hz draw loop is a *quantised* cadence. At 144 Hz the
+intervals land at 33, 34, 33, 34 ms, giving 29.4 fps average, so even a 30 fps take is ~2% long
+and its frame times beat against the sample duration. At 60 Hz the 33 ms gate lets through every
+second draw exactly, which is the good case.
+
+Fix shape: one rate. Either drive the recorder from a frame counter (`frameIndex * 10'000'000 /
+fps` as the pts, as the renderer already does at `MSRendererMain.cpp:434`) and drop the wall-clock
+gate, or keep the 30 fps capture and force the timeline to 30 regardless of the setting. The
+first is the honest one: the overlay already knows how many frames it presented
+(`counters.presented_frames`), and frame generation makes the presented count 2× the captured
+count, so the counter to use is the capture counter, not the present counter.
+
+### R13 — rate rounding goes up (Low)
+
+`MSRecorder.cpp:190`
+
+```cpp
+fps_ = fps >= 90 ? 120u : fps >= 45 ? 60u : kDefaultFps;
+```
+
+`90` rounds to `120`, but the capture path can only produce what it produces. Rounding a request
+*up* is the one direction that manufactures a speed error; rounding down to 60 would at worst
+duplicate a frame, which a player hides. Both call sites (`MSWindowsOverlay.cpp:604`,
+`MSRendererMain.cpp:381`) independently apply the same 90/45 threshold before calling, so the
+mapping is duplicated in three places — the controller setting, the overlay, the recorder. Collapse
+it to one function and round down.
+
+### 3.1 What is right
+
+- The renderer's frame clock (`MSRendererMain.cpp:432-434`) is the correct pattern: `frames *
+  10'000'000 / fps`, monotonic, one frame duration apart, independent of how fast the loop runs.
+  The comment explains exactly why ("the encoder needs one frame's time to follow the last"). This
+  is what the live path should do.
+- `submit_at` exists at all (`MSRecorder.h:36-40`) is the right split: the live path can read the
+  wall clock, the offline path can own its clock.
+- `fps` is clamped to 10–240 in the renderer (`MSRendererMain.cpp:381`), so a hand-edited
+  `take.json` cannot produce a zero or absurd timeline.
+
+### 3.2 Sample timing edge cases the recorder does not check
+
+`Recorder::write` (`MSRecorder.cpp:145-166`) passes the caller's timestamp straight to
+`SetSampleTime` with no monotonicity check. The MF sink writer's contract is that sample times are
+non-decreasing; a duplicate or backwards timestamp is dropped or the writer fails. Sources of a
+backwards stamp:
+
+- `now_microseconds()` reads QPC, which is monotonic, so the live path cannot go backwards
+  (`:33-43`). Safe.
+- `submit_at` with a caller-supplied pts has no guard at all. The renderer is monotonic by
+  construction (`:434`). Safe today, unsafe the moment a second caller appears.
+- Two `submit` calls inside one microsecond give the same time. `now_microseconds` is QPC-derived
+  so that is possible only on a coarse counter.
+
+One `if (time <= lastTime) time = lastTime + 1;` in `write` would make the recorder correct for
+any caller. It is not there.
+
+---
+
+## 4. Depth sidecar
+
+### 4.1 Format
+
+`MSRecording.cpp:24-56` — `"PSCAPT01"`, version 1, four u32 dimensions, then per frame `u32 index`,
+`i64 pts`, `u32 size`, `size` bytes of codec output. Little-endian host order. `kSizeLimit` is
+64 MB and `write_frame` refuses anything larger rather than writing a length the reader cannot
+trust (`:53`). `read_frame` returns `0` at clean EOF, `-1` for a short record (`:61-68`) — the
+right distinction, and the comment at `MSRecording.h:33-35` names the case it is for (a recording
+the machine was closed on).
+
+This is a good format. Bounded, versioned, trivially parseable, no pointer arithmetic on untrusted
+input beyond the fixed-size reads.
+
+**R2 — `ptsMicroseconds` is not microseconds (High).**
+
+`MSRecording.h:22` declares `std::int64_t ptsMicroseconds`. `MSRecorder.cpp:243-246` computes:
+
+```cpp
+const std::int64_t elapsed = (now_microseconds() - startedMicroseconds_) * 10;
+```
+
+and `submit_at` stores `elapsed` straight into the field (`:282`). The `* 10` converts
+microseconds to Media Foundation's 100-nanosecond units and the comment at `:243-245` is explicit
+that it does so — then the value is written to a field named `_Microseconds`.
+
+Consequences:
+
+- A reader that trusts the name (any future tool, any macOS-side consumer) sees a take running 10×
+  long. The macOS format this is supposed to mirror writes real microseconds
+  (`MSRecording.h:8-10` states the intent), so the two platforms' sidecars do not agree, which is
+  exactly the compatibility the comment claims.
+- The renderer inherits the same unit when it re-writes (`MSRendererMain.cpp:434` → `submit_at`),
+  so a re-render of a re-render stays self-consistent and the error never shows up in the
+  renderer's own round trip. It only shows up at the boundary, which is where nobody is looking.
+
+Fix shape: divide by 10 before `write_frame` and keep the sidecar in microseconds as declared. The
+format is versioned, so a `version 2` reader can accept both. Doing nothing leaves a field that
+lies, which is the worse option.
+
+### R7 — depth is paired by position, not by index (Medium)
+
+`MSRendererMain.cpp:416-430`
+
+```cpp
+const int depthRead = recording::read_frame(depthFile, record, encoded);
+if (depthRead == 1 && !encoded.empty()) { ... }
+```
+
+`record.index` is read and then never compared to `frames`. The comment at `:413-415` says
+"matching by index is what keeps them lined up" — the code matches by nothing.
+
+The recorder guarantees dense indices (it increments `frames_` on every submit, `MSRecorder.cpp:289`,
+and writes `record.index = frames_` before the increment, `:281`), so a well-formed take is
+aligned. But the format explicitly tolerates a short tail (`MSRecording.h:33-35`) and the recorder
+can skip a `write_frame` when `encode` returns 0 (`:279`). If a frame is ever missing in the
+middle, every subsequent frame's depth is attached to the wrong colour frame and the render is
+silently wrong — depth lagging by one looks like a plausible render, not like a corrupt file.
+
+Fix shape: `if (record.index != frames) skip depth for this frame` (or log and stop). One line,
+turns a silent misalignment into a visible gap.
+
+### R10 — the depth round trip is not the identity it claims (Medium)
+
+`MSRendererMain.cpp:294-309`
+
+The comment claims: "The writer takes the median of each 2×2 block, so a nearest double is an
+exact round trip: the render's depth matches the take's."
+
+That holds only when `targetWidth/Height == sourceWidth/Height`. `expand_depth` nearest-samples
+the half-res sidecar up to the target size, then `Recorder::submit_at` reduces it by `median4` over
+2×2 blocks (`MSRecorder.cpp:262-274`). When the target is not 2× the sidecar, the nearest-sample
+indices (`y * sourceHeight / height`) and the reduce indices (`y * 2`) do not correspond, so the
+output depth is a nearest-neighbour resample of a nearest-neighbour resample — blocky, shifted by
+up to a pixel, and quantised again by the codec's 5-bit mantissa drop.
+
+A render that changes height (the renderer's whole purpose, `--height`) therefore degrades depth
+in a way no stage reports. The right shape is to decode the sidecar at its own size and let the
+writer take it at full depth resolution directly — `Recorder` already reduces from whatever it is
+handed, so passing the half-res depth with matching `depthWidth`/`depthHeight` is enough. The
+expand step exists only to satisfy the writer's assumption that depth is frame-sized, and that
+assumption is not enforced.
+
+### R18 — depth dimensions have no contract (Low)
+
+`MSRecorder.cpp:198-199`
+
+```cpp
+depthWidth_  = std::max(1u, colourWidth  / 2);
+depthHeight_ = std::max(1u, colourHeight / 2);
+```
+
+- No evenness requirement, so an odd `colourWidth` gives a sidecar whose width is not the source's
+  half. Harmless to the codec, awkward for anyone re-deriving it.
+- The header says depth is `colourWidth/2` but `submit_at` only writes a frame when the caller's
+  depth is at least 2×2 (`:260`). A 1-pixel-sidecar take has a header claiming a depth size and a
+  body with zero frames — a valid file describing a take that does not exist. The renderer then
+  reads header depth dims and decodes nothing (`MSRendererMain.cpp:424`), writing a video with no
+  depth and no warning.
+- `depthWidth_`/`depthHeight_` come from `start`, while `submit_at` indexes the *caller's* buffer
+  with the caller's `depthWidth`/`depthHeight` and clamps with `min` (`:263-267`). A caller whose
+  depth is larger than the sidecar gets the top-left quadrant silently; a caller whose depth is
+  smaller gets edge-replicated rows. Neither is reported.
+
+Fix shape: require `colourWidth`/`colourHeight` even and `>= 2` at `start`, and require the
+caller's depth dims to equal the colour dims exactly (the overlay and renderer both pass exactly
+that). Refuse the mismatch at the boundary instead of clamping it.
+
+### R16 — the sidecar is only flushed at stop (Low)
+
+`MSRecorder.cpp:283`, `:301`
+
+`write_frame` uses buffered `fwrite` and nothing flushes until `stop` calls `fflush` + `fclose`.
+A take is typically minutes; `_IOFBF` on a 4 KB buffer means roughly the last 4 KB of depth —
+one to a few frames — is lost on a hard kill. That is acceptable for the last instant of a crash,
+but the header comment on the reader advertises "a recording the machine was closed on ends
+exactly there" as a supported case, and the format handles it. A periodic flush (every N frames,
+or on a timer) would make the promise cover seconds instead of one frame.
+
+There is also no `_commit`, so even after `fclose` the file is in the OS cache. That is fine for a
+crash of the recording process and wrong for a power loss. One `fflush` in `stop` is already there;
+`FlushFileBuffers` is the stronger one if the file ever matters enough.
+
+### 4.2 Codec
+
+`MSDepthCodec.cpp` — 5-bit mantissa drop, median-edge predictor, zigzag to four byte planes, each
+LZNT1-packed or stored, LZNT1 out of `ntdll` so nothing ships.
+
+Correct as read: the predictor is symmetric between encode (`:169-179`) and decode (`:249-256`),
+the plane split is symmetric, the header carries width/height/plane count and decode refuses a
+mismatch (`:218`), and every read is bounds-checked against `size` before use (`:222`, `:226`,
+`:238-239`). `bound()` (`:143-150`) is a real upper bound (5 bytes/pixel plus headers) and `encode`
+refuses a buffer below it (`:156`).
+
+Two notes:
+
+- `encode` allocates `levels`, `planes[4]` (four push_back vectors), four packed vectors and an LZNT1
+  workspace **per frame** (`:159-201`). At 960×540 that is ~2 MB of levels plus four 518 KB planes
+  plus workspace, every frame, at 30 fps. Functional, but it is the largest cost in the record
+  path after the GPU readback, and all of it is re-allocatable once. `Recorder` already keeps
+  `reduced_` and `encoded_` as members for exactly this reason (`MSRecorder.h:61-62`) and the codec
+  does not follow the pattern.
+- `pack()` re-queries `RtlGetCompressionWorkSpaceSize` and allocates the workspace on every plane of
+  every frame (`:115-118`) — 4 calls/frame at 30 fps for a value that never changes.
+
+### R15 — `median4` is not a median (Low)
+
+`MSRecorder.cpp:47-56`
+
+For four values `a,b,c,d` sorted, a true median (the usual lower-middle or the mean of the two
+middle values) is what the comment describes. The implementation computes:
+
+```cpp
+low  = min(all); high = max(all);
+mid1 = max(min(a,b), min(c,d));   // lower middle
+mid2 = min(max(a,b), max(c,d));   // upper middle
+return max(mid1, mid2);           // upper middle
+```
+
+That is the 3rd-smallest value, not the 2nd or the mean. For a smooth 2×2 block all four are nearly
+equal so it does not matter; at an edge it biases the result toward the brighter/deeper side. It is
+defensible as "upper median", but the name and comment claim something else, and `low` and `high`
+are computed then explicitly discarded (`:53-54`).
+
+Pick one: rename to `upper_median4` and delete the two dead locals, or return `(mid1 + mid2) / 2`,
+which is the version that actually suppresses an edge without favouring a side.
+
+---
+
+## 5. Error paths
+
+### R1 — a frame-size mismatch silently empties the video (High)
+
+`MSRecorder.cpp:256`
+
+```cpp
+if (video_ != nullptr && bgra != nullptr && width == video_->width && height == video_->height) {
+   video_->write(bgra, elapsed);
+}
+```
+
+No `else`. The frame is silently dropped.
+
+The sizes are set independently at `start` and at capture:
+
+- `Recorder::start` is given `recordWidth/recordHeight` from `GetClientRect` at the moment the take
+  starts (`MSWindowsOverlay.cpp:593-597`).
+- `read_frame` returns `colour.Width/Height` from the live `color_` texture
+  (`MSOverlayRender.cpp:384-386`), which is the *source* size — the game's shared texture, or the
+  swap-chain size after `import_capture`.
+
+Those are equal in the good case and differ in several ordinary ones: a window resized after the
+take starts (the client rect changes, the recorder keeps the old size); a game running at a render
+resolution different from the window (`upscaling`, `MSOverlayRender.h:19-22` explicitly supports
+`renderHeight > window`); a DPI change; a `ColorFrame` whose dimensions are not the client rect.
+
+The result on every one of those: `WriteSample` is never called, the sink writer is created,
+`BeginWriting` is called, `Finalize` produces a well-formed MP4 with **zero samples**, and
+`videoState_` stays `"h264"` (`MSRecorder.cpp:229`). The take folder holds a valid-looking
+`color.mp4` that plays for 0 seconds, a `take.json` claiming `"video": "h264"`-adjacent facts, and
+a `depth.bin` with real content.
+
+Worse, at `MSRendererMain.cpp:332` the renderer only checks `is_regular_file(color.mp4)`. An
+empty-but-valid MP4 passes that gate and fails in `MFCreateSourceReaderFromURL` with a raw HRESULT
+string, which is a confusing place to learn the video is empty.
+
+Fix shape: two lines. In `submit_at`, count mismatched frames in a member (`droppedFrames_`) and
+expose it; in `start`, refuse when the first submitted frame does not match instead of assuming.
+And in `stop`, if `framesWritten == 0` while `frames_ > 0`, set `videoState_` to
+`"empty: no frame matched WxH"` so the log and the renderer both see it.
+
+### R6 — a failed open leaves a truncated MP4 behind (Medium)
+
+`MSRecorder.cpp:95-140`, `MSWindowsOverlay.cpp:608-616`
+
+`MFCreateSinkWriterFromURL` creates the file. Every failure after that — `AddStream` (`:112`),
+`SetInputMediaType` (`:131`), `BeginWriting` (`:137`) — returns false, and `start` responds with
+`video_.reset()` (`MSRecorder.cpp:227`). The `Video` destructor calls `close()`, which calls
+`writer->Release()` without `Finalize` (correct — `started` is false) and leaves whatever the sink
+created on disk.
+
+The take folder then contains a `color.mp4` that is a few hundred bytes of MPEG-4 ftyp/moov
+fragment with no media. It is *worse* than absent, because:
+
+- `MSRendererMain.cpp:332` treats "regular file" as "has video" and proceeds to fail inside MF.
+- A user sees a file, opens it, gets a player error, and reports the recorder as broken rather
+  than the encoder as unavailable.
+
+Fix shape: on the `video_->open` failure branch, `std::error_code`-checked
+`std::filesystem::remove(folder_ / "color.mp4")`. The take is then honestly depth-only, the
+renderer's `no colour video` message is accurate, and `videoState_` matches the folder.
+
+### R8 — every writer HRESULT is discarded (Medium)
+
+`MSRecorder.cpp:145-176`
+
+- `MFCreateMemoryBuffer` failure → silent return (`:150`).
+- `buffer->Lock` failure → the sample is still created with the un-set buffer (`:152-165`); the
+  sample has a buffer whose current length is 0. The encoder gets an empty sample or fails it.
+- `MFCreateSample` failure → buffer released, frame dropped, no record.
+- `buffer->SetCurrentLength` is called inside the `Lock` success branch only (`:155`) — correct
+  order, but a failure is not checked.
+- `writer->WriteSample(stream, sample)` — the HRESULT is **not assigned to anything** (`:162`).
+- `close()` calls `writer->Finalize()` with the HRESULT discarded (`:171`).
+
+So a full disk, a drag-and-drop into a deleted folder, a codec that has stopped accepting samples,
+or a `Finalize` that fails to write the moov atom all look exactly like success. The take is
+finalised on a lie.
+
+This is the highest-value fix in the file after R1: keep a `HRESULT lastError` and a
+`std::uint64_t failedWrites` in `Video`, and have `Recorder::stop` set `videoState_` from them
+(`"h264 (N writes failed)"`, `"h264 (finalise failed 0x…)"`). The overlay already logs
+`videoState_` at start (`:615-616`); it should log the final state at stop, which it currently
+does not — `MSWindowsOverlay.cpp:625-627` logs only frames and bytes.
+
+### R9 — `videoState_` is written once and never revised (Medium)
+
+`MSRecorder.cpp:226`, `:229`
+
+`videoState_` is `"unavailable: <reason>"` or `"h264"` at `start` and is never touched again. It is
+the only signal the overlay, the renderer and the page have about whether a take has video.
+
+Every post-start failure (R1, R8) leaves it at `"h264"`. `MSRendererMain.cpp:454-456` writes it
+into `render.json` as `"video"`, so the *contract* is a field that describes the outcome, and the
+implementation describes only the intent. Neither the recorder nor the renderer has a way to say
+"the take had video at the start and lost it" or "the take encoded 4000 frames out of 5000".
+
+Fix shape: derive the final state in `stop()`, after `Finalize`, from counters: encoded frames
+written vs frames submitted, plus the finalise HRESULT. One string, built once, in the one place
+that knows all three numbers.
+
+### R14 — `start` on an active recorder returns false with no reason (Low)
+
+`MSRecorder.cpp:186`
+
+```cpp
+if (active_) return false;
+```
+
+`problem` is left as the caller passed it. `MSWindowsOverlay.cpp:618` then logs
+`RECORD start failed reason=` and an uninitialised/empty string. The overlay guards with
+`!recorder.active()` (`:580`) so it cannot reach this today, but the guard is at the call site and
+the contract is at the object. Set `problem = "already recording"`.
+
+### 5.1 Error paths that are right
+
+- `start` is fail-closed on the folder (`:191-196`): `create_directories` with an `error_code`,
+  refusal on failure, and the `problem` string names the folder rather than the errno.
+- The depth file is opened **before** the video is attempted (`:202-219`), and a depth failure
+  refuses the whole take. That is the correct priority: the sidecar is the re-processable half.
+- A header write failure closes and nulls the file before returning (`:214-219`). No dangling
+  `FILE*`.
+- A video failure is not fatal to the take (`:223-230`) and the reason is preserved in
+  `videoState_`. Right decision, badly executed downstream (R9).
+- `stop` is idempotent (`:294`) and the destructor calls it (`:181`), so an early return anywhere
+  in the caller's loop still closes the writer.
+- The renderer's `Decoder::next` distinguishes `MF_SOURCE_READERF_ENDOFSTREAM` from a failed read
+  (`:246-250`) and returns `-1` for a null sample with no end flag, which is the case that would
+  otherwise loop forever. `status` is then checked after `stop` (`:460`), so a partial take is
+  still finalised and *then* reported as failed. That ordering is right.
+
+### 5.2 File finalisation
+
+Normal path: `Recorder::stop` → `video_->close()` → `Finalize` → `Release`, then
+`fflush`/`fclose` on the sidecar (`MSRecorder.cpp:296-304`). Correct order — the video is finalised
+before the process can exit, and the sidecar is flushed last, which means a take whose MP4 is
+complete always has a complete header.
+
+Interrupted path: the overlay only calls `recorder.stop()` from the record-toggle message
+(`MSWindowsOverlay.cpp:622-623`). If the loop exits for any other reason — `fatal = true` on a
+failed draw (`:1371`) or a failed `showWindow` (`:1395`), `WM_CLOSE`, `WM_DESTROY` → quit — the
+recorder is never stopped explicitly. It relies on the `static Recorder recorder` (`:51`)
+destructor running at CRT exit. That does happen for a normal `return` from `WinMain`, so the MP4
+is usually finalised. It does not happen if the process is killed, crashed (the crash handler runs
+and the process goes down), or terminated by the host.
+
+Two consequences:
+
+1. The log has no `RECORD stop` line for those takes (`:624-629` is the only writer of it), so a
+   support log shows a take that started and never ended even though the file may be fine on disk.
+2. The recorder's `stop()` runs during static destruction, after the log `FILE*` and after
+   ReShade/CRT teardown (`MSWindowsOverlay.cpp:654-665`), so anything it wanted to report has
+   nowhere to go.
+
+One explicit `if (recorder.active()) recorder.stop();` at loop exit, before the teardown block,
+fixes both. It is one line and it is the difference between a finalised take with a log line and a
+finalised take with no record.
+
+---
+
+## 6. Renderer (`MSRendererMain.cpp`)
+
+### 6.1 Pipeline
+
+`parse` → `is_directory` → `color.mp4` exists → `depth.bin` opens → `read_header` →
+`CoInitializeEx` → `Decoder::open` → target size from `--height` (aspect preserved, width forced
+even, `:364-367`) → `fps` from `--fps` or `take.json` (clamped `:381`) → `Recorder::start` →
+loop: `decoder.next()` → resample → read depth → `submit_at` → `stop` → `render.json`.
+
+Sound shape. Size clamping at `:369` (`>7680 || >4320` refused) is a real bound. `--height 0` is
+rejected. Aspect is computed in `double` before the integer cast.
+
+### 6.2 Findings carried from above
+
+- R2 (pts units), R10 (depth identity claim), R11 (size cap vs encoder cap), R12 (MFShutdown),
+  R3 (rate), R7 (depth pairing).
+
+### 6.3 Renderer-specific
+
+**The `status < 0` path leaks the platform.** `MSRendererMain.cpp:460-464` returns 3 after calling
+`CoUninitialize` but **not** `MFShutdown`. The success path at `:469` calls it. So the one path
+that runs when the video stops early is the one that leaves the platform started in a process that
+is about to exit — harmless for a CLI, and a second inconsistency in the same four lines as R12.
+
+**`render.json` is written before the failure is reported** (`:451-458` then `:460`). So a failed
+render still leaves a report claiming its frame count, at a path the page will read. That is
+arguably right (partial output documented), but the report has no field saying it failed. One
+`"status": "incomplete"` would make it honest.
+
+**`fopen_s` on `render.json` is not checked for `options.out` existing.** It does exist — `Recorder::start`
+created it (`:192`) — so this is safe by ordering rather than by check. If `Recorder::start` ever
+stopped creating the folder, the report silently disappears.
+
+**`read_take_number`/`read_take_text` are string searches, not JSON.** `:128-162` finds the key
+substring, then the next `:`, then the next `"..."` or digit run. A take file with the key inside a
+value (`"preset": "fps"` before the real field) returns the wrong number, and a missing key
+silently falls back. For a file this codebase writes itself, fine. For a hand-edited take — which
+the comment at `:145-146` explicitly anticipates — it is a parser that can be fooled by its own
+input. The fallbacks are all safe values (30 fps, empty preset), so the blast radius is a
+wrong-rate render, not a crash.
+
+**`--height abc` parses to 0** (`:77`) and then means "the take's own height" (`:364`). A typo
+silently renders at source size instead of failing. `strtoul`'s `end` pointer is available and
+unused on every option.
+
+**`Decoder::next` on a mid-stream media type change** returns `1` with the *previous* frame still
+in `decoder.frame` (`:251-254`). The loop then resamples and submits that stale frame with a fresh
+pts. A take whose format changes mid-file (rare for H.264 in MP4, common for a concatenated file)
+gets one duplicated frame instead of a gap. Comment acknowledges the copy "stays safe" — it is
+safe, not correct.
+
+### 6.4 Resampler (`MSColorScale.cpp`)
+
+Two-pass separable, area-weighted when shrinking and bilinear when growing (`:21-64`), done in
+float per plane so there is one rounding at the end (`:107-121`, `:152-161`). Growing adds an
+unsharp pass at 0.6 (`:123-150`) with a `std::clamp` to 0–255 after. Weights are normalised per tap
+list (`:42`) so a table cannot gain or lose energy.
+
+Correct as read. Three notes:
+
+- The tap tables are rebuilt for every frame (`axis` is called inside `resize`, `:114-115`), which
+  is target×source work per frame for a table that never changes. At 1080p → 4K that is 8 M taps
+  rebuilt 30 times a second.
+- The per-plane `std::vector<float>` allocations (`:107`, `:118`) are also per frame.
+- `sharpen` allocates a full plane copy per channel (`:127`), three more.
+
+None of it is wrong; all of it is the kind of thing that turns a 40 s render into a 3 minute one.
+
+---
+
+## 7. Take layout and the two consumers
+
+| File | Writer | Reader | Contract |
+|---|---|---|---|
+| `color.mp4` | `MSRecorder.cpp:93` | `MSRendererMain.cpp:191` | may be absent; may be empty (R1, R6) |
+| `depth.bin` | `MSRecorder.cpp:203` | `MSRendererMain.cpp:338` | header + N records, dense indices |
+| `take.json` | `MSWindowsOverlay.cpp:610-613` | `MSRendererMain.cpp:378` | `fps`, `width`, `height` |
+| `render.json` | `MSRendererMain.cpp:451` | page | `source`, `preset`, `width`, `height`, `frames`, `video`, `seconds` |
+
+Two observations about the contract as a whole:
+
+1. **`take.json` is written after `recorder.start` succeeds** (`MSWindowsOverlay.cpp:608-614`) and
+   is not written at all if `start` fails. So a take folder always has a `take.json` iff the take
+   started. Good invariant, and the renderer relies on it implicitly (`fps` fallback to 30).
+   But `take.json` records the *requested* `fps`, not the recorder's rounded value — with
+   `PRISMSHADE_RECORD_FPS=90` the file says 90 while the encoder was given 120
+   (`MSRecorder.cpp:190`). The renderer then reads 90, clamps nothing (10–240), and writes its
+   output at a rate the source never had. `recorder.fps()` exists and returns the rounded value
+   (`MSRecorder.h:46`) and is not used. One word.
+2. **Nothing records how many frames the video has or how many depth records there are.** The
+   only count is `recorder.frames()` in the stop log. A take with 3000 video frames and 2990 depth
+   frames is indistinguishable from a well-formed one until something reads it. Two u32s in the
+   sidecar trailer, or a `"frames"` field in `take.json`, would make truncation visible at the
+   file level instead of at the render.
+
+---
+
+## 8. What is right
+
+Recorded so the fixes above stay proportionate:
+
+- The split design — video for people, sidecar for tools — is the correct one, and the reasoning is
+  written down (`MSRecorder.h:9-13`).
+- The depth sidecar is a real format: versioned magic, fixed header, bounded record size,
+  truncation distinguishable from a bad record.
+- The depth codec is a genuine compression scheme with a measured rationale (5 bits of mantissa,
+  ~0.05% needed for reconstructed normals, `MSDepthCodec.h:10-21`), symmetric encode/decode, and
+  every read bounds-checked.
+- A video failure does not kill the take (`MSRecorder.cpp:223-230`). The right priority.
+- `MF_SINK_WRITER_DISABLE_THROTTLING` with the correct reason in the comment.
+- `submit` vs `submit_at`: wall clock for live, caller's clock for offline. The right seam.
+- The renderer's frame clock is textbook.
+- `--height`/`--fps`/`--out` with sensible defaults, one take at a time, unknown options refused
+  with a message.
+- The renderer refuses a take with no video, no sidecar, or an unreadable sidecar, with a distinct
+  message and exit code 2 for each (`:325-348`).
+- Resampling is area-weighted on shrink and adds unsharp only on grow (`MSColorScale.cpp:116`), with
+  the reason in the comment. No ringing, no aliasing.
+- `Recorder` is non-copyable (`MSRecorder.h:20-21`) and owns its `FILE*` and writer through one
+  destructor.
+
+---
+
+## 9. Priority
+
+| # | Fix | Effort | Removes |
+|---|---|---|---|
+| 1 | Fail or report when the submitted frame size ≠ the encoded size (R1) | small | silent empty takes |
+| 2 | Divide by 10 before writing `ptsMicroseconds` (R2) | one line | a format that lies |
+| 3 | One rate: frame-clock pts on the live path, or force 30 (R3) | small | half-speed takes |
+| 4 | Normalise colour to BGRA in `read_frame` (R5) | small | swapped channels |
+| 5 | Invalidate `recordColor_`/`recordDepth_` on resize and in `preview()` (R4) | small | out-of-bounds read |
+| 6 | Remove `color.mp4` on a failed open (R6) | one line | unrenderable takes |
+| 7 | Keep the writer/finalise HRESULTs and derive `videoState_` in `stop` (R8, R9) | small | takes that claim success |
+| 8 | Compare `record.index` to the frame counter (R7) | one line | shifted depth |
+| 9 | Clamp the render target to the encoder's real ceiling (R11) | one line | 8K depth-only renders |
+| 10 | Explicit `recorder.stop()` at overlay loop exit (5.2) | one line | unfinalised takes, silent stops |
+| 11 | `MFShutdown` counted with `MFStartup` (R12) | small | platform leak per take |
+| 12 | `take.json` writes `recorder.fps()`, not the request (7.1) | one word | rate drift on render |
+| 13 | Round fps down, not up (R13); delete `low`/`high` in `median4` (R15) | trivial | off-by-rate, dead code |
+| 14 | Periodic sidecar flush (R16) | small | last-second depth loss |
+| 15 | One test: record 3 frames of a synthetic BGRA + depth, read them back, assert index/pts/size | small | everything above regressing |
+
+Items 1, 2, 3 and 7 are the set that decides whether a take is what it says it is. The rest is
+correctness at the edges.
+
+---
+
+## 10. Not verified
+
+- Nothing was compiled. `MSRecorder.cpp` is compiled into three targets (`runtime`, `overlay`,
+  `prismshade-render`); only `prismshade-render` lists `mfplat mfreadwrite mfuuid ole32` in
+  `target_link_libraries` (`CMakeLists.txt:230-231`). The other two depend on the
+  `#pragma comment(lib, ...)` lines (`MSRecorder.cpp:23-25`), which MSVC honours and MinGW/clang-cl
+  do not. Whether the `runtime` and `overlay` targets link is therefore a function of the
+  toolchain, and the inconsistent explicitness across the three targets is a build hazard I did
+  not confirm by building.
+- No take was recorded and no MP4 was inspected. R1's "zero samples" outcome is read from the sink
+  writer's contract (no `WriteSample` → no samples) and from the absence of any other write path,
+  not from a file.
+- The RGBA/BGRA question (R5) depends on which `TextureFormat` the producer publishes for a given
+  game. The code path exists and `read_color` proves the authors know the difference; I did not
+  observe an RGBA take.
+- The 4096-wide H.264 encoder ceiling (R11) is a documented MFT limit, not something I measured on
+  this machine.
+- `MSOverlayRender.cpp` was read at `:189-238`, `:330-449`, `:560-599` and grepped elsewhere, not
+  read end to end. Findings attributed to it are confined to the recorder path.
+
+
+---
+
+## 16-dlss
+
+# Audit 16 — DLSS 5 installer, modes, journal and reapply
+
+Read-only audit. No source file was edited. Nothing was built or run against a game.
+Findings are read from the code, the upstream release metadata and one downloaded
+release archive (614 KB). Every claim names the file and line it lives on.
+
+Scope:
+
+| File | Lines | Role |
+|---|---|---|
+| `launcher/src-tauri/src/dlss5.rs` | 933 | the whole feature: downloads, journal, install, remove, reapply, status |
+| `launcher/src-tauri/src/lib.rs` | 60-69, 94-107, 142-152, 567-630, 681-690 | Tauri commands, kit resolution, exit discard |
+| `launcher/src-tauri/src/payload.rs` | 146-217 | kit path, extraction, reapply call site |
+| `launcher/src/pages/Dlss.tsx` | 29-320 | the page and its claims |
+| `launcher/src/api.ts` | 259-305 | command surface |
+| `windows/addon/MSMenu.cpp` | 3773-3880, 3934-3976, 4333-4341 | in-game DLSS page and mode read |
+| `windows/controller/MSWindowsController.cpp` | 490-523 | early-overlay-exit recovery |
+| `docs/open-issues.md` | 178-186 | the written claim |
+
+Upstream state was checked on 2026-11-23:
+
+- Feeder `v2.0.0` asset digest is `fa41fe2c…d62584`, identical to `FEEDER_SHA`;
+  the downloaded zip is 614,299 bytes and contains `dlss5-feed.addon64` and
+  `reshade-shaders/Shaders/DLSS5_Feed.fx`. The fx declares `technique DLSS5_Feed`
+  and the built-in motion estimator under `DLSS5_MV_PROVIDER=5`.
+- Both RankFTW runtime release assets carry the digests pinned in `RUNTIME_SOURCES`:
+  `aaba83b2…a3ba37` (30,263,723 bytes) and `ddb64e55…50ca54` (116,658,260 bytes).
+- The OptiScaler-NR latest release is `v0.8.93`, zip 130,488,757 bytes, API digest
+  `8003065d…d2f5fc`. The code does not pin the tag or that digest; it trusts the
+  API's digest field on whatever `latest` returns.
+
+Nothing in this audit ran `cargo test`; the ignored network tests in `dlss5.rs:880-923`
+were not executed.
+
+---
+
+## Ranked summary
+
+| # | Sev | Area | Finding |
+|---|---|---|---|
+| D1 | High | mode 5 | The neural consumer is deliberately never loaded, so "DLSS 5" runs plain DLSS/DLAA while every surface says neural rendering is installed |
+| D2 | High | removal | `remove` ignores every restore error, then deletes the journal, state and all backups — one locked file destroys the rollback record |
+| D3 | High | journal | `remember` fails open: a failed backup is silent and the target is overwritten anyway |
+| D4 | High | journal | The journal is saved once, after all writes; a crash or mid-install error leaves files installed with no record, and the next install backs up the DLSS file as the "original" |
+| D5 | Med | install | Missing runtimes/neural are silently skipped; install writes state and reports success with pieces absent |
+| D6 | Med | winmm | `dlss5.rs`, the controller and the in-game page disagree about what the neural runtime is; the controller can rename a file this feature no longer creates |
+| D7 | Med | journal | Journal load and save are non-atomic and error-blind; a torn journal makes Remove a no-op that still deletes state and backups |
+| D8 | Med | config | `patch_ini` treats any read failure as an empty file and rewrites it, discarding the rest |
+| D9 | Med | reapply | `reapply_if_installed` swallows the install error; a failed reapply leaves a remembered install with no files and no message |
+| D10 | Med | downloads | 120 s whole-request timeout is below what a 116 MB archive needs on a slow link |
+| D11 | Med | downloads | Neural is an unpinned moving `latest` with an optional digest |
+| D12 | Med | integrity | Extracted caches are trusted at install; only the download moment was hashed |
+| D13 | Med | settings | Reapply/install rewrites `OptiScaler.ini` wholesale, so feeder settings would not survive a restart (latent until a loader exists) |
+| D14 | Low | modes | 4.5 leaves `OptiScaler.dll`/`.ini` in the kit and still enables the feed; the comment says the driver answers NGX, but the feed add-on is what calls DLSS |
+| D15 | Low | startup | A DLSS 5 install copies ~147 MB into the kit before the window opens, every launch, because the kit is discarded on exit |
+| D16 | Low | concurrency | No lock around install/remove/download; the page's `busy` flag is the only serialisation |
+| D17 | Low | status | `state.json` is parsed by string sniffing in Rust and by exact-substring match in C++; whitespace or another writer breaks the agreement |
+| D18 | Low | UI | In 4.5 mode the page keeps offering the neural download and shows "Download NVIDIA DLLs" because `nvngx_dlssnr.dll` is absent even when it is explicitly "not needed" |
+| D19 | Low | journal | `drop_journaled` leaves the old backup file behind; backup names are index-based and can collide after an entry is dropped |
+| D20 | Low | hardening | Remove acts on absolute paths read from a plaintext file with no containment check |
+
+---
+
+## 1. Modes 4.5 and 5
+
+### What the code actually installs
+
+`install` normalises anything that is not `"dlss45"` to `"dlss5"` (`dlss5.rs:607-608`),
+then branches once (`:632-663`):
+
+| Piece | 4.5 | 5 |
+|---|---|---|
+| `dlss5-feed.addon64` | copied | copied |
+| `DLSS5_Feed.fx` | copied | copied |
+| `DLSS5_Feed@DLSS5_Feed.fx` in preset | enabled (`:674`) | enabled |
+| `nvngx_dlss.dll` | copied | copied |
+| `nvngx_dlssnr.dll` | dropped from kit and journal | copied if cached |
+| `winmm.dll` | dropped from kit and journal | dropped from kit and journal |
+| `OptiScaler.dll` | left alone (not copied, not dropped) | copied |
+| `OptiScaler.ini` | rewritten `Enabled=false` if it exists | rewritten `Enabled=true` |
+| `state.json` mode | `dlss45` | `dlss5` |
+
+So 4.5 is not "the driver answers NGX itself" (`:647-648`): the feeder add-on and its
+effect remain installed and enabled, and the effect's own header says the add-on runs
+DLSS right after the technique. That is a comment inaccuracy, not a functional fault —
+plain DLAA through the feeder is presumably the intended 4.5 path. It is listed as D14
+because the comment will mislead the next maintainer.
+
+### D1 — DLSS 5 has no neural consumer loaded (High)
+
+`dlss5.rs:632-645` deliberately copies OptiScaler under its real name and never as
+`winmm.dll`, with the reason stated: the overlay process imports `winmm`, so a local
+copy was loaded into the overlay, could not reach an NGX consumer, and presented a
+second frame (the doubled UI fixed in commit `e748158`). The file "ships beside the kit,
+inert, until a loader that works is found."
+
+Upstream `DLSS5-Feeder` v2.0.0 describes the neural pass as driven by the project's
+OptiScaler DLSS-NR fork or the RenoDX add-on, "whichever is installed", and its menu
+names and reports that tool. With neither loaded, `DLSS5_Feed` still runs DLSS (the fx
+comment says so) but the neural-rendering half has nothing to execute.
+
+The launcher and the in-game page do not qualify that state anywhere:
+
+- `status()` returns `installed: true` from the add-on and effect alone (`:774-777`).
+- The page renders `Installed · DLSS 5` (`Dlss.tsx:92`).
+- A 50-series card gets the green banner "the card DLSS 5 was built for"
+  (`Dlss.tsx:116-119`) and the in-game page says "RTX 50 series: the card this model was
+  built for" (`MSMenu.cpp:3827-3830`).
+- `missing` never includes the neural consumer; it only lists feeder, neural download
+  and runtimes (`:789-800`).
+
+For a user this reads as "DLSS 5 is on". Functionally it is plain DLAA plus an inert
+DLL. Either report that honestly (`status.neural_active`, an "experimental / neural
+consumer not loaded" warning, a different pill) or do not offer mode 5 as an install
+until the loader exists. The current wording is the defect; the disabled winmm route
+was the right call.
+
+### D5 — install succeeds with pieces absent (Medium)
+
+`copy_journaled` returns `Ok(())` when the source does not exist (`:475-478`) and
+`install` never validates the required set before writing state. Consequences:
+
+- A 4.5 install with no `files/nvngx_dlss.dll` copies nothing, writes
+  `state.json`, returns `status()` where `installed` is true (add-on + fx), and the page
+  says "Installed · DLSS 4.5".
+- A 5 install with no `nvngx_dlssnr.dll` or no neural runtime installs the feeder and
+  `nvngx_dlss.dll`, writes state, and reports success. `missing` lists the gaps on the
+  page, but the action result says installed and the install pill flips.
+- `set_technique` can fail after all copies when the preset is missing or not writable
+  (`:674`, `:544-554`). `write_state` is then skipped, install returns `Err`, but the
+  files and journal remain and `status.installed` is true. That is a half-install with
+  no mode recorded.
+
+The fix is a required-piece check per mode before the first write, and a rollback on
+any post-copy failure.
+
+### D14 — mode switch leaves the previous mode's pieces (Low)
+
+Switching 5 → 4.5 drops `winmm` and `nvngx_dlssnr` (journaled, restores backups), but
+leaves `OptiScaler.dll` and the rewritten disabled `OptiScaler.ini` in the kit. That is
+consistent with "inert until a loader", and Remove still owns both through the journal,
+but the kit is neither clean 4.5 nor clean 5. Either drop both or say in the status that
+the neural consumer is present and disabled.
+
+---
+
+## 2. Downloads and hashes
+
+### What is right
+
+- Feeder URL is version-pinned (`v2.0.0`) and the zip is checked before any write
+  (`:221-245`). I re-downloaded it: 614,299 bytes, SHA-256 `fa41fe2c…d62584`, matching
+  both `FEEDER_SHA` and the upstream release asset digest.
+- Runtime URLs are version-tagged commits, and both pinned SHA-256 values match the
+  upstream release metadata exactly (`:42-53`). A mismatch aborts before extraction
+  (`:374-378`).
+- Every extraction uses `enclosed_name()` and writes to a fixed basename, so a traversal
+  entry cannot escape the cache folder (`:258-269`, `:340-353`, `:387-398`).
+- `fetch` caps the body with `take(limit + 1)` and rejects over-limit results
+  (`:194-214`).
+- The neural digest is checked when the API supplies one (`:318-323`).
+
+### D10 — the 120 s timeout is the practical download limit (Medium)
+
+`ureq::AgentBuilder::timeout(120s)` (`:196-198`) covers the whole call including the
+body. The `nvngx_dlssnr` archive is 116,658,260 bytes; 120 s requires about 7.8 Mbps of
+sustained throughput just to finish, before TLS and redirect overhead. A 5–7 Mbps
+connection fails the runtime download every time, halfway through. The neural archive
+is 130 MB, same problem. The UI labels ("Downloading 130 MB…", `Dlss.tsx:235`) suggest
+the size is known; the timeout does not reflect it. Use a longer overall limit or a
+per-read timeout, and surface a resumable or retryable error.
+
+### D11 — neural is an unpinned moving target (Medium)
+
+`fetch_neural` asks `/releases/latest` (`:300-304`) and takes the first `.zip` asset
+(`:308-312`). Today that is `OptiScaler-NR-v0.8.93.zip` with an API digest. The release
+metadata marks the tag non-immutable, and the code does not pin the tag, the asset name,
+the size or a hash of its own. The UI sentence "verified against the published digest"
+is true only while GitHub supplies `digest`; the `if let Some(digest)` skips verification
+otherwise (`:318-323`). Pin a version and a hash in this file the way the feeder and the
+runtimes are pinned, and fail when the digest is absent.
+
+### D12 — the extracted cache is trusted afterwards (Medium)
+
+The hash proves the bytes that were downloaded at the moment of download. `install`
+later copies `feeder/dlss5-feed.addon64`, `feeder/DLSS5_Feed.fx`,
+`neural/OptiScaler.dll` and `files/nvngx_dlss*.dll` with no re-check
+(`:614-663`). A modified `%LOCALAPPDATA%\PrismShade\dlss5` cache is installed as-is.
+That is a same-user boundary, so the practical threat is low, but the comments claim a
+pinned supply chain (`:10-13`) that the install step does not enforce. Keep per-file
+hashes next to the pins and check before copy, or re-verify the zips at install.
+
+### Smaller observations
+
+- `download_runtimes` extracts only the exact basename and breaks after the first match
+  (`:380-399`); duplicate entries in a malicious zip are harmless.
+- `add_runtimes` trusts the file picker, copies only the two known names and requires at
+  least one (`:409-431`). Fine.
+- `download()` fetches only the feeder; runtimes and neural remain separate actions
+  (`:819-827`). The page reflects that.
+- `fetch_neural` writes the zip before extracting (`:325-331`); a failed extraction
+  leaves a valid cached zip but no `OptiScaler.dll`, and the next click re-downloads
+  rather than reusing the zip.
+- The runtime archive layout was not independently listed; only the release-level
+  digests were confirmed. The ignored `live_runtime_download_matches_its_pins` test
+  covers extraction when run.
+
+---
+
+## 3. Journal and restore
+
+### Shape
+
+`Journal` is a pretty-printed JSON list of `{ target, backup }` under
+`%LOCALAPPDATA%\PrismShade\dlss5\journal.json` (`:83-92`, `:435-473`). Targets are
+absolute paths in the kit; backups are `backup/<index>-<name>`. `remember` dedupes by
+target and snapshots the file before the write. `remove` walks the list in reverse,
+copies a backup back when there is one, deletes the target otherwise, then deletes the
+journal, state and backup folder (`:681-701`).
+
+### D3 — `remember` fails open (High)
+
+`:456-469` returns early, without adding an entry, when `create_dir_all` or the backup
+copy fails. `copy_journaled` and `patch_ini` do not inspect that outcome and write the
+target anyway (`:475-485`, `:529-534`). A full disk, a locked file or an ACL failure
+therefore overwrites a file with no backup and no journal entry, and Remove can never
+restore it. This is the one path that turns "remove puts the kit back" into a false
+statement. Make `remember` return `Result` and refuse the write when it fails.
+
+### D4 — the journal is not durable during install (High)
+
+`install` loads the journal, performs every copy, and saves only at `:665`, with two
+more load/save cycles for `ReShade.ini` and the preset. If the process is killed, or any
+copy after the first returns `Err`, the journal on disk does not list the files already
+written. In a persistent folder install the next install runs `remember` again, sees the
+DLSS DLL present, and backs that DLL up as if it were the user's original. Remove then
+"restores" the DLSS file it was supposed to delete.
+
+The bundled build mitigates this because `payload::discard` wipes the kit at exit
+(`lib.rs:681-690`), but a crash, a failed discard or the documented "kit beside the exe"
+development shape exposes it directly. Save after each journaled write, and write the
+journal via temp file + rename.
+
+### D2 — `remove` destroys the record even when restore fails (High)
+
+`:685-700` ignores `fs::copy` and `fs::remove_file` results, then unconditionally
+deletes `journal.json`, `state.json` and the whole `backup` folder. A DLL still mapped
+into a running overlay, a read-only file or an antivirus lock turns into: file remains,
+backup gone, state gone, no way to retry or even know which targets failed. `remove`
+returns `Ok(status)` regardless.
+
+Correct shape: attempt every entry, collect failures, keep the journal and only the
+backups for failed entries, delete the rest, and return the failure list. State should
+be removed only after all targets are restored.
+
+### D7 — load and save are error-blind and non-atomic (Medium)
+
+`load` turns any read or parse error into `Journal::default()` (`:436-441`). `save`
+ignores both serialisation and write errors (`:443-448`), writing in place with no
+flush, temp file or rename. A torn write at exit, a hand edit or a disk-full condition
+produces a journal that parses to empty; the next Remove silently does nothing, then
+deletes the journal and state anyway. Keep a `.bak`, write atomically, and distinguish
+"no journal" from "journal unreadable" — the second must not be treated as empty.
+
+### D19 — dropped entries leak backups and names can collide (Low)
+
+`drop_journaled` removes the entry but leaves `backup/<n>-<name>` on disk
+(`:591-605`). Backup names are `format!("{}-{}", entries.len(), file_name)` (`:461`);
+after a drop, a later entry can reuse the same index and, for the same basename, the
+same backup path. That path is then overwritten with whatever the target holds at that
+moment, which may itself be a DLSS file. Use a monotonic id or a hash of the target, and
+delete the backup when the entry is dropped.
+
+### D20 — journal targets are trusted absolute paths (Low)
+
+Remove will copy or delete any absolute path listed in the JSON. The file is in the
+user's own `%LOCALAPPDATA%`, so a local attacker who can edit it can already write those
+paths; this is hardening, not a boundary break. Still: refuse targets outside the
+current kit (and outside known files under the downloads root) before acting.
+
+### D9 — a restore is a snapshot, not a merge (Low/Medium)
+
+Because `remember` dedupes by target, Remove restores the file as it was at first
+install, not as it was immediately before removal. ReShade rewrites `ReShade.ini` (window
+state, effect cache) and the preset at exit; any post-install changes are discarded by
+Remove. In the bundled build the kit is ephemeral, so impact is limited to the current
+session; in a folder install it can discard real preferences. Either store intent
+("created" vs "replaced") and remove only the token for config files, or copy the current
+file to `*.before-remove` and tell the user.
+
+---
+
+## 4. winmm and OptiScaler removal
+
+The winmm diagnosis and removal are correct. `install` calls
+`drop_journaled(&mut journal, &kit.join("winmm.dll"))` in both modes
+(`:637`, `:649`), which restores a backup if PrismShade ever replaced a real winmm and
+deletes it otherwise. The comment explaining why OptiScaler must not be named `winmm`
+(`:633-636`) matches commit `e748158`.
+
+Two surfaces were not updated with it:
+
+- **Controller recovery** (`MSWindowsController.cpp:504-518`) still treats
+  `winmm.dll` in the kit as the neural consumer and renames it to `winmm.dll.off` when
+  the overlay exits non-zero within 10 s. New installs never create that file, so the
+  branch is dead for them. If a user has their own `winmm.dll` in a persistent kit
+  folder and the overlay crashes for an unrelated reason, the controller renames the
+  user's file. Retarget the branch to `OptiScaler.dll` only if a loader is reintroduced;
+  otherwise delete it.
+- **In-game page** (`MSMenu.cpp:3861-3879`) prints `Neural runtime: <present winmm.dll>`
+  and warns when `winmm.dll` is absent. After a correct DLSS 5 install the page therefore
+  says the neural runtime is "not installed" and shows the "without them the feed runs
+  plain DLAA" hint. Check `OptiScaler.dll` instead, and ideally report whether it is
+  actually loaded rather than merely present.
+
+This is D6.
+
+---
+
+## 5. Preset technique
+
+`TECHNIQUE = "DLSS5_Feed@DLSS5_Feed.fx"` and `MV_DEFINITION = "DLSS5_MV_PROVIDER=5"`
+(`:31-32`) match the downloaded effect: the fx declares `technique DLSS5_Feed`, and
+provider 5 is the built-in estimator. The install path is sound:
+
+- `set_technique` requires the kit preset to exist, then patches only the `Techniques=`
+  line (`:544-554`, `:495-527`). The editor preserves every other entry, CRLF and line
+  order, appends the token once, and removes it cleanly. Unit tests cover idempotent add
+  and remove (`:863-874`).
+- `ReShade.ini` gets `DLSS5_MV_PROVIDER=5` appended to `PreprocessorDefinitions` only
+  when the file exists (`:667-672`), so a missing ini is not silently created.
+- `status.enabled` reads the preset from disk rather than trusting state
+  (`:779-787`), so the toggle reflects what ReShade will load.
+
+Two caveats:
+
+1. `patch_ini` reads with `read_to_string(path).unwrap_or_default()` (`:531`). A
+   permission error, sharing violation or non-UTF-8 file is treated as an empty file and
+   rewritten with only the edited line (D8, Medium). Distinguish `NotFound` from every
+   other error, and create a file only where creation is intended.
+2. The editor only matches keys at column 0. An indented `Techniques=` line would cause
+   a second key to be appended at EOF. ReShade writes presets flat, so this is latent,
+   not observed.
+
+The in-game toggle uses `runtime->set_technique_state` and `mark_preset_dirty`
+(`MSMenu.cpp:3850-3853`), which writes through ReShade rather than this journal. That is
+fine within a session; it does mean the file content diverges from the install-time
+backup described in D9.
+
+---
+
+## 6. Reapply and failure recovery
+
+`reapply_if_installed` runs only inside `payload::kit()` when the payload is re-extracted
+(`payload.rs:203-214`). It requires `state.json` and the reshade DLL, reads the mode and
+calls `install` (`dlss5.rs:705-713`). The intended case — a new payload wipes the kit,
+and the person's chosen DLSS mode comes back without asking — is implemented.
+
+### D9 — errors are swallowed (Medium)
+
+`let _ = install(...)`. If the feeder cache is incomplete, a runtime is missing, the
+preset is absent or a copy fails, the launcher starts normally with a `state.json` that
+claims an install and a kit that lacks it. The DLSS page will show "Not installed" but
+no reason, and the in-game page will be hidden. There is no log line, no state flag and
+no notification. Return `Result` and record/surface the failure; silently forgetting is
+the one behaviour that guarantees a support ticket.
+
+Related: `write_state` ignores its write error (`:582-587`). An install can copy
+everything, then fail to persist the mode; the next update reapply is skipped and the
+kit loses DLSS at exit. Treat state as part of the install transaction.
+
+### D15 — reapply copies the runtime set on every launch (Low)
+
+The kit is deleted at exit (`lib.rs:681-690`) and re-extracted on the next start, and
+`reapply_if_installed` then copies the cached pieces back. For mode 5 that is the feeder
+(0.6 MB), OptiScaler (tens of MB) and both runtimes (30 MB + 117 MB) before the window
+opens, because `kit()` is called from `app_info`/`kit_status`/`kit_dir` (`lib.rs:60-69`,
+`:94-107`, `:142-152`). On a HDD this is a visible startup cost every single launch. A
+hard link from the cache to the kit would make it near-free on the same volume; failing
+that, defer the copy until after the window is up, or stop discarding the kit.
+
+### D16 — no serialisation (Low)
+
+The Tauri commands run install, remove, downloads and add-files without a mutex
+(`lib.rs:573-630`). The page's `busy` string prevents the common double click
+(`Dlss.tsx:50-63`), but two windows, a stale page or a direct invoke can overlap a remove
+with an install. The journal then loses one side's entries (last save wins), which feeds
+D2/D4. One process-wide `Mutex<()>` around every dlss5 entry point is enough.
+
+### D17 — two hand-rolled state parsers (Low)
+
+Rust reads `state.json` by locating `"mode"`, `:` and the quoted value (`:558-580`);
+C++ requires the exact substring `"mode":"dlss45"` (`MSMenu.cpp:3941-3953`). The writer
+uses exactly that compact shape (`:582-587`), so today they agree — but any pretty
+printer, BOM or future field breaks one side silently (Rust still parses spaced JSON;
+C++ falls back to "neural"). Use `serde` on the Rust side and a tolerant parse or the
+same compact contract in C++.
+
+### Failure matrix as written
+
+| Event | Behaviour today | Recoverable |
+|---|---|---|
+| Feeder hash mismatch | error, nothing written; an older bad cached zip stays | yes, retry |
+| Runtime hash mismatch | error before write; earlier runtime in the pair may already be updated | yes, retry |
+| Neural digest mismatch | error before zip write | yes |
+| Mid-install copy error | journal not saved for earlier writes; state not written; partial files | partially, via Remove if entries were saved |
+| `set_technique` error after copies | files and journal present, state absent, UI says Installed but error returned | Remove works; mode lost |
+| `write_state` error | install returns success, mode lost | no automatic reapply |
+| App exit while a DLL is locked | `discard` fails, kit survives; next launch reuses marker and skips reapply | files stay; manual deletion is not repaired |
+| Update/extract reapply failure | ignored; state remains, files absent | no auto retry, no message |
+| Corrupt journal | remove no-ops, then deletes journal/state/backups | no |
+| Restore copy failure | ignored, entry discarded | no |
+| Slow link | 120 s timeout, whole download discarded | yes, retry |
+
+---
+
+## 7. Test coverage
+
+Present and useful:
+
+- `is_series50` / `vendor_of` classification (`:847-861`).
+- `edit_list_line` add/idempotent-add/remove with unrelated entries preserved
+  (`:863-874`).
+- Missing-line creation only when enabling (`:925-932`).
+- Two ignored live tests: runtime pins and a full feeder download → install → remove
+  round trip (`:880-923`). The round trip checks the add-on, fx, `ReShade.ini`, preset
+  token and restore of an unrelated technique.
+
+Missing, in the order the findings depend on them:
+
+1. `remove` with one target locked or read-only: journal and backups must survive.
+2. Corrupt or truncated `journal.json`: Remove must refuse rather than no-op.
+3. Install with a missing runtime or neural piece: must fail before state.
+4. `set_technique` failure after copies: must roll back or record a resumable install.
+5. Mode switch 5 → 4.5 → 5, including the winmm/nvngx_dlssnr drops and OptiScaler.ini.
+6. `remember` backup failure: the target must not be written.
+7. `reapply_if_installed` failure must be visible.
+8. Preset/ReShade.ini with pre-existing `PreprocessorDefinitions` and `Techniques=`
+   content plus CRLF (current tests use LF and one line).
+
+There is also no build gate that runs these tests: `tools/build-spoofed.ps1:151` only
+builds `payload_crypt`; no script invokes `cargo test`.
+
+---
+
+## 8. What is right and should not be rewritten
+
+- The winmm removal itself is the correct fix for the doubled UI. The gap is only that
+  the replacement loader does not exist yet, and the UI does not say so.
+- Feeder and runtime pins are current and independently verified against the upstream
+  release metadata; the feeder zip's internal layout matches the extractor.
+- All three extractors use `enclosed_name()` and fixed target names.
+- Downloads fail closed on hash mismatch before writing the archive.
+- `status` derives `installed` and `enabled` from disk, not from the state file, so the
+  page cannot claim an install whose files are gone.
+- Journal restore is reverse order; the basic restore idea and per-game download cache
+  are the right shape.
+- Nothing third-party is bundled: the comment at the top of `dlss5.rs` matches what the
+  code does.
+- The 4.5/5 mode split, its state persistence and the RTX 50 warning routing are a
+  sensible product shape; the issue is honesty about what mode 5 can run, not the split.
+
+---
+
+## 9. Priority
+
+| Order | Fix | Effort |
+|---|---|---|
+| 1 | Make Remove transactional: collect failures, keep journal/backups for failed entries, return the list (D2) | small, one function |
+| 2 | Make `remember` fallible and stop the write on a failed backup (D3) | small |
+| 3 | Save the journal after each write; atomic temp+rename (D4, D7) | small |
+| 4 | Validate the required piece set per mode before writing; roll back or record a resumable install (D5) | small |
+| 5 | Expose "neural consumer not loaded" in status/UI, or hold mode 5 back until a loader exists (D1) | one field + wording |
+| 6 | Point the in-game page and controller at `OptiScaler.dll`; delete the winmm recovery branch (D6) | small |
+| 7 | Stop swallowing reapply and state-write errors (D9) | small |
+| 8 | Distinguish read errors from absence in `patch_ini` (D8) | one match |
+| 9 | Lengthen/per-operation download timeouts; pin the neural tag and hash (D10, D11) | small |
+| 10 | Add the failure-path tests in §7 | medium |
+
+Items 1–5 remove the data-loss and truthfulness problems. Items 6–9 are consistency and
+network hardening. The rest is polish.
+
+Bottom line: the download pins and the preset/edit mechanics are solid, and the winmm
+removal was right. The journal currently promises more than it delivers once a write
+fails, and mode 5 currently promises a neural pass that nothing in the kit loads. Fix
+those two and the feature is honest; the remaining findings are ordinary hardening.
+
+
+---
+
+## 20-error-handling
+
+# Error-handling audit — windows/overlay, windows/bridge, windows/controller
+
+Read-only static audit. No source was modified. Nothing was built or executed.
+
+Scope: `windows/overlay/`, `windows/bridge/`, `windows/controller/` (`.cpp`/`.h`),
+with controller call sites into `loaders/` and overlay calls into `transport/`
+followed only where they affect error propagation.
+
+Focus: unchecked HRESULTs, ignored Win32 returns, empty catch blocks, early
+returns without logs, and state left inconsistent after a failure.
+
+Severity means: **High** = a failure leaves the process/session in a wrong or
+unrecoverable state, or fabricates diagnostics; **Medium** = failure is invisible
+and degrades behaviour silently; **Low** = diagnostics/cleanup gap with limited
+runtime impact.
+
+## Summary
+
+| ID | Severity | Area | Silent failure |
+|----|----------|------|----------------|
+| EH-01 | High | bridge | `capture_stop` aborts before cleanup when hook disable fails; state stays "running" |
+| EH-02 | High | bridge | `logFile = nullptr` makes every capture diagnostic `if (logFile)` dead |
+| EH-03 | High | overlay | rejected depth frame does not clear `depthReady`; stale depth keeps drawing |
+| EH-04 | High | controller | `begin()` failure paths leave `session.failure == 0`; UI reports code 0 |
+| EH-05 | High | controller | depth readback ignores `ReadProcessMemory` failure and prints fabricated values |
+| EH-06 | High | overlay | capture backends fail with stale `last_result == S_OK`; no error surfaces |
+| EH-07 | High | overlay | constant-buffer `Map` failure draws with the previous frame's constants |
+| EH-08 | Medium | overlay | empty `catch (...)` in `OverlayControl` destructor |
+| EH-09 | Medium | controller | effect/texture mirror ignores every filesystem error |
+| EH-10 | Medium | controller | `ReShade.ini`/preset write failures return silently |
+| EH-11 | Medium | controller | watcher skips a target forever when runtime/effects/probe state is missing |
+| EH-12 | Medium | overlay | recorder drops video and depth frames without a counter or log |
+| EH-13 | Medium | overlay | recording readback failure is silent |
+| EH-14 | Medium | overlay | DWM composition change / input switch failures hide state without a log |
+| EH-15 | Medium | overlay+bridge | bridge worker and pipe publisher threads die without a failure signal |
+| EH-16 | Medium | overlay | desktop capture ignores `ReleaseFrame`, timer and affinity-restore results |
+| EH-17 | Medium | overlay | window capture event/handler setup failures are swallowed |
+| EH-18 | Medium | bridge | shared-depth release unchecked; refusal reasons are invisible without a bridge |
+| EH-19 | Medium | overlay | overlay render allocation failures leave stale `last_result` or bind null views |
+| EH-20 | Medium | controller | attach/depth-mode and snapshot errors are not distinguished or logged |
+| EH-21 | Medium | controller | overlay crash handling silently mutates the kit (`winmm.dll` rename) |
+| EH-22 | Low | overlay+bridge | diagnostic loops ignore read/open errors, producing "no data" instead of "read failed" |
+| EH-23 | Low | overlay | `--check` event open failure becomes an unexplained timeout |
+| EH-24 | Low | overlay/controller | class/window/tray registration results ignored |
+| EH-25 | Low | controller | cleanup/ack results ignored (`TerminateProcess`, pipe ack, `startup(false)`) |
+| EH-26 | Low | controller | control-pipe identity helpers fail without recording why |
+| EH-27 | Low | bridge | factory-hook and extra-swapchain adoption failures only move counters |
+
+## High
+
+### EH-01 — `capture_stop` can leave the capture half-stopped and unrecoverable
+`windows/bridge/MSDepthCapture.cpp:1618-1626`
+
+`MH_QueueDisableHook` results are ignored (1618-1619). If `MH_ApplyQueued()`
+fails (1623), the function returns `ERROR_INVALID_FUNCTION` at 1626 **before**
+`publisher_stop()`, `color_publisher_stop()` (1629-1630), `running = false`
+(1631), readback teardown (1632-1634) and the close log (1635-1637).
+
+State left behind: `enabled == false`, `stopping == true`, `running == true`,
+publishers live, readback textures/com-device retained, `logFile` still open.
+A later `capture_start` hits `if (running) return ERROR_INVALID_STATE;`
+(`MSDepthCapture.cpp:1164`) and can never restart until process exit. The only
+log of the failure is the MinHook status at 1625, which is also dead when
+`logFile` is null (EH-02).
+
+Fix: on any disable/apply failure, continue to the cleanup block, aggregate the
+status, and log which stage failed before returning.
+
+### EH-02 — every runtime capture diagnostic is compiled but unreachable
+`windows/bridge/MSDepthCapture.cpp:1172` (`logFile = nullptr;`)
+
+The comment explains the log object is skipped because manual-map lacks CRT
+setup. But the raw Win32 `diag_step` path exists and the rest of the file still
+guards diagnostics on `logFile`. Every following guarded write is dead:
+`1174, 1187, 1190, 1198, 1213, 1223, 1232, 1237, 1248, 1264, 1268, 1270,
+1274, 1335, 1514, 1530, 1538, 1551, 1590, 1605, 1616, 1625, 1635`.
+
+Consequence: readback allocation failure (665), present/candidate rejection
+(689), probe-device failure (1248/1268/1274), hook-restart failure (1213) and
+stop failure (1625) all produce no artifact. `DEPTH bridge=none` /
+`bridge-frames=0` in the controller log cannot be explained from the client side.
+The diagnostic code is misleading during review because it looks active.
+
+Fix: route these through `diag_step`/`diag_value` (already present), or delete
+the dead branches so the absence of diagnostics is explicit.
+
+### EH-03 — a rejected depth frame leaves `depthReady` true and stale depth on screen
+`windows/overlay/MSWindowsOverlay.cpp:1177-1183`, consumed at `1207-1208`, `1214`
+
+`depthReady` is assigned only in the `SharedDepth` (1167) and `DepthBytes` (1176)
+branches. The `else` branch (1177-1183) logs and drops a `Candidate` frame but
+does **not** set `depthReady = false`. It also leaves the previously uploaded
+`depth_`/`depthView_` in the renderer.
+
+For the next 250 ms, `currentDepth = depthReady && now - depth.capturedMilliseconds <= 250`
+(1207-1208) is true with the new header's timestamp, so the overlay draws the
+previous depth take and reports it as current (`sceneDepthStatus`, 1214).
+This is the exact stale-depth condition the comment at 1178 claims to prevent.
+
+Fix: in the reject/drop branch set `depthReady = false`.
+
+### EH-04 — `begin()` failures are reported to the controller as error code 0
+`windows/controller/MSWindowsController.cpp:658, 673-677` (plus 666-670)
+
+- 658: job creation or `SetInformationJobObject` failure returns `false`
+  without setting `session.failure` or logging which call failed.
+- 666-670: `CreateProcessW` failure logs to stderr but still leaves
+  `session.failure == 0`.
+- 673-675: `AssignProcessToJobObject` failure terminates the overlay silently
+  and returns `false`.
+- 677: `ResumeThread` failure returns `false` silently.
+
+The caller stores `session.failure` (997) and publishes it as the failure code
+(1001), so the console line becomes
+`STATUS Failed: runtime loading ... loader-status=0` (`1012`) — indistinguishable
+from success-code 0 and with no statement of which step failed.
+
+Fix: set `session.failure = GetLastError()` and log the step at each of these
+returns.
+
+### EH-05 — depth-mode bridge readback ignores `ReadProcessMemory` failures
+`windows/controller/MSWindowsController.cpp:1310-1315, 1320-1321`
+
+The marker and key reads discard their `BOOL`, and the frame loop `break`s
+silently on a failed read (1320-1321). With `bridgeKey == 0`, the `bridge_field`
+decodes at 1322-1332 still run and print values derived from an uninitialised
+(or stale) key. The summary at 1346-1347 then reports `detour-hits=0
+bridge-frames=0` as if the client published nothing, when the real cause may be
+an access/protection failure.
+
+Fix: check each read; print `RPM error=<last error>` and distinguish it from
+"no frames".
+
+### EH-06 — capture backend returns `false` with a stale `last_result`
+`windows/overlay/MSDesktopCapture.cpp:128`; `windows/overlay/MSWindowCapture.cpp:513-514, 522-525`
+
+- `copy_client` returns false at 128 when `target_client_bounds` fails (window
+  minimized/moved) without setting `state.lastResult`; only the crop failure at
+  137-139 records `kCaptureRefused`. `next_frame` therefore returns false with
+  the previous `S_OK`, and the overlay treats it as an ordinary no-frame tick.
+- `WindowCapture::next_frame` returns false at 514 for invalid content size
+  without setting `lastResult`.
+- `Recreate` failure at 522-525 records the HRESULT but still returns `true`,
+  so the overlay's "frame failed" log at 1109 never fires; the frame continues
+  with the old `poolSize` and stale geometry.
+
+Consequence: a capture that has stopped producing usable frames shows no error
+line and no state change; the session sits on the last image.
+
+Fix: set `lastResult` on every false return and let the caller log on change;
+return false when `Recreate` fails or mark the frame geometry stale.
+
+### EH-07 — a constant-buffer map failure draws with the previous frame's constants
+`windows/overlay/MSOverlayRender.cpp:710-712`
+
+`set_blend` returns silently when `Map` fails. `draw()` continues, binds the
+constant buffer, and issues the draw with whatever constants were last written
+(size, inverse texel, sharpen/downscale flags, blend). That produces a frame with
+the wrong scale/blend but no error and no `last_result` change.
+
+Fix: propagate the failure from `set_blend` and fail the draw (or skip the draw)
+before `Draw`/`Present`.
+
+## Medium
+
+### EH-08 — empty catch in the control-worker destructor
+`windows/overlay/MSWindowsOverlay.cpp:178`
+
+`} catch (...) { }` swallows every exception from the final status report in
+`~OverlayControl`. The controller then sees the renderer disappear without a
+final `Stopping`/`Failed` report. Nothing is logged.
+
+Fix: at minimum `fputs("ERROR final control report failed\n", ...)`, but there
+is no log handle in the destructor; capture one at `start` or use
+`OutputDebugStringW`.
+
+### EH-09 — the effects/textures mirror ignores every filesystem error
+`windows/controller/MSWindowsController.cpp:85-88, 98, 110, 123-125, 132-135`
+
+`link_file` discards the remove result, the hard-link result and the copy result
+(and its `error_code`). `mirror_tree` returns silently when directory creation
+fails (98), skips a file when parent creation fails (110), and ignores prune
+failures (123-125, 132-135). The preset build then compiles without an effect or
+with a stale one, and the only symptom is the game's effect chain missing a pass.
+
+Fix: log the failing path and error_code once per failed operation.
+
+### EH-10 — config writes return silently
+`windows/controller/MSWindowsController.cpp:290-294, 399-400, 421-422`
+
+Preset creation (`if (file)` with no `else`), the empty-config write, and the
+rewrite of an existing config all `return` on open failure with no line. The
+controller continues with a stale or missing `ReShade.ini`; the effect search
+path and cache settings silently do not apply.
+
+Fix: `std::fprintf(stderr, "ERROR ReShade.ini ... error=%lu\n", GetLastError())`
+on each failure.
+
+### EH-11 — watcher silently never prepares a target
+`windows/controller/MSWindowsController.cpp:986-993`
+
+If `runtime_image()`/`PrismShadeRuntime.dll` or the ReShade proxy is missing
+(986-989), or `controlState.prepare(target)` returns false (993), the loop does
+`continue` with no log. The session remains selected but never moves past
+`Preparing`; the console keeps saying "Waiting". A race that removes `dxgi.dll`
+after startup therefore produces a permanently idle watcher.
+
+Fix: log the missing prerequisite once per target and mark the session failed
+with a real code.
+
+### EH-12 — recorder drops frames silently
+`windows/overlay/MSRecorder.cpp:150, 158, 162, 171, 283-289`
+
+- `MFCreateMemoryBuffer` failure returns with no counter (150).
+- `MFCreateSample` failure drops the frame silently (158).
+- `WriteSample` result ignored (162).
+- `Finalize` result ignored (171), so a truncated `color.mp4` looks complete.
+- `recording::write_frame` failure does not increment `bytes_`, but `frames_`
+  is still incremented at 289; the take records a frame that has no depth row.
+
+Fix: count and log drops (`FRAME dropped reason=...`), check `Finalize`, and
+advance `frames_` only on a successful depth write (or record the gap).
+
+### EH-13 — recording readback failure is invisible
+`windows/overlay/MSWindowsOverlay.cpp:1382-1386`
+
+`renderer->read_frame(...)` false just means "no submit this tick"; no log and
+no dropped-frame counter. A take can end up with large gaps and the log still
+reports only `RECORD stop frames=...`.
+
+Fix: log the first failure and count subsequent ones; include the count in the
+stop line.
+
+### EH-14 — overlay visibility/input transitions fail without a log
+`windows/overlay/MSWindowsOverlay.cpp:490-494, 638-640`;
+`windows/overlay/MSOverlayWindow.cpp:165`
+
+- `switch_input` returns silently when `set_overlay_editing` fails (491), so the
+  chord appears dead and the menu never takes input.
+- On `WM_DWMCOMPOSITIONCHANGED`, a failed `configure_overlay_window` hides the
+  window (639) with no line explaining why the overlay vanished.
+- `set_overlay_editing` reads `GWL_EXSTYLE` (165) without checking for failure;
+  a failed read yields 0 and the function then writes a style derived from 0
+  (the `SetWindowLongPtrW` error check does not cover the read).
+
+Fix: log the failing call and last error; check `GetWindowLongPtrW` for 0 with
+`SetLastError(ERROR_SUCCESS)` before modifying.
+
+### EH-15 — worker and publisher threads die without a failure signal
+`windows/overlay/MSOverlayFeed.cpp:26-30`;
+`windows/bridge/MSDepthPublisher.cpp:149`; `windows/bridge/MSColorPublisher.cpp:41`
+
+- The bridge feed worker's catch blocks log but do not set `failure_`, unlike
+  the colour/depth workers (18-19, 23-24). If that thread dies, the overlay
+  keeps presenting with no depth and never reports a feed failure.
+- Both publishers create their first pipe inside the worker. A creation failure
+  logs once and `return`s (149 / 41), while `publisher_start` /
+  `color_publisher_start` already returned success. No retry, no flag, no
+  overlay-visible failure. This is the development-only pipe path, but its
+  start result is a lie.
+
+Fix: set `failure_` in the bridge catch; have the publisher thread record a
+status and let `publisher_start` expose it (or retry with a bounded backoff).
+
+### EH-16 — desktop capture ignores cleanup/whole-frame results
+`windows/overlay/MSDesktopCapture.cpp:211, 229, 284, 288`
+
+- `SetWaitableTimer` result ignored (211); with a dead timer, `frame_event()`
+  never signals and the loop falls back to polling with no log.
+- `SetWindowDisplayAffinity(..., kNoDisplayAffinity)` on stop ignored (229); a
+  failure leaves the overlay window excluded from capture for the rest of the
+  process.
+- `ReleaseFrame` ignored (284); a failure that invalidates the duplication only
+  appears on the next `AcquireNextFrame`, one iteration later.
+- `state.frames` is never reset in `start`/`stop` (288), so the counter spans
+  sessions.
+
+Fix: record/report these results; reset `frames` in `stop`.
+
+### EH-17 — window capture setup failures are swallowed
+`windows/overlay/MSWindowCapture.cpp:340, 410-420, 454, 495, 448-466`
+
+- `CreateEventW` unchecked (340); a null event silently disables frame-driven
+  pacing.
+- `DuplicateHandle` failure (410) and handler allocation failure (417-419) are
+  silent, so `add_FrameArrived` is never attempted and `frameEventRegistered`
+  stays false with no line.
+- `remove_FrameArrived` result ignored (454).
+- `frames` is never reset on stop (448-466), and the partial-failure states in
+  `start` (fail lambda at 371 does not roll back on most failures) rely on the
+  next `start` beginning with `stop()`.
+
+Fix: log the event/handler failures; reset `frames`; have `fail` call `stop()`.
+
+### EH-18 — shared-depth release unchecked and refusals invisible
+`windows/bridge/MSSharedDepth.cpp:42-50, 81`;
+`windows/bridge/MSColorPublisher.cpp:145-152`
+
+- `create_surface` returns false at 42/46/48/50 with no reason. The caller
+  (`capture_start` 637-638) only stamps a progress stage, so a surface that is
+  created but not viewable has no diagnostic.
+- `ReleaseSync(0)` is unchecked (81). A failure leaves the key held and the next
+  producer `AcquireSync` fails forever; the frame drops silently by design
+  (`shared_depth_publish` returns false).
+- `publisher_color_status` returns immediately when `bridgeBase == 0`
+  (`MSDepthPublisher.cpp:42`), so in pipe mode every colour refusal recorded by
+  `report()` is discarded. The Present thread has no other log.
+
+Fix: check `ReleaseSync`; return/log a `create_surface` reason; keep a small
+in-process refusal counter for the pipe path.
+
+### EH-19 — overlay render allocation failures leave stale status or null views
+`windows/overlay/MSOverlayRender.cpp:61, 68-74, 292, 340, 613-615`
+
+- `initialize` returns false at 61 (null adapter) and 68-74 (LUID fallback)
+  without touching `lastResult_`, so the caller logs
+  `ERROR D3D11 overlay initialization HRESULT=0x00000000`
+  (`MSWindowsOverlay.cpp:922`).
+- `CreateShaderResourceView` for `previousColor_` is unchecked (292, 340); a
+  failure disables frame generation with no line, because the draw checks
+  `previousColorView_` only.
+- The blank-pixel texture/SRV creation (613-615) is unchecked; a failure binds
+  a null colour view and presents black while the overlay believes it drew.
+
+Fix: set `lastResult_` on every false return; log the SRV failures once.
+
+### EH-20 — controller attach/depth-mode errors are not distinguished
+`windows/controller/MSWindowsController.cpp:872, 1259, 1263, 1284`
+
+- Snapshot creation/first-entry failure returns an empty process list (872),
+  indistinguishable from "no Roblox running"; the watcher waits forever.
+- `--attach`: `identify`/`begin` failure calls `finish` and returns 1 with no
+  message (1259).
+- `GetExitCodeProcess` after the overlay exits is unchecked (1263), leaving
+  `result = 1`; only a successful call overrides it.
+- Depth mode reads the target exit code unchecked (1284); a failure prints
+  `target-exited code=0`.
+
+Fix: log each failure and its `GetLastError`, and make "can't inspect" a failed
+session rather than an empty enumeration.
+
+### EH-21 — overlay crash handling silently edits the kit
+`windows/controller/MSWindowsController.cpp:507-518`
+
+When an overlay exits non-zero within 10 s, the controller renames `winmm.dll`
+to `winmm.dll.off`. The rename result is checked only to decide whether to print
+the success line (513-516); a failed rename is silent, and the kit is mutated
+without any other notice. The `exists` error_code is also discarded (511).
+
+Fix: log the rename failure and print the mutation even if the rename fails;
+prefer a config flag over mutating installed files.
+
+## Low
+
+### EH-22 — diagnostic reads report "no data" instead of "read failed"
+`windows/overlay/MSOverlayFeed.cpp:205, 213, 243, 296, 308`;
+`windows/overlay/MSDepthViewer.cpp:35-38`
+
+`ReadProcessMemory` failures in `drain_pass_ring` return silently (205, 243),
+the counter read is unchecked (213), `ReadFile`'s result is unchecked (296) so
+a failed read is treated as an empty bridge file, and `OpenProcess` failure in
+the bridge loop retries every 500 ms with no line (308). The depth viewer also
+treats pipe-open failure as "no frames" (35-38).
+
+Fix: log the first failure per code path and use distinct state names for
+"absent" vs "unreadable".
+
+### EH-23 — `--check` event open failure becomes an unexplained timeout
+`windows/overlay/MSWindowsOverlay.cpp:813-816`
+
+`OpenEventW` failure leaves `positiveDepth` null. The check loop then runs to
+its 18 s deadline (863) and exits "not passed" without saying the event could
+not be opened (and with which error).
+
+Fix: log the open failure and return a distinct exit state.
+
+### EH-24 — class/window/tray registration results ignored
+`windows/overlay/MSWindowsOverlay.cpp:665, 685, 697, 698`;
+`windows/controller/MSWindowsController.cpp:1383, 1405`
+
+`AddVectoredExceptionHandler`, `SetProcessDpiAwarenessContext`, `RegisterClassW`,
+`RegisterWindowMessageW`, the controller's `RegisterClassW`, and
+`Shell_NotifyIconW(NIM_ADD)` are all unchecked. If `RegisterWindowMessageW`
+returns 0, the add-on control channel is dead; if the class registration fails,
+`CreateWindowExW` reports a generic failure. The tray icon can be absent with no
+notice.
+
+Fix: check and log each; treat a zero overlay message as a startup failure.
+
+### EH-25 — cleanup and acknowledgement results ignored
+`windows/controller/MSWindowsController.cpp:719-720, 848, 1367, 1435, 1440`;
+`windows/overlay/MSWindowsOverlay.cpp:1455`
+
+`EnumWindows`/`GetProcessId` for the overlay close path, the second
+`TerminateProcess` (720), the control ack transfer (848), `startup(false)` on
+startup (1367), tray delete and `SetEvent(finished)` are unchecked. Most are
+benign, but the overlay force-kill and the ack are part of the shutdown contract.
+
+Fix: log the non-benign ones (force-kill, ack) with `GetLastError`.
+
+### EH-26 — control-pipe identity helpers fail without recording why
+`windows/controller/MSControlPipe.cpp:11-18, 59-70, 72-89, 98-102`
+
+`token_user` returns an empty vector on open/query failure (11, 15, 17);
+`control_pipe_name`/`create_control_pipe` then return empty/null with whatever
+`GetLastError` happens to hold. `WaitNamedPipeW`'s result is ignored at 99.
+The caller's `control initialization error=%lu` (controller 1375) can therefore
+report a stale code, and the overlay's "controller unavailable" line (261) can
+report a code from a different call.
+
+Fix: `SetLastError` explicitly on each early return and check `WaitNamedPipeW`.
+
+### EH-27 — factory-hook/adoption failures only move counters
+`windows/bridge/MSDepthCapture.cpp:916-918, 1447-1460, 1031-1041, 1529, 1557`
+
+- More than seven adopted chains are dropped silently (916-918).
+- `factory_hook` results are ignored (1459-1460); only the published counters
+  change, and the diag write is dead (EH-02).
+- `capture_provide_hook_targets` returns on the first zero entry (1036) without
+  clearing a previously delivered target set, so a partial delivery leaves
+  stale targets active.
+- `MH_Uninitialize` results are ignored (1529, 1557).
+
+Fix: log per-failure through `diag_value` and clear the target set before
+populating it.
+
+## Intentional fallbacks (not counted as findings)
+
+These were reviewed and are deliberate, with the failure represented by state
+or a status value: window capture without a border falling back to desktop then
+bordered window (`MSCapturePolicy.h:55-77`), optional cursor/border/min-interval
+requests (`MSWindowCapture.cpp:425-440`), `SetMaximumFrameLatency` failure
+(`MSOverlayRender.cpp:82`), duplicate-renderer activation
+(`MSWindowsOverlay.cpp:285-290`), frame-generation interpolation requiring both
+views (`MSOverlayRender.cpp:727`), and frame drops under `try_to_lock` mailbox
+contention (`MSDepthPublisher.cpp:217`, `MSColorPublisher.cpp:225`).
+
+## Verification gaps
+
+- Nothing was compiled, run, or reproduced; every finding is from source reading.
+- Whether `MH_ApplyQueued` can fail during `capture_stop` on a live client is
+  inferred from the MinHook contract, not observed in a dump.
+- The stale-depth path (EH-03) depends on a non-uploadable depth header arriving
+  after a valid one; that ordering is plausible in the logs but was not replayed.
+- Line numbers are from the working tree at the time of the audit.
