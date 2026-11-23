@@ -100,6 +100,13 @@ def pack(source, target, key):
     if sbase + (nsec + 1) * 40 > size_headers:
         raise SystemExit('no room for another section header')
 
+    # The loader applies base relocations to the code before it runs, so the memory
+    # it maps is not the file's bytes and decrypting would wipe those relocations.
+    # The image is pinned instead: ASLR off, relocation directory emptied, so the
+    # mapped bytes are exactly the file's and the stub's XOR is exact.
+    dll_characteristics, = struct.unpack_from('<H', data, opt + 70)
+    struct.pack_into('<H', data, opt + 70, dll_characteristics & ~0x0040)   # no DYNAMIC_BASE
+    struct.pack_into('<II', data, dirs + 5 * 8, 0, 0)                        # no relocations
     # Encrypt the file bytes of .text.
     span = text['vsize'] or text['rsize']
     for offset in range(span):

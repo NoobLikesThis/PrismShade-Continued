@@ -49,7 +49,8 @@ const Instruction *sealed_program(std::size_t &count)
    return kSealed;
 }
 
-bool run(const Instruction *program, std::size_t count, std::uint64_t seed, std::uint64_t &result)
+bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
+   std::uint64_t &result, const void *memory, std::size_t memorySize)
 {
    if (program == nullptr || count == 0 || count > kMaxInstructions) return false;
 
@@ -118,6 +119,14 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed, std:
             if (next < 0 || static_cast<std::uint64_t>(next) >= count) return false;
             pc = static_cast<std::size_t>(next);
             continue;
+         }
+         case Op::Load8: {
+            const auto address = static_cast<std::uintptr_t>(
+               registers[instruction.src] + instruction.immediate);
+            const auto low = reinterpret_cast<std::uintptr_t>(memory);
+            if (memory == nullptr || address < low || address - low >= memorySize) return false;
+            registers[instruction.dst] = *reinterpret_cast<const unsigned char *>(address);
+            break;
          }
          case Op::Return:
             result = registers[0];

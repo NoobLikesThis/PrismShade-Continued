@@ -420,6 +420,11 @@ target_include_directories(prismshade_stub_self_test PRIVATE "${CMAKE_BINARY_DIR
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
    # A console fixture for tools/pe_pack.py: packed, run, and the output compared.
+add_library(prismshade-pack-fixture SHARED tests/MSPackFixtureDll.cpp)
+set_target_properties(prismshade-pack-fixture PROPERTIES PREFIX "")
+add_executable(prismshade-pack-fixture-host tests/MSPackFixtureHost.cpp)
+target_compile_features(prismshade-pack-fixture-host PRIVATE cxx_std_17)
+
 add_executable(prismshade-pack-selftest tests/MSPackSelftest.cpp)
 target_compile_features(prismshade-pack-selftest PRIVATE cxx_std_17)
 

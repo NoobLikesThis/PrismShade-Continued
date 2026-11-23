@@ -1,6 +1,9 @@
 #include "../hardening/MSVirtualMachine.h"
 
 #include <cstdio>
+#include <cstdint>
+#include <vector>
+#include <string>
 
 using namespace prismshade::windows::vm;
 

@@ -31,6 +31,7 @@ enum class Op : std::uint8_t {
    JumpIfZero = 12,     // pc += imm (signed) when equal
    JumpIfNotZero = 13,
    Jump = 14,
+   Load8 = 16,          // dst = byte at [src + immediate]
    Return = 15,         // out = r0, stop
 };
 
@@ -51,7 +52,11 @@ constexpr std::size_t kMaxInstructions = 4096;
 // Runs `program` with the register file zeroed and r0 seeded with `seed`.
 // `result` receives r0 on Return. False on a bad opcode, a register out of range,
 // a jump outside the program, or a program that runs past the end.
-bool run(const Instruction *program, std::size_t count, std::uint64_t seed, std::uint64_t &result);
+// A Load8 is refused unless its address falls inside `memory .. memory+memorySize`.
+// Bytecode never reads arbitrary process memory; the caller declares the window it
+// is allowed to read.
+bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
+   std::uint64_t &result, const void *memory = nullptr, std::size_t memorySize = 0);
 
 // The program sealed into this build, used where a fake value would let a patch
 // through. Its result is compared with kExpectedResult in the hardening layer.
