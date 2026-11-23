@@ -372,7 +372,12 @@ endif()
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
-   add_executable(prismshade-logview WIN32 tools/MSLogView.cpp platform/MSLogCrypto.cpp)
+   add_executable(prismshade-logcrypt-test tests/MSLogCryptoTests.cpp platform/MSLogCrypto.cpp)
+target_compile_features(prismshade-logcrypt-test PRIVATE cxx_std_17)
+target_compile_definitions(prismshade-logcrypt-test PRIVATE PRISMSHADE_LOG_KEY_HEX="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+target_link_libraries(prismshade-logcrypt-test PRIVATE bcrypt)
+
+add_executable(prismshade-logview WIN32 tools/MSLogView.cpp platform/MSLogCrypto.cpp)
 target_compile_features(prismshade-logview PRIVATE cxx_std_17)
 target_link_libraries(prismshade-logview PRIVATE bcrypt comdlg32 user32)
 set_target_properties(prismshade-logview PROPERTIES OUTPUT_NAME "PrismShade-LogView")

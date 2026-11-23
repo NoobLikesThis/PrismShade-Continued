@@ -85,8 +85,13 @@ bool aes_crypt(bool encrypt, const unsigned char key[kKeyBytes], const unsigned 
 
    ULONG produced = 0;
    const ULONG flags = encrypt ? BCRYPT_BLOCK_PADDING : 0;
-   NTSTATUS status = BCryptEncrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
-      nullptr, localIv, static_cast<ULONG>(kIvBytes), nullptr, 0, &produced, flags);
+   // Decrypt, not encrypt: the first version called the wrong primitive and every
+   // sealed file was unreadable.
+   NTSTATUS status = encrypt
+      ? BCryptEncrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
+           nullptr, localIv, static_cast<ULONG>(kIvBytes), nullptr, 0, &produced, flags)
+      : BCryptDecrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
+           nullptr, localIv, static_cast<ULONG>(kIvBytes), nullptr, 0, &produced, flags);
    if (status != 0) {
       BCryptDestroyKey(handle);
       BCryptCloseAlgorithmProvider(algorithm, 0);
@@ -94,8 +99,13 @@ bool aes_crypt(bool encrypt, const unsigned char key[kKeyBytes], const unsigned 
    }
 
    output.resize(produced);
-   status = BCryptEncrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
-      nullptr, localIv, static_cast<ULONG>(kIvBytes), output.data(), produced, &produced, flags);
+   // The size query can advance the IV; the real call starts from the original.
+   std::memcpy(localIv, iv, kIvBytes);
+   status = encrypt
+      ? BCryptEncrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
+           nullptr, localIv, static_cast<ULONG>(kIvBytes), output.data(), produced, &produced, flags)
+      : BCryptDecrypt(handle, const_cast<PUCHAR>(input), static_cast<ULONG>(size),
+           nullptr, localIv, static_cast<ULONG>(kIvBytes), output.data(), produced, &produced, flags);
    output.resize(status == 0 ? produced : 0);
 
    BCryptDestroyKey(handle);
