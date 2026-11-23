@@ -1229,9 +1229,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
-         // Output scaling renders above the window's size and lets Present bring it
-         // back down, so the window stays exactly over the game and only the swap
-         // chain grows. Growing the window instead put part of it off the display.
+         // Output scaling: the window is grown around the game's centre and the
+         // capture keeps its own region, so the draw is what scales.
+         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
          // A depth session that never receives a shared surface has exactly one
          // useful fact: the client never published one. Say it once, with what it
          // depends on, instead of leaving the log with nothing but withheld lines.
@@ -1273,7 +1273,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(width, height, outputHeight)) {
+            if (!renderer->resize(width, height)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }

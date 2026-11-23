@@ -2246,6 +2246,8 @@ void master_rows(effect_runtime *runtime){
                          "change until it is off again. Switching saves the preset and reloads every effect.");
 }
 
+static void draw_library(effect_runtime *runtime, const FrameData &frame);
+
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
    ImGuiStyle &style = ImGui::GetStyle();
@@ -2307,6 +2309,15 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    ImGui::EndChild();
    shell_divider();
    master_rows(runtime);
+
+   // The rest of the installed library lives here, in the effects page, the way
+   // the macOS build shows it: listed, not compiled. Adding one copies it into the
+   // search path and reloads, which compiles just that effect.
+   ImGui::Spacing();
+
+   if (ImGui::CollapsingHeader("Installed, not loaded")) {
+      draw_library(runtime, frame);
+   }
 }
 
 void open_folder(const fs::path &folder)
