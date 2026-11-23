@@ -1343,6 +1343,935 @@ Worth recording so the fixes above stay proportionate:
 
 ---
 
+## 05-addon-menu
+
+# Audit 05 — Add-on menu: effect list, library Load, preset save/export, settings
+
+Read-only audit of `windows/addon/*.cpp` and `*.h`. Nothing was edited or built.
+Every finding names the file and line it sits on.
+
+## Scope reviewed
+
+| File | Lines | Role |
+|---|---|---|
+| `MSMenu.cpp` | 3962 | the whole menu: preset row, effect list, library, settings, keybinds, prefs save |
+| `MSMenuModel.cpp/.h` | 812 / 378 | `EffectList`, `preset_files`, `import_target`, `preset_for_folder`, `plan_widget` |
+| `MSMenuPrefs.cpp/.h` | 363 / 105 | `Prefs`, parse/serialize/save, `fit_menu_window` |
+| `MSEffectFiles.cpp/.h` | 356 / 66 | search paths, duplicate scan, set-aside moves |
+| `MSMenuShell.cpp/.h` | 1085 / 155 | widgets, pane, path row, list row |
+| `MSAddonEntry.cpp` | 355 | event registration (`reshade_overlay`, `reshade_open_overlay`, init/shutdown) |
+| `MSReShadeWidgets.*`, `MSMenuTheme.*`, `MSImGui.h` | 480 / 150 | consulted where the menu calls them |
+
+Callers outside the folder consulted: `windows/controller/MSWindowsController.cpp:190-358`
+(the other writer of `loaded-effects.txt` and of the `Shaders\User` mirror).
+
+Method: full read of the effect-list, library, preset and prefs paths; targeted read of
+the settings page, keybind sync, window draw and init/shutdown. Nothing compiled, nothing
+run.
+
+---
+
+## Ranked findings
+
+| # | Sev | Area | One line |
+|---|---|---|---|
+| P1 | High | Save as | Saving over an existing name loads that file first, then writes it back: the edits are lost |
+| P2 | High | Reload | Preset switch, arrows, Reload, folder change and import all bypass `save_before_reload`; edits age < 1 s are discarded |
+| P3 | High | Export | `export_preset` creates a shell dialog with no COM init on the draw thread; the failure is swallowed |
+| P4 | High | Preset list | Every `.ini` is listed as a preset, including `ReShade.ini` and `PrismShade.ini` |
+| L1 | High | Library Load | Load writes to the search root, the controller re-links the same file into `Shaders\User`: a duplicate every restart |
+| L2 | High | Library Load | The `Community` copy branch copies to a parent that is never created; shallow paths fail outright |
+| I1 | High | ImGui state | One static `FrameData` cache shared by every `effect_runtime`: foreign handles reach `set_technique_state` |
+| C1 | High | Threading | The effect picker thread publishes a `std::vector` and two flags with no atomic and no barrier |
+| L3 | Med | Library Load | `overwrite_existing` silently replaces a working file in the live path |
+| L4 | Med | Import .fx | Copies into the one destination the Load path's own comment says ReShade ignores |
+| L5 | Med | Library Load | `pending_effect` never expires; a failed compile force-enables a later same-named effect |
+| P5 | Med | Preset load | Folder change and preset import skip `mirror_preset_effects`, so their techniques never resolve |
+| S1 | Med | Prefs | `save_prefs` truncates in place: a crash mid-write loses the whole settings file |
+| S2 | Med | Shutdown | `shutdown` flushes prefs but never a dirty preset |
+| S3 | Med | Prefs | `initialize` forces `simple_view` on every launch and does not persist the `pass_order_log` reset |
+| I2 | Med | Keybinds | `keys.synced` latches on the first runtime; if that is the setup preview, `game_window` never latches |
+| E1 | Med | Effect list | Removing a mixed selection says "effects that were off" |
+| E2 | Med | Effect list | `EffectList` keeps tag ids across a reload; the remove/restore set silently resets |
+| I3 | Med | Uniforms | Matrices larger than 4×4 are clamped to 4×4: wrong widget, wrong values written |
+| P6 | Low | Save as | No feedback when the write fails; the modal closes anyway |
+| P7 | Low | Export | The dialog runs on the render thread and blocks presentation |
+| P8 | Low | Save as | Empty preset path writes the new preset into the process working directory |
+| I4 | Low | ImGui | `preset_save_open` is written and never read |
+| I5 | Low | ImGui | Tooltips on disabled list rows never show (`AllowWhenDisabled` missing) |
+| L6 | Low | Library | Rescan walks two trees on the render thread every 5 s, up to 400 rows drawn |
+| L7 | Low | Library | An effect that compiles to zero techniques stays in the library forever |
+| H1 | Low | Module ref | `GetModuleHandleExW(FROM_ADDRESS)` is given string data, not a function address |
+| D1 | Low | Layout | Duplicate `SameLine()` in `draw_home`; window size is persisted from the drawn size, so it never re-defaults |
+
+---
+
+## P1 — Save-as over an existing name loses the current state (High)
+
+`MSMenu.cpp:946-974`
+
+```cpp
+965: const fs::path current = fs::u8path(current_preset_path(runtime));
+966: const fs::path folder = current.parent_path();
+967: const fs::path target = folder / fs::u8path(clean + ".ini");
+968:
+969: runtime->set_current_preset_path(target.u8string().c_str());
+970: runtime->save_current_preset();
+```
+
+`set_current_preset_path` loads the preset it names — the add-on relies on exactly that
+in two places: `preset_picker` (`:838-839`) sets the path and then asks for a reload to get
+a "full reload", and `add_library_effect` (`:4247-4254`) re-selects the *current* preset to
+force a rescan. So when `target` already exists:
+
+1. the path is set to an existing preset,
+2. ReShade loads it, replacing every uniform value in memory with that file's,
+3. `save_current_preset` writes those values straight back.
+
+The names are not checked for existence, and the only guard on the name is a filter for
+`\/:*?"<>|` (`:959-963`). "Save as" onto a name that already exists therefore discards the
+work the user was saving, with no dialog and no notice.
+
+Fix: refuse when `fs::exists(target)` and it is not the current file. A confirm dialog is
+the friendly version; a refusal notice is the correct minimum. If overwrite is wanted,
+copy the current preset into a temp file, set the path, and replace — never load the
+target before saving.
+
+Also at `:966`: with no preset loaded, `current` is empty, `parent_path()` is empty and
+`target` is a *relative* `"name.ini"` — the process working directory, i.e. the game's
+folder. Fall back to `state().addon_directory` and `create_directories` it.
+
+---
+
+## P2 — Every reload path skips the save it has a helper for (High)
+
+`save_before_reload` exists and is correct:
+
+```cpp
+// MSMenu.cpp:2112-2120
+if (menu.preset_dirty) {
+   runtime->save_current_preset();
+   menu.preset_dirty = false;
+}
+```
+
+It is called from exactly three places: `set_performance_mode` (`:2128`),
+`keep_one_copy` (`:2205`) and `put_duplicates_back` (`:2224`). The paths that re-read the
+preset file do not call it:
+
+| Path | Line | What it does |
+|---|---|---|
+| preset picker selection | `:836-841` | `set_current_preset_path` + reload |
+| `step_preset` (arrows) | `:938-941` | `mirror_preset_effects` + set path + reload |
+| Reload button (`MS_ICON_REFRESH`) | `:1639-1642` | `reload_effect_next_frame` |
+| "Reload effects" (Home) | `:2387` | `reload_effect_next_frame` |
+| folder change, preset-file branch | `:3165-3170` | `switch_to_preset` |
+| folder change, copy branch | `:3193-3202` | save, copy, set path |
+| preset import | `:1496-1497` | set path, clear dirty |
+
+`save_preset_when_settled` waits `kPresetSaveDelaySeconds = 1.0` and `IsAnyItemActive()`
+(`:561-571`). Any of the above pressed within a second of a slider or toggle — the common
+case when an effect looks wrong and the user switches preset — writes the *old* file over
+the in-memory values and the edit is gone with no trace.
+
+Fix: call `save_before_reload(runtime)` at the top of each row of that table. Five one-line
+inserts; no new state.
+
+---
+
+## P3 — Export cannot work on the draw thread (High)
+
+`MSMenu.cpp:978-1021`
+
+```cpp
+988:  IFileSaveDialog *dialog = nullptr;
+989:  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))
+990:      || dialog == nullptr) {
+991:     return false;
+992:  }
+```
+
+Both file pickers in this file initialise COM on their own thread before creating anything:
+`pick_preset_files:1034` and `pick_effect_files:1225` call
+`CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)` and
+`CoUninitialize` (`:1087-1089`, `:1279-1281`). `export_preset` does not, and it is called
+straight from the draw path (`preset_row:1632-1634`), which runs on ReShade's overlay
+thread. A thread with no COM apartment gets `CO_E_NOTINITIALIZED` from
+`CoCreateInstance`; a thread initialised MTA also fails, because `IFileSaveDialog` is STA.
+
+The return value is then thrown away by the caller:
+
+```cpp
+// MSMenu.cpp:1632-1634
+if (material_button(MS_ICON_FOLDER "##export_preset", ImVec2(button, button))) {
+   export_preset(runtime);
+}
+```
+
+So the button either works or does nothing, and the user cannot tell which.
+
+Fix: the smallest correct change is `HRESULT apartment = CoInitializeEx(...)` at the top
+of `export_preset`, `CoUninitialize()` only when `SUCCEEDED(apartment)`, and honour
+`RPC_E_CHANGED_MODE` by refusing with a notice instead of creating the dialog. The proper
+change reuses the existing `PresetImport` thread pattern with a save dialog, which also
+fixes P7.
+
+Return a `bool` the caller reports: on failure set a `Notice` ("Windows could not show the
+save dialog" / "The preset was not copied"), on success name the file.
+
+---
+
+## P4 — The preset list contains ReShade's own configuration (High)
+
+`MSMenuModel.cpp:317-346`
+
+```cpp
+323: bool is_preset = entry.is_regular_file(error) && entry.path().extension() == ".ini";
+```
+
+No content check. `looks_like_preset` already exists and is already used on import
+(`read_preset:459-477`), but `preset_files` never calls it. The shipped layout puts
+`ReShade.ini` and `PrismShadePreset.ini` in the same folder (`dist/.../bin/`,
+`client/`), and `PrismShade.ini` lands there too (`kPrefsFileName`, `:67`, written beside
+the add-on).
+
+Consequences:
+
+- the picker (`:826`, `:833-842`) lists `ReShade.ini` and `PrismShade.ini` as presets and
+  loads one on click — a preset with no `Techniques` line, so the chain empties;
+- the arrows (`step_preset:923-942`) step onto them, so "next preset" can clear the user's
+  effects;
+- `preset_for_folder` (`MSMenuModel.cpp:536-541`) does check content, so the two disagree
+  about what a preset is.
+
+Fix: in `preset_files`, skip a candidate whose size is 0 or above `kMaxPresetBytes`, and
+keep it only when `read_limited` + `looks_like_preset` pass. It is one `read_limited` call
+per `.ini` per folder listing, which is already the cost of `preset_for_folder`.
+
+---
+
+## L1 — Library Load manufactures a duplicate on every restart (High)
+
+`MSMenu.cpp:4197-4257` versus `MSWindowsController.cpp:353-354`
+
+```cpp
+// add-on, on Load:
+4203: const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders";
+...
+4218: fs::copy_file(entry.source, target / entry.source.filename(), ...);
+4241: append_loaded(relative);
+
+// controller, on every start:
+353: mirror_preset_effects(person, shaders / L"User", currentPreset);
+354: mirror_loaded_effects(person, shaders / L"User");
+```
+
+`append_loaded` writes the effect into `%LOCALAPPDATA%\PrismShade\loaded-effects.txt`, and
+`mirror_loaded_effects` reads that file at the next start and links the *same* effect into
+`<kit>\reshade-shaders\Shaders\User\...`. The Load path has already put a copy at
+`<kit>\reshade-shaders\Shaders\...`. Both are under the single search glob
+`.\reshade-shaders\Shaders\**` (`MSWindowsController.cpp:327`), so ReShade loads the file
+twice — which is precisely the condition `duplicate_effects` reports and "Keep one copy of
+each" tries to fix. Loading one library effect therefore guarantees a duplicate notice on
+the next launch.
+
+The add-on knows about the split: `add_library_effect:4200-4202` says copying into `User`
+"looked equivalent and was not — ReShade never picked those files up on reload". That is
+true mid-session, but the controller's mirror runs at start, where it does work. Two
+writers, two destinations, one name.
+
+Fix: one destination, decided once. Either `add_library_effect` copies into
+`Shaders\User` (matching the controller and `import_effects:1335`) and accepts the reload
+limitation, or `mirror_loaded_effects` skips a name that already exists at the kit root.
+Deleting the copy in the root is not safe; skipping the second link is.
+
+---
+
+## L2 — The `Community` branch copies to a directory that does not exist (High)
+
+`MSMenu.cpp:4203-4219`
+
+```cpp
+4205: fs::create_directories(target, error);            // only the root
+4207: const fs::path relative = entry.relative;
+4208: if (!relative.empty() && *relative.begin() == L"Community") {
+4209:    fs::path root;
+4210:    int parts = 0;
+4211:    for (const auto &part : relative) {
+4212:       root /= part;
+4213:       if (++parts == 4) break;
+4214:    }
+4215:    fs::copy(entry.root / root, target / root,
+4216:       fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+```
+
+`entry.relative` is relative to the library root (`refresh_library:4155`), so a two- or
+three-component Community path leaves `root` naming the *file*, not a pack folder. Then
+`target / root` has a parent under `target` that was never created — `create_directories`
+at `:4205` only makes `target`. `std::filesystem::copy` does not create intermediate
+parents above its destination. A four-component path leaves `root` a directory one level
+below `Community\Pack`; its parent chain is still missing.
+
+Result: the branch the comment says exists for packs either fails with an error that is
+reported as "Could not load ...: <system message>" or, when the parents happen to exist
+from an earlier run, recursively copies a whole pack tree on a single "Load" click.
+
+Fix: `fs::create_directories((target / root).parent_path(), error)` before the copy, and
+compute `root` as the pack directory explicitly (for `Community\Pack\...`, `root` is
+`Community\Pack` — two components), not "the first four components whatever they are".
+
+---
+
+## I1 — One static frame cache serves every runtime (High)
+
+`MSMenu.cpp:4549-4560`
+
+```cpp
+4553: static FrameData cached;
+4554: static ULONGLONG cachedAt = 0;
+4555: const ULONGLONG cachedNow = GetTickCount64();
+4556: if (cached.techniques.empty() || cachedNow - cachedAt >= 150) {
+4557:    cached = read_frame(runtime);
+4558:    cachedAt = cachedNow;
+4559: }
+4560: FrameData &frame = cached;
+```
+
+`FrameData` is a list of `effect_technique` handles, and handles belong to one
+`effect_runtime`. The menu is registered per runtime (`MSAddonEntry.cpp:375`), the grain
+textures are keyed by runtime (`MSMenu.cpp:52`, `4591-4623`), and ReShade creates one
+runtime per swap chain — the setup preview is a second one. With two runtimes both drawing
+the same window, the second can read the first's cached handles for up to 150 ms and pass
+them to `set_technique_state`, `reorder_techniques` and `reset_uniform_value`.
+
+That is not a stale display; it is a foreign handle crossing into a different runtime's
+technique table. The visible symptom would be a toggle that flips another window's effect
+or a crash inside ReShade.
+
+Fix: key the cache on `runtime` (`std::unordered_map<effect_runtime *, FrameData>`, the
+same shape as `grain_textures`), or drop the cache and read every frame. The comment's
+premise — "~1000 techniques, sixty times a second" — argues for the map.
+
+Related, same function: `cached.techniques.empty()` forces a full re-read every frame while
+there is nothing loaded, which is the cheap case and fine.
+
+---
+
+## C1 — The effect picker publishes a vector across threads unsynchronised (High)
+
+`MSMenu.cpp:1369-1382` writes, `:1424-1439` reads:
+
+```cpp
+// picker thread
+1375: menu.effect_import_result = picked.result;
+1376: menu.effect_import_files = std::move(picked.files);
+1377: menu.effect_import_running = false;
+1378: menu.effect_import_ready = true;
+
+// draw thread
+1428: if (!menu.effect_import_ready) return;
+1432: menu.effect_import_ready = false;
+1434: if (SUCCEEDED(menu.effect_import_result) && !menu.effect_import_files.empty())
+1435:    import_effects(runtime, menu.effect_import_files);
+```
+
+`effect_import_ready`, `effect_import_running` and `effect_import_result` are plain
+`bool`/`HRESULT`, and `effect_import_files` is a `std::vector` whose buffer pointer,
+size and capacity are written by one thread and read by the other. There is no atomic, no
+fence, no lock. This is a data race on a heap pointer: the draw thread can observe
+`ready == true` (or read the vector) before the vector's pointer is visible, and read a
+stale or torn value.
+
+The preset picker next door does it correctly and is worth copying verbatim:
+
+```cpp
+// MSMenu.cpp:190-196, 1104-1106, 1524
+std::atomic<bool> finished{false};
+picker.result = picked.result;      // then:
+picker.finished.store(true, std::memory_order_release);
+// drawing thread:
+picker.picking && picker.finished.load(std::memory_order_acquire);
+```
+
+Fix: give `effect_import_ready` a release store / acquire load (and make it
+`std::atomic<bool>`), read it before touching the vector, and either move the vector out
+under the same barrier or reuse the `PresetImport` struct for both pickers. The simplest
+correct change is to make `effect_import` its own `PresetImport`-shaped struct and delete
+the duplicate.
+
+---
+
+## L3 — Load overwrites a live file without asking (Med)
+
+`MSMenu.cpp:4218-4227`
+
+```cpp
+4218: fs::copy_file(entry.source, target / entry.source.filename(),
+4219:    fs::copy_options::overwrite_existing, error);
+```
+
+An effect of the same file name already in `reshade-shaders\Shaders` is replaced with the
+library copy. If that file was hand-edited, or is a different version the preset was tuned
+against, the user's version is gone with no notice. `import_effects` takes the opposite
+decision a few dozen lines earlier and documents why (`:1286-1288`,
+`:1318-1321`: a file already present is counted and left alone).
+
+Fix: match `import_effects`: `copy_options::none`, and on `file_exists` treat it as
+"already loaded" (or ask). Report the count in the notice the way `import_effects` does.
+
+---
+
+## L4 — Import .fx uses the destination the Load path rejects (Med)
+
+`MSMenu.cpp:1331-1340` versus `:4247-4254`
+
+```cpp
+// import_effects
+1335: const fs::path live = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
+1336: fs::create_directories(live, mirrorError);
+1338: fs::copy_file(source, live / source.filename(), ...);
+...
+1346: runtime->reload_effect_next_frame(nullptr);
+
+// add_library_effect, about the same folder
+4200-4202: // "Copying into a 'User' subfolder looked equivalent and was not -
+            // ReShade never picked those files up on reload."
+4247-4254:  // Re-selecting the preset is the full reload that does rescan.
+            const std::string current = current_preset_path(runtime);
+            if (!current.empty()) runtime->set_current_preset_path(current.c_str());
+            runtime->reload_effect_next_frame(nullptr);
+```
+
+Two paths with the same job, disagreeing on both the destination and the reload recipe.
+`import_effects` writes to `User` and only calls `reload_effect_next_frame`, which
+`add_library_effect`'s comment says is not enough for a file that appeared after start-up;
+`add_library_effect` writes to the root and re-selects the preset.
+
+Fix: one helper — `stage_effect_file(source, relative)` — used by both, with the
+re-select-then-reload recipe inside it, and one destination. Given the controller already
+mirrors into `User`, `User` is the destination that survives a restart; the comment at
+`:4200` then needs rewriting to say *why* the root was tried, not that `User` is dead.
+
+---
+
+## L5 — A failed compile arms the next same-named effect (Med)
+
+`MSMenu.cpp:4242-4244`, `:4259-4276`
+
+```cpp
+4242: menu.pending_effect = ascii_lower(entry.name);
+4243: menu.pending_technique = effect_technique(entry.source);
+...
+4263: for (const TechniqueView &technique : frame.techniques) {
+4264:    if (ascii_lower(technique.effect_name) != menu.pending_effect) continue;
+4265:    if (!menu.pending_technique.empty() && technique.name != menu.pending_technique) continue;
+4266:    if (!technique.enabled) { runtime->set_technique_state(technique.handle, true); ... }
+4270:    menu.pending_effect.clear();
+```
+
+`pending_effect` is cleared only on a match. A shader that fails to compile — the exact
+failure the "Load" button exists to surface — leaves it set forever. Any later effect with
+that file name (a different preset, a re-installed pack, a fixed build) is then switched on
+by the *first* frame it appears, without the user asking, and `mark_preset_dirty` writes it
+into the preset one second later.
+
+Fix: stamp `pending_effect` with the tick count it was set (`ULONGLONG`, like
+`library_scanned`), and clear it after ~10 s or on a reload that produced no matching
+technique. If `get_technique_count` can be compared before/after, clearing on "reload
+finished and the name is absent" is better still.
+
+---
+
+## P5 — Folder change and preset import never mirror effects (Med)
+
+`MSMenu.cpp:3141-3145`, `1496-1497`
+
+```cpp
+3141: void switch_to_preset(effect_runtime *runtime, const fs::path &preset)
+3142: {
+3143:    runtime->set_current_preset_path(preset.u8string().c_str());
+3144:    state().preset_dirty = false;
+3145: }
+```
+
+`preset_picker` (`:837`) and `step_preset` (`:938`) call `mirror_preset_effects(file)`
+first, for the reason written at `:847-849`: ReShade only compiles what it can see, so a
+preset whose effects are installed but not copied into the search path loads with
+techniques that never resolve. `switch_to_preset` — used by both branches of
+`change_presets_folder` (`:3166`, `:3202`) and by nothing else — skips it, as does
+`import_presets` before its `set_current_preset_path` at `:1496`.
+
+So importing a preset from a friend, or pointing the Presets box at a folder of presets,
+loads an empty chain where opening the same file from the picker would work.
+
+Fix: put `mirror_preset_effects` inside `switch_to_preset` and call it from
+`import_presets` before the path change. Then delete the two call sites at `:837` and
+`:938` so there is one place that knows the rule.
+
+---
+
+## S1 — Settings are truncated in place (Med)
+
+`MSMenuPrefs.cpp:406-417`
+
+```cpp
+406: bool save_prefs(const std::filesystem::path &path, const Prefs &prefs)
+407: {
+408:    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+409:
+410:    if (!file) return false;
+411:
+412:    file << serialize_prefs(prefs);
+413:
+414:    return static_cast<bool>(file);
+415: }
+```
+
+`trunc` empties the file before a single byte is written. A crash, a power loss, a full
+disk or an antivirus scan inside the write leaves `PrismShade.ini` empty or half-written,
+and `parse_prefs` then returns defaults: accent, tone, scale, opacity, window geometry,
+shortcuts, corner, frame limit — all of it, silently. `save_prefs_if_changed`
+(`MSMenu.cpp:4578-4587`) calls this repeatedly during normal use, so the window is entered
+often, not just at shutdown.
+
+Fix: write `PrismShade.ini.tmp` in the same folder, `FlushFileBuffers`, close, then
+`ReplaceFileW` (or `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`) onto the real name. Fifteen
+lines, no new state. `load_prefs` needs no change.
+
+Second, smaller gap in the same file: `save_prefs` does not create the parent directory.
+`initialize` sets `prefs_file = addon_directory / kPrefsFileName` (`:4631`) and the add-on
+directory exists by construction, so this is theoretical — but the same function is the
+one to fix once, not once per caller.
+
+---
+
+## S2 — Shutdown saves preferences but not the preset (Med)
+
+`MSMenu.cpp:4654-4683`
+
+```cpp
+4654: void shutdown()
+4655: {
+...
+4661:    if (!same_prefs(menu.prefs, menu.written_prefs)) {
+4662:       save_prefs(menu.prefs_file, menu.prefs);
+4663:    }
+```
+
+`menu.preset_dirty` is never consulted. `save_preset_when_settled` (`:4749`) runs at the
+end of the overlay draw with a one-second delay, so the last edit before the game is
+closed, or before the overlay is hidden if ReShade stops firing `reshade_overlay`, is
+dropped. The preset file keeps the old value and the change is unrecoverable.
+
+Fix: in `shutdown`, before the prefs block:
+
+```cpp
+if (menu.preset_dirty) { /* runtime is not reachable here */ }
+```
+
+`shutdown` has no `effect_runtime`, so the honest fix is above it: flush in `close_view`
+(`:2641-2652`) and in `on_open_overlay(open == false)` (`:4792`), where the runtime is in
+hand. Both are one `save_before_reload(runtime)` call, and together they cover the hide
+path and the quit path (ReShade closes the overlay before unloading add-ons).
+
+---
+
+## S3 — Two preferences are rewritten on every launch (Med)
+
+`MSMenu.cpp:4625-4652`
+
+```cpp
+4632: load_prefs(menu.prefs_file, menu.prefs);
+4633: // "The pass-order page switch is gone; make sure a flag left by an older build
+4634: //  cannot keep the stub writing files."
+4635: menu.prefs.pass_order_log = false;
+4636: sync_pass_order_flag(menu.prefs);
+4637: // "Every launch starts with PrismShade; the legacy editor remains an explicit action."
+4638: menu.prefs.simple_view = true;
+4639: menu.written_prefs = menu.prefs;
+4640: sync_pass_order_flag(menu.prefs);          // second call, identical
+...
+4646: bool previous_default = pink_default || soft_blue_default;
+4648: if (previous_default) { ...copy new accent... }
+```
+
+Three separate problems in twenty lines:
+
+1. `pass_order_log` is forced false in memory but `written_prefs` is captured *after*
+   the assignment, so `save_prefs_if_changed` never sees a difference and the stale
+   `PassOrderLog=1` stays in the file for the life of the install, re-read and re-cleared
+   every launch. The flag itself is removed from `%TEMP%` (`sync_pass_order_flag`), so
+   the effect is invisible; the file is just wrong.
+2. `simple_view` is forced true *and* captured in `written_prefs`, so the preference can
+   never be persisted as false. `on_open_overlay:4779` and `toggle_window:2700` still
+   branch on it, and `draw_switch_tab:4761` ("Open the simple view") sets it — to a value
+   the next launch discards. Either persist it or delete the setting and the branch.
+3. The accent migration runs *after* `written_prefs = prefs` (`:4639` vs `:4648`), so a
+   migrated accent is dirty on the first frame and gets written — which happens to work,
+   but by accident. Move the migration above the `written_prefs` assignment and the
+   ordering is explicit.
+
+Also `sync_pass_order_flag` is called twice with the same argument (`:4636`, `:4641`) —
+harmless, and evidence the block was edited in a hurry.
+
+Fix: compute the final `Prefs` first (migration, forced values), then
+`sync_pass_order_flag(menu.prefs)`, then `menu.written_prefs = menu.prefs` — unless a
+forced value actually differs from what was loaded, in which case leave it dirty so it is
+written once. One `bool changed_on_load`.
+
+---
+
+## I2 — Keybind latch is global, so a preview runtime can eat it (Med)
+
+`MSMenu.cpp:2523-2541`
+
+```cpp
+2534: if (!keys.synced) {
+2535:    keys.synced = true;
+2536:    HWND window = static_cast<HWND>(runtime->get_hwnd());
+2537:
+2538:    if (is_game_overlay(window)) {
+2539:       keys.game_window = window;
+2540:       keys.input_message = RegisterWindowMessageW(...);
+2541:    }
+```
+
+`sync_keybinds` is called from `draw_overlay` for whichever runtime draws first.
+`is_game_overlay` refuses the setup preview's ordinary window (`:2478-2486`), which is the
+point — but `keys.synced` is then latched anyway, and every later sync returns early on the
+`sync_countdown` path without ever retrying `game_window`. With the preview open first, or
+with two runtimes in any order that puts the preview first, the in-game path never gets:
+`update_input_chord` returns at `:2583`, the launcher never posts, and the overlay key over
+the game does nothing for that session.
+
+`keys` is also shared between runtimes: `loaded`/`wanted` are read from one runtime's config
+and used to answer `on_open_overlay` for all of them.
+
+Fix: keep the first-run config read, but latch `game_window` independently:
+`if (keys.game_window == nullptr && is_game_overlay(window)) { ... }` on every sync
+(the check is two `GetClassNameW`/`GetWindowLongPtrW` calls every 60 frames). For the
+multi-runtime case, move `Keybinds` into the per-runtime map alongside the grain texture.
+
+---
+
+## E1 — Removal notice lies about a mixed selection (Med)
+
+`MSMenu.cpp:1722-1725`
+
+```cpp
+1722: bool single = techniques.size() == 1;
+1723: std::string text = single ? "Removed " + techniques.front()->label + "."
+1724:                           : "Removed " + std::to_string(techniques.size()) + " effects that were off.";
+```
+
+The multi-selection path is reached two ways: "Remove effects that are off (N)"
+(`:1852-1862`, all off — the text is right) and any multi-select removal the row menu
+grows later. It has no select-many UI today, so the wrong text is not reachable *yet* —
+but `remove_effects` is the public-shaped helper and already takes a mixed vector.
+
+Fix: build the text from the data: `n on, m off` when both are present, "N effects" when
+one kind. Three lines, and the sentence stays true when multi-select lands.
+
+---
+
+## E2 — Effect-list state resets on a rename and survives a reload (Med)
+
+`MSMenuModel.cpp:13-41`
+
+```cpp
+16: if (preset != preset_) {
+17:    preset_ = preset;
+18:    used_.clear();
+19: }
+```
+
+The list's identity is the preset *path string*. Two consequences:
+
+- `save_preset_as` changes the path (`MSMenu.cpp:969`), so every `remove()`-ed effect is
+  forgotten the moment the preset gets a new name, even though the technique states are
+  unchanged. The comment on the class says removal lasts "until another preset loads"
+  (`MSMenuModel.h:29-31`) — a rename is not another preset.
+- A reload keeps `used_` full of old `effect_technique` handles. `shown_` filters by what
+  is present, so the display self-heals, but `used_` grows with dead ids for the life of
+  the session (one entry per reload per enabled technique).
+
+Fix: key `used_` on names rather than handles, or clear it on a reload the add-on knows
+about (`menu.list = EffectList{}` next to `duplicate_scan.stale = true` at `:1640`). The
+name-keyed form fixes both bullets; handles are already re-resolved by name in
+`undo_removal:1737`.
+
+---
+
+## I3 — Large matrices are silently truncated (Med)
+
+`MSMenuModel.cpp:277-278`, `MSMenu.cpp:628-637`, `666-676`
+
+```cpp
+277: plan.rows = static_cast<int>(std::max(1u, std::min(rows, 4u)));
+278: plan.columns = static_cast<int>(std::max(1u, std::min(columns, 4u)));
+```
+
+`kMaxComponents` is 16 (`MSMenu.cpp:66`) and `read_value`/`write_value` clamp to it
+(`:505`, `:533`), so nothing goes out of bounds in this file. But the widget is built from
+the *clamped* 4×4 and writes back only those 16 floats:
+
+- a `float4x4` is exact, so the common case is right;
+- an 8×4 or 8×8 uniform (some lighting and LUT effects use them) draws a 4×4 grid labelled
+  as the whole uniform, edits rows 0-3, and `write_value` sends 16 of the 32/64 components.
+  The remaining components keep whatever was in `UniformValue`, which is zero — so dragging
+  one cell zeroes the rest of the matrix in the effect.
+
+Fix: if `rows * columns > kMaxComponents`, draw a disabled line naming the size ("16 floats;
+edit this effect in ReShade's editor") instead of a partial grid. Reading and writing a
+partial uniform is worse than refusing to.
+
+Related, same clamp: `draw_float_widget`'s `slider`/`drag` pass `plan.rows` as the component
+count (`:650-657`), so a 4×4 matrix annotated `ui_type = slider` edits its first row only
+and writes four floats back. Same fix: refuse the multi-row case for scalar widgets.
+
+---
+
+## P6 — Failed writes are invisible (Low)
+
+`MSMenu.cpp:1653-1658`
+
+```cpp
+1653: if (entered || ImGui::Button("Save")) {
+1654:    if (save_preset_as(runtime, menu.preset_save_name)) {
+1655:       menu.preset_save_open = false;
+1656:       ImGui::CloseCurrentPopup();
+1657:    }
+1658: }
+```
+
+`save_preset_as` returns false only for an empty name (`:955-957`). Everything after that
+is unconditional: the path is set, the save is called, `true` is returned. `save_current_preset`
+returns `void`, so a full disk, a read-only folder or an ACL refusal closes the modal and
+says nothing. The user believes the preset exists.
+
+Fix: after `save_current_preset`, check `fs::is_regular_file(target, error)` (and a size
+above zero) and return false with a `Notice` naming the folder when it is not there. With
+P1's existence check in place this is the only remaining failure the user can hit.
+
+---
+
+## P7 — Export blocks the overlay (Low)
+
+`MSMenu.cpp:1005`
+
+```cpp
+1005: if (SUCCEEDED(dialog->Show(static_cast<HWND>(runtime->get_hwnd())))) {
+```
+
+`Show` is modal and runs on the thread that presents the overlay. For as long as the save
+dialog is open, the overlay does not present — the same problem the preset and effect
+pickers were moved to their own threads to avoid (`:1028-1030`, `:1094-1096`,
+`:1384-1385`). The overlay is topmost over the game, so the dialog appears over a frozen
+game view.
+
+Fix: reuse `PresetImport` with a `save` flag and an `IFileSaveDialog` in the thread body.
+The COM fix from P3 falls out of it.
+
+---
+
+## P8 — Empty preset path writes to the working directory (Low)
+
+Covered with P1; recorded here because it is a separate reachable state. With no preset
+loaded, `current` is empty and `folder` is empty (`:966-967`), so the new preset lands in
+the game's working directory, where neither the picker nor the controller will ever find
+it, and `set_current_preset_path` points ReShade at a relative path for the rest of the
+session.
+
+---
+
+## I4 — `preset_save_open` is dead (Low)
+
+`MSMenu.cpp:309`, `1623`, `1655`, `1663`
+
+Set true on the button, set false on Save and Cancel, never read. The modal is opened and
+closed by ImGui (`OpenPopup`/`CloseCurrentPopup`), so Escape leaves the flag true with no
+consequence — today. It is a trap for the next person who adds `if (preset_save_open)` and
+gets a modal that never reopens after an Escape.
+
+Fix: delete the field and the three assignments.
+
+---
+
+## I5 — Tooltips on disabled rows cannot show (Low)
+
+`MSMenu.cpp:595-597`, `:628`
+
+```cpp
+584: ImGui::BeginDisabled(!fully_visible);
+...
+595: bool toggle_hovered = ImGui::IsItemHovered();
+596: float shown = toggle_progress(*enabled);
+597: ImGui::SetItemTooltip(*enabled ? "Turn off" : "Turn on");
+```
+
+Inside `BeginDisabled`, `IsItemHovered()` is false and `SetItemTooltip` inherits the item's
+disabled state. For the half-visible row at the clip boundary the tooltip is the one thing
+that would explain the dimming, and it is the one thing that never draws.
+
+Fix: `ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)` at `:595` and `:628`, and
+gate `SetItemTooltip` on that. The pattern already exists in this file (`:719-720`,
+`:1574`).
+
+---
+
+## L6 — Library rescan on the render thread (Low)
+
+`MSMenu.cpp:2340-2344`, `4150-4177`
+
+```cpp
+2341: if (menu.library_scanned == 0 || now - menu.library_scanned > 5000) {
+2342:    refresh_library(frame.techniques);
+```
+
+Two recursive walks (`user-effects\Shaders` and `<kit>\reshade-shaders\Shaders`) plus a
+flat walk of `user-effects`, each `is_regular_file` a syscall, inside the draw call. On a
+full Community install that is thousands of stats every five seconds, on the same thread
+that presents the overlay, with no budget and no cancellation. `library_rows` then draws up
+to 400 rows (`:2359`) with a `std::string` per row.
+
+Fix: keep the 5-second cadence but cache the walk's result keyed on the two directory
+`last_write_time`s, so the common case is two stats instead of thousands. A background
+thread is the larger change and is not needed at this size.
+
+---
+
+## L7 — An effect that compiles to nothing stays in the library (Low)
+
+`MSMenu.cpp:4136-4147`
+
+```cpp
+4136: std::set<std::string> loaded;
+4137: for (const TechniqueView &technique : techniques) {
+4138:    loaded.insert(ascii_lower(technique.effect_name));
+```
+
+An effect file whose technique list is empty — a helper `.fx` that only defines functions,
+or a file that failed to compile — never contributes an `effect_name`, so it is never
+"loaded" and the library lists it forever. Each "Load" click recopies it and reloads the
+whole chain.
+
+Fix: also insert the names of files that were *copied* into the live path (the
+`loaded-effects.txt` lines, already maintained), or scan the live search path for file
+names rather than going through techniques. The file-name set is what the library is
+missing from.
+
+---
+
+## H1 — Module reference taken from string data (Low)
+
+`MSMenu.cpp:1176`, `:3031`
+
+```cpp
+1176: bool referenced = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, kImportTitle, &module) != FALSE;
+```
+
+with
+
+```cpp
+99: constexpr wchar_t kImportTitle[] = L"Import custom presets";
+```
+
+`lpModuleName` under `FROM_ADDRESS` is documented as an address *inside* the module, and
+every other call in this file passes a function address:
+
+```cpp
+// MSMenu.cpp:1395-1396
+GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+   reinterpret_cast<LPCWSTR>(&effect_picker_thread), &module);
+```
+
+Passing array data happens to work because the literal lives in the add-on's `.rdata` —
+until a compiler folds the literal somewhere else, or someone edits the constant to a
+pointer. Then `GetModuleHandleExW` fails, `start_preset_import` reports "Windows could not
+open the file picker" and the import button is dead.
+
+Fix: `reinterpret_cast<LPCWSTR>(&preset_picker_thread)` at `:1176` and
+`reinterpret_cast<LPCWSTR>(&addon_module)`-equivalent at `:3031` — the address of a
+function that certainly lives in the module being asked about.
+
+---
+
+## D1 — Small layout/persistence edges (Low)
+
+- `MSMenu.cpp:2389-2390`: `ImGui::SameLine()` twice with no item between, so the following
+  button starts one extra `ItemInnerSpacing` to the right of where the row intends. Delete
+  one.
+- `MSMenu.cpp:4527-4533`: the drawn window size is written back into `prefs.width/height`
+  every frame, so `Prefs::width == 0` ("default for the screen", `MSMenuPrefs.h:59-62`) is
+  only ever honoured for one frame. On a monitor change the old size is carried over and
+  `fit_menu_window` clamps it, which permanently shrinks the stored size. Only write the
+  size back when the user resized (compare against the value handed to
+  `SetNextWindowSize`), and let `0` keep meaning "choose for this screen".
+- `MSMenu.cpp:1625`: the default Save-as name is `"<stem> copy"`, and after a Save-as the
+  stem is already `"x copy"` — a second Save-as proposes `"x copy copy"`. Use the stem as
+  typed with `(2)` numbering, the way `import_target` already does it
+  (`MSMenuModel.cpp:489-491`).
+
+---
+
+## What is right
+
+Worth recording so the fixes stay proportionate:
+
+- `EffectList` is small and honest about its one piece of state (`MSMenuModel.cpp:13-56`);
+  `remove`/`restore` are O(n) on a list that is at most a few hundred entries, and the
+  ordering functions (`move_in_order`, `listed_neighbor`, `all_effects_order`) are pure and
+  testable.
+- `preset_files` sorts without regard to case (`MSMenuModel.cpp:330-343`), matching the
+  macOS overlay's ordering rule.
+- `import_target` (`:479-511`) is the right shape: name collision resolved by suffix,
+  identical content recognised and not copied twice, a 99-copy ceiling. `import_presets`
+  uses it and reports every refusal with the file name.
+- `read_preset`/`looks_like_preset` (`:407-477`) validate content, cap the size at 4 MB,
+  strip a BOM and read `Techniques`/`TechniqueSorting` in the global section only. This is
+  the function P4 should be calling.
+- `read_reshade_string` (`MSMenuModel.h:230-259`) gets the two-call contract right,
+  including the "only re-ask when the copy filled the buffer" rule.
+- The preset picker's threading model (`PresetImport`: atomic `finished` with
+  release/acquire, module refcount held by the thread, `FreeLibraryAndExitThread`) is
+  correct and is the model C1 should copy.
+- `save_preset_when_settled` and `save_prefs_if_changed` both wait for
+  `!IsAnyItemActive() && !IsMouseDown()`, so a drag does not rewrite a file per frame.
+- `fit_menu_window` (`MSMenuPrefs.cpp:230-239`) clamps position and size against the
+  display in one place, and `draw_simple_window` uses it for both the initial placement and
+  the drag.
+- `parse_prefs` clamps every numeric field and ignores unknown keys
+  (`MSMenuPrefs.cpp:102-190`), so a hand-edited or older `PrismShade.ini` cannot produce an
+  unusable window.
+- `find_effect_files`/`duplicate_effects` (`MSEffectFiles.*`) bound their walks, dedupe
+  overlapping search folders, and record every set-aside move so `put_back` can undo it.
+- The keybind sync (`MSMenu.cpp:2523-2573`) has the right three-way model — in step,
+  rewrite, adopt — and explains in one comment why ReShade's own save puts the loaded
+  chord back.
+
+---
+
+## Not verified
+
+- Nothing was compiled; there is no build check behind any line number here.
+- No live ReShade session was driven, so the claims that depend on host behaviour are read
+  from this code and its comments, not observed:
+  - that `set_current_preset_path` loads the file it names (P1). The evidence is the
+    add-on's own reliance on it at `:838-839` and `:4247-4254`; a live check is one
+    Save-as onto an existing name.
+  - that `reshade_overlay` stops firing while the overlay is closed (S2). The shutdown
+    half of that finding does not depend on it.
+  - that the overlay thread has no COM apartment (P3). Read from the absence of any
+    `CoInitializeEx` outside the two picker threads; a host that initialises STA for
+    add-on callbacks would make export work and the finding moot.
+- `MSReShadeWidgets.cpp` and `MSMenuTheme.cpp` were consulted only where the menu calls
+  them; their internals are not audited here.
+- The DLSS page, performance page and launcher window were read only where they touch the
+  effect list and preferences.
+
+
+---
+
 ## 08-logs
 
 # Audit 08 — Log encryption, sealing, viewer and plaintext surface
@@ -3458,6 +4387,386 @@ those two and the feature is honest; the remaining findings are ordinary hardeni
 
 ---
 
+## 19-security
+
+# 19 — Security audit: trust boundaries, injection privileges, path handling, ACLs, memory safety
+
+**Date:** 2026-11-23
+**Scope:** C:\Users\Kai\Windows-prism-shade at `6bcf557` (190 dirty working-tree entries)
+**Mode:** read-only static review. No code changed, nothing compiled or executed.
+**Focus requested:** client data, kit files, logs, payload; injection privileges; path handling; ACLs; memory safety in new code (VM `Load8`, packer consumers); DoS via malformed files.
+
+**Limits of this audit.** Static reading only. Claims marked *verify* need a run on a machine before they are treated as facts. The manual mapper's evasion properties against Hyperion were not re-tested; only its parsing and memory safety were reviewed. `windows/addon/MSEffectFiles.cpp` and the ReShade shader pipeline were read only at the call sites named below, not line by line.
+
+---
+
+## Summary
+
+| # | Severity | Finding | Where |
+|---|----------|---------|-------|
+| 1 | Critical | VM step budget is far too small: `fingerprint()` cannot hash 256 bytes, so the spoofed build's own integrity gate fails and it exits at startup | `windows/hardening/MSVirtualMachine.cpp:112`, `windows/hardening/MSSpoof.cpp:128,503` |
+| 2 | Critical | Self-signed code-signing key committed to the repo, with a known password, and a script that installs it into `LocalMachine\Root` + `TrustedPublisher` | `build-signing.pfx`, `sign-fresh.ps1` |
+| 3 | Critical | Kernel driver source does not compile: nested function definition plus a duplicate `psd_dispatch_ioctl`. Any `.sys` in the tree cannot be reproduced from source | `windows/driver/psdrv.c:110-123` |
+| 4 | High | The launcher elevates first and then executes/consumes user-writable state (kit dir, `Settings.json`, `journal.json`, kit `ReShade.ini`, payload marker). Medium-integrity → high-integrity escalation path | `elevation.rs`, `control.rs`, `payload.rs`, `dlss5.rs`, `shaders.rs`, `roblox.rs` |
+| 5 | High | Manual-map image build trusts `SizeOfHeaders` against a `SizeOfImage`-sized buffer: heap overflow on a crafted PE | `windows/loaders/MSManualMap.cpp:3173-3189` |
+| 6 | High | Import resolution walks the import directory and thunk arrays with no upper bound: OOB read and OOB IAT write on a crafted PE | `windows/loaders/MSManualMap.cpp:552-588` |
+| 7 | Medium | `dlss5::remove()` deletes/copies arbitrary absolute paths named by `%LOCALAPPDATA%\PrismShade\dlss5\journal.json`, in an elevated process | `launcher/src-tauri/src/dlss5.rs:591-605, 681-701` |
+| 8 | Medium | Shader install can write the preset to any absolute `PresetPath=` found in a user-writable kit `ReShade.ini` | `launcher/src-tauri/src/shaders.rs:193-209, 259-283` |
+| 9 | Medium | Malformed `depth.bin` header sizes drive unchecked allocations in the renderer (crash/DoS) | `windows/render/MSRendererMain.cpp:420-426`, `MSDepthCodec.cpp:228,235` |
+| 10 | Medium | Payload zip extraction has no uncompressed-size or entry-count cap (disk-fill / zip bomb), and the in-place kit marker is trusted from a user-writable folder | `launcher/src-tauri/src/payload.rs:193-217, 430-461` |
+| 11 | Medium | Neural runtime is fetched from a third-party GitHub release and verified only against that release's own digest — no pinned hash | `launcher/src-tauri/src/dlss5.rs:296-327` |
+| 12 | Low | `%TEMP%\prismshade-bridge-<pid>.txt` is trusted as a pointer/size into the client | `windows/overlay/MSOverlayFeed.cpp:285-307` |
+| 13 | Low | Elevated relaunch re-quotes its own arguments without escaping embedded quotes | `launcher/src-tauri/src/elevation.rs:20-27` |
+| 14 | Low | Injector `launchsection` concatenates extra arguments into an unquoted command line | `windows/loaders/MSWindowsInjector.cpp:741-751` |
+| 15 | Low | Log seal is AES-CBC with no MAC: tamperable without detection | `windows/platform/MSLogCrypto.cpp:136-194` |
+| 16 | Low | VM fault state is a process-global, non-atomic `Fault` | `windows/hardening/MSVirtualMachine.cpp:45-49` |
+| 17 | Verify | Release build must carry `--features custom-protocol`, or the window loads `http://localhost:1422` and that page gets IPC | `launcher/src-tauri/Cargo.toml:16-17`, `tauri.conf.json:9` |
+
+Positives worth keeping in the record: the control pipe's DACL and peer checks are correct (finding P1 below); zip entry names are validated in both `shaders.rs` and `payload.rs`; `roblox::allowed()` canonicalises and shape-checks before spawning; the VM's `Load8` window check is sound (P2); recordings and collection archives are bounded.
+
+---
+
+## 1. Critical — the VM's step budget makes the spoofed build refuse itself at startup
+
+`MSVirtualMachine.cpp:112`:
+
+```cpp
+const std::uint64_t budget = static_cast<std::uint64_t>(count) * 64 + 64;
+```
+
+The fingerprint program (`MSVirtualMachine.cpp:63-96`) is 16 instructions, so the budget is `16*64+64 = 1088` executed instructions. One loop iteration costs 10 instructions (`Compare`, `JumpIfZero`, `Move`, `Add`, `Load8`, `Xor`, `Multiply`, `MoveImmediate`, `Add`, `Jump`). The loop runs `size` times, so the ceiling is about **108 bytes**, after which `run()` exits the loop and faults with reason 7.
+
+`MSSpoof.cpp:117-141` hashes the first **256 bytes** of the first executable section:
+
+```cpp
+const std::size_t size = section->Misc.VirtualSize < 256 ? section->Misc.VirtualSize : 256;
+...
+if (!vm::fingerprint(code, size, computed)) return false;
+```
+
+256 bytes needs 2562 steps. It always fails. `apply()` treats that as tampering (`MSSpoof.cpp:503`) and calls `refuse()`, which terminates `PrismShade.exe` and `injector.exe` (`MSSpoof.cpp:407-421`). The unit test at `windows/tests/MSVirtualMachineTests.cpp:108` only hashes 9 bytes, which is why this never showed up.
+
+**Impact:** every `--features spoof` build exits at startup on every machine. It is also an availability weapon: the same path fires if the checked section ever grows or if `fingerprint` is reused on anything larger than ~108 bytes.
+
+**Fix sketch:** budget must scale with the program's *work*, not its length — e.g. pass the loop bound in (or compute `budget = count * 64 + size * 16`) and cap only runaway branches by tracking backward edges, not total steps. Add a test that fingerprints 4 KiB against the C loop.
+
+---
+
+## 2. Critical — signing key and a machine-wide trust anchor in the working tree
+
+- `build-signing.pfx` is **tracked by git** (2645 bytes), and `sign-fresh.ps1:11` exports it with the literal password `prismshade`.
+- `sign-fresh.ps1:6-8` adds the certificate to `LocalMachine\Root` and `LocalMachine\TrustedPublisher`.
+
+Anyone with a copy of this repository can sign a binary that verifies as "PrismShade Builder" on any machine where that script was ever run, and can add their own root CA if they can re-run it elevated. The self-signed root also means every Authenticode check on the build is effectively decorative.
+
+**Impact:** supply-chain impersonation of PrismShade builds; permanent trust-store poisoning on the dev machine. The key's presence in the repo contradicts the stated packaging rule that refuses `.key`/`.pem`/`.pfx` in a kit (`tools/build-spoofed.ps1:317`) — the rule protects the kit, not the repository.
+
+**Fix sketch:** revoke/delete the cert from both stores, delete the PFX from the index and history, rotate, and keep signing material outside the tree. Sign releases with a hardware- or service-held key, not a self-signed root.
+
+---
+
+## 3. Critical — the kernel driver source is not compilable
+
+`windows/driver/psdrv.c:110-123` opens `psd_dispatch_ioctl`, defines an entire second function body inside it, then defines `psd_dispatch_ioctl` again at file scope:
+
+```c
+static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
+{
+static BOOLEAN psd_caller_is_elevated(void)
+{ ... }
+static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
+{
+```
+
+`tools/driver/build-driver.ps1:89` builds this file with MSVC `/TC`, which rejects both the nested function definition and the duplicate definition. Two consequences:
+
+1. Any `psdrv.sys` in the tree was built from different source and cannot be audited or reproduced. Given what the driver does, that is a trust problem in itself.
+2. Whatever "elevated caller only" gate was reviewed is not necessarily the gate in the shipped binary.
+
+**Impact:** unverifiable ring-0 component; the documented access control cannot be confirmed against the artifact.
+
+**Fix sketch:** split the gate into a real function above the dispatcher, rebuild, and record the resulting `.sys` hash per release. Treat "driver does not build from HEAD" as a release blocker.
+
+---
+
+## 4. High — the elevated launcher consumes user-writable state
+
+`ensure_elevated()` (`lib.rs:30`) relaunches with `runas` before Tauri starts, and every child inherits that token. After elevation the launcher treats the following as trusted:
+
+| Input | Location | Effect |
+|---|---|---|
+| `kit_dir` (`Settings.json`) | `%APPDATA%\...\Settings.json` — user-writable | `control::start_watcher` / `open_overlay` spawn `<kit>\PrismShadeRuntime.exe` or `<kit>\overlay.exe` **elevated**, with no signature or hash check (`control.rs:13-38, 40-68`) |
+| `%LOCALAPPDATA%\PrismShade\kit` marker + `injector.exe` | user-writable | `payload::kit()` trusts the `.payload` stamp and reuses a planted kit (`payload.rs:193-217`) |
+| `journal.json` | `%LOCALAPPDATA%\PrismShade\dlss5` | arbitrary absolute-path delete/copy on `dlss5_remove` (finding 7) |
+| kit `ReShade.ini` `PresetPath=` | kit folder | arbitrary absolute-path preset write (finding 8) |
+| `roblox_target` | `Settings.json` | `roblox::allowed()` accepts any `*strap*.exe` whose ancestor folder is named e.g. `Fishstrap`, anywhere under `%LOCALAPPDATA%` (`roblox.rs:157-162`) — then spawns it **elevated** |
+
+A medium-integrity process running as the same user can therefore write `%LOCALAPPDATA%\Foo\Fishstrap\evilstrap.exe`, set `robloxTarget` in `Settings.json`, and wait for Start or auto-boot. The launcher validates the *shape* of the path, not the binary. The same class of attack works through `kit_dir`: point it at a folder containing `injector.exe` and the elevated launcher starts it.
+
+**Impact:** medium → high integrity code execution; the UAC prompt only has to be accepted once per launch, and the payload is then launched by a signed-looking, already-elevated parent. Note the launcher also *re-elevates on every start*, so this is not a one-shot.
+
+**Fix sketch:** the elevated process must not execute unsigned binaries from user-writable paths. Either run the kit unelevated and elevate only the specific operations (the injector), or verify a signature/hash against a manifest before spawning, and drop `roblox::allowed`'s ancestor-name heuristic for an exact expected parent (`<LocalAppData>\<Bootstrapper>\`).
+
+---
+
+## 5. High — heap overflow building the manual-map image
+
+`MSManualMap.cpp:3173-3189`:
+
+```cpp
+std::vector<std::uint8_t> virt(imageSize, 0);
+{
+   const DWORD headerBytes = (headerSize < image.size()) ? headerSize
+      : static_cast<DWORD>(image.size());
+   std::memcpy(virt.data(), image.data(), headerBytes);
+```
+
+`imageSize` is `SizeOfImage`, validated only as non-zero and ≤ 256 MiB. `headerSize` is `SizeOfHeaders`, validated against the *file* size, not against `SizeOfImage`. A PE with `SizeOfHeaders > SizeOfImage` (and a file large enough) writes past the end of `virt` before any section is copied. Everything after that (`IMAGE_FIRST_SECTION(virt.data() + e_lfanew)`, section copies, relocations, imports) then operates on a corrupted heap.
+
+The payload is read from disk and unsealed (`map_internal` → `read_file` 64 MiB cap, `unseal_payload`), so the trigger is a crafted/sealed payload file, not only a malformed kit DLL. The same buffer is the input to findings 6.
+
+**Impact:** heap corruption in the injector process — crash at best, controlled write at worst. Cheap to fix, so it should not wait for a threat model.
+
+**Fix sketch:** reject `SizeOfHeaders > SizeOfImage`, reject `SizeOfHeaders < sizeof(IMAGE_NT_HEADERS64) + e_lfanew`, and clamp `headerBytes` to `min(headerSize, imageSize, image.size())` before the copy. Clamp each section's `VirtualSize + VirtualAddress` against `imageSize` before `rva_ptr` (currently done for the write loop but not for `apply_relocs`' block walk, which relies on `dir.Size`).
+
+---
+
+## 6. High — unbounded import-directory walk and IAT writes
+
+`MSManualMap.cpp:552-588` has no end pointer at all:
+
+```cpp
+auto *desc = rva_ptr<IMAGE_IMPORT_DESCRIPTOR>(image, impDir.VirtualAddress);
+for (; desc->Name != 0; ++desc) {
+   ...
+   auto *origThunk = rva_ptr<IMAGE_THUNK_DATA64>(image, ...);
+   auto *iatThunk  = rva_ptr<IMAGE_THUNK_DATA64>(image, desc->FirstThunk);
+   for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
+      ...
+      iatThunk->u1.Function = reinterpret_cast<ULONGLONG>(fn);   // OOB write
+```
+
+`impDir.Size` is read but never used, and neither `Name`, `OriginalFirstThunk` nor `FirstThunk` is checked against `imageSize`. A crafted import descriptor whose thunk array never reaches a zero runs off the buffer, calling `GetProcAddress` on arbitrary out-of-bounds "names" and writing 8 bytes per iteration into memory past the image. Contrast `apply_relocs` (`:591-626`), `find_export_rva` (`:632-683`) and `erase_export_directory` (`:685-724`), which are properly bounded — this function is the outlier.
+
+**Impact:** OOB read plus bounded-but-arbitrary-length OOB write in the injector, driven by a file. Same trigger as finding 5.
+
+**Fix sketch:** bound the descriptor loop by `impDir.VirtualAddress + impDir.Size`, require `Name`/`OriginalFirstThunk`/`FirstThunk` to be in range, and bound the thunk loop by the containing section end (or by `(impDir.Size - consumed) / sizeof(IMAGE_THUNK_DATA64)`), refusing on the first out-of-range entry.
+
+---
+
+## 7. Medium — DLSS journal drives elevated file delete/copy by absolute path
+
+`dlss5.rs:436-473` loads `journal.json` with `serde_json` and keeps every `target` as a free string. `remove()` (`:681-701`) then:
+
+```rust
+for entry in journal.entries.iter().rev() {
+   let target = PathBuf::from(&entry.target);
+   match &entry.backup {
+      Some(backup) if Path::new(backup).is_file() => { let _ = fs::copy(backup, &target); }
+      _ => { let _ = fs::remove_file(&target); }
+   }
+}
+```
+
+`journal.remember` (`:450-472`) has the same shape on install: `fs::copy(target, backup)` and later copy back. No containment check against the kit or `%LOCALAPPDATA%` anywhere.
+
+**Impact:** in the elevated launcher, a user-writable JSON names any absolute path: delete any file the elevated user can delete, or overwrite it with the contents of a file the attacker also controls. Same-user attacker + one UI action ("Remove DLSS 5").
+
+**Fix sketch:** refuse any journal entry whose target is not under the kit dir or the DLSS root, and store paths relative to a fixed root. Validate on load, not only on write.
+
+---
+
+## 8. Medium — preset writes follow an absolute path from the kit
+
+`shaders.rs:193-209`:
+
+```rust
+let Ok(config) = fs::read_to_string(kit_dir.join("ReShade.ini")) else { return default; };
+for line in config.lines() {
+   if let Some(value) = line.strip_prefix("PresetPath=") {
+      let candidate = std::path::Path::new(value);
+      return if candidate.is_absolute() { candidate.to_path_buf() } else { kit_dir.join(candidate) };
+```
+
+`enable_installed` (`:259-283`) then reads that file as text, appends `Technique@file.fx` tokens, and writes it back. The kit folder is usually extracted to a user-writable location, so the file whose path is chosen here is attacker-chosen text, written by an elevated process.
+
+**Impact:** arbitrary-file clobber (content is the target's own text plus appended tokens, so it is a corruption primitive rather than a clean write). Also a way to make a "successful" install invisible or to corrupt a user file outside the kit.
+
+**Fix sketch:** only accept `PresetPath` values that canonicalise inside `kit_dir`; fall back to the default otherwise. Same rule already applied in `captures::delete`.
+
+---
+
+## 9. Medium — malformed take headers drive unchecked allocations
+
+`MSRendererMain.cpp:420-426` reads `header.depthWidth`/`depthHeight` straight from `depth.bin` and does:
+
+```cpp
+reduced.resize(static_cast<std::size_t>(depthWidth) * depthHeight);
+```
+
+There is no upper bound; the pair is only checked for `>= 2`. `depthcodec::decode` then allocates `std::vector<std::uint32_t> levels(pixels)` and each `unpack` allocates `rawSize` read from the stream, again unbounded (`MSDepthCodec.cpp:228, 235`). The colour path has a 7680×4320 cap (`:369`); the depth sidecar has none.
+
+**Impact:** a crafted `%USERPROFILE%\Videos\PrismShade Captures\<take>\depth.bin` aborts or OOMs `prismshade-render.exe` on render. Local DoS only — `std::bad_alloc` is uncaught in `main`, so the process dies rather than the desktop.
+
+**Fix sketch:** cap depth dimensions (e.g. 7680×4320) before any allocation, and cap `rawSize` at `pixels * 5 + slack` (the encoder's own `bound()` is already the right contract). Wrap renderer `main` in a catch for `std::exception`.
+
+---
+
+## 10. Medium — payload extraction has no size or cardinality cap; kit marker is trusted from a user-writable folder
+
+`payload.rs:430-461` streams each zip entry to disk with no uncompressed-size limit and no entry count limit; a 200 MiB payload can expand to fill the volume. `adopt_user_effects`/`harvest` (`:276-307, 379-428`) then walk the extraction tree and move files with `fs::rename`.
+
+The reuse path is the more interesting one (`:193-217`):
+
+```rust
+let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
+if folder.join("injector.exe").is_file()
+   && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
+{ return Some(folder); }
+```
+
+The signature is FNV over the first and last 64 KiB plus the length (`:230-246`) — not a cryptographic check — and the marker lives in `%LOCALAPPDATA%\PrismShade\kit`. A same-user process can plant a kit and a marker (or just replace `injector.exe` after a legitimate extraction, since the marker is not re-checked against the files) and the elevated launcher will run it. This is the concrete instance of finding 4.
+
+**Impact:** zip-bomb disk fill; escalation as in finding 4.
+
+**Fix sketch:** cap total expanded bytes (e.g. 512 MiB, mirroring `shaders.rs:12`), cap entry count, and use a keyed MAC (or SHA-256 of the full payload, not head/tail) for the marker. Re-verify on every start or drop the "reuse" shortcut.
+
+---
+
+## 11. Medium — the neural runtime has no pinned digest
+
+`dlss5.rs:296-327` asks the GitHub API for the latest release of `jlrouzies-fr/OptiScaler-DLSSNR-PreSR-Multipass`, picks the first `.zip` asset, downloads it, and compares it to `asset.digest` — the same release's own metadata:
+
+```rust
+if let Some(digest) = &asset.digest {
+   let expected = digest.strip_prefix("sha256:").unwrap_or(digest);
+   if !expected.is_empty() && sha256_hex(&bytes) != expected.to_ascii_lowercase() {
+```
+
+That detects transit corruption and nothing else. A compromised or renamed repo, or a new release, is accepted and copied into the kit as `OptiScaler.dll`, then loaded by the game. By contrast the feeder (`FEEDER_SHA`) and both NVIDIA runtimes (`RUNTIME_SOURCES`) are pinned.
+
+**Impact:** supply-chain code execution in the game process via a third-party release.
+
+**Fix sketch:** pin the release tag and the asset SHA-256 in source, exactly as `download_runtimes` does. Treat "no digest" as refusal, not as acceptance.
+
+---
+
+## 12. Low — `%TEMP%` bridge file is trusted as a client pointer
+
+`MSOverlayFeed.cpp:285-307` opens `%TEMP%\prismshade-bridge-<pid>.txt`, parses a hex address, then `OpenProcess(PROCESS_VM_READ)` on the target and reads at `base + offset`. Any same-user process can write that file (it is not ACL-restricted beyond the user profile) and steer the overlay's reads to an arbitrary address inside Roblox. Values are only used as depth/thumbnail data, so this is a UI-spoof/DoS primitive, not a read primitive — and the overlay is not cross-process arbitrary.
+
+**Impact:** falsified depth, overlay crash, misleading diagnostics.
+
+**Fix sketch:** write the file with an explicit DACL equal to the current user only (the control pipe already has the SDDL pattern at `MSControlPipe.cpp:79`), or pass the address through the pipe instead of a file.
+
+---
+
+## 13. Low — elevated relaunch quoting
+
+`elevation.rs:20-27` wraps an argument in quotes only when it contains a space, and never escapes an embedded `"`. `ShellExecuteW` with `runas` passes the parameter string to the child, whose `CommandLineToArgvW` then re-splits it. An argument containing `"` can therefore split or merge the child's arguments.
+
+**Impact:** argument confusion in your own elevated relaunch. No shell is involved, so this is not command injection.
+
+**Fix sketch:** use the standard double-the-backslashes-before-a-quote routine, or pass no arguments across the boundary (the launcher needs none).
+
+---
+
+## 14. Low — injector `launchsection` command line
+
+`MSWindowsInjector.cpp:741-751` concatenates arguments `4..n` after the exe path with no quoting:
+
+```cpp
+std::wstring commandLine = L"\"" + std::wstring(arguments[2]) + L"\"";
+for (int index = 4; index < count; ++index) { commandLine += L" "; commandLine += arguments[index]; }
+```
+
+Operator-run bench tool; the child is the target client. Not a remote trigger.
+
+**Fix sketch:** quote each argument per `CommandLineToArgvW` rules.
+
+---
+
+## 15. Low — logs sealed without authentication
+
+`MSLogCrypto.cpp:136-194` uses AES-256-CBC with a random IV per record and no MAC. `decrypt_file` trusts the length prefixes and the final padding byte. Anyone who can write the `.plog` can flip ciphertext bytes or splice records; the result is garbage or a truncated read, not forged plaintext, but there is no tamper evidence.
+
+**Impact:** diagnostics can be corrupted silently; no integrity claim is possible.
+
+**Fix sketch:** switch to AES-GCM (or append an HMAC per record) and reject on tag failure. Low priority because the key is compiled into the same binary anyway.
+
+---
+
+## 16. Low — VM fault state is global and racy
+
+`MSVirtualMachine.cpp:45-49` stores `Fault gFault` in a plain global; `run()` resets it at entry and writes on fault, `last_fault()` returns a reference. Two threads calling `run()`/`fingerprint()` concurrently race, and the reported fault can belong to another caller.
+
+**Impact:** diagnostics only today (`MSSpoof` is single-threaded at the call sites), but the public API invites concurrent use.
+
+**Fix sketch:** `thread_local Fault`, and return by value.
+
+---
+
+## 17. Verify — release build must embed the frontend
+
+`Cargo.toml:16-17` notes that without `custom-protocol` a release binary loads `devUrl` (`tauri.conf.json:9`, `http://localhost:1422`) instead of the bundled `frontendDist`. If a shipped build lacks the feature, any local process that binds port 1422 before launch serves the window, and that page inherits the Tauri IPC surface (create/remove kit, DLSS install, `taskkill`, `explorer` launches) *inside an elevated process*. The Tauri CLI normally adds the feature for `build`, but `tools/build-spoofed.ps1:182` passes `--features spoof` explicitly, so it is worth confirming on the actual artifact.
+
+**Check:** run the shipped exe with the network stack monitored, or dump the binary for `localhost:1422`. If present in a release, this is high severity.
+
+---
+
+## P1 — Positive: control-channel ACLs and peer identity
+
+`MSControlPipe.cpp:72-136` gets this right and is worth preserving as the pattern:
+
+- pipe name is `\\.\pipe\PrismShadeControl-v1-<user SID>-<session>` (`:59-70`);
+- DACL is `D:P(A;;GA;;;<sid>)` — current user only (`:79`);
+- `PIPE_REJECT_REMOTE_CLIENTS` and `FILE_FLAG_FIRST_PIPE_INSTANCE` (`:84-86`);
+- both directions re-check peer SID, session, creation time, and full image path (`:104-117, 130-134`);
+- the client opens with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` (`:96-97`).
+
+The driver's device is the opposite end of the same idea: `FILE_DEVICE_SECURE_OPEN` is set (`psdrv.c:216-217`), but the IOCTLs use access `0` (`FILE_ANY_ACCESS`, `psdrv.h:33-38`) and rely only on `SeTokenIsAdmin` (`psdrv.c:114-121`). Prefer `FILE_WRITE_ACCESS` so the I/O manager checks the handle too, and check for an enabled elevation (integrity level / `TokenElevation`) rather than group membership. *Verify* the filtered-token behaviour on the target OS before deciding whether this is currently exploitable from a non-elevated admin process.
+
+## P2 — Positive: VM `Load8` confinement
+
+`MSVirtualMachine.cpp:174-181` is correct for the stated contract:
+
+```cpp
+const auto address = static_cast<std::uintptr_t>(registers[instruction.src] + instruction.immediate);
+const auto low = reinterpret_cast<std::uintptr_t>(memory);
+if (memory == nullptr || address < low || address - low >= memorySize) { fault(pc, 5); return false; }
+```
+
+Unsigned wraparound lands below `low` and is refused; `memorySize == 0` is refused; every register index is checked before the switch (`:116`); every jump target is range-checked (`:161, 170`); the register file is on the stack. The only defects are the budget (finding 1) and the global fault (finding 16).
+
+## P3 — Positive: archive and path validation
+
+- `shaders.rs:313-352` refuses symlink entries, `..`, drive/absolute components, reserved DOS names, trailing dots/spaces, control characters, case-colliding destinations, >30000 entries, >512 MiB expanded, >64 MiB per file, and size mismatches against the central directory.
+- `payload.rs:168-180` rejects non-normal path components; `entry.enclosed_name()` is used again at `:435`.
+- `captures.rs:154-182, 241-252` canonicalises and requires containment for both render and delete.
+- `roblox.rs:119-163` canonicalises and shape-checks before spawn (weakness noted in finding 4).
+
+## P4 — Positive: bounded consumers
+
+`MSRecording.cpp:58-69` refuses frames over 64 MiB and requires an exact read. `MSWindowsPipe.cpp:32-59` chunks transfers, refuses zero/over-long completions, and honours a stop event. `MSOverlayFeed.cpp:104-114` validates the depth header's process id and payload length before use. `find_qsvc`-style unbounded scans in `MSManualMap.cpp` (`find_qword_addresses`, `scan_swapchain_*`, `scan_vtable_fingerprint`) are capped by the 6 GiB scan budget and bounded output arrays — heavy, but not unbounded.
+
+---
+
+## Recommended order of work
+
+1. Fix the VM budget and add a 4 KiB fingerprint test (finding 1). Until then the spoof build does not start.
+2. Remove the PFX and the root-store install; rotate anything already signed (finding 2).
+3. Repair `psdrv.c` and record the driver hash per release (finding 3).
+4. Bound the manual-map header copy and the import walk, then fuzz the mapper with truncated/malformed PEs (findings 5-6).
+5. Decide the elevation model: either the launcher stops elevating, or every path it executes or deletes from is contained and verified (findings 4, 7, 8, 10).
+6. Pin the neural runtime digest; cap payload extraction (findings 10-11).
+7. Cap depth dimensions and catch `std::exception` in the renderer (finding 9).
+8. Confirm `custom-protocol` in the release artifact (finding 17).
+
+No files under `windows/`, `launcher/`, or `tools/` were modified by this audit.
+
+
+---
+
 ## 20-error-handling
 
 # Error-handling audit — windows/overlay, windows/bridge, windows/controller
@@ -3905,3 +5214,413 @@ contention (`MSDepthPublisher.cpp:217`, `MSColorPublisher.cpp:225`).
 - The stale-depth path (EH-03) depends on a non-uploadable depth header arriving
   after a valid one; that ordering is plausible in the logs but was not replayed.
 - Line numbers are from the working tree at the time of the audit.
+
+
+---
+
+## 23-threading
+
+# 23 — Threading and concurrency audit
+
+Read-only audit of `C:\Users\Kai\Windows-prism-shade`. No source was modified, no binary was run.
+Every claim below is a static read of the cited lines. Nothing here is a measurement unless it says so.
+
+Scope: `windows/` native sources, excluding `windows/build-*`, `windows/vendor`, and generated files.
+Lanes requested: data races, unsynchronised statics, bridge page torn reads, log sealing vs writers,
+thread lifetime on shutdown, SEH across threads.
+
+Severity: **S1** silent data corruption or a hang in a shipped path · **S2** wrong output, lost frames,
+or a hang under a narrow interleaving · **S3** latent / test-only / ARM-only / code-health.
+
+---
+
+## Summary
+
+| # | Severity | Lane | Finding |
+|---|---|---|---|
+| 1 | S1 | bridge torn read | Bridge page readers validate the sequence counter once, after the copy, instead of before and after. A torn record passes as whole. |
+| 2 | S1 | bridge torn read | The stub's bridge record has two writers (Present thread and producer thread) and the odd/even sequence uses a non-atomic read-modify-write, so the counter itself loses updates. |
+| 3 | S1 | log sealing | The 500 ms sealer truncates `*.log` under a writer that holds the file open with `_SH_DENYNO` and keeps its own file offset. Text is lost and the log grows a zero-filled hole. |
+| 4 | S1 | thread lifetime | The log sealer is a detached thread that is never joined, and it keeps running during `atexit` / CRT teardown. |
+| 5 | S1 | SEH across threads | The overlay's VEH writes to the same `FILE*` the render loop is writing. A fault taken inside `fprintf` deadlocks the handler. |
+| 6 | S2 | data race | `ps_clear_break` mutates a function-local `static unsigned` from a VEH that runs on every client render thread. Same VEH is also registered up to three times. |
+| 7 | S2 | data race | `gDevice` / `gContext` / `gCachedDepth` in the producer entry are published from the VEH with no atomics and read from pool/cave threads. |
+| 8 | S2 | thread lifetime | `capture_stop` drains in-flight detours for at most 250 ms, then disables hooks and frees their trampolines regardless of the drain result. |
+| 9 | S2 | bridge torn read | The 32×18 thumbnail header and grid are two separate `ReadProcessMemory` calls with no sequencing; header fields can belong to a different tick than the pixels. |
+| 10 | S2 | unsynchronised statics | `publisher_set_bridge` publishes `bridgeBase` / `bridgeSize` / `bridgeKey` with plain stores, read by render threads with plain loads. |
+| 11 | S2 | shutdown | `ExternalDepthServer::submit` reads the `updated_` event handle outside `lock_`; `stop()` closes it. Safe only because every current caller is single-threaded. |
+| 12 | S3 | shutdown | `OverlayRender`'s `gLive` is a plain pointer exported to the ReShade add-on; safe only while the add-on runs on the overlay's own render thread. |
+| 13 | S3 | data race | Pass-ring publication (`header->write = write + 1`) has no release barrier; correct on x86 TSO, wrong on ARM64. |
+| 14 | S3 | shutdown | `AddVectoredExceptionHandler` return values are discarded in several places; handlers are never removed. |
+| 15 | S3 | data race | Controller takes `controlLock` and then enumerates / messages windows owned by other processes, from inside the lock. |
+
+---
+
+## 1. Bridge page: readers do not re-validate the sequence (S1)
+
+The record format is a classic seqlock: `sequence` is odd while the writer is mid-update
+(`windows/transport/MSDepthPacket.h:90–116`, `45–58`). The writer honours its half — odd store,
+`MemoryBarrier`, fields, `MemoryBarrier`, even store (`windows/bridge/MSDepthPublisher.cpp:63–72`,
+`81–91`; `windows/stub/MSDepthStub.cpp:352–365`).
+
+The readers do not:
+
+- `windows/external/MSExternalDepth.cpp:535–546` — one `ReadProcessMemory` of the whole
+  `BridgeSharedDepth`, then `if (record.sequence == 0 || (record.sequence & 1U) != 0) return false;`
+  No second read of `sequence`, no comparison against the value before the copy.
+- Same shape at `windows/external/MSExternalDepth.cpp:577–580` for `BridgeSharedColor`, and
+  `599–604` for `BridgeColorStatus`.
+- `windows/controller/MSWindowsController.cpp:1320–1333` — copies `BridgeFrame`, checks
+  `(frame.sequence & 1) == 0` only. `lastSequence` protects against replays, not tears.
+- `windows/loaders/MSWindowsInjector.cpp:563–566` — same pattern for the shared-depth record.
+
+`ReadProcessMemory` is not atomic with respect to the writer. The window between the odd store and
+the even store is a handful of instructions, but `ReadProcessMemory` walks the page under a kernel
+copy, so a copy that starts before the odd store and finishes after it sees `sequence` even (the new
+value) while `handle`, `width`, `height` are a mixture of the old and new frame. The reader accepts it.
+
+Consequence: the overlay opens a shared texture handle that belongs to a previous surface while
+using the new frame's width/height/format. The failure is not a crash — it is a wrong-shaped surface,
+an `E_INVALIDARG` from `OpenSharedResource`, or a depth image that is one frame stale and mis-sized,
+which is exactly the class of fault the three-sighting rule in `MSOverlayRender.h:139–144` exists to
+paper over.
+
+Fix direction: read `sequence` into `before`, copy the record, read `sequence` again into `after`, and
+require `before == after && (before & 1) == 0 && before != 0`. This is four lines per site.
+`windows/proxy/MSProxyDepth.cpp:314–335` already does exactly this and is the model to copy.
+
+## 2. Bridge record has two writers and a non-atomic sequence (S1)
+
+`publish_record` in `windows/stub/MSDepthStub.cpp:344–366` is called from at least two thread
+families in the same process:
+
+- the client's Present/render thread through `capture_from_view` → `safe_sample` →
+  `publish_record` (`MSDepthStub.cpp:2142–2144`, `2096`);
+- the paced producer thread (`MSDepthStub.cpp:1882`, `1884` → `1440`).
+
+Every one of those calls does `record->sequence = record->sequence + 1;` — a load, an add, a store
+on a `volatile uint64_t`. `volatile` orders nothing and does not make the increment atomic. Two
+concurrent writers can both read the same even value, both store the same odd value, and both finish
+by storing the same even value. The counter never advances, so a reader that validates before/after
+(once finding #1 is fixed) still accepts a frame assembled from two writers.
+
+The same pattern is in `windows/bridge/MSDepthPublisher.cpp:117/138` and `45/54`, `63/72`, `81/91`.
+That path is single-writer per swapchain, but the runtime adopts up to eight swapchain objects
+(`MSDepthCapture.cpp:802–812`), and two of them can present on two threads. Two chains, one bridge
+record, lost-update on the sequence.
+
+Fix direction: `InterlockedIncrement64` on the sequence (or a `std::atomic<uint64_t>` with
+`fetch_add(1, release)` / `fetch_add(1, acq_rel)`), plus a writer-ownership token if more than one
+thread may publish. `MSProxyDepth.cpp:189/208` already uses `InterlockedIncrement64` — the bridge
+path did not get the same treatment.
+
+## 3. Log sealing truncates under the writer (S1)
+
+The writer holds its log open for the life of the process:
+`windows/platform/MSProcessLog.h:48–52` — `_wfsopen(..., L"a", _SH_DENYNO)`, unbuffered. Every
+component that logs uses a `FILE*` from that handle, and the process keeps appending to it.
+
+The sealer runs against the same files every 500 ms:
+`windows/controller/MSWindowsController.cpp:1162–1167`, plus once at startup (`1157–1158`) and once
+at `atexit` (`1134–1143`, registered at `1159`).
+
+`prismshade::logging::encrypt_previous` (`windows/platform/MSLogCrypto.cpp:196–227`):
+
+1. reads the current contents with `std::ifstream` while the writer's handle is open;
+2. appends one AES record to the `.plog`;
+3. `DeleteFileW` — which fails, because the writer holds the handle;
+4. falls back to opening the `.log` with `GENERIC_WRITE` + `FILE_SHARE_*` and `SetEndOfFile(handle)`
+   to zero (`214–221`).
+
+Two defects follow.
+
+**Lost text.** Step 1 races step 4. Whatever the writer appends between the end of the read and the
+`SetEndOfFile` is truncated away without ever being sealed. At 500 ms intervals a chatty session
+loses a slice of its log every half second. The comment at `212–213` assumes the writer "continues
+past the new end", which is true only if the writer's own offset was also reset.
+
+**The writer's offset is not reset.** The `FILE*` in `ProcessLog` keeps its NT file position. After
+`SetEndOfFile` that position is past end-of-file. The next `fprintf` writes at that offset, and NTFS
+fills the gap with zeros. The log becomes `[zero bytes][new text]`; the next seal reads the zeros as
+part of the log, so the file grows a sparse hole that the `LogView` decrypts as NUL padding.
+
+**Concurrent sealer invocations.** The startup pass (`1157`), the 500 ms thread (`1162`) and the
+`atexit` handler (`1142`) can overlap. `encrypt_previous` has a function-local `static std::mutex`
+(`MSLogCrypto.cpp:199–200`) which serialises them, so this is not a double-append race — but see
+finding #4 for why running that mutex during teardown is its own problem.
+
+**Console mirror starves.** `ConsoleMirror` (`windows/platform/MSConsoleMirror.h:43–58`) holds a read
+handle at its own offset and `ReadFile`s until EOF, then polls. After a truncate its offset is past
+EOF, so every subsequent read returns 0 and the mirror prints nothing more for the rest of the
+session. The log keeps working; the live console silently stops, which is the one symptom the console
+exists to prevent.
+
+Fix direction: the writer has to be the one that rotates. Either seal on a size mark with the writer's
+cooperation (flush, remember position, seal from the mark to the position, then leave the file alone),
+or copy-and-replace the file and have the writer reopen. Truncation under a live writer cannot be
+made correct with share flags alone.
+
+## 4. Detached sealer thread outlives the process (S1)
+
+`windows/controller/MSWindowsController.cpp:1162–1167`:
+
+```cpp
+std::thread([] {
+   for (;;) {
+      Sleep(500);
+      prismshade::logging::encrypt_previous(g_log_folder);
+   }
+}).detach();
+```
+
+There is no stop flag and no join. On exit this thread is still running:
+
+- `std::atexit(seal_logs_at_exit)` (`1159`) runs `encrypt_previous` concurrently with the loop;
+- the loop can touch `std::filesystem`, `std::mutex`, `std::ofstream` and `g_log_folder` — a
+  namespaced-scope `std::filesystem::path` — while the CRT and static destructors are tearing them
+  down;
+- if the process exits through `TerminateProcess` or a crash, the thread dies mid-`ofstream::write`,
+  which is how a `.plog` ends up with a length header that points past the end of the file.
+  `decrypt_file` (`MSLogCrypto.cpp:180`) rejects the whole tail record when that happens, so the
+  loss is bounded, but it is silent.
+
+This is the only unbounded, unjoined thread in the tree. Every other worker is either joined
+(`OverlayFeed::stop`, `ExternalDepthServer::stop`, `ConsoleMirror::~ConsoleMirror`,
+`MSDepthPublisher::publisher_stop`) or a Win32 thread with a stop event and an `INFINITE` wait.
+
+Fix direction: an event the loop waits on instead of `Sleep(500)`, set before `worker.join()` in the
+normal shutdown path, and no `atexit` handler doing the same work — seal once from `main`'s return
+path after the loop has joined.
+
+## 5. VEH writes the same `FILE*` as the render loop (S1)
+
+`windows/overlay/MSWindowsOverlay.cpp:76–110`. `g_crashLog` is the overlay's `ProcessLog` `FILE*`
+(`664`). The vectored handler `crash_handler` does `fprintf` / `fflush` on it (`99`, `104`, `108`)
+from whichever thread faulted. The render loop writes the same `FILE*` at `572`, `615`, `625`,
+`628` and elsewhere.
+
+MSVC stdio serialises per-`FILE` with a CRT lock. If the fault happens while the render thread is
+inside `fprintf` on that `FILE` — which holds the lock — the VEH runs on that same thread, re-enters
+`fprintf` on the same `FILE`, and blocks on a lock it already owns. A first-chance AV inside a log
+line becomes a permanently hung overlay, which is worse than the crash it was meant to record.
+The VEH is also left installed (`veh` at `665` is never used or removed) and the `FILE*` outlives
+`ProcessLog` only by accident of declaration order.
+
+`windows/bridge/MSDepthCapture.cpp` avoids this class of bug: `crash_write` (`145–154`) opens a fresh
+`CreateFileA` per line and never touches a shared `FILE*` — that is the shape the overlay handler
+should use.
+
+## 6. `ps_clear_break` mutates a static from every render thread (S2)
+
+`windows/proxy/MSProducerEntry.cpp:829–835`:
+
+```cpp
+static unsigned enters = 0;
+++enters;
+if (enters < 4) trace_line("bp-enter", enters);
+if (enters % 300 == 0) trace_line("bp-heartbeat", enters);
+```
+
+The handler runs as a VEH on whichever client render thread hit the breakpoint or the guard page.
+Two render threads incrementing `enters` without an interlock is a plain data race; the value is used
+only for trace throttling, so the consequence is a torn count and duplicated or missing trace lines,
+not corruption. Rank S2 because the same handler also calls `capture_from_view(view)` (`834–835`) on
+every fourth entry — two threads can both observe `enters % 4 == 0` and both start a capture into the
+same single-slot proxy section, which is the sequence that produces a half-written frame.
+
+Compounding it, `AddVectoredExceptionHandler(1, ps_clear_break)` is called from three independent
+paths with no dedupe: `925` (guard install), `958` (late arming), `984` (breakpoint install). If more
+than one runs, one fault invokes the handler two or three times: `enters` advances 2–3× per fault,
+`capture_from_view` runs 2–3×, and `arm_all_threads` is re-entered from the keeper thread.
+
+Fix direction: `InterlockedIncrement` for `enters`, and a single `static LONG vehInstalled` exchanged
+before every `AddVectoredExceptionHandler` call in this file.
+
+## 7. Producer entry publishes COM pointers unsynchronised (S2)
+
+`windows/proxy/MSProducerEntry.cpp:822–827` writes `gContext`, `gDevice` and (elsewhere)
+`gCachedDepth` from the VEH. `ps_publish_tick` (`504`) and the cave executor (`567–599`) read them
+from pool threads and from a code cave in another module's `.text`.
+
+No atomics, no release store, no acquire load. On x64 the pointer store itself is atomic, so the
+failure mode is not a torn pointer; it is (a) a thread seeing `gDevice` non-null before the object is
+fully constructed, and (b) two render threads both passing the `gDevice == nullptr` test and both
+calling `AddRef` on `gContext` — a double `AddRef` for one leaked reference, plus the second
+`GetDevice` overwriting the first device pointer without releasing it.
+
+Fix direction: `InterlockedCompareExchangePointer` for the one-time publication, and
+`std::atomic<ID3D11Device*>` with release/acquire for the rest, or accept the leak knowingly with a
+one-line comment.
+
+## 8. `capture_stop` can free trampolines with detours in flight (S2)
+
+`windows/bridge/MSDepthCapture.cpp:1594–1641`. The gate is well designed in outline — `stopping`
+is set, then `inFlight` is drained (`1602–1604`) — but the drain is bounded at 250 × `Sleep(1)` and
+the code proceeds whether or not it reached zero. `MSWindowsInjector.cpp:83` terminates a remote
+thread after a timeout, which is the reason the bound exists.
+
+After the bound, `MH_ApplyQueued` runs under a `ThreadFreezer` (`1621–1624`). The freezer
+(`303–335`) suspends every other thread in the process, so a detour that was mid-execution is frozen
+rather than raced; MinHook's patch is applied while it is stopped. That is the right shape for the
+patch itself. What is not protected is the trampoline page: the runtime's trampoline is the
+injector's allocation (`capture_provide_trampoline`, `787–792`), released by the host after
+`capture_stop` returns. A frozen thread resumed after the disable is still inside the copied
+prologue and jumps back into the entry — which is correct — but a second call reaching the entry
+after the disable lands in the restored bytes. The window is small; the failure is a jump through a
+stale trampoline, which is the fault the comment at `253–256` already describes.
+
+Also in this function: `logFile = nullptr` and `captureLog.reset()` (`1637–1639`) happen while
+`installed` stays `true` and while the Present detour may still be executing its tail. The detour
+reads `logFile` at `619` under `observations`; `capture_stop` only takes `observations` at `1628`,
+after the hooks are disabled. Entries that began before `stopping` was set can therefore reach `619`
+after the null but before the lock, because the `guard` is acquired at `575` and the write is at
+`619` inside that guard — so it is held. This one is correct; noted so it is not "fixed" later.
+
+Recommendation: make the drain result explicit. If `inFlight` is non-zero after the bound, log it and
+refuse the teardown (`return ERROR_RETRY`) rather than continuing into a path whose safety depends on
+a suspension that may not cover a thread in a kernel transition.
+
+## 9. Thumbnail header and grid are read independently (S2)
+
+`windows/overlay/MSOverlayFeed.cpp:354–363` reads five `uint64_t` at `0xB88`, then the 32×18 float
+grid at `0xC00`, in two calls. `header[4]` (the sample counter) is used as a change detector at
+`365`, not as a validity token. Between the two reads the stub can run a new thumbnail, so the
+header's width/height/format describe one tick and the grid contains another.
+
+The pass-ring drain has the same "read the index, then bulk-copy" shape (`204–253`), but there the
+per-entry `sequence` field catches an overwritten slot (`250`), so the ring is correct on x86.
+
+Fix direction for the thumbnail: read the header, read the grid, read the header again, and require
+the sample counter unchanged. Two extra reads at 2 Hz cost nothing.
+
+## 10. `publisher_set_bridge` publishes page state with plain stores (S2)
+
+`windows/bridge/MSDepthPublisher.cpp:24–36` writes `bridgeBase`, `bridgeKey`, `bridgeSize` with plain
+stores. They are read by `publisher_shared_depth` (`60`), `publisher_shared_color` (`78`),
+`bridge_write` (`112`), `publisher_mark_detour` (`101`) and `publisher_color_status` (`42`) from the
+render thread.
+
+The ordering is currently load-bearing: `publisher_set_bridge` is called from `MSWindowsRuntime.cpp:213`
+before `capture_start` installs any hook, so no render thread can be inside the detour yet. That is a
+comment on `MSDepthCapture.cpp:207–208`, not a guarantee in the code. Any future path that calls
+`publisher_set_bridge` on a live session — a resize, a re-map, a second device — publishes three
+independent words to a thread that reads them independently, and can observe a non-zero base with a
+zero size.
+
+Fix direction: one `std::atomic<uintptr_t> bridgeBase` as the publication flag, with the size and key
+supplied before it, release-store / acquire-load. `publisher_bridge_active()` then reads one word.
+
+## 11. `ExternalDepthServer` handle is outside its own lock (S2, latent)
+
+`windows/external/MSExternalDepth.cpp:103–113`:
+
+```cpp
+{
+   std::lock_guard<std::mutex> guard(lock_);
+   newest_ = header;
+   newestPixels_.swap(pixels);
+   pending_ = true;
+}
+if (updated_ != nullptr) SetEvent(updated_);
+```
+
+`updated_` is a raw `HANDLE` read outside the mutex. `stop()` (`88–101`) joins the worker and then
+`CloseHandle(updated_)` and nulls it. The join covers the worker, not a caller inside `submit`.
+Every current caller is on the same thread as `start`/`stop` (`343`, `385`, `1097`, `1384`, `1446`,
+`1806`), so the race is unreachable today. It becomes a use-after-close the moment a second thread
+submits, and there is nothing in the class that says it may not.
+
+Fix direction: take `lock_` around the `SetEvent`, or hold the event in the same struct guarded by the
+mutex and duplicate it for the wait.
+
+## 12. Overlay depth handoff is a plain global (S3)
+
+`windows/overlay/MSOverlayRender.cpp:22–50`. `gLive` is set at `185`, cleared in the destructor at
+`28`, and dereferenced by the exported `PrismShadeOverlayDepthView` from the add-on. Today the add-on
+runs inside the overlay's own process on the overlay's render thread during `Present`, so the pointer
+is only ever touched by the thread that owns the object. If any ReShade path calls the export from a
+worker — and ReShade's own effect compilation does — the load races the destructor and the add-on
+binds a destroyed `ID3D11ShaderResourceView`.
+
+Fix direction: `std::atomic<OverlayRender*> gLive`, and have `depth_shader_view()` hold a reference
+(or a generation counter the add-on must present) rather than returning a bare pointer.
+
+## 13. Pass-ring index has no release barrier (S3)
+
+`windows/stub/MSDepthStub.cpp:915–928`: the entry's fields are stored, then `header->write = write + 1`.
+On x86 the store order is preserved, so a reader that sees the new `write` also sees the fields, and
+the `entry.sequence != sequence` check at `MSOverlayFeed.cpp:250` covers the overwrite case. On ARM64
+the index store can become visible before the entry stores, and the reader accepts a slot whose
+`sequence` matches but whose payload is from the previous lap. `MSBridgeRing.h:47–50` declares the
+header as plain `uint32_t`.
+
+Fix direction: `std::atomic_thread_fence(std::memory_order_release)` before the index store, and an
+acquire load in the drain. One line each.
+
+## 14. VEH registration leaks (S3)
+
+`windows/overlay/MSWindowsOverlay.cpp:665` stores the `PVOID` and never removes it.
+`windows/bridge/MSDepthCapture.cpp:221–226` installs once (guarded by `InterlockedExchange`).
+`windows/runtime/MSWindowsRuntime.cpp:103–108` installs once (atomic exchange).
+`windows/proxy/MSProducerEntry.cpp:925/958/984` has no guard at all (see finding #6).
+
+Handlers that are never removed are fine for a process that is about to exit and wrong for a module
+that can be unloaded and reloaded — `MSDepthCapture` is manual-mapped and stays resident by design
+(`1636`), so this is latent rather than live.
+
+## 15. Control lock held across window enumeration (S3)
+
+`windows/controller/MSWindowsController.cpp:809–841`. Under `controlLock` the server calls
+`collect_renderers()` (`811`) and, on detach, `close_registered` → `EnumWindows` (`798`) which sends
+messages to windows in other processes. A message delivered synchronously (`WM_CLOSE` is posted, but
+`SendMessageTimeoutW` is used in `process_responding`, `784`) can re-enter this process while the lock
+is held. `watch()` takes the same lock at `902`, `913`, `992`, `999`, `1016`, `1039`, `1048`.
+
+Nothing in the current call graph re-enters, but the lock is held across arbitrary other-process
+message dispatch, which is the classic way a UI lock deadlocks. Copy the renderer list, release the
+lock, then close.
+
+---
+
+## What is already right, and should not be "fixed"
+
+- **Keyed mutex on both shared surfaces.** `MSSharedDepth.cpp:36–46`, `MSColorPublisher.cpp:181–210`.
+  Bounded acquires (`2 ms`, `0 ms`), `WAIT_ABANDONED` handled, and the surface refused outright when
+  the interface is missing. The one documented unsafe mode (shared without a key) cannot be reached.
+- **`publish_depth` / `publish_color` mailboxes.** `MSDepthPublisher.cpp:214–227`,
+  `MSColorPublisher.cpp:59–65`, `224–241`. `try_to_lock` on the render thread, drop on contention,
+  full lock on the worker. Bounded acquire timeout on the keyed mutex. This is why the pipe path does
+  not stall the game.
+- **`proxy_depth_read` / `proxy_depth_copy`.** `MSProxyDepth.cpp:314–354`. The only correct seqlock
+  reader in the tree: `before`, copy, `after`, require equal. Findings #1 and #9 should be rewritten
+  to match it.
+- **`InFlightGuard` + `stopping`.** `MSDepthCapture.cpp:255–263`, `556–557`. Counting entries and
+  short-circuiting after the stop flag is the right gate; only the bounded drain (finding #8) is
+  incomplete.
+- **`OverlayFeed` worker shutdown.** `MSOverlayFeed.cpp:39–46` sets the event then joins all three
+  workers; every blocking call inside them carries a timeout, so the join terminates.
+- **`ConsoleMirror` / `OverlayControl` destructors.** `MSConsoleMirror.h:60–63`,
+  `MSWindowsOverlay.cpp:168–179`. Event, join, then the final report. Correct order.
+- **`ThreadFreezer` around MinHook apply.** `MSDepthCapture.cpp:303–335`, used at `1621–1624`.
+  Suspending every other thread before writing a jump over live code is the only shape that survives
+  this target, and the `Sleep(1)` after the sweep acknowledges the documented `SuspendThread` lag.
+- **`MSProducerEntry`'s `__try` around foreign COM calls.** `519–527`, `716–717`, `821–839`.
+  The filter records and continues search; it does not swallow a real fault silently.
+
+---
+
+## Recommended order
+
+1. Findings #1, #2, #9 — the bridge page is the product path and both sides of it are wrong.
+2. Findings #3, #4 — log sealing destroys the artefact it is trying to protect, and the thread
+   doing it outlives the process.
+3. Finding #5 — a hang in the crash handler is worse than the crash.
+4. Findings #6, #7 — the producer entry is the path that already cost sessions; the double `AddRef`
+   and double capture are real under a multi-threaded Present.
+5. Finding #8 — decide whether the drain may fail, and make the code say so.
+6. The S3 block, as touched.
+
+No test covers any of this. `windows/tests/MSDepthMapTest.cpp:255–258` and
+`windows/tests/MSStubSelfTest.cpp:161–165` assert on the sequence but read it the same torn way as
+production, so a fix to the readers will not be caught by the suite. A seqlock test that flips the
+sequence between the two reads, with a writer thread, is the missing fixture.
