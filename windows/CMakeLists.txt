@@ -498,7 +498,7 @@ add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon
       add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
       set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
    endif()
-   foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
+   foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime runtime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
       PrismShadeDxgiProxy prismshade-render)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")
