@@ -182,10 +182,24 @@ P ps(V input) {
    return resize(width_, height_);
 }
 
-bool OverlayRender::resize(UINT width, UINT height)
+bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
-   if (output_ && width == width_ && height == height_) return true;
+   // The window keeps the game's size; the swap chain can be larger. Present on a
+   // blt-model chain stretches the buffer to the window, so a 1440-high buffer in
+   // a 1080-high window is a supersample: the effect chain runs at 1440 and the
+   // display receives the downscaled result.
+   UINT renderWidth = width;
+   UINT renderHeightUsed = height;
+   if (renderHeight > height && renderHeight <= 16384) {
+      renderHeightUsed = renderHeight;
+      renderWidth = static_cast<UINT>((static_cast<unsigned long long>(width) * renderHeight
+         + height / 2) / height);
+      if (renderWidth == 0 || renderWidth > 16384) { renderWidth = width; renderHeightUsed = height; }
+   }
+   const UINT widthUsed = renderWidth;
+   const UINT heightUsed = renderHeightUsed;
+   if (output_ && widthUsed == width_ && heightUsed == height_) return true;
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
    outputDepthSrv_.Reset();
@@ -195,13 +209,13 @@ bool OverlayRender::resize(UINT width, UINT height)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   if (!succeeded(swap_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return false;
+   if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
    Pointer<ID3D11Texture2D> backbuffer;
    if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
       || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
    D3D11_TEXTURE2D_DESC descriptor{};
-   descriptor.Width = width;
-   descriptor.Height = height;
+   descriptor.Width = widthUsed;
+   descriptor.Height = heightUsed;
    descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
    // A real depth format, not typeless: the NVIDIA driver's post-processing
    // looks for a depth surface by the resource's own format when it decides
@@ -225,8 +239,9 @@ bool OverlayRender::resize(UINT width, UINT height)
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
-   width_ = width;
-   height_ = height;
+   width_ = widthUsed;
+   height_ = heightUsed;
+   windowHeight_ = height;
    return true;
 }
 

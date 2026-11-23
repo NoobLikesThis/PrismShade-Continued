@@ -880,6 +880,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          static bool reshadeLoadTried = false;
          if (!reshadeLoadTried) {
             reshadeLoadTried = true;
+            // The swap chain can render above the window (supersampling). ReShade
+            // draws its interface in swap-chain pixels, so the menu would shrink by
+            // the same ratio; the add-on reads this and scales itself back up.
+            if (outputHeight != 0 && renderer->window_height() != 0 && outputHeight > renderer->window_height()) {
+               char ratio[32]{};
+               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
+                  static_cast<double>(outputHeight) / static_cast<double>(renderer->window_height()));
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
+            } else {
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
+            }
             wchar_t exePath[MAX_PATH]{};
             const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (exeLength > 0 && exeLength < MAX_PATH) {
@@ -1229,9 +1240,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
-         // Output scaling: the window is grown around the game's centre and the
-         // capture keeps its own region, so the draw is what scales.
-         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
+         // Output scaling renders above the window's size and lets Present bring it
+         // back down, so the window stays exactly over the game and only the swap
+         // chain grows. Growing the window instead put part of it off the display.
          // A depth session that never receives a shared surface has exactly one
          // useful fact: the client never published one. Say it once, with what it
          // depends on, instead of leaving the log with nothing but withheld lines.
@@ -1273,7 +1284,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(width, height)) {
+            if (!renderer->resize(width, height, outputHeight)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }
