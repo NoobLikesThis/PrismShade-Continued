@@ -111,6 +111,38 @@ void block_dumpers()
    }
 }
 
+// Tools that exist to take a binary apart. Checked by process name, not by file
+// signature: a copy under another name is still one of these windows. The list is
+// deliberately short - a debugger, a disassembler, Cheat Engine, ReClass - so a
+// normal machine has no reason to match it.
+bool reverser_running()
+{
+   static const wchar_t *const tools[] = {
+      L"x64dbg.exe", L"x32dbg.exe", L"ida.exe", L"ida64.exe", L"windbg.exe",
+      L"ollydbg.exe", L"cheatengine-x86_64.exe", L"cheatengine.exe", L"reclass.net.exe",
+   };
+
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+   bool found = false;
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         for (const wchar_t *tool : tools) {
+            if (_wcsicmp(entry.szExeFile, tool) == 0) {
+               found = true;
+               break;
+            }
+         }
+         if (found) break;
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   return found;
+}
+
 // A debugger that is already attached, at any point in the run.
 bool debugger_attached(HMODULE ntdll)
 {
@@ -372,10 +404,12 @@ DWORD WINAPI watchdog(void *)
       if (debugger_attached(ntdll)) reasons |= 1;
       if (!integrity::intact()) reasons |= 2;
       if (api_hooked(ntdll)) reasons |= 4;
+      if (reverser_running()) reasons |= 16;
 
       if ((reasons & 2) != 0) refuse(kNoPatch.open());
       if ((reasons & 4) != 0) refuse(kNoHook.open());
       if ((reasons & 1) != 0) refuse(kNoDebugger.open());
+      if ((reasons & 16) != 0) refuse(kNoDebugger.open());
    }
 
    return 0;
@@ -395,6 +429,7 @@ unsigned diagnose()
    if (!integrity::intact()) reasons |= 2;
    if (api_hooked(ntdll)) reasons |= 4;
    if (in_virtual_machine()) reasons |= 8;
+   if (reverser_running()) reasons |= 16;
    return reasons;
 }
 
@@ -422,6 +457,7 @@ void apply(const char *where, bool eraseHeaders)
       if ((reasons & 4) != 0) refuse(kNoHook.open());
       refuse(kNoDebugger.open());
    }
+   if ((reasons & 16) != 0) refuse(kNoDebugger.open());
 
    // The sealed program is the one check whose logic is not x64 in this image. A
    // patched handler or blob returns a different value and the process refuses.
