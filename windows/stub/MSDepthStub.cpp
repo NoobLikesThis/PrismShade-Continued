@@ -1147,16 +1147,18 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
          if (gStage != nullptr) *gStage = 119;   // 119: OM-UAV trampoline faulted
       }
    }
-   if (depth == nullptr || depth == captured_view()) return;
-   depth->AddRef();
-   ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
-      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
-   if (previous != nullptr) previous->Release();
-   relay_count(3);
+   // A null depth is the normal call in this client, and an early return here used
+   // to skip the colour lane entirely - the record never left sequence 0, so the
+   // overlay kept the window capture and no refusal was ever written.
+   if (depth != nullptr && depth != captured_view()) {
+      depth->AddRef();
+      ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
+      if (previous != nullptr) previous->Release();
+      relay_count(3);
+   }
    // Colour last, and behind its own guard: a fault in the copy must never skip
-   // the client's bind or the depth capture above. Running it first did exactly
-   // that - one exception and the render targets were never bound, which killed
-   // the depth lane as well.
+   // the client's bind or the depth capture above.
    __try {
       export_colour_bind(count, targets);
    } __except (EXCEPTION_EXECUTE_HANDLER) {
