@@ -4195,7 +4195,10 @@ static void append_loaded(const fs::path &relative)
 static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entry)
 {
    MenuState &menu = state();
-   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
+   // Same destination shape the preset mirror uses: the search root, with the
+   // library's own relative layout under it. Copying into a "User" subfolder looked
+   // equivalent and was not - ReShade never picked those files up on reload.
+   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders";
    std::error_code error;
    fs::create_directories(target, error);
 
