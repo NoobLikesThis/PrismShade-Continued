@@ -119,8 +119,19 @@ def pack(source, target, key):
     dll_characteristics, = struct.unpack_from('<H', data, opt + 70)
     struct.pack_into('<H', data, opt + 70, dll_characteristics & ~0x0040)   # no DYNAMIC_BASE
     struct.pack_into('<II', data, dirs + 5 * 8, 0, 0)                        # no relocations
-    # Encrypt the file bytes of .text.
+    # Bind the plaintext to the image: FNV-1a of the first 256 code bytes goes into
+    # the DOS header's reserved words, which nothing else uses and the loader ignores.
+    # The runtime hashes its own code through the VM and compares; a patched page
+    # fails the comparison even though file and memory are both encrypted/decrypted.
     span = text['vsize'] or text['rsize']
+    sample = min(256, span)
+    digest = 1469598103934665603
+    for index in range(sample):
+        digest ^= data[text['raw'] + index]
+        digest = (digest * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    struct.pack_into('<Q', data, 0x28, digest)
+
+    # Encrypt the file bytes of .text.
     for offset in range(span):
         data[text['raw'] + offset] ^= key
 

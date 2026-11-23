@@ -273,14 +273,15 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
             </Row>
             {settings.outputScale === "p2160" ? (
                <p className="muted">
-                  4K supersampling is only worth it on a 1440p or 4K display. On a 1080p screen the frame is
-                  rendered at 4K and then thrown away by the downscale, so it costs GPU time and buys nothing.
+                  4K supersampling only does anything when the display is smaller than 4K. On a 4K window it is a
+                  no-op; on a 1080p or 1440p window it renders the chain at 4K and the display throws most of it
+                  away, at four times the pixel cost.
                </p>
             ) : null}
             {settings.outputScale === "p1440" ? (
                <p className="muted">
-                  Best on a 1440p display. On 1080p the extra detail is real but small, and it costs a full 1440p
-                  render.
+                  Supersamples on a 1080p or 1440p window; on a 1440p window it is a no-op. The cost is a full
+                  1440p render.
                </p>
             ) : null}
             <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">

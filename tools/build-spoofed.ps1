@@ -126,18 +126,9 @@ foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
 
 # The guard trailer is computed over the linked .text, so it goes on right after the
 # link. The images refuse to start when the file and the trailer disagree.
-if (-not $NoGuard) {
-    Step "Sealing .text with a guard checksum"
-    Push-Location $root
-    try {
-        # The runtime is packed below: its file .text is ciphertext and its memory is
-        # plaintext, so a guard trailer computed on the file could never match. The
-        # stub keeps its own integrity check instead.
-        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
-    } finally {
-        Pop-Location
-    }
-}
+# No guard trailer in this build: the runtime is packed, so its file text is
+# ciphertext and cannot match a memory checksum computed over the file. The stub's
+# own detour hash and the bytecode fingerprint are the integrity checks that run.
 
 # --- the launcher ---------------------------------------------------------------
 

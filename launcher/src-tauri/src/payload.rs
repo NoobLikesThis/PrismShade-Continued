@@ -152,11 +152,46 @@ pub(crate) fn target_folder() -> Option<PathBuf> {
 // controller and overlay have stopped, so the binaries are not left in a folder
 // for anyone to open; the encrypted payload inside the executable is the only
 // at-rest copy.
+fn preset_store() -> Option<PathBuf> {
+   let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+   Some(base.join("PrismShade").join("presets"))
+}
+
+// Presets and ReShade's ini live in the kit, and the kit is deleted on exit. The
+// look is the one thing in there a person made, so it is copied out first and put
+// back after the next extraction.
+fn keep_presets(folder: &Path) {
+   let Some(store) = preset_store() else { return };
+   let _ = fs::create_dir_all(&store);
+   let Ok(entries) = fs::read_dir(folder) else { return };
+   for entry in entries.flatten() {
+      let path = entry.path();
+      if path.extension().and_then(|value| value.to_str()) != Some("ini") {
+         continue;
+      }
+      if let Some(name) = path.file_name() {
+         let _ = fs::copy(&path, store.join(name));
+      }
+   }
+}
+
+fn restore_presets(folder: &Path) {
+   let Some(store) = preset_store() else { return };
+   let Ok(entries) = fs::read_dir(&store) else { return };
+   for entry in entries.flatten() {
+      let path = entry.path();
+      if let Some(name) = path.file_name() {
+         let _ = fs::copy(&path, folder.join(name));
+      }
+   }
+}
+
 pub fn discard() -> bool {
    let Some(folder) = target_folder() else { return false };
    if !folder.is_dir() {
       return true;
    }
+   keep_presets(&folder);
    // A file the session still holds open fails the whole remove; try the tree, then
    // report what happened rather than pretending it is gone.
    let _ = std::fs::remove_dir_all(&folder);
@@ -194,7 +229,7 @@ pub fn kit() -> Option<PathBuf> {
          // 64 KB. Size alone was enough until two builds came out the same length,
          // and a stale kit is exactly the failure this marker exists to prevent.
          let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
-         if folder.join("injector.exe").is_file()
+         if folder.join("PrismShadeRuntime.exe").is_file()
             && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
          {
             return Some(folder);
@@ -207,6 +242,7 @@ pub fn kit() -> Option<PathBuf> {
          // returns. The extracted files are the only copy that outlives the call,
          // because ReShade loads them from disk.
          extract(&bytes, &folder).ok()?;
+         restore_presets(&folder);
 
          let _ = fs::write(&stamp, &wanted);
          adopt_user_effects(&bytes, &folder);

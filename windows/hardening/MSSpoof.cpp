@@ -128,15 +128,17 @@ bool bytecode_integrity()
       const std::size_t size = section->Misc.VirtualSize < 256 ? section->Misc.VirtualSize : 256;
       if (size == 0) continue;
 
-      std::uint64_t reference = 1469598103934665603ULL;
-      for (std::size_t at = 0; at < size; ++at) {
-         reference ^= code[at];
-         reference *= 1099511628211ULL;
-      }
+      // The expected value is written by the packer into the DOS header's reserved
+      // words. A development or unpacked image leaves it zero and skips the check;
+      // a shipped image carries the digest of its plaintext, so a patched page does
+      // not match even though both sides are looking at memory.
+      std::uint64_t expected = 0;
+      std::memcpy(&expected, base + 0x28, sizeof(expected));
+      if (expected == 0) return true;
 
       std::uint64_t computed = 0;
       if (!vm::fingerprint(code, size, computed)) return false;
-      return computed == reference;
+      return computed == expected;
    }
    return false;
 }
