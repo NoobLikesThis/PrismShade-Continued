@@ -151,7 +151,7 @@ if(WIN32)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    prismshade_windows_warnings(prismshade-injector)
-   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(injector WIN32 controller/MSWindowsController.cpp platform/MSLogCrypto.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
    # The probe needs the reference mapper, which is not part of this tree.  Build
@@ -372,7 +372,20 @@ endif()
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
-   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
+   add_executable(prismshade-logview WIN32 tools/MSLogView.cpp platform/MSLogCrypto.cpp)
+target_compile_features(prismshade-logview PRIVATE cxx_std_17)
+target_link_libraries(prismshade-logview PRIVATE bcrypt comdlg32 user32)
+set_target_properties(prismshade-logview PROPERTIES OUTPUT_NAME "PrismShade-LogView")
+
+# One log key per build: the controller seals the previous session's logs with it
+# and PrismShade-LogView.exe reads them back. A build without the key leaves logs
+# as plain text, which is what the development tree wants.
+if(DEFINED PRISMSHADE_LOG_KEY_HEX AND NOT PRISMSHADE_LOG_KEY_HEX STREQUAL "")
+   target_compile_definitions(injector PRIVATE PRISMSHADE_LOG_KEY_HEX="${PRISMSHADE_LOG_KEY_HEX}")
+   target_compile_definitions(prismshade-logview PRIVATE PRISMSHADE_LOG_KEY_HEX="${PRISMSHADE_LOG_KEY_HEX}")
+endif()
+
+add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
       proxy/MSProxyDepth.cpp
       addon/MSReShadeWidgets.cpp addon/MSSystemStats.cpp addon/MSReShadeImGuiAbi.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")

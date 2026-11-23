@@ -1112,36 +1112,7 @@ static bool redirect_output(const std::filesystem::path &file)
    return true;
 }
 
-#if defined(PRISMSHADE_SPOOF)
-// The distribution writes logs like every build. Most of what they contain names
-// the route: module names, slot numbers, bridge offsets, addresses. A session's own
-// log is scrubbed at the start of the next one; errors and shutdown lines survive
-// so a broken install can still be diagnosed.
-static void scrub_previous_logs(const std::filesystem::path &folder)
-{
-   std::error_code walk;
-   const std::filesystem::path logs = folder / L"logs";
-   for (std::filesystem::directory_iterator it(logs, walk), last; !walk && it != last; it.increment(walk)) {
-      if (!it->is_regular_file(walk)) continue;
-      if (it->path().extension() != L".log") continue;
-      std::ifstream in(it->path(), std::ios::binary);
-      if (!in) continue;
-      std::string keep;
-      std::string line;
-      while (std::getline(in, line)) {
-         const bool keeps = line.find("ERROR") != std::string::npos
-            || line.find("WARN") != std::string::npos
-            || line.find("STOP") != std::string::npos;
-         if (!keeps) continue;
-         keep += line;
-         keep += "\n";
-      }
-      in.close();
-      std::ofstream out(it->path(), std::ios::binary | std::ios::trunc);
-      if (out) out.write(keep.data(), static_cast<std::streamsize>(keep.size()));
-   }
-}
-#endif
+#include "../platform/MSLogCrypto.h"
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
@@ -1149,9 +1120,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
-#if defined(PRISMSHADE_SPOOF)
-   scrub_previous_logs(directory);
-#endif
+   // The previous session's logs are sealed with this build's key at start-up;
+   // PrismShade-LogView.exe beside the installer reads them back. Nothing in a
+   // distribution leaves the machine as readable text.
+   if (prismshade::logging::available()) {
+      prismshade::logging::encrypt_previous(directory / L"logs");
+   }
    ProcessLog processLog(directory, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
    prismshade::windows::spoof::apply("injector", true);

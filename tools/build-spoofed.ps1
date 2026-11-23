@@ -95,11 +95,19 @@ if ($NoGuard) {
     Step "Configuring the spoofed build tree"
     # PRISMSHADE_PROTECT encrypts marked literals at configure time; the spoofed
     # distribution is the only place it is on, so a development tree stays readable.
-    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
+    # One log key per build. The controller seals the previous session's logs with
+    # it at start-up and PrismShade-LogView.exe is compiled with the same key, so a
+    # viewer only reads its own build's logs.
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $keyBytes = New-Object byte[] 32
+    $rng.GetBytes($keyBytes)
+    $logKey = ($keyBytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    $rng.Dispose()
+    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release -DPRISMSHADE_LOG_KEY_HEX:STRING=$logKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
-    & cmake --build $build --config Release --target overlay injector --parallel
+    & cmake --build $build --config Release --target overlay injector prismshade-logview --parallel
     if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
 
     Step "Checking the protected data matches the sources"
@@ -266,6 +274,16 @@ foreach ($name in $wanted) {
 Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
 
+# The depth stub is built only in the normal tree; the spoof tree does not carry
+# that target. Take it from the build output by name and print its hash, because a
+# stale stub in the kit looks exactly like a working one until a session proves it
+# is not.
+$stubSource = Join-Path $normalArtifacts "PrismShadeDepthStub.dll"
+if (-not (Test-Path $stubSource)) { throw "missing from the build output: PrismShadeDepthStub.dll" }
+Copy-Item $stubSource (Join-Path $staging "PrismShadeDepthStub.dll") -Force
+$stubHash = (Get-FileHash (Join-Path $staging "PrismShadeDepthStub.dll") -Algorithm SHA256).Hash
+Write-Host ("kit stub {0} {1} bytes" -f $stubHash, (Get-Item (Join-Path $staging "PrismShadeDepthStub.dll")).Length)
+
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the
@@ -369,6 +387,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip,
     [System.IO.Compression.CompressionLevel]::Optimal,
     $false)
+
+Step "Copying the log viewer beside the installer"
+$viewer = Join-Path $spoofArtifacts "PrismShade-LogView.exe"
+if (-not (Test-Path $viewer)) { $viewer = Join-Path (Join-Path $build "Release") "PrismShade-LogView.exe" }
+if (Test-Path $viewer) {
+    Copy-Item $viewer (Join-Path $destination "PrismShade-LogView.exe") -Force
+} else {
+    Write-Warning "PrismShade-LogView.exe was not built; the sealed logs will have no reader"
+}
 
 Step "Building the single-file launcher"
 $exe = Join-Path $destination "PrismShade.exe"
