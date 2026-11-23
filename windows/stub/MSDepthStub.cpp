@@ -624,6 +624,23 @@ static void export_colour_bind(std::uint32_t count, ID3D11RenderTargetView *cons
       publish_colour_status(12, nullptr);   // 12: detached from the context
       return;
    }
+   // The read-only route never learned the chain's shape, and every later check
+   // compares against it - so without this the lane returned silently on every
+   // bind and wrote no status at all. Ask the chain once.
+   if (gSwapWidth == 0 || gSwapHeight == 0) {
+      DXGI_SWAP_CHAIN_DESC shape{};
+      __try {
+         if (gSwapchain != nullptr && SUCCEEDED(gSwapchain->GetDesc(&shape))) {
+            gSwapWidth = shape.BufferDesc.Width;
+            gSwapHeight = shape.BufferDesc.Height;
+         }
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+      if (gSwapWidth == 0 || gSwapHeight == 0) {
+         publish_colour_status(13, nullptr);   // 13: chain shape unknown
+         return;
+      }
+   }
    if (!colour_due()) return;
    if (targets != nullptr && count > 0) {
       export_target_view(targets[0], gFrame.load(std::memory_order_relaxed));
