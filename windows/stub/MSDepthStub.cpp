@@ -611,9 +611,19 @@ static void export_colour_bind(std::uint32_t count, ID3D11RenderTargetView *cons
    // Off unless the overlay asks. The lane was destabilising the client while it
    // was always-on, and depth shares this detour; a word in the bridge page keeps
    // the work off until the consumer is ready for it.
-   if (!gBridge.usable() || gBridge.size < 0x1E88) return;
+   if (!gBridge.usable() || gBridge.size < 0x1E88) {
+      publish_colour_status(10, nullptr);   // 10: no bridge / page too small
+      return;
+   }
    if (*reinterpret_cast<volatile std::uint64_t *>(
-          static_cast<std::uintptr_t>(gBridge.base) + 0x1E80) == 0) return;
+          static_cast<std::uintptr_t>(gBridge.base) + 0x1E80) == 0) {
+      publish_colour_status(11, nullptr);   // 11: overlay has not asked
+      return;
+   }
+   if (gDevice == nullptr || gContext == nullptr) {
+      publish_colour_status(12, nullptr);   // 12: detached from the context
+      return;
+   }
    if (!colour_due()) return;
    if (targets != nullptr && count > 0) {
       export_target_view(targets[0], gFrame.load(std::memory_order_relaxed));

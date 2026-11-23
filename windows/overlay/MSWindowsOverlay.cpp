@@ -1138,6 +1138,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                case ColorReasonSharedHandle: why = "shared-handle"; break;
                case ColorReasonAcquire: why = "acquire"; break;
                case ColorReasonRelease: why = "release"; break;
+               case 8: why = "no-back-buffer"; break;
+               case 9: why = "back-buffer-fault"; break;
+               case 10: why = "no-bridge"; break;
+               case 11: why = "not-asked"; break;
+               case 12: why = "no-device"; break;
                default: break;
             }
             std::fprintf(log, "COLOUR none reason=%s dxgi-format=%u samples=%u\n",
