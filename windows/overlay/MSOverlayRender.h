@@ -16,7 +16,10 @@ class OverlayRender {
 public:
    ~OverlayRender();
    bool initialize(HWND window, std::uint64_t adapter);
-   bool resize(UINT width, UINT height);
+   // `renderHeight` is the height the swap chain renders at. When it is larger
+   // than the window, Present scales the result down to the window: effects run
+   // at the higher resolution and the display gets the smaller, cleaner image.
+   bool resize(UINT width, UINT height, UINT renderHeight = 0);
    bool import_color(const ColorFrame &frame);
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
    // `top` becomes the scene color. There is no depth on this path.
