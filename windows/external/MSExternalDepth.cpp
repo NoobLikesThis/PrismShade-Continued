@@ -492,11 +492,44 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
       state.resolved = manual_map_bridge_address(pid, &state.bridge, &size)
          && state.bridge != 0
          && size > BridgeSharedColorOffset + sizeof(BridgeSharedColor);
+      if (state.resolved) {
+         // The colour lane is off in the stub unless the consumer asks for it. The
+         // depth host owns the bridge page, so it is the one that asks.
+         static bool asked = false;
+         if (!asked) {
+            asked = true;
+            const std::uint64_t want = 1;
+            WriteProcessMemory(state.process,
+               reinterpret_cast<LPVOID>(state.bridge + 0x1E80), &want, sizeof(want), nullptr);
+         }
+      }
       if (!state.resolved) {
          static int resolveNoise = 0;
          if (resolveNoise++ < 3) { std::printf("EXTERNAL shared-read bridge-not-found pid=%u\n", pid);
             std::fflush(stdout); }
          return false;
+      }
+   }
+   // The stub's own counters, read from the same page. Without them a session
+   // that publishes nothing cannot be told apart from a detour that never ran.
+   {
+      static std::uint64_t last[8]{};
+      std::uint64_t counters[8]{};
+      if (ReadProcessMemory(state.process,
+             reinterpret_cast<LPCVOID>(state.bridge + 0x5A0), counters, sizeof(counters), nullptr)) {
+         bool changed = false;
+         for (int index = 0; index < 8; ++index) {
+            if (counters[index] != last[index]) changed = true;
+         }
+         if (changed) {
+            std::memcpy(last, counters, sizeof(last));
+            std::printf("COUNTERS om33=%llu om34=%llu clear=%llu views=%llu tries=%llu ok=%llu shader=%llu\n",
+               static_cast<unsigned long long>(counters[0]), static_cast<unsigned long long>(counters[1]),
+               static_cast<unsigned long long>(counters[2]), static_cast<unsigned long long>(counters[3]),
+               static_cast<unsigned long long>(counters[4]), static_cast<unsigned long long>(counters[5]),
+               static_cast<unsigned long long>(counters[6]));
+            std::fflush(stdout);
+         }
       }
    }
    BridgeSharedDepth record{};
