@@ -3373,6 +3373,17 @@ std::string refresh_text(double refresh)
    return refresh > 0.0 ? whole_number(refresh) + " Hz" : std::string("its refresh rate");
 }
 
+// Frame generation is an environment switch set by the controller or the window,
+// so it is read once: it cannot change while the overlay is running.
+bool frame_generation_on()
+{
+   static const bool enabled = [] {
+      wchar_t value[8]{};
+      return GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", value, 8) > 0 && value[0] == L'1';
+   }();
+   return enabled;
+}
+
 void frame_rate_card()
 {
    MenuState &menu = state();
@@ -3386,7 +3397,11 @@ void frame_rate_card()
 
       double game_rate = stats.game.rate();
       double overlay_rate = stats.overlay.rate();
-      float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, 30.0}) * 1.1);
+      // What frame generation actually adds up to: the rate the display receives,
+      // sampled from the overlay's presented count rather than inferred.
+      const bool framegen = frame_generation_on();
+      const double generated_rate = stats.shown.rate();
+      float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, generated_rate, 30.0}) * 1.1);
 
       for (float value : stats.game.history()) {
          scale = std::max(scale, value * 1.1f);
@@ -3396,7 +3411,14 @@ void frame_rate_card()
          scale = std::max(scale, value * 1.1f);
       }
 
-      float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
+      if (framegen) {
+         for (float value : stats.shown.history()) {
+            scale = std::max(scale, value * 1.1f);
+         }
+      }
+
+      const int columns = framegen ? 3 : 2;
+      float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * (columns - 1)) / columns;
       std::string game_detail = over_game ? frame_time(game_rate) : std::string("Shown over the game");
 
       shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
@@ -3404,6 +3426,14 @@ void frame_rate_card()
       ImGui::SameLine(0.0f, style.ItemSpacing.x);
       shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
                       scale, width);
+
+      if (framegen) {
+         char detail[64]{};
+         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "%.0f generated", std::max(0.0, generated_rate - game_rate));
+         ImGui::SameLine(0.0f, style.ItemSpacing.x);
+         shell_stat("##framegen", "Frame gen", whole_number(generated_rate), "FPS", detail,
+                         stats.shown.history(), scale, width);
+      }
 
       ImGui::Spacing();
 
