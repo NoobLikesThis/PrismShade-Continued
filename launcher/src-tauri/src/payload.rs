@@ -148,6 +148,21 @@ pub(crate) fn target_folder() -> Option<PathBuf> {
    Some(base.join("PrismShade").join("kit"))
 }
 
+// The kit only exists while the app runs. Called on the way out, after the
+// controller and overlay have stopped, so the binaries are not left in a folder
+// for anyone to open; the encrypted payload inside the executable is the only
+// at-rest copy.
+pub fn discard() -> bool {
+   let Some(folder) = target_folder() else { return false };
+   if !folder.is_dir() {
+      return true;
+   }
+   // A file the session still holds open fails the whole remove; try the tree, then
+   // report what happened rather than pretending it is gone.
+   let _ = std::fs::remove_dir_all(&folder);
+   !folder.exists()
+}
+
 // Zip entries are data: a name with a drive, an absolute path or a `..` in it is a
 // refused order, not a file to write outside the folder we own.
 fn safe_relative(name: &Path) -> Option<PathBuf> {
