@@ -305,6 +305,9 @@ struct MenuState {
    char search[64] = "";
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
+   // Save-as: the name typed in the dialog, and whether the modal is up.
+   bool preset_save_open = false;
+   char preset_save_name[64] = "";
    // The technique whose row is being dragged, zero when none.
    std::uint64_t dragging = 0;
    Removal removal;
@@ -855,6 +858,85 @@ void step_preset(effect_runtime *runtime, int direction)
 
    runtime->set_current_preset_path(files[next].u8string().c_str());
    menu.preset_dirty = false;
+}
+
+// Writes the state under a new name in the preset folder and switches to it, so
+// the next change keeps landing in the file the person just made.
+bool save_preset_as(effect_runtime *runtime, const char *name)
+{
+   MenuState &menu = state();
+   std::string clean(name);
+
+   while (!clean.empty() && (clean.back() == ' ' || clean.back() == '.')) {
+      clean.pop_back();
+   }
+
+   if (clean.empty()) {
+      return false;
+   }
+
+   for (char &character : clean) {
+      if (std::strchr("\\/:*?\"<>|", character) != nullptr) {
+         character = '_';
+      }
+   }
+
+   const fs::path current = fs::u8path(current_preset_path(runtime));
+   const fs::path folder = current.parent_path();
+   const fs::path target = folder / fs::u8path(clean + ".ini");
+
+   runtime->set_current_preset_path(target.u8string().c_str());
+   runtime->save_current_preset();
+   menu.preset_dirty = false;
+   menu.preset_files = preset_files(folder);
+   return true;
+}
+
+// Copies the current preset to wherever the person points. The preset is saved
+// first, so the file that leaves is the one on screen.
+bool export_preset(effect_runtime *runtime)
+{
+   const fs::path current = fs::u8path(current_preset_path(runtime));
+
+   if (current.empty()) {
+      return false;
+   }
+
+   runtime->save_current_preset();
+
+   IFileSaveDialog *dialog = nullptr;
+   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))
+       || dialog == nullptr) {
+      return false;
+   }
+
+   const COMDLG_FILTERSPEC filters[] = {
+      {L"ReShade presets (*.ini)", L"*.ini"},
+      {L"All files (*.*)", L"*.*"},
+   };
+
+   dialog->SetFileTypes(2, filters);
+   dialog->SetDefaultExtension(L"ini");
+   dialog->SetFileName(current.stem().c_str());
+   dialog->SetTitle(L"Export preset");
+
+   bool saved = false;
+   if (SUCCEEDED(dialog->Show(static_cast<HWND>(runtime->get_hwnd())))) {
+      IShellItem *item = nullptr;
+      if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+         PWSTR path = nullptr;
+         if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr) {
+            std::error_code error;
+            fs::copy_file(current, fs::path(path), fs::copy_options::overwrite_existing, error);
+            saved = !error;
+            CoTaskMemFree(path);
+         }
+         item->Release();
+      }
+   }
+
+   dialog->Release();
+   return saved;
 }
 
 struct PickResult {
@@ -1448,10 +1530,29 @@ void preset_row(effect_runtime *runtime)
    ImGui::SetItemTooltip("Next preset");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   float picker_width = ImGui::GetContentRegionAvail().x - (button + style.ItemInnerSpacing.x) * 2.0f;
+   // Four controls beside the arrows now: import, save as, export, reload.
+   float picker_width = ImGui::GetContentRegionAvail().x - (button + style.ItemInnerSpacing.x) * 4.0f;
    preset_picker(runtime, picker_width);
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
    import_button(runtime, button);
+   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+
+   if (material_button(MS_ICON_FLOPPY "##save_preset_as", ImVec2(button, button))) {
+      MenuState &menu = state();
+      menu.preset_save_open = true;
+      const fs::path current = fs::u8path(current_preset_path(runtime));
+      std::snprintf(menu.preset_save_name, sizeof(menu.preset_save_name), "%s copy", current.stem().u8string().c_str());
+      ImGui::OpenPopup("Save preset as");
+   }
+
+   ImGui::SetItemTooltip("Save the current effects and values under a new name.");
+   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+
+   if (material_button(MS_ICON_FOLDER "##export_preset", ImVec2(button, button))) {
+      export_preset(runtime);
+   }
+
+   ImGui::SetItemTooltip("Export the current preset to a file you choose, to share or to keep.");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
    if (material_button(MS_ICON_REFRESH "##reload", ImVec2(button, button))) {
@@ -1460,6 +1561,30 @@ void preset_row(effect_runtime *runtime)
    }
 
    ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since ReShade started.");
+
+   if (ImGui::BeginPopupModal("Save preset as", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+      MenuState &menu = state();
+      ImGui::TextUnformatted("Name for this preset");
+      ImGui::SetNextItemWidth(280.0f);
+      const bool entered = ImGui::InputText("##preset_save_name", menu.preset_save_name, sizeof(menu.preset_save_name),
+         ImGuiInputTextFlags_EnterReturnsTrue);
+
+      if (entered || ImGui::Button("Save")) {
+         if (save_preset_as(runtime, menu.preset_save_name)) {
+            menu.preset_save_open = false;
+            ImGui::CloseCurrentPopup();
+         }
+      }
+
+      ImGui::SameLine();
+
+      if (ImGui::Button("Cancel")) {
+         menu.preset_save_open = false;
+         ImGui::CloseCurrentPopup();
+      }
+
+      ImGui::EndPopup();
+   }
 }
 
 // Places `moved` where `target` is in ReShade's render order, which the
@@ -3285,13 +3410,6 @@ void frame_rate_card()
       shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
                        &prefs.fps_counter);
 
-      if (shell_toggle_row("##pass_order", "Record pass order",
-              "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
-              "session. Used to find where the game draws its interface; costs one file write per bind while on.",
-              &prefs.pass_order_log)) {
-         sync_pass_order_flag(prefs);
-      }
-
       static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
       int corner = static_cast<int>(prefs.fps_corner);
 
@@ -4324,6 +4442,10 @@ void initialize(const fs::path &addon_directory)
    menu.addon_directory = addon_directory;
    menu.prefs_file = addon_directory / kPrefsFileName;
    load_prefs(menu.prefs_file, menu.prefs);
+   // The pass-order page switch is gone; make sure a flag left by an older build
+   // cannot keep the stub writing files.
+   menu.prefs.pass_order_log = false;
+   sync_pass_order_flag(menu.prefs);
    // Every launch starts with PrismShade; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;

@@ -674,6 +674,11 @@ static bool begin(Session &session, bool control)
 static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
+   // This is the path a launcher-started session takes, and it used to skip the
+   // session settings: frame generation and output scaling ran on defaults while
+   // Session.ini said otherwise. The overlay inherits this process's environment,
+   // so the values have to be set before CreateProcess, same as start().
+   apply_session_settings(directory);
    const auto executable = directory / OverlayExecutable;
    std::wstring command = L"\"" + executable.wstring() + L"\"";
    STARTUPINFOW info{};
