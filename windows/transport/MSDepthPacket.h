@@ -95,6 +95,10 @@ struct BridgeSharedDepth {
    std::uint32_t height;
    std::uint32_t format;
    std::uint32_t reserved;
+   // The colour lane's last branch, written by the same record so a consumer that
+   // already reads depth cannot miss it. 255 means the lane never ran at all.
+   std::uint32_t colourReason;
+   std::uint32_t colourReserved;
 };
 
 // The client's backbuffer, copied on the same Present call that publishes depth.

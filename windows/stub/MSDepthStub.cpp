@@ -338,6 +338,8 @@ void **copy_table(void *object)
    return copy;
 }
 
+static volatile std::uint32_t gColourReason = 255;
+
 void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t height,
    std::uint32_t format, std::uint64_t frame)
 {
@@ -357,6 +359,7 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    // client's own rate, so a stale or missing value must read as zero, not as
    // noise that decodes into a plausible number.
    record->reserved = gFramePeriodMicroseconds;
+   record->colourReason = gColourReason;
    MemoryBarrier();   // every field is visible before the sequence goes even
    record->sequence = record->sequence + 1;
 }
@@ -390,6 +393,7 @@ static std::uint32_t colour_format(DXGI_FORMAT format)
 
 static void publish_colour_status(std::uint32_t reason, const D3D11_TEXTURE2D_DESC *desc)
 {
+   gColourReason = reason;
    if (!gBridge.usable()) return;
    if (gBridge.size < pw::BridgeColorStatusOffset + sizeof(pw::BridgeColorStatus)) return;
    auto *record = reinterpret_cast<volatile pw::BridgeColorStatus *>(

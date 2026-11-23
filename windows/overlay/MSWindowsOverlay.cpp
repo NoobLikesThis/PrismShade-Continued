@@ -1144,6 +1144,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                case 11: why = "not-asked"; break;
                case 12: why = "no-device"; break;
                case 13: why = "no-chain-shape"; break;
+               case 255: why = "never-ran"; break;
                default: break;
             }
             std::fprintf(log, "COLOUR none reason=%s dxgi-format=%u samples=%u\n",

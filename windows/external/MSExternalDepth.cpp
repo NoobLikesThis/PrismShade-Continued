@@ -593,6 +593,9 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
    }
    // The reason the lane refused, for the log the overlay writes.  Zero when it
    // published, so a live colour record never carries a refusal code.
+   if (header.colorHandle == 0 && record.colourReason != 0) {
+      header.colorReserved = record.colourReason & 0xFFU;
+   }
    BridgeColorStatus colorStatus{};
    if (header.colorHandle == 0
       && ReadProcessMemory(state.process,

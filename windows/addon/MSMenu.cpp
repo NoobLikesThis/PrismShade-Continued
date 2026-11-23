@@ -2361,6 +2361,8 @@ void library_rows(effect_runtime *runtime, const FrameData &frame)
       ++shown;
       ImGui::PushID(entry.relative.u8string().c_str());
       if (material_button("Load")) {
+         reshade::log::message(reshade::log::level::info,
+            ("Library load pressed: " + entry.relative.u8string()).c_str());
          add_library_effect(runtime, entry);
       }
       ImGui::SameLine();
@@ -4229,8 +4231,12 @@ static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entr
    if (error) {
       menu.notice = "Could not load " + entry.name + ": " + error.message();
       menu.notice_at = ImGui::GetTime();
+      reshade::log::message(reshade::log::level::error,
+         ("Library copy failed: " + entry.relative.u8string() + ": " + error.message()).c_str());
       return false;
    }
+   reshade::log::message(reshade::log::level::info,
+      ("Library copied to " + (target / relative).u8string()).c_str());
 
    append_loaded(relative);
    menu.pending_effect = ascii_lower(entry.name);
