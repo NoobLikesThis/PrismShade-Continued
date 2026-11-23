@@ -43,7 +43,7 @@ def sections(data, pe, nsec, opt, optsz):
     return dirs, sbase, out
 
 
-def build_stub(stub_va, text_va, text_size, key, original_entry):
+def build_stub(stub_va, text_va, text_size, key, original_entry, gate_on_reason=True):
     """The entry trampoline.
 
     It decrypts only on DLL_PROCESS_ATTACH / process start (RDX == 1), because the
@@ -59,9 +59,12 @@ def build_stub(stub_va, text_va, text_size, key, original_entry):
     lea_at = len(stub)
     stub += b'\x48\x8D\x1D\x00\x00\x00\x00'  # lea rbx,[rip+0]
     stub += b'\x48\x81\xEB' + struct.pack('<I', (stub_va + lea_at + 7) & 0xFFFFFFFF)
-    stub += b'\x48\x83\xFA\x01'                             # cmp rdx, 1
-    jne_at = len(stub)
-    stub += b'\x75\x00'                                       # jne past decrypt
+    if gate_on_reason:
+        stub += b'\x48\x83\xFA\x01'                          # cmp rdx, 1
+        jne_at = len(stub)
+        stub += b'\x75\x00'                                    # jne past decrypt
+    else:
+        jne_at = None
     stub += b'\x48\x89\xD9'                                  # mov rcx, rbx
     stub += b'\x48\x81\xC1' + struct.pack('<I', text_va)
     stub += b'\x48\xBA' + struct.pack('<Q', text_size)        # mov rdx, size
@@ -71,7 +74,8 @@ def build_stub(stub_va, text_va, text_size, key, original_entry):
     stub += b'\x48\xFF\xCA'                                  # dec rdx
     stub += b'\x75\xF6'                                       # jnz -10
     after = len(stub)
-    stub[jne_at + 1] = (after - (jne_at + 2)) & 0xFF
+    if jne_at is not None:
+        stub[jne_at + 1] = (after - (jne_at + 2)) & 0xFF
     stub += b'\x48\x89\xD8'                                  # mov rax, rbx
     stub += b'\x48\x05' + struct.pack('<I', original_entry & 0xFFFFFFFF)
     stub += b'\x41\x58'                                       # pop r8
@@ -125,7 +129,9 @@ def pack(source, target, key):
 
     new_va = align(max(s['va'] + max(s['vsize'], s['rsize']) for s in secs), 0x1000)
     raw_at = align(len(data), 0x200)
-    stub = build_stub(new_va, text['va'], span, key, entry)
+    characteristics, = struct.unpack_from('<H', data, pe + 22)
+    is_dll = (characteristics & 0x2000) != 0
+    stub = build_stub(new_va, text['va'], span, key, entry, gate_on_reason=is_dll)
     raw_size = align(len(stub), 0x200)
     data += b'\0' * (raw_at - len(data))
     data += stub + b'\0' * (raw_size - len(stub))
