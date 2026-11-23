@@ -19,6 +19,7 @@ Limits, stated plainly - this is not a commercial virtualiser:
 It raises the cost of a static read; it does not make the image unreadable.
 """
 
+import os
 import struct
 import sys
 
@@ -43,34 +44,41 @@ def sections(data, pe, nsec, opt, optsz):
 
 
 def build_stub(stub_va, text_va, text_size, key, original_entry):
-    # 48 8D 1D 00 00 00 00   lea rbx,[rip+0]      rbx = address after this insn
-    # 48 81 EB imm32         sub rbx, imm32       rbx = image base
-    # 48 89 D9               mov rcx, rbx
-    # 48 81 C1 imm32         add rcx, text_va
-    # 48 BA imm64            mov rdx, text_size
-    # B0 key                 mov al, key
-    # 30 01                  xor [rcx], al
-    # 48 FF C1               inc rcx
-    # 48 FF CA               dec rdx
-    # 75 F6                  jnz -10
-    # 48 89 D8               mov rax, rbx
-    # 48 05 imm32            add rax, original_entry
-    # FF E0                  jmp rax
+    """The entry trampoline.
+
+    It decrypts only on DLL_PROCESS_ATTACH / process start (RDX == 1), because the
+    loader calls the entry again for detach and a second XOR would re-encrypt the
+    code under the CRT's feet. RCX/RDX/R8 carry the startup arguments and RBX is
+    callee-saved, so all four are preserved around the work.
+    """
     stub = bytearray()
-    stub += b'\x48\x8D\x1D\x00\x00\x00\x00'
-    stub += b'\x48\x81\xEB' + struct.pack('<I', (stub_va + 7) & 0xFFFFFFFF)
-    stub += b'\x48\x89\xD9'
+    stub += b'\x53'                            # push rbx
+    stub += b'\x51'                            # push rcx
+    stub += b'\x52'                            # push rdx
+    stub += b'\x41\x50'                       # push r8
+    lea_at = len(stub)
+    stub += b'\x48\x8D\x1D\x00\x00\x00\x00'  # lea rbx,[rip+0]
+    stub += b'\x48\x81\xEB' + struct.pack('<I', (stub_va + lea_at + 7) & 0xFFFFFFFF)
+    stub += b'\x48\x83\xFA\x01'                             # cmp rdx, 1
+    jne_at = len(stub)
+    stub += b'\x75\x00'                                       # jne past decrypt
+    stub += b'\x48\x89\xD9'                                  # mov rcx, rbx
     stub += b'\x48\x81\xC1' + struct.pack('<I', text_va)
-    stub += b'\x48\xBA' + struct.pack('<Q', text_size)
-    stub += b'\xB0' + bytes([key])
-    stub += b'\x30\x01'
-    stub += b'\x48\xFF\xC1'
-    stub += b'\x48\xFF\xCA'
-    stub += b'\x75\xF6'
-    stub += b'\x48\x89\xD8'
+    stub += b'\x48\xBA' + struct.pack('<Q', text_size)        # mov rdx, size
+    stub += b'\xB0' + bytes([key])                             # mov al, key
+    stub += b'\x30\x01'                                       # xor [rcx], al
+    stub += b'\x48\xFF\xC1'                                  # inc rcx
+    stub += b'\x48\xFF\xCA'                                  # dec rdx
+    stub += b'\x75\xF6'                                       # jnz -10
+    after = len(stub)
+    stub[jne_at + 1] = (after - (jne_at + 2)) & 0xFF
+    stub += b'\x48\x89\xD8'                                  # mov rax, rbx
     stub += b'\x48\x05' + struct.pack('<I', original_entry & 0xFFFFFFFF)
-    stub += b'\xFF\xE0'
-    assert len(stub) == 57, len(stub)
+    stub += b'\x41\x58'                                       # pop r8
+    stub += b'\x5A'                                            # pop rdx
+    stub += b'\x59'                                            # pop rcx
+    stub += b'\x5B'                                            # pop rbx
+    stub += b'\xFF\xE0'                                       # jmp rax
     return bytes(stub)
 
 
@@ -122,7 +130,9 @@ def pack(source, target, key):
     data += b'\0' * (raw_at - len(data))
     data += stub + b'\0' * (raw_size - len(stub))
 
-    name = b'.pks\0\0\0\0'
+    # The section is the one landmark left if it keeps a fixed name. Eight random
+    # lowercase letters, different every build.
+    name = ('.' + ''.join(chr(97 + b % 26) for b in os.urandom(7))).encode('latin1')[:8].ljust(8, b'\0')
     header = bytearray(40)
     header[0:8] = name
     struct.pack_into('<I', header, 8, len(stub))

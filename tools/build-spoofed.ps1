@@ -350,6 +350,17 @@ if ($signingRequested) {
 # Last, after scrubbing and section renaming, because both rewrite the image. The
 # key is per build; the entry point moves to a decryptor that runs before anything
 # else in our code.
+# The stub is mapped into the client, so it carries the same treatment: encrypted
+# code, decryptor entry, random section name. The self test proves a packed stub
+# still loads and passes its controls.
+$stubFile = Join-Path $staging "PrismShadeDepthStub.dll"
+if (Test-Path $stubFile) {
+    Step "Packing the depth stub"
+    $stubKey = Get-Random -Minimum 1 -Maximum 255
+    & $python "tools/pe_pack.py" $stubFile $stubFile ("0x{0:x2}" -f $stubKey)
+    if ($LASTEXITCODE -ne 0) { throw "pe_pack failed for the stub" }
+}
+
 $runtime = Join-Path $staging "PrismShadeRuntime.exe"
 if (Test-Path $runtime) {
     Step "Packing the runtime"
