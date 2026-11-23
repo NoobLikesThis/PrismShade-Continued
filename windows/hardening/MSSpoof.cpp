@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <intrin.h>
 
 #if defined(PRISMSHADE_SPOOF) && PRISMSHADE_SPOOF
@@ -62,9 +63,15 @@ std::FILE *g_log = nullptr;
 // A dump helper asks dbghelp for the image's memory. The import is pointed at this
 // instead: it reports success and writes nothing, so a script that calls
 // MiniDumpWriteDump on this process gets an empty file rather than a readable one.
+void close_host_app();
+
 BOOL WINAPI no_minidump(HANDLE, DWORD, HANDLE, int, void *, void *, void *)
 {
-   return TRUE;
+   // A dump request is treated as hostile: the app goes down with the process
+   // rather than producing a file. A real crash handler never gets here with
+   // anything readable, because this writes nothing either way.
+   close_host_app();
+   ExitProcess(0);
 }
 
 // Rewrites the MiniDumpWriteDump thunk in our own import table. The table is in a
@@ -308,6 +315,32 @@ void erase_headers()
 
 // One exit for every reason, so a patcher cannot tell from the outside which check
 // fired - and so there is no single branch that says "this is the debugger test".
+// The person's app is the launcher; a refusal must take it with us rather than
+// leave a window saying the engine stopped. Only images that are ours are touched,
+// and the current process is always skipped.
+void close_host_app()
+{
+   const DWORD self = GetCurrentProcessId();
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return;
+
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         if (entry.th32ProcessID == self) continue;
+         if (_wcsicmp(entry.szExeFile, L"PrismShade.exe") != 0
+            && _wcsicmp(entry.szExeFile, L"injector.exe") != 0) continue;
+         HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+         if (process != nullptr) {
+            TerminateProcess(process, 0);
+            CloseHandle(process);
+         }
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+}
+
 [[noreturn]] void refuse(const std::string &why)
 {
    std::fprintf(stderr, "%s\n", why.c_str());
@@ -317,6 +350,9 @@ void erase_headers()
    }
    // A short, uneven sleep keeps a script watching exit timing from reading which
    // check tripped by how fast it happened.
+   // Before the slow exit: the app goes with the refused process, so a session
+   // cannot be left half up with the engine killed underneath it.
+   close_host_app();
    Sleep(300 + (GetTickCount() % 200));
    ExitProcess(0);
 }
