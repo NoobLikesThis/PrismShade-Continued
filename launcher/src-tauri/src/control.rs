@@ -11,10 +11,10 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 // no longer carries a switch for it: a session without depth is not a session this
 // launcher starts.
 pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
-   let injector = kit_dir.join("injector.exe");
+   let injector = kit_dir.join("PrismShadeRuntime.exe");
 
    if !injector.is_file() {
-      return Err("injector.exe is not in the kit folder".to_string());
+      return Err("PrismShadeRuntime.exe is not in the kit folder".to_string());
    }
 
    let mut command = Command::new(&injector);
@@ -34,7 +34,7 @@ pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
    command
       .spawn()
       .map(|_| ())
-      .map_err(|error| format!("could not start injector.exe: {error}"))
+      .map_err(|error| format!("could not start PrismShadeRuntime.exe: {error}"))
 }
 
 pub fn open_overlay(
@@ -47,6 +47,9 @@ pub fn open_overlay(
 
    let mut command = Command::new(kit_dir.join(name));
    command.current_dir(kit_dir);
+   if name == "PrismShadeRuntime.exe" {
+      command.arg("--overlay");
+   }
    if output_height > 0 {
       // The overlay grows its window to this height and scales the captured frame
       // into it; zero removes the variable so a previous session cannot leak in.

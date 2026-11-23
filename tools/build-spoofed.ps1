@@ -107,7 +107,7 @@ if ($NoGuard) {
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
-    & cmake --build $build --config Release --target overlay injector prismshade-logview --parallel
+    & cmake --build $build --config Release --target overlay injector runtime prismshade-logview --parallel
     if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
 
     Step "Checking the protected data matches the sources"
@@ -130,7 +130,7 @@ if (-not $NoGuard) {
     Step "Sealing .text with a guard checksum"
     Push-Location $root
     try {
-        & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $spoofArtifacts "injector.exe")
+        & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "PrismShadeRuntime.exe")
         if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
     } finally {
         Pop-Location
@@ -209,10 +209,7 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
 # Files that make a kit work, and nothing that only helped us build it.
 $wanted = @(
-    "prismshade-injector.exe",
-    "prismshade-depth.exe",
-    "prismshade-depth-host.exe",
-    "prismshade-render.exe",
+    "PrismShadeRuntime.exe",
     "PrismShadeRuntime.dll",
     "PrismShadeLoaderControl.dll",
     "PrismShadeLoaderReject.dll",
@@ -270,9 +267,12 @@ foreach ($name in $wanted) {
     Copy-Item $source (Join-Path $staging $name) -Force
 }
 
-# The spoofed pair replaces the plain ones in the kit.
-Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
-Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
+# The merged image replaces every executable of ours in the kit. The launcher,
+# the controller, the overlay and the depth supervisor are all this one file.
+if (-not (Test-Path (Join-Path $spoofArtifacts "PrismShadeRuntime.exe"))) {
+    throw "missing from the spoofed build: PrismShadeRuntime.exe"
+}
+Copy-Item (Join-Path $spoofArtifacts "PrismShadeRuntime.exe") (Join-Path $staging "PrismShadeRuntime.exe") -Force
 
 # The depth stub is built only in the normal tree; the spoof tree does not carry
 # that target. Take it from the build output by name and print its hash, because a

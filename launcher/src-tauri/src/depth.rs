@@ -8,7 +8,7 @@ use std::time::Duration;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // The host binary and the stub image it maps.  Both live in the kit folder.
-const HOST: &str = "prismshade-injector.exe";
+const HOST: &str = "PrismShadeRuntime.exe";
 const STUB: &str = "PrismShadeDepthStub.dll";
 // The image the stub is disguised as while it is mapped: a system DLL every
 // client already loads, so the mapping is unremarkable in the module list.
@@ -122,6 +122,7 @@ fn supervise(kit_dir: &Path) {
 fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<std::process::ExitStatus, String> {
    let executable = kit_dir.join(HOST);
    let mut command = Command::new(&executable);
+   command.arg("host");
    command
       .current_dir(kit_dir)
       // The mapper only commits the bridge page and starts the stub's own entry

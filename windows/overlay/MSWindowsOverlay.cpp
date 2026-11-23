@@ -645,7 +645,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
+int prismshade_overlay_main(HINSTANCE instance)
 {
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
@@ -667,6 +667,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(log, "ERROR command line parsing error=%lu\n", GetLastError()); return 1; }
+   // Started as one of the merged image's roles: the mode flag is ours, not the
+   // overlay's.
+   if (count > 1 && std::wcscmp(arguments[1], L"--overlay") == 0) {
+      ++arguments;
+      --count;
+   }
    const OverlayLaunch launch = overlay_launch(count, arguments);
    LocalFree(arguments);
    if (launch.mode == OverlayMode::Invalid) { std::fputs("ERROR invalid launch arguments\n", log); return 2; }

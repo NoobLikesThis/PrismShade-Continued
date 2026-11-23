@@ -275,6 +275,14 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
    }
 }
 
+// The merged image: every role is this same file, relaunched with a mode flag.
+static std::filesystem::path runtime_image()
+{
+   wchar_t path[32768]{};
+   if (GetModuleFileNameW(nullptr, path, 32768) == 0) return {};
+   return std::filesystem::path(path);
+}
+
 static void defaults()
 {
    const auto preset = directory / L"PrismShadePreset.ini";
@@ -650,8 +658,8 @@ static bool begin(Session &session, bool control)
    if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
    apply_session_settings(directory);
-   const auto overlay = directory / OverlayExecutable;
-   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
+   const auto overlay = runtime_image();
+   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --overlay --check " : L"\" --overlay --pid ") + std::to_wstring(session.pid);
    STARTUPINFOW startupInfo{};
    startupInfo.cb = sizeof(startupInfo);
    PROCESS_INFORMATION process{};
@@ -682,8 +690,8 @@ static void start_renderer(Session &session)
    // Session.ini said otherwise. The overlay inherits this process's environment,
    // so the values have to be set before CreateProcess, same as start().
    apply_session_settings(directory);
-   const auto executable = directory / OverlayExecutable;
-   std::wstring command = L"\"" + executable.wstring() + L"\"";
+   const auto executable = runtime_image();
+   std::wstring command = L"\"" + executable.wstring() + L"\" --overlay";
    STARTUPINFOW info{};
    info.cb = sizeof(info);
    PROCESS_INFORMATION process{};
@@ -795,7 +803,7 @@ static void serve_control(HANDLE pipe)
    while (WaitForSingleObject(controlStopped.get(), 0) != WAIT_OBJECT_0) {
       if (!pipe_connect(pipe, controlStopped.get(), 500)) continue;
       ControlMessage request{};
-      if (control_request(pipe, request, directory / OverlayExecutable, controlStopped.get())) {
+      if (control_request(pipe, request, runtime_image(), controlStopped.get())) {
          ControlMessage response{};
          bool changed = request.operation != ControlOperation::Report;
          {
@@ -975,7 +983,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          RECT bounds{};
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
-            const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
+            const bool requiredFiles = std::filesystem::exists(runtime_image())
                && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");
@@ -1136,7 +1144,7 @@ void seal_logs_at_exit()
 
 }
 
-int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
+int prismshade_controller_main(HINSTANCE instance)
 {
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
