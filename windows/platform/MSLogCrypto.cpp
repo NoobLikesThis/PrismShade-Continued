@@ -17,7 +17,7 @@
 namespace prismshade::logging {
 namespace {
 
-constexpr unsigned char kMagic[4] = {'P', 'S', 'L', '1'};
+constexpr unsigned char kMagic[4] = {'P', 'S', 'L', '2'};
 constexpr std::size_t kIvBytes = 16;
 constexpr std::size_t kKeyBytes = 32;
 
@@ -119,11 +119,16 @@ bool available()
    return key_bytes(key);
 }
 
+// Appends the file's current contents as one sealed record. The writer's file is
+// truncated after this, so each pass carries only what was written since the last
+// one; records are joined on read, which keeps the history without ever holding
+// the whole log in memory twice.
 bool encrypt_file(const std::filesystem::path &source, const std::filesystem::path &target)
 {
    if (!available()) return false;
    std::vector<unsigned char> plain;
    if (!read_all(source, plain)) return false;
+   if (plain.empty()) return true;
 
    unsigned char key[kKeyBytes]{};
    key_bytes(key);
@@ -133,9 +138,13 @@ bool encrypt_file(const std::filesystem::path &source, const std::filesystem::pa
    std::vector<unsigned char> sealed;
    if (!aes_crypt(true, key, iv, plain.data(), plain.size(), sealed)) return false;
 
-   std::ofstream file(target, std::ios::binary | std::ios::trunc);
+   std::error_code sizeError;
+   const bool fresh = std::filesystem::file_size(target, sizeError) == 0 || sizeError;
+   std::ofstream file(target, std::ios::binary | std::ios::app);
    if (!file) return false;
-   file.write(reinterpret_cast<const char *>(kMagic), sizeof(kMagic));
+   if (fresh) file.write(reinterpret_cast<const char *>(kMagic), sizeof(kMagic));
+   const std::uint32_t length = static_cast<std::uint32_t>(sealed.size());
+   file.write(reinterpret_cast<const char *>(&length), sizeof(length));
    file.write(reinterpret_cast<const char *>(iv), static_cast<std::streamsize>(kIvBytes));
    file.write(reinterpret_cast<const char *>(sealed.data()), static_cast<std::streamsize>(sealed.size()));
    return file.good();
@@ -146,26 +155,31 @@ bool decrypt_file(const std::filesystem::path &source, std::string &text)
    if (!available()) return false;
    std::vector<unsigned char> bytes;
    if (!read_all(source, bytes)) return false;
-   if (bytes.size() <= sizeof(kMagic) + kIvBytes) return false;
+   if (bytes.size() < sizeof(kMagic) + 4) return false;
    if (std::memcmp(bytes.data(), kMagic, sizeof(kMagic)) != 0) return false;
 
    unsigned char key[kKeyBytes]{};
    key_bytes(key);
-   const unsigned char *iv = bytes.data() + sizeof(kMagic);
-   const unsigned char *body = iv + kIvBytes;
-   const std::size_t bodySize = bytes.size() - sizeof(kMagic) - kIvBytes;
 
-   std::vector<unsigned char> plain;
-   if (!aes_crypt(false, key, iv, body, bodySize, plain)) return false;
+   text.clear();
+   std::size_t at = sizeof(kMagic);
+   while (at + 4 <= bytes.size()) {
+      std::uint32_t length = 0;
+      std::memcpy(&length, bytes.data() + at, sizeof(length));
+      at += 4;
+      if (length == 0 || at + kIvBytes + length > bytes.size()) return false;
+      const unsigned char *iv = bytes.data() + at;
+      const unsigned char *body = iv + kIvBytes;
+      at += kIvBytes + length;
 
-   // BCrypt without padding returns whole blocks; the plaintext was padded to a
-   // block when it was sealed, so drop the PKCS#7 tail.
-   if (plain.empty()) return false;
-   const unsigned char pad = plain.back();
-   if (pad == 0 || pad > 16 || pad > plain.size()) return false;
-   plain.resize(plain.size() - pad);
-
-   text.assign(reinterpret_cast<const char *>(plain.data()), plain.size());
+      std::vector<unsigned char> plain;
+      if (!aes_crypt(false, key, iv, body, length, plain)) return false;
+      if (plain.empty()) continue;
+      const unsigned char pad = plain.back();
+      if (pad == 0 || pad > 16 || pad > plain.size()) return false;
+      plain.resize(plain.size() - pad);
+      text.append(reinterpret_cast<const char *>(plain.data()), plain.size());
+   }
    return true;
 }
 
