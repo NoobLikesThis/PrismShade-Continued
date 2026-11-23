@@ -2327,7 +2327,49 @@ void master_rows(effect_runtime *runtime){
                          "change until it is off again. Switching saves the preset and reloads every effect.");
 }
 
-static void draw_library(effect_runtime *runtime, const FrameData &frame);
+[[maybe_unused]] static void draw_library(effect_runtime *runtime, const FrameData &frame);
+static void refresh_library(const std::vector<TechniqueView> &techniques);
+static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entry);
+
+// Installed effects that are not in the search path, listed inside the same
+// scroll as the loaded ones. A row loads and compiles that single effect; nothing
+// else is touched.
+void library_rows(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   const ULONGLONG now = GetTickCount64();
+   if (menu.library_scanned == 0 || now - menu.library_scanned > 5000) {
+      refresh_library(frame.techniques);
+      menu.library_scanned = now;
+   }
+   if (menu.library.empty()) return;
+
+   const auto lower = [](std::string text) {
+      for (char &c : text) {
+         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      return text;
+   };
+
+   shell_divider();
+   ImGui::TextDisabled("Installed, not loaded - %d", static_cast<int>(menu.library.size()));
+   const std::string query = lower(menu.search);
+   int shown = 0;
+   for (const LibraryEntry &entry : menu.library) {
+      if (shown >= 400) break;
+      if (!query.empty() && lower(entry.name).find(query) == std::string::npos) continue;
+      ++shown;
+      ImGui::PushID(entry.relative.u8string().c_str());
+      if (material_button("Load")) {
+         add_library_effect(runtime, entry);
+      }
+      ImGui::SameLine();
+      ImGui::TextUnformatted(entry.name.c_str());
+      ImGui::SameLine();
+      ImGui::TextDisabled("%s", entry.relative.u8string().c_str());
+      ImGui::PopID();
+   }
+}
 
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
@@ -2385,20 +2427,12 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
 
    if (open) {
       effect_list(runtime, frame);
+      library_rows(runtime, frame);
    }
 
    ImGui::EndChild();
    shell_divider();
    master_rows(runtime);
-
-   // The rest of the installed library lives here, in the effects page, the way
-   // the macOS build shows it: listed, not compiled. Adding one copies it into the
-   // search path and reloads, which compiles just that effect.
-   ImGui::Spacing();
-
-   if (ImGui::CollapsingHeader("Installed, not loaded", ImGuiTreeNodeFlags_DefaultOpen)) {
-      draw_library(runtime, frame);
-   }
 }
 
 void open_folder(const fs::path &folder)
@@ -4224,7 +4258,7 @@ static void apply_pending_enable(effect_runtime *runtime, const FrameData &frame
    }
 }
 
-static void draw_library(effect_runtime *runtime, const FrameData &frame)
+[[maybe_unused]] static void draw_library(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
    const ULONGLONG now = GetTickCount64();
