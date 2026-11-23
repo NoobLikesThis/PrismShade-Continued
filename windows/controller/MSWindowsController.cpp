@@ -1114,6 +1114,28 @@ static bool redirect_output(const std::filesystem::path &file)
 
 #include "../platform/MSLogCrypto.h"
 
+#include "../platform/MSLogCrypto.h"
+
+namespace {
+
+std::filesystem::path g_log_folder;
+
+// Runs after the controller's own log object has closed, because locals in
+// wWinMain are destroyed before atexit handlers. stdout is moved to NUL first so
+// no file handle keeps the plain log open, then every remaining .log is sealed.
+void seal_logs_at_exit()
+{
+   if (!prismshade::logging::available() || g_log_folder.empty()) return;
+   std::fflush(stdout);
+   std::fflush(stderr);
+   FILE *sink = nullptr;
+   _wfreopen_s(&sink, L"NUL", L"w", stdout);
+   _wfreopen_s(&sink, L"NUL", L"w", stderr);
+   prismshade::logging::encrypt_previous(g_log_folder);
+}
+
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -1123,8 +1145,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // The previous session's logs are sealed with this build's key at start-up;
    // PrismShade-LogView.exe beside the installer reads them back. Nothing in a
    // distribution leaves the machine as readable text.
+   g_log_folder = directory / L"logs";
    if (prismshade::logging::available()) {
-      prismshade::logging::encrypt_previous(directory / L"logs");
+      prismshade::logging::encrypt_previous(g_log_folder);
+      std::atexit(seal_logs_at_exit);
    }
    ProcessLog processLog(directory, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
