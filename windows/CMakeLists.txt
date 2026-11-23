@@ -86,7 +86,7 @@ if(PRISMSHADE_SPOOF)
    message(STATUS "PrismShade: spoofed build")
    add_compile_definitions(PRISMSHADE_SPOOF=1)
 endif()
-add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp hardening/MSIntegrity.cpp)
+add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp hardening/MSIntegrity.cpp hardening/MSVirtualMachine.cpp)
 if(PRISMSHADE_SPOOF)
    # End-to-end check of the guard: guard the binary, run it, patch .text, run it
    # again and expect the refusal. Built only in the spoofed tree.
@@ -372,7 +372,10 @@ endif()
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
-   add_executable(prismshade-logcrypt-test tests/MSLogCryptoTests.cpp platform/MSLogCrypto.cpp)
+   add_executable(prismshade-vm-test tests/MSVirtualMachineTests.cpp hardening/MSVirtualMachine.cpp)
+target_compile_features(prismshade-vm-test PRIVATE cxx_std_17)
+
+add_executable(prismshade-logcrypt-test tests/MSLogCryptoTests.cpp platform/MSLogCrypto.cpp)
 target_compile_features(prismshade-logcrypt-test PRIVATE cxx_std_17)
 target_compile_definitions(prismshade-logcrypt-test PRIVATE PRISMSHADE_LOG_KEY_HEX="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
 target_link_libraries(prismshade-logcrypt-test PRIVATE bcrypt)

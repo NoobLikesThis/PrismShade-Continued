@@ -1,5 +1,6 @@
 ﻿#include "MSSpoof.h"
 #include "MSIntegrity.h"
+#include "MSVirtualMachine.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -420,6 +421,17 @@ void apply(const char *where, bool eraseHeaders)
       if ((reasons & 2) != 0) refuse(kNoPatch.open());
       if ((reasons & 4) != 0) refuse(kNoHook.open());
       refuse(kNoDebugger.open());
+   }
+
+   // The sealed program is the one check whose logic is not x64 in this image. A
+   // patched handler or blob returns a different value and the process refuses.
+   {
+      std::size_t count = 0;
+      const auto *program = vm::sealed_program(count);
+      std::uint64_t value = 0;
+      if (!vm::run(program, count, 0x5EED5EED5EED5EEDULL, value) || value != vm::kExpectedResult) {
+         refuse(kNoPatch.open());
+      }
    }
 
    hide_thread(ntdll);
