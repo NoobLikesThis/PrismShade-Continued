@@ -281,16 +281,6 @@ if (-not (Test-Path $spoofStub)) { $spoofStub = Join-Path (Join-Path $build "Rel
 if (-not (Test-Path $spoofStub)) { throw "missing from the spoofed build: PrismShadeDepthStub.dll" }
 Copy-Item $spoofStub (Join-Path $staging "PrismShadeDepthStub.dll") -Force
 
-# The depth stub is built only in the normal tree; the spoof tree does not carry
-# that target. Take it from the build output by name and print its hash, because a
-# stale stub in the kit looks exactly like a working one until a session proves it
-# is not.
-$stubSource = Join-Path $normalArtifacts "PrismShadeDepthStub.dll"
-if (-not (Test-Path $stubSource)) { throw "missing from the build output: PrismShadeDepthStub.dll" }
-Copy-Item $stubSource (Join-Path $staging "PrismShadeDepthStub.dll") -Force
-$stubHash = (Get-FileHash (Join-Path $staging "PrismShadeDepthStub.dll") -Algorithm SHA256).Hash
-Write-Host ("kit stub {0} {1} bytes" -f $stubHash, (Get-Item (Join-Path $staging "PrismShadeDepthStub.dll")).Length)
-
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the
