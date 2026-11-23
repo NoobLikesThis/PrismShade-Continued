@@ -108,8 +108,12 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
    bool zero = false;
    std::size_t pc = 0;
    std::uint64_t steps = 0;
-   // A branch loop is a corrupt program, not a hung one.
-   const std::uint64_t budget = static_cast<std::uint64_t>(count) * 64 + 64;
+   // A branch loop is a corrupt program, not a hung one. The budget is per run, not
+   // per instruction: one byte of the fingerprint costs ten instructions, so a
+   // count-based allowance refused every buffer over ~108 bytes and the hardening
+   // check killed the process at start-up.
+   constexpr std::uint64_t kMaxSteps = 8ull * 1024 * 1024;
+   const std::uint64_t budget = kMaxSteps;
 
    while (pc < count && steps++ < budget) {
       const Instruction &instruction = program[pc];

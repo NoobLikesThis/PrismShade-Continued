@@ -123,6 +123,26 @@ int main()
       }
    }
 
+   // 6. The hardening check hashes 256 bytes at start-up. That is 2,560 loop steps
+   //    for a 17-instruction program; the old count-based budget refused it.
+   {
+      unsigned char sample[256];
+      for (int index = 0; index < 256; ++index) sample[index] = static_cast<unsigned char>(index * 37 + 11);
+      std::uint64_t reference = 1469598103934665603ULL;
+      for (unsigned char byte : sample) {
+         reference ^= byte;
+         reference *= 1099511628211ULL;
+      }
+      std::uint64_t computed = 0;
+      const bool ran = fingerprint(sample, sizeof(sample), computed);
+      ok = ok && ran && computed == reference;
+      if (!ran || computed != reference) {
+         std::printf("vm fingerprint256 failed: ran=%d got=%llu want=%llu fault pc=%d reason=%d\n",
+            ran ? 1 : 0, static_cast<unsigned long long>(computed),
+            static_cast<unsigned long long>(reference), last_fault().pc, last_fault().reason);
+      }
+   }
+
    std::printf("%s\n", ok ? "vm OK (sealed program, branch, refusal, seed dependence)" : "vm FAILED");
    return ok ? 0 : 1;
 }
