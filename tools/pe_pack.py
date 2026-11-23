@@ -88,9 +88,14 @@ def pack(source, target, key):
     size_headers, = struct.unpack_from('<I', data, opt + 60)
     dirs, sbase, secs = sections(data, pe, nsec, opt, optsz)
 
-    text = next((s for s in secs if s['name'] == '.text'), None)
+    # The shipped image has its section names randomised, so the entry point is the
+    # authority: the section that contains it is the code to pack.
+    text = next((s for s in secs
+                 if s['raw'] != 0 and s['va'] <= entry < s['va'] + max(s['vsize'], s['rsize'])), None)
+    if text is None:
+        text = next((s for s in secs if s['raw'] != 0 and (s['characteristics'] & 0x20000000)), None)
     if text is None or text['raw'] == 0:
-        raise SystemExit('no .text to pack')
+        raise SystemExit('no executable section to pack')
 
     if sbase + (nsec + 1) * 40 > size_headers:
         raise SystemExit('no room for another section header')
