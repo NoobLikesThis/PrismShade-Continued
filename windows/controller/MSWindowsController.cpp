@@ -1237,10 +1237,12 @@ int prismshade_controller_main(HINSTANCE instance)
    LocalFree(arguments);
    if (!observation) defaults();
    const bool runtimeWanted = hookCapture || attach || preparation;
-   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable)
-      || (runtimeWanted && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
+   // The merged image is this process, so it cannot be missing; only the in-process
+   // runtime and ReShade's files are checked against the folder.
+   const bool incompleteKit = runtimeWanted
+      && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
    if (!observation && incompleteKit) {
-      std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
+      std::fputs("ERROR kit is incomplete: missing PrismShadeRuntime.dll\n", stderr);
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
       return 1;
    }

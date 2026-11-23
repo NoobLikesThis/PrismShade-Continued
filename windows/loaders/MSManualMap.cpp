@@ -6563,8 +6563,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    DWORD seedRva = 0;
    // Slot 33 is the only OM slot this client calls; a body on slot 32 recorded
    // zero entries in 30 s, so the four-argument route is gone.
-   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookRva)
-       || !find_export_rva(laidOut.data(), laidOut.size(), nt, "gHostSeed", seedRva)) {
+   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "Nq7Vt2OmEntry", hookRva)
+       || !find_export_rva(laidOut.data(), laidOut.size(), nt, "Rt4Wm9SeedBlock", seedRva)) {
       log("PATCHOM exports-missing hook=%u seed=%u\n", hookRva, seedRva);
       return false;
    }
