@@ -111,6 +111,36 @@ void block_dumpers()
    }
 }
 
+// A security decision made by bytecode: the first 256 bytes of this image's code
+// section are hashed by the VM and by a C loop, and the two must agree. A patched
+// interpreter, a patched program or a patched code page all break the agreement.
+bool bytecode_integrity()
+{
+   const auto base = reinterpret_cast<const unsigned char *>(GetModuleHandleW(nullptr));
+   if (base == nullptr) return false;
+   const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+   const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   const auto *section = IMAGE_FIRST_SECTION(nt);
+   for (int index = 0; index < nt->FileHeader.NumberOfSections; ++index, ++section) {
+      if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0) continue;
+      const auto *code = base + section->VirtualAddress;
+      const std::size_t size = section->Misc.VirtualSize < 256 ? section->Misc.VirtualSize : 256;
+      if (size == 0) continue;
+
+      std::uint64_t reference = 1469598103934665603ULL;
+      for (std::size_t at = 0; at < size; ++at) {
+         reference ^= code[at];
+         reference *= 1099511628211ULL;
+      }
+
+      std::uint64_t computed = 0;
+      if (!vm::fingerprint(code, size, computed)) return false;
+      return computed == reference;
+   }
+   return false;
+}
+
 // Tools that exist to take a binary apart. Checked by process name, not by file
 // signature: a copy under another name is still one of these windows. The list is
 // deliberately short - a debugger, a disassembler, Cheat Engine, ReClass - so a
@@ -469,6 +499,8 @@ void apply(const char *where, bool eraseHeaders)
          refuse(kNoPatch.open());
       }
    }
+
+   if (!bytecode_integrity()) refuse(kNoPatch.open());
 
    hide_thread(ntdll);
    clear_hardware_breakpoints();

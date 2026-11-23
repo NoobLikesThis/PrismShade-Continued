@@ -58,6 +58,15 @@ constexpr std::size_t kMaxInstructions = 4096;
 bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
    std::uint64_t &result, const void *memory = nullptr, std::size_t memorySize = 0);
 
+// FNV-1a 64 of a buffer, computed by bytecode rather than by a C loop. The
+// interpreter, the program and the reads are all data; the result is compared with
+// a C reference by the caller, so a patched interpreter or program is caught.
+bool fingerprint(const void *data, std::size_t size, std::uint64_t &out);
+
+// Why the last run() returned false: instruction index and a small reason code.
+struct Fault { int pc = -1; int reason = 0; };
+const Fault &last_fault();
+
 // The program sealed into this build, used where a fake value would let a patch
 // through. Its result is compared with kExpectedResult in the hardening layer.
 const Instruction *sealed_program(std::size_t &count);

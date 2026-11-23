@@ -41,6 +41,13 @@ constexpr std::uint64_t mix(std::uint64_t seed)
 
 } // namespace
 
+namespace {
+Fault gFault;
+void fault(std::size_t pc, int reason) { gFault.pc = static_cast<int>(pc); gFault.reason = reason; }
+}
+
+const Fault &last_fault() { return gFault; }
+
 const std::uint64_t kExpectedResult = mix(0x5EED5EED5EED5EEDULL);
 
 const Instruction *sealed_program(std::size_t &count)
@@ -49,10 +56,51 @@ const Instruction *sealed_program(std::size_t &count)
    return kSealed;
 }
 
+bool fingerprint(const void *data, std::size_t size, std::uint64_t &out)
+{
+   if (data == nullptr || size == 0 || size > (1u << 20)) return false;
+
+   Instruction code[16]{};
+   std::size_t at = 0;
+   const auto emit = [&](Op op, int dst, int src, std::uint64_t imm = 0) {
+      code[at++] = Instruction{static_cast<std::uint8_t>(op),
+         static_cast<std::uint8_t>(dst), static_cast<std::uint8_t>(src), 0, imm};
+      return static_cast<int>(at - 1);
+   };
+   const auto patch = [&](int index, int target) {
+      code[index].immediate = static_cast<std::uint64_t>(
+         static_cast<std::int64_t>(target - index - 1));
+   };
+
+   emit(Op::Move, 1, 0);                                       // pointer = seed
+   emit(Op::MoveImmediate, 0, 0, 1469598103934665603ULL);
+   emit(Op::MoveImmediate, 2, 0, size);
+   emit(Op::MoveImmediate, 3, 0, 0);
+   emit(Op::MoveImmediate, 4, 0, 1099511628211ULL);
+   const int loop = static_cast<int>(at);
+   emit(Op::Compare, 3, 2);
+   const int done = emit(Op::JumpIfZero, 0, 0);
+   emit(Op::Move, 5, 1);
+   emit(Op::Add, 5, 3);
+   emit(Op::Load8, 6, 5);
+   emit(Op::Xor, 0, 6);
+   emit(Op::Multiply, 0, 4);
+   emit(Op::MoveImmediate, 5, 0, 1);
+   emit(Op::Add, 3, 5);
+   const int again = emit(Op::Jump, 0, 0);
+   patch(again, loop);
+   const int tail = static_cast<int>(at);
+   emit(Op::Return, 0, 0);
+   patch(done, tail);
+
+   return run(code, at, reinterpret_cast<std::uint64_t>(data), out, data, size);
+}
+
 bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
    std::uint64_t &result, const void *memory, std::size_t memorySize)
 {
-   if (program == nullptr || count == 0 || count > kMaxInstructions) return false;
+   gFault = Fault{};
+   if (program == nullptr || count == 0 || count > kMaxInstructions) { fault(static_cast<std::size_t>(-1), 1); return false; }
 
    std::uint64_t registers[kRegisters]{};
    registers[0] = seed;
@@ -65,7 +113,7 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
 
    while (pc < count && steps++ < budget) {
       const Instruction &instruction = program[pc];
-      if (instruction.dst >= kRegisters || instruction.src >= kRegisters) return false;
+      if (instruction.dst >= kRegisters || instruction.src >= kRegisters) { fault(pc, 2); return false; }
 
       switch (static_cast<Op>(instruction.op)) {
          case Op::Halt:
@@ -110,13 +158,16 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
             if (!taken) break;
             const auto displacement = static_cast<std::int64_t>(instruction.immediate);
             const auto next = static_cast<std::int64_t>(pc) + 1 + displacement;
-            if (next < 0 || static_cast<std::uint64_t>(next) >= count) return false;
+            if (next < 0 || static_cast<std::uint64_t>(next) >= count) { fault(pc, 3); return false; }
             pc = static_cast<std::size_t>(next);
             continue;
          }
          case Op::Jump: {
-            const auto next = static_cast<std::int64_t>(instruction.immediate);
-            if (next < 0 || static_cast<std::uint64_t>(next) >= count) return false;
+            // Relative, like the conditional jumps: the lifter patches one target
+            // form for every branch.
+            const auto next = static_cast<std::int64_t>(pc) + 1
+               + static_cast<std::int64_t>(instruction.immediate);
+            if (next < 0 || static_cast<std::uint64_t>(next) >= count) { fault(pc, 4); return false; }
             pc = static_cast<std::size_t>(next);
             continue;
          }
@@ -124,7 +175,7 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
             const auto address = static_cast<std::uintptr_t>(
                registers[instruction.src] + instruction.immediate);
             const auto low = reinterpret_cast<std::uintptr_t>(memory);
-            if (memory == nullptr || address < low || address - low >= memorySize) return false;
+            if (memory == nullptr || address < low || address - low >= memorySize) { fault(pc, 5); return false; }
             registers[instruction.dst] = *reinterpret_cast<const unsigned char *>(address);
             break;
          }
@@ -132,11 +183,13 @@ bool run(const Instruction *program, std::size_t count, std::uint64_t seed,
             result = registers[0];
             return true;
          default:
+            fault(pc, 6);
             return false;
       }
       ++pc;
    }
 
+   fault(static_cast<std::size_t>(pc), 7);   // ran out of budget or off the end
    return false;
 }
 
