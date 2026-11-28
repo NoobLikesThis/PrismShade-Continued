@@ -627,7 +627,7 @@ static LONG WINAPI report_fault(EXCEPTION_POINTERS *info)
    return EXCEPTION_EXECUTE_HANDLER;
 }
 
-int prismshade_host_main(int count, wchar_t **arguments)
+int wmain(int count, wchar_t **arguments)
 {
    SetUnhandledExceptionFilter(report_fault);
    try {
@@ -638,7 +638,7 @@ int prismshade_host_main(int count, wchar_t **arguments)
          return 1;
       }
       const auto directory = std::filesystem::path(executable).parent_path();
-      ProcessLog processLog({}, L"depth-host");
+      ProcessLog processLog(directory, L"depth-host");
       FixtureDiagnostics diagnostics(processLog.file());
       diagnostics.write("LOGS %s\n", processLog.directory().u8string().c_str());
       diagnostics.write("TEST LOG %s\n", processLog.path().u8string().c_str());

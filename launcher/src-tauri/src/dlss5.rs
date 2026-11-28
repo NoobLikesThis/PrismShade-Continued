@@ -32,10 +32,6 @@ const TECHNIQUE: &str = "DLSS5_Feed@DLSS5_Feed.fx";
 const MV_DEFINITION: &str = "DLSS5_MV_PROVIDER=5";
 const MAX_DOWNLOAD: u64 = 420 * 1024 * 1024;
 const RUNTIMES: [&str; 2] = ["nvngx_dlss.dll", "nvngx_dlssnr.dll"];
-const STATE_FILE: &str = "state.json";
-// DLSS 4.5 Super Resolution (DLAA only) or DLSS 5 with the neural pass.
-const MODE_45: &str = "dlss45";
-const MODE_5: &str = "dlss5";
 // The same two archive URLs the feeder's own installer uses, pinned here by whole-zip
 // SHA-256. Downloading at install time, never bundling, is the point: neither file is
 // ours to redistribute.
@@ -76,7 +72,6 @@ pub struct DlssStatus {
    pub runtimes: Vec<DlssFile>,
    pub installed: bool,
    pub enabled: bool,
-   pub mode: String,
    pub missing: Vec<String>,
 }
 
@@ -555,57 +550,7 @@ fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
 
 // ---------------------------------------------------------------------- install
 
-fn read_mode(root: &Path) -> String {
-   let Ok(text) = fs::read_to_string(root.join(STATE_FILE)) else {
-      return MODE_5.to_string();
-   };
-   let Some(at) = text.find("\"mode\"") else {
-      return MODE_5.to_string();
-   };
-   let rest = &text[at + 6..];
-   let Some(colon) = rest.find(':') else {
-      return MODE_5.to_string();
-   };
-   let rest = rest[colon + 1..].trim_start();
-   let Some(value) = rest.strip_prefix('"') else {
-      return MODE_5.to_string();
-   };
-   let Some(end) = value.find('"') else {
-      return MODE_5.to_string();
-   };
-   match &value[..end] {
-      MODE_45 => MODE_45.to_string(),
-      _ => MODE_5.to_string(),
-   }
-}
-
-fn write_state(root: &Path, mode: &str) {
-   let _ = fs::write(
-      root.join(STATE_FILE),
-      format!("{{\"installed\":true,\"mode\":\"{mode}\"}}\n"),
-   );
-}
-
-// Removes a file this module put there, restoring whatever it replaced. A file
-// the person brought themselves is left alone; it was never in the journal.
-fn drop_journaled(journal: &mut Journal, target: &Path) {
-   let key = target.to_string_lossy().to_string();
-   let Some(index) = journal.entries.iter().position(|entry| entry.target == key) else {
-      return;
-   };
-   let entry = journal.entries.remove(index);
-   match entry.backup {
-      Some(backup) if Path::new(&backup).is_file() => {
-         let _ = fs::copy(backup, target);
-      }
-      _ => {
-         let _ = fs::remove_file(target);
-      }
-   }
-}
-
-pub fn install(kit: &Path, mode: &str) -> Result<DlssStatus, String> {
-   let mode = if mode == MODE_45 { MODE_45 } else { MODE_5 };
+pub fn install(kit: &Path) -> Result<DlssStatus, String> {
    if !kit.join("prismshade-reshade.dll").is_file() {
       return Err("the kit is not on disk yet. Start PrismShade once, then install.".into());
    }
@@ -628,14 +573,9 @@ pub fn install(kit: &Path, mode: &str) -> Result<DlssStatus, String> {
    )?;
 
    let neural = neural_dir(&root).join("OptiScaler.dll");
-   let ini = kit.join("OptiScaler.ini");
-   if mode == MODE_5 && neural.is_file() {
-      // Not winmm.dll: the overlay imports winmm, so a local copy is loaded into
-      // its own process, where OptiScaler reported it could not reach the NGX
-      // consumer - and the frame it presented on top of ours is what doubled the
-      // UI. It ships beside the kit, inert, until a loader that works is found.
-      drop_journaled(&mut journal, &kit.join("winmm.dll"));
-      copy_journaled(&mut journal, &root, &neural, &kit.join("OptiScaler.dll"))?;
+   if neural.is_file() {
+      copy_journaled(&mut journal, &root, &neural, &kit.join("winmm.dll"))?;
+      let ini = kit.join("OptiScaler.ini");
       journal.remember(&root, &ini);
       // A fresh OptiScaler reads what it knows and fills the rest; these are the two
       // keys without which the neural pass is off.
@@ -643,23 +583,10 @@ pub fn install(kit: &Path, mode: &str) -> Result<DlssStatus, String> {
          &ini,
          "[DlssNr]\nEnabled=true\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
       );
-   } else if mode == MODE_45 {
-      // Plain DLAA: the driver answers NGX itself. Drop a neural consumer a
-      // previous DLSS 5 install left behind, or the pass would still run.
-      drop_journaled(&mut journal, &kit.join("winmm.dll"));
-      drop_journaled(&mut journal, &kit.join("nvngx_dlssnr.dll"));
-      if ini.is_file() {
-         journal.remember(&root, &ini);
-         let _ = fs::write(
-            &ini,
-            "[DlssNr]\nEnabled=false\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
-         );
-      }
    }
 
-   copy_journaled(&mut journal, &root, &files_dir(&root).join("nvngx_dlss.dll"), &kit.join("nvngx_dlss.dll"))?;
-   if mode == MODE_5 {
-      copy_journaled(&mut journal, &root, &files_dir(&root).join("nvngx_dlssnr.dll"), &kit.join("nvngx_dlssnr.dll"))?;
+   for runtime in RUNTIMES {
+      copy_journaled(&mut journal, &root, &files_dir(&root).join(runtime), &kit.join(runtime))?;
    }
 
    journal.save(&root);
@@ -672,9 +599,6 @@ pub fn install(kit: &Path, mode: &str) -> Result<DlssStatus, String> {
    }
 
    set_technique(kit, true)?;
-   // Remembered so a kit wiped by an update can be put back on the next start
-   // without asking: the person already chose to install it and in which mode.
-   write_state(&root, mode);
    Ok(status(Some(kit)))
 }
 
@@ -695,21 +619,8 @@ pub fn remove(kit: &Path) -> Result<DlssStatus, String> {
    }
 
    let _ = fs::remove_file(journal_path(&root));
-   let _ = fs::remove_file(root.join(STATE_FILE));
    let _ = fs::remove_dir_all(root.join("backup"));
    Ok(status(Some(kit)))
-}
-
-// An update replaces the kit, and the DLSS files lived in it. If the person had
-// installed, put the cached pieces back now so the in-game page does not vanish.
-pub fn reapply_if_installed(kit: &Path) {
-   let Ok(root) = root() else {
-      return;
-   };
-   if !root.join(STATE_FILE).is_file() || !kit.join("prismshade-reshade.dll").is_file() {
-      return;
-   }
-   let _ = install(kit, &read_mode(&root));
 }
 
 pub fn set_enabled(kit: &Path, enabled: bool) -> Result<DlssStatus, String> {
@@ -725,23 +636,21 @@ fn detect() -> String {
 
 pub fn status(kit: Option<&Path>) -> DlssStatus {
    let root = root().unwrap_or_default();
-   let mode = read_mode(&root);
-   let neural_mode = mode == MODE_5;
    let gpu_name = detect();
    let gpu_vendor = vendor_of(&gpu_name).to_string();
    let series50 = gpu_vendor == "NVIDIA" && is_series50(&gpu_name);
 
    let warning = if gpu_name.is_empty() {
-      Some("No display adapter was found. The DLSS feeder needs an NVIDIA RTX card.".to_string())
+      Some("No display adapter was found. DLSS 5 needs an NVIDIA RTX card.".to_string())
    } else if gpu_vendor != "NVIDIA" {
       Some(format!(
-         "DLSS needs an NVIDIA RTX card. {} is {}, so the feed cannot run.",
+         "DLSS 5 needs an NVIDIA RTX card. {} is {}, so the feed cannot run.",
          gpu_name,
          if gpu_vendor == "Unknown" { "not an NVIDIA card" } else { gpu_vendor.as_str() }
       ))
-   } else if neural_mode && !series50 {
+   } else if !series50 {
       Some(format!(
-         "DLSS 5's neural model was made for RTX 50 series. {} is not one. DLSS 4.5 Super Resolution works on this card; choose it above.",
+         "DLSS 5's neural model was made for RTX 50 series. {} is not one: the plain DLAA pass may run, but the neural pass can fail to create.",
          gpu_name
       ))
    } else {
@@ -756,16 +665,13 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
       .iter()
       .map(|name| {
          let present = files_dir(&root).join(name).is_file();
-         let needed = neural_mode || *name != "nvngx_dlssnr.dll";
          DlssFile {
             name: (*name).to_string(),
             present,
-            detail: if !needed {
-               "not needed for DLSS 4.5".into()
-            } else if present {
-               "downloaded".into()
+            detail: if present {
+               "supplied".into()
             } else {
-               "not downloaded".into()
+               "you provide this one".into()
             },
          }
       })
@@ -788,13 +694,13 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
 
    let mut missing = Vec::new();
    if !feeder_downloaded {
-      missing.push("DLSS feeder".to_string());
+      missing.push("DLSS 5 feeder".to_string());
    }
-   if neural_mode && !neural_downloaded {
+   if !neural_downloaded {
       missing.push("neural runtime".to_string());
    }
    for runtime in &runtimes {
-      if !runtime.present && (neural_mode || runtime.name != "nvngx_dlssnr.dll") {
+      if !runtime.present {
          missing.push(runtime.name.clone());
       }
    }
@@ -811,7 +717,6 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
       runtimes,
       installed,
       enabled,
-      mode,
       missing,
    }
 }
@@ -905,7 +810,7 @@ mod tests {
       fs::write(kit.join("PrismShadePreset.ini"), "Techniques=Color@Color.fx\nTechniqueSorting=\n").unwrap();
 
       download_feeder().expect("feeder download");
-      let installed = install(&kit, MODE_5).expect("install");
+      let installed = install(&kit).expect("install");
       assert!(installed.installed);
       assert!(kit.join("dlss5-feed.addon64").is_file());
       assert!(kit.join("reshade-shaders/Shaders/DLSS5_Feed.fx").is_file());

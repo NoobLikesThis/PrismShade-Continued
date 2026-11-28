@@ -104,7 +104,7 @@ bool control_exchange(const ControlMessage &request, ControlMessage &response,
    ULONG pid = 0;
    if (!GetNamedPipeServerProcessId(pipe.get(), &pid)) return false;
    Handle server(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-   if (!server || !same_account(server.get()) || !process_image_matches(server.get(), kit / L"PrismShadeRuntime.exe")) {
+   if (!server || !same_account(server.get()) || !process_image_matches(server.get(), kit / L"injector.exe")) {
       SetLastError(ERROR_ACCESS_DENIED);
       return false;
    }

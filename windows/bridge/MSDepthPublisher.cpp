@@ -35,25 +35,6 @@ void publisher_set_bridge(unsigned long long base, unsigned long long size)
    bridgeSize = usable ? size : 0;
 }
 
-void publisher_color_status(std::uint32_t reason, std::uint32_t dxgiFormat,
-   std::uint32_t samples, std::uint32_t width, std::uint32_t height)
-{
-   // No key: this record names why the lane refused and carries no handle.
-   if (bridgeBase == 0 || bridgeSize < BridgeColorStatusOffset + sizeof(BridgeColorStatus)) return;
-   auto *record = reinterpret_cast<volatile BridgeColorStatus *>(
-      static_cast<std::uintptr_t>(bridgeBase) + BridgeColorStatusOffset);
-   record->sequence = record->sequence + 1;
-   MemoryBarrier();
-   record->reason = reason;
-   record->dxgiFormat = dxgiFormat;
-   record->samples = samples;
-   record->width = width;
-   record->height = height;
-   record->reserved = 0;
-   MemoryBarrier();
-   record->sequence = record->sequence + 1;
-}
-
 void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    std::uint32_t height, std::uint32_t format, std::uint64_t frame)
 {
@@ -67,25 +48,6 @@ void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    record->width = bridge_field32(width, bridgeKey, BridgeLaneSharedWidth);
    record->height = bridge_field32(height, bridgeKey, BridgeLaneSharedHeight);
    record->format = bridge_field32(format, bridgeKey, BridgeLaneSharedFormat);
-   record->reserved = 0;
-   MemoryBarrier();
-   record->sequence = record->sequence + 1;
-}
-
-void publisher_shared_color(std::uint64_t handle, std::uint32_t width,
-   std::uint32_t height, std::uint32_t format, std::uint64_t adapter, std::uint64_t frame)
-{
-   if (bridgeBase == 0 || bridgeSize < BridgeSharedColorOffset + sizeof(BridgeSharedColor)) return;
-   auto *record = reinterpret_cast<volatile BridgeSharedColor *>(
-      static_cast<std::uintptr_t>(bridgeBase) + BridgeSharedColorOffset);
-   record->sequence = record->sequence + 1;
-   MemoryBarrier();
-   record->handle = bridge_field(handle, bridgeKey, BridgeLaneColorHandle);
-   record->frame = bridge_field(frame, bridgeKey, BridgeLaneColorFrame);
-   record->adapter = bridge_field(adapter, bridgeKey, BridgeLaneColorAdapter);
-   record->width = bridge_field32(width, bridgeKey, BridgeLaneColorWidth);
-   record->height = bridge_field32(height, bridgeKey, BridgeLaneColorHeight);
-   record->format = bridge_field32(format, bridgeKey, BridgeLaneColorFormat);
    record->reserved = 0;
    MemoryBarrier();
    record->sequence = record->sequence + 1;

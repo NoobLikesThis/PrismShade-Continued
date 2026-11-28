@@ -1,7 +1,6 @@
 import {
    RiAlertLine,
    RiCheckLine,
-   RiCloseCircleLine,
    RiDownloadLine,
    RiExternalLinkLine,
    RiFolderOpenLine,
@@ -31,7 +30,6 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
    const [busy, setBusy] = useState("");
    const [message, setMessage] = useState("");
    const [error, setError] = useState("");
-   const [mode, setMode] = useState<"dlss45" | "dlss5">("dlss5");
 
    const load = useCallback(() => {
       void dlss5Status(kitDir)
@@ -42,10 +40,6 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
    useEffect(() => {
       load();
    }, [load]);
-
-   useEffect(() => {
-      if (status) setMode(status.mode);
-   }, [status?.mode, status?.installed]);
 
    async function run(label: string, action: () => Promise<DlssStatus>, done: string) {
       if (busy) return;
@@ -89,20 +83,8 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                   Neural rendering for the frame PrismShade already presents, fed the depth the overlay already has.
                </p>
             </div>
-            <span className={status.installed ? "pill pill--good" : "pill"}>{status.installed ? `Installed · ${status.mode === "dlss45" ? "DLSS 4.5" : "DLSS 5"}` : "Not installed"}</span>
+            <span className={status.installed ? "pill pill--good" : "pill"}>{status.installed ? "Installed" : "Not installed"}</span>
          </div>
-
-         {status.installed && kitDir ? (
-            <button
-               className="button button--danger dlss-off"
-               type="button"
-               disabled={busy !== ""}
-               onClick={() => void run("Removing", () => dlss5Remove(kitDir), "DLSS removed. The kit is back to its previous files.")}
-            >
-               <RiCloseCircleLine size={20} aria-hidden="true" />
-               {busy === "Removing" ? "Turning DLSS off…" : "Turn off DLSS and remove it from the kit"}
-            </button>
-         ) : null}
 
          {status.warning ? (
             <div className="banner banner--bad dlss-warning">
@@ -112,11 +94,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
          ) : (
             <div className="banner banner--good dlss-warning">
                <RiCheckLine size={16} aria-hidden="true" />
-               <span>
-                  {status.mode === "dlss45"
-                     ? `${status.gpuName || "NVIDIA RTX"} — DLSS 4.5 Super Resolution is supported.`
-                     : `${status.gpuName || "RTX 50 series"} — the card DLSS 5 was built for.`}
-               </span>
+               <span>{status.gpuName || "RTX 50 series"} — the card DLSS 5 was built for.</span>
             </div>
          )}
 
@@ -128,35 +106,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                <span>Vendor</span>
                <strong>{status.gpuVendor}</strong>
                <span>Neural model</span>
-               <strong>{status.series50 ? "RTX 50 — supported" : "RTX 50 only — DLSS 5 warning"}</strong>
-            </div>
-         </section>
-
-         <section className="prefs__section">
-            <h2>Pipeline</h2>
-            <p className="muted">
-               DLSS 4.5 Super Resolution runs the 310.9.1 runtime for DLAA on any RTX card. DLSS 5 adds the
-               neural-rendering pass on top and needs an RTX 50 series GPU.
-            </p>
-            <div className="dlss-modes" role="radiogroup" aria-label="DLSS pipeline">
-               <button
-                  className={mode === "dlss45" ? "button button--primary" : "button"}
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === "dlss45"}
-                  onClick={() => setMode("dlss45")}
-               >
-                  DLSS 4.5 · Super Resolution
-               </button>
-               <button
-                  className={mode === "dlss5" ? "button button--primary" : "button"}
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === "dlss5"}
-                  onClick={() => setMode("dlss5")}
-               >
-                  DLSS 5 · neural rendering
-               </button>
+               <strong>{status.series50 ? "RTX 50 — supported" : "Not RTX 50 — warning shown"}</strong>
             </div>
          </section>
 
@@ -180,22 +130,9 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                   </span>
                )}
 
-               {ready && kitDir ? (
-                  <button
-                     className="button button--primary"
-                     type="button"
-                     disabled={busy !== ""}
-                     onClick={() => void run(
-                        "Installing",
-                        () => dlss5Install(kitDir, mode),
-                        `Installed ${mode === "dlss5" ? "DLSS 5" : "DLSS 4.5"}. Restart the overlay.`,
-                     )}
-                  >
-                     {status.installed && status.mode === mode
-                        ? "Reinstall"
-                        : status.installed
-                           ? `Switch to ${mode === "dlss5" ? "DLSS 5" : "DLSS 4.5"}`
-                           : `Install ${mode === "dlss5" ? "DLSS 5" : "DLSS 4.5"} to PrismShade`}
+               {ready && kitDir && !status.installed ? (
+                  <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Installing", () => dlss5Install(kitDir), "Installed into the kit. Restart the overlay.")}>
+                     Install to PrismShade
                   </button>
                ) : null}
 

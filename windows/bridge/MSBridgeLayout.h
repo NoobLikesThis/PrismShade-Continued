@@ -92,8 +92,4 @@ inline constexpr std::uintptr_t kDsvCandidates = 0xA08;   // 8 x u64: object can
 inline constexpr std::uintptr_t kDsvCount = 0xA50;        // u64: candidate count
 inline constexpr std::uintptr_t kSamplerMode = 0xA58;     // u64: 2 = armed
 
-// The client's own colour, beside the shared depth record (0x1DC0..0x1DF8).
-// Written on the Present thread, no worker and no pipe.
-inline constexpr std::uintptr_t kSharedColorPage = 0x1DC0;
-
 } // namespace psbridge

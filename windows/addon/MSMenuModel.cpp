@@ -314,8 +314,6 @@ bool matches_filter(std::string_view label, std::string_view effect_name, std::s
    return contains_ignoring_case(label, filter) || contains_ignoring_case(effect_name, filter);
 }
 
-bool looks_like_preset(std::string_view text);
-
 std::vector<std::filesystem::path> preset_files(const std::filesystem::path &directory)
 {
    std::vector<std::filesystem::path> files;
@@ -323,15 +321,6 @@ std::vector<std::filesystem::path> preset_files(const std::filesystem::path &dir
 
    for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
       bool is_preset = entry.is_regular_file(error) && entry.path().extension() == ".ini";
-      if (is_preset) {
-         // ReShade.ini and PrismShade.ini sit in the same folder; picking one as a
-         // preset clears the chain. Only a file that reads as a preset counts.
-         std::ifstream probe(entry.path(), std::ios::binary);
-         std::string head(4096, '\0');
-         probe.read(head.data(), static_cast<std::streamsize>(head.size()));
-         head.resize(static_cast<std::size_t>(probe.gcount()));
-         is_preset = looks_like_preset(head);
-      }
 
       if (is_preset) {
          files.push_back(entry.path());

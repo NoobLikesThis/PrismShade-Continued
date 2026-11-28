@@ -1196,13 +1196,11 @@ DWORD capture_start()
    if (installed) {
       diag_step("step=cs-restart-publishers\n");
       if (logFile) std::fputs("STAGE restart-publishers\n", logFile);
-      if (!publisher_start()) {
+      if (!publisher_start() || !color_publisher_start()) {
          publisher_stop();
+         color_publisher_stop();
          return ERROR_NOT_ENOUGH_MEMORY;
       }
-      // Colour is an optimisation. When its pipe cannot start the overlay keeps
-      // the window capture it already knows, so this must not fail the session.
-      color_publisher_start();
       for (std::size_t site = 0; site < active_hook_sites(hookTargets.size()); ++site)
       MH_QueueEnableHook(hookTargets[site]);
       MH_STATUS applied = MH_OK;
@@ -1519,8 +1517,7 @@ DWORD capture_start()
    const bool cpub = publishersOff ? pub : (pub && color_publisher_start());
    PS_CAPTURE_STAGE(820);
    diag_step(cpub ? "step=cs-cpub-ok\n" : "step=cs-cpub-fail\n");
-   (void)cpub;   // colour is optional; the bridge path publishes it beside depth
-   if (!pub) {
+   if (!cpub) {
       if (factoryHookTarget != 0 && !factoryHookCreated)
          return 100 + static_cast<DWORD>(lastHookStatus);
       PS_CAPTURE_STAGE(891);

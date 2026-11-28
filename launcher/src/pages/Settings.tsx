@@ -256,7 +256,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   }}
                />
             </Row>
-            <Row title="Output scale" text="Supersampling: the overlay renders above the game's window and Present scales the result down, so the effect chain works at the higher resolution. Costs one extra draw, nothing in the client.">
+            <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
                <Segmented
                   label="Output scale"
                   value={settings.outputScale}
@@ -264,26 +264,12 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                      { value: "off", label: "Off" },
                      { value: "p1080", label: "1080p" },
                      { value: "p1440", label: "1440p" },
-                     { value: "p2160", label: "4K" },
                   ]}
                   onChange={(outputScale) =>
                      update({ outputScale, frameGeneration: outputScale === "off" ? settings.frameGeneration : true })
                   }
                />
             </Row>
-            {settings.outputScale === "p2160" ? (
-               <p className="muted">
-                  4K supersampling only does anything when the display is smaller than 4K. On a 4K window it is a
-                  no-op; on a 1080p or 1440p window it renders the chain at 4K and the display throws most of it
-                  away, at four times the pixel cost.
-               </p>
-            ) : null}
-            {settings.outputScale === "p1440" ? (
-               <p className="muted">
-                  Supersamples on a 1080p or 1440p window; on a 1440p window it is a no-op. The cost is a full
-                  1440p render.
-               </p>
-            ) : null}
             <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">
                <Toggle
                   label="Frame generation"

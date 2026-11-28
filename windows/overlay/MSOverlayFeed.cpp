@@ -120,37 +120,11 @@ void OverlayFeed::receive_depth()
          const ULONGLONG staleMs = header.reason == DepthReason::DepthBytes ? 30000ULL : 1000ULL;
          if (header.frame <= lastFrame || now < header.capturedMilliseconds || now - header.capturedMilliseconds > staleMs) continue;
          lastFrame = header.frame;
-         {
-            std::lock_guard<std::mutex> guard(depthLock_);
-            depth_ = header;
-            pixels_.swap(pixels);
-            depthAvailable_ = true;
-            pipeDepthMilliseconds_.store(now);
-         }
-         // Colour published by the client on the same Present call. It rides the
-         // depth header, so there is no second pipe and no second hook.
-         if (header.colorHandle != 0 && header.colorWidth > 0 && header.colorHeight > 0) {
-            ColorFrame shared{};
-            shared.frame.flags = ColorValid | ViewportValid | KeyedMutex;
-            shared.frame.session = 1;
-            shared.frame.index = header.colorFrame;
-            shared.frame.generation = 1;
-            shared.frame.adapter = header.colorAdapter;
-            shared.frame.colorHandle = header.colorHandle;
-            shared.frame.colorWidth = header.colorWidth;
-            shared.frame.colorHeight = header.colorHeight;
-            // ViewportValid without dimensions is rejected by validate(), which is
-            // why every bridge colour frame was dropped before import.
-            shared.frame.viewportWidth = header.colorWidth;
-            shared.frame.viewportHeight = header.colorHeight;
-            shared.frame.colorFormat = static_cast<TextureFormat>(header.colorFormat);
-            shared.frame.acquireKey = 1;
-            shared.frame.releaseKey = 0;
-            shared.capturedMilliseconds = header.capturedMilliseconds;
-            std::lock_guard<std::mutex> guard(colorLock_);
-            color_ = shared;
-            colorConnected_ = true;
-         }
+         std::lock_guard<std::mutex> guard(depthLock_);
+         depth_ = header;
+         pixels_.swap(pixels);
+         depthAvailable_ = true;
+         pipeDepthMilliseconds_.store(now);
       }
       std::lock_guard<std::mutex> guard(depthLock_);
       depth_.reason = DepthReason::Stopped;
@@ -194,7 +168,7 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
             file = opened;
             last = 0;
             notedEmpty = false;
-            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth width height format\n",
+            std::fprintf(file, "# pass order for pid %lu: sequence kind targets depth\n",
                static_cast<unsigned long>(pid));
             std::fflush(file);
          }
@@ -252,8 +226,7 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    for (std::uint32_t sequence = from; sequence != header.write; ++sequence) {
       const ring::PassRingEntry &entry = entries[sequence % ring::kPassRingCapacity];
       if (entry.sequence != sequence) continue;   // overwritten before it was read
-      std::fprintf(file, "%u %u %u %u %u %u %u\n", entry.sequence, entry.kind, entry.targets,
-         entry.depth, entry.width, entry.height, entry.format);
+      std::fprintf(file, "%u %u %u %u\n", entry.sequence, entry.kind, entry.targets, entry.depth);
    }
    std::fflush(file);
    last = header.write;

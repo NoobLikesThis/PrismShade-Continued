@@ -15,7 +15,6 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <thread>
 #include <vector>
@@ -135,174 +134,6 @@ static void mirror_tree(const std::filesystem::path &from, const std::filesystem
    }
 }
 
-// ReShade compiles every .fx it can see at startup. Its SkipLoadingDisabledEffects
-// setting is documented but ignored by 6.8 - a session with one enabled effect
-// still compiled 665 files here. The reliable lever is the search path: mirror only
-// the effects the current preset names, so what is not in use is never compiled.
-[[maybe_unused]] static void mirror_preset_effects(const std::filesystem::path &person,
-   const std::filesystem::path &target, const std::filesystem::path &preset)
-{
-   std::error_code error;
-   std::filesystem::remove_all(target, error);
-   std::filesystem::create_directories(target, error);
-   if (error) return;
-
-   std::string text;
-   {
-      std::FILE *file = nullptr;
-      if (_wfopen_s(&file, preset.c_str(), L"rb") == 0 && file != nullptr) {
-         char buffer[8192];
-         std::size_t read = 0;
-         while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
-         std::fclose(file);
-      }
-   }
-
-   std::vector<std::string> wanted;
-   const std::string key = "Techniques=";
-   const std::size_t at = text.find(key);
-   if (at != std::string::npos) {
-      const std::size_t end = text.find('\n', at);
-      std::string line = text.substr(at + key.size(),
-         end == std::string::npos ? std::string::npos : end - (at + key.size()));
-      std::size_t start = 0;
-      while (start < line.size()) {
-         const std::size_t comma = line.find(',', start);
-         std::string token = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-         const std::size_t nameAt = token.find('@');
-         if (nameAt != std::string::npos) {
-            std::string name = token.substr(nameAt + 1);
-            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
-            for (char &character : name) {
-               if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-            }
-            if (!name.empty()) wanted.push_back(name);
-         }
-         if (comma == std::string::npos) break;
-         start = comma + 1;
-      }
-   }
-
-   const auto source = person / L"Shaders";
-   std::error_code walk;
-   for (std::filesystem::recursive_directory_iterator it(source, walk), last; !walk && it != last; it.increment(walk)) {
-      if (!it->is_regular_file(walk)) continue;
-      std::string name = it->path().filename().u8string();
-      for (char &character : name) {
-         if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-      }
-      if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
-
-      const std::filesystem::path relative = it->path().lexically_relative(source);
-      std::filesystem::path root;
-      if (!relative.empty() && *relative.begin() == L"Community") {
-         int parts = 0;
-         for (const auto &part : relative) {
-            root /= part;
-            if (++parts == 4) break;
-         }
-      } else {
-         root = relative.parent_path();
-      }
-
-      if (root.empty()) {
-         // A loose effect: its includes sit beside it at the folder's root.
-         std::filesystem::create_directories(target, walk);
-         if (!walk) link_file(it->path(), target / relative.filename());
-         continue;
-      }
-      mirror_tree(source / root, target / root);
-   }
-
-   // Loose headers never compile, and a loose effect may include them.
-   for (std::filesystem::directory_iterator it(person, walk), last; !walk && it != last; it.increment(walk)) {
-      if (!it->is_regular_file(walk)) continue;
-      if (_wcsicmp(it->path().extension().c_str(), L".fxh") != 0) continue;
-      link_file(it->path(), target / it->path().filename());
-   }
-}
-
-// Effects the person added from the in-game library. They live outside the preset
-// until they are enabled, but they were added on purpose, so they stay in the
-// search path across sessions.
-[[maybe_unused]] static void mirror_loaded_effects(const std::filesystem::path &person,
-   const std::filesystem::path &target)
-{
-   wchar_t profile[32768]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
-   const std::filesystem::path list = std::filesystem::path(profile) / L"PrismShade" / L"loaded-effects.txt";
-
-   FILE *file = nullptr;
-   if (_wfopen_s(&file, list.c_str(), L"rb") != 0 || file == nullptr) return;
-   std::string text;
-   char buffer[4096];
-   std::size_t read = 0;
-   while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
-   std::fclose(file);
-
-   const auto shaders = person / L"Shaders";
-   std::size_t start = 0;
-   while (start < text.size()) {
-      const std::size_t end = text.find('\n', start);
-      std::string line = text.substr(start, end == std::string::npos ? std::string::npos : end - start);
-      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-      start = end == std::string::npos ? text.size() : end + 1;
-      if (line.empty()) continue;
-
-      // A line from loaded-effects.txt is data, not a path to obey. Absolute paths
-      // and any `..` component are refused: a bare name resolved against the
-      // person's root produces `..` as the mirror root, and mirroring that prunes
-      // the kit's whole Shaders tree.
-      const std::filesystem::path entry(line);
-      if (entry.is_absolute()) continue;
-      bool escapes = false;
-      for (const auto &part : entry) {
-         if (part == L"..") { escapes = true; break; }
-      }
-      if (escapes) continue;
-
-      std::filesystem::path source = shaders / entry;
-      if (!std::filesystem::is_regular_file(source)) source = person / entry;
-      if (!std::filesystem::is_regular_file(source)) continue;
-
-      const std::filesystem::path relative = source.lexically_relative(shaders);
-      if (relative.empty() || *relative.begin() == L"..") {
-         // A loose file beside the library rather than inside it: one file and its
-         // headers, never a tree above the root.
-         std::error_code error;
-         std::filesystem::create_directories(target, error);
-         if (!error) link_file(source, target / source.filename());
-         continue;
-      }
-      std::filesystem::path root;
-      if (!relative.empty() && *relative.begin() == L"Community") {
-         int parts = 0;
-         for (const auto &part : relative) {
-            root /= part;
-            if (++parts == 4) break;
-         }
-      } else {
-         root = relative.parent_path();
-      }
-
-      if (root.empty()) {
-         std::error_code error;
-         std::filesystem::create_directories(target, error);
-         if (!error) link_file(source, target / relative.filename());
-         continue;
-      }
-      mirror_tree(shaders / root, target / root);
-   }
-}
-
-// The merged image: every role is this same file, relaunched with a mode flag.
-static std::filesystem::path runtime_image()
-{
-   wchar_t path[32768]{};
-   if (GetModuleFileNameW(nullptr, path, 32768) == 0) return {};
-   return std::filesystem::path(path);
-}
-
 static void defaults()
 {
    const auto preset = directory / L"PrismShadePreset.ini";
@@ -350,93 +181,73 @@ static void defaults()
       const std::filesystem::path person(userEffects);
       const auto shaders = directory / L"reshade-shaders" / L"Shaders";
 
-      // The preset ReShade actually has open, which is not necessarily the shipped
-      // one: the person may have switched to a saved look.
-      std::filesystem::path currentPreset = directory / L"PrismShadePreset.ini";
-      const std::string presetKey = "PresetPath=";
-      const std::size_t presetAt = text.find(presetKey);
-      if (presetAt != std::string::npos) {
-         const std::size_t presetEnd = text.find('\n', presetAt);
-         std::string value = text.substr(presetAt + presetKey.size(),
-            presetEnd == std::string::npos ? std::string::npos : presetEnd - (presetAt + presetKey.size()));
-         while (!value.empty() && (value.back() == '\r' || value.back() == ' ')) value.pop_back();
-         if (!value.empty()) {
-            const std::filesystem::path candidate(value);
-            currentPreset = candidate.is_absolute() ? candidate : directory / candidate;
+      mirror_tree(person / L"Shaders", shaders / L"User");
+      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
+
+      // An import drops the .fx straight into the folder, not into Shaders. Those live
+      // beside the mirrored tree, in Imported, so pruning one never touches the other.
+      const std::filesystem::path imported = shaders / L"Imported";
+      std::error_code created;
+      std::filesystem::create_directories(imported, created);
+
+      std::vector<std::wstring> loose;
+      std::error_code scan;
+      for (std::filesystem::directory_iterator it(person, scan), end; !scan && it != end; it.increment(scan)) {
+         if (!it->is_regular_file(scan)) continue;
+         const std::wstring extension = it->path().extension().wstring();
+         if (_wcsicmp(extension.c_str(), L".fx") != 0 && _wcsicmp(extension.c_str(), L".fxh") != 0) continue;
+
+         const std::wstring name = it->path().filename().wstring();
+         loose.push_back(name);
+         link_file(it->path(), imported / name);
+      }
+
+      // A loose effect the person deleted leaves its name behind otherwise.
+      std::error_code walk;
+      for (std::filesystem::directory_iterator it(imported, walk), end; !walk && it != end; it.increment(walk)) {
+         if (!it->is_regular_file(walk)) continue;
+         const std::wstring name = it->path().filename().wstring();
+         const bool present = std::any_of(loose.begin(), loose.end(), [&](const std::wstring &kept) {
+            return _wcsicmp(kept.c_str(), name.c_str()) == 0;
+         });
+         if (!present) {
+            std::error_code ignored;
+            std::filesystem::remove(it->path(), ignored);
          }
       }
-
-      // Compile only what the session uses. ReShade 6.8 compiles every effect it
-      // can see, and the full mirror made startup 3 minutes long - one effect on
-      // its own took 48 s. Everything installed still shows on the Library page and
-      // can be added there, which writes it into loaded-effects.txt.
-      mirror_preset_effects(person, shaders / L"User", currentPreset);
-      mirror_loaded_effects(person, shaders / L"User");
-      // Textures cost nothing until an effect samples them, and an effect that
-      // needs one is already compiled only while it is in the preset.
-      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
    }
 
-   // Effects are compiled at startup, one at a time. With a whole library mirrored
-   // into the kit that is hundreds of compiles before the first frame. ReShade can
-   // skip every effect the preset does not use and compile one the moment it is
-   // switched on; the cache lives beside the person's effects so an update that
-   // wipes the kit does not throw away everything already compiled.
-   wchar_t profilePath[32768]{};
-   std::wstring cacheFolder;
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profilePath, 32768) > 0) {
-      cacheFolder = std::wstring(profilePath) + L"\\PrismShade\\cache\\reshade";
-      std::error_code created;
-      std::filesystem::create_directories(cacheFolder, created);
+   const std::string key = MS_STR(0x0203, "EffectSearchPaths=");
+   const std::size_t line = text.find(key);
+   if (line != std::string::npos) {
+      const std::size_t end = text.find('\n', line);
+      const std::string current = text.substr(line + key.size(),
+         end == std::string::npos ? std::string::npos : end - (line + key.size()));
+      if (current == wanted) return;
+   } else if (text.empty()) {
+      // nothing to preserve; the block below writes a fresh file
    }
-   const std::string cacheValue = cacheFolder.empty()
-      ? std::string() : std::filesystem::path(cacheFolder).u8string();
-
-   const bool crlfFile = text.find("\r\n") != std::string::npos;
-   bool changed = false;
-   const auto set_value = [&](const std::string &name, const std::string &value) {
-      if (value.empty()) return;
-      const std::string prefix = name + "=";
-      const std::size_t at = text.find(prefix);
-      if (at != std::string::npos) {
-         const std::size_t end = text.find('\n', at);
-         const std::size_t stop = end == std::string::npos ? text.size() : end;
-         // Compare without the carriage return; a value that matches on CRLF must
-         // not rewrite the file on every session.
-         const bool crlf = stop > at && text[stop - 1] == '\r';
-         const std::size_t length = stop - at - prefix.size() - (crlf ? 1 : 0);
-         if (text.compare(at + prefix.size(), length, value) == 0) return;
-         text.replace(at, stop - at, prefix + value + (crlf ? "\r" : ""));
-      } else {
-         if (!text.empty() && text.back() != '\n') text += crlfFile ? "\r\n" : "\n";
-         text += prefix + value + (crlfFile ? "\r\n" : "\n");
-      }
-      changed = true;
-   };
 
    if (text.empty()) {
       FILE *file = open_file(config.c_str(), L"w");
       if (!file) return;
+      // Written in pieces: the template is a configuration map, and a format string
+      // with %s in it cannot be protected.
       std::fputs(MS_STR(0x0210, "[GENERAL]\nEffectSearchPaths="), file);
       std::fputs(wanted.c_str(), file);
       std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
-                               "PresetPath=.\\PrismShadePreset.ini\n"
-                               "SkipLoadingDisabledEffects=0\nNoEffectCache=0\n"), file);
-      if (!cacheValue.empty()) {
-         std::fputs("IntermediateCachePath=", file);
-         std::fputs(cacheValue.c_str(), file);
-         std::fputs("\n", file);
-      }
-      std::fputs(MS_STR(0x0212, "\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
+                               "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
       std::fclose(file);
       return;
    }
 
-   set_value(MS_STR(0x0213, "EffectSearchPaths"), wanted);
-   set_value("SkipLoadingDisabledEffects", "0");
-   set_value("NoEffectCache", "0");
-   set_value("IntermediateCachePath", cacheValue);
-   if (!changed) return;
+   const std::size_t at = text.find(key);
+   if (at != std::string::npos) {
+      const std::size_t end = text.find('\n', at);
+      text.replace(at, end == std::string::npos ? std::string::npos : end - at, key + wanted);
+   } else {
+      text += MS_STR(0x0204, "\nEffectSearchPaths=") + wanted + "\n";
+   }
 
    FILE *file = open_file(config.c_str(), L"w");
    if (!file) return;
@@ -502,7 +313,6 @@ struct RendererProcess {
    ProcessIdentity target{};
    ProcessIdentity identity{};
    Handle process;
-   ULONGLONG started = GetTickCount64();
 };
 
 static std::map<DWORD, RendererProcess> registeredRenderers;
@@ -521,23 +331,8 @@ static void collect_renderers()
       }
       std::printf("OVERLAY exited renderer=%u target=%u exit-observed=%u exit-code=%lu capture-ready=%u\n",
          renderer.identity.pid, renderer.target.pid, observed ? 1U : 0U, code, captureReady ? 1U : 0U);
-      // An overlay that dies within seconds of starting is almost always the
-      // neural consumer loaded into a process it does not fit. Take it out so the
-      // next Start still has FX, and say so.
-      if (code != 0 && GetTickCount64() - renderer.started < 10000) {
-         const auto neural = directory / L"winmm.dll";
-         const auto off = directory / L"winmm.dll.off";
-         std::error_code error;
-         if (std::filesystem::exists(neural, error)) {
-            std::filesystem::rename(neural, off, error);
-            if (!error) {
-               std::fputs("DLSS neural consumer disabled after an early overlay exit (winmm.dll.off)\n", stdout);
-               std::fflush(stdout);
-            }
-         }
-      }
       controlState.detach(renderer.target, renderer.identity);
-      if (captureReady) std::printf(MS_STR(0x0301, "STATUS Open %s target=%u\n"), utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
+      if (captureReady) std::printf("STATUS Open %s target=%u\n", utf8_path(OverlayExecutable).c_str(), renderer.target.pid);
       iterator = registeredRenderers.erase(iterator);
    }
 }
@@ -678,8 +473,8 @@ static bool begin(Session &session, bool control)
    if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
    apply_session_settings(directory);
-   const auto overlay = runtime_image();
-   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --overlay --check " : L"\" --overlay --pid ") + std::to_wstring(session.pid);
+   const auto overlay = directory / OverlayExecutable;
+   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
    STARTUPINFOW startupInfo{};
    startupInfo.cb = sizeof(startupInfo);
    PROCESS_INFORMATION process{};
@@ -705,13 +500,8 @@ static bool begin(Session &session, bool control)
 static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
-   // This is the path a launcher-started session takes, and it used to skip the
-   // session settings: frame generation and output scaling ran on defaults while
-   // Session.ini said otherwise. The overlay inherits this process's environment,
-   // so the values have to be set before CreateProcess, same as start().
-   apply_session_settings(directory);
-   const auto executable = runtime_image();
-   std::wstring command = L"\"" + executable.wstring() + L"\" --overlay";
+   const auto executable = directory / OverlayExecutable;
+   std::wstring command = L"\"" + executable.wstring() + L"\"";
    STARTUPINFOW info{};
    info.cb = sizeof(info);
    PROCESS_INFORMATION process{};
@@ -722,7 +512,7 @@ static void start_renderer(Session &session)
    }
    session.overlay.reset(process.hProcess);
    Handle thread(process.hThread);
-   std::printf(MS_STR(0x0300, "OVERLAY automatic start renderer=%lu target=%lu\n"), process.dwProcessId, session.pid);
+   std::printf("OVERLAY automatic start renderer=%lu target=%lu\n", process.dwProcessId, session.pid);
 }
 
 static BOOL CALLBACK close_window(HWND window, LPARAM pid)
@@ -823,7 +613,7 @@ static void serve_control(HANDLE pipe)
    while (WaitForSingleObject(controlStopped.get(), 0) != WAIT_OBJECT_0) {
       if (!pipe_connect(pipe, controlStopped.get(), 500)) continue;
       ControlMessage request{};
-      if (control_request(pipe, request, runtime_image(), controlStopped.get())) {
+      if (control_request(pipe, request, directory / OverlayExecutable, controlStopped.get())) {
          ControlMessage response{};
          bool changed = request.operation != ControlOperation::Report;
          {
@@ -1003,7 +793,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          RECT bounds{};
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
-            const bool requiredFiles = std::filesystem::exists(runtime_image())
+            const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
                && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");
@@ -1140,53 +930,13 @@ static bool redirect_output(const std::filesystem::path &file)
    return true;
 }
 
-#include "../platform/MSLogCrypto.h"
-
-#include "../platform/MSLogCrypto.h"
-
-namespace {
-
-std::filesystem::path g_log_folder;
-
-// Runs after the controller's own log object has closed, because locals in
-// wWinMain are destroyed before atexit handlers. stdout is moved to NUL first so
-// no file handle keeps the plain log open, then every remaining .log is sealed.
-void seal_logs_at_exit()
-{
-   if (!prismshade::logging::available() || g_log_folder.empty()) return;
-   std::fflush(stdout);
-   std::fflush(stderr);
-   FILE *sink = nullptr;
-   _wfreopen_s(&sink, L"NUL", L"w", stdout);
-   _wfreopen_s(&sink, L"NUL", L"w", stderr);
-   prismshade::logging::encrypt_previous(g_log_folder);
-}
-
-}
-
-int prismshade_controller_main(HINSTANCE instance)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
-   // The previous session's logs are sealed with this build's key at start-up;
-   // PrismShade-LogView.exe beside the installer reads them back. Nothing in a
-   // distribution leaves the machine as readable text.
-   g_log_folder = prismshade::windows::fallback_logs();
-   if (prismshade::logging::available()) {
-      prismshade::logging::encrypt_previous(g_log_folder);
-      std::atexit(seal_logs_at_exit);
-      // Idle for 500 ms and the file locks: the pass runs while the session is
-      // live, not only when it ends, so a kill costs at most half a second of text.
-      std::thread([] {
-         for (;;) {
-            Sleep(500);
-            prismshade::logging::encrypt_previous(g_log_folder);
-         }
-      }).detach();
-   }
-   ProcessLog processLog({}, L"injector");
+   ProcessLog processLog(directory, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
    prismshade::windows::spoof::apply("injector", true);
    if (!processLog.file()) {
@@ -1257,12 +1007,10 @@ int prismshade_controller_main(HINSTANCE instance)
    LocalFree(arguments);
    if (!observation) defaults();
    const bool runtimeWanted = hookCapture || attach || preparation;
-   // The merged image is this process, so it cannot be missing; only the in-process
-   // runtime and ReShade's files are checked against the folder.
-   const bool incompleteKit = runtimeWanted
-      && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll");
+   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable)
+      || (runtimeWanted && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
    if (!observation && incompleteKit) {
-      std::fputs(MS_STR(0x0302, "ERROR kit is incomplete: missing PrismShadeRuntime.dll\n"), stderr);
+      std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
       return 1;
    }

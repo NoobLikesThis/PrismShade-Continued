@@ -154,7 +154,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-int prismshade_depthview_main(int count, wchar_t **arguments)
+int wmain(int count, wchar_t **arguments)
 {
    const bool check = count == 3 && wcscmp(arguments[1], L"--check") == 0;
    if (count != 2 && !check) {

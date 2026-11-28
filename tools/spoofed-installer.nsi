@@ -225,11 +225,12 @@ Section "-Before install"
    Pop $1
    ReadRegStr $0 HKLM "${UNINSTKEY}" "InstallLocation"
    ${If} $0 != ""
-      ; eurotrucks2.exe is the game in this folder's naming scheme; never kill it.
-  nsExec::Exec 'taskkill /IM PrismShadeRuntime.exe /F'
+      nsExec::Exec 'taskkill /IM eurotrucks2.exe /F'
       Pop $1
-          Pop $1
-          Pop $1
+      nsExec::Exec 'taskkill /IM injector.exe /F'
+      Pop $1
+      nsExec::Exec 'taskkill /IM prismshade-injector.exe /F'
+      Pop $1
       Sleep 700
       !insertmacro stage_effects
       ; The kit only. user-effects is the person's own folder and outlives every

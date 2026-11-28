@@ -5,7 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
-export type OutputScale = "off" | "p1080" | "p1440" | "p2160";
+export type OutputScale = "off" | "p1080" | "p1440";
 export type CaptureFps = "thirty" | "sixty" | "oneTwenty";
 export interface Settings {
    onboarded: boolean;
@@ -264,7 +264,6 @@ export interface DlssStatus {
    runtimes: DlssFile[];
    installed: boolean;
    enabled: boolean;
-   mode: "dlss45" | "dlss5";
    missing: string[];
 }
 
@@ -288,8 +287,8 @@ export function dlss5AddFiles(paths: string[], kitDir: string | null): Promise<D
    return invoke<DlssStatus>("dlss5_add_files", { paths, kitDir });
 }
 
-export function dlss5Install(kitDir: string, mode: "dlss45" | "dlss5"): Promise<DlssStatus> {
-   return invoke<DlssStatus>("dlss5_install", { kitDir, mode });
+export function dlss5Install(kitDir: string): Promise<DlssStatus> {
+   return invoke<DlssStatus>("dlss5_install", { kitDir });
 }
 
 export function dlss5Remove(kitDir: string): Promise<DlssStatus> {

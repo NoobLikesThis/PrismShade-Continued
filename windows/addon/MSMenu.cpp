@@ -9,13 +9,10 @@
 #include <cstring>
 #include <cwchar>
 #include <iterator>
-#include <set>
 #include <string>
 #include <system_error>
-#include <vector>
 #include <utility>
 #include <unordered_map>
-#include <set>
 #include <vector>
 
 #include <objbase.h>
@@ -100,21 +97,10 @@ constexpr wchar_t kImportTitle[] = L"Import custom presets";
 
 enum class Page {
    home,
-   library,
    performance,
    dlss5,
    settings,
    about,
-};
-
-// One installed effect the overlay has not loaded. The library page lists these
-// without compiling them: adding one copies it into the live search path and
-// reloads, which is the moment it compiles.
-struct LibraryEntry {
-   std::string name;
-   fs::path relative;
-   fs::path source;
-   fs::path root;
 };
 
 // One technique as the page draws it.
@@ -264,15 +250,6 @@ struct FrameStats {
 
 struct MenuState {
    PresetImport preset_import;
-   // The library of installed effects that are not loaded.
-   std::vector<LibraryEntry> library;
-   char library_search[64] = "";
-   ULONGLONG library_scanned = 0;
-   std::string notice;
-   double notice_at = 0.0;
-   // An effect just added, to switch on once ReShade has compiled it.
-   std::string pending_effect;
-   std::string pending_technique;
    // What the last "Import .fx" said, and when, so the line fades like the others.
    std::string effect_import_notice;
    double effect_import_notice_at = 0.0;
@@ -305,9 +282,6 @@ struct MenuState {
    char search[64] = "";
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
-   // Save-as: the name typed in the dialog, and whether the modal is up.
-   bool preset_save_open = false;
-   char preset_save_name[64] = "";
    // The technique whose row is being dragged, zero when none.
    std::uint64_t dragging = 0;
    Removal removal;
@@ -807,8 +781,6 @@ void draw_effect_uniforms(effect_runtime *runtime, const std::vector<UniformView
    }
 }
 
-void mirror_preset_effects(const fs::path &preset);
-
 void preset_picker(effect_runtime *runtime, float width)
 {
    MenuState &menu = state();
@@ -834,89 +806,12 @@ void preset_picker(effect_runtime *runtime, float width)
       bool is_current = file == current;
 
       if (ImGui::Selectable(file.stem().u8string().c_str(), is_current)) {
-         mirror_preset_effects(file);
          runtime->set_current_preset_path(file.u8string().c_str());
-         runtime->reload_effect_next_frame(nullptr);
          menu.preset_dirty = false;
       }
    }
 
    ImGui::EndCombo();
-}
-
-// Copies the effects a preset names from the installed library into the live
-// search path before the preset is loaded. ReShade only compiles what it can see,
-// so without this a preset switch shows techniques that never resolve.
-void mirror_preset_effects(const fs::path &preset)
-{
-   FILE *file = nullptr;
-   if (_wfopen_s(&file, preset.c_str(), L"rb") != 0 || file == nullptr) return;
-
-   std::string text;
-   char buffer[8192];
-   std::size_t read = 0;
-   while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
-   std::fclose(file);
-
-   std::vector<std::string> wanted;
-   const std::string key = "Techniques=";
-   const std::size_t at = text.find(key);
-   if (at != std::string::npos) {
-      const std::size_t end = text.find('\n', at);
-      std::string line = text.substr(at + key.size(),
-         end == std::string::npos ? std::string::npos : end - (at + key.size()));
-      std::size_t start = 0;
-      while (start < line.size()) {
-         const std::size_t comma = line.find(',', start);
-         std::string token = line.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-         const std::size_t nameAt = token.find('@');
-         if (nameAt != std::string::npos) {
-            std::string name = token.substr(nameAt + 1);
-            while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
-            if (!name.empty()) { for (char &c : name) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); } wanted.push_back(name); }
-         }
-         if (comma == std::string::npos) break;
-         start = comma + 1;
-      }
-   }
-   if (wanted.empty()) return;
-
-   wchar_t profile[32768]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
-   const fs::path library = fs::path(profile) / "PrismShade" / "user-effects" / "Shaders";
-   const fs::path search = state().addon_directory / "reshade-shaders" / "Shaders";
-   std::error_code walk;
-
-   for (std::filesystem::recursive_directory_iterator it(library, walk), last; !walk && it != last; it.increment(walk)) {
-      if (!it->is_regular_file(walk)) continue;
-      if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
-      std::string name = it->path().filename().u8string();
-      for (char &c : name) { if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a'); }
-      if (std::find(wanted.begin(), wanted.end(), name) == wanted.end()) continue;
-
-      const fs::path relative = it->path().lexically_relative(library);
-      const fs::path target = search / relative;
-      if (std::filesystem::exists(target, walk)) continue;
-      std::filesystem::create_directories(target.parent_path(), walk);
-      std::filesystem::copy_file(it->path(), target, std::filesystem::copy_options::overwrite_existing, walk);
-
-      // Headers an effect includes sit beside it or higher up the same tree.
-      fs::path directory = it->path().parent_path();
-      for (int depth = 0; depth < 4 && !directory.empty(); ++depth) {
-         std::error_code inner;
-         for (std::filesystem::directory_iterator header(directory, inner), lastHeader; !inner && header != lastHeader; header.increment(inner)) {
-            if (!header->is_regular_file(inner)) continue;
-            if (_wcsicmp(header->path().extension().c_str(), L".fxh") != 0) continue;
-            const fs::path headerRelative = header->path().lexically_relative(library);
-            const fs::path headerTarget = search / headerRelative;
-            if (std::filesystem::exists(headerTarget, inner)) continue;
-            std::filesystem::create_directories(headerTarget.parent_path(), inner);
-            std::filesystem::copy_file(header->path(), headerTarget, std::filesystem::copy_options::overwrite_existing, inner);
-         }
-         if (directory == library) break;
-         directory = directory.parent_path();
-      }
-   }
 }
 
 // The preset before or after the current one in its folder, wrapping round.
@@ -935,42 +830,8 @@ void step_preset(effect_runtime *runtime, int direction)
    std::size_t index = found == files.end() ? 0 : static_cast<std::size_t>(found - files.begin());
    std::size_t next = direction < 0 ? (index + count - 1) % count : (index + 1) % count;
 
-   mirror_preset_effects(files[next]);
    runtime->set_current_preset_path(files[next].u8string().c_str());
-   runtime->reload_effect_next_frame(nullptr);
    menu.preset_dirty = false;
-}
-
-// Writes the state under a new name in the preset folder and switches to it, so
-// the next change keeps landing in the file the person just made.
-bool save_preset_as(effect_runtime *runtime, const char *name)
-{
-   MenuState &menu = state();
-   std::string clean(name);
-
-   while (!clean.empty() && (clean.back() == ' ' || clean.back() == '.')) {
-      clean.pop_back();
-   }
-
-   if (clean.empty()) {
-      return false;
-   }
-
-   for (char &character : clean) {
-      if (std::strchr("\\/:*?\"<>|", character) != nullptr) {
-         character = '_';
-      }
-   }
-
-   const fs::path current = fs::u8path(current_preset_path(runtime));
-   const fs::path folder = current.parent_path();
-   const fs::path target = folder / fs::u8path(clean + ".ini");
-
-   runtime->set_current_preset_path(target.u8string().c_str());
-   runtime->save_current_preset();
-   menu.preset_dirty = false;
-   menu.preset_files = preset_files(folder);
-   return true;
 }
 
 // Copies the current preset to wherever the person points. The preset is saved
@@ -1295,7 +1156,7 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
    wchar_t profile[32768]{};
    fs::path folder = menu.addon_directory / "reshade-shaders" / "Shaders";
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
-      folder = fs::path(profile) / "PrismShade" / "user-effects" / "Shaders";
+      folder = fs::path(profile) / "PrismShade" / "user-effects";
    }
    std::error_code created;
    fs::create_directories(folder, created);
@@ -1328,25 +1189,10 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
          continue;
       }
 
-      // The live search path carries only the effects the preset names, so an
-      // import becomes visible this session by landing in the mirror as well.
-      // If it is enabled it joins the preset and the controller keeps it.
-      std::error_code mirrorError;
-      const fs::path live = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
-      fs::create_directories(live, mirrorError);
-      if (!mirrorError) {
-         fs::copy_file(source, live / source.filename(),
-            fs::copy_options::overwrite_existing, mirrorError);
-      }
-
       copied++;
    }
 
    if (copied > 0) {
-      // Re-selecting the preset is the full reload that rescans the search path;
-      // a plain reload only recompiles what ReShade already knows.
-      const std::string current = current_preset_path(runtime);
-      if (!current.empty()) runtime->set_current_preset_path(current.c_str());
       runtime->reload_effect_next_frame(nullptr);
    }
 
@@ -1615,25 +1461,20 @@ void preset_row(effect_runtime *runtime)
    ImGui::SetItemTooltip("Next preset");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   // Four controls beside the arrows now: import, save as, export, reload.
-   float picker_width = ImGui::GetContentRegionAvail().x - (button + style.ItemInnerSpacing.x) * 4.0f;
+   // The export control is a word, not a square, so its width comes from the font
+   // rather than from the frame height the other two use.
+   const float export_width = ImGui::CalcTextSize("Export").x + style.FramePadding.x * 2.0f;
+   float picker_width = ImGui::GetContentRegionAvail().x - button * 2.0f - export_width
+      - style.ItemInnerSpacing.x * 3.0f;
    preset_picker(runtime, picker_width);
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
    import_button(runtime, button);
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   if (material_button(MS_ICON_FLOPPY "##save_preset_as", ImVec2(button, button))) {
-      MenuState &menu = state();
-      menu.preset_save_open = true;
-      const fs::path current = fs::u8path(current_preset_path(runtime));
-      std::snprintf(menu.preset_save_name, sizeof(menu.preset_save_name), "%s copy", current.stem().u8string().c_str());
-      ImGui::OpenPopup("Save preset as");
-   }
-
-   ImGui::SetItemTooltip("Save the current effects and values under a new name.");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-
-   if (material_button(MS_ICON_FOLDER "##export_preset", ImVec2(button, button))) {
+   // A text label, not an icon: this build sets ReShade's font to Segoe UI, which
+   // carries none of the Font Awesome range the MS_ICON_* glyphs come from, so an
+   // icon-only control renders as an empty button.
+   if (material_button("Export##export_preset")) {
       export_preset(runtime);
    }
 
@@ -1646,30 +1487,6 @@ void preset_row(effect_runtime *runtime)
    }
 
    ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since ReShade started.");
-
-   if (ImGui::BeginPopupModal("Save preset as", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-      MenuState &menu = state();
-      ImGui::TextUnformatted("Name for this preset");
-      ImGui::SetNextItemWidth(280.0f);
-      const bool entered = ImGui::InputText("##preset_save_name", menu.preset_save_name, sizeof(menu.preset_save_name),
-         ImGuiInputTextFlags_EnterReturnsTrue);
-
-      if (entered || ImGui::Button("Save")) {
-         if (save_preset_as(runtime, menu.preset_save_name)) {
-            menu.preset_save_open = false;
-            ImGui::CloseCurrentPopup();
-         }
-      }
-
-      ImGui::SameLine();
-
-      if (ImGui::Button("Cancel")) {
-         menu.preset_save_open = false;
-         ImGui::CloseCurrentPopup();
-      }
-
-      ImGui::EndPopup();
-   }
 }
 
 // Places `moved` where `target` is in ReShade's render order, which the
@@ -2331,52 +2148,6 @@ void master_rows(effect_runtime *runtime){
                          "change until it is off again. Switching saves the preset and reloads every effect.");
 }
 
-[[maybe_unused]] static void draw_library(effect_runtime *runtime, const FrameData &frame);
-static void refresh_library(const std::vector<TechniqueView> &techniques);
-static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entry);
-
-// Installed effects that are not in the search path, listed inside the same
-// scroll as the loaded ones. A row loads and compiles that single effect; nothing
-// else is touched.
-void library_rows(effect_runtime *runtime, const FrameData &frame)
-{
-   MenuState &menu = state();
-   const ULONGLONG now = GetTickCount64();
-   if (menu.library_scanned == 0 || now - menu.library_scanned > 5000) {
-      refresh_library(frame.techniques);
-      menu.library_scanned = now;
-   }
-   if (menu.library.empty()) return;
-
-   const auto lower = [](std::string text) {
-      for (char &c : text) {
-         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-      }
-      return text;
-   };
-
-   shell_divider();
-   ImGui::TextDisabled("Installed, not loaded - %d", static_cast<int>(menu.library.size()));
-   const std::string query = lower(menu.search);
-   int shown = 0;
-   for (const LibraryEntry &entry : menu.library) {
-      if (shown >= 400) break;
-      if (!query.empty() && lower(entry.name).find(query) == std::string::npos) continue;
-      ++shown;
-      ImGui::PushID(entry.relative.u8string().c_str());
-      if (material_button("Load")) {
-         reshade::log::message(reshade::log::level::info,
-            ("Library load pressed: " + entry.relative.u8string()).c_str());
-         add_library_effect(runtime, entry);
-      }
-      ImGui::SameLine();
-      ImGui::TextUnformatted(entry.name.c_str());
-      ImGui::SameLine();
-      ImGui::TextDisabled("%s", entry.relative.u8string().c_str());
-      ImGui::PopID();
-   }
-}
-
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
    ImGuiStyle &style = ImGui::GetStyle();
@@ -2433,7 +2204,6 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
 
    if (open) {
       effect_list(runtime, frame);
-      library_rows(runtime, frame);
    }
 
    ImGui::EndChild();
@@ -3505,31 +3275,6 @@ std::string refresh_text(double refresh)
    return refresh > 0.0 ? whole_number(refresh) + " Hz" : std::string("its refresh rate");
 }
 
-// Frame generation is an environment switch set by the controller or the window,
-// so it is read once: it cannot change while the overlay is running.
-// The overlay renders above the window size when it supersamples; ReShade draws
-// the interface in swap-chain pixels, so its menu would come out smaller by that
-// ratio. The overlay publishes the ratio before ReShade loads and this brings the
-// menu back to the size the person expects.
-bool interface_scale(float &scale)
-{
-   char text[32]{};
-   if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) return false;
-   const float parsed = static_cast<float>(std::atof(text));
-   if (!(parsed > 1.0f && parsed < 4.0f)) return false;
-   scale = parsed;
-   return true;
-}
-
-bool frame_generation_on()
-{
-   static const bool enabled = [] {
-      wchar_t value[8]{};
-      return GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN", value, 8) > 0 && value[0] == L'1';
-   }();
-   return enabled;
-}
-
 void frame_rate_card()
 {
    MenuState &menu = state();
@@ -3543,11 +3288,7 @@ void frame_rate_card()
 
       double game_rate = stats.game.rate();
       double overlay_rate = stats.overlay.rate();
-      // What frame generation actually adds up to: the rate the display receives,
-      // sampled from the overlay's presented count rather than inferred.
-      const bool framegen = frame_generation_on();
-      const double generated_rate = stats.shown.rate();
-      float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, generated_rate, 30.0}) * 1.1);
+      float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, 30.0}) * 1.1);
 
       for (float value : stats.game.history()) {
          scale = std::max(scale, value * 1.1f);
@@ -3557,14 +3298,7 @@ void frame_rate_card()
          scale = std::max(scale, value * 1.1f);
       }
 
-      if (framegen) {
-         for (float value : stats.shown.history()) {
-            scale = std::max(scale, value * 1.1f);
-         }
-      }
-
-      const int columns = framegen ? 3 : 2;
-      float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x * (columns - 1)) / columns;
+      float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
       std::string game_detail = over_game ? frame_time(game_rate) : std::string("Shown over the game");
 
       shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
@@ -3573,18 +3307,17 @@ void frame_rate_card()
       shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
                       scale, width);
 
-      if (framegen) {
-         char detail[64]{};
-         _snprintf_s(detail, sizeof(detail), _TRUNCATE, "%.0f generated", std::max(0.0, generated_rate - game_rate));
-         ImGui::SameLine(0.0f, style.ItemSpacing.x);
-         shell_stat("##framegen", "Frame gen", whole_number(generated_rate), "FPS", detail,
-                         stats.shown.history(), scale, width);
-      }
-
       ImGui::Spacing();
 
       shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
                        &prefs.fps_counter);
+
+      if (shell_toggle_row("##pass_order", "Record pass order",
+              "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
+              "session. Used to find where the game draws its interface; costs one file write per bind while on.",
+              &prefs.pass_order_log)) {
+         sync_pass_order_flag(prefs);
+      }
 
       static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
       int corner = static_cast<int>(prefs.fps_corner);
@@ -3777,8 +3510,6 @@ void draw_about()
 // The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
 // here can assume the add-on and the effect are on disk. It still has to say when
 // the card is not the one the model was built for, and when a runtime is missing.
-bool dlss_neural_mode();
-
 void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
@@ -3798,12 +3529,6 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
    const bool nvidia = name.find("nvidia") != std::string::npos || name.find("geforce") != std::string::npos
       || name.find("rtx") != std::string::npos || name.find("quadro") != std::string::npos;
    const bool series50 = gpu.find("RTX 50") != std::string::npos;
-   const bool neural = dlss_neural_mode();
-
-   shell_section("Pipeline");
-   ImGui::TextUnformatted(neural ? "DLSS 5 - neural rendering on top of Super Resolution"
-                                 : "DLSS 4.5 - Super Resolution (DLAA), no neural pass");
-   ImGui::TextDisabled("Switch pipeline on the launcher's DLSS page; restart the overlay after.");
 
    shell_section("The card");
    ImGui::PushTextWrapPos();
@@ -3814,21 +3539,21 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
       ImGui::TextUnformatted(gpu.c_str());
    }
 
-   // The 50-series requirement belongs to the neural pass, not to 4.5. In 4.5 mode
-   // only a non-NVIDIA card gets a warning at all.
-   if (!nvidia || (neural && !series50)) {
+   // A 50-series card gets no warning at all; 40 and below, and every non-NVIDIA
+   // card, gets the sentence that stops them chasing a broken picture.
+   if (!series50) {
       ImGui::Spacing();
       ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.74f, 0.36f, 1.0f));
       if (!nvidia) {
-         ImGui::TextWrapped("DLSS needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
+         ImGui::TextWrapped("DLSS 5 needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
             gpu.empty() ? "This adapter" : gpu.c_str());
       } else {
-         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one. Choose DLSS 4.5 "
-                            "on the launcher's DLSS page for Super Resolution on this card.",
+         ImGui::TextWrapped("DLSS 5's neural model was made for RTX 50 series. %s is not one: the plain DLAA "
+                            "pass may run, but the neural pass can fail to create.",
             gpu.c_str());
       }
       ImGui::PopStyleColor();
-   } else if (neural) {
+   } else {
       ImGui::Spacing();
       ImGui::TextDisabled("RTX 50 series: the card this model was built for.");
    }
@@ -3936,25 +3661,9 @@ constexpr PageEntry kBasePages[] = {
 };
 
 constexpr PageEntry kDlss5Page = {
-   Page::dlss5, "DLSS", "DLSS",
-   "DLSS 4.5 Super Resolution or DLSS 5 neural rendering, for the frame the overlay presents.",
+   Page::dlss5, "DLSS 5", "DLSS 5",
+   "Neural rendering for the frame the overlay already presents.",
 };
-
-// The launcher stores which pipeline was chosen next to the downloaded pieces.
-// 4.5 is DLAA only and works on any RTX card; 5 adds the neural pass.
-bool dlss_neural_mode()
-{
-   wchar_t profile[32768]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return true;
-   FILE *file = nullptr;
-   const fs::path state = fs::path(profile) / "PrismShade" / "dlss5" / "state.json";
-   if (_wfopen_s(&file, state.c_str(), L"rb") != 0 || file == nullptr) return true;
-   char text[512]{};
-   const std::size_t read = std::fread(text, 1, sizeof(text) - 1, file);
-   std::fclose(file);
-   const std::string body(text, read);
-   return body.find("\"mode\":\"dlss45\"") == std::string::npos;
-}
 
 // The DLSS 5 page exists only while the feeder is in this kit. A page that cannot
 // do anything is worse than no page, and a session without the feeder must not
@@ -4093,249 +3802,6 @@ void tell_host_menu_is_open()
    PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayMenu, 0);
 }
 
-// ---------------------------------------------------------------- library page
-
-static std::string ascii_lower(std::string text)
-{
-   for (char &character : text) {
-      if (character >= 'A' && character <= 'Z') character = static_cast<char>(character - 'A' + 'a');
-   }
-   return text;
-}
-
-static std::string read_small_text(const fs::path &file)
-{
-   FILE *handle = nullptr;
-   if (_wfopen_s(&handle, file.c_str(), L"rb") != 0 || handle == nullptr) return {};
-   std::string text;
-   char buffer[4096];
-   std::size_t read = 0;
-   while (text.size() < 65536 && (read = std::fread(buffer, 1, sizeof(buffer), handle)) > 0) {
-      text.append(buffer, read);
-   }
-   std::fclose(handle);
-   return text;
-}
-
-static std::string effect_technique(const fs::path &file)
-{
-   const std::string text = read_small_text(file);
-   const std::string key = "technique ";
-   std::size_t at = 0;
-   while ((at = text.find(key, at)) != std::string::npos) {
-      const bool line_start = at == 0 || text[at - 1] == '\n' || text[at - 1] == '\r'
-         || text[at - 1] == ' ' || text[at - 1] == '\t';
-      std::size_t start = at + key.size();
-      std::size_t end = start;
-      while (end < text.size() && (std::isalnum(static_cast<unsigned char>(text[end])) || text[end] == '_')) ++end;
-      if (line_start && end > start) return text.substr(start, end - start);
-      at = start;
-   }
-   return {};
-}
-
-static void refresh_library(const std::vector<TechniqueView> &techniques)
-{
-   MenuState &menu = state();
-   std::set<std::string> loaded;
-   for (const TechniqueView &technique : techniques) {
-      loaded.insert(ascii_lower(technique.effect_name));
-   }
-
-   menu.library.clear();
-   std::set<std::string> seen;
-   const auto push = [&](const fs::path &file, const fs::path &relative, const fs::path &root) {
-      const std::string name = file.filename().u8string();
-      const std::string key = ascii_lower(name);
-      if (loaded.count(key) != 0 || !seen.insert(key).second) return;
-      menu.library.push_back(LibraryEntry{name, relative, file, root});
-   };
-
-   const auto scan_tree = [&](const fs::path &root) {
-      std::error_code walk;
-      for (fs::recursive_directory_iterator it(root, walk), end; !walk && it != end; it.increment(walk)) {
-         if (!it->is_regular_file(walk)) continue;
-         if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
-         push(it->path(), it->path().lexically_relative(root), root);
-      }
-   };
-   const auto scan_flat = [&](const fs::path &root) {
-      std::error_code walk;
-      for (fs::directory_iterator it(root, walk), end; !walk && it != end; it.increment(walk)) {
-         if (!it->is_regular_file(walk)) continue;
-         if (_wcsicmp(it->path().extension().c_str(), L".fx") != 0) continue;
-         push(it->path(), it->path().filename(), root);
-      }
-   };
-
-   wchar_t profile[32768]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) > 0) {
-      const fs::path person = fs::path(profile) / "PrismShade" / "user-effects";
-      scan_tree(person / "Shaders");
-      scan_flat(person);
-   }
-   scan_tree(menu.addon_directory / "reshade-shaders" / "Shaders");
-
-   std::sort(menu.library.begin(), menu.library.end(), [](const LibraryEntry &left, const LibraryEntry &right) {
-      return left.relative.u8string() < right.relative.u8string();
-   });
-}
-
-static void append_loaded(const fs::path &relative)
-{
-   wchar_t profile[32768]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", profile, 32768) == 0) return;
-   const fs::path list = fs::path(profile) / "PrismShade" / "loaded-effects.txt";
-   const std::string line = relative.u8string();
-   const std::string existing = read_small_text(list);
-   if (existing.find(line) != std::string::npos) return;
-
-   FILE *handle = nullptr;
-   if (_wfopen_s(&handle, list.c_str(), L"ab") == 0 && handle != nullptr) {
-      std::fputs(line.c_str(), handle);
-      std::fputs("\r\n", handle);
-      std::fclose(handle);
-   }
-}
-
-static bool add_library_effect(effect_runtime *runtime, const LibraryEntry &entry)
-{
-   MenuState &menu = state();
-   // Same destination shape the preset mirror uses: the search root, with the
-   // library's own relative layout under it. Copying into a "User" subfolder looked
-   // equivalent and was not - ReShade never picked those files up on reload.
-   // The controller mirrors loaded-effects.txt into Shaders\User; this must write
-   // there too, or the same effect exists twice under the search glob.
-   const fs::path target = menu.addon_directory / "reshade-shaders" / "Shaders" / "User";
-   std::error_code error;
-   fs::create_directories(target, error);
-
-   const fs::path relative = entry.relative;
-   if (!relative.empty() && *relative.begin() == L"Community") {
-      fs::path root;
-      int parts = 0;
-      for (const auto &part : relative) {
-         root /= part;
-         if (++parts == 4) break;
-      }
-      fs::copy(entry.root / root, target / root,
-         fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
-   } else {
-      fs::copy_file(entry.source, target / entry.source.filename(),
-         fs::copy_options::overwrite_existing, error);
-      // A loose effect may include headers sitting beside it.
-      std::error_code walk;
-      for (fs::directory_iterator it(entry.root, walk), end; !walk && it != end; it.increment(walk)) {
-         if (!it->is_regular_file(walk)) continue;
-         if (_wcsicmp(it->path().extension().c_str(), L".fxh") != 0) continue;
-         std::error_code copy;
-         fs::copy_file(it->path(), target / it->path().filename(),
-            fs::copy_options::overwrite_existing, copy);
-      }
-   }
-
-   if (error) {
-      menu.notice = "Could not load " + entry.name + ": " + error.message();
-      menu.notice_at = ImGui::GetTime();
-      reshade::log::message(reshade::log::level::error,
-         ("Library copy failed: " + entry.relative.u8string() + ": " + error.message()).c_str());
-      return false;
-   }
-   reshade::log::message(reshade::log::level::info,
-      ("Library copied to " + (target / relative).u8string()).c_str());
-
-   append_loaded(relative);
-   menu.pending_effect = ascii_lower(entry.name);
-   menu.pending_technique = effect_technique(entry.source);
-   menu.notice = "Loading " + entry.name + "...";
-   menu.notice_at = ImGui::GetTime();
-   menu.library_scanned = 0;
-   // ReShade 6.8 recompiles the effects it already knows on a reload; it does not
-   // rescan the search path for files that appeared after start-up. Re-selecting
-   // the preset is the full reload that does - the same one a preset switch does,
-   // which is why that path compiled and this one did not.
-   const std::string current = current_preset_path(runtime);
-   if (!current.empty()) {
-      runtime->set_current_preset_path(current.c_str());
-   }
-   runtime->reload_effect_next_frame(nullptr);
-   return true;
-}
-
-static void apply_pending_enable(effect_runtime *runtime, const FrameData &frame)
-{
-   MenuState &menu = state();
-   if (menu.pending_effect.empty()) return;
-   for (const TechniqueView &technique : frame.techniques) {
-      if (ascii_lower(technique.effect_name) != menu.pending_effect) continue;
-      if (!menu.pending_technique.empty() && technique.name != menu.pending_technique) continue;
-      if (!technique.enabled) {
-         runtime->set_technique_state(technique.handle, true);
-         mark_preset_dirty();
-      }
-      menu.pending_effect.clear();
-      menu.pending_technique.clear();
-      menu.notice = "Loaded " + technique.effect_name + ".";
-      menu.notice_at = ImGui::GetTime();
-      break;
-   }
-}
-
-[[maybe_unused]] static void draw_library(effect_runtime *runtime, const FrameData &frame)
-{
-   MenuState &menu = state();
-   const ULONGLONG now = GetTickCount64();
-   if (menu.library_scanned == 0 || now - menu.library_scanned > 5000) {
-      refresh_library(frame.techniques);
-      menu.library_scanned = now;
-   }
-
-   ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * 0.6f);
-   ImGui::InputTextWithHint("##librarysearch", "Search installed effects...", menu.library_search,
-      IM_ARRAYSIZE(menu.library_search));
-   ImGui::SameLine();
-   if (material_button("Rescan")) menu.library_scanned = 0;
-   ImGui::SameLine();
-   ImGui::TextDisabled("%d installed, not loaded", static_cast<int>(menu.library.size()));
-
-   const std::string query = ascii_lower(menu.library_search);
-   ImGui::PushTextWrapPos();
-   ImGui::TextDisabled("Adding one copies it into the live search path and compiles just that effect. "
-                       "Nothing else is loaded.");
-   ImGui::PopTextWrapPos();
-
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-   ImGui::BeginChild("##library-list", ImVec2(0, 0));
-   ImGui::PopStyleVar();
-
-   int shown = 0;
-   for (std::size_t index = 0; index < menu.library.size() && shown < 120; ++index) {
-      const LibraryEntry &entry = menu.library[index];
-      const std::string relative = entry.relative.u8string();
-      if (!query.empty() && ascii_lower(entry.name + " " + relative).find(query) == std::string::npos) continue;
-      ++shown;
-
-      ImGui::PushID(static_cast<int>(index));
-      if (ImGui::SmallButton("Add")) add_library_effect(runtime, entry);
-      ImGui::SameLine();
-      ImGui::TextUnformatted(entry.name.c_str());
-      if (!relative.empty()) {
-         ImGui::SameLine();
-         ImGui::TextDisabled("%s", relative.c_str());
-      }
-      ImGui::PopID();
-   }
-   if (shown == 0) {
-      ImGui::TextDisabled(menu.library.empty() ? "Every installed effect is loaded."
-                                               : "Nothing matches that search.");
-   }
-   ImGui::EndChild();
-
-   if (!menu.notice.empty() && ImGui::GetTime() - menu.notice_at < 6.0) {
-      ImGui::TextDisabled("%s", menu.notice.c_str());
-   }
-}
-
 void draw_page(effect_runtime *runtime, const FrameData &frame){
    tell_host_menu_is_open();
    MenuState &menu = state();
@@ -4345,13 +3811,6 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    if (menu.page == Page::dlss5 && !dlss5_installed()) {
       menu.page = Page::home;
    }
-   // The library lives inside the effects page now; an old preference that points
-   // at its own page would draw nothing.
-   if (menu.page == Page::library) {
-      menu.page = Page::home;
-   }
-
-   apply_pending_enable(runtime, frame);
 
    const std::vector<PageEntry> pages = page_entries();
    const PageEntry &entry = pages[page_index(menu.page)];
@@ -4636,10 +4095,6 @@ void initialize(const fs::path &addon_directory)
    menu.addon_directory = addon_directory;
    menu.prefs_file = addon_directory / kPrefsFileName;
    load_prefs(menu.prefs_file, menu.prefs);
-   // The pass-order page switch is gone; make sure a flag left by an older build
-   // cannot keep the stub writing files.
-   menu.prefs.pass_order_log = false;
-   sync_pass_order_flag(menu.prefs);
    // Every launch starts with PrismShade; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;
@@ -4720,13 +4175,10 @@ void draw_overlay(effect_runtime *runtime)
    }
 
    if (menu.simple_open || shows_launcher || shows_badge) {
-      float uiScale = 0.0f;
-      const bool supersampled = interface_scale(uiScale);
-      const float scale = menu.prefs.scale * (supersampled ? uiScale : 1.0f);
-      bool scaled = scale != 1.0f;
+      bool scaled = menu.prefs.scale != 1.0f;
 
       if (scaled) {
-         ImGui::PushFont(nullptr, ImGui::GetFontSize() * scale);
+         ImGui::PushFont(nullptr, ImGui::GetFontSize() * menu.prefs.scale);
       }
 
       {

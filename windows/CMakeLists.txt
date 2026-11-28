@@ -86,7 +86,7 @@ if(PRISMSHADE_SPOOF)
    message(STATUS "PrismShade: spoofed build")
    add_compile_definitions(PRISMSHADE_SPOOF=1)
 endif()
-add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp hardening/MSIntegrity.cpp hardening/MSVirtualMachine.cpp)
+add_library(prismshade_spoof STATIC hardening/MSSpoof.cpp hardening/MSIntegrity.cpp)
 if(PRISMSHADE_SPOOF)
    # End-to-end check of the guard: guard the binary, run it, patch .text, run it
    # again and expect the refusal. Built only in the spoofed tree.
@@ -147,53 +147,11 @@ if(WIN32)
    target_compile_features(prismshade_overlay_window PUBLIC cxx_std_17)
    target_link_libraries(prismshade_overlay_window PUBLIC user32 dwmapi)
    prismshade_windows_warnings(prismshade_overlay_window)
-   add_executable(prismshade-injector runtime/MSRoleEntry.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(prismshade-injector loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
-   target_include_directories(prismshade-injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
-   target_compile_definitions(prismshade-injector PRIVATE PS_ROLE_INJECT)
    prismshade_windows_warnings(prismshade-injector)
-   string(RANDOM LENGTH 10 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_OM)
-string(RANDOM LENGTH 10 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_SEED)
-set(PS_STUB_OM_ENTRY "z${PS_STUB_OM}")
-set(PS_STUB_SEED_BLOCK "s${PS_STUB_SEED}")
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_B)
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_S)
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_A)
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_T)
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_E)
-string(RANDOM LENGTH 9 ALPHABET "abcdefghijklmnopqrstuvwxyz0123456789" PS_STUB_ST)
-set(PS_STUB_BEGIN "b${PS_STUB_B}")
-set(PS_STUB_SAMPLE "s${PS_STUB_S}")
-set(PS_STUB_ATTACH "a${PS_STUB_A}")
-set(PS_STUB_TRAMPOLINE "t${PS_STUB_T}")
-set(PS_STUB_END "e${PS_STUB_E}")
-set(PS_STUB_START_THREAD "q${PS_STUB_ST}")
-configure_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/MSStubNames.h.in"
-   "${CMAKE_BINARY_DIR}/generated/MSStubNames.h" @ONLY)
-
-# One image, every role. The controller relaunches this same file with --overlay,
-# and the depth supervisor calls it with --host, so our own binaries are one file
-# on disk instead of six.
-add_executable(runtime WIN32 runtime/MSRuntimeMain.cpp
-   controller/MSWindowsController.cpp platform/MSLogCrypto.cpp
-   loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp
-   loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp
-   external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp
-   external/MSExternalScene.cpp proxy/MSProxyDepth.cpp
-   overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
-   overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSRecorder.cpp
-   overlay/MSDepthViewer.cpp tests/MSDepthHost.cpp)
-set_target_properties(runtime PROPERTIES OUTPUT_NAME "PrismShadeRuntime")
-target_include_directories(runtime PRIVATE "${CMAKE_BINARY_DIR}/generated")
-target_compile_features(runtime PRIVATE cxx_std_17)
-target_link_libraries(runtime PRIVATE prismshade_overlay_render prismshade_overlay_window
-   prismshade_control_pipe prismshade_spoof prismshade_windows_pipe
-   user32 shell32 dwmapi gdi32 ole32 comdlg32 bcrypt)
-prismshade_windows_warnings(runtime)
-prismshade_windows_harden(runtime)
-
-add_executable(injector WIN32 runtime/MSRoleEntry.cpp controller/MSWindowsController.cpp platform/MSLogCrypto.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(injector WIN32 controller/MSWindowsController.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
    # The probe needs the reference mapper, which is not part of this tree.  Build
@@ -208,12 +166,10 @@ add_executable(injector WIN32 runtime/MSRoleEntry.cpp controller/MSWindowsContro
    target_compile_features(injector PRIVATE cxx_std_17)
    target_include_directories(injector PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(injector PRIVATE prismshade_overlay_window prismshade_control_pipe prismshade_windows_transport prismshade_windows_pipe prismshade_spoof user32 shell32 advapi32)
-   target_compile_definitions(injector PRIVATE PS_ROLE_CONTROLLER)
    prismshade_windows_warnings(injector)
    prismshade_windows_harden(injector)
-   add_executable(prismshade-depth runtime/MSRoleEntry.cpp overlay/MSDepthViewer.cpp)
+   add_executable(prismshade-depth overlay/MSDepthViewer.cpp)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
-   target_compile_definitions(prismshade-depth PRIVATE PS_ROLE_VIEW)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
       overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
@@ -230,13 +186,12 @@ add_executable(injector WIN32 runtime/MSRoleEntry.cpp controller/MSWindowsContro
    target_link_libraries(prismshade-render PRIVATE prismshade_windows_transport
       mfplat mfreadwrite mfuuid ole32)
    prismshade_windows_warnings(prismshade-render)
-   add_executable(overlay WIN32 runtime/MSRoleEntry.cpp overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
+   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
       overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc overlay/MSRecorder.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe prismshade_spoof user32 shell32 dwmapi)
-   target_compile_definitions(overlay PRIVATE PS_ROLE_OVERLAY)
    prismshade_windows_warnings(overlay)
    prismshade_windows_harden(overlay)
    # These three read and write another process: the host needs a handle with
@@ -293,7 +248,7 @@ add_executable(injector WIN32 runtime/MSRoleEntry.cpp controller/MSWindowsContro
    add_library(PrismShadeDepthStub SHARED stub/MSDepthStub.cpp proxy/MSSkyCluster.cpp
       ../third_party/minhook/src/hde/hde64.c)
    target_include_directories(PrismShadeDepthStub PRIVATE
-      ../third_party/minhook/src/hde "${CMAKE_BINARY_DIR}/generated")
+      ../third_party/minhook/src/hde)
    if(MSVC)
       # Vendored length decoder: its warnings are not this project's, and the
       # project builds with warnings as errors.
@@ -333,7 +288,6 @@ endif()
    target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi)
    prismshade_windows_warnings(PrismShadeDepthStub)
    add_executable(prismshade_stub_self_test tests/MSStubSelfTest.cpp)
-target_include_directories(prismshade_stub_self_test PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_compile_features(prismshade_stub_self_test PRIVATE cxx_std_17)
    target_link_libraries(prismshade_stub_self_test PRIVATE d3d11 dxgi)
    prismshade_windows_warnings(prismshade_stub_self_test)
@@ -354,11 +308,10 @@ target_include_directories(prismshade_stub_self_test PRIVATE "${CMAKE_BINARY_DIR
       prismshade_windows_pipe d3d11 dxgi)
    prismshade_windows_warnings(prismshade_map_bench)
    add_dependencies(prismshade_map_bench PrismShadeDepthStub prismshade_depth_target)
-   add_executable(prismshade-depth-host runtime/MSRoleEntry.cpp tests/MSDepthHost.cpp)
+   add_executable(prismshade-depth-host tests/MSDepthHost.cpp)
    target_include_directories(prismshade-depth-host PRIVATE "${CMAKE_BINARY_DIR}/generated")
    target_link_libraries(prismshade-depth-host PRIVATE d3d11 dxgi d3dcompiler)
    target_compile_features(prismshade-depth-host PRIVATE cxx_std_17)
-   target_compile_definitions(prismshade-depth-host PRIVATE PS_ROLE_HOST)
    prismshade_windows_warnings(prismshade-depth-host)
    foreach(control PrismShadeLoaderControl PrismShadeLoaderReject)
       add_library(${control} SHARED tests/MSLoaderControlRuntime.cpp)
@@ -419,37 +372,7 @@ target_include_directories(prismshade_stub_self_test PRIVATE "${CMAKE_BINARY_DIR
    # time. The vendored headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
-   # A console fixture for tools/pe_pack.py: packed, run, and the output compared.
-add_library(prismshade-pack-fixture SHARED tests/MSPackFixtureDll.cpp)
-set_target_properties(prismshade-pack-fixture PROPERTIES PREFIX "")
-add_executable(prismshade-pack-fixture-host tests/MSPackFixtureHost.cpp)
-target_compile_features(prismshade-pack-fixture-host PRIVATE cxx_std_17)
-
-add_executable(prismshade-pack-selftest tests/MSPackSelftest.cpp)
-target_compile_features(prismshade-pack-selftest PRIVATE cxx_std_17)
-
-add_executable(prismshade-vm-test tests/MSVirtualMachineTests.cpp hardening/MSVirtualMachine.cpp)
-target_compile_features(prismshade-vm-test PRIVATE cxx_std_17)
-
-add_executable(prismshade-logcrypt-test tests/MSLogCryptoTests.cpp platform/MSLogCrypto.cpp)
-target_compile_features(prismshade-logcrypt-test PRIVATE cxx_std_17)
-target_compile_definitions(prismshade-logcrypt-test PRIVATE PRISMSHADE_LOG_KEY_HEX="000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-target_link_libraries(prismshade-logcrypt-test PRIVATE bcrypt)
-
-add_executable(prismshade-logview WIN32 tools/MSLogView.cpp platform/MSLogCrypto.cpp)
-target_compile_features(prismshade-logview PRIVATE cxx_std_17)
-target_link_libraries(prismshade-logview PRIVATE bcrypt comdlg32 user32)
-set_target_properties(prismshade-logview PROPERTIES OUTPUT_NAME "PrismShade-LogView")
-
-# One log key per build: the controller seals the previous session's logs with it
-# and PrismShade-LogView.exe reads them back. A build without the key leaves logs
-# as plain text, which is what the development tree wants.
-if(DEFINED PRISMSHADE_LOG_KEY_HEX AND NOT PRISMSHADE_LOG_KEY_HEX STREQUAL "")
-   target_compile_definitions(injector PRIVATE PRISMSHADE_LOG_KEY_HEX="${PRISMSHADE_LOG_KEY_HEX}")
-   target_compile_definitions(prismshade-logview PRIVATE PRISMSHADE_LOG_KEY_HEX="${PRISMSHADE_LOG_KEY_HEX}")
-endif()
-
-add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
+   add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
       proxy/MSProxyDepth.cpp
       addon/MSReShadeWidgets.cpp addon/MSSystemStats.cpp addon/MSReShadeImGuiAbi.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")
@@ -528,7 +451,7 @@ add_library(PrismShadeAddon SHARED addon/MSAddonEntry.cpp addon/MSMenu.cpp addon
       add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
       set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
    endif()
-   foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime runtime overlay injector
+   foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
       PrismShadeDxgiProxy prismshade-render)
       set_target_properties(${target} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/artifacts")

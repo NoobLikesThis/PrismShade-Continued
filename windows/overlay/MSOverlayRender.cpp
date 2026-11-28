@@ -13,8 +13,6 @@ static DXGI_FORMAT color_format(TextureFormat format)
    switch (format) {
       case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
       case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
-      case TextureFormat::Rgb10a2: return DXGI_FORMAT_R10G10B10A2_UNORM;
-      case TextureFormat::Rgba16Float: return DXGI_FORMAT_R16G16B16A16_FLOAT;
       default: return DXGI_FORMAT_UNKNOWN;
    }
 }
@@ -127,13 +125,7 @@ P ps(V input) {
       float3 up = scene.Sample(linearSampler, uv - float2(0, inverseTexel.y)).rgb;
       float3 down = scene.Sample(linearSampler, uv + float2(0, inverseTexel.y)).rgb;
       float3 blurred = (left + right + up + down) * 0.25;
-      // A fixed strength cannot serve every ratio: 0.2 is right at 1.33x, where 0.6
-      // rang like a doubled label, and too soft at 4x where Present throws most of
-      // the detail away on the way down. inverseTexel is 1/source size, so this is
-      // output pixels per source pixel.
-      const float ratio = screenSize.x * inverseTexel.x;
-      const float strength = clamp(0.2 + 0.06 * (ratio - 1.0), 0.2, 0.38);
-      base = saturate(base + (base - blurred) * strength);
+      base = saturate(base + (base - blurred) * 0.6);
    }
    // Downscale: four taps averaged, which is the cheap box filter. A single
    // bilinear tap on a shrinking image is how supersampling turns into aliasing.
@@ -186,24 +178,10 @@ P ps(V input) {
    return resize(width_, height_);
 }
 
-bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
+bool OverlayRender::resize(UINT width, UINT height)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
-   // The window keeps the game's size; the swap chain can be larger. Present on a
-   // blt-model chain stretches the buffer to the window, so a 1440-high buffer in
-   // a 1080-high window is a supersample: the effect chain runs at 1440 and the
-   // display receives the downscaled result.
-   UINT renderWidth = width;
-   UINT renderHeightUsed = height;
-   if (renderHeight > height && renderHeight <= 16384) {
-      renderHeightUsed = renderHeight;
-      renderWidth = static_cast<UINT>((static_cast<unsigned long long>(width) * renderHeight
-         + height / 2) / height);
-      if (renderWidth == 0 || renderWidth > 16384) { renderWidth = width; renderHeightUsed = height; }
-   }
-   const UINT widthUsed = renderWidth;
-   const UINT heightUsed = renderHeightUsed;
-   if (output_ && widthUsed == width_ && heightUsed == height_) return true;
+   if (output_ && width == width_ && height == height_) return true;
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
    outputDepthSrv_.Reset();
@@ -213,13 +191,13 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
+   if (!succeeded(swap_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0))) return false;
    Pointer<ID3D11Texture2D> backbuffer;
    if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
       || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
    D3D11_TEXTURE2D_DESC descriptor{};
-   descriptor.Width = widthUsed;
-   descriptor.Height = heightUsed;
+   descriptor.Width = width;
+   descriptor.Height = height;
    descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
    // A real depth format, not typeless: the NVIDIA driver's post-processing
    // looks for a depth surface by the resource's own format when it decides
@@ -243,9 +221,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
-   width_ = widthUsed;
-   height_ = heightUsed;
-   windowHeight_ = height;
+   width_ = width;
+   height_ = height;
    return true;
 }
 
@@ -259,8 +236,6 @@ bool OverlayRender::import_color(const ColorFrame &color)
       ownership_.Reset();
       colorView_.Reset();
       color_.Reset();
-      previousColorView_.Reset();
-      previousColor_.Reset();
       const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
       if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(shared_.GetAddressOf())))) return false;
       D3D11_TEXTURE2D_DESC descriptor{};
@@ -283,18 +258,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
    if (copiedIndex_ == frame.index) return true;
    lastResult_ = ownership_->AcquireSync(frame.acquireKey, 0);
    if (lastResult_ != S_OK) return false;
-   // Keep the frame about to be overwritten: the interpolated present needs the
-   // pair. Without this the colour feed's frame generation blended a stale capture.
-   if (color_ && !previousColor_) {
-      D3D11_TEXTURE2D_DESC keep{};
-      color_->GetDesc(&keep);
-      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))) {
-         device_->CreateShaderResourceView(previousColor_.Get(), nullptr, previousColorView_.GetAddressOf());
-      }
-   }
-   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
-   context_->PSSetShaderResources(0, 3, empty);
-   if (previousColor_) context_->CopyResource(previousColor_.Get(), color_.Get());
+   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
+   context_->PSSetShaderResources(0, 2, empty);
    context_->CopyResource(color_.Get(), shared_.Get());
    context_->Flush();
    if (!succeeded(ownership_->ReleaseSync(frame.releaseKey))) return false;

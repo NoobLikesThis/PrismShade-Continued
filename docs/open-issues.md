@@ -184,25 +184,3 @@ in-game menu grows a DLSS 5 page only while `dlss5-feed.addon64` and
 `DLSS5_Feed.fx` are in the kit, and carries the RTX 50 warning for every other
 card. Nothing is bundled: the feeder and OptiScaler are other people's work, and
 the NVIDIA runtimes are not redistributable.
-
-
-## Open work: effects under the UI
-
-macOS inserts its chain at the game's own UI composite boundary, so the HUD is
-never graded. Windows cannot insert a pass into the client, so the equivalent is
-a scene snapshot at that boundary plus the UI composited back on top.
-
-Shipped: the colour lane now accepts `R10G10B10A2` and `R16G16B16A16_FLOAT` (the
-formats Roblox actually presents on high quality and HDR) and writes the reason
-for any refusal into the bridge at `0x1E00`. The overlay logs it as
-`COLOUR none reason=<branch> dxgi-format=<n> samples=<n>`.
-
-Shipped: the pass ring records the width, height and DXGI format of the first
-view each render-target bind carries, so a session with
-`%TEMP%\prismshade-pass-order.flag` present answers whether the client composites
-its UI into the back buffer or into a surface of its own.
-
-Needed: that log from one session. A distinct full-size target bound near the
-end of a frame means the UI layer can be captured whole (exact, alpha included).
-Only back-buffer binds means the UI is painted directly and the boundary has to
-come from the draw stream, with the frame delta as the fallback.

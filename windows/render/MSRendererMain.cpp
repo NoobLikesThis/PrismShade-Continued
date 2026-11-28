@@ -315,7 +315,7 @@ std::string describe(const std::filesystem::path &path)
 
 } // namespace
 
-int prismshade_render_main(int argc, char **argv)
+int main(int argc, char **argv)
 {
    Options options;
    if (!parse(argc, argv, options)) return 1;

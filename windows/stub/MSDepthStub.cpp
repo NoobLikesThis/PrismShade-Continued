@@ -30,7 +30,6 @@
 
 #include <tlhelp32.h>
 #include "hde64.h"
-#include "MSStubNames.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -339,8 +338,6 @@ void **copy_table(void *object)
    return copy;
 }
 
-static volatile std::uint32_t gColourReason = 255;
-
 void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t height,
    std::uint32_t format, std::uint64_t frame)
 {
@@ -360,300 +357,8 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    // client's own rate, so a stale or missing value must read as zero, not as
    // noise that decodes into a plausible number.
    record->reserved = gFramePeriodMicroseconds;
-   record->colourReason = gColourReason;
    MemoryBarrier();   // every field is visible before the sequence goes even
    record->sequence = record->sequence + 1;
-}
-
-
-// ── colour lane ──────────────────────────────────────────────────────────────
-// The client's own back buffer, copied on its Present thread and published
-// beside the depth.  The overlay imports it and stops window capture while it is
-// live, so the effects see the frame the game actually rendered - no borders, no
-// DWM scaling, no capture latency.
-//
-// This image has no CRT and cannot log, so every refusal leaves its branch
-// number in the bridge at BridgeColorStatusOffset, which the overlay prints.
-static ID3D11Texture2D *gColorShared = nullptr;
-static ID3D11Device *gColorDevice = nullptr;
-static D3D11_TEXTURE2D_DESC gColorDescription{};
-static std::uint64_t gColorHandle = 0;
-static std::uint64_t gColorAdapter = 0;
-static std::uint64_t gColorGeneration = 0;
-
-static std::uint32_t colour_format(DXGI_FORMAT format)
-{
-   switch (format) {
-      case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return 1;   // Rgba8
-      case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return 2;   // Bgra8
-      case DXGI_FORMAT_R10G10B10A2_UNORM: return 3;                                      // Rgb10a2
-      case DXGI_FORMAT_R16G16B16A16_FLOAT: return 4;                                     // Rgba16Float
-      default: return 0;
-   }
-}
-
-static void publish_colour_status(std::uint32_t reason, const D3D11_TEXTURE2D_DESC *desc)
-{
-   gColourReason = reason;
-   if (!gBridge.usable()) return;
-   if (gBridge.size < pw::BridgeColorStatusOffset + sizeof(pw::BridgeColorStatus)) return;
-   auto *record = reinterpret_cast<volatile pw::BridgeColorStatus *>(
-      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeColorStatusOffset);
-   record->sequence = record->sequence + 1;
-   MemoryBarrier();
-   record->reason = reason;
-   record->dxgiFormat = desc != nullptr ? static_cast<std::uint32_t>(desc->Format) : 0;
-   record->samples = desc != nullptr ? desc->SampleDesc.Count : 0;
-   record->width = desc != nullptr ? desc->Width : 0;
-   record->height = desc != nullptr ? desc->Height : 0;
-   record->reserved = 0;
-   MemoryBarrier();
-   record->sequence = record->sequence + 1;
-}
-
-static void publish_colour_record(std::uint64_t handle, std::uint32_t width,
-   std::uint32_t height, std::uint32_t format, std::uint64_t adapter, std::uint64_t frame)
-{
-   if (!gBridge.usable()) return;
-   if (gBridge.size < pw::BridgeSharedColorOffset + sizeof(pw::BridgeSharedColor)) return;
-   auto *record = reinterpret_cast<volatile pw::BridgeSharedColor *>(
-      static_cast<std::uintptr_t>(gBridge.base) + pw::BridgeSharedColorOffset);
-   record->sequence = record->sequence + 1;
-   MemoryBarrier();
-   record->handle = pw::bridge_field(handle, gBridge.key, pw::BridgeLaneColorHandle);
-   record->frame = pw::bridge_field(frame, gBridge.key, pw::BridgeLaneColorFrame);
-   record->adapter = pw::bridge_field(adapter, gBridge.key, pw::BridgeLaneColorAdapter);
-   record->width = pw::bridge_field32(width, gBridge.key, pw::BridgeLaneColorWidth);
-   record->height = pw::bridge_field32(height, gBridge.key, pw::BridgeLaneColorHeight);
-   record->format = pw::bridge_field32(format, gBridge.key, pw::BridgeLaneColorFormat);
-   record->reserved = 0;
-   MemoryBarrier();
-   record->sequence = record->sequence + 1;
-}
-
-// Creates the shared surface, or nothing.  Called on the render thread, once per
-// size or device change rather than once per frame.
-static bool build_colour_shared(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
-{
-   if (gColorShared != nullptr) { gColorShared->Release(); gColorShared = nullptr; }
-   D3D11_TEXTURE2D_DESC description = source;
-   description.MipLevels = 1;
-   description.ArraySize = 1;
-   description.Usage = D3D11_USAGE_DEFAULT;
-   description.CPUAccessFlags = 0;
-   description.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-   description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-   description.SampleDesc.Count = 1;
-   description.SampleDesc.Quality = 0;
-   ID3D11Texture2D *created = nullptr;
-   if (FAILED(device->CreateTexture2D(&description, nullptr, &created)) || created == nullptr) {
-      publish_colour_status(3, &source);   // 3: create-texture
-      return false;
-   }
-   IDXGIResource *resource = nullptr;
-   HANDLE token = nullptr;
-   std::uint64_t adapter = 0;
-   if (SUCCEEDED(created->QueryInterface(__uuidof(IDXGIResource),
-          reinterpret_cast<void **>(&resource))) && resource != nullptr) {
-      resource->GetSharedHandle(&token);
-      resource->Release();
-   }
-   IDXGIDevice *dxgiDevice = nullptr;
-   IDXGIAdapter *dxgiAdapter = nullptr;
-   DXGI_ADAPTER_DESC adapterDesc{};
-   if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice),
-          reinterpret_cast<void **>(&dxgiDevice))) && dxgiDevice != nullptr) {
-      if (SUCCEEDED(dxgiDevice->GetAdapter(&dxgiAdapter)) && dxgiAdapter != nullptr) {
-         if (SUCCEEDED(dxgiAdapter->GetDesc(&adapterDesc))) {
-            std::memcpy(&adapter, &adapterDesc.AdapterLuid, sizeof(adapter));
-         }
-         dxgiAdapter->Release();
-      }
-      dxgiDevice->Release();
-   }
-   if (token == nullptr) {
-      created->Release();
-      publish_colour_status(4, &source);   // 4: shared-handle
-      return false;
-   }
-   gColorShared = created;
-   gColorDevice = device;
-   gColorDescription = description;
-   gColorHandle = reinterpret_cast<std::uint64_t>(token);
-   gColorAdapter = adapter;
-   ++gColorGeneration;
-   return true;
-}
-
-static void export_colour(ID3D11Device *device, ID3D11DeviceContext *context,
-   ID3D11Texture2D *source, std::uint64_t /*frame*/)
-{
-   if (device == nullptr || context == nullptr || source == nullptr) return;
-   D3D11_TEXTURE2D_DESC description{};
-   source->GetDesc(&description);
-   const std::uint32_t format = colour_format(description.Format);
-   if (description.Width != gSwapWidth || description.Height != gSwapHeight) return;
-   if (format == 0) { publish_colour_status(1, &description); return; }          // 1: format
-   if (description.SampleDesc.Count != 1) { publish_colour_status(2, &description); return; }  // 2: multisample
-   const bool rebuild = gColorShared == nullptr || gColorDevice != device
-      || gColorDescription.Width != description.Width
-      || gColorDescription.Height != description.Height
-      || gColorDescription.Format != description.Format;
-   if (rebuild && !build_colour_shared(device, description)) return;
-   IDXGIKeyedMutex *ownership = nullptr;
-   if (FAILED(gColorShared->QueryInterface(__uuidof(IDXGIKeyedMutex),
-          reinterpret_cast<void **>(&ownership))) || ownership == nullptr) {
-      publish_colour_status(5, &description);   // 5: keyed-mutex
-      return;
-   }
-   const HRESULT acquired = ownership->AcquireSync(0, 0);
-   if (acquired != S_OK) {
-      ownership->Release();
-      publish_colour_status(6, &description);   // 6: acquire
-      return;
-   }
-   context->CopyResource(gColorShared, source);
-   context->Flush();
-   const HRESULT released = ownership->ReleaseSync(1);
-   ownership->Release();
-   if (FAILED(released)) {
-      publish_colour_status(7, &description);   // 7: release
-      return;
-   }
-   publish_colour_status(0, &description);      // 0: published
-   // Its own counter, because the Present detour is not installed on the
-   // read-only route and the frame number would never move: the overlay skips a
-   // frame whose index it has already copied.
-   static std::uint64_t colourFrame = 0;
-   publish_colour_record(gColorHandle, gColorDescription.Width, gColorDescription.Height,
-      format, gColorAdapter, ++colourFrame);
-}
-
-// Reads the swap chain's back buffer and hands it to the export.  The reference
-// is dropped before the real Present is called: DXGI refuses a chain whose
-// buffer is still held for rendering.
-static void export_back_buffer(IDXGISwapChain *swap, std::uint64_t frame)
-{
-   if (swap == nullptr || gDevice == nullptr || gContext == nullptr) return;
-   ID3D11Texture2D *back = nullptr;
-   __try {
-      if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
-             reinterpret_cast<void **>(&back))) || back == nullptr) {
-         back = nullptr;
-      }
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      back = nullptr;
-   }
-   if (back == nullptr) {
-      // DXGI can refuse GetBuffer while the chain still holds the buffer for
-      // rendering.  The target the game itself bound is the same surface, so
-      // fall back to it rather than losing the frame.
-      ID3D11RenderTargetView *target = nullptr;
-      __try {
-         gContext->OMGetRenderTargets(1, &target, nullptr);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         target = nullptr;
-      }
-      if (target != nullptr) {
-         ID3D11Resource *resource = nullptr;
-         target->GetResource(&resource);
-         if (resource != nullptr) {
-            resource->QueryInterface(__uuidof(ID3D11Texture2D),
-               reinterpret_cast<void **>(&back));
-            resource->Release();
-         }
-         target->Release();
-      }
-      if (back == nullptr) {
-         publish_colour_status(8, nullptr);   // 8: no back buffer
-         return;
-      }
-   }
-   export_colour(gDevice, gContext, back, frame);
-   back->Release();
-}
-
-
-// When the Present detour is not installed - the read-only route the host uses
-// on this client - colour still has to come from a hook that does run.  The OM
-// detour does, on the same thread and with the same device the depth sampler
-// already reads.  The bind happens at the start of a pass, so the buffer holds
-// the frame that finished last; that is one frame behind Present, not a guess.
-static std::uint64_t gColourPublishedAt = 0;
-
-static bool colour_due()
-{
-   const std::uint64_t now = GetTickCount64();
-   return gColorShared == nullptr || now - gColourPublishedAt > 100;
-}
-
-static void export_target_view(ID3D11RenderTargetView *view, std::uint64_t frame)
-{
-   // Only the back buffer's shape is colour.  A pass binds shadow maps, atlases
-   // and preview targets through the same call, and publishing one of those
-   // would hand the overlay a texture that is not the frame.
-   if (view == nullptr || gDevice == nullptr || gContext == nullptr) return;
-   if (gSwapWidth == 0 || gSwapHeight == 0) return;
-   ID3D11Resource *resource = nullptr;
-   ID3D11Texture2D *texture = nullptr;
-   __try {
-      view->GetResource(&resource);
-      if (resource != nullptr) {
-         resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture));
-         resource->Release();
-      }
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      texture = nullptr;
-   }
-   if (texture == nullptr) return;
-   export_colour(gDevice, gContext, texture, frame);
-   gColourPublishedAt = GetTickCount64();
-   texture->Release();
-}
-
-static void export_colour_bind(std::uint32_t count, ID3D11RenderTargetView *const *targets)
-{
-   // Off unless the overlay asks. The lane was destabilising the client while it
-   // was always-on, and depth shares this detour; a word in the bridge page keeps
-   // the work off until the consumer is ready for it.
-   if (!gBridge.usable() || gBridge.size < 0x1E88) {
-      publish_colour_status(10, nullptr);   // 10: no bridge / page too small
-      return;
-   }
-   if (*reinterpret_cast<volatile std::uint64_t *>(
-          static_cast<std::uintptr_t>(gBridge.base) + 0x1E80) == 0) {
-      publish_colour_status(11, nullptr);   // 11: overlay has not asked
-      return;
-   }
-   if (gDevice == nullptr || gContext == nullptr) {
-      publish_colour_status(12, nullptr);   // 12: detached from the context
-      return;
-   }
-   // The read-only route never learned the chain's shape, and every later check
-   // compares against it - so without this the lane returned silently on every
-   // bind and wrote no status at all. Ask the chain once.
-   if (gSwapWidth == 0 || gSwapHeight == 0) {
-      DXGI_SWAP_CHAIN_DESC shape{};
-      __try {
-         if (gSwapchain != nullptr && SUCCEEDED(gSwapchain->GetDesc(&shape))) {
-            gSwapWidth = shape.BufferDesc.Width;
-            gSwapHeight = shape.BufferDesc.Height;
-         }
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-      }
-      if (gSwapWidth == 0 || gSwapHeight == 0) {
-         publish_colour_status(13, nullptr);   // 13: chain shape unknown
-         return;
-      }
-   }
-   if (!colour_due()) return;
-   if (targets != nullptr && count > 0) {
-      export_target_view(targets[0], gFrame.load(std::memory_order_relaxed));
-      return;
-   }
-   // A bind with no render target still marks a pass boundary; the back buffer is
-   // the frame that finished, so take it directly rather than skipping the frame.
-   export_back_buffer(gSwapchain, 0);
 }
 
 static void emit_absolute_jump(unsigned char *at, const void *target);
@@ -796,7 +501,7 @@ static void *build_call_trampoline(unsigned char *target)
 // Export names are the loudest string in a mapped image: a loader can read them
 // from the export directory without executing a byte.  Four neutral names, no
 // product word anywhere.
-extern "C" __declspec(dllexport) int WINAPI PS_STUB_TRAMPOLINE(
+extern "C" __declspec(dllexport) int WINAPI MsDxProbeTrampoline(
    void *target, void *page, unsigned long size, unsigned long *stage)
 {
    unsigned char *savedCursor = gTrampolineCursor;
@@ -905,8 +610,7 @@ static void relay_count(int index)
 // no allocation, no imports, nothing this image cannot do. A write that would
 // leave the page is dropped rather than trusted: a short page is a refused
 // order, never a overrun.
-static void record_pass_shape(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth,
-   std::uint32_t width, std::uint32_t height, std::uint32_t format)
+static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth)
 {
    if (!gBridge.usable()) return;
    const std::uintptr_t base = static_cast<std::uintptr_t>(gBridge.base);
@@ -921,52 +625,7 @@ static void record_pass_shape(std::uint32_t kind, std::uint32_t targets, std::ui
    entry->kind = kind;
    entry->targets = targets;
    entry->depth = depth;
-   entry->width = width;
-   entry->height = height;
-   entry->format = format;
-   entry->reserved = 0;
    header->write = write + 1;
-}
-
-static void record_pass(std::uint32_t kind, std::uint32_t targets, std::uint32_t depth)
-{
-   record_pass_shape(kind, targets, depth, 0, 0, 0);
-}
-
-// Shape of the first render target a bind carries.  Called from the OM detour,
-// which runs once per pass rather than per draw, so the GetDesc is affordable;
-// the same call on a draw hook would not be.  Raw pointers and no C++ objects:
-// the guard cannot unwind a destructor, and this image has no CRT to lean on.
-static void record_target_shape(std::uint32_t kind, std::uint32_t targets,
-   std::uint32_t depth, ID3D11RenderTargetView *const *views)
-{
-   std::uint32_t width = 0;
-   std::uint32_t height = 0;
-   std::uint32_t format = 0;
-   if (views != nullptr && views[0] != nullptr) {
-      __try {
-         ID3D11Resource *resource = nullptr;
-         views[0]->GetResource(&resource);
-         if (resource != nullptr) {
-            ID3D11Texture2D *texture = nullptr;
-            if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
-                   reinterpret_cast<void **>(&texture))) && texture != nullptr) {
-               D3D11_TEXTURE2D_DESC desc{};
-               texture->GetDesc(&desc);
-               width = desc.Width;
-               height = desc.Height;
-               format = static_cast<std::uint32_t>(desc.Format);
-               texture->Release();
-            }
-            resource->Release();
-         }
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         width = 0;
-         height = 0;
-         format = 0;
-      }
-   }
-   record_pass_shape(kind, targets, depth, width, height, format);
 }
 
 // Declared before the clear body: that detour is the only patched entry now, so
@@ -1090,8 +749,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
       }
    }
    if (replayed && gStage != nullptr) *gStage = 105;   // 105: the real entry returned
-   record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
-
+   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
    if (gOMNoTrampoline) rearm_om_on_self();
    // No validation and no reference churn on a call that runs thousands of times
    // a frame: this path only ever sees the view the client itself just bound, and
@@ -1173,8 +831,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
    UINT uavCount, ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    relay_count(1);
-   record_target_shape(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U, targets);
-
+   record_pass(static_cast<std::uint32_t>(pw::bridge::PassKind::RenderTargets), count, depth != nullptr ? 1U : 0U);
    const auto original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gOriginalOMSetUAV);
    // Same guard as the clear detour: this slot is the second relay entry the host
    // patches, and an unhandled fault in its trampoline takes the client with it.
@@ -1185,23 +842,12 @@ static void STDMETHODCALLTYPE hook_om_set_targets_uavs_body(ID3D11DeviceContext 
          if (gStage != nullptr) *gStage = 119;   // 119: OM-UAV trampoline faulted
       }
    }
-   // A null depth is the normal call in this client, and an early return here used
-   // to skip the colour lane entirely - the record never left sequence 0, so the
-   // overlay kept the window capture and no refusal was ever written.
-   if (depth != nullptr && depth != captured_view()) {
-      depth->AddRef();
-      ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
-         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
-      if (previous != nullptr) previous->Release();
-      relay_count(3);
-   }
-   // Colour last, and behind its own guard: a fault in the copy must never skip
-   // the client's bind or the depth capture above.
-   __try {
-      export_colour_bind(count, targets);
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      if (gStage != nullptr) *gStage = 124;
-   }
+   if (depth == nullptr || depth == captured_view()) return;
+   depth->AddRef();
+   ID3D11DepthStencilView *previous = static_cast<ID3D11DepthStencilView *>(
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gCapturedView), depth));
+   if (previous != nullptr) previous->Release();
+   relay_count(3);
 }
 
 void STDMETHODCALLTYPE hook_om_set_targets_uavs(ID3D11DeviceContext *context, UINT count,
@@ -1537,45 +1183,8 @@ static void arm_fault_watch()
 static PTP_TIMER gSamplerTimer = nullptr;
 static ID3D11DepthStencilView *gScannedView = nullptr;
 
-// The detour entry is the address a patch has to rewrite to stop the lane. Its
-// bytes are hashed once at the first tick and compared every tick: a changed
-// entry stops every publish and leaves a stage, without touching the client's
-// rendering.
-static std::uint64_t detour_hash()
-{
-   const auto *bytes = reinterpret_cast<const unsigned char *>(
-      reinterpret_cast<const void *>(&hook_om_set_targets_uavs_body));
-   std::uint64_t hash = 1469598103934665603ULL;
-   for (int index = 0; index < 64; ++index) {
-      hash ^= bytes[index];
-      hash *= 1099511628211ULL;
-   }
-   return hash;
-}
-
-static std::uint64_t gDetourHash = 0;
-static bool gDetourPatched = false;
-
-static bool detour_intact()
-{
-   const std::uint64_t current = detour_hash();
-   if (gDetourHash == 0) {
-      gDetourHash = current;
-      return true;
-   }
-   if (current != gDetourHash) gDetourPatched = true;
-   return !gDetourPatched;
-}
-
 static void STDMETHODCALLTYPE sampler_tick_body()
 {
-   if (!detour_intact()) {
-      // A patched detour entry: publish nothing further. The consumer falls back
-      // to the window rather than accepting depth from a replaced function.
-      if (gBridge.usable()) gBridge.base = 0;
-      if (gStage != nullptr) *gStage = 146;
-      return;
-   }
    if (gDevice == nullptr || gContext == nullptr || !gBridge.usable()
        || gBridge.size <= 0xA58) return;
    auto *base = reinterpret_cast<volatile std::uint64_t *>(
@@ -2087,10 +1696,6 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
    gFrame.fetch_add(1, std::memory_order_relaxed);
-   // The back buffer is complete at this point: this is the client's own colour,
-   // copied on its own render thread.  The overlay uses it instead of capturing
-   // the window while it is live.
-   export_back_buffer(swap, gFrame.load(std::memory_order_relaxed));
    const bool heartbeatOnly = gBodyStage == 1;
    if (heartbeatOnly)
       publish_record(gHandle, 0, 0, 0, gFrame.load(std::memory_order_relaxed));
@@ -2882,14 +2487,14 @@ struct HostSeed {
    std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
    std::uint64_t reserved;
 };
-extern "C" __declspec(dllexport) HostSeed PS_STUB_SEED_BLOCK{};
+extern "C" __declspec(dllexport) HostSeed gHostSeed{};
 
 static void publish_om_record()
 {
-   const std::uint64_t base = PS_STUB_SEED_BLOCK.bridgeBase != 0
-      ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base;
-   const std::uint64_t size = PS_STUB_SEED_BLOCK.bridgeBase != 0
-      ? PS_STUB_SEED_BLOCK.bridgeSize : gBridge.size;
+   const std::uint64_t base = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeBase : gBridge.base;
+   const std::uint64_t size = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeSize : gBridge.size;
    if (base == 0 || size <= ::psbridge::kOmClear + 8) return;
    auto *page = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(base));
@@ -2941,8 +2546,8 @@ struct DsvCandidate {
 
 static std::uint64_t dsv_base_size(std::uint64_t *base, std::uint64_t *size)
 {
-   *base = PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base;
-   *size = PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeSize : gBridge.size;
+   *base = gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base;
+   *size = gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeSize : gBridge.size;
    return *base;
 }
 
@@ -3567,7 +3172,7 @@ static void sample_depth_thumb(ID3D11DeviceContext *context,
 // Exported so the host can write its address into slot 33 without creating a
 // thread in the client: every remote-thread attempt from this image has been
 // accepted and never executed, so the install is done from outside.
-extern "C" __declspec(dllexport) void STDMETHODCALLTYPE PS_STUB_OM_ENTRY(
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
    ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
@@ -3585,8 +3190,8 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE PS_STUB_OM_ENTRY(
       }
    }
    auto original = gOriginalOmRecord;
-   if (original == nullptr && PS_STUB_SEED_BLOCK.originalOm != 0)
-      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(PS_STUB_SEED_BLOCK.originalOm);
+   if (original == nullptr && gHostSeed.originalOm != 0)
+      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
    if (original != nullptr)
       InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
    publish_om_record();
@@ -3619,7 +3224,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE PS_STUB_OM_ENTRY(
       gPublishedView = depth;
       if (frameArea > gBestArea) gBestArea = frameArea;
       const std::uintptr_t page = static_cast<std::uintptr_t>(
-         PS_STUB_SEED_BLOCK.bridgeBase != 0 ? PS_STUB_SEED_BLOCK.bridgeBase : gBridge.base);
+         gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
       // 0 (an untouched page) means the GPU path: it is the shape that should
       // run when nobody has chosen.  3 is count-only, the baseline for the
       // frame-rate measurement; 2 adds the CPU readback on top of the GPU copy.
@@ -3654,7 +3259,7 @@ static bool install_om_record(ID3D11DeviceContext *context)
    void **object = *reinterpret_cast<void ***>(context);
    if (object == nullptr) return false;
    return patch_live_slot(object, kOMSetUAVSlot,
-      reinterpret_cast<void *>(&PS_STUB_OM_ENTRY),
+      reinterpret_cast<void *>(&DxCacheOmRecord),
       reinterpret_cast<void **>(&gOriginalOmRecord));
 }
 
@@ -4332,7 +3937,7 @@ static void open_release_event()
 // for its own clock.  The queue is private and the callback runs on the timer
 // thread, so the work owns that thread for as long as it lives and never touches
 // the client's own pool again.
-extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_START_THREAD(void *arg)
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheStartThread(void *arg)
 {
    auto *a = static_cast<pw::ManualMapArg *>(arg);
    if (a == nullptr) return ERROR_INVALID_PARAMETER;
@@ -4371,7 +3976,7 @@ InitializeThreadpoolEnvironment(&gPrivateEnv);
 
 // Synchronous entry, kept because the self-test has to see the work finished
 // before it asserts on the installed hook.
-extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_BEGIN(void *arg)
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheBegin(void *arg)
 {
    auto *a = static_cast<pw::ManualMapArg *>(arg);
    if (a == nullptr) return ERROR_INVALID_PARAMETER;
@@ -4385,7 +3990,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_BEGIN(void *arg)
 // one RW page for the bridge, one static argument, then the same bring-up the
 // manual map runs.  Called by the injector right after the load, while the
 // client is still in the loader.
-extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_ATTACH(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI MsDxProbeAttach(void *)
 {
    static pw::ManualMapArg argument{};
    static void *bridge = nullptr;
@@ -4401,17 +4006,17 @@ extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_ATTACH(void *)
    argument.bodyStage = 24;
    argument.sampleOnPresent = 1;
    argument.patchSwapchain = 0;
-   return PS_STUB_BEGIN(&argument);
+   return DxCacheBegin(&argument);
 }
 
 // Test seam: samples whatever depth is bound, so the publish path can be
 // exercised without waiting for a real sky pass.
-extern "C" __declspec(dllexport) int PS_STUB_SAMPLE()
+extern "C" __declspec(dllexport) int MsDxProbeSampleOnce()
 {
    return sample_bound_depth() ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) DWORD WINAPI PS_STUB_END(void *)
+extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
 {
    InterlockedExchange(&gProducerStop, 1);
    gProducerMode = false;

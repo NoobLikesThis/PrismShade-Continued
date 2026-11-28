@@ -11,7 +11,6 @@
 #include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
-#include "../hardening/MSSpoof.h"
 #include "MSWindowsHost.h"
 
 #include <shellapi.h>
@@ -255,11 +254,9 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
       if (!control_exchange(request, session, directory)) {
          if (unavailableSince == 0) unavailableSince = GetTickCount64();
          if (GetTickCount64() - unavailableSince > 3000) {
-            // The launcher starts the watcher and this window at the same time, so a
-            // few seconds without a controller is normal. Log it; do not put a modal
-            // dialog over the game for a race the next frame can resolve.
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
-            std::fflush(log);
+            MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
+               L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
             return false;
          }
       } else {
@@ -645,17 +642,13 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-int prismshade_overlay_main(HINSTANCE instance)
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
-   ProcessLog processLog({}, L"overlay");
-   // The overlay hosts ReShade and the frame generation; it gets the same refusal
-   // checks as the controller, without the header wipe (ReShade reads them).
-   prismshade::windows::spoof::attach_log(processLog.file());
-   prismshade::windows::spoof::apply("overlay", false);
+   ProcessLog processLog(directory, L"overlay");
    FILE *log = processLog.file();
    if (!log) {
       MessageBoxW(nullptr, L"Cannot create a log in the kit folder or LOCALAPPDATA\\PrismShade\\Logs.", L"PrismShade log failure", MB_OK | MB_ICONERROR);
@@ -667,12 +660,6 @@ int prismshade_overlay_main(HINSTANCE instance)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(log, "ERROR command line parsing error=%lu\n", GetLastError()); return 1; }
-   // Started as one of the merged image's roles: the mode flag is ours, not the
-   // overlay's.
-   if (count > 1 && std::wcscmp(arguments[1], L"--overlay") == 0) {
-      ++arguments;
-      --count;
-   }
    const OverlayLaunch launch = overlay_launch(count, arguments);
    LocalFree(arguments);
    if (launch.mode == OverlayMode::Invalid) { std::fputs("ERROR invalid launch arguments\n", log); return 2; }
@@ -782,10 +769,7 @@ int prismshade_overlay_main(HINSTANCE instance)
       }
    }
    OverlayFeed feed(targetPid);
-   // The client publishes its own colour from the same Present hook that carries
-   // depth. Try that line first in every mode; window capture stays the fallback
-   // and keeps running underneath, so a producer that stops costs one frame.
-   bool colorFeedWanted = !preview; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
+   bool colorFeedWanted = !preview && !windowCapture; const bool depthFeedWanted = !preview; const bool feedWanted = depthFeedWanted;
    if (feedWanted && !feed.start(log)) { std::fprintf(log, "ERROR feed startup error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); DestroyWindow(window); return 1; }
    OverlayCapture capture(window, captureMode);
    HRESULT loggedCaptureResult = S_OK;
@@ -805,7 +789,6 @@ int prismshade_overlay_main(HINSTANCE instance)
    std::vector<float> pixels;
    bool depthReady = false;
    std::uint64_t sharedDepthLogged = 0;
-   std::uint32_t loggedColorReason = MAXDWORD;
    bool colorControl = false;
    bool depthControl = false;
    bool depthRenderControl = false;
@@ -883,7 +866,7 @@ int prismshade_overlay_main(HINSTANCE instance)
       }
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
-         const std::uint64_t adapter = preview ? 0 : (hasColor ? color.frame.adapter : 0);
+         const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // ReShade cannot live in the client (unsigned image, error 577), so it
          // runs here, in the overlay's own process, and hooks this window's
          // swapchain.  The add-on binds the depth the renderer publishes through
@@ -891,17 +874,6 @@ int prismshade_overlay_main(HINSTANCE instance)
          static bool reshadeLoadTried = false;
          if (!reshadeLoadTried) {
             reshadeLoadTried = true;
-            // The swap chain can render above the window (supersampling). ReShade
-            // draws its interface in swap-chain pixels, so the menu would shrink by
-            // the same ratio; the add-on reads this and scales itself back up.
-            if (outputHeight != 0 && renderer->window_height() != 0 && outputHeight > renderer->window_height()) {
-               char ratio[32]{};
-               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
-                  static_cast<double>(outputHeight) / static_cast<double>(renderer->window_height()));
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
-            } else {
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
-            }
             wchar_t exePath[MAX_PATH]{};
             const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (exeLength > 0 && exeLength < MAX_PATH) {
@@ -955,17 +927,7 @@ int prismshade_overlay_main(HINSTANCE instance)
       }
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
-      // One source at a time. The shared colour and the window capture have
-      // different latencies; importing both alternately put the UI at two
-      // positions - the double image. Capture pauses while the client colour is
-      // live and starts again the moment it stops.
-      if (windowCapture && colorFeedWanted && hasColor && capture.active()) {
-         capture.stop();
-         haveActiveRegion = false;
-         std::fputs(MS_STR(0x0303, "CAPTURE paused: client colour is live\n"), log);
-         std::fflush(log);
-      }
-      if (windowCapture && !(colorFeedWanted && hasColor)) {
+      if (windowCapture) {
          HWND liveTarget = process_window(targetPid);
          // Joining a place starts a fresh client process on this build, so the tracked pid
          // dies and process_window answers null for ever.  Adopt the new client
@@ -1126,37 +1088,6 @@ int prismshade_overlay_main(HINSTANCE instance)
          }
       }
       if (feedWanted && feed.depth(depth, pixels)) {
-         // The client's colour lane reports why it refused, once per change.
-         // The mapped image has no log, so this is the only place the branch
-         // that stops it becomes visible.
-         if (log && depth.colorHandle == 0 && depth.colorReserved != 0
-            && depth.colorReserved != loggedColorReason) {
-            loggedColorReason = depth.colorReserved;
-            const unsigned reason = depth.colorReserved & 0xFFU;
-            const unsigned dxgi = (depth.colorReserved >> 8) & 0xFFFFU;
-            const unsigned samples = (depth.colorReserved >> 24) & 0xFU;
-            const char *why = "unknown";
-            switch (reason) {
-               case ColorReasonPublished: why = "published"; break;
-               case ColorReasonFormat: why = "format"; break;
-               case ColorReasonMultisample: why = "multisample"; break;
-               case ColorReasonCreate: why = "create-texture"; break;
-               case ColorReasonSharedHandle: why = "shared-handle"; break;
-               case ColorReasonAcquire: why = "acquire"; break;
-               case ColorReasonRelease: why = "release"; break;
-               case 8: why = "no-back-buffer"; break;
-               case 9: why = "back-buffer-fault"; break;
-               case 10: why = "no-bridge"; break;
-               case 11: why = "not-asked"; break;
-               case 12: why = "no-device"; break;
-               case 13: why = "no-chain-shape"; break;
-               case 255: why = "never-ran"; break;
-               default: break;
-            }
-            std::fprintf(log, MS_STR(0x0304, "COLOUR none reason=%s dxgi-format=%u samples=%u\n"),
-               why, dxgi, samples);
-            std::fflush(log);
-         }
          if (check && depth.reason == DepthReason::Candidate && depth.width == 640 && depth.height == 360) {
             depthControl = std::fabs(pixels[180U * 640U + 160U] - 0.2F) < 0.005F
                && std::fabs(pixels[180U * 640U + 480U] - 0.8F) < 0.005F;
@@ -1258,9 +1189,9 @@ int prismshade_overlay_main(HINSTANCE instance)
          const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
-         // Output scaling renders above the window's size and lets Present bring it
-         // back down, so the window stays exactly over the game and only the swap
-         // chain grows. Growing the window instead put part of it off the display.
+         // Output scaling: the window is grown around the game's centre and the
+         // capture keeps its own region, so the draw is what scales.
+         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
          // A depth session that never receives a shared surface has exactly one
          // useful fact: the client never published one. Say it once, with what it
          // depends on, instead of leaving the log with nothing but withheld lines.
@@ -1294,16 +1225,6 @@ int prismshade_overlay_main(HINSTANCE instance)
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
-            // ReShade draws in swap-chain pixels; tell the add-on how much larger
-            // the chain is than the window so its pages keep their size.
-            if (outputHeight > height && height != 0) {
-               char ratio[32]{};
-               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
-                  static_cast<double>(outputHeight) / static_cast<double>(height));
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
-            } else {
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
-            }
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)
@@ -1312,7 +1233,7 @@ int prismshade_overlay_main(HINSTANCE instance)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(width, height, outputHeight)) {
+            if (!renderer->resize(width, height)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }

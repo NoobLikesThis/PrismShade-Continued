@@ -35,13 +35,6 @@ struct PassRingEntry {
    std::uint32_t kind;      // a PassKind value
    std::uint32_t targets;   // render targets bound, or clear flags for a clear
    std::uint32_t depth;     // non-zero when the call carried a depth view
-   // Shape of the first view the call carried, so a pass that targets a surface
-   // other than the back buffer - a UI composite, a resolve - is visible without
-   // attaching a debugger to the client.
-   std::uint32_t width;
-   std::uint32_t height;
-   std::uint32_t format;    // DXGI_FORMAT
-   std::uint32_t reserved;
 };
 
 struct PassRingHeader {

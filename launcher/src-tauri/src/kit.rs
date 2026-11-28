@@ -29,15 +29,10 @@ pub struct KitStatus {
 }
 
 const OVERLAY: &str = "overlay.exe";
-const RUNTIME: &str = "PrismShadeRuntime.exe";
 const NVIDIA_OVERLAY: &str = "eurotrucks2.exe";
 
 pub fn overlay_name(dir: &Path) -> Option<&'static str> {
-   // The merged image plays every role; the launcher treats it as the overlay for
-   // the preview path, with --overlay passed when it is started.
-   if dir.join(RUNTIME).is_file() {
-      Some(RUNTIME)
-   } else if dir.join(OVERLAY).is_file() {
+   if dir.join(OVERLAY).is_file() {
       Some(OVERLAY)
    } else if dir.join(NVIDIA_OVERLAY).is_file() {
       Some(NVIDIA_OVERLAY)
@@ -94,7 +89,7 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
       dir: Some(dir.to_path_buf()),
       overlay_name: overlay.map(str::to_string),
       nvidia: overlay == Some(NVIDIA_OVERLAY),
-      injector: dir.join(RUNTIME).is_file() || dir.join("injector.exe").is_file(),
+      injector: dir.join("injector.exe").is_file(),
       overlay: overlay.is_some(),
       addon_file: dir.join("PrismShade.addon").is_file(),
       reshade,

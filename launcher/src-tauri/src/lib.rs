@@ -602,9 +602,9 @@ fn dlss5_add_files(paths: Vec<String>, kit_dir: Option<String>) -> Result<dlss5:
 }
 
 #[tauri::command]
-async fn dlss5_install(kit_dir: String, mode: String) -> Result<dlss5::DlssStatus, String> {
+async fn dlss5_install(kit_dir: String) -> Result<dlss5::DlssStatus, String> {
    let kit = PathBuf::from(kit_dir);
-   tauri::async_runtime::spawn_blocking(move || dlss5::install(&kit, &mode))
+   tauri::async_runtime::spawn_blocking(move || dlss5::install(&kit))
       .await
       .map_err(|error| error.to_string())?
 }
@@ -685,8 +685,6 @@ pub fn run() {
             // overlay get the same close Stop sends, so nothing is left watching
             // for Roblox after PrismShade is gone.
             let _ = control::stop_session();
-            // Nothing of ours stays on disk once the app is closed.
-            let _ = payload::discard();
          }
       });
 }

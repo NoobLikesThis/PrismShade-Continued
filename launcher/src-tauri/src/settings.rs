@@ -36,7 +36,6 @@ pub enum OutputScale {
    Off,
    P1080,
    P1440,
-   P2160,
 }
 
 // The timeline a take is written on. Storage follows this directly: a 60 fps take
@@ -66,7 +65,6 @@ impl OutputScale {
          OutputScale::Off => 0,
          OutputScale::P1080 => 1080,
          OutputScale::P1440 => 1440,
-         OutputScale::P2160 => 2160,
       }
    }
 }

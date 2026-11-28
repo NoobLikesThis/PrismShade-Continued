@@ -34,12 +34,5 @@ void publisher_diag_value(unsigned index, unsigned long long value);
 // opens the texture on its own device and reads real depth off the GPU.
 void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    std::uint32_t height, std::uint32_t format, std::uint64_t frame);
-void publisher_shared_color(std::uint64_t handle, std::uint32_t width,
-   std::uint32_t height, std::uint32_t format, std::uint64_t adapter, std::uint64_t frame);
-
-// Records why the colour lane refused a frame.  Written from the client's Present
-// thread instead of a log line, because the mapped image has no CRT.
-void publisher_color_status(std::uint32_t reason, std::uint32_t dxgiFormat,
-   std::uint32_t samples, std::uint32_t width, std::uint32_t height);
 
 }

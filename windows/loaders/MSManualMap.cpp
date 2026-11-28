@@ -1,4 +1,3 @@
-#include "MSStubNames.h"
 #include "MSManualMap.h"
 #include "../bridge/MSBridgeLayout.h"
 #include "MSSeal.h"
@@ -6564,8 +6563,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    DWORD seedRva = 0;
    // Slot 33 is the only OM slot this client calls; a body on slot 32 recorded
    // zero entries in 30 s, so the four-argument route is gone.
-   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, PS_STUB_OM_ENTRY_NAME, hookRva)
-       || !find_export_rva(laidOut.data(), laidOut.size(), nt, PS_STUB_SEED_BLOCK_NAME, seedRva)) {
+   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookRva)
+       || !find_export_rva(laidOut.data(), laidOut.size(), nt, "gHostSeed", seedRva)) {
       log("PATCHOM exports-missing hook=%u seed=%u\n", hookRva, seedRva);
       return false;
    }
