@@ -721,8 +721,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
       if (same) {
          if (delayDepth) {
-            context_->CopyResource(outputDepth_.Get(),
-               previousDepthValid_ ? previousDepth_.Get() : sharedDepth_.Get());
+            // ReShade's own binding keeps the previous frame (depth_shader_view),
+            // and that pair is aligned. The attachment feeds the driver's filters,
+            // which sample it at the frame after the draw: it carries the current
+            // client depth so the filters land on the frame they are drawing.
+            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
             context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
             previousDepthValid_ = true;
             depthInput = previousDepthSrv_.Get();
