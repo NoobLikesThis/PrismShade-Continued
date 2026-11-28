@@ -148,6 +148,61 @@ pub(crate) fn target_folder() -> Option<PathBuf> {
    Some(base.join("PrismShade").join("kit"))
 }
 
+// Presets and ReShade's ini live in the kit, and the kit is deleted on exit. The
+// look is the one thing in there a person made, so it is copied out first and put
+// back after the next extraction.
+fn preset_store() -> Option<PathBuf> {
+   let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+   Some(base.join("PrismShade").join("presets"))
+}
+
+fn keep_presets(folder: &Path) {
+   let Some(store) = preset_store() else { return };
+   let _ = fs::create_dir_all(&store);
+   let Ok(entries) = fs::read_dir(folder) else { return };
+   for entry in entries.flatten() {
+      let path = entry.path();
+      if path.extension().and_then(|value| value.to_str()) != Some("ini") {
+         continue;
+      }
+      if let Some(name) = path.file_name() {
+         let _ = fs::copy(&path, store.join(name));
+      }
+   }
+}
+
+fn restore_presets(folder: &Path) {
+   let Some(store) = preset_store() else { return };
+   let Ok(entries) = fs::read_dir(&store) else { return };
+   for entry in entries.flatten() {
+      let path = entry.path();
+      if let Some(name) = path.file_name() {
+         let _ = fs::copy(&path, folder.join(name));
+      }
+   }
+}
+
+// The kit only exists while the app runs. Called on the way out, after the
+// controller and overlay have stopped, so the binaries are not left in a folder
+// for anyone to open; the encrypted payload inside the executable is the only
+// at-rest copy.
+pub fn discard() -> bool {
+   let Some(folder) = target_folder() else { return false };
+   if !folder.is_dir() {
+      return true;
+   }
+   keep_presets(&folder);
+   let _ = fs::remove_dir_all(&folder);
+   if !folder.exists() {
+      return true;
+   }
+   // The overlay's process can hold a file for a moment after the stop is sent;
+   // one bounded retry removes the rest rather than leaving binaries behind.
+   std::thread::sleep(std::time::Duration::from_millis(250));
+   let _ = fs::remove_dir_all(&folder);
+   !folder.exists()
+}
+
 // Zip entries are data: a name with a drive, an absolute path or a `..` in it is a
 // refused order, not a file to write outside the folder we own.
 fn safe_relative(name: &Path) -> Option<PathBuf> {
@@ -195,9 +250,53 @@ pub fn kit() -> Option<PathBuf> {
 
          let _ = fs::write(&stamp, &wanted);
          adopt_user_effects(&bytes, &folder);
+         configure_reshade_cache(&folder);
          Some(folder)
       })
       .clone()
+}
+
+// ReShade keeps its preprocessed shader cache and its log inside the kit, and the
+// kit is temporary now. The cache is pointed at the profile so a launch does not
+// redo it, and effects the preset does not use are not compiled at all - the
+// library is hundreds of files, the look is a handful.
+fn configure_reshade_cache(folder: &Path) {
+   let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+   let cache = base.join("PrismShade").join("reshade-cache");
+   let _ = fs::create_dir_all(&cache);
+   let ini = folder.join("ReShade.ini");
+   let Ok(text) = fs::read_to_string(&ini) else { return };
+   let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+
+   for line in &mut lines {
+      let trimmed = line.trim_start().to_ascii_lowercase();
+      if trimmed.starts_with("intermediatecachepath=") {
+         *line = format!("IntermediateCachePath={}", cache.display());
+      } else if trimmed.starts_with("skiploadingdisabledeffects=") {
+         *line = "SkipLoadingDisabledEffects=1".to_string();
+      }
+   }
+
+   let has = |lines: &[String], key: &str| {
+      lines.iter().any(|line| line.trim_start().to_ascii_lowercase().starts_with(key))
+   };
+   let insert_after_general = |lines: &mut Vec<String>, value: String| {
+      if let Some(at) = lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[GENERAL]")) {
+         lines.insert(at + 1, value);
+      } else {
+         lines.insert(0, "[GENERAL]".to_string());
+         lines.insert(1, value);
+      }
+   };
+
+   if !has(&lines, "intermediatecachepath=") {
+      insert_after_general(&mut lines, format!("IntermediateCachePath={}", cache.display()));
+   }
+   if !has(&lines, "skiploadingdisabledeffects=") {
+      insert_after_general(&mut lines, "SkipLoadingDisabledEffects=1".to_string());
+   }
+
+   let _ = fs::write(&ini, lines.join("\r\n"));
 }
 
 // Writes the payload's files into a folder of the caller's choosing. The window
@@ -441,6 +540,9 @@ fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {
       }
    }
 
+   // The person's look comes back over the shipped defaults; the kit itself does
+   // not outlive the session that extracted it.
+   restore_presets(folder);
    Ok(())
 }
 
