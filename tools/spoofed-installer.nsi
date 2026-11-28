@@ -282,10 +282,23 @@ SectionEnd
 ; SetOverwrite off means PrismShade never replaces a file that is already there, and
 ; the uninstaller leaves the library behind for the same reason.
 !ifndef NO_ANSEL
-Section /o "NVIDIA Ansel shader library (44 MB)" AnselSection
+Section /o "Ansel shader library for PrismShade effects (44 MB)" AnselSection
    SetOverwrite off
-   SetOutPath "$PROGRAMFILES64\NVIDIA Corporation\Ansel"
-   File /r "${ANSEL_DIR}\*.*"
+   ; The library is ReShade FX. Install it where PrismShade reads effects instead of
+   ; into NVIDIA's photo-mode folder: the controller mirrors user-effects into the
+   ; kit on every session, so the effects page sees these without Ansel at all.
+   SetOutPath "$LOCALAPPDATA\PrismShade\user-effects\Shaders\Ansel"
+   File /nonfatal /r "${ANSEL_DIR}\*.fx"
+   File /nonfatal /r "${ANSEL_DIR}\*.fxh"
+   File /nonfatal /r "${ANSEL_DIR}\FXShaders\*.*"
+   SetOutPath "$LOCALAPPDATA\PrismShade\user-effects\Textures\Ansel"
+   File /nonfatal "${ANSEL_DIR}\*.png"
+   File /nonfatal "${ANSEL_DIR}\*.dds"
+   File /nonfatal "${ANSEL_DIR}\*.jpg"
+   File /nonfatal "${ANSEL_DIR}\*.jpeg"
+   File /nonfatal "${ANSEL_DIR}\*.bmp"
+   SetOutPath "$LOCALAPPDATA\PrismShade\presets"
+   File /nonfatal "${ANSEL_DIR}\Custom\*.ini"
    SetOverwrite on
 SectionEnd
 !endif
@@ -294,7 +307,7 @@ SectionEnd
    !insertmacro MUI_DESCRIPTION_TEXT ${MainSection} "PrismShade itself: one executable, the kit inside it."
    !insertmacro MUI_DESCRIPTION_TEXT ${DesktopShortcut} "A shortcut on the desktop. The Start menu entry is always made."
 !ifndef NO_ANSEL
-   !insertmacro MUI_DESCRIPTION_TEXT ${AnselSection} "NVIDIA's shader library, 44 MB. Unticked: it is only useful if you use Ansel. Never replaces a file NVIDIA already put there, and is left behind on uninstall."
+   !insertmacro MUI_DESCRIPTION_TEXT ${AnselSection} "The FX library NVIDIA ships with Ansel, 44 MB, installed into PrismShade's own effects and presets. It shows up in the effects page; Ansel photo mode is not involved. Left behind on uninstall."
 !endif
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
