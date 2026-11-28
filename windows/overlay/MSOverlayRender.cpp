@@ -204,6 +204,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepth_.Reset();
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
+   previousDepth2_.Reset();
+   previousDepth2Valid_ = false;
    controlDepthReadback_.Reset();
    // ResizeBuffers refuses while any reference to the backbuffer is held.
    backbuffer_.Reset();
@@ -238,6 +240,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
+   // The attachment's second frame of memory for Ansel's filters.
+   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth2_.GetAddressOf()))) return false;
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;
@@ -725,11 +729,18 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
       if (same) {
          if (delayDepth) {
-            // ReShade's own binding keeps the previous frame (depth_shader_view),
-            // and that pair is aligned. The attachment feeds the driver's filters,
-            // which sample it at the frame after the draw: it carries the current
-            // client depth so the filters land on the frame they are drawing.
-            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+            // ReShade's own binding keeps the previous frame (depth_shader_view)
+            // and that pair is aligned. The attachment feeds Ansel's filters, whose
+            // depth makes two hops (client → PrismShade → Ansel), so it carries the
+            // depth from two captures ago. The first two frames fall back to one
+            // and then current.
+            context_->CopyResource(outputDepth_.Get(),
+               previousDepth2Valid_ ? previousDepth2_.Get()
+               : previousDepthValid_ ? previousDepth_.Get() : sharedDepth_.Get());
+            if (previousDepthValid_ && previousDepth2_) {
+               context_->CopyResource(previousDepth2_.Get(), previousDepth_.Get());
+               previousDepth2Valid_ = true;
+            }
             context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
             previousDepthValid_ = true;
             depthInput = previousDepthSrv_.Get();
