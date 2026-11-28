@@ -1183,8 +1183,45 @@ static void arm_fault_watch()
 static PTP_TIMER gSamplerTimer = nullptr;
 static ID3D11DepthStencilView *gScannedView = nullptr;
 
+// The detour entry is the address a patch has to rewrite to stop the lane. Its
+// bytes are hashed once at the first tick and compared every tick: a changed
+// entry stops every publish and leaves a stage, without touching the client's
+// rendering.
+static std::uint64_t detour_hash()
+{
+   const auto *bytes = reinterpret_cast<const unsigned char *>(
+      reinterpret_cast<const void *>(&hook_om_set_targets_uavs_body));
+   std::uint64_t hash = 1469598103934665603ULL;
+   for (int index = 0; index < 64; ++index) {
+      hash ^= bytes[index];
+      hash *= 1099511628211ULL;
+   }
+   return hash;
+}
+
+static std::uint64_t gDetourHash = 0;
+static bool gDetourPatched = false;
+
+static bool detour_intact()
+{
+   const std::uint64_t current = detour_hash();
+   if (gDetourHash == 0) {
+      gDetourHash = current;
+      return true;
+   }
+   if (current != gDetourHash) gDetourPatched = true;
+   return !gDetourPatched;
+}
+
 static void STDMETHODCALLTYPE sampler_tick_body()
 {
+   if (!detour_intact()) {
+      // A patched detour entry: publish nothing further. The consumer falls back
+      // to the window rather than accepting depth from a replaced function.
+      if (gBridge.usable()) gBridge.base = 0;
+      if (gStage != nullptr) *gStage = 146;
+      return;
+   }
    if (gDevice == nullptr || gContext == nullptr || !gBridge.usable()
        || gBridge.size <= 0xA58) return;
    auto *base = reinterpret_cast<volatile std::uint64_t *>(

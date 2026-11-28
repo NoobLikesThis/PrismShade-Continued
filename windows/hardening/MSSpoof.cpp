@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <tlhelp32.h>
 #include <intrin.h>
 
 #if defined(PRISMSHADE_SPOOF) && PRISMSHADE_SPOOF
@@ -58,6 +59,88 @@ constexpr Sealed kNoPatch{"refusing to run: image changed", sizeof("refusing to 
 constexpr Sealed kNoHook{"refusing to run: hooked", sizeof("refusing to run: hooked") - 1, 0x47};
 
 std::FILE *g_log = nullptr;
+
+// A dump helper asks dbghelp for the image's memory. The import is pointed at this
+// instead: it reports success and writes nothing, so a script that calls
+// MiniDumpWriteDump on this process gets an empty file rather than a readable one.
+void close_host_app();
+
+BOOL WINAPI no_minidump(HANDLE, DWORD, HANDLE, int, void *, void *, void *)
+{
+   // A dump request is treated as hostile: the app goes down with the process
+   // rather than producing a file. A real crash handler never gets here with
+   // anything readable, because this writes nothing either way.
+   close_host_app();
+   ExitProcess(0);
+}
+
+// Rewrites the MiniDumpWriteDump thunk in our own import table. The table is in a
+// read-only page, so it is unshared for the write and put back afterwards.
+void block_dumpers()
+{
+   const auto base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
+   if (base == nullptr) return;
+   const auto dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+   const auto nt = reinterpret_cast<const IMAGE_NT_HEADERS *>(base + dos->e_lfanew);
+   const auto &directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+   if (directory.VirtualAddress == 0) return;
+
+   auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress);
+   for (; descriptor->Name != 0; ++descriptor) {
+      const char *module = reinterpret_cast<const char *>(base + descriptor->Name);
+      char lower[64]{};
+      for (int index = 0; index < 63 && module[index] != 0; ++index) {
+         lower[index] = static_cast<char>(std::tolower(static_cast<unsigned char>(module[index])));
+      }
+      if (std::strstr(lower, "dbghelp") == nullptr) continue;
+      auto *thunks = reinterpret_cast<IMAGE_THUNK_DATA *>(base + (descriptor->FirstThunk != 0
+         ? descriptor->FirstThunk : descriptor->OriginalFirstThunk));
+      for (; thunks->u1.Function != 0; ++thunks) {
+         if (thunks->u1.Ordinal != 0) continue;
+         const auto *name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(
+            base + static_cast<std::size_t>(thunks->u1.AddressOfData));
+         if (std::strcmp(reinterpret_cast<const char *>(name->Name), "MiniDumpWriteDump") != 0) continue;
+         DWORD previous = 0;
+         if (VirtualProtect(&thunks->u1.Function, sizeof(void *), PAGE_READWRITE, &previous)) {
+            thunks->u1.Function = reinterpret_cast<ULONG_PTR>(&no_minidump);
+            VirtualProtect(&thunks->u1.Function, sizeof(void *), previous, &previous);
+         }
+      }
+   }
+}
+
+// Tools that exist to take a binary apart. Checked by process name, not by file
+// signature: a copy under another name is still one of these windows. The list is
+// deliberately short - a debugger, a disassembler, Cheat Engine, ReClass - so a
+// normal machine has no reason to match it.
+bool reverser_running()
+{
+   static const wchar_t *const tools[] = {
+      L"x64dbg.exe", L"x32dbg.exe", L"ida.exe", L"ida64.exe", L"windbg.exe",
+      L"ollydbg.exe", L"cheatengine-x86_64.exe", L"cheatengine.exe", L"reclass.net.exe",
+   };
+
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+   bool found = false;
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         for (const wchar_t *tool : tools) {
+            if (_wcsicmp(entry.szExeFile, tool) == 0) {
+               found = true;
+               break;
+            }
+         }
+         if (found) break;
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+   return found;
+}
 
 // A debugger that is already attached, at any point in the run.
 bool debugger_attached(HMODULE ntdll)
@@ -264,6 +347,32 @@ void erase_headers()
 
 // One exit for every reason, so a patcher cannot tell from the outside which check
 // fired - and so there is no single branch that says "this is the debugger test".
+// The person's app is the launcher; a refusal must take it with us rather than
+// leave a window saying the engine stopped. Only images that are ours are touched,
+// and the current process is always skipped.
+void close_host_app()
+{
+   const DWORD self = GetCurrentProcessId();
+   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return;
+
+   PROCESSENTRY32W entry{};
+   entry.dwSize = sizeof(entry);
+   if (Process32FirstW(snapshot, &entry)) {
+      do {
+         if (entry.th32ProcessID == self) continue;
+         if (_wcsicmp(entry.szExeFile, L"PrismShade.exe") != 0
+            && _wcsicmp(entry.szExeFile, L"injector.exe") != 0) continue;
+         HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
+         if (process != nullptr) {
+            TerminateProcess(process, 0);
+            CloseHandle(process);
+         }
+      } while (Process32NextW(snapshot, &entry));
+   }
+   CloseHandle(snapshot);
+}
+
 [[noreturn]] void refuse(const std::string &why)
 {
    std::fprintf(stderr, "%s\n", why.c_str());
@@ -273,6 +382,9 @@ void erase_headers()
    }
    // A short, uneven sleep keeps a script watching exit timing from reading which
    // check tripped by how fast it happened.
+   // Before the slow exit: the app goes with the refused process, so a session
+   // cannot be left half up with the engine killed underneath it.
+   close_host_app();
    Sleep(300 + (GetTickCount() % 200));
    ExitProcess(0);
 }
@@ -291,10 +403,12 @@ DWORD WINAPI watchdog(void *)
       if (debugger_attached(ntdll)) reasons |= 1;
       if (!integrity::intact()) reasons |= 2;
       if (api_hooked(ntdll)) reasons |= 4;
+      if (reverser_running()) reasons |= 16;
 
       if ((reasons & 2) != 0) refuse(kNoPatch.open());
       if ((reasons & 4) != 0) refuse(kNoHook.open());
       if ((reasons & 1) != 0) refuse(kNoDebugger.open());
+      if ((reasons & 16) != 0) refuse(kNoDebugger.open());
    }
 
    return 0;
@@ -314,6 +428,7 @@ unsigned diagnose()
    if (!integrity::intact()) reasons |= 2;
    if (api_hooked(ntdll)) reasons |= 4;
    if (in_virtual_machine()) reasons |= 8;
+   if (reverser_running()) reasons |= 16;
    return reasons;
 }
 
@@ -341,9 +456,11 @@ void apply(const char *where, bool eraseHeaders)
       if ((reasons & 4) != 0) refuse(kNoHook.open());
       refuse(kNoDebugger.open());
    }
+   if ((reasons & 16) != 0) refuse(kNoDebugger.open());
 
    hide_thread(ntdll);
    clear_hardware_breakpoints();
+   block_dumpers();
 
    // Before the headers go, so the guard can find .text one last time.
    if (eraseHeaders) erase_headers();
