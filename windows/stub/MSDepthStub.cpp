@@ -587,6 +587,8 @@ bool is_readable(const void *address)
 
 ID3D11DepthStencilView *captured_view();
 static bool publish_colour_view(ID3D11RenderTargetView *view);
+static void note_colour_entry();
+static bool attach_colour_ring();
 static bool safe_sample();
 static void advance_relay();
 // Declared here because the capture request publishes this entry before the hook
@@ -808,14 +810,19 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    // Colour does not wait for the sampling stage: the live route publishes depth
    // from the heap-scan sampler, but the OM entry still carries the target the
    // client is drawing into, and that is the only colour this route ever sees.
-   if (!sampleOff && targets != nullptr && count > 0) {
-      const DWORD now = GetTickCount();
-      if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
-         gLastColourCopy = now;
-         __try {
-            publish_colour_view(targets[0]);
-         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            if (gStage != nullptr) *gStage = 150;   // 150: the colour view faulted
+   // Not behind the host's sample switch: that switch disables the depth copy
+   // from this hook, and the ring is a separate lane.
+   {
+      note_colour_entry();
+      if (targets != nullptr && count > 0) {
+         const DWORD now = GetTickCount();
+         if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
+            gLastColourCopy = now;
+            __try {
+               publish_colour_view(targets[0]);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+               if (gStage != nullptr) *gStage = 150;   // 150: the colour view faulted
+            }
          }
       }
    }
@@ -1149,6 +1156,12 @@ static void close_colour_ring()
    gRingHeight = 0;
    gRingFormat = DXGI_FORMAT_UNKNOWN;
    gRingSlot = 0;
+}
+
+static void note_colour_entry()
+{
+   if (gRing == nullptr) attach_colour_ring();
+   if (gRing != nullptr) gRing->clientEntries += 1;
 }
 
 static bool attach_colour_ring()

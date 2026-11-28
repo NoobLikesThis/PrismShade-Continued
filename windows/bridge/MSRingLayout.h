@@ -43,7 +43,10 @@ struct Record {
    std::uint64_t publishSlot;
    std::uint64_t publishFrame;
    std::uint64_t publishMilliseconds;
-   std::uint64_t reserved3[4];
+   // Bumped on every OM entry before any target is examined, so the host can
+   // tell "the entry never runs" from "it runs and the target is not usable".
+   volatile std::uint64_t clientEntries;
+   std::uint64_t reserved3[3];
 };
 
 static_assert(sizeof(Record) == 256, "the phase offsets are part of the ABI");

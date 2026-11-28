@@ -30,6 +30,7 @@ public:
    long ring_error() const { return ringError_; }
    std::uint64_t ring_requests() const { return ringRequests_; }
    std::uint64_t ring_layouts() const { return ringLayouts_; }
+   std::uint64_t ring_client_entries() const { return ringClientEntries_; }
    UINT ring_width() const { return ringWidth_; }
    UINT ring_height() const { return ringHeight_; }
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
@@ -106,13 +107,16 @@ public:
       // against the frame that was up when effects were switched on.  Effects
       // get the live surface; the held copy is the driver's timing, kept for
       // when the attachment is exposed again.
-      if (!exposeDepth_) return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
+      // ReShade gets the renderer's own copy: the client's surface is still
+      // being written and a sample of it tears.  The copy is refreshed every
+      // frame now, including while the attachment is withheld.
+      if (!exposeDepth_ || directColour_) return outputDepthSrv_.Get();
       // The ring presents the client's current frame, so its depth is the
       // current one too; only the capture path needs the held pair.
       if (!directColour_ && upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
-      return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
+      return outputDepthSrv_.Get();
    }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
@@ -235,6 +239,7 @@ private:
    long ringError_ = 0;
    std::uint64_t ringRequests_ = 0;
    std::uint64_t ringLayouts_ = 0;
+   std::uint64_t ringClientEntries_ = 0;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process

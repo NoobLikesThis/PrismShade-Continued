@@ -703,6 +703,13 @@ bool OverlayRender::start_color_ring(DWORD process)
 bool OverlayRender::service_color_ring()
 {
    if (ring_ == nullptr) return false;
+   // The client bumps this on every OM entry, before it looks at a target: a
+   // still counter means the entry never runs and the ring cannot exist on this
+   // route, whatever the surfaces do.
+   {
+      const std::uint64_t entries = ring_->clientEntries;
+      if (entries != ringClientEntries_) ringClientEntries_ = entries;
+   }
    // The client names the shape its backbuffer wants.  Surfaces are rebuilt only
    // when that request changes, which is the resize path and nothing else.
    const std::uint64_t request = ring_->requestSequence;
@@ -873,7 +880,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // that clear-and-refill was another way the image could flip.
    depthFresh_ = depthReady;
    exposeDepth_ = exposeDriverDepth;
-   const bool haveShared = exposeDriverDepth && depthReady && sharedDepthSrv_ != nullptr;
+   // The copy runs whenever a producer exists, even while the attachment is
+   // withheld: ReShade must sample a private surface, never the client's live
+   // one, which it writes at the same time.
+   const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
    if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the

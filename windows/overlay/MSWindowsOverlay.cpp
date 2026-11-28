@@ -1284,6 +1284,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   static_cast<unsigned long>(renderer->ring_error()));
                std::fflush(log);
             }
+            static std::uint64_t ringEntriesLogged = 0;
+            if (renderer->ring_client_entries() != ringEntriesLogged) {
+               ringEntriesLogged = renderer->ring_client_entries();
+               std::fprintf(log, "RING client-entries=%llu\n",
+                  static_cast<unsigned long long>(ringEntriesLogged));
+               std::fflush(log);
+            }
             if (renderer->ring_layouts() != ringLayoutsLogged) {
                ringLayoutsLogged = renderer->ring_layouts();
                std::fprintf(log, "RING layout=%llu shape=%ux%u\n",
