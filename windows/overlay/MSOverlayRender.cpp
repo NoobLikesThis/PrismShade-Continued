@@ -209,24 +209,6 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    Pointer<ID3D11Texture2D> backbuffer;
    if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
       || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
-   backbuffer_ = backbuffer;
-   // Frames held for the Ansel colour delay: same shape as the backbuffer, no bind
-   // flags, because they are only ever copy endpoints.
-   D3D11_TEXTURE2D_DESC copyDescription{};
-   backbuffer->GetDesc(&copyDescription);
-   copyDescription.BindFlags = 0;
-   copyDescription.MiscFlags = 0;
-   copyDescription.Usage = D3D11_USAGE_DEFAULT;
-   copyDescription.CPUAccessFlags = 0;
-   copyDescription.MipLevels = 1;
-   copyDescription.ArraySize = 1;
-   copyDescription.SampleDesc.Count = 1;
-   copyDescription.SampleDesc.Quality = 0;
-   previousOutput_.Reset();
-   currentOutput_.Reset();
-   previousOutputValid_ = false;
-   if (!succeeded(device_->CreateTexture2D(&copyDescription, nullptr, previousOutput_.GetAddressOf()))
-      || !succeeded(device_->CreateTexture2D(&copyDescription, nullptr, currentOutput_.GetAddressOf()))) return false;
    D3D11_TEXTURE2D_DESC descriptor{};
    descriptor.Width = widthUsed;
    descriptor.Height = heightUsed;
@@ -798,7 +780,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.
-   if (frameGeneration_ && !delayColor_ && previousColorView_ && interpolation_safe()) {
+   if (frameGeneration_ && previousColorView_ && interpolation_safe()) {
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
@@ -833,23 +815,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->RSSetViewports(1, &slice);
          context_->Draw(3, 0);
       }
-   }
-   if (delayColor_ && previousOutputValid_ && previousOutput_ && currentOutput_) {
-      // Ansel samples the swapchain at Present. Keep the frame just drawn, present
-      // the one before it, then hold the saved frame for the next Present: Ansel's
-      // colour lands on the frame its depth belongs to.
-      context_->CopyResource(currentOutput_.Get(), backbuffer_.Get());
-      context_->CopyResource(backbuffer_.Get(), previousOutput_.Get());
-      lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
-      if (SUCCEEDED(lastResult_)) ++presented_;
-      previousOutput_.Swap(currentOutput_);
-      return SUCCEEDED(lastResult_);
-   }
-   if (delayColor_ && previousOutput_) {
-      // First delayed frame: nothing older to present yet; show this one and keep
-      // it for the next.
-      context_->CopyResource(previousOutput_.Get(), backbuffer_.Get());
-      previousOutputValid_ = true;
    }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;

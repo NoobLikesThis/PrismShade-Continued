@@ -358,33 +358,6 @@ static UINT requested_output_height()
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
-// NvCamera64 draws the Ansel page in this process. While it is up, the overlay
-// presents one frame older so Ansel's colour and depth belong to the same frame;
-// ReShade's own processing is untouched.
-struct AnselPageSearch { HWND self; bool found; };
-
-static BOOL CALLBACK ansel_page_window(HWND candidate, LPARAM data)
-{
-   auto *search = reinterpret_cast<AnselPageSearch *>(data);
-   if (candidate == search->self) return TRUE;
-   DWORD owner = 0;
-   GetWindowThreadProcessId(candidate, &owner);
-   if (owner != GetCurrentProcessId()) return TRUE;
-   if (!IsWindowVisible(candidate)) return TRUE;
-   RECT bounds{};
-   if (!GetWindowRect(candidate, &bounds)) return TRUE;
-   if (bounds.right - bounds.left < 32 || bounds.bottom - bounds.top < 32) return TRUE;
-   search->found = true;
-   return FALSE;
-}
-
-static bool ansel_page_open(HWND self)
-{
-   AnselPageSearch search{self, false};
-   EnumWindows(ansel_page_window, reinterpret_cast<LPARAM>(&search));
-   return search.found;
-}
-
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -1288,15 +1261,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool anselPage = ansel_page_open(window);
-         renderer->set_delayed_color(anselPage);
-         static bool loggedAnselPage = false;
-         if (log != nullptr && anselPage != loggedAnselPage) {
-            loggedAnselPage = anselPage;
-            std::fprintf(log, "ANSEL page=%s color=%s\n", anselPage ? "open" : "closed",
-               anselPage ? "held" : "live");
-            std::fflush(log);
-         }
          const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
          LARGE_INTEGER drawEnd{};
          QueryPerformanceCounter(&drawEnd);
