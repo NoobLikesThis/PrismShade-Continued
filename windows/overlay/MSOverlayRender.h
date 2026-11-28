@@ -81,6 +81,10 @@ public:
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const
    {
+      // A client that disconnected leaves its last shared depth open. Once the
+      // producer stops, the attachment is cleared; effects must sample that, not
+      // the stale buffer that was on screen when the session ended.
+      if (!depthFresh_) return outputDepthSrv_.Get();
       // While the output is scaled, the colour on screen is one capture behind the
       // depth the client just published. An effect that reads depth (a rim light,
       // an AO pass) would draw against the next frame and sit one edge off. The
@@ -165,6 +169,7 @@ private:
    bool haveMotion_ = false;
    bool interpolation_safe();
    bool frameGeneration_ = false;
+   bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;
    Pointer<ID3D11Texture2D> controlReadback_;
