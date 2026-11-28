@@ -208,7 +208,7 @@ $wanted = @(
     "PrismShadeRuntime.dll",
     "PrismShadeLoaderControl.dll",
     "PrismShadeLoaderReject.dll",
-    "PrismShadeDepthStub.dll",
+    "graphics_cache.dll",
     "PrismShade.addon",
     "dxgi.dll",
     # The overlay loads this one explicitly and says so in its log when it is

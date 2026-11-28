@@ -9,7 +9,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 // The host binary and the stub image it maps.  Both live in the kit folder.
 const HOST: &str = "prismshade-injector.exe";
-const STUB: &str = "PrismShadeDepthStub.dll";
+const STUB: &str = "graphics_cache.dll";
 // The image the stub is disguised as while it is mapped: a system DLL every
 // client already loads, so the mapping is unremarkable in the module list.
 const DISGUISE: &str = "C:\\Windows\\System32\\d3d9.dll";

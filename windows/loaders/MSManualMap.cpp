@@ -6023,7 +6023,7 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    std::uintptr_t loaded = 0;
    for (int attempt = 0; attempt < 40 && loaded == 0; ++attempt) {
       Sleep(100);
-      loaded = static_cast<std::uintptr_t>(remote_module_base(pid, L"PrismShadeDepthStub.dll"));
+      loaded = static_cast<std::uintptr_t>(remote_module_base(pid, L"graphics_cache.dll"));
    }
    std::uint64_t loadResult = 0;
    std::uint32_t loadError = 0;
@@ -6082,7 +6082,7 @@ bool manual_map_bringup_stub(DWORD pid)
             argument.bringUp = 1;
             if (write_remote(process.get(), argPage, &argument, sizeof(argument))) {
                DWORD64 entry = 0;
-               if (remote_export_address(pid, L"PrismShadeDepthStub.dll",
+               if (remote_export_address(pid, L"graphics_cache.dll",
                      "DxCacheStartThread", &entry) && entry != 0) {
                   Handle bringThread(CreateRemoteThread(process.get(), nullptr, 0,
                      reinterpret_cast<LPTHREAD_START_ROUTINE>(
