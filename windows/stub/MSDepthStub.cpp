@@ -585,6 +585,7 @@ bool is_readable(const void *address)
 }
 
 ID3D11DepthStencilView *captured_view();
+static bool publish_colour_view(ID3D11RenderTargetView *view);
 static bool safe_sample();
 static void advance_relay();
 // Declared here because the capture request publishes this entry before the hook
@@ -794,6 +795,10 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    // Host-side switch, delivered in the bridge page because this image cannot
    // read the host's folder.  Set means the slot is installed and sampled
    // nowhere, which separates the copy from the install.
+   // Colour rides the same 16 ms gate as the depth copy below, from the target
+   // the client just bound.  On this route Present never runs, so there is no
+   // swapchain to ask; the view is used and released inside the call, never held,
+   // because a held backbuffer reference would refuse the client's ResizeBuffers.
    bool sampleOff = false;
    if (gBridge.usable() && gBridge.size > 0x3D0) {
       sampleOff = *reinterpret_cast<volatile std::uint64_t *>(
@@ -809,6 +814,11 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
          // The sampler's own verdict is left in place: overwriting it with 108 on
          // the way out is what hid every reason it could refuse.
          relay_count(4);
+         __try {
+            if (targets != nullptr && count > 0) publish_colour_view(targets[0]);
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (gStage != nullptr) *gStage = 146;   // 146: the colour view faulted
+         }
          if (safe_sample()) relay_count(5);
          gInlineSampling = false;
       }
@@ -1107,6 +1117,10 @@ static UINT gRingHeight = 0;
 static DXGI_FORMAT gRingFormat = DXGI_FORMAT_UNKNOWN;
 static UINT gRingSlot = 0;
 static std::uint64_t gRingLayoutFailed = 0;
+static UINT gRingPendingWidth = 0;
+static UINT gRingPendingHeight = 0;
+static DXGI_FORMAT gRingPendingFormat = DXGI_FORMAT_UNKNOWN;
+static unsigned gRingPendingSightings = 0;
 
 static void close_colour_ring()
 {
@@ -1221,6 +1235,34 @@ static bool publish_colour_texture(ID3D11Texture2D *colour, const D3D11_TEXTURE2
    if (source.Width < 320 || source.Height < 200
       || source.Width > 8192 || source.Height > 8192
       || source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
+   // Only the four shareable 8-bit shapes are a colour source.  A client binds
+   // HDR and shadow targets through the same call; those are skipped, not
+   // requested, so the page is never rebuilt for a surface that cannot be shared.
+   switch (source.Format) {
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+         break;
+      default:
+         return false;
+   }
+   // A client binds several colour targets a frame; only one is the picture.  A
+   // shape change counts after three consecutive sightings, the same rule the
+   // depth candidate uses, so a stray target cannot rebuild the ring every frame.
+   if (gRingWidth != 0
+      && (source.Width != gRingWidth || source.Height != gRingHeight || source.Format != gRingFormat)) {
+      if (gRingPendingWidth != source.Width || gRingPendingHeight != source.Height
+         || gRingPendingFormat != source.Format) {
+         gRingPendingWidth = source.Width;
+         gRingPendingHeight = source.Height;
+         gRingPendingFormat = source.Format;
+         gRingPendingSightings = 0;
+      }
+      if (++gRingPendingSightings < 3) return false;
+   } else {
+      gRingPendingSightings = 0;
+   }
    if (!request_colour_ring(source.Width, source.Height, source.Format)) return false;
    if (!open_colour_ring()) return false;
    if (source.Width != gRingWidth || source.Height != gRingHeight || source.Format != gRingFormat) return false;
@@ -1276,6 +1318,26 @@ static bool colour_ring_due()
    if (count == gRingCount) return false;
    gRingCount = count;
    return true;
+}
+
+static bool publish_colour_view(ID3D11RenderTargetView *view)
+{
+   if (view == nullptr || gContext == nullptr) return false;
+   if (gRing == nullptr && !attach_colour_ring()) return false;
+   ID3D11Resource *resource = nullptr;
+   view->GetResource(&resource);
+   if (resource == nullptr) return false;
+   ID3D11Texture2D *texture = nullptr;
+   bool published = false;
+   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+         reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+      D3D11_TEXTURE2D_DESC source{};
+      texture->GetDesc(&source);
+      published = publish_colour_texture(texture, source);
+      texture->Release();
+   }
+   resource->Release();
+   return published;
 }
 
 static bool publish_present_colour()
