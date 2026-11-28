@@ -4176,6 +4176,12 @@ static void expose_driver_depth(bool expose)
    PostMessageW(window, message, prismshade::windows::OverlayDriverDepth, expose ? 1 : 0);
 }
 
+bool ui_open()
+{
+   const MenuState &menu = state();
+   return menu.simple_open || launcher_wanted();
+}
+
 void draw_overlay(effect_runtime *runtime)
 {
    auto grain = grain_textures.find(runtime);
@@ -4212,11 +4218,14 @@ void draw_overlay(effect_runtime *runtime)
    // Ansel keeps the depth it was sampling.
    static bool ui_was_open = false;
    const bool ui_open = menu.simple_open || shows_launcher;
-   if (ui_open && !ui_was_open && GetModuleHandleW(L"NvCamera64.dll") != nullptr) {
-      if (runtime != nullptr && runtime->get_effects_state()) {
-         runtime->set_effects_state(false);
-      }
+   const bool nvcamera = GetModuleHandleW(L"NvCamera64.dll") != nullptr;
+   if (ui_open && !ui_was_open && nvcamera) {
       expose_driver_depth(true);
+   }
+   // Closing our page hands the frame back to ReShade: withhold again if its
+   // effects are on, so the NVIDIA chain does not run for the rest of the session.
+   if (!ui_open && ui_was_open && nvcamera && runtime != nullptr) {
+      expose_driver_depth(!runtime->get_effects_state());
    }
    ui_was_open = ui_open;
 

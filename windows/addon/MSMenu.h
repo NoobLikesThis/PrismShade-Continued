@@ -42,4 +42,7 @@ bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::
 // it, and while the card waits for new keys.
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled);
 
+// Whether the PrismShade page/launcher is on screen right now.
+bool ui_open();
+
 }

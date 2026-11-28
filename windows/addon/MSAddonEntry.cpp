@@ -293,10 +293,12 @@ void tell_overlay_driver_depth(bool expose)
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
 {
    const bool result = prismshade::menu::on_set_effects_state(runtime, enabled);
-   // One effect chain at a time. ReShade on means the frame's depth attachment
-   // is withheld, so the driver's filter module has nothing to run its depth
-   // passes against; ReShade off hands it back.
-   tell_overlay_driver_depth(!enabled);
+   // While our page is on screen, a preset turning effects on must not withhold
+   // Ansel's depth. Event-driven: only state changes send a message, so there is
+   // no per-frame fight and no frame cost.
+   const bool nvcamera = GetModuleHandleW(L"NvCamera64.dll") != nullptr;
+   const bool our_page = prismshade::menu::ui_open();
+   tell_overlay_driver_depth((nvcamera && our_page) || !enabled);
    return result;
 }
 
