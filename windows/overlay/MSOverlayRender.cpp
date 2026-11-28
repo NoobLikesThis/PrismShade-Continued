@@ -796,13 +796,18 @@ bool OverlayRender::service_color_ring()
    const std::uint64_t publish = ring_->publishSequence;
    if ((publish & 1U) == 0 && publish != ringPublishSeen_) {
       const std::uint64_t slot = ring_->publishSlot;
-      const std::uint64_t frame = ring_->publishFrame;
+      const std::uint64_t milliseconds = ring_->publishMilliseconds;
       if (ring_->publishSequence == publish && slot < psring::kSlots) {
          ringPublishSeen_ = publish;
          ringSlot_ = static_cast<int>(slot);
-         (void)frame;
+         (void)milliseconds;
       }
    }
+   // A client that stopped presenting - a disconnect, a load screen that never
+   // returns - leaves its last frame in the ring.  Past this window the capture
+   // is the honest picture again, exactly as the depth attachment clears on a
+   // stale producer.
+   if (ringSlot_ >= 0 && GetTickCount64() - ring_->publishMilliseconds > 250) ringSlot_ = -1;
    return ringSlot_ >= 0 && ringView_[ringSlot_] != nullptr;
 }
 

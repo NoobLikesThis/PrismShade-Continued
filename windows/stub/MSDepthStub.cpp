@@ -1106,7 +1106,7 @@ static UINT gRingWidth = 0;
 static UINT gRingHeight = 0;
 static DXGI_FORMAT gRingFormat = DXGI_FORMAT_UNKNOWN;
 static UINT gRingSlot = 0;
-static std::uint64_t gRingFrame = ~0ull;
+static std::uint64_t gRingLayoutFailed = 0;
 
 static void close_colour_ring()
 {
@@ -1178,10 +1178,15 @@ static bool open_colour_ring()
    std::uint64_t handles[psring::kSlots]{};
    for (UINT slot = 0; slot < psring::kSlots; ++slot) handles[slot] = gRing->handle[slot];
    if (gRing->layoutSequence != sequence || gDevice == nullptr) return false;
+   // A layout whose handles cannot be opened on this device is not retried
+   // every frame; a new layout version is the only thing that may change that.
+   if (gRingLayoutFailed == sequence) return false;
    close_colour_ring();
+   const std::uint64_t failed = sequence;
    for (UINT slot = 0; slot < psring::kSlots; ++slot) {
       if (handles[slot] == 0) {
          close_colour_ring();
+         gRingLayoutFailed = failed;
          return false;
       }
       ID3D11Texture2D *texture = nullptr;
@@ -1197,6 +1202,7 @@ static bool open_colour_ring()
             reinterpret_cast<void **>(&mutex))) || mutex == nullptr) {
          texture->Release();
          close_colour_ring();
+         gRingLayoutFailed = failed;
          return false;
       }
       gRingTexture[slot] = texture;
@@ -1257,7 +1263,16 @@ static bool colour_ring_due()
       gSwapchain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void **>(&gRingClock));
    }
    UINT count = 0;
-   if (gRingClock == nullptr || FAILED(gRingClock->GetLastPresentCount(&count))) return true;
+   if (gRingClock == nullptr || FAILED(gRingClock->GetLastPresentCount(&count))) {
+      // No clock: still attempt colour, but only once every few milliseconds so
+      // a chain that refuses the counter cannot turn one frame into hundreds of
+      // GetBuffer calls.
+      static ULONGLONG lastAttempt = 0;
+      const ULONGLONG now = GetTickCount64();
+      if (lastAttempt != 0 && now - lastAttempt < 8) return false;
+      lastAttempt = now;
+      return true;
+   }
    if (count == gRingCount) return false;
    gRingCount = count;
    return true;
