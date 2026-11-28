@@ -38,6 +38,15 @@ public:
    // display sees two per captured frame. Capped at 2x by design - past that the
    // ghosting costs more than the smoothness buys.
    void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
+   // While Ansel's page is up, the swapchain presents the frame before the one
+   // just drawn. Ansel samples the swapchain at Present, so its colour lands on
+   // the same frame as its depth; ReShade still processed the current frame.
+   void set_delayed_color(bool enabled)
+   {
+      if (delayColor_ && !enabled) previousOutputValid_ = false;
+      delayColor_ = enabled;
+   }
+   bool delayed_color() const { return delayColor_; }
    bool frame_generation() const { return frameGeneration_; }
    // What the swapchain actually is. A menu laid out for one size and presented at
    // another is the shape of a resize report.
@@ -151,6 +160,11 @@ private:
    Pointer<ID3D11ShaderResourceView> blankView_;
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
+   Pointer<ID3D11Texture2D> backbuffer_;
+   Pointer<ID3D11Texture2D> previousOutput_;
+   Pointer<ID3D11Texture2D> currentOutput_;
+   bool previousOutputValid_ = false;
+   bool delayColor_ = false;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
    // The interpolated present is a cross-fade of two frames, so anything that
    // moved ghosts. A 32x32 crop of the centre is read back once per frame and
