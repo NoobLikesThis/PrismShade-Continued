@@ -205,13 +205,10 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   // ResizeBuffers refuses while any reference to the backbuffer is held.
-   backbuffer_.Reset();
    if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
    Pointer<ID3D11Texture2D> backbuffer;
    if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
       || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
-   backbuffer_ = backbuffer;
    D3D11_TEXTURE2D_DESC descriptor{};
    descriptor.Width = widthUsed;
    descriptor.Height = heightUsed;
@@ -784,33 +781,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.
-   if (delayColor_ && !colorHoldFailed_ && (!previousOutput_ || !currentOutput_)) {
-      // Lazy, non-fatal: an experiment must never refuse the overlay at init.
-      D3D11_TEXTURE2D_DESC copy{};
-      if (backbuffer_) backbuffer_->GetDesc(&copy);
-      copy.BindFlags = 0;
-      copy.MiscFlags = 0;
-      copy.Usage = D3D11_USAGE_DEFAULT;
-      copy.CPUAccessFlags = 0;
-      copy.MipLevels = 1;
-      copy.ArraySize = 1;
-      copy.SampleDesc.Count = 1;
-      copy.SampleDesc.Quality = 0;
-      previousOutput_.Reset();
-      currentOutput_.Reset();
-      if (!backbuffer_
-         || FAILED(device_->CreateTexture2D(&copy, nullptr, previousOutput_.GetAddressOf()))
-         || FAILED(device_->CreateTexture2D(&copy, nullptr, currentOutput_.GetAddressOf()))) {
-         colorHoldFailed_ = true;
-         previousOutput_.Reset();
-         currentOutput_.Reset();
-         std::fputs("COLOR hold unavailable: copy textures could not be created\n", stderr);
-      } else {
-         previousOutputValid_ = false;
-      }
-   }
-
-   if (frameGeneration_ && !delayColor_ && previousColorView_ && interpolation_safe()) {
+   if (frameGeneration_ && previousColorView_ && interpolation_safe()) {
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
@@ -845,19 +816,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->RSSetViewports(1, &slice);
          context_->Draw(3, 0);
       }
-   }
-   if (delayColor_ && !colorHoldFailed_ && previousOutput_ && currentOutput_) {
-      if (previousOutputValid_) {
-         // Present the frame before this one; keep this one for the next Present.
-         context_->CopyResource(currentOutput_.Get(), backbuffer_.Get());
-         context_->CopyResource(backbuffer_.Get(), previousOutput_.Get());
-         lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
-         if (SUCCEEDED(lastResult_)) ++presented_;
-         previousOutput_.Swap(currentOutput_);
-         return SUCCEEDED(lastResult_);
-      }
-      context_->CopyResource(previousOutput_.Get(), backbuffer_.Get());
-      previousOutputValid_ = true;
    }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
