@@ -958,7 +958,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // post-processing looks for a depth surface on the pipeline when the frame is
    // presented, and an unbound one reads as "this application has no depth".
    // It is unbound on purpose while ReShade's effects are on.
-   context_->OMSetRenderTargets(1, &output, exposeDriverDepth ? outputDepthView_.Get() : nullptr);
+   // Bound for the draw on both paths.  When the driver's copy is withheld the
+   // attachment is unbound before Present instead - but the shader's SV_Depth
+   // still has to land somewhere, because the add-on samples exactly this
+   // surface.  Unbinding it for the whole draw left that surface at whatever it
+   // held when the attachment was last exposed: depth effects on a frozen frame.
+   context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
    // A copied depth is already exact; the shader's SV_Depth write would replace
    // it with a sampled copy of the same surface, so writes are masked off.
    context_->OMSetDepthStencilState(depthCopied ? depthKeepState_.Get() : depthState_.Get(), 0);
@@ -995,8 +1000,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
+      if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
       swap_->Present(0, 0);
       ++presented_;
+      context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
    }
 
    set_blend(0.0f);
@@ -1027,6 +1034,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->Draw(3, 0);
       }
    }
+   // The driver only reads a depth attachment at Present; with ReShade's effects
+   // on it is withheld here, after the shader has filled it.
+   if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
    release_ring_color();
