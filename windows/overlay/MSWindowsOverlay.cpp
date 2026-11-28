@@ -1157,6 +1157,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
+         // Own the overlay to the game window: the window manager keeps an owned
+         // window directly above its owner without the topmost band the NVIDIA
+         // overlay lives in. Re-owns only when the target changes.
+         static HWND overlayOwner = nullptr;
+         if (targetReady && targetWindow != overlayOwner) {
+            overlayOwner = targetWindow;
+            SetWindowLongPtrW(window, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(targetWindow));
+         }
          // Output scaling renders above the window's size and lets Present bring
          // it down, so the window stays exactly over the game and only the swap
          // chain grows.

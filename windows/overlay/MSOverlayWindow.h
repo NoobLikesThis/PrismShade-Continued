@@ -6,7 +6,9 @@
 namespace prismshade::windows {
 
 constexpr DWORD OverlayWindowStyle = WS_POPUP;
-constexpr DWORD OverlayExtendedStyle = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED
+// Not WS_EX_TOPMOST: the NVIDIA overlay owns that band. The window is owned by the
+// game window instead, which the window manager keeps directly above its owner.
+constexpr DWORD OverlayExtendedStyle = WS_EX_TOOLWINDOW | WS_EX_LAYERED
    | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE;
 
 HWND process_window(DWORD pid);

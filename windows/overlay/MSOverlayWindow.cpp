@@ -168,8 +168,8 @@ bool set_overlay_editing(HWND window, bool editing)
    else style |= inputStyles;
    SetLastError(ERROR_SUCCESS);
    if (SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != ERROR_SUCCESS) return false;
-   return SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
-      SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE) != FALSE;
+   return SetWindowPos(window, nullptr, 0, 0, 0, 0,
+      SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_NOZORDER) != FALSE;
 }
 
 bool align_overlay_window(HWND window, const RECT &bounds, bool show)
@@ -179,10 +179,16 @@ bool align_overlay_window(HWND window, const RECT &bounds, bool show)
    if (width <= 0 || height <= 0) return false;
    RECT previous{};
    const bool sameBounds = GetWindowRect(window, &previous) && EqualRect(&previous, &bounds);
+   // Raise only when the window is coming back from hidden; re-topping every pass
+   // is what made the layered window flicker. An owned window stays above its
+   // owner without any z-order call.
+   const bool raise = show && !IsWindowVisible(window);
    UINT flags = SWP_NOACTIVATE;
    if (sameBounds) flags |= SWP_NOMOVE | SWP_NOSIZE;
    if (show) flags |= SWP_SHOWWINDOW;
-   return SetWindowPos(window, HWND_TOPMOST, bounds.left, bounds.top, width, height, flags) != FALSE;
+   if (!raise) flags |= SWP_NOZORDER;
+   return SetWindowPos(window, raise ? HWND_TOP : nullptr, bounds.left, bounds.top,
+      width, height, flags) != FALSE;
 }
 
 }
