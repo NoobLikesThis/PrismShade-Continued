@@ -18,6 +18,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 
 #include "MSEffectFiles.h"
 #include "MSMenuIcons.h"
@@ -138,6 +139,9 @@ struct Notice {
    bool is_problem = false;
    double until = 0.0;
 };
+
+// Defined with the rest of the notice helpers; the export path needs it first.
+void show_notice(Notice &notice, const std::string &text, bool is_problem);
 
 // An effect the last removal took off the list, by file and technique name
 // so its Undo still finds it after the effects reload.
@@ -268,6 +272,7 @@ struct MenuState {
    // can stay clear of it.
    float window_width = 0.0f;
    Notice folders_notice;
+   Notice export_notice;
    char local_files_text[kPathBufferSize] = "";
    char presets_text[kPathBufferSize] = "";
    bool presets_editing = false;
@@ -834,51 +839,49 @@ void step_preset(effect_runtime *runtime, int direction)
    menu.preset_dirty = false;
 }
 
-// Copies the current preset to wherever the person points. The preset is saved
-// first, so the file that leaves is the one on screen.
+// Copies the current preset into the person's Downloads folder. A modal save
+// dialog used to open here, on the game's render thread; that is a shell window
+// pumped by the frame that draws the menu, and taking the client down with it is
+// not a trade worth a folder picker. One copy_file cannot block the frame.
 bool export_preset(effect_runtime *runtime)
 {
+   MenuState &menu = state();
    const fs::path current = fs::u8path(current_preset_path(runtime));
 
    if (current.empty()) {
+      show_notice(menu.export_notice, "Export failed: no current preset.", true);
       return false;
    }
 
    runtime->save_current_preset();
 
-   IFileSaveDialog *dialog = nullptr;
-   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))
-       || dialog == nullptr) {
+   fs::path folder;
+   PWSTR downloads = nullptr;
+   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT, nullptr, &downloads))
+       && downloads != nullptr) {
+      folder = downloads;
+      CoTaskMemFree(downloads);
+   }
+
+   std::error_code error;
+   if (folder.empty() || !fs::is_directory(folder, error)) {
+      folder = current.parent_path();
+   }
+
+   const std::string stem = current.stem().u8string();
+   fs::path target = folder / (stem + "-export.ini");
+   for (int copy = 2; copy < 1000 && fs::exists(target, error); ++copy) {
+      target = folder / (stem + "-export-" + std::to_string(copy) + ".ini");
+   }
+
+   fs::copy_file(current, target, fs::copy_options::overwrite_existing, error);
+   if (error) {
+      show_notice(menu.export_notice, "Export failed: " + error.message(), true);
       return false;
    }
 
-   const COMDLG_FILTERSPEC filters[] = {
-      {L"ReShade presets (*.ini)", L"*.ini"},
-      {L"All files (*.*)", L"*.*"},
-   };
-
-   dialog->SetFileTypes(2, filters);
-   dialog->SetDefaultExtension(L"ini");
-   dialog->SetFileName(current.stem().c_str());
-   dialog->SetTitle(L"Export preset");
-
-   bool saved = false;
-   if (SUCCEEDED(dialog->Show(static_cast<HWND>(runtime->get_hwnd())))) {
-      IShellItem *item = nullptr;
-      if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
-         PWSTR path = nullptr;
-         if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path != nullptr) {
-            std::error_code error;
-            fs::copy_file(current, fs::path(path), fs::copy_options::overwrite_existing, error);
-            saved = !error;
-            CoTaskMemFree(path);
-         }
-         item->Release();
-      }
-   }
-
-   dialog->Release();
-   return saved;
+   show_notice(menu.export_notice, "Exported to " + target.u8string(), false);
+   return true;
 }
 
 struct PickResult {
@@ -1478,7 +1481,7 @@ void preset_row(effect_runtime *runtime)
       export_preset(runtime);
    }
 
-   ImGui::SetItemTooltip("Export the current preset to a file you choose, to share or to keep.");
+   ImGui::SetItemTooltip("Export the current preset to your Downloads folder.");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
    if (material_button(MS_ICON_REFRESH "##reload", ImVec2(button, button))) {
@@ -1487,6 +1490,10 @@ void preset_row(effect_runtime *runtime)
    }
 
    ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since ReShade started.");
+
+   if (notice_showing(state().export_notice)) {
+      draw_notice(state().export_notice);
+   }
 }
 
 // Places `moved` where `target` is in ReShade's render order, which the
