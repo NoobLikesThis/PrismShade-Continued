@@ -101,6 +101,12 @@ public:
       // depth the client just published. An effect that reads depth (a rim light,
       // an AO pass) would draw against the next frame and sit one edge off. The
       // mirror below keeps the pair on the same frame.
+      // While ReShade's effects are on the driver attachment is withheld, so the
+      // held copy is no longer refreshed: handing it to an effect would blur
+      // against the frame that was up when effects were switched on.  Effects
+      // get the live surface; the held copy is the driver's timing, kept for
+      // when the attachment is exposed again.
+      if (!exposeDepth_) return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
       // The ring presents the client's current frame, so its depth is the
       // current one too; only the capture path needs the held pair.
       if (!directColour_ && upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
@@ -225,6 +231,7 @@ private:
    int ringHeld_ = -1;
    bool ringLive_ = false;
    bool directColour_ = false;
+   bool exposeDepth_ = true;
    long ringError_ = 0;
    std::uint64_t ringRequests_ = 0;
    std::uint64_t ringLayouts_ = 0;

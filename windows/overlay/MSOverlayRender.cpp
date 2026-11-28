@@ -872,6 +872,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // depth instead of being cleared to 1.0 and then rewritten a frame later -
    // that clear-and-refill was another way the image could flip.
    depthFresh_ = depthReady;
+   exposeDepth_ = exposeDriverDepth;
    const bool haveShared = exposeDriverDepth && depthReady && sharedDepthSrv_ != nullptr;
    if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
