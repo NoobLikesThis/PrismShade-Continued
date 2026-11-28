@@ -136,6 +136,7 @@ static ID3D11Multithread *gMultithread = nullptr;
 // thread, read on the render thread.
 ID3D11DepthStencilView *gCapturedView = nullptr;
 static DWORD gLastColourCopy = 0;
+static bool gColourRingEnabled = false;
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -812,7 +813,7 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    // client is drawing into, and that is the only colour this route ever sees.
    // Not behind the host's sample switch: that switch disables the depth copy
    // from this hook, and the ring is a separate lane.
-   {
+   if (gColourRingEnabled) {
       note_colour_entry();
       if (targets != nullptr && count > 0) {
          const DWORD now = GetTickCount();
@@ -3533,7 +3534,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // is the only place the live route ever sees the client's colour target.  The
    // ring copies from it here, on the client's own render thread, into the
    // surfaces the overlay owns (MV's direction).
-   {
+   if (gColourRingEnabled) {
       note_colour_entry();
       if (targets != nullptr && count > 0) {
          const DWORD now = GetTickCount();
@@ -3908,6 +3909,12 @@ static DWORD run_init(pw::ManualMapArg *a)
    if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
       if (producerMode[0] == L'1') gBodyStage = 15;
       if (producerMode[0] == L'2') gBodyStage = 16;
+   // Opt-in only.  The ring copy runs on the client's render thread, and the
+   // first launch with it always-on died two seconds in, before the menu - so it
+   // stays an experiment until a session proves it harmless.
+   wchar_t ringMode[8]{};
+   gColourRingEnabled = GetEnvironmentVariableW(L"PRISMSHADE_COLOUR_RING", ringMode, 8) > 0
+      && ringMode[0] == L'1';
       if (producerMode[0] == L'3') gBodyStage = 17;
    }
    wchar_t swapMode[8]{};
