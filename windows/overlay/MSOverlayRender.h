@@ -140,8 +140,6 @@ private:
    // The previous frame's client depth, kept while the output is scaled. The
    // upscaler holds the colour back a frame; this holds the depth with it.
    Pointer<ID3D11Texture2D> previousDepth_;
-   Pointer<ID3D11Texture2D> previousDepth2_;
-   bool previousDepth2Valid_ = false;
    Pointer<ID3D11ShaderResourceView> previousDepthSrv_;
    bool previousDepthValid_ = false;
    // Present only when the producer published a keyed-mutex surface.  Held for
