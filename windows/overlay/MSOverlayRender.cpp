@@ -722,10 +722,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (same) {
          if (delayDepth) {
             // ReShade's own binding keeps the previous frame (depth_shader_view),
-            // and that pair is aligned. The attachment feeds the driver's filters,
-            // which sample it at the frame after the draw: it carries the current
-            // client depth so the filters land on the frame they are drawing.
-            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+            // and that pair is aligned. The attachment feeds the driver's filters.
+            // Diagnostic: the attachment alternates between the current and the
+            // previous client depth every two seconds, so one of the two phases
+            // visibly sits on Ansel's colour. The log names the phase.
+            static bool loggedAttachmentPhase = false;
+            const bool attachmentPrevious = ((GetTickCount64() / 2000) & 1) != 0;
+            if (attachmentPrevious != loggedAttachmentPhase) {
+               loggedAttachmentPhase = attachmentPrevious;
+               std::fprintf(stderr, "ANSEL depthphase=%s\n", attachmentPrevious ? "previous" : "current");
+               std::fflush(stderr);
+            }
+            context_->CopyResource(outputDepth_.Get(),
+               attachmentPrevious && previousDepthValid_ ? previousDepth_.Get() : sharedDepth_.Get());
             context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
             previousDepthValid_ = true;
             depthInput = previousDepthSrv_.Get();
