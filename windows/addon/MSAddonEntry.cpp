@@ -65,9 +65,23 @@ void draw_overlay(reshade::api::effect_runtime *runtime)
    prismshade::menu::draw_overlay(runtime);
 }
 
+void tell_overlay_driver_depth(bool expose);
+
 bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::api::input_source source)
 {
-   return prismshade::menu::on_open_overlay(runtime, open, source);
+   const bool result = prismshade::menu::on_open_overlay(runtime, open, source);
+   // Opening our overlay used to hand the frame back to ReShade: the preset that
+   // loads with the page turns effects on, which withholds the depth attachment
+   // Ansel's filters were sampling. While NvCamera64 is armed, an overlay open
+   // keeps ReShade off and the attachment exposed; the menu's Effects switch is
+   // still the explicit override.
+   if (open && runtime != nullptr && GetModuleHandleW(L"NvCamera64.dll") != nullptr) {
+      if (runtime->get_effects_state()) {
+         runtime->set_effects_state(false);
+      }
+      tell_overlay_driver_depth(true);
+   }
+   return result;
 }
 
 // The depth the effects sample has to be the client's own depth buffer, not a
