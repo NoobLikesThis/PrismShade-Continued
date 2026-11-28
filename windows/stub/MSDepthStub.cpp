@@ -3529,6 +3529,24 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
    publish_om_record();
    record_dsv(context, depth, count, targets);
+   // The host patches slot 33 to this body, not to hook_om_set_targets - so this
+   // is the only place the live route ever sees the client's colour target.  The
+   // ring copies from it here, on the client's own render thread, into the
+   // surfaces the overlay owns (MV's direction).
+   {
+      note_colour_entry();
+      if (targets != nullptr && count > 0) {
+         const DWORD now = GetTickCount();
+         if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
+            gLastColourCopy = now;
+            __try {
+               publish_colour_view(targets[0]);
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+               if (gStage != nullptr) *gStage = 150;
+            }
+         }
+      }
+   }
    // Once a view has been published it stays the published one, so a frame that
    // binds it without a matching colour target does not drop the handoff.  The
    // gate reads the client's own view and target pointers, so it is guarded as
