@@ -296,6 +296,17 @@ void on_init_effects_state(reshade::api::effect_runtime *runtime)
    static bool told = false;
    if (told || runtime == nullptr) return;
    told = true;
+   // NvCamera64 is injected into this process when the driver has Ansel armed for
+   // it. Its filters and ReShade are both full-screen chains on this swapchain, so
+   // ReShade starts off and the overlay keeps its depth attachment bound: that
+   // attachment carries our shared scene depth, which is the depth Ansel's filters
+   // sample. The menu's Effects switch turns ReShade back on and withholds it.
+   if (GetModuleHandleW(L"NvCamera64.dll") != nullptr && runtime->get_effects_state()) {
+      runtime->set_effects_state(false);
+      reshade::log::message(reshade::log::level::info,
+         "PrismShade: NvCamera64 is in this process, so ReShade effects start off and the "
+         "frame's depth attachment is exposed to the driver's filters.");
+   }
    tell_overlay_driver_depth(!runtime->get_effects_state());
 }
 
