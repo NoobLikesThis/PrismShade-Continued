@@ -199,6 +199,19 @@ foreach ($owned in @("PrismShade.exe", "PrismShade-Setup.exe", "PrismShade-Setup
 $staging = Join-Path $destination "kit"
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
+# The kit takes the client stub and the proxy from the plain tree, not from the
+# spoof build.  A packaging run that does not rebuild that tree silently ships the
+# last stub it produced - which is how the host half of the colour ring went out
+# without the client half.
+if (-not $NoGuard) {
+    $plainBuild = Resolve-UnderRoot "out/windows-x64"
+    Step "Building the plain client stub"
+    & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub --parallel
+    if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
+}
+
 # Files that make a kit work, and nothing that only helped us build it.
 $wanted = @(
     "prismshade-injector.exe",
