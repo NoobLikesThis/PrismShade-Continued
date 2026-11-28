@@ -148,6 +148,18 @@ private:
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
+   // The interpolated present is a cross-fade of two frames, so anything that
+   // moved ghosts. A 32x32 crop of the centre is read back once per frame and
+   // the extra present is only made while that crop barely changed.
+   Pointer<ID3D11Texture2D> motionStaging_;
+   std::vector<std::uint8_t> previousMotion_;
+   std::uint64_t motionIndex_ = 0;
+   UINT motionWidth_ = 0;
+   UINT motionHeight_ = 0;
+   DXGI_FORMAT motionFormat_ = DXGI_FORMAT_UNKNOWN;
+   float motion_ = 255.0f;
+   bool haveMotion_ = false;
+   bool interpolation_safe();
    bool frameGeneration_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;

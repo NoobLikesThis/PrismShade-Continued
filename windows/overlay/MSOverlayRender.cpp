@@ -316,6 +316,76 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    return true;
 }
 
+// True while the centre of the frame has not changed enough for a 50/50 blend of
+// two frames to show as a second image. A moving camera or moving interface text
+// pushes the difference past the limit, and the interpolated present is skipped
+// for that frame - the real frame still goes out.
+bool OverlayRender::interpolation_safe()
+{
+   if (!color_) return false;
+   if (motionIndex_ == copiedIndex_) return motion_ <= 1.5f;
+   motionIndex_ = copiedIndex_;
+
+   D3D11_TEXTURE2D_DESC description{};
+   color_->GetDesc(&description);
+   const UINT width = description.Width < 32 ? description.Width : 32;
+   const UINT height = description.Height < 32 ? description.Height : 32;
+   if (!motionStaging_ || motionWidth_ != width || motionHeight_ != height
+      || motionFormat_ != description.Format) {
+      motionStaging_.Reset();
+      D3D11_TEXTURE2D_DESC staging = description;
+      staging.Width = width;
+      staging.Height = height;
+      staging.MipLevels = 1;
+      staging.ArraySize = 1;
+      staging.Usage = D3D11_USAGE_STAGING;
+      staging.BindFlags = 0;
+      staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      staging.MiscFlags = 0;
+      staging.SampleDesc.Count = 1;
+      staging.SampleDesc.Quality = 0;
+      if (FAILED(device_->CreateTexture2D(&staging, nullptr, motionStaging_.GetAddressOf()))) {
+         motionStaging_.Reset();
+         return false;
+      }
+      motionWidth_ = width;
+      motionHeight_ = height;
+      motionFormat_ = description.Format;
+      previousMotion_.assign(static_cast<std::size_t>(width) * height * 4, 0);
+      haveMotion_ = false;
+   }
+
+   const UINT left = (description.Width - width) / 2;
+   const UINT top = (description.Height - height) / 2;
+   const D3D11_BOX box{left, top, 0, left + width, top + height, 1};
+   context_->CopySubresourceRegion(motionStaging_.Get(), 0, 0, 0, 0, color_.Get(), 0, &box);
+
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(motionStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
+   std::vector<std::uint8_t> current(rowBytes * height, 0);
+   for (UINT y = 0; y < height; ++y) {
+      std::memcpy(current.data() + rowBytes * y,
+         static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
+         rowBytes);
+   }
+   context_->Unmap(motionStaging_.Get(), 0);
+
+   if (haveMotion_ && previousMotion_.size() == current.size()) {
+      double total = 0.0;
+      for (std::size_t index = 0; index < current.size(); ++index) {
+         total += std::abs(static_cast<int>(current[index]) - static_cast<int>(previousMotion_[index]));
+      }
+      motion_ = static_cast<float>(total / static_cast<double>(current.size()));
+   } else {
+      motion_ = 255.0f;
+   }
+
+   previousMotion_.swap(current);
+   haveMotion_ = true;
+   return motion_ <= 1.5f;
+}
+
 bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height)
 {
    if (!color_ || !outputDepth_) return false;
@@ -689,7 +759,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.
-   if (frameGeneration_ && previousColorView_) {
+   if (frameGeneration_ && previousColorView_ && interpolation_safe()) {
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
