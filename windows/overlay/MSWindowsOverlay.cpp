@@ -357,43 +357,6 @@ static UINT requested_output_height()
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
-// Grow the overlay's rect around the game's centre so the window is the output
-// size and the capture keeps its aspect.
-static void scale_output_rect(RECT &bounds, UINT heightTarget, HWND target)
-{
-   const LONG width = bounds.right - bounds.left;
-   const LONG height = bounds.bottom - bounds.top;
-   if (width <= 0 || height <= 0) return;
-
-   const double factor = static_cast<double>(heightTarget) / static_cast<double>(height);
-   LONG scaledWidth = static_cast<LONG>(static_cast<double>(width) * factor + 0.5);
-   LONG scaledHeight = static_cast<LONG>(static_cast<double>(height) * factor + 0.5);
-   const LONG centreX = (bounds.left + bounds.right) / 2;
-   const LONG centreY = (bounds.top + bounds.bottom) / 2;
-
-   // Fit the grown window to the display it is on. An overlay larger than the
-   // screen is an overlay with its edges cut off, and the person cannot see the
-   // whole frame to know why - the crash-free version of the same mistake.
-   MONITORINFO monitor{};
-   monitor.cbSize = sizeof(monitor);
-   if (GetMonitorInfoW(MonitorFromWindow(target, MONITOR_DEFAULTTONEAREST), &monitor)) {
-      const LONG availableWidth = monitor.rcWork.right - monitor.rcWork.left;
-      const LONG availableHeight = monitor.rcWork.bottom - monitor.rcWork.top;
-      const double fit = std::min(1.0,
-         std::min(static_cast<double>(availableWidth) / std::max(1L, scaledWidth),
-            static_cast<double>(availableHeight) / std::max(1L, scaledHeight)));
-      if (fit < 1.0) {
-         scaledWidth = static_cast<LONG>(static_cast<double>(scaledWidth) * fit);
-         scaledHeight = static_cast<LONG>(static_cast<double>(scaledHeight) * fit);
-      }
-   }
-
-   bounds.left = centreX - scaledWidth / 2;
-   bounds.right = bounds.left + scaledWidth;
-   bounds.top = centreY - scaledHeight / 2;
-   bounds.bottom = bounds.top + scaledHeight;
-}
-
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -1189,9 +1152,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
-         // Output scaling: the window is grown around the game's centre and the
-         // capture keeps its own region, so the draw is what scales.
-         if (targetReady && outputHeight != 0) scale_output_rect(targetBounds, outputHeight, targetWindow);
+         // Output scaling renders above the window's size and lets Present bring
+         // it down, so the window stays exactly over the game and only the swap
+         // chain grows.
          // A depth session that never receives a shared surface has exactly one
          // useful fact: the client never published one. Say it once, with what it
          // depends on, instead of leaving the log with nothing but withheld lines.
@@ -1225,6 +1188,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          } else {
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
+            // ReShade draws in swap-chain pixels; tell the add-on how much larger
+            // the chain is than the window so its pages keep their size.
+            if (outputHeight > height && height != 0) {
+               char ratio[32]{};
+               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
+                  static_cast<double>(outputHeight) / static_cast<double>(height));
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
+            } else {
+               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
+            }
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)
@@ -1233,7 +1206,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            if (!renderer->resize(width, height)) {
+            if (!renderer->resize(width, height, outputHeight)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
             }

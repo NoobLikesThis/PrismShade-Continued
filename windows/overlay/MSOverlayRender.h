@@ -16,7 +16,9 @@ class OverlayRender {
 public:
    ~OverlayRender();
    bool initialize(HWND window, std::uint64_t adapter);
-   bool resize(UINT width, UINT height);
+   // `renderHeight` is the height the swap chain renders at. When it is larger
+   // than the window, Present scales the result down to the window.
+   bool resize(UINT width, UINT height, UINT renderHeight = 0);
    bool import_color(const ColorFrame &frame);
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
    // `top` becomes the scene color. There is no depth on this path.
@@ -44,6 +46,8 @@ public:
       width = width_;
       height = height_;
    }
+   // The window's client height, which can be smaller than the swap chain's.
+   UINT window_height() const { return windowHeight_; }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
@@ -174,6 +178,7 @@ private:
    std::uint64_t session_ = 0;
    UINT width_ = 640;
    UINT height_ = 360;
+   UINT windowHeight_ = 0;
    UINT sourceWidth_ = 0;
    UINT sourceHeight_ = 0;
    bool upscale_ = false;
