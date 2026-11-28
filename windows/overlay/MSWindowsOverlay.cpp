@@ -865,6 +865,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             break;
          }
          renderingAdapter = adapter;
+         if (!preview && !renderer->start_color_ring(targetPid)) {
+            std::fprintf(log, "RING host unavailable error=0x%08lx\n",
+               static_cast<unsigned long>(renderer->ring_error()));
+            std::fflush(log);
+         }
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "1" : "default");
@@ -1262,6 +1267,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
          const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
+         {
+            static bool ringLogged = false;
+            if (renderer->color_ring_live() != ringLogged) {
+               ringLogged = renderer->color_ring_live();
+               std::fprintf(log, "RING colour=%s\n", ringLogged ? "host" : "capture");
+               std::fflush(log);
+            }
+            static std::uint64_t ringRequestsLogged = 0;
+            static std::uint64_t ringLayoutsLogged = 0;
+            if (renderer->ring_requests() != ringRequestsLogged) {
+               ringRequestsLogged = renderer->ring_requests();
+               std::fprintf(log, "RING request=%llu shape=%ux%u error=0x%08lx\n",
+                  static_cast<unsigned long long>(ringRequestsLogged),
+                  renderer->ring_width(), renderer->ring_height(),
+                  static_cast<unsigned long>(renderer->ring_error()));
+               std::fflush(log);
+            }
+            if (renderer->ring_layouts() != ringLayoutsLogged) {
+               ringLayoutsLogged = renderer->ring_layouts();
+               std::fprintf(log, "RING layout=%llu shape=%ux%u\n",
+                  static_cast<unsigned long long>(ringLayoutsLogged),
+                  renderer->ring_width(), renderer->ring_height());
+               std::fflush(log);
+            }
+         }
          LARGE_INTEGER drawEnd{};
          QueryPerformanceCounter(&drawEnd);
          {

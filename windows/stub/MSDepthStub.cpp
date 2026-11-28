@@ -12,6 +12,7 @@
 
 #include "../loaders/MSManualMap.h"
 #include "../bridge/MSBridgeLayout.h"
+#include "../bridge/MSRingLayout.h"
 #include "../transport/MSBridgeRing.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
@@ -1090,6 +1091,193 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    return true;
 }
 
+// ---- frame ring, client side ------------------------------------------------
+// MV's direction: the overlay creates the named page and the colour surfaces,
+// this side opens them and copies its presented frame into the next slot.  No
+// handle of ours crosses a process boundary and no format is agreed after the
+// fact; the request names the backbuffer's own shape.
+static HANDLE gRingSection = nullptr;
+static psring::Record *gRing = nullptr;
+static ULONGLONG gRingTried = 0;
+static std::uint64_t gRingLayout = 0;
+static ID3D11Texture2D *gRingTexture[psring::kSlots]{};
+static IDXGIKeyedMutex *gRingMutex[psring::kSlots]{};
+static UINT gRingWidth = 0;
+static UINT gRingHeight = 0;
+static DXGI_FORMAT gRingFormat = DXGI_FORMAT_UNKNOWN;
+static UINT gRingSlot = 0;
+static std::uint64_t gRingFrame = ~0ull;
+
+static void close_colour_ring()
+{
+   for (UINT slot = 0; slot < psring::kSlots; ++slot) {
+      if (gRingTexture[slot] != nullptr) {
+         gRingTexture[slot]->Release();
+         gRingTexture[slot] = nullptr;
+      }
+      if (gRingMutex[slot] != nullptr) {
+         gRingMutex[slot]->Release();
+         gRingMutex[slot] = nullptr;
+      }
+   }
+   gRingLayout = 0;
+   gRingWidth = 0;
+   gRingHeight = 0;
+   gRingFormat = DXGI_FORMAT_UNKNOWN;
+   gRingSlot = 0;
+}
+
+static bool attach_colour_ring()
+{
+   if (gRing != nullptr) return true;
+   const ULONGLONG now = GetTickCount64();
+   if (now - gRingTried < 500) return false;
+   gRingTried = now;
+   wchar_t name[64]{};
+   psring::section_name(GetCurrentProcessId(), name);
+   HANDLE section = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
+   if (section == nullptr) return false;
+   auto *view = static_cast<psring::Record *>(
+      MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, psring::kSectionBytes));
+   if (view == nullptr || view->magic != psring::kMagic) {
+      if (view != nullptr) UnmapViewOfFile(view);
+      CloseHandle(section);
+      return false;
+   }
+   gRingSection = section;
+   gRing = view;
+   return true;
+}
+
+static bool request_colour_ring(UINT width, UINT height, DXGI_FORMAT format)
+{
+   if (gRing == nullptr || width == 0 || height == 0) return false;
+   const std::uint64_t sequence = gRing->requestSequence;
+   if ((sequence & 1U) == 0 && sequence != 0
+      && gRing->requestWidth == width && gRing->requestHeight == height
+      && gRing->requestFormat == static_cast<std::uint64_t>(format)) return true;
+   // Odd while writing, even when the host may read the whole request.
+   gRing->requestSequence += 1;
+   gRing->requestWidth = width;
+   gRing->requestHeight = height;
+   gRing->requestFormat = static_cast<std::uint64_t>(format);
+   gRing->requestVersion += 1;
+   gRing->requestSequence += 1;
+   return true;
+}
+
+static bool open_colour_ring()
+{
+   if (gRing == nullptr) return false;
+   const std::uint64_t sequence = gRing->layoutSequence;
+   if ((sequence & 1U) != 0) return false;   // the host is mid-publish
+   if (sequence == 0 || sequence == gRingLayout) return gRingLayout != 0;
+   const UINT width = static_cast<UINT>(gRing->layoutWidth);
+   const UINT height = static_cast<UINT>(gRing->layoutHeight);
+   const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(gRing->layoutFormat);
+   std::uint64_t handles[psring::kSlots]{};
+   for (UINT slot = 0; slot < psring::kSlots; ++slot) handles[slot] = gRing->handle[slot];
+   if (gRing->layoutSequence != sequence || gDevice == nullptr) return false;
+   close_colour_ring();
+   for (UINT slot = 0; slot < psring::kSlots; ++slot) {
+      if (handles[slot] == 0) {
+         close_colour_ring();
+         return false;
+      }
+      ID3D11Texture2D *texture = nullptr;
+      if (FAILED(gDevice->OpenSharedResource(
+            reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handles[slot])),
+            __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
+         || texture == nullptr) {
+         close_colour_ring();
+         return false;
+      }
+      IDXGIKeyedMutex *mutex = nullptr;
+      if (FAILED(texture->QueryInterface(__uuidof(IDXGIKeyedMutex),
+            reinterpret_cast<void **>(&mutex))) || mutex == nullptr) {
+         texture->Release();
+         close_colour_ring();
+         return false;
+      }
+      gRingTexture[slot] = texture;
+      gRingMutex[slot] = mutex;
+   }
+   gRingWidth = width;
+   gRingHeight = height;
+   gRingFormat = format;
+   gRingLayout = sequence;
+   return true;
+}
+
+static bool publish_colour_texture(ID3D11Texture2D *colour, const D3D11_TEXTURE2D_DESC &source)
+{
+   if (colour == nullptr || gContext == nullptr) return false;
+   if (source.Width < 320 || source.Height < 200
+      || source.Width > 8192 || source.Height > 8192
+      || source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
+   if (!request_colour_ring(source.Width, source.Height, source.Format)) return false;
+   if (!open_colour_ring()) return false;
+   if (source.Width != gRingWidth || source.Height != gRingHeight || source.Format != gRingFormat) return false;
+   const UINT slot = gRingSlot;
+   gRingSlot = (gRingSlot + 1) % psring::kSlots;
+   if (gRingTexture[slot] == nullptr || gRingMutex[slot] == nullptr) return false;
+   // Bounded on both sides: a slot the host is still reading is skipped, never
+   // waited for, so the client can never be held by the consumer.
+   if (FAILED(gRingMutex[slot]->AcquireSync(0, 2))) return false;
+   if (gMultithread != nullptr) gMultithread->Enter();
+   gContext->CopyResource(gRingTexture[slot], colour);
+   if (gMultithread != nullptr) gMultithread->Leave();
+   if (FAILED(gRingMutex[slot]->ReleaseSync(0))) return false;
+   gRing->publishSequence += 1;
+   gRing->publishSlot = slot;
+   gRing->publishFrame = gFrame.load(std::memory_order_relaxed);
+   gRing->publishMilliseconds = GetTickCount64();
+   gRing->publishSequence += 1;
+   return true;
+}
+
+// The clock is the chain's own present count, not our frame word: colour has to
+// keep flowing on a frame where no depth candidate scored.  The reference is to
+// the chain itself, which never blocks a resize; only a backbuffer reference
+// would.
+static IDXGISwapChain *gRingClockSource = nullptr;
+static IDXGISwapChain1 *gRingClock = nullptr;
+static UINT gRingCount = 0;
+
+static bool colour_ring_due()
+{
+   if (gSwapchain == nullptr) return false;
+   if (gRingClockSource != gSwapchain) {
+      if (gRingClock != nullptr) {
+         gRingClock->Release();
+         gRingClock = nullptr;
+      }
+      gRingClockSource = gSwapchain;
+      gRingCount = 0;
+      gSwapchain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void **>(&gRingClock));
+   }
+   UINT count = 0;
+   if (gRingClock == nullptr || FAILED(gRingClock->GetLastPresentCount(&count))) return true;
+   if (count == gRingCount) return false;
+   gRingCount = count;
+   return true;
+}
+
+static bool publish_present_colour()
+{
+   if (gSwapchain == nullptr || gDevice == nullptr || gContext == nullptr) return false;
+   if (gRing == nullptr && !attach_colour_ring()) return false;
+   if (!colour_ring_due()) return false;
+   ID3D11Texture2D *backbuffer = nullptr;
+   if (FAILED(gSwapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+         reinterpret_cast<void **>(&backbuffer))) || backbuffer == nullptr) return false;
+   D3D11_TEXTURE2D_DESC source{};
+   backbuffer->GetDesc(&source);
+   const bool published = publish_colour_texture(backbuffer, source);
+   backbuffer->Release();
+   return published;
+}
+
 ID3D11DepthStencilView *captured_view()
 {
    return static_cast<ID3D11DepthStencilView *>(InterlockedCompareExchangePointer(
@@ -1385,6 +1573,14 @@ void publish_capture_request()
 bool sample_bound_depth()
 {
    if (gDevice == nullptr) return false;
+   // Colour rides the same sampling edge as depth: once per frame, into the slot
+   // the overlay owns.  It is attempted before the depth work, so a frame where
+   // no depth candidate scored still carries the colour the display is on.
+   __try {
+      publish_present_colour();
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      if (gStage != nullptr) *gStage = 145;   // 145: the colour copy faulted
+   }
    if (gStage != nullptr) *gStage = 82;
    ID3D11DepthStencilView *view = captured_view();
    // Test seam: a host with no capture slot installed asks the context, which is

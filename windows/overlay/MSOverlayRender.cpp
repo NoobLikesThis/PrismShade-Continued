@@ -24,6 +24,14 @@ OverlayRender *gLive = nullptr;
 OverlayRender::~OverlayRender()
 {
    if (gLive == this) gLive = nullptr;
+   if (ring_ != nullptr) {
+      UnmapViewOfFile(ring_);
+      ring_ = nullptr;
+   }
+   if (ringSection_ != nullptr) {
+      CloseHandle(ringSection_);
+      ringSection_ = nullptr;
+   }
 }
 
 ID3D11ShaderResourceView *overlay_depth_shader_view()
@@ -643,6 +651,186 @@ bool OverlayRender::preview()
    return upload_depth(header, depths);
 }
 
+static DXGI_FORMAT ring_view_format(DXGI_FORMAT format)
+{
+   // The texture keeps the client's own format so CopyResource accepts it; the
+   // view reads the encoded bytes, which is what the capture path sampled too.
+   switch (format) {
+      case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+      default: return format;
+   }
+}
+
+static bool ring_format_supported(DXGI_FORMAT format)
+{
+   return format == DXGI_FORMAT_B8G8R8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+      || format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+}
+
+bool OverlayRender::start_color_ring(DWORD process)
+{
+   if (ring_ != nullptr) return true;
+   if (process == 0) return false;
+   wchar_t name[64]{};
+   psring::section_name(process, name);
+   SetLastError(ERROR_SUCCESS);
+   ringSection_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+      static_cast<DWORD>(psring::kSectionBytes), name);
+   // A second overlay for the same client would fight over the page; the capture
+   // path is the honest answer there.
+   const DWORD created = GetLastError();
+   if (ringSection_ == nullptr || created == ERROR_ALREADY_EXISTS) {
+      if (ringSection_ != nullptr) CloseHandle(ringSection_);
+      ringSection_ = nullptr;
+      ringError_ = ringSection_ == nullptr && created == ERROR_SUCCESS
+         ? ERROR_ALREADY_EXISTS : static_cast<long>(created);
+      return false;
+   }
+   ring_ = static_cast<psring::Record *>(MapViewOfFile(ringSection_, FILE_MAP_ALL_ACCESS, 0, 0,
+      psring::kSectionBytes));
+   if (ring_ == nullptr) {
+      ringError_ = static_cast<long>(GetLastError());
+      CloseHandle(ringSection_);
+      ringSection_ = nullptr;
+      return false;
+   }
+   std::memset(ring_, 0, psring::kSectionBytes);
+   ring_->magic = psring::kMagic;
+   return true;
+}
+
+bool OverlayRender::service_color_ring()
+{
+   if (ring_ == nullptr) return false;
+   // The client names the shape its backbuffer wants.  Surfaces are rebuilt only
+   // when that request changes, which is the resize path and nothing else.
+   const std::uint64_t request = ring_->requestSequence;
+   if ((request & 1U) == 0 && request != ringRequestSeen_) {
+      const std::uint64_t width = ring_->requestWidth;
+      const std::uint64_t height = ring_->requestHeight;
+      const std::uint64_t format = ring_->requestFormat;
+      const std::uint64_t version = ring_->requestVersion;
+      if (ring_->requestSequence == request) {
+         ringRequestSeen_ = request;
+         ++ringRequests_;
+         const bool supported = version != 0 && width >= 320 && height >= 200
+            && width <= 8192 && height <= 8192
+            && ring_format_supported(static_cast<DXGI_FORMAT>(format));
+         if (supported
+            && (ringWidth_ != width || ringHeight_ != height || ringFormat_ != format)) {
+            for (UINT slot = 0; slot < psring::kSlots; ++slot) {
+               ringTexture_[slot].Reset();
+               ringView_[slot].Reset();
+               ringKey_[slot].Reset();
+            }
+            ringWidth_ = static_cast<UINT>(width);
+            ringHeight_ = static_cast<UINT>(height);
+            ringFormat_ = static_cast<DXGI_FORMAT>(format);
+            ringSlot_ = -1;
+            ringPublishSeen_ = 0;
+            std::uint64_t handles[psring::kSlots]{};
+            bool created = true;
+            for (UINT slot = 0; slot < psring::kSlots && created; ++slot) {
+               D3D11_TEXTURE2D_DESC descriptor{};
+               descriptor.Width = ringWidth_;
+               descriptor.Height = ringHeight_;
+               descriptor.MipLevels = 1;
+               descriptor.ArraySize = 1;
+               descriptor.Format = ringFormat_;
+               descriptor.SampleDesc.Count = 1;
+               descriptor.Usage = D3D11_USAGE_DEFAULT;
+               descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+               descriptor.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+               if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, ringTexture_[slot].GetAddressOf()))) {
+                  created = false;
+                  break;
+               }
+               IDXGIResource *resource = nullptr;
+               HANDLE token = nullptr;
+               if (FAILED(ringTexture_[slot]->QueryInterface(__uuidof(IDXGIResource),
+                     reinterpret_cast<void **>(&resource))) || resource == nullptr
+                  || FAILED(resource->GetSharedHandle(&token)) || token == nullptr) {
+                  if (resource != nullptr) resource->Release();
+                  created = false;
+                  break;
+               }
+               resource->Release();
+               handles[slot] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
+               D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+               view.Format = ring_view_format(ringFormat_);
+               view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+               view.Texture2D.MipLevels = 1;
+               if (!succeeded(device_->CreateShaderResourceView(ringTexture_[slot].Get(), &view,
+                     ringView_[slot].GetAddressOf()))
+                  || !succeeded(ringTexture_[slot].As(&ringKey_[slot]))) {
+                  created = false;
+                  break;
+               }
+            }
+            ringError_ = created ? 0 : static_cast<long>(lastResult_);
+            if (!created) {
+               for (UINT slot = 0; slot < psring::kSlots; ++slot) {
+                  ringTexture_[slot].Reset();
+                  ringView_[slot].Reset();
+                  ringKey_[slot].Reset();
+               }
+               ringWidth_ = ringHeight_ = 0;
+               ringFormat_ = DXGI_FORMAT_UNKNOWN;
+            } else {
+               // Publish the handles as one even/odd phase; the client reads the
+               // whole layout or none of it.
+               ring_->layoutSequence += 1;
+               ring_->layoutWidth = ringWidth_;
+               ring_->layoutHeight = ringHeight_;
+               ring_->layoutFormat = static_cast<std::uint64_t>(ringFormat_);
+               for (UINT slot = 0; slot < psring::kSlots; ++slot) ring_->handle[slot] = handles[slot];
+               ring_->layoutSequence += 1;
+               ++ringLayouts_;
+            }
+         }
+      }
+   }
+   // The newest slot the client finished writing.  A publish caught mid-write is
+   // skipped, never waited for: the previous frame is already on screen.
+   const std::uint64_t publish = ring_->publishSequence;
+   if ((publish & 1U) == 0 && publish != ringPublishSeen_) {
+      const std::uint64_t slot = ring_->publishSlot;
+      const std::uint64_t frame = ring_->publishFrame;
+      if (ring_->publishSequence == publish && slot < psring::kSlots) {
+         ringPublishSeen_ = publish;
+         ringSlot_ = static_cast<int>(slot);
+         (void)frame;
+      }
+   }
+   return ringSlot_ >= 0 && ringView_[ringSlot_] != nullptr;
+}
+
+bool OverlayRender::acquire_ring_color()
+{
+   ringLive_ = false;
+   if (!service_color_ring()) return false;
+   const int slot = ringSlot_;
+   if (slot < 0 || !ringKey_[slot]) return false;
+   // Bounded, and a miss is a skipped frame, never a stall: the capture path is
+   // already presenting behind this one.
+   if (!succeeded(ringKey_[slot]->AcquireSync(0, 2))) return false;
+   ringHeld_ = slot;
+   ringLive_ = true;
+   sourceWidth_ = ringWidth_;
+   sourceHeight_ = ringHeight_;
+   upscale_ = ringWidth_ != width_ || ringHeight_ != height_;
+   downscale_ = ringWidth_ > width_;
+   return true;
+}
+
+void OverlayRender::release_ring_color()
+{
+   if (ringHeld_ < 0) return;
+   if (ringKey_[ringHeld_]) ringKey_[ringHeld_]->ReleaseSync(0);
+   ringHeld_ = -1;
+}
+
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
    // ReShade draws its menu through this swapchain, so a session with no colour yet
@@ -664,8 +852,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          device_->CreateShaderResourceView(blank_.Get(), nullptr, blankView_.GetAddressOf());
       }
    }
+   // The client's own frame, written into a surface this process owns: one hop,
+   // no capture.  A client that has not attached, or a slot whose key is held,
+   // falls back to the capture that is already running.
+   const bool ringColour = acquire_ring_color();
+   directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
-   ID3D11ShaderResourceView *colour = haveColour ? colorView_.Get() : blankView_.Get();
+   ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
+      : haveColour ? colorView_.Get() : blankView_.Get();
    const float clear[] = {0, 0, 0, 0};
    context_->ClearRenderTargetView(output_.Get(), clear);
    // The attachment is only wiped when there is no real surface to write into
@@ -704,7 +898,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // one's. Output scaling used to be the only path that held it back; the window
    // capture is always behind, so the pair is kept on the same frame on every path
    // where the depth attachment matches the client surface.
-   const bool delayDepth = previousDepth_ != nullptr;
+   const bool delayDepth = previousDepth_ != nullptr && !directColour_;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
@@ -819,6 +1013,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
+   release_ring_color();
    return SUCCEEDED(lastResult_);
 }
 

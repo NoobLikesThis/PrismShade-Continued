@@ -4,6 +4,7 @@
 #include "MSDepthProbe.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
+#include "../bridge/MSRingLayout.h"
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -20,6 +21,17 @@ public:
    // than the window, Present scales the result down to the window.
    bool resize(UINT width, UINT height, UINT renderHeight = 0);
    bool import_color(const ColorFrame &frame);
+   // The host side of the frame ring (MV's direction): this process owns the
+   // shared colour surfaces, the client opens them by name and copies its
+   // presented frame into the next slot.  Returns false when the page cannot be
+   // created, in which case the window capture stays the colour source.
+   bool start_color_ring(DWORD process);
+   bool color_ring_live() const { return ringLive_; }
+   long ring_error() const { return ringError_; }
+   std::uint64_t ring_requests() const { return ringRequests_; }
+   std::uint64_t ring_layouts() const { return ringLayouts_; }
+   UINT ring_width() const { return ringWidth_; }
+   UINT ring_height() const { return ringHeight_; }
    // A captured window frame (ADR 0038): the region of `frame` at `left`,
    // `top` becomes the scene color. There is no depth on this path.
    bool import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height);
@@ -89,7 +101,9 @@ public:
       // depth the client just published. An effect that reads depth (a rim light,
       // an AO pass) would draw against the next frame and sit one edge off. The
       // mirror below keeps the pair on the same frame.
-      if (upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      // The ring presents the client's current frame, so its depth is the
+      // current one too; only the capture path needs the held pair.
+      if (!directColour_ && upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return sharedDepthSrv_ ? sharedDepthSrv_.Get() : outputDepthSrv_.Get();
@@ -106,6 +120,9 @@ public:
    std::uint64_t copied_index() const { return copiedIndex_; }
 
 private:
+   bool service_color_ring();
+   bool acquire_ring_color();
+   void release_ring_color();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -190,6 +207,27 @@ private:
    // The capture is larger than the output: a downscale is a supersample, so it
    // must be filtered rather than point-sampled.
    bool downscale_ = false;
+   // The host side of the frame ring: the shared colour surfaces, the client's
+   // request and publish cursors, and the slot held for the draw.  When the
+   // presented colour came from the ring it is the client's current frame, so
+   // the depth pairing uses the current depth rather than the held one.
+   psring::Record *ring_ = nullptr;
+   HANDLE ringSection_ = nullptr;
+   std::uint64_t ringRequestSeen_ = 0;
+   std::uint64_t ringPublishSeen_ = 0;
+   UINT ringWidth_ = 0;
+   UINT ringHeight_ = 0;
+   DXGI_FORMAT ringFormat_ = DXGI_FORMAT_UNKNOWN;
+   Pointer<ID3D11Texture2D> ringTexture_[psring::kSlots];
+   Pointer<ID3D11ShaderResourceView> ringView_[psring::kSlots];
+   Pointer<IDXGIKeyedMutex> ringKey_[psring::kSlots];
+   int ringSlot_ = -1;
+   int ringHeld_ = -1;
+   bool ringLive_ = false;
+   bool directColour_ = false;
+   long ringError_ = 0;
+   std::uint64_t ringRequests_ = 0;
+   std::uint64_t ringLayouts_ = 0;
 };
 
 // Cross-module handoff for the ReShade add-on, which runs in this same process
