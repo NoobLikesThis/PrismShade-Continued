@@ -4164,6 +4164,18 @@ bool interface_scale(float &scale)
    return true;
 }
 
+// The base ReShade overlay and this menu are two different open paths. Both must
+// re-expose the depth attachment while NvCamera64 is armed, or Ansel keeps the
+// withheld state from an earlier preset load until the other UI happens to open.
+static void expose_driver_depth(bool expose)
+{
+   const UINT message = RegisterWindowMessageW(prismshade::windows::OverlayMessage);
+   if (message == 0) return;
+   const HWND window = FindWindowW(prismshade::windows::RendererWindowClass, nullptr);
+   if (window == nullptr) return;
+   PostMessageW(window, message, prismshade::windows::OverlayDriverDepth, expose ? 1 : 0);
+}
+
 void draw_overlay(effect_runtime *runtime)
 {
    auto grain = grain_textures.find(runtime);
@@ -4194,6 +4206,19 @@ void draw_overlay(effect_runtime *runtime)
    if (!shows_launcher) {
       hide_launcher();
    }
+
+   // This menu's own open path does not raise the ReShade overlay event, so it
+   // re-exposes the attachment here: NvCamera64 armed means ReShade stays off and
+   // Ansel keeps the depth it was sampling.
+   static bool ui_was_open = false;
+   const bool ui_open = menu.simple_open || shows_launcher;
+   if (ui_open && !ui_was_open && GetModuleHandleW(L"NvCamera64.dll") != nullptr) {
+      if (runtime != nullptr && runtime->get_effects_state()) {
+         runtime->set_effects_state(false);
+      }
+      expose_driver_depth(true);
+   }
+   ui_was_open = ui_open;
 
    if (menu.simple_open || shows_launcher || shows_badge) {
       float uiScale = 0.0f;
