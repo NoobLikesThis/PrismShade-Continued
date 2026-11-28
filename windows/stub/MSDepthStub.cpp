@@ -135,6 +135,7 @@ static ID3D11Multithread *gMultithread = nullptr;
 // own so the client can release it whenever it likes.  Written on the render
 // thread, read on the render thread.
 ID3D11DepthStencilView *gCapturedView = nullptr;
+static DWORD gLastColourCopy = 0;
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -804,6 +805,20 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
       sampleOff = *reinterpret_cast<volatile std::uint64_t *>(
          static_cast<std::uintptr_t>(gBridge.base) + 0x3D0) != 0;
    }
+   // Colour does not wait for the sampling stage: the live route publishes depth
+   // from the heap-scan sampler, but the OM entry still carries the target the
+   // client is drawing into, and that is the only colour this route ever sees.
+   if (!sampleOff && targets != nullptr && count > 0) {
+      const DWORD now = GetTickCount();
+      if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
+         gLastColourCopy = now;
+         __try {
+            publish_colour_view(targets[0]);
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (gStage != nullptr) *gStage = 150;   // 150: the colour view faulted
+         }
+      }
+   }
    if (!sampleOff && (!nullDepth || gCapturedView != nullptr)
        && gBodyStage >= 23 && gBodyStage <= 24 && !gInlineSampling) {
       const DWORD now = GetTickCount();
@@ -814,11 +829,6 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
          // The sampler's own verdict is left in place: overwriting it with 108 on
          // the way out is what hid every reason it could refuse.
          relay_count(4);
-         __try {
-            if (targets != nullptr && count > 0) publish_colour_view(targets[0]);
-         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            if (gStage != nullptr) *gStage = 146;   // 146: the colour view faulted
-         }
          if (safe_sample()) relay_count(5);
          gInlineSampling = false;
       }
