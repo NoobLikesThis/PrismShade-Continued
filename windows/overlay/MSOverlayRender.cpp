@@ -698,9 +698,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
       sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
    }
-   // Output scaling resamples the previous capture, so the depth that belongs to
-   // the colour on screen is the previous frame's, not this one's.
-   const bool delayDepth = upscale_ && previousDepth_ != nullptr;
+   // The capture path presents colour one frame after the client drew it, so the
+   // depth that belongs to the colour on screen is the previous frame's, not this
+   // one's. Output scaling used to be the only path that held it back; the window
+   // capture is always behind, so the pair is kept on the same frame on every path
+   // where the depth attachment matches the client surface.
+   const bool delayDepth = previousDepth_ != nullptr;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
