@@ -2136,10 +2136,15 @@ std::string environment_value(const char *name)
 // The two switches under the list: every effect, and performance mode.
 void show_advanced_view(effect_runtime *runtime);
 
+// True when the person set the global Effects switch themselves in this menu
+// session; the Ansel guard then leaves their choice alone until the menu closes.
+static bool g_effects_override = false;
+
 void master_rows(effect_runtime *runtime){
    bool effects_enabled = runtime->get_effects_state();
 
    if (shell_toggle_row("##effects_on", "Effects", "", &effects_enabled)) {
+      g_effects_override = effects_enabled;
       runtime->set_effects_state(effects_enabled);
    }
 
@@ -2498,6 +2503,7 @@ void run_shortcut(effect_runtime *runtime, KeyAction action)
       case KeyAction::effects:
          keys.acting = true;
          runtime->set_effects_state(!runtime->get_effects_state());
+         g_effects_override = runtime->get_effects_state();
          keys.acting = false;
          break;
       case KeyAction::reload:
@@ -4207,16 +4213,22 @@ void draw_overlay(effect_runtime *runtime)
       hide_launcher();
    }
 
-   // This menu's own open path does not raise the ReShade overlay event, so it
-   // re-exposes the attachment here: NvCamera64 armed means ReShade stays off and
-   // Ansel keeps the depth it was sampling.
+   // This menu's own open path does not raise the ReShade overlay event. While it
+   // is open and NvCamera64 is armed, the page's preset load can turn effects back
+   // on after the open guard, so the guard is held for as long as the menu is up -
+   // unless the person set the Effects switch themselves, which is the override.
    static bool ui_was_open = false;
    const bool ui_open = menu.simple_open || shows_launcher;
-   if (ui_open && !ui_was_open && GetModuleHandleW(L"NvCamera64.dll") != nullptr) {
+   if (ui_open && GetModuleHandleW(L"NvCamera64.dll") != nullptr && !g_effects_override) {
       if (runtime != nullptr && runtime->get_effects_state()) {
          runtime->set_effects_state(false);
+         expose_driver_depth(true);
+      } else if (!ui_was_open) {
+         expose_driver_depth(true);
       }
-      expose_driver_depth(true);
+   }
+   if (!ui_open) {
+      g_effects_override = false;
    }
    ui_was_open = ui_open;
 
