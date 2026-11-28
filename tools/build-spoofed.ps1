@@ -205,10 +205,10 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 # without the client half.
 if (-not $NoGuard) {
     $plainBuild = Resolve-UnderRoot "out/windows-x64"
-    Step "Building the plain client stub"
+    Step "Building the plain client stub and add-on"
     & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub --parallel
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon --parallel
     if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
 }
 
