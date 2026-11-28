@@ -1211,11 +1211,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (!align_overlay_window(window, targetBounds, false)) {
                std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
             }
-            // Sit directly above the game window, not in the topmost band: the
-            // NVIDIA overlay owns that band, and two topmost windows over one
-            // client is the flicker. The insert is repeated every pass so the
-            // game raising itself does not bury us.
-            SetWindowPos(window, targetWindow, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             if (!renderer->resize(width, height, outputHeight)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
@@ -1297,9 +1292,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
-      }
-      if (showGame) {
-         SetWindowPos(window, targetWindow, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
       }
       {
          static ULONGLONG frameLoggedAt = 0;

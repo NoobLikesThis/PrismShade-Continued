@@ -168,7 +168,7 @@ bool set_overlay_editing(HWND window, bool editing)
    else style |= inputStyles;
    SetLastError(ERROR_SUCCESS);
    if (SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != ERROR_SUCCESS) return false;
-   return SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+   return SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
       SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_NOACTIVATE) != FALSE;
 }
 
@@ -182,7 +182,7 @@ bool align_overlay_window(HWND window, const RECT &bounds, bool show)
    UINT flags = SWP_NOACTIVATE;
    if (sameBounds) flags |= SWP_NOMOVE | SWP_NOSIZE;
    if (show) flags |= SWP_SHOWWINDOW;
-   return SetWindowPos(window, HWND_NOTOPMOST, bounds.left, bounds.top, width, height, flags) != FALSE;
+   return SetWindowPos(window, HWND_TOPMOST, bounds.left, bounds.top, width, height, flags) != FALSE;
 }
 
 }
