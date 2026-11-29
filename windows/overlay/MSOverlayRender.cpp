@@ -578,18 +578,17 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    }
 
    {
-      sharedDepthOwnership_.Reset();
-      sharedDepthSrv_.Reset();
-      sharedDepth_.Reset();
-      previousDepthValid_ = false;
-      sharedDepthHandle_ = 0;
+      // Open into temporaries and swap only once the new surface is complete.  A
+      // handle republished by the client can fail to open for a single frame;
+      // dropping the old surface for that frame is the blink that shows up as
+      // "depth disappears for a frame".  Keeping it costs one stale frame.
       Pointer<ID3D11Texture2D> opened;
       const long openedResult = device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf()));
       if (!succeeded(openedResult)) {
          // The one fact a failed depth session needs. A wrong adapter and a surface
          // the vGPU driver will not share both land here, with different codes.
          sharedError_ = openedResult;
-         return false;
+         return sharedDepth_ != nullptr;
       }
       D3D11_TEXTURE2D_DESC source{};
       opened->GetDesc(&source);
@@ -611,13 +610,16 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
             std::fprintf(stderr, "DEPTH adopt view-failed format=%u bind=%u misc=%u\n",
                static_cast<unsigned>(source.Format), source.BindFlags, source.MiscFlags);
          }
-         return false;
+         return sharedDepth_ != nullptr;
       }
       // Optional: a producer that publishes with KEYEDMUTEX also hands us the
       // interface.  Absent, the surface is plain shared and needs no lock.
-      opened.As(&sharedDepthOwnership_);
-      sharedDepth_ = opened;
+      Pointer<IDXGIKeyedMutex> ownership;
+      opened.As(&ownership);
+      sharedDepthOwnership_ = ownership;
       sharedDepthSrv_ = view;
+      sharedDepth_ = opened;
+      previousDepthValid_ = false;
       sharedDepthHandle_ = header.drawVertices;
       pendingDepthHandle_ = 0;
       pendingDepthSightings_ = 0;

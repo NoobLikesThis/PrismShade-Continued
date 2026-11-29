@@ -299,6 +299,21 @@ if (Test-Path $logview) {
     Write-Warning "missing: PrismShade-LogView.exe (sealed logs cannot be read back)"
 }
 
+# ReShade saves a screenshot beside the game executable by default, which is the
+# kit - and the kit is deleted when the launcher exits, so the key appeared to do
+# nothing. Point it at the user's Pictures folder instead.
+$reshadeIni = Join-Path $staging "ReShade.ini"
+if (Test-Path $reshadeIni) {
+    $ini = Get-Content $reshadeIni -Raw
+    $ini = [regex]::Replace($ini, '(?m)^\s*ScreenshotPath\s*=.*\r?\n', '')
+    if ($ini -match '(?m)^\[SCREENSHOT\]') {
+        $ini = [regex]::Replace($ini, '(?m)^\[SCREENSHOT\]', "[SCREENSHOT]`r`nScreenshotPath=%USERPROFILE%\Pictures\PrismShade")
+    } else {
+        $ini = $ini.TrimEnd() + "`r`n[SCREENSHOT]`r`nScreenshotPath=%USERPROFILE%\Pictures\PrismShade`r`n"
+    }
+    Set-Content $reshadeIni $ini -NoNewline -Encoding ASCII
+}
+
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the
@@ -340,7 +355,13 @@ if ($strays.Count -gt 0) {
 # --- scrub every image ----------------------------------------------------------
 
 Step "Scrubbing PE metadata"
-$images = Get-ChildItem $staging -Recurse -File | Where-Object { $_.Extension -in @(".exe", ".dll", ".addon") }
+# ReShade is BSD-3-Clause. Its copyright notice and version resource are part of
+# the licence, so that image is never scrubbed, obfuscated or re-signed here:
+# someone else's binary keeps its own metadata.
+$thirdParty = @("prismshade-reshade.dll")
+$images = Get-ChildItem $staging -Recurse -File | Where-Object {
+    $_.Extension -in @(".exe", ".dll", ".addon") -and $thirdParty -notcontains $_.Name
+}
 $arguments = @("tools/pe_scrub.py") + ($images | ForEach-Object { $_.FullName })
 Push-Location $root
 try {
@@ -361,7 +382,7 @@ try {
 # and a signature added to the archive would be worthless.
 if ($signingRequested) {
     Step "Signing the kit images"
-    Invoke-Sign $staging
+    foreach ($image in $images) { Invoke-Sign $image.FullName }
 }
 
 # --- portable: the kit as files, the launcher as itself -------------------------
