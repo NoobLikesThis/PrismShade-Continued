@@ -1093,10 +1093,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // which is why they are reserved for the genuine reconstruction fallback.
    lastDepthCopied_ = depthCopied;
    lastDepthBands_ = 0;
-   if (depthCopied || haveShared || depthInput == nullptr) {
-      // The add-on binds the authoritative shared/overlay depth directly.
-      // Generic Depth has no reconstruction to discover on this route, so
-      // one colour draw is sufficient and the band callbacks are pure cost.
+   // The bands exist for the driver's Generic Depth discovery only. While
+   // ReShade's effects are on the attachment is withheld and the add-on binds
+   // our depth view directly, so thirty-two fullscreen draws are pure cost - and
+   // on a machine whose shared depth is rejected they ran every frame, which is
+   // the 2 FPS report. Bands are now reserved for an exposed attachment with a
+   // reconstruction and nothing better to bind.
+   if (depthCopied || haveShared || depthInput == nullptr || !exposeDriverDepth) {
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       lastDepthBands_ = 1;
