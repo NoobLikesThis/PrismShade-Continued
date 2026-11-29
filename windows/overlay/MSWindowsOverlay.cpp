@@ -18,6 +18,7 @@
 #include <dwmapi.h>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -611,6 +612,30 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
+// ReShade saves a screenshot beside the game executable by default, which is this
+// ephemeral kit, so the file vanished with the session. The pack writes the path
+// into the staged ReShade.ini, but a saved preset restored over the kit can bring
+// an older ini without it - so it is ensured here, before ReShade reads the file.
+static void ensure_screenshot_path(const std::filesystem::path &ini)
+{
+   std::error_code error;
+   if (!std::filesystem::exists(ini, error)) return;
+   std::ifstream in(ini, std::ios::binary);
+   if (!in) return;
+   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+   in.close();
+   if (text.find("ScreenshotPath") != std::string::npos) return;
+   const std::string line = "ScreenshotPath=%USERPROFILE%\\Pictures\\PrismShade\r\n";
+   const std::size_t section = text.find("[SCREENSHOT]");
+   if (section != std::string::npos) {
+      text.insert(section + std::strlen("[SCREENSHOT]"), "\r\n" + line);
+   } else {
+      text += "\r\n[SCREENSHOT]\r\n" + line;
+   }
+   std::ofstream out(ini, std::ios::binary | std::ios::trunc);
+   if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -852,6 +877,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (exeLength > 0 && exeLength < MAX_PATH) {
                std::filesystem::path beside(exePath);
                beside.replace_filename(L"prismshade-reshade.dll");
+               ensure_screenshot_path(beside.parent_path() / L"ReShade.ini");
                if (std::filesystem::exists(beside)) {
                   const HMODULE reshade = LoadLibraryW(beside.c_str());
                   std::fprintf(log, "RESHADE overlay-process load=%u path=%ls err=%lu\n",
@@ -1208,10 +1234,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          windowState = state;
          loggedBounds = targetBounds;
          if (!frameReady || !targetReady || (!active && !check)) {
+            // Name the reason once per transition: a screenshot that loses the
+            // overlay has to say which of the three conditions fired.
+            static bool hideLogged = false;
+            if (!hideLogged && log != nullptr) {
+               hideLogged = true;
+               std::fprintf(log, "HIDE t=%llums frame=%u target=%u active=%u shown=%u iconic=%u\n",
+                  static_cast<unsigned long long>(now - started), frameReady ? 1U : 0U,
+                  targetReady ? 1U : 0U, active ? 1U : 0U,
+                  window_shown_to_user(targetWindow) ? 1U : 0U, IsIconic(targetWindow) ? 1U : 0U);
+               std::fflush(log);
+            }
             ShowWindow(window, SW_HIDE);
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
          } else {
+            static bool hideLogged = false;
+            hideLogged = false;
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
             // ReShade draws in swap-chain pixels; tell the add-on how much larger
