@@ -254,7 +254,12 @@ static bool attach_manual(HWND window, const std::filesystem::path &directory, F
       }
       if (!control_exchange(request, session, directory)) {
          if (unavailableSince == 0) unavailableSince = GetTickCount64();
-         if (GetTickCount64() - unavailableSince > 3000) {
+         // The launcher opens this overlay as soon as the kit is ready, and the
+         // controller spends that time waiting for the client's window.  Three
+         // seconds turned that ordinary race into a modal "controller
+         // unavailable" dialog on every start; the retry keeps going instead and
+         // only complains when nothing has answered for this long.
+         if (GetTickCount64() - unavailableSince > 20000) {
             std::fprintf(log, "ERROR controller unavailable error=%lu\n", GetLastError());
             MessageBoxW(nullptr, L"Open injector.exe from this same kit and keep its console open, then reopen the overlay. See the overlay log for details.",
                L"PrismShade controller unavailable", MB_OK | MB_ICONERROR);
