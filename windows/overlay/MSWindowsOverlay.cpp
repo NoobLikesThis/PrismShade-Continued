@@ -1098,7 +1098,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const ULONGLONG nowTick = GetTickCount64();
             const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
                ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
-            std::fprintf(log, "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n",
+            const char *depthStatusFormat = MS_STR(0x0304,
+               "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n");
+            std::fprintf(log, depthStatusFormat,
                static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
                static_cast<unsigned long long>(depth.frame),
                depth.width, depth.height, depthReady ? 1U : 0U,
@@ -1276,14 +1278,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
                ringLogged = renderer->color_ring_live();
-               std::fprintf(log, "RING colour=%s\n", ringLogged ? "host" : "capture");
+               const char *ringColourFormat = MS_STR(0x0301, "RING colour=%s\n");
+            std::fprintf(log, ringColourFormat, ringLogged ? "host" : "capture");
                std::fflush(log);
             }
             static std::uint64_t ringRequestsLogged = 0;
             static std::uint64_t ringLayoutsLogged = 0;
             if (renderer->ring_requests() != ringRequestsLogged) {
                ringRequestsLogged = renderer->ring_requests();
-               std::fprintf(log, "RING request=%llu shape=%ux%u error=0x%08lx\n",
+               const char *ringRequestFormat = MS_STR(0x0302, "RING request=%llu shape=%ux%u error=0x%08lx\n");
+            std::fprintf(log, ringRequestFormat,
                   static_cast<unsigned long long>(ringRequestsLogged),
                   renderer->ring_width(), renderer->ring_height(),
                   static_cast<unsigned long>(renderer->ring_error()));
@@ -1291,7 +1295,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             }
             if (renderer->ring_layouts() != ringLayoutsLogged) {
                ringLayoutsLogged = renderer->ring_layouts();
-               std::fprintf(log, "RING layout=%llu shape=%ux%u\n",
+               const char *ringLayoutFormat = MS_STR(0x0303, "RING layout=%llu shape=%ux%u\n");
+               std::fprintf(log, ringLayoutFormat,
                   static_cast<unsigned long long>(ringLayoutsLogged),
                   renderer->ring_width(), renderer->ring_height());
                std::fflush(log);

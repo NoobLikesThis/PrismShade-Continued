@@ -125,6 +125,14 @@ def obfuscate(path: Path, rng: random.Random) -> str:
     stamp = rng.randrange(1_700_000_000, 1_760_000_000)
     put_u32(blob, pe + 8, stamp)
 
+    # The DOS stub is dead weight the linker never updates: "This program cannot be
+    # run in DOS mode" plus the Rich header that names the toolchain and its build
+    # ids. The loader reads only e_lfanew at 0x3c, so the whole region between the
+    # DOS header and the PE header is replaced with noise.
+    if pe > 0x40 and pe <= len(blob):
+        for offset in range(0x40, pe):
+            blob[offset] = rng.randrange(256)
+
     path.write_bytes(blob)
     return f"{path.name}: sections {', '.join(renamed[:3])}{' …' if len(renamed) > 3 else ''}, timestamp {stamp}"
 
