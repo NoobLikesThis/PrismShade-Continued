@@ -955,7 +955,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // one's. Output scaling used to be the only path that held it back; the window
    // capture is always behind, so the pair is kept on the same frame on every path
    // where the depth attachment matches the client surface.
-   const bool delayDepth = previousDepth_ != nullptr && !directColour_;
+   // The held copy is created lazily now: it has to match the client's shape,
+   // which is only known from the shared surface itself.
+   const bool delayDepth = !directColour_;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
@@ -971,19 +973,50 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          && (source.Format == target.Format
             || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
-      if (same) {
-         if (delayDepth) {
-            // ReShade's own binding keeps the previous frame (depth_shader_view),
-            // and that pair is aligned. The attachment feeds the driver's filters,
-            // which sample it at the frame after the draw: it carries the current
-            // client depth so the filters land on the frame they are drawing.
-            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
+      // The held copy is sized to the client's own surface, not the swapchain.
+      // With output scaling those differ (1080p client into a 1440p output), and
+      // a copy needs identical shapes - the old copy could never run, so the
+      // held depth that effects and the add-on read was the cleared attachment.
+      if (delayDepth) {
+         bool hold = previousDepth_ != nullptr;
+         if (hold) {
+            D3D11_TEXTURE2D_DESC held{};
+            previousDepth_->GetDesc(&held);
+            hold = held.Width == source.Width && held.Height == source.Height
+               && (held.Format == source.Format
+                  || (held.Format == DXGI_FORMAT_D32_FLOAT && source.Format == DXGI_FORMAT_R32_TYPELESS)
+                  || (held.Format == DXGI_FORMAT_R32_TYPELESS && source.Format == DXGI_FORMAT_D32_FLOAT));
+         }
+         if (!hold) {
+            previousDepth_.Reset();
+            previousDepthSrv_.Reset();
+            previousDepthValid_ = false;
+            D3D11_TEXTURE2D_DESC descriptor = source;
+            descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+            descriptor.Usage = D3D11_USAGE_DEFAULT;
+            descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            descriptor.CPUAccessFlags = 0;
+            descriptor.MiscFlags = 0;
+            D3D11_SHADER_RESOURCE_VIEW_DESC heldView{};
+            heldView.Format = DXGI_FORMAT_R32_FLOAT;
+            heldView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            heldView.Texture2D.MipLevels = 1;
+            hold = succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
+               && succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &heldView,
+                  previousDepthSrv_.GetAddressOf()));
+            if (!hold) {
+               previousDepth_.Reset();
+               previousDepthSrv_.Reset();
+            }
+         }
+         if (hold) {
             context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
             previousDepthValid_ = true;
             depthInput = previousDepthSrv_.Get();
-         } else {
-            context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
          }
+      }
+      if (same) {
+         context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
          depthCopied = true;
       }
    }
