@@ -236,7 +236,10 @@ if (-not $NoGuard) {
     Step "Building the plain client stub and add-on"
     & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon --parallel
+    # prismshade-injector is the depth host the launcher runs (depth.rs HOST); it
+    # is a plain-tree target, not the spoofed controller, and a pack that skipped
+    # it shipped every depth fix into the wrong binary.
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon prismshade-injector --parallel
     if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
 }
 
