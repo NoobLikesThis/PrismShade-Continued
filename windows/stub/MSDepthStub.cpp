@@ -14,7 +14,6 @@
 #include "../bridge/MSBridgeLayout.h"
 #include "../bridge/MSColourRingProtocol.h"
 #include "../bridge/MSRingLayout.h"
-#include "../platform/MSProtect.h"
 #include "../transport/MSBridgeRing.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
