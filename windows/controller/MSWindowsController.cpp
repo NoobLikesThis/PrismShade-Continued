@@ -346,7 +346,13 @@ static bool identify(Session &session, DWORD pid)
    session.target.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
       | PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid));
    if (!session.target) { session.failure = GetLastError(); return false; }
-   if (!same_account(session.target.get())) {
+   // Window capture reads the window through the capture API and needs no handle
+   // into the client, so an account mismatch is not a reason to refuse the
+   // session there - it only blocked an overlay that had nothing to inject.
+   // Injection modes still refuse: shared surfaces must not cross accounts.
+   if (!same_account(session.target.get()) && !hookCapture) {
+      std::fprintf(stderr, "STATUS account mismatch target=%lu; window capture only\n", session.pid);
+   } else if (!same_account(session.target.get())) {
       // The usual reason is elevation with another administrator's credentials:
       // the token then belongs to that account while the game belongs to the
       // signed-in one, and every injected surface would cross accounts. Name both
