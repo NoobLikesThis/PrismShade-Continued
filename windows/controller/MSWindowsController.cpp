@@ -1049,8 +1049,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    LocalFree(arguments);
    if (!observation) defaults();
    const bool runtimeWanted = hookCapture || attach || preparation;
-   const bool incompleteKit = !std::filesystem::exists(directory / OverlayExecutable)
-      || (runtimeWanted && !std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
+   const auto kitComplete = [&] {
+      return std::filesystem::exists(directory / OverlayExecutable)
+         && (!runtimeWanted || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
+   };
+   bool incompleteKit = !kitComplete();
+   if (!observation && incompleteKit) {
+      // The launcher writes the kit and starts this process in the same breath.
+      // On a slow disk the last files are still landing when this check runs, so
+      // wait for them instead of telling the person their kit is broken - that
+      // message cost one session on a tester's machine with every file present.
+      for (int attempt = 0; attempt < 24 && incompleteKit; ++attempt) {
+         Sleep(250);
+         incompleteKit = !kitComplete();
+      }
+   }
    if (!observation && incompleteKit) {
       std::fputs("ERROR kit is incomplete: missing overlay executable or PrismShadeRuntime.dll\n", stderr);
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
