@@ -6571,6 +6571,18 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    }
 
    log("PATCHOM stub exports hook=%u seed=%u\n", hookRva, seedRva);
+   // The launcher arms the depth host the moment the client process appears,
+   // usually before it has created a device.  A client with no d3d11 loaded has
+   // no slot 33 to patch, so wait for the module instead of failing the session:
+   // a tester's machine reported client d3d11=0 twice and lost depth for the run.
+   std::uint64_t clientD3d11 = remote_module_base(pid, L"d3d11.dll");
+   if (clientD3d11 == 0) {
+      log("PATCHOM waiting for client d3d11\n");
+      for (int attempt = 0; clientD3d11 == 0 && attempt < 120; ++attempt) {
+         Sleep(250);
+         clientD3d11 = remote_module_base(pid, L"d3d11.dll");
+      }
+   }
    HMODULE localD3d11 = LoadLibraryW(L"d3d11.dll");
    if (localD3d11 == nullptr) { log("PATCHOM no-d3d11\n"); return false; }
    log("PATCHOM local d3d11=0x%llx\n",
@@ -6594,7 +6606,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(context)));
    void **table = *reinterpret_cast<void ***>(context);
    const std::uint64_t localBase = reinterpret_cast<std::uint64_t>(localD3d11);
-   const std::uint64_t clientD3d11 = remote_module_base(pid, L"d3d11.dll");
    log("PATCHOM table=0x%llx client d3d11=0x%llx\n",
       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(table)),
       static_cast<unsigned long long>(clientD3d11));
