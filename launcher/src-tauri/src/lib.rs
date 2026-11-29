@@ -206,6 +206,13 @@ async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
 
 #[tauri::command]
 async fn start_session(app: AppHandle) -> Result<(), String> {
+   // A declined UAC prompt used to leave the launcher running unelevated: the
+   // overlay and the window capture work, and the depth host then fails with
+   // STATUS_ACCESS_DENIED opening Roblox - a dead end that looked like a bug in
+   // the kit. Say it here instead.
+   if !elevation::is_elevated() {
+      return Err("PrismShade needs administrator: close it, reopen it and accept the UAC prompt. Depth cannot open Roblox without it.".to_string());
+   }
    let dir = kit_dir(&app)?;
    let status = kit::inspect(Some(&dir));
 

@@ -30,6 +30,13 @@ fn quoted(argument: &OsString) -> String {
 /// already elevated, then exits the unelevated instance.  If the prompt is
 /// declined or the relaunch fails, this instance keeps running: everything that
 /// does not need a handle to another process still works.
+/// Whether this process already holds an elevated token. Used by the session
+/// start so a declined prompt becomes a sentence, not an access-denied several
+/// layers down in the depth host.
+pub fn is_elevated() -> bool {
+   unsafe { IsUserAnAdmin() != 0 }
+}
+
 pub fn relaunch_elevated_if_needed() {
    if unsafe { IsUserAnAdmin() } != 0 {
       return;
