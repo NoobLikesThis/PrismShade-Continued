@@ -697,15 +697,16 @@ bool OverlayRender::start_color_ring(DWORD process)
    }
    std::memset(ring_, 0, psring::kSectionBytes);
    ring_->magic = psring::kMagic;
+   ring_->recordVersion = psring::kVersion;
    return true;
 }
 
 bool OverlayRender::service_color_ring()
 {
-   if (ring_ == nullptr) return false;
-   // The client bumps this on every OM entry, before it looks at a target: a
-   // still counter means the entry never runs and the ring cannot exist on this
-   // route, whatever the surfaces do.
+   if (ring_ == nullptr || ring_->magic != psring::kMagic
+      || ring_->recordVersion != psring::kVersion) return false;
+   // The client bumps this once per completed frame edge: a still counter means
+   // the hooked route is not producing usable frames, whatever the surfaces do.
    {
       const std::uint64_t entries = ring_->clientEntries;
       if (entries != ringClientEntries_) ringClientEntries_ = entries;
@@ -719,82 +720,113 @@ bool OverlayRender::service_color_ring()
       const std::uint64_t format = ring_->requestFormat;
       const std::uint64_t version = ring_->requestVersion;
       if (ring_->requestSequence == request) {
-         ringRequestSeen_ = request;
-         ++ringRequests_;
          const bool supported = version != 0 && width >= 320 && height >= 200
             && width <= 8192 && height <= 8192
             && ring_format_supported(static_cast<DXGI_FORMAT>(format));
-         if (supported
-            && (ringWidth_ != width || ringHeight_ != height || ringFormat_ != format)) {
-            for (UINT slot = 0; slot < psring::kSlots; ++slot) {
-               ringTexture_[slot].Reset();
-               ringView_[slot].Reset();
-               ringKey_[slot].Reset();
-            }
-            ringWidth_ = static_cast<UINT>(width);
-            ringHeight_ = static_cast<UINT>(height);
-            ringFormat_ = static_cast<DXGI_FORMAT>(format);
-            ringSlot_ = -1;
-            ringPublishSeen_ = 0;
-            std::uint64_t handles[psring::kSlots]{};
-            bool created = true;
-            for (UINT slot = 0; slot < psring::kSlots && created; ++slot) {
-               D3D11_TEXTURE2D_DESC descriptor{};
-               descriptor.Width = ringWidth_;
-               descriptor.Height = ringHeight_;
-               descriptor.MipLevels = 1;
-               descriptor.ArraySize = 1;
-               descriptor.Format = ringFormat_;
-               descriptor.SampleDesc.Count = 1;
-               descriptor.Usage = D3D11_USAGE_DEFAULT;
-               descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-               descriptor.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
-               if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, ringTexture_[slot].GetAddressOf()))) {
-                  created = false;
-                  break;
-               }
-               IDXGIResource *resource = nullptr;
-               HANDLE token = nullptr;
-               if (FAILED(ringTexture_[slot]->QueryInterface(__uuidof(IDXGIResource),
-                     reinterpret_cast<void **>(&resource))) || resource == nullptr
-                  || FAILED(resource->GetSharedHandle(&token)) || token == nullptr) {
-                  if (resource != nullptr) resource->Release();
-                  created = false;
-                  break;
-               }
-               resource->Release();
-               handles[slot] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
-               D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-               view.Format = ring_view_format(ringFormat_);
-               view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-               view.Texture2D.MipLevels = 1;
-               if (!succeeded(device_->CreateShaderResourceView(ringTexture_[slot].Get(), &view,
-                     ringView_[slot].GetAddressOf()))
-                  || !succeeded(ringTexture_[slot].As(&ringKey_[slot]))) {
-                  created = false;
-                  break;
-               }
-            }
-            ringError_ = created ? 0 : static_cast<long>(lastResult_);
-            if (!created) {
+         if (!supported) {
+            ringRequestSeen_ = request;
+            ++ringRequests_;
+         } else if (ringWidth_ != width || ringHeight_ != height || ringFormat_ != format) {
+            if (GetTickCount64() >= ringRetryAt_) {
+               ++ringRequests_;
+               // Invalidate the old layout before releasing anything the client
+               // may still be opening.  A failed rebuild leaves the phase odd.
+               if ((ring_->layoutSequence & 1U) == 0) ring_->layoutSequence += 1;
                for (UINT slot = 0; slot < psring::kSlots; ++slot) {
                   ringTexture_[slot].Reset();
                   ringView_[slot].Reset();
                   ringKey_[slot].Reset();
                }
-               ringWidth_ = ringHeight_ = 0;
-               ringFormat_ = DXGI_FORMAT_UNKNOWN;
-            } else {
-               // Publish the handles as one even/odd phase; the client reads the
-               // whole layout or none of it.
-               ring_->layoutSequence += 1;
-               ring_->layoutWidth = ringWidth_;
-               ring_->layoutHeight = ringHeight_;
-               ring_->layoutFormat = static_cast<std::uint64_t>(ringFormat_);
-               for (UINT slot = 0; slot < psring::kSlots; ++slot) ring_->handle[slot] = handles[slot];
-               ring_->layoutSequence += 1;
-               ++ringLayouts_;
+               ringWidth_ = static_cast<UINT>(width);
+               ringHeight_ = static_cast<UINT>(height);
+               ringFormat_ = static_cast<DXGI_FORMAT>(format);
+               ringSlot_ = -1;
+               ringPublishedLayout_ = 0;
+               ringPublishedMilliseconds_ = 0;
+               // The old publish belongs to the destroyed layout.  Start after the
+               // current cursor so a pre-resize frame cannot validate against the
+               // newly created textures.
+               ringPublishSeen_ = ring_->publishSequence;
+               std::uint64_t handles[psring::kSlots]{};
+               bool created = true;
+               for (UINT slot = 0; slot < psring::kSlots && created; ++slot) {
+                  D3D11_TEXTURE2D_DESC descriptor{};
+                  descriptor.Width = ringWidth_;
+                  descriptor.Height = ringHeight_;
+                  descriptor.MipLevels = 1;
+                  descriptor.ArraySize = 1;
+                  descriptor.Format = ringFormat_;
+                  descriptor.SampleDesc.Count = 1;
+                  descriptor.Usage = D3D11_USAGE_DEFAULT;
+                  descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                  descriptor.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+                  if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, ringTexture_[slot].GetAddressOf()))) {
+                     created = false;
+                     break;
+                  }
+                  IDXGIResource *resource = nullptr;
+                  HANDLE token = nullptr;
+                  if (!succeeded(ringTexture_[slot]->QueryInterface(__uuidof(IDXGIResource),
+                        reinterpret_cast<void **>(&resource)))) {
+                     created = false;
+                     break;
+                  }
+                  if (resource == nullptr) {
+                     lastResult_ = E_POINTER;
+                     created = false;
+                     break;
+                  }
+                  if (!succeeded(resource->GetSharedHandle(&token))) {
+                     resource->Release();
+                     created = false;
+                     break;
+                  }
+                  resource->Release();
+                  if (token == nullptr) {
+                     lastResult_ = E_POINTER;
+                     created = false;
+                     break;
+                  }
+                  handles[slot] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
+                  D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                  view.Format = ring_view_format(ringFormat_);
+                  view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                  view.Texture2D.MipLevels = 1;
+                  if (!succeeded(device_->CreateShaderResourceView(ringTexture_[slot].Get(), &view,
+                        ringView_[slot].GetAddressOf()))
+                     || !succeeded(ringTexture_[slot].As(&ringKey_[slot]))) {
+                     created = false;
+                     break;
+                  }
+               }
+               ringError_ = created ? 0 : static_cast<long>(lastResult_);
+               if (!created) {
+                  for (UINT slot = 0; slot < psring::kSlots; ++slot) {
+                     ringTexture_[slot].Reset();
+                     ringView_[slot].Reset();
+                     ringKey_[slot].Reset();
+                  }
+                  ringWidth_ = ringHeight_ = 0;
+                  ringFormat_ = DXGI_FORMAT_UNKNOWN;
+                  ringRetryAt_ = GetTickCount64() + 250;
+               } else {
+                  // Publish the handles as one even/odd phase; the client reads the
+                  // whole layout or none of it.
+                  ring_->layoutWidth = ringWidth_;
+                  ring_->layoutHeight = ringHeight_;
+                  ring_->layoutFormat = static_cast<std::uint64_t>(ringFormat_);
+                  for (UINT slot = 0; slot < psring::kSlots; ++slot)
+                     ring_->handle[slot] = handles[slot];
+                  ring_->layoutSequence += 1;
+                  ringPublishedLayout_ = ring_->layoutSequence;
+                  ++ringLayouts_;
+                  ringRequestSeen_ = request;
+                  ringRetryAt_ = 0;
+               }
             }
+         } else {
+            ringRequestSeen_ = request;
+            ++ringRequests_;
          }
       }
    }
@@ -804,9 +836,15 @@ bool OverlayRender::service_color_ring()
    if ((publish & 1U) == 0 && publish != ringPublishSeen_) {
       const std::uint64_t slot = ring_->publishSlot;
       const std::uint64_t milliseconds = ring_->publishMilliseconds;
-      if (ring_->publishSequence == publish && slot < psring::kSlots) {
+      const std::uint64_t layout = ring_->layoutSequence;
+      const std::uint64_t publishLayout = ring_->publishLayout;
+      if ((layout & 1U) == 0 && publishLayout == layout
+         && publishLayout == ringPublishedLayout_
+         && ring_->publishSequence == publish && ring_->layoutSequence == layout
+         && slot < psring::kSlots) {
          ringPublishSeen_ = publish;
          ringSlot_ = static_cast<int>(slot);
+         ringPublishedMilliseconds_ = milliseconds;
          (void)milliseconds;
       }
    }
@@ -814,7 +852,7 @@ bool OverlayRender::service_color_ring()
    // returns - leaves its last frame in the ring.  Past this window the capture
    // is the honest picture again, exactly as the depth attachment clears on a
    // stale producer.
-   if (ringSlot_ >= 0 && GetTickCount64() - ring_->publishMilliseconds > 250) ringSlot_ = -1;
+   if (ringSlot_ >= 0 && GetTickCount64() - ringPublishedMilliseconds_ > 250) ringSlot_ = -1;
    return ringSlot_ >= 0 && ringView_[ringSlot_] != nullptr;
 }
 
@@ -826,7 +864,8 @@ bool OverlayRender::acquire_ring_color()
    if (slot < 0 || !ringKey_[slot]) return false;
    // Bounded, and a miss is a skipped frame, never a stall: the capture path is
    // already presenting behind this one.
-   if (!succeeded(ringKey_[slot]->AcquireSync(0, 2))) return false;
+   const HRESULT acquired = ringKey_[slot]->AcquireSync(0, 2);
+   if (!succeeded(acquired) || acquired != S_OK) return false;
    ringHeld_ = slot;
    ringLive_ = true;
    sourceWidth_ = ringWidth_;
@@ -892,7 +931,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // surface when one has ever been published, the uploaded take otherwise.
    //
    // It used to re-decide per frame, and a frame that missed the producer's key
-   // inside the two millisecond wait fell back to the uploaded stand-in.  With
+   // inside the bounded key wait fell back to the uploaded stand-in.  With
    // the key alternating under a multisampled client that is a depth image
    // swapping between the real surface and a 640x360 reconstruction every other
    // frame, which is the flicker.  Once a shared surface exists it is the only
@@ -907,7 +946,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // publishing late lost the key, the attachment kept the previous depth, and a
       // depth-hungry effect (MXAO) smeared the difference across the frame as
       // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
-      sharedHeld = SUCCEEDED(sharedDepthOwnership_->AcquireSync(0, 6));
+      sharedHeld = sharedDepthOwnership_->AcquireSync(0, 6) == S_OK;
    }
    // The capture path presents colour one frame after the client drew it, so the
    // depth that belongs to the colour on screen is the previous frame's, not this
@@ -1014,14 +1053,18 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // never reached the effects.  Issue the frame as horizontal bands instead:
    // many depth-using draws, none of them fullscreen.
    //
-   // Once the client's own surface has been copied into the attachment there is
-   // nothing to reconstruct, so the bands have no job: one fullscreen draw fills
-   // the colour and the depth is already exact.  Thirty-two fullscreen draws also
-   // write depth at thirty-two times the pixel count, which is what made the
-   // frame expensive the moment a depth attachment was present.
-   if (depthCopied) {
+   // The bands partition the viewport, so they do not multiply fill cost. They
+   // do multiply draw submissions, viewport changes and Generic Depth callbacks,
+   // which is why they are reserved for the genuine reconstruction fallback.
+   lastDepthCopied_ = depthCopied;
+   lastDepthBands_ = 0;
+   if (depthCopied || haveShared || depthInput == nullptr) {
+      // The add-on binds the authoritative shared/overlay depth directly.
+      // Generic Depth has no reconstruction to discover on this route, so
+      // one colour draw is sufficient and the band callbacks are pure cost.
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
+      lastDepthBands_ = 1;
    } else {
       constexpr UINT kDepthBands = 32;
       for (UINT band = 0; band < kDepthBands; ++band) {
@@ -1032,6 +1075,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             static_cast<FLOAT>(bottom - top), 0.0f, 1.0f};
          context_->RSSetViewports(1, &slice);
          context_->Draw(3, 0);
+         ++lastDepthBands_;
       }
    }
    // The driver only reads a depth attachment at Present; with ReShade's effects

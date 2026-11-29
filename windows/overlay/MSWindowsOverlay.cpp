@@ -1284,13 +1284,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   static_cast<unsigned long>(renderer->ring_error()));
                std::fflush(log);
             }
-            static std::uint64_t ringEntriesLogged = 0;
-            if (renderer->ring_client_entries() != ringEntriesLogged) {
-               ringEntriesLogged = renderer->ring_client_entries();
-               std::fprintf(log, "RING client-entries=%llu\n",
-                  static_cast<unsigned long long>(ringEntriesLogged));
-               std::fflush(log);
-            }
             if (renderer->ring_layouts() != ringLayoutsLogged) {
                ringLayoutsLogged = renderer->ring_layouts();
                std::fprintf(log, "RING layout=%llu shape=%ux%u\n",
@@ -1340,10 +1333,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       {
          static ULONGLONG frameLoggedAt = 0;
-         static RECT frameClient{};
-         static UINT frameSwapWidth = 0;
-         static UINT frameSwapHeight = 0;
-         static UINT frameDpi = 0;
+         static std::uint64_t previousPresented = 0;
+         static std::uint64_t previousCaptured = 0;
 
          RECT client{};
          GetClientRect(window, &client);
@@ -1352,28 +1343,42 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          renderer->present_size(swapWidth, swapHeight);
          const UINT dpi = GetDpiForWindow(window);
 
-         if (now - frameLoggedAt >= 1000
-             && (!EqualRect(&client, &frameClient) || swapWidth != frameSwapWidth || swapHeight != frameSwapHeight
-                || dpi != frameDpi)) {
+         // Steady-state frames matter most during a menu-close regression.  Do
+         // not gate this report on geometry changing, or the slowdown leaves no
+         // trace at all.  Separate capture and present rates say which side lost.
+         if (now - frameLoggedAt >= 1000) {
+            const double seconds = frameLoggedAt == 0
+               ? 0.0 : static_cast<double>(now - frameLoggedAt) / 1000.0;
+            const auto presented = counters.presented_frames;
+            const auto captured = counters.captured_frames;
+            const double presentFps = seconds > 0.0
+               ? static_cast<double>(presented - previousPresented) / seconds : 0.0;
+            const double captureFps = seconds > 0.0
+               ? static_cast<double>(captured - previousCaptured) / seconds : 0.0;
             frameLoggedAt = now;
-            frameClient = client;
-            frameSwapWidth = swapWidth;
-            frameSwapHeight = swapHeight;
-            frameDpi = dpi;
+            previousPresented = presented;
+            previousCaptured = captured;
             MONITORINFO monitor{};
             monitor.cbSize = sizeof(monitor);
             GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor);
             const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
             drawMsSum = 0.0;
             drawCount = 0;
-            std::fprintf(log, "FRAME client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms\n",
+            std::fprintf(log,
+               "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
+               "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
+               "depth-bands=%u depth-copy=%u ring-entries=%llu\n",
+               static_cast<unsigned long long>(now - started),
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
-               drawAverage);
+               drawAverage, presentFps, captureFps,
+               (menuSeenAt != 0 && now - menuSeenAt < 1500) ? 1U : 0U, driverDepthExposed ? 1U : 0U,
+               renderer->color_ring_live() ? 1U : 0U, renderer->frame_generation() ? 1U : 0U,
+               renderer->last_depth_bands(), renderer->last_depth_copied() ? 1U : 0U,
+               static_cast<unsigned long long>(renderer->ring_client_entries()));
             std::fflush(log);
          }
       }
-
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);

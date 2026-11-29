@@ -410,8 +410,6 @@ DWORD WINAPI watchdog(void *)
       if ((reasons & 1) != 0) refuse(kNoDebugger.open());
       if ((reasons & 16) != 0) refuse(kNoDebugger.open());
    }
-
-   return 0;
 }
 
 } // namespace

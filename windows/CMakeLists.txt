@@ -450,6 +450,14 @@ endif()
       # and must read the preview pattern back from the frames (ADR 0038).
       add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
       set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+      # Host-owned colour ring: two real D3D11 devices, a named page and keyed
+      # shared textures, with no client, swapchain or depth surface.
+      add_executable(prismshade_color_ring_test tests/MSColorRingTest.cpp)
+      target_compile_features(prismshade_color_ring_test PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_color_ring_test PRIVATE prismshade_overlay_render)
+      prismshade_windows_warnings(prismshade_color_ring_test)
+      add_test(NAME prismshade_color_ring COMMAND prismshade_color_ring_test)
+      set_tests_properties(prismshade_color_ring PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub

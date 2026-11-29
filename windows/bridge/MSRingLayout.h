@@ -9,6 +9,7 @@
 // its phase is being written and even once it is readable; a reader that sees an
 // odd value, or a changed one, skips the frame instead of waiting.
 
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
@@ -16,14 +17,18 @@
 namespace psring {
 
 inline constexpr std::uint32_t kSlots = 3;
-inline constexpr std::uint64_t kMagic = 0x4652474D56505350ull;   // "PSPVMGRF"
+// Version two adds publishLayout.  The magic changes with the record layout so
+// an older host and client cannot interpret each other's words at new offsets.
+inline constexpr std::uint64_t kMagic = 0x3247524D56505350ull;   // "PSPVMGR2"
+inline constexpr std::uint64_t kVersion = 2;
 inline constexpr std::size_t kSectionBytes = 4096;
 
 struct Record {
    std::uint64_t magic;
+   std::uint64_t recordVersion;
    // Each phase starts on its own cache line, spelled as explicit padding so the
    // layout is the same under every compiler and nothing is padded silently.
-   std::uint64_t reserved0[7];
+   std::uint64_t reserved0[6];
    // client to host: the shape the client's backbuffer wants.
    volatile std::uint64_t requestSequence;
    std::uint64_t requestWidth;
@@ -43,13 +48,23 @@ struct Record {
    std::uint64_t publishSlot;
    std::uint64_t publishFrame;
    std::uint64_t publishMilliseconds;
-   // Bumped on every OM entry before any target is examined, so the host can
-   // tell "the entry never runs" from "it runs and the target is not usable".
+   // Generation of the surfaces copied by this publish.  A completion from
+   // an older layout is ignored even when it follows a resize rebuild.
+   std::uint64_t publishLayout;
+   // Bumped once per completed frame edge, so the host can tell a live hooked
+   // route from one that never produces a usable presented frame.
    volatile std::uint64_t clientEntries;
    std::uint64_t reserved3[3];
 };
 
-static_assert(sizeof(Record) == 256, "the phase offsets are part of the ABI");
+static_assert(offsetof(Record, magic) == 0, "magic offset is part of the ABI");
+static_assert(offsetof(Record, recordVersion) == 8, "version offset is part of the ABI");
+static_assert(offsetof(Record, requestSequence) == 64, "request offset is part of the ABI");
+static_assert(offsetof(Record, layoutSequence) == 128, "layout offset is part of the ABI");
+static_assert(offsetof(Record, publishSequence) == 192, "publish offset is part of the ABI");
+static_assert(offsetof(Record, publishLayout) == 224, "generation offset is part of the ABI");
+static_assert(offsetof(Record, clientEntries) == 232, "entry offset is part of the ABI");
+static_assert(sizeof(Record) == 264, "the phase offsets are part of the ABI");
 static_assert(sizeof(Record) <= kSectionBytes, "the record must fit its page");
 
 // Neutral on purpose: the mapped image is named graphics_cache.dll, so the page

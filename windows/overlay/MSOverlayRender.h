@@ -14,6 +14,7 @@
 namespace prismshade::windows {
 
 class OverlayRender {
+   friend struct ColorRingTestAccess;
 public:
    ~OverlayRender();
    bool initialize(HWND window, std::uint64_t adapter);
@@ -127,6 +128,8 @@ public:
    // Presents issued since start-up: with frame generation on this is twice the
    // captured frame count, and it is the number the display actually sees.
    std::uint64_t presented() const { return presented_; }
+   UINT last_depth_bands() const { return lastDepthBands_; }
+   bool last_depth_copied() const { return lastDepthCopied_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
 
 private:
@@ -206,6 +209,8 @@ private:
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
    std::uint64_t presented_ = 0;
+   UINT lastDepthBands_ = 0;
+   bool lastDepthCopied_ = false;
    std::uint64_t generation_ = 0;
    std::uint64_t session_ = 0;
    UINT width_ = 640;
@@ -225,6 +230,9 @@ private:
    HANDLE ringSection_ = nullptr;
    std::uint64_t ringRequestSeen_ = 0;
    std::uint64_t ringPublishSeen_ = 0;
+   std::uint64_t ringPublishedLayout_ = 0;
+   ULONGLONG ringPublishedMilliseconds_ = 0;
+   ULONGLONG ringRetryAt_ = 0;
    UINT ringWidth_ = 0;
    UINT ringHeight_ = 0;
    DXGI_FORMAT ringFormat_ = DXGI_FORMAT_UNKNOWN;

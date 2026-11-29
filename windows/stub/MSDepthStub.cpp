@@ -12,6 +12,7 @@
 
 #include "../loaders/MSManualMap.h"
 #include "../bridge/MSBridgeLayout.h"
+#include "../bridge/MSColourRingProtocol.h"
 #include "../bridge/MSRingLayout.h"
 #include "../transport/MSBridgeRing.h"
 #include "../transport/MSDepthPacket.h"
@@ -22,6 +23,7 @@
 #include <d3d11_4.h>   // ID3D11Multithread: the legal cross-thread context lock
 #include <dxgi.h>
 #include <dxgi1_2.h>   // IDXGISwapChain1: GetLastPresentCount is the frame clock
+#include <dxgi1_3.h>   // IDXGISwapChain3: GetCurrentBackBufferIndex names the presented buffer
 
 #include <atomic>
 #include <cstdint>
@@ -135,8 +137,7 @@ static ID3D11Multithread *gMultithread = nullptr;
 // own so the client can release it whenever it likes.  Written on the render
 // thread, read on the render thread.
 ID3D11DepthStencilView *gCapturedView = nullptr;
-static DWORD gLastColourCopy = 0;
-static bool gColourRingEnabled = false;
+static std::atomic<bool> gColourRingEnabled{false};
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -587,8 +588,7 @@ bool is_readable(const void *address)
 }
 
 ID3D11DepthStencilView *captured_view();
-static bool publish_colour_view(ID3D11RenderTargetView *view);
-static void note_colour_entry();
+static void service_colour_entry(bool publish);
 static bool attach_colour_ring();
 static bool safe_sample();
 static void advance_relay();
@@ -799,32 +799,19 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    // Host-side switch, delivered in the bridge page because this image cannot
    // read the host's folder.  Set means the slot is installed and sampled
    // nowhere, which separates the copy from the install.
-   // Colour rides the same 16 ms gate as the depth copy below, from the target
-   // the client just bound.  On this route Present never runs, so there is no
-   // swapchain to ask; the view is used and released inside the call, never held,
-   // because a held backbuffer reference would refuse the client's ResizeBuffers.
    bool sampleOff = false;
    if (gBridge.usable() && gBridge.size > 0x3D0) {
       sampleOff = *reinterpret_cast<volatile std::uint64_t *>(
          static_cast<std::uintptr_t>(gBridge.base) + 0x3D0) != 0;
    }
-   // Colour does not wait for the sampling stage: the live route publishes depth
-   // from the heap-scan sampler, but the OM entry still carries the target the
-   // client is drawing into, and that is the only colour this route ever sees.
-   // Not behind the host's sample switch: that switch disables the depth copy
-   // from this hook, and the ring is a separate lane.
+   // The client's current target is about to be drawn, so it is not a completed
+   // frame.  The existing Present hook latches the edge; this entry consumes it
+   // and publishes only the backbuffer presented before this frame.
    if (gColourRingEnabled) {
-      note_colour_entry();
-      if (targets != nullptr && count > 0) {
-         const DWORD now = GetTickCount();
-         if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
-            gLastColourCopy = now;
-            __try {
-               publish_colour_view(targets[0]);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-               if (gStage != nullptr) *gStage = 150;   // 150: the colour view faulted
-            }
-         }
+      __try {
+         service_colour_entry(replayed);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 150;   // 150: the colour copy faulted
       }
    }
    if (!sampleOff && (!nullDepth || gCapturedView != nullptr)
@@ -1139,8 +1126,32 @@ static UINT gRingPendingWidth = 0;
 static UINT gRingPendingHeight = 0;
 static DXGI_FORMAT gRingPendingFormat = DXGI_FORMAT_UNKNOWN;
 static unsigned gRingPendingSightings = 0;
+static SRWLOCK gRingLock = SRWLOCK_INIT;
+static IDXGISwapChain *gRingClockSource = nullptr;
+static IDXGISwapChain1 *gRingClock = nullptr;
+static IDXGISwapChain3 *gRingClock3 = nullptr;
+static UINT gRingCount = 0;
+static std::atomic<bool> gRingPresentReady{false};
+static std::atomic<bool> gRingPresentHookSeen{false};
 
-static void close_colour_ring()
+struct ColourRingLock {
+   ColourRingLock() { AcquireSRWLockExclusive(&gRingLock); }
+   ~ColourRingLock() { ReleaseSRWLockExclusive(&gRingLock); }
+   ColourRingLock(const ColourRingLock &) = delete;
+   ColourRingLock &operator=(const ColourRingLock &) = delete;
+};
+
+struct ColourRingTryLock {
+   ColourRingTryLock() : locked_(TryAcquireSRWLockExclusive(&gRingLock) != FALSE) {}
+   ~ColourRingTryLock() { if (locked_) ReleaseSRWLockExclusive(&gRingLock); }
+   explicit operator bool() const { return locked_; }
+   ColourRingTryLock(const ColourRingTryLock &) = delete;
+   ColourRingTryLock &operator=(const ColourRingTryLock &) = delete;
+private:
+   bool locked_ = false;
+};
+
+static void close_colour_ring_locked()
 {
    for (UINT slot = 0; slot < psring::kSlots; ++slot) {
       if (gRingTexture[slot] != nullptr) {
@@ -1159,10 +1170,68 @@ static void close_colour_ring()
    gRingSlot = 0;
 }
 
-static void note_colour_entry()
+static void shutdown_colour_ring()
 {
+   ColourRingLock lock;
+   // Once this barrier is held, earlier publishers have drained and later
+   // hooks return before reopening the page or touching teardown-owned objects.
+   gColourRingEnabled.store(false);
+   close_colour_ring_locked();
+   if (gRingClock != nullptr) {
+      gRingClock->Release();
+      gRingClock = nullptr;
+   }
+   if (gRingClock3 != nullptr) {
+      gRingClock3->Release();
+      gRingClock3 = nullptr;
+   }
+   gRingClockSource = nullptr;
+   gRingCount = 0;
+   gRingPresentReady.store(false);
+   gRingPresentHookSeen.store(false);
+   if (gRing != nullptr) {
+      UnmapViewOfFile(gRing);
+      gRing = nullptr;
+   }
+   if (gRingSection != nullptr) {
+      CloseHandle(gRingSection);
+      gRingSection = nullptr;
+   }
+   gRingTried = 0;
+   gRingLayoutFailed = 0;
+   gRingPendingWidth = 0;
+   gRingPendingHeight = 0;
+   gRingPendingFormat = DXGI_FORMAT_UNKNOWN;
+   gRingPendingSightings = 0;
+}
+
+static bool publish_present_colour_locked();
+static bool colour_ring_due_locked();
+
+static void service_colour_entry(bool publish)
+{
+   if (!publish || !gColourRingEnabled) return;
+   // Present already told us a frame completed.  Consume that one-bit edge
+   // without a lock or DXGI call; concurrent presents simply coalesce.
+   if (gRingPresentReady.exchange(false, std::memory_order_acquire)) {
+      ColourRingTryLock lock;
+      if (!lock) {
+         gRingPresentReady.store(true, std::memory_order_release);
+         return;
+      }
+      if (!gColourRingEnabled) return;
+      if (gRing == nullptr) attach_colour_ring();
+      publish_present_colour_locked();
+      return;
+   }
+   // Routes without a Present detour keep the count-based fallback, but only
+   // until the existing hook is observed.  The normal route never polls DXGI
+   // from an OM bind again.
+   if (gRingPresentHookSeen.load(std::memory_order_acquire)) return;
+   ColourRingTryLock lock;
+   if (!lock || !gColourRingEnabled) return;
    if (gRing == nullptr) attach_colour_ring();
-   if (gRing != nullptr) gRing->clientEntries += 1;
+   if (colour_ring_due_locked()) publish_present_colour_locked();
 }
 
 static bool attach_colour_ring()
@@ -1177,7 +1246,8 @@ static bool attach_colour_ring()
    if (section == nullptr) return false;
    auto *view = static_cast<psring::Record *>(
       MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, psring::kSectionBytes));
-   if (view == nullptr || view->magic != psring::kMagic) {
+   if (view == nullptr || view->magic != psring::kMagic
+      || view->recordVersion != psring::kVersion) {
       if (view != nullptr) UnmapViewOfFile(view);
       CloseHandle(section);
       return false;
@@ -1219,11 +1289,11 @@ static bool open_colour_ring()
    // A layout whose handles cannot be opened on this device is not retried
    // every frame; a new layout version is the only thing that may change that.
    if (gRingLayoutFailed == sequence) return false;
-   close_colour_ring();
+   close_colour_ring_locked();
    const std::uint64_t failed = sequence;
    for (UINT slot = 0; slot < psring::kSlots; ++slot) {
       if (handles[slot] == 0) {
-         close_colour_ring();
+         close_colour_ring_locked();
          gRingLayoutFailed = failed;
          return false;
       }
@@ -1232,14 +1302,15 @@ static bool open_colour_ring()
             reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(handles[slot])),
             __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
          || texture == nullptr) {
-         close_colour_ring();
+         close_colour_ring_locked();
+         gRingLayoutFailed = failed;
          return false;
       }
       IDXGIKeyedMutex *mutex = nullptr;
       if (FAILED(texture->QueryInterface(__uuidof(IDXGIKeyedMutex),
             reinterpret_cast<void **>(&mutex))) || mutex == nullptr) {
          texture->Release();
-         close_colour_ring();
+         close_colour_ring_locked();
          gRingLayoutFailed = failed;
          return false;
       }
@@ -1255,7 +1326,7 @@ static bool open_colour_ring()
 
 static bool publish_colour_texture(ID3D11Texture2D *colour, const D3D11_TEXTURE2D_DESC &source)
 {
-   if (colour == nullptr || gContext == nullptr) return false;
+   if (!gColourRingEnabled || colour == nullptr || gContext == nullptr) return false;
    if (source.Width < 320 || source.Height < 200
       || source.Width > 8192 || source.Height > 8192
       || source.SampleDesc.Count != 1 || source.ArraySize != 1) return false;
@@ -1295,7 +1366,8 @@ static bool publish_colour_texture(ID3D11Texture2D *colour, const D3D11_TEXTURE2
    if (gRingTexture[slot] == nullptr || gRingMutex[slot] == nullptr) return false;
    // Bounded on both sides: a slot the host is still reading is skipped, never
    // waited for, so the client can never be held by the consumer.
-   if (FAILED(gRingMutex[slot]->AcquireSync(0, 2))) return false;
+   const HRESULT acquired = gRingMutex[slot]->AcquireSync(0, 2);
+   if (acquired != S_OK) return false;
    if (gMultithread != nullptr) gMultithread->Enter();
    gContext->CopyResource(gRingTexture[slot], colour);
    if (gMultithread != nullptr) gMultithread->Leave();
@@ -1304,19 +1376,16 @@ static bool publish_colour_texture(ID3D11Texture2D *colour, const D3D11_TEXTURE2
    gRing->publishSlot = slot;
    gRing->publishFrame = gFrame.load(std::memory_order_relaxed);
    gRing->publishMilliseconds = GetTickCount64();
+   gRing->publishLayout = gRingLayout;
    gRing->publishSequence += 1;
    return true;
 }
 
-// The clock is the chain's own present count, not our frame word: colour has to
-// keep flowing on a frame where no depth candidate scored.  The reference is to
-// the chain itself, which never blocks a resize; only a backbuffer reference
-// would.
-static IDXGISwapChain *gRingClockSource = nullptr;
-static IDXGISwapChain1 *gRingClock = nullptr;
-static UINT gRingCount = 0;
+// The normal route latches completed frames in the existing Present hook. The
+// chain's present count is retained only for routes where that hook is absent;
+// the swapchain reference never blocks a resize and owns no backbuffer.
 
-static bool colour_ring_due()
+static bool prepare_colour_clock_locked()
 {
    if (gSwapchain == nullptr) return false;
    if (gRingClockSource != gSwapchain) {
@@ -1324,53 +1393,47 @@ static bool colour_ring_due()
          gRingClock->Release();
          gRingClock = nullptr;
       }
+      if (gRingClock3 != nullptr) {
+         gRingClock3->Release();
+         gRingClock3 = nullptr;
+      }
       gRingClockSource = gSwapchain;
       gRingCount = 0;
       gSwapchain->QueryInterface(__uuidof(IDXGISwapChain1), reinterpret_cast<void **>(&gRingClock));
+      gSwapchain->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&gRingClock3));
    }
+   return gRingClock3 != nullptr;
+}
+
+static bool colour_ring_due_locked()
+{
+   if (!prepare_colour_clock_locked()) return false;
    UINT count = 0;
-   if (gRingClock == nullptr || FAILED(gRingClock->GetLastPresentCount(&count))) {
-      // No clock: still attempt colour, but only once every few milliseconds so
-      // a chain that refuses the counter cannot turn one frame into hundreds of
-      // GetBuffer calls.
-      static ULONGLONG lastAttempt = 0;
-      const ULONGLONG now = GetTickCount64();
-      if (lastAttempt != 0 && now - lastAttempt < 8) return false;
-      lastAttempt = now;
-      return true;
-   }
+   if (gRingClock == nullptr || FAILED(gRingClock->GetLastPresentCount(&count))) return false;
    if (count == gRingCount) return false;
    gRingCount = count;
    return true;
 }
 
-static bool publish_colour_view(ID3D11RenderTargetView *view)
+static bool publish_present_colour_locked()
 {
-   if (view == nullptr || gContext == nullptr) return false;
-   if (gRing == nullptr && !attach_colour_ring()) return false;
-   ID3D11Resource *resource = nullptr;
-   view->GetResource(&resource);
-   if (resource == nullptr) return false;
-   ID3D11Texture2D *texture = nullptr;
-   bool published = false;
-   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
-         reinterpret_cast<void **>(&texture))) && texture != nullptr) {
-      D3D11_TEXTURE2D_DESC source{};
-      texture->GetDesc(&source);
-      published = publish_colour_texture(texture, source);
-      texture->Release();
-   }
-   resource->Release();
-   return published;
-}
-
-static bool publish_present_colour()
-{
+   if (!gColourRingEnabled) return false;
    if (gSwapchain == nullptr || gDevice == nullptr || gContext == nullptr) return false;
    if (gRing == nullptr && !attach_colour_ring()) return false;
-   if (!colour_ring_due()) return false;
+   if (!prepare_colour_clock_locked()) return false;
+   // One heartbeat per completed frame, not one shared-cache-line write per
+   // effect pass.  The host only needs to know the hooked route is alive.
+   if (gRing != nullptr) gRing->clientEntries += 1;
+   const UINT currentIndex = gRingClock3->GetCurrentBackBufferIndex();
+   DXGI_SWAP_CHAIN_DESC chain{};
+   UINT presentedIndex = 0;
+   if (FAILED(gSwapchain->GetDesc(&chain))
+      || !psring::presented_buffer_index(chain.SwapEffect, chain.BufferCount,
+         currentIndex, presentedIndex)) return false;
+   // On the first OM entry after Present, DXGI has advanced to the buffer being
+   // rendered next.  The preceding index is the last completed, presented frame.
    ID3D11Texture2D *backbuffer = nullptr;
-   if (FAILED(gSwapchain->GetBuffer(0, __uuidof(ID3D11Texture2D),
+   if (FAILED(gSwapchain->GetBuffer(presentedIndex, __uuidof(ID3D11Texture2D),
          reinterpret_cast<void **>(&backbuffer))) || backbuffer == nullptr) return false;
    D3D11_TEXTURE2D_DESC source{};
    backbuffer->GetDesc(&source);
@@ -1674,14 +1737,6 @@ void publish_capture_request()
 bool sample_bound_depth()
 {
    if (gDevice == nullptr) return false;
-   // Colour rides the same sampling edge as depth: once per frame, into the slot
-   // the overlay owns.  It is attempted before the depth work, so a frame where
-   // no depth candidate scored still carries the colour the display is on.
-   __try {
-      publish_present_colour();
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      if (gStage != nullptr) *gStage = 145;   // 145: the colour copy faulted
-   }
    if (gStage != nullptr) *gStage = 82;
    ID3D11DepthStencilView *view = captured_view();
    // Test seam: a host with no capture slot installed asks the context, which is
@@ -2030,6 +2085,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
    gFrame.fetch_add(1, std::memory_order_relaxed);
+   gRingPresentHookSeen.store(true, std::memory_order_release);
    const bool heartbeatOnly = gBodyStage == 1;
    if (heartbeatOnly)
       publish_record(gHandle, 0, 0, 0, gFrame.load(std::memory_order_relaxed));
@@ -2100,6 +2156,10 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
    const HRESULT presented = original != nullptr ? original(swap, interval, flags)
       : DXGI_ERROR_INVALID_CALL;
+   // DXGI_PRESENT_TEST validates the call without queueing a frame.  It may
+   // return S_OK, so only a real successful Present creates a colour edge.
+   if (psring::completed_present(presented, flags) && gColourRingEnabled)
+      gRingPresentReady.store(true, std::memory_order_release);
    follow_chain_entry(swap);
    return presented;
 }
@@ -3530,24 +3590,6 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
    publish_om_record();
    record_dsv(context, depth, count, targets);
-   // The host patches slot 33 to this body, not to hook_om_set_targets - so this
-   // is the only place the live route ever sees the client's colour target.  The
-   // ring copies from it here, on the client's own render thread, into the
-   // surfaces the overlay owns (MV's direction).
-   if (gColourRingEnabled) {
-      note_colour_entry();
-      if (targets != nullptr && count > 0) {
-         const DWORD now = GetTickCount();
-         if (gLastColourCopy == 0 || now - gLastColourCopy >= 16) {
-            gLastColourCopy = now;
-            __try {
-               publish_colour_view(targets[0]);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-               if (gStage != nullptr) *gStage = 150;
-            }
-         }
-      }
-   }
    // Once a view has been published it stays the published one, so a frame that
    // binds it without a matching colour target does not drop the handoff.  The
    // gate reads the client's own view and target pointers, so it is guarded as
@@ -3602,6 +3644,15 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    }
    if (original != nullptr)
       original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   // The bind has returned, but its draw commands have not run.  Only the last
+   // presented swapchain buffer is complete enough to publish at this frame edge.
+   if (gColourRingEnabled) {
+      __try {
+         service_colour_entry(true);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         if (gStage != nullptr) *gStage = 150;
+      }
+   }
 }
 
 // One slot, nothing else: the immediate context's live table, slot 33.
@@ -3905,16 +3956,16 @@ static DWORD run_init(pw::ManualMapArg *a)
       a->stage = 145;   // 145: header page blanked by the host, image resident
    }
 
-   wchar_t producerMode[8]{};
-   if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
-      if (producerMode[0] == L'1') gBodyStage = 15;
-      if (producerMode[0] == L'2') gBodyStage = 16;
    // Opt-in only.  The ring copy runs on the client's render thread, and the
    // first launch with it always-on died two seconds in, before the menu - so it
    // stays an experiment until a session proves it harmless.
    wchar_t ringMode[8]{};
-   gColourRingEnabled = GetEnvironmentVariableW(L"PRISMSHADE_COLOUR_RING", ringMode, 8) > 0
-      && ringMode[0] == L'1';
+   gColourRingEnabled.store(GetEnvironmentVariableW(L"PRISMSHADE_COLOUR_RING", ringMode, 8) > 0
+      && ringMode[0] == L'1');
+   wchar_t producerMode[8]{};
+   if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
+      if (producerMode[0] == L'1') gBodyStage = 15;
+      if (producerMode[0] == L'2') gBodyStage = 16;
       if (producerMode[0] == L'3') gBodyStage = 17;
    }
    wchar_t swapMode[8]{};
@@ -4392,6 +4443,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gSwapchainObject),
          static_cast<void *>(gSwapchainObjectTable));
    }
+   shutdown_colour_ring();
    if (gShared != nullptr) {
       gShared->Release();
       gShared = nullptr;
