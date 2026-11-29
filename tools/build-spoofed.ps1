@@ -30,6 +30,12 @@ param(
     [string]$Kit = "out/launcher/target/release",
     [switch]$SkipWindows,
     [switch]$SkipLauncher,
+    # Optional packer/VM. Point these at VMProtect_Con.exe and a project authored
+    # in its GUI; both spoofed images are virtualised before they are staged. A
+    # packer and the .text guard cannot coexist (the guard hashes the file, the
+    # packer rewrites it), so the guard step is skipped when a protector is set.
+    [string]$Protector = "",
+    [string]$ProtectorProject = "",
     # Ship the kit unencrypted. The launcher works exactly the same; only the .pskit
     # section is a readable archive instead of a PSA1 container.
     [switch]$NoEncrypt,
@@ -126,7 +132,19 @@ foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
 
 # The guard trailer is computed over the linked .text, so it goes on right after the
 # link. The images refuse to start when the file and the trailer disagree.
-if (-not $NoGuard) {
+$protectApplied = $false
+if ($ProtectorProject) {
+    if (-not (Test-Path $Protector)) { throw "no protector at $Protector" }
+    Step "Virtualising the spoofed images"
+    foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
+        $image = Join-Path $spoofArtifacts $name
+        & $Protector $image -project $ProtectorProject
+        if ($LASTEXITCODE -ne 0) { throw "the protector failed for $name" }
+    }
+    $protectApplied = $true
+}
+
+if (-not $NoGuard -and -not $protectApplied) {
     Step "Sealing .text with a guard checksum"
     Push-Location $root
     try {
@@ -135,6 +153,8 @@ if (-not $NoGuard) {
     } finally {
         Pop-Location
     }
+} elseif ($protectApplied) {
+    Step "Guard checksum skipped: the protector owns image integrity"
 }
 
 # --- the launcher ---------------------------------------------------------------
