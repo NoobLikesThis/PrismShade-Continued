@@ -598,8 +598,32 @@ static int watch_command(int count, wchar_t **arguments)
    return 0;
 }
 
+namespace {
+
+// An elevated token does not carry SeDebugPrivilege enabled; a protected client
+// refuses PROCESS_VM_WRITE to a process that has not enabled it, even when the
+// caller is administrator.  STATUS_ACCESS_DENIED from NtOpenProcess on a tester's
+// machine was exactly that, with the launcher already elevated.
+void enable_debug_privilege()
+{
+   HANDLE token = nullptr;
+   if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) return;
+   LUID luid{};
+   if (LookupPrivilegeValueW(nullptr, SE_DEBUG_NAME, &luid)) {
+      TOKEN_PRIVILEGES privileges{};
+      privileges.PrivilegeCount = 1;
+      privileges.Privileges[0].Luid = luid;
+      privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+      AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr, nullptr);
+   }
+   CloseHandle(token);
+}
+
+} // namespace
+
 int wmain(int count, wchar_t **arguments)
 {
+   enable_debug_privilege();
    // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
    // is searched before System32 for a dependency.  Loading d3d11.dll then pulls
    // that proxy in, and the device context it hands back lives outside d3d11, so
