@@ -288,9 +288,13 @@ Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eur
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
 # The viewer carries this build's log key; it ships in the kit beside the
 # installer so a sealed log can still be read back.
+# It ships beside the installer, not only inside the kit: a sealed log has to be
+# readable after the kit is gone, and the friend receiving a log needs the viewer
+# for the build that wrote it.
 $logview = Join-Path $build "Release/PrismShade-LogView.exe"
 if (Test-Path $logview) {
     Copy-Item $logview (Join-Path $staging "PrismShade-LogView.exe") -Force
+    Copy-Item $logview (Join-Path $destination "PrismShade-LogView.exe") -Force
 } else {
     Write-Warning "missing: PrismShade-LogView.exe (sealed logs cannot be read back)"
 }
