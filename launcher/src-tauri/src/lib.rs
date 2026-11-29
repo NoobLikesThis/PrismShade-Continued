@@ -210,8 +210,14 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // overlay and the window capture work, and the depth host then fails with
    // STATUS_ACCESS_DENIED opening Roblox - a dead end that looked like a bug in
    // the kit. Say it here instead.
+   // Not fatal: a person whose Windows account is not an administrator answers
+   // the UAC prompt with another admin's credentials, and the launcher then runs
+   // as that account while Roblox runs as the signed-in one - every session was
+   // refused as an account mismatch. Running unelevated keeps the accounts
+   // matched, so window capture and effects work; depth reports its own refusal
+   // if the client will not give it a handle.
    if !elevation::is_elevated() {
-      return Err("PrismShade needs administrator: close it, reopen it and accept the UAC prompt. Depth cannot open Roblox without it.".to_string());
+      eprintln!("elevation: running without administrator; depth may be unavailable");
    }
    let dir = kit_dir(&app)?;
    let status = kit::inspect(Some(&dir));
