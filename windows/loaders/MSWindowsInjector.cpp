@@ -868,6 +868,47 @@ int wmain(int count, wchar_t **arguments)
    if (count >= 5 && wcscmp(arguments[1], L"mapdisguised") == 0) {
       const unsigned long parsed = wcstoul(arguments[2], nullptr, 10);
       if (parsed == 0 || parsed > MAXDWORD) return 2;
+      // Name what the handle was refused on: a Store build under WindowsApps, a
+      // client at a different integrity level, or the same one as us all look the
+      // same once NtOpenProcess returns ACCESS_DENIED.
+      {
+         const DWORD target = static_cast<DWORD>(parsed);
+         HANDLE query = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, target);
+         if (query != nullptr) {
+            wchar_t path[MAX_PATH]{};
+            DWORD size = MAX_PATH;
+            if (QueryFullProcessImageNameW(query, 0, path, &size))
+               std::printf("TARGET path=%ls\n", path);
+            auto integrity = [](HANDLE process) -> const char * {
+               HANDLE token = nullptr;
+               if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return "unknown";
+               TOKEN_MANDATORY_LABEL *label = nullptr;
+               DWORD bytes = 0;
+               if (!GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &bytes) && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+                  label = static_cast<TOKEN_MANDATORY_LABEL *>(malloc(bytes));
+                  if (label != nullptr && !GetTokenInformation(token, TokenIntegrityLevel, label, bytes, &bytes)) {
+                     free(label);
+                     label = nullptr;
+                  }
+               }
+               const char *name = "unknown";
+               if (label != nullptr) {
+                  const DWORD rid = *GetSidSubAuthority(label->Label.Sid,
+                     static_cast<DWORD>(*GetSidSubAuthorityCount(label->Label.Sid) - 1));
+                  name = rid >= SECURITY_MANDATORY_SYSTEM_RID ? "system"
+                     : rid >= SECURITY_MANDATORY_HIGH_RID ? "high"
+                     : rid >= SECURITY_MANDATORY_MEDIUM_RID ? "medium" : "low";
+                  free(label);
+               }
+               CloseHandle(token);
+               return name;
+            };
+            std::printf("TARGET integrity=%s self=%s\n", integrity(query), integrity(GetCurrentProcess()));
+            CloseHandle(query);
+         } else {
+            std::printf("TARGET query-denied error=%lu\n", GetLastError());
+         }
+      }
       std::uintptr_t base = 0;
       if (!prismshade::windows::manual_map_disguised(static_cast<DWORD>(parsed),
             std::filesystem::path(arguments[3]), std::filesystem::path(arguments[4]),
