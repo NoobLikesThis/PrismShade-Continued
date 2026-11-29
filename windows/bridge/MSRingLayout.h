@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cwchar>
+#include "../platform/MSProtect.h"
 
 namespace psring {
 
@@ -71,7 +72,10 @@ static_assert(sizeof(Record) <= kSectionBytes, "the record must fit its page");
 // it talks to carries no product word a scanner could match.
 inline void section_name(std::uint32_t process, wchar_t (&name)[64])
 {
-   std::swprintf(name, 64, L"Local\\GraphicsFrameCache-%u", static_cast<unsigned>(process));
+   // The page name is the one string that names the method on disk; protected
+   // when the build has the pass enabled, plain in a development tree.
+   const wchar_t *format = MS_WSTR(0x0401, L"Local\\GraphicsFrameCache-%u");
+   std::swprintf(name, 64, format, static_cast<unsigned>(process));
 }
 
 }
