@@ -12,8 +12,6 @@
 
 #include "../loaders/MSManualMap.h"
 #include "../bridge/MSBridgeLayout.h"
-#include "../bridge/MSColourRingProtocol.h"
-#include "../bridge/MSRingLayout.h"
 #include "../transport/MSBridgeRing.h"
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
@@ -137,7 +135,6 @@ static ID3D11Multithread *gMultithread = nullptr;
 // own so the client can release it whenever it likes.  Written on the render
 // thread, read on the render thread.
 ID3D11DepthStencilView *gCapturedView = nullptr;
-static std::atomic<bool> gColourRingEnabled{false};
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
@@ -588,8 +585,6 @@ bool is_readable(const void *address)
 }
 
 ID3D11DepthStencilView *captured_view();
-static void service_colour_entry(bool publish);
-static bool attach_colour_ring();
 static bool safe_sample();
 static void advance_relay();
 // Declared here because the capture request publishes this entry before the hook
@@ -803,16 +798,6 @@ static void STDMETHODCALLTYPE hook_om_set_targets_body(ID3D11DeviceContext *cont
    if (gBridge.usable() && gBridge.size > 0x3D0) {
       sampleOff = *reinterpret_cast<volatile std::uint64_t *>(
          static_cast<std::uintptr_t>(gBridge.base) + 0x3D0) != 0;
-   }
-   // The client's current target is about to be drawn, so it is not a completed
-   // frame.  The existing Present hook latches the edge; this entry consumes it
-   // and publishes only the backbuffer presented before this frame.
-   if (gColourRingEnabled) {
-      __try {
-         service_colour_entry(replayed);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         if (gStage != nullptr) *gStage = 150;   // 150: the colour copy faulted
-      }
    }
    if (!sampleOff && (!nullDepth || gCapturedView != nullptr)
        && gBodyStage >= 23 && gBodyStage <= 24 && !gInlineSampling) {
@@ -1106,6 +1091,7 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    return true;
 }
 
+#if 0
 // ---- frame ring, client side ------------------------------------------------
 // MV's direction: the overlay creates the named page and the colour surfaces,
 // this side opens them and copies its presented frame into the next slot.  No
@@ -1441,6 +1427,8 @@ static bool publish_present_colour_locked()
    backbuffer->Release();
    return published;
 }
+
+#endif
 
 ID3D11DepthStencilView *captured_view()
 {
@@ -2085,7 +2073,6 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    // Present is the frame boundary, so the published frame number always lands
    // on a frame the overlay can order against its own.
    gFrame.fetch_add(1, std::memory_order_relaxed);
-   gRingPresentHookSeen.store(true, std::memory_order_release);
    const bool heartbeatOnly = gBodyStage == 1;
    if (heartbeatOnly)
       publish_record(gHandle, 0, 0, 0, gFrame.load(std::memory_order_relaxed));
@@ -2156,10 +2143,6 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
    const HRESULT presented = original != nullptr ? original(swap, interval, flags)
       : DXGI_ERROR_INVALID_CALL;
-   // DXGI_PRESENT_TEST validates the call without queueing a frame.  It may
-   // return S_OK, so only a real successful Present creates a colour edge.
-   if (psring::completed_present(presented, flags) && gColourRingEnabled)
-      gRingPresentReady.store(true, std::memory_order_release);
    follow_chain_entry(swap);
    return presented;
 }
@@ -3644,15 +3627,6 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    }
    if (original != nullptr)
       original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
-   // The bind has returned, but its draw commands have not run.  Only the last
-   // presented swapchain buffer is complete enough to publish at this frame edge.
-   if (gColourRingEnabled) {
-      __try {
-         service_colour_entry(true);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         if (gStage != nullptr) *gStage = 150;
-      }
-   }
 }
 
 // One slot, nothing else: the immediate context's live table, slot 33.
@@ -3956,12 +3930,6 @@ static DWORD run_init(pw::ManualMapArg *a)
       a->stage = 145;   // 145: header page blanked by the host, image resident
    }
 
-   // Opt-in only.  The ring copy runs on the client's render thread, and the
-   // first launch with it always-on died two seconds in, before the menu - so it
-   // stays an experiment until a session proves it harmless.
-   wchar_t ringMode[8]{};
-   gColourRingEnabled.store(GetEnvironmentVariableW(L"PRISMSHADE_COLOUR_RING", ringMode, 8) > 0
-      && ringMode[0] == L'1');
    wchar_t producerMode[8]{};
    if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
       if (producerMode[0] == L'1') gBodyStage = 15;
@@ -4443,7 +4411,6 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gSwapchainObject),
          static_cast<void *>(gSwapchainObjectTable));
    }
-   shutdown_colour_ring();
    if (gShared != nullptr) {
       gShared->Release();
       gShared = nullptr;

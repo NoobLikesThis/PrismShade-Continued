@@ -870,11 +870,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             break;
          }
          renderingAdapter = adapter;
-         if (!preview && !renderer->start_color_ring(targetPid)) {
-            std::fprintf(log, "RING host unavailable error=0x%08lx\n",
-               static_cast<unsigned long>(renderer->ring_error()));
-            std::fflush(log);
-         }
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "1" : "default");
