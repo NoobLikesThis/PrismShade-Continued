@@ -37,6 +37,7 @@
 #include <fstream>
 #include <iterator>
 #include <vector>
+#include "MSApiResolve.h"
 
 namespace prismshade::windows {
 namespace {

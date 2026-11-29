@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include "MSApiResolve.h"
 
 namespace prismshade::windows {
 

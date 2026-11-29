@@ -26,6 +26,7 @@
 #include <cwchar>
 #include <fstream>
 #include <string>
+#include "MSApiResolve.h"
 
 // Manual-map PE loader: maps PrismShadeRuntime.dll into the target process
 // without calling LoadLibrary.  No new thread is created — an existing target

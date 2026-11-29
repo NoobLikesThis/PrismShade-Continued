@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <limits>
+#include "MSApiResolve.h"
 
 using namespace prismshade::windows;
 

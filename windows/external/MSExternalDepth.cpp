@@ -23,6 +23,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "../loaders/MSApiResolve.h"
 
 // The producer is mapped, and it is told which swapchain the client already has
 // through a file in %TEMP%: a remote LoadLibraryW came back with the same
