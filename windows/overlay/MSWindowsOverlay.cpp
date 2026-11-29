@@ -1161,9 +1161,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // a browser. Before this, opening anything to capture or report the menu
          // made the menu disappear, which is why it could never be photographed.
          const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1500;
-         const bool active = focused || menuOpen || now - inactiveSince < inactiveGraceMilliseconds;
          const bool frameReady = currentColor && (windowCapture || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
+         // A screenshot tool, the Game Bar or OBS takes the foreground; hiding on
+         // that made the overlay impossible to photograph.  The overlay is owned
+         // by the game window, so while the game is still shown it stays above
+         // the game and below whatever took focus - nothing to hide from.
+         const bool gameShown = targetReady && !IsIconic(targetWindow) && window_shown_to_user(targetWindow);
+         const bool active = focused || menuOpen || gameShown
+            || now - inactiveSince < inactiveGraceMilliseconds;
          // Own the overlay to the game window: the window manager keeps an owned
          // window directly above its owner without the topmost band the NVIDIA
          // overlay lives in. Re-owns only when the target changes.
