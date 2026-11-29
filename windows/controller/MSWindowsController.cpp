@@ -8,6 +8,7 @@
 #include "MSWindowsHost.h"
 #include "MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
+#include "../platform/MSLogCrypto.h"
 #include "../platform/MSConsoleMirror.h"
 #include "../platform/MSProtect.h"
 
@@ -930,12 +931,53 @@ static bool redirect_output(const std::filesystem::path &file)
    return true;
 }
 
+namespace {
+
+std::filesystem::path g_log_folder;
+
+// Runs after the controller's own log object has closed, because locals in
+// wWinMain are destroyed before atexit handlers. stdout moves to NUL first so no
+// handle keeps the plain log open, then every remaining .log is sealed.
+void seal_logs_at_exit()
+{
+   if (!prismshade::logging::available() || g_log_folder.empty()) return;
+   std::fflush(stdout);
+   std::fflush(stderr);
+   FILE *sink = nullptr;
+   _wfreopen_s(&sink, L"NUL", L"w", stdout);
+   _wfreopen_s(&sink, L"NUL", L"w", stderr);
+   prismshade::logging::encrypt_previous(g_log_folder);
+   prismshade::logging::encrypt_previous(g_log_folder / L"logs");
+}
+
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
+   // Nothing readable survives a session in a distribution: the previous logs are
+   // sealed with this build's key at start-up, and the pass repeats every half
+   // second so a kill costs at most half a second of text.
+   g_log_folder = directory;
+   if (prismshade::logging::available()) {
+      prismshade::logging::encrypt_previous(directory);
+      prismshade::logging::encrypt_previous(directory / L"logs");
+      prismshade::logging::encrypt_previous(prismshade::windows::fallback_logs());
+      std::atexit(seal_logs_at_exit);
+      static const std::filesystem::path kit = directory;
+      static const std::filesystem::path fallback = prismshade::windows::fallback_logs();
+      std::thread([] {
+         for (;;) {
+            Sleep(500);
+            prismshade::logging::encrypt_previous(kit);
+            prismshade::logging::encrypt_previous(kit / L"logs");
+            prismshade::logging::encrypt_previous(fallback);
+         }
+      }).detach();
+   }
    ProcessLog processLog(directory, L"injector");
    prismshade::windows::spoof::attach_log(processLog.file());
    prismshade::windows::spoof::apply("injector", true);

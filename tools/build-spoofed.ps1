@@ -95,11 +95,19 @@ if ($NoGuard) {
     Step "Configuring the spoofed build tree"
     # PRISMSHADE_PROTECT encrypts marked literals at configure time; the spoofed
     # distribution is the only place it is on, so a development tree stays readable.
-    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release | Out-Null
+    # One log key per build. The controller seals the previous session's logs with
+    # it and PrismShade-LogView.exe is compiled with the same key, so a viewer
+    # reads only its own build's logs.
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    $keyBytes = New-Object byte[] 32
+    $rng.GetBytes($keyBytes)
+    $logKey = ($keyBytes | ForEach-Object { $_.ToString("x2") }) -join ""
+    $rng.Dispose()
+    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release -DPRISMSHADE_LOG_KEY_HEX:STRING=$logKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
-    & cmake --build $build --config Release --target overlay injector --parallel
+    & cmake --build $build --config Release --target overlay injector prismshade-logview --parallel
     if ($LASTEXITCODE -ne 0) { throw "the spoofed windows build failed" }
 
     Step "Checking the protected data matches the sources"
@@ -278,6 +286,14 @@ foreach ($name in $wanted) {
 # The spoofed pair replaces the plain ones in the kit.
 Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
+# The viewer carries this build's log key; it ships in the kit beside the
+# installer so a sealed log can still be read back.
+$logview = Join-Path $build "Release/PrismShade-LogView.exe"
+if (Test-Path $logview) {
+    Copy-Item $logview (Join-Path $staging "PrismShade-LogView.exe") -Force
+} else {
+    Write-Warning "missing: PrismShade-LogView.exe (sealed logs cannot be read back)"
+}
 
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
