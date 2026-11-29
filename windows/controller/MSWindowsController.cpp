@@ -346,7 +346,42 @@ static bool identify(Session &session, DWORD pid)
    session.target.reset(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
       | PROCESS_SET_QUOTA | PROCESS_TERMINATE, FALSE, pid));
    if (!session.target) { session.failure = GetLastError(); return false; }
-   if (!same_account(session.target.get())) { session.failure = ERROR_ACCESS_DENIED; return false; }
+   if (!same_account(session.target.get())) {
+      // The usual reason is elevation with another administrator's credentials:
+      // the token then belongs to that account while the game belongs to the
+      // signed-in one, and every injected surface would cross accounts. Name both
+      // instead of leaving code=5 to be guessed at.
+      auto name_of = [](HANDLE process) -> std::string {
+         HANDLE token = nullptr;
+         if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return "?";
+         DWORD bytes = 0;
+         GetTokenInformation(token, TokenUser, nullptr, 0, &bytes);
+         std::vector<unsigned char> data(bytes);
+         std::string name = "?";
+         if (bytes != 0 && GetTokenInformation(token, TokenUser, data.data(), bytes, &bytes)) {
+            const auto *user = reinterpret_cast<const TOKEN_USER *>(data.data());
+            wchar_t account[256]{};
+            wchar_t domain[256]{};
+            DWORD accountLength = 256, domainLength = 256;
+            SID_NAME_USE use{};
+            if (LookupAccountSidW(nullptr, user->User.Sid, account, &accountLength,
+                  domain, &domainLength, &use)) {
+               char narrow[512]{};
+               WideCharToMultiByte(CP_UTF8, 0, domain, -1, narrow, sizeof(narrow), nullptr, nullptr);
+               name.assign(narrow);
+               WideCharToMultiByte(CP_UTF8, 0, account, -1, narrow, sizeof(narrow), nullptr, nullptr);
+               name += "\\";
+               name += narrow;
+            }
+         }
+         CloseHandle(token);
+         return name;
+      };
+      std::fprintf(stderr, "STATUS account mismatch target=%lu ours=%s theirs=%s\n",
+         session.pid, name_of(GetCurrentProcess()).c_str(), name_of(session.target.get()).c_str());
+      session.failure = ERROR_ACCESS_DENIED;
+      return false;
+   }
    FILETIME created{}, exited{}, kernel{}, user{};
    if (!GetProcessTimes(session.target.get(), &created, &exited, &kernel, &user)) { session.failure = GetLastError(); return false; }
    std::memcpy(&session.creation, &created, sizeof(session.creation));
