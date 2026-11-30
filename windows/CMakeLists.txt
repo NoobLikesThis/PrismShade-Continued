@@ -205,7 +205,7 @@ if(WIN32)
    target_link_libraries(prismshade-render PRIVATE prismshade_windows_transport
       mfplat mfreadwrite mfuuid ole32)
    prismshade_windows_warnings(prismshade-render)
-   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSAnselPace.cpp overlay/MSWindowCapture.cpp
+   add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSWindowCapture.cpp
       overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc overlay/MSRecorder.cpp)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
