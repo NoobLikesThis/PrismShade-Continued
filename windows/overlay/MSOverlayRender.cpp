@@ -79,6 +79,27 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
             || !succeeded(factory4->EnumAdapterByLuid(luid, IID_PPV_ARGS(selected.GetAddressOf())))) return false;
       }
    }
+   // Window capture passes no adapter, and D3D11CreateDevice(nullptr) takes the
+   // first one - on a hybrid laptop that is the integrated GPU, so the whole
+   // overlay and every ReShade effect ran on the iGPU while the game rendered on
+   // the discrete card.  A 4060 machine reported 2 FPS for exactly that.  The
+   // adapter with the most dedicated memory is the discrete one on every laptop
+   // this ships to.
+   if (!selected) {
+      SIZE_T bestMemory = 0;
+      for (UINT index = 0; ; ++index) {
+         Pointer<IDXGIAdapter1> candidate;
+         if (factory->EnumAdapters1(index, candidate.GetAddressOf()) == DXGI_ERROR_NOT_FOUND) break;
+         if (!candidate) break;
+         DXGI_ADAPTER_DESC1 description{};
+         if (!succeeded(candidate->GetDesc1(&description))) continue;
+         if ((description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+         if (description.DedicatedVideoMemory > bestMemory) {
+            bestMemory = description.DedicatedVideoMemory;
+            selected = candidate;
+         }
+      }
+   }
    const auto driver = selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
    if (!succeeded(D3D11CreateDevice(selected.Get(), driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
       nullptr, 0, D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf()))) return false;
