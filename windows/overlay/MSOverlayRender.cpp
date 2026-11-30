@@ -482,6 +482,39 @@ bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<floa
    return true;
 }
 
+bool OverlayRender::read_texture(ID3D11Texture2D *texture, std::vector<std::uint8_t> &bgra,
+   UINT &width, UINT &height)
+{
+   if (texture == nullptr) return false;
+   D3D11_TEXTURE2D_DESC colour{};
+   texture->GetDesc(&colour);
+   if (colour.Width == 0 || colour.Height == 0) return false;
+   D3D11_TEXTURE2D_DESC staging = colour;
+   staging.BindFlags = 0;
+   staging.MiscFlags = 0;
+   staging.Usage = D3D11_USAGE_STAGING;
+   staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   staging.MipLevels = 1;
+   staging.ArraySize = 1;
+   staging.SampleDesc.Count = 1;
+   staging.SampleDesc.Quality = 0;
+   Pointer<ID3D11Texture2D> readback;
+   if (!succeeded(device_->CreateTexture2D(&staging, nullptr, readback.GetAddressOf()))) return false;
+   context_->CopyResource(readback.Get(), texture);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (!succeeded(context_->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+   width = colour.Width;
+   height = colour.Height;
+   bgra.resize(static_cast<std::size_t>(width) * height * 4);
+   for (UINT y = 0; y < height; ++y) {
+      std::memcpy(bgra.data() + static_cast<std::size_t>(y) * width * 4,
+         static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
+         static_cast<std::size_t>(width) * 4);
+   }
+   context_->Unmap(readback.Get(), 0);
+   return true;
+}
+
 bool OverlayRender::read_color(UINT x, UINT y, unsigned char *bgra)
 {
    if (!color_ || !bgra) return false;

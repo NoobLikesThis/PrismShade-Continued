@@ -783,6 +783,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    bool reanchored = false;
    std::unique_ptr<OverlayRender> renderer;
    ColorFrame color{};
+   // The recorder reads the overlay's own window while a take runs: it is the
+   // only surface ReShade's effects are already on. Falls back to the captured
+   // game frame when the capture cannot start.
+   std::unique_ptr<WindowCapture> recordWindow;
+   bool recordSelfTried = false;
    DepthHeader depth{};
    std::vector<float> pixels;
    bool depthReady = false;
@@ -1362,15 +1367,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // the video is 30 fps and the sidecar carries the same frames, which keeps
          // the pairing exact and the cost predictable.
          if (recorder.active() && GetTickCount64() - lastRecordedAt >= 33) {
+            if (!recordSelfTried) {
+               recordSelfTried = true;
+               recordWindow = std::make_unique<WindowCapture>();
+               recordWindow->set_borderless_required(false);
+               if (!recordWindow->start(window, renderer->device())) {
+                  std::fprintf(log, "RECORD self-capture unavailable, using the captured game frame\n");
+                  recordWindow.reset();
+               }
+            }
             std::vector<std::uint8_t> colourBytes;
             std::vector<float> depthPixels;
             UINT frameWidthOut = 0;
             UINT frameHeightOut = 0;
             if (renderer->read_frame(colourBytes, depthPixels, frameWidthOut, frameHeightOut)) {
+               const UINT depthWidth = frameWidthOut;
+               const UINT depthHeight = frameHeightOut;
+               // Prefer the presented window: game, upscale and effects.
+               Microsoft::WRL::ComPtr<ID3D11Texture2D> presented;
+               UINT shotWidth = 0;
+               UINT shotHeight = 0;
+               if (recordWindow && recordWindow->next_frame(presented, shotWidth, shotHeight) && presented) {
+                  std::vector<std::uint8_t> shot;
+                  if (renderer->read_texture(presented.Get(), shot, shotWidth, shotHeight)) {
+                     colourBytes.swap(shot);
+                     frameWidthOut = shotWidth;
+                     frameHeightOut = shotHeight;
+                  }
+               }
                lastRecordedAt = GetTickCount64();
-               recorder.submit(colourBytes.data(), frameWidthOut, frameHeightOut, depthPixels.data(), frameWidthOut,
-                  frameHeightOut);
+               recorder.submit(colourBytes.data(), frameWidthOut, frameHeightOut, depthPixels.data(),
+                  depthWidth, depthHeight);
             }
+         } else if (!recorder.active() && (recordWindow || recordSelfTried)) {
+            if (recordWindow) {
+               recordWindow->stop();
+               recordWindow.reset();
+            }
+            recordSelfTried = false;
          }
       } else if (currentColor && !windowCapture) {
          // A pass that does not draw still waits for the next composition,

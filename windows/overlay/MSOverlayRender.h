@@ -89,6 +89,10 @@ public:
    // The frame as the recorder needs it: colour rows top down and the depth the
    // frame was drawn with, both on the CPU. Only called while a recording runs.
    bool read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
+   // BGRA rows, top down, from any texture on this device - the recorder uses it
+   // to read the overlay's own presented window, which is the only surface that
+   // carries ReShade's effects.
+   bool read_texture(ID3D11Texture2D *texture, std::vector<std::uint8_t> &bgra, UINT &width, UINT &height);
    ID3D11Device *device() const { return device_.Get(); }
    // The depth-stencil the overlay writes this frame, as a shader resource so
    // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
