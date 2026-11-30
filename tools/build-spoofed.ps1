@@ -316,7 +316,8 @@ Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "inject
 # for the build that wrote it.
 $logview = Join-Path $build "Release/PrismShade-LogView.exe"
 if (Test-Path $logview) {
-    Copy-Item $logview (Join-Path $staging "PrismShade-LogView.exe") -Force
+    # Beside the setup only. The kit is what runs; the viewer is a support tool
+    # and has no business being unpacked into the client's folder.
     Copy-Item $logview (Join-Path $destination "PrismShade-LogView.exe") -Force
 } else {
     Write-Warning "missing: PrismShade-LogView.exe (sealed logs cannot be read back)"
