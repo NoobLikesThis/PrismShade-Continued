@@ -842,8 +842,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
                hz = mode.dmDisplayFrequency;
             }
-            if (pace_ansel(hz) && log != nullptr) {
-               std::fprintf(log, "ANSEL pace=patched hz=%u\n", hz);
+            if (pace_ansel(hz, window) && log != nullptr) {
+               std::fprintf(log, "ANSEL pace=changed hz=%u\n", hz);
                std::fflush(log);
             }
          }

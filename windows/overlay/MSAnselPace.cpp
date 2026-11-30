@@ -3,18 +3,19 @@
 #include <windows.h>
 
 #include <cstring>
+#include <vector>
 
 namespace prismshade::windows {
 namespace {
 
 using SleepFn = void(WINAPI *)(DWORD);
-using WaitFn = DWORD(WINAPI *)(HANDLE, DWORD);
-using WaitExFn = DWORD(WINAPI *)(HANDLE, DWORD, BOOL);
 
 SleepFn g_sleep = nullptr;
-WaitFn g_wait = nullptr;
-WaitExFn g_waitEx = nullptr;
 DWORD g_period = 6;
+HMODULE g_module = nullptr;
+bool g_patched = false;
+std::vector<ULONG_PTR *> g_slots;
+std::vector<ULONG_PTR> g_originals;
 
 // Only waits in the 60 Hz band are clamped. A longer wait is the module idling,
 // and pulling it down to the refresh period would spin a thread for nothing.
@@ -29,23 +30,36 @@ void WINAPI paced_sleep(DWORD milliseconds)
    if (g_sleep != nullptr) g_sleep(milliseconds);
 }
 
-DWORD WINAPI paced_wait(HANDLE handle, DWORD milliseconds)
+struct PageSearch {
+   HWND self;
+   bool found;
+};
+
+BOOL CALLBACK page_window(HWND candidate, LPARAM data)
 {
-   if (milliseconds != INFINITE && in_loop_band(milliseconds) && milliseconds > g_period) {
-      milliseconds = g_period;
-   }
-   return g_wait != nullptr ? g_wait(handle, milliseconds) : WAIT_FAILED;
+   auto *search = reinterpret_cast<PageSearch *>(data);
+   if (candidate == search->self) return TRUE;
+   DWORD owner = 0;
+   GetWindowThreadProcessId(candidate, &owner);
+   if (owner != GetCurrentProcessId()) return TRUE;
+   if (!IsWindowVisible(candidate)) return TRUE;
+   wchar_t className[64]{};
+   if (GetClassNameW(candidate, className, 64) != 0 && wcscmp(className, L"IME") == 0) return TRUE;
+   RECT bounds{};
+   if (!GetWindowRect(candidate, &bounds)) return TRUE;
+   if (bounds.right - bounds.left < 64 || bounds.bottom - bounds.top < 64) return TRUE;
+   search->found = true;
+   return FALSE;
 }
 
-DWORD WINAPI paced_wait_ex(HANDLE handle, DWORD milliseconds, BOOL alertable)
+bool ansel_page_open(HWND self)
 {
-   if (milliseconds != INFINITE && in_loop_band(milliseconds) && milliseconds > g_period) {
-      milliseconds = g_period;
-   }
-   return g_waitEx != nullptr ? g_waitEx(handle, milliseconds, alertable) : WAIT_FAILED;
+   PageSearch search{self, false};
+   EnumWindows(page_window, reinterpret_cast<LPARAM>(&search));
+   return search.found;
 }
 
-bool patch_imports(HMODULE module)
+bool collect_sleep_slots(HMODULE module)
 {
    auto *base = reinterpret_cast<unsigned char *>(module);
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
@@ -55,7 +69,6 @@ bool patch_imports(HMODULE module)
    const auto &directory = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
    if (directory.VirtualAddress == 0 || directory.Size == 0) return false;
    auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(base + directory.VirtualAddress);
-   bool patched = false;
    for (; descriptor->Name != 0; ++descriptor) {
       auto *thunk = reinterpret_cast<IMAGE_THUNK_DATA *>(
          base + (descriptor->OriginalFirstThunk != 0 ? descriptor->OriginalFirstThunk : descriptor->FirstThunk));
@@ -63,40 +76,63 @@ bool patch_imports(HMODULE module)
       for (; thunk->u1.AddressOfData != 0; ++thunk, ++slot) {
          if ((thunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) != 0) continue;
          const auto *import = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(base + thunk->u1.AddressOfData);
-         const char *text = reinterpret_cast<const char *>(import->Name);
-         void *replacement = nullptr;
-         if (std::strcmp(text, "Sleep") == 0) replacement = reinterpret_cast<void *>(&paced_sleep);
-         else if (std::strcmp(text, "WaitForSingleObject") == 0) replacement = reinterpret_cast<void *>(&paced_wait);
-         else if (std::strcmp(text, "WaitForSingleObjectEx") == 0) replacement = reinterpret_cast<void *>(&paced_wait_ex);
-         if (replacement == nullptr) continue;
-         DWORD previous = 0;
-         if (!VirtualProtect(&slot->u1.Function, sizeof(void *), PAGE_READWRITE, &previous)) continue;
-         slot->u1.Function = reinterpret_cast<ULONG_PTR>(replacement);
-         VirtualProtect(&slot->u1.Function, sizeof(void *), previous, &previous);
-         patched = true;
+         if (std::strcmp(reinterpret_cast<const char *>(import->Name), "Sleep") != 0) continue;
+         g_slots.push_back(&slot->u1.Function);
+         g_originals.push_back(slot->u1.Function);
       }
    }
-   return patched;
+   return !g_slots.empty();
+}
+
+void write_slot(ULONG_PTR *slot, ULONG_PTR value)
+{
+   DWORD previous = 0;
+   if (!VirtualProtect(slot, sizeof(ULONG_PTR), PAGE_READWRITE, &previous)) return;
+   *slot = value;
+   VirtualProtect(slot, sizeof(ULONG_PTR), previous, &previous);
 }
 
 } // namespace
 
-bool pace_ansel(unsigned int refreshHz)
+bool pace_ansel(unsigned int refreshHz, void *selfWindow)
 {
-   static HMODULE patched = nullptr;
    HMODULE module = GetModuleHandleW(L"NvCamera64.dll");
-   if (module == nullptr || module == patched) return false;
+   if (module == nullptr) {
+      if (g_patched) {
+         for (std::size_t i = 0; i < g_slots.size(); ++i) write_slot(g_slots[i], g_originals[i]);
+         g_patched = false;
+      }
+      g_module = nullptr;
+      g_slots.clear();
+      g_originals.clear();
+      return false;
+   }
+   if (module != g_module) {
+      g_module = module;
+      g_patched = false;
+      g_slots.clear();
+      g_originals.clear();
+   }
    HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
    if (kernel == nullptr) return false;
-   g_sleep = reinterpret_cast<SleepFn>(GetProcAddress(kernel, "Sleep"));
-   g_wait = reinterpret_cast<WaitFn>(GetProcAddress(kernel, "WaitForSingleObject"));
-   g_waitEx = reinterpret_cast<WaitExFn>(GetProcAddress(kernel, "WaitForSingleObjectEx"));
-   if (g_sleep == nullptr || g_wait == nullptr || g_waitEx == nullptr) return false;
-   g_period = refreshHz != 0 ? (1000u + refreshHz - 1) / refreshHz : 6u;
-   if (g_period == 0) g_period = 1;
-   if (!patch_imports(module)) return false;
-   patched = module;
-   return true;
+   if (g_sleep == nullptr) g_sleep = reinterpret_cast<SleepFn>(GetProcAddress(kernel, "Sleep"));
+   if (g_sleep == nullptr) return false;
+
+   const bool open = ansel_page_open(static_cast<HWND>(selfWindow));
+   if (open && !g_patched) {
+      if (!collect_sleep_slots(module)) return false;
+      g_period = refreshHz != 0 ? (1000u + refreshHz - 1) / refreshHz : 6u;
+      if (g_period == 0) g_period = 1;
+      for (ULONG_PTR *slot : g_slots) write_slot(slot, reinterpret_cast<ULONG_PTR>(&paced_sleep));
+      g_patched = true;
+      return true;
+   }
+   if (!open && g_patched) {
+      for (std::size_t i = 0; i < g_slots.size(); ++i) write_slot(g_slots[i], g_originals[i]);
+      g_patched = false;
+      return true;
+   }
+   return false;
 }
 
 } // namespace prismshade::windows
