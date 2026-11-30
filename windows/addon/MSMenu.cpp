@@ -2512,15 +2512,6 @@ void run_shortcut(effect_runtime *runtime, KeyAction action)
       case KeyAction::screenshot:
          runtime->save_screenshot(nullptr);
          break;
-      case KeyAction::record: {
-         MenuState &menu = state();
-         menu.recording = !menu.recording;
-         if (keys.input_message != 0 && keys.game_window != nullptr) {
-            PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord,
-               menu.recording ? 1 : 0);
-         }
-         break;
-      }
    }
 }
 
