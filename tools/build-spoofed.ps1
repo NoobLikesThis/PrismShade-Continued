@@ -311,33 +311,9 @@ Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eur
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
 # The viewer carries this build's log key; it ships in the kit beside the
 # installer so a sealed log can still be read back.
-# It ships beside the installer, not only inside the kit: a sealed log has to be
-# readable after the kit is gone, and the friend receiving a log needs the viewer
-# for the build that wrote it.
-$logview = Join-Path $build "Release/PrismShade-LogView.exe"
-if (Test-Path $logview) {
-    # Beside the setup only. The kit is what runs; the viewer is a support tool
-    # and has no business being unpacked into the client's folder.
-    Copy-Item $logview (Join-Path $destination "PrismShade-LogView.exe") -Force
-} else {
-    Write-Warning "missing: PrismShade-LogView.exe (sealed logs cannot be read back)"
-}
-
-# ReShade saves a screenshot beside the game executable by default, which is the
-# kit - and the kit is deleted when the launcher exits, so the key appeared to do
-# nothing. Point it at the user's Pictures folder instead.
-$reshadeIni = Join-Path $staging "ReShade.ini"
-if (Test-Path $reshadeIni) {
-    $ini = Get-Content $reshadeIni -Raw
-    $ini = [regex]::Replace($ini, '(?m)^\s*ScreenshotPath\s*=.*\r?\n', '')
-    if ($ini -match '(?m)^\[SCREENSHOT\]') {
-        $ini = [regex]::Replace($ini, '(?m)^\[SCREENSHOT\]', "[SCREENSHOT]`r`nScreenshotPath=%USERPROFILE%\Pictures\PrismShade")
-    } else {
-        $ini = $ini.TrimEnd() + "`r`n[SCREENSHOT]`r`nScreenshotPath=%USERPROFILE%\Pictures\PrismShade`r`n"
-    }
-    Set-Content $reshadeIni $ini -NoNewline -Encoding ASCII
-}
-
+# The viewer is a private support tool, not part of a distribution: it is built
+# (prismshade-logview) so the team has it, and deliberately not copied into the
+# kit or beside the setup. Logs travel sealed; only the team can read them back.
 # Effects and textures. The staging kit is also the development kit, and installing
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the

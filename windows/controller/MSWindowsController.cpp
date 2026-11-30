@@ -999,6 +999,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
+   // The kit is the running image set, not something to browse: it lives inside
+   // the launcher as encrypted bytes, is written only for the session, and is
+   // removed with the launcher. Hidden and system here keeps it out of an
+   // ordinary folder view while it exists.
+   SetFileAttributesW(directory.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
    // Nothing readable survives a session in a distribution: the previous logs are
    // sealed with this build's key at start-up, and the pass repeats every half
    // second so a kill costs at most half a second of text.
