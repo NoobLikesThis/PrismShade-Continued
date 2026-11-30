@@ -706,6 +706,7 @@ namespace {
 
 constexpr unsigned kHomeKey = 36;
 constexpr unsigned kPrintScreenKey = 44;
+constexpr unsigned kF9Key = 120;
 
 constexpr KeyActionInfo kKeyActions[kKeyActionCount] = {
    {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {kHomeKey, false, false, false}, true},
@@ -714,6 +715,7 @@ constexpr KeyActionInfo kKeyActions[kKeyActionCount] = {
    {KeyAction::previous_preset, "KeyPreviousPreset", "Previous preset", {}, false},
    {KeyAction::next_preset, "KeyNextPreset", "Next preset", {}, false},
    {KeyAction::screenshot, "KeyScreenshot", "Screenshot", {kPrintScreenKey, false, false, false}, false},
+   {KeyAction::record, "KeyRecord", "Start or stop a recording", {kF9Key, false, false, false}, false},
 };
 
 // RegisterHotKey's modifier flags.

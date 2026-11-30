@@ -292,9 +292,10 @@ enum class KeyAction {
    previous_preset,
    next_preset,
    screenshot,
+   record,
 };
 
-constexpr std::size_t kKeyActionCount = 6;
+constexpr std::size_t kKeyActionCount = 7;
 
 struct KeyActionInfo {
    KeyAction action;
