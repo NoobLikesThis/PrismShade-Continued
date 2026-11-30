@@ -138,7 +138,7 @@ if ($ProtectorProject) {
     Step "Virtualising the spoofed images"
     foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
         $image = Join-Path $spoofArtifacts $name
-        & $Protector $image -project $ProtectorProject
+        & $Protector $image -pf $ProtectorProject
         if ($LASTEXITCODE -ne 0) { throw "the protector failed for $name" }
     }
     $protectApplied = $true
