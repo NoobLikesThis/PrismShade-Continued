@@ -8,6 +8,7 @@
 #include "MSOverlayLaunch.h"
 #include "MSOverlayWindow.h"
 #include "MSOverlayCapture.h"
+#include "MSAnselPace.h"
 #include "MSWindowCapture.h"
 #include "../controller/MSControlPipe.h"
 #include "../platform/MSProcessLog.h"
@@ -828,6 +829,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // idle interval from its first pass, until the display's own is read.
    if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
    while (!done) {
+      // Ansel's page sets its own pace; re-point its waits at the display period
+      // once a second, so it is patched as soon as the module appears.
+      {
+         static ULONGLONG anselPaceAt = 0;
+         const ULONGLONG anselNow = GetTickCount64();
+         if (anselNow - anselPaceAt >= 1000) {
+            anselPaceAt = anselNow;
+            DEVMODEW mode{};
+            mode.dmSize = sizeof(mode);
+            UINT hz = 0;
+            if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1) {
+               hz = mode.dmDisplayFrequency;
+            }
+            if (pace_ansel(hz) && log != nullptr) {
+               std::fprintf(log, "ANSEL pace=patched hz=%u\n", hz);
+               std::fflush(log);
+            }
+         }
+      }
       MSG message{};
       while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
          if (message.message == WM_QUIT) done = true;
