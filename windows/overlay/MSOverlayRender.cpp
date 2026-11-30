@@ -1015,7 +1015,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             depthInput = previousDepthSrv_.Get();
          }
       }
-      if (same) {
+      if (same && exposeDriverDepth) {
+         // A full-frame copy only when the driver attachment is actually bound.
+         // With effects on it is withheld and the add-on samples the private
+         // held copy, so this was a second full depth copy per frame for nothing.
          context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
          depthCopied = true;
       }
@@ -1025,7 +1028,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       sharedHeld = false;
    }
    if (haveShared || depthReady) {
-      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
+      // Validation is diagnostic: a per-frame draw, copy and flush bought nothing
+      // the effects could see. Twice a second is enough to catch a surface that
+      // starts working later.
+      static ULONGLONG lastProbeTick = 0;
+      const ULONGLONG probeNow = GetTickCount64();
+      if (probeNow - lastProbeTick >= 2000) {
+         lastProbeTick = probeNow;
+         probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
+      }
    }
    ID3D11RenderTargetView *output = output_.Get();
    // The depth attachment stays bound even when no take has arrived: the driver's
