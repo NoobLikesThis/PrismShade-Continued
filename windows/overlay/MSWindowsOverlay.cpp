@@ -829,11 +829,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // idle interval from its first pass, until the display's own is read.
    if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
    while (!done) {
-      // The menu is drawn at the top of every iteration, before any capture check,
-      // so a session with no game frames still keeps the UI alive and counting.
-      if (renderer) {
-         renderer->draw_menu();
-      }
       // Ansel's page sets its own pace; re-point its waits at the display period
       // once a second, so it is patched as soon as the module appears.
       {
@@ -952,9 +947,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fflush(log);
          }
          renderingAdapter = adapter;
-         // One menu draw right here: it proves the export, the device and the
-         // addon are wired before any capture frame exists.
-         renderer->draw_menu();
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "1" : "default");
