@@ -42,39 +42,16 @@ pub fn is_elevated() -> bool {
 /// account while the game runs as this one - the account mismatch that refused
 /// every session. For those users there is no prompt to show: run as they are.
 /// Declared here rather than through windows-sys so no crate feature changes.
-#[link(name = "advapi32")]
-extern "system" {
-   fn AllocateAndInitializeSid(
-      authority: *const u8, count: u8,
-      a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32, h: u32,
-      sid: *mut *mut core::ffi::c_void,
-   ) -> i32;
-   fn FreeSid(sid: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
-   fn CheckTokenMembership(token: *mut core::ffi::c_void, sid: *mut core::ffi::c_void, member: *mut i32) -> i32;
-}
-
-fn can_elevate() -> bool {
-   let authority = [0u8, 0, 0, 0, 0, 5];   // SECURITY_NT_AUTHORITY
-   let mut sid: *mut core::ffi::c_void = std::ptr::null_mut();
-   let created = unsafe {
-      AllocateAndInitializeSid(authority.as_ptr(), 2, 32, 544, 0, 0, 0, 0, 0, 0, &mut sid)
-   };
-   if created == 0 || sid.is_null() {
-      return true;   // unknown: keep the old behaviour
-   }
-   let mut member = 0;
-   let result = unsafe { CheckTokenMembership(std::ptr::null_mut(), sid, &mut member) };
-   unsafe { FreeSid(sid) };
-   result != 0 && member != 0
-}
-
 pub fn relaunch_elevated_if_needed() {
    if unsafe { IsUserAnAdmin() } != 0 {
       return;
    }
-   if !can_elevate() {
-      return;
-   }
+   // Always ask. The membership test this used to run answers "no" for an
+   // administrator whose token is filtered by UAC - the Administrators SID is
+   // deny-only in that token - so on every normal admin account the launcher
+   // skipped the prompt and started unelevated, and the depth host then failed
+   // with access-denied. A declined prompt still lands below 32 and the launcher
+   // keeps running unelevated, which is the old fallback.
 
    let executable = match std::env::current_exe() {
       Ok(path) => path,
