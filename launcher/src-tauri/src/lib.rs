@@ -62,6 +62,16 @@ fn kit_dir(app: &AppHandle) -> Result<PathBuf, String> {
       return Ok(embedded);
    }
 
+   // A kit beside this executable wins over the remembered folder. The stored
+   // path survives reinstalls and upgrades, so a launcher that trusted it started
+   // whatever kit was chosen months ago - an old ReShade-era one - while the
+   // folder the person actually extracted sat next to the exe unused.
+   if let Ok(launcher) = std::env::current_exe() {
+      if let Some(beside) = kit::find_beside(&launcher) {
+         return Ok(beside);
+      }
+   }
+
    load_settings(app)?
       .kit_dir
       .map(PathBuf::from)
