@@ -30,6 +30,7 @@ bool g_overlay_key_down = false;
 // Recursive: the window procedure can run while a render already holds this -
 // a plain mutex throws std::system_error("resource deadlock would occur") and
 // the overlay dies on it.
+constexpr int kOverlayHotkeyId = 0x5053;   // 'PS': one id, one window
 std::recursive_mutex g_imgui_mutex;
 
 ComPtr<ID3D11Texture2D> g_backbuffer_source;
@@ -48,6 +49,13 @@ void toggle_menu() {
 LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
    if (g_initialized) {
       std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+
+      // The overlay window is click-through and never holds focus, so WM_KEYDOWN
+      // never arrives. A registered hotkey does, whatever has the focus.
+      if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
+         toggle_menu();
+         return 0;
+      }
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
 
@@ -150,6 +158,10 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
 
    g_imgui_ready = true;
    g_initialized = true;
+
+   // Registered here rather than polled: the window is click-through, so a global
+   // key is the only way the overlay can hear Home.
+   RegisterHotKey(g_host.window, kOverlayHotkeyId, 0, reshade::compat::overlay_key());
 
    g_original_window_proc = reinterpret_cast<WNDPROC>(
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&menu_window_proc)));
