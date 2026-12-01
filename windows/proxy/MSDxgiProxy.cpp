@@ -430,7 +430,15 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       }
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
-   if (gDevice && gContext) {
+   // Effects, menu and presentation run in the overlay process and nowhere else.
+   // The client is allowed to carry depth collection only: anything more that
+   // loads there - our engine, a producer, a menu - has ended the client. The
+   // overlay is the one process that exports the depth view this host binds.
+   static const bool overlayProcess = [] {
+      const HMODULE self = GetModuleHandleW(nullptr);
+      return self != nullptr && GetProcAddress(self, "PrismShadeOverlayDepthView") != nullptr;
+   }();
+   if (overlayProcess && gDevice && gContext) {
       prismshade::windows::proxy_effects_present(swap, gDevice.Get(), gContext.Get(), gCandidate.Get(), frame);
    }
    if (original != nullptr) return original(swap, interval, flags);
