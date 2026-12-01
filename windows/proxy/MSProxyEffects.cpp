@@ -204,6 +204,37 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
 namespace prismshade::windows {
 
+// The game renders in another process, so the depth the client publishes is not
+// in this device's context: the overlay owns it and exports the view it opened on
+// its own device. Reading that export is what puts real scene depth under the
+// engine's DEPTH semantic instead of an empty slot.
+ID3D11Texture2D *overlay_depth_texture() {
+   using ViewFn = ID3D11ShaderResourceView *(*)();
+   static ViewFn view = [] {
+      const HMODULE self = GetModuleHandleW(nullptr);
+      return self == nullptr ? nullptr
+         : reinterpret_cast<ViewFn>(reinterpret_cast<void *>(
+              GetProcAddress(self, "PrismShadeOverlayDepthView")));
+   }();
+   if (view == nullptr) {
+      return nullptr;
+   }
+   ID3D11ShaderResourceView *shader_view = view();
+   if (shader_view == nullptr) {
+      return nullptr;
+   }
+   ID3D11Resource *resource = nullptr;
+   shader_view->GetResource(&resource);
+   if (resource == nullptr) {
+      return nullptr;
+   }
+   ID3D11Texture2D *texture = nullptr;
+   const HRESULT cast = resource->QueryInterface(__uuidof(ID3D11Texture2D),
+      reinterpret_cast<void **>(&texture));
+   resource->Release();
+   return SUCCEEDED(cast) ? texture : nullptr;
+}
+
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                            ID3D11Texture2D *depth, std::uint64_t frame) {
    if (swapchain == nullptr || device == nullptr || context == nullptr) {
@@ -246,7 +277,24 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
    host().previous = now;
 
-   host().runtime->render(backbuffer.Get(), depth, seconds, delta, frame);
+   // A game process supplies the depth its own context bound; the overlay process
+   // has none of its own, so it borrows the client's through the overlay export.
+   ComPtr<ID3D11Texture2D> borrowed;
+   ID3D11Texture2D *scene = depth;
+   if (scene == nullptr) {
+      borrowed.Attach(overlay_depth_texture());
+      scene = borrowed.Get();
+   }
+
+   host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
+
+   static int loggedDepth = -1;
+   const int depthState = scene != nullptr ? 1 : 0;
+   if (depthState != loggedDepth) {
+      loggedDepth = depthState;
+      log_line(depthState ? "depth: scene depth bound to the engine"
+                          : "depth: no scene depth yet; waiting on the producer");
+   }
 
    if (host().addon_ready) {
       host().menu_render(backbuffer.Get());
