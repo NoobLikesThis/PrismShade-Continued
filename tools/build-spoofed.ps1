@@ -288,11 +288,17 @@ foreach ($name in $wanted) {
             (Join-Path $normalRelease $name)
         )
     } else {
+        # The depth stub ships under a name the client already loads: the kit's
+        # graphics_cache.dll is PrismShadeDepthStub.dll. Without the alias the pack
+        # warns "missing" and the depth route has no image to map.
+        $aliases = if ($name -eq "graphics_cache.dll") { @("PrismShadeDepthStub.dll") } else { @() }
         @(
             (Join-Path $normalArtifacts $name),
             (Join-Path $normalRelease $name),
             (Join-Path $kitSource $name)
-        )
+        ) + ($aliases | ForEach-Object {
+            Join-Path $normalArtifacts $_; Join-Path $normalRelease $_
+        })
     }
     $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($null -eq $source) {

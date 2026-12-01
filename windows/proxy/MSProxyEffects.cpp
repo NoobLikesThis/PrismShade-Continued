@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <algorithm>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -153,6 +155,28 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
       if (settings.texture_search_paths.empty()) {
          settings.texture_search_paths.push_back(directory / "reshade-shaders" / "Textures");
+         host().runtime->set_settings(settings);
+      }
+   }
+
+   // The kit ships no effect library: the launcher keeps it in the profile, and a
+   // kit whose ini names only a folder that does not exist loads nothing. Both the
+   // kit's own folder and the profile are searched, so a full distribution and a
+   // portable one behave the same.
+   {
+      wchar_t local[MAX_PATH] = {};
+      if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
+         MSEffectRuntimeSettings settings = host().runtime->settings();
+         const std::filesystem::path profile = std::filesystem::path(local)
+            / L"PrismShade" / L"user-effects";
+         const auto add = [](const std::filesystem::path &path, std::vector<std::filesystem::path> &into) {
+            if (std::filesystem::is_directory(path)
+                && std::find(into.begin(), into.end(), path) == into.end()) {
+               into.push_back(path);
+            }
+         };
+         add(profile / "Shaders", settings.effect_search_paths);
+         add(profile / "Textures", settings.texture_search_paths);
          host().runtime->set_settings(settings);
       }
    }

@@ -5,8 +5,25 @@
 #include <cmath>
 #include <cstring>
 #include <dxgi1_4.h>
+#include <fstream>
 
 namespace prismshade::windows {
+
+namespace {
+// Initialization failure codes come back through one HRESULT, and four different
+// calls can produce the same one. Writing each stage out names the call instead of
+// guessing at it from the exit line.
+void init_step(const char *name, long result)
+{
+   if (result >= 0) return;
+   wchar_t folder[MAX_PATH] = {};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   std::ofstream out((std::wstring(folder) + L"prismshade-overlay-init.log").c_str(),
+      std::ios::app);
+   if (!out) return;
+   out << name << " hr=0x" << std::hex << static_cast<unsigned long>(result) << std::dec << "\n";
+}
+}
 
 static DXGI_FORMAT color_format(TextureFormat format)
 {
@@ -58,7 +75,11 @@ extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
 bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
 {
    Pointer<IDXGIFactory1> factory;
-   if (!succeeded(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
+   {
+      const HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf()));
+      init_step("factory", hr);
+      if (!succeeded(hr)) return false;
+   }
    Pointer<IDXGIAdapter1> selected;
    if (adapter != 0) {
       for (UINT index = 0; ; ++index) {
@@ -101,26 +122,41 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
       }
    }
    const auto driver = selected ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
-   if (!succeeded(D3D11CreateDevice(selected.Get(), driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-      nullptr, 0, D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf()))) return false;
+   {
+      const HRESULT hr = D3D11CreateDevice(selected.Get(), driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+         nullptr, 0, D3D11_SDK_VERSION, device_.GetAddressOf(), nullptr, context_.GetAddressOf());
+      init_step("device", hr);
+      if (!succeeded(hr)) return false;
+   }
    // DXGI otherwise lets three frames queue ahead of the display, and each
    // queued frame is one more frame between the game and the screen.
    Pointer<IDXGIDevice1> queue;
    frameLatencyLimited_ = SUCCEEDED(device_.As(&queue)) && SUCCEEDED(queue->SetMaximumFrameLatency(1));
-   Pointer<IDXGIFactory2> factory2;
-   if (!succeeded(factory.As(&factory2))) return false;
-   DXGI_SWAP_CHAIN_DESC1 description{};
-   description.Width = width_;
-   description.Height = height_;
-   description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+   // Bitblt-model chain through IDXGIFactory1::CreateSwapChain. Factory2's
+   // CreateSwapChainForHwnd only accepts the flip-model effects, and the overlay
+   // window is layered for click-through, which the flip model does not take -
+   // the pair returned E_INVALIDARG and every session died at initialization.
+   DXGI_SWAP_CHAIN_DESC description{};
+   description.BufferDesc.Width = width_;
+   description.BufferDesc.Height = height_;
+   description.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
    description.SampleDesc.Count = 1;
    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
    description.BufferCount = 2;
+   description.OutputWindow = window;
+   description.Windowed = TRUE;
    description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-   description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-   // ReShade needs the HWND to register its settings-menu input handler.
-   if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
-      nullptr, swap_.GetAddressOf()))) return false;
+   Pointer<IDXGISwapChain> chain;
+   {
+      const HRESULT hr = factory->CreateSwapChain(device_.Get(), &description, chain.GetAddressOf());
+      init_step("swapchain", hr);
+      if (!succeeded(hr)) return false;
+   }
+   {
+      const HRESULT hr = chain.As(&swap_);
+      init_step("swapchain1", hr);
+      if (!succeeded(hr)) return false;
+   }
    factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
    const char *source = R"(
 Texture2D<float4> scene : register(t0);
@@ -179,34 +215,42 @@ P ps(V input) {
    Pointer<ID3DBlob> vertexCode;
    Pointer<ID3DBlob> pixelCode;
    Pointer<ID3DBlob> errors;
-   if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
-      D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
-      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
-   if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
-      || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))) return false;
+#define MS_INIT_CHECK(name, call) do { const HRESULT ms_hr = (call); init_step(name, ms_hr); \
+      if (!succeeded(ms_hr)) return false; } while (0)
+   MS_INIT_CHECK("compile-vs", D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr,
+      nullptr, "vs", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(),
+      errors.GetAddressOf()));
+   MS_INIT_CHECK("compile-ps", D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr,
+      nullptr, "ps", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(),
+      errors.ReleaseAndGetAddressOf()));
+   MS_INIT_CHECK("create-vs", device_->CreateVertexShader(vertexCode->GetBufferPointer(),
+      vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()));
+   MS_INIT_CHECK("create-ps", device_->CreatePixelShader(pixelCode->GetBufferPointer(),
+      pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()));
    D3D11_SAMPLER_DESC sampler{};
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
    sampler.MaxLOD = D3D11_FLOAT32_MAX;
-   if (!succeeded(device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("sampler", device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()));
    D3D11_BUFFER_DESC screen{};
    screen.ByteWidth = sizeof(float) * 8;
    screen.Usage = D3D11_USAGE_DYNAMIC;
    screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-   if (!succeeded(device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("cbuffer", device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()));
    D3D11_DEPTH_STENCIL_DESC depth{};
    depth.DepthEnable = TRUE;
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
    depth.DepthFunc = D3D11_COMPARISON_ALWAYS;
-   if (!succeeded(device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("depth-state", device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()));
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
-   if (!succeeded(device_->CreateDepthStencilState(&depth, depthKeepState_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("depth-keep", device_->CreateDepthStencilState(&depth, depthKeepState_.GetAddressOf()));
+#undef MS_INIT_CHECK
    gLive = this;
    return resize(width_, height_);
 }
 
+#define MS_INIT_CHECK(name, call) do { const HRESULT ms_hr = (call); init_step(name, ms_hr); if (!succeeded(ms_hr)) return false; } while (0)
 bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
@@ -234,22 +278,21 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
+   MS_INIT_CHECK("resize-buffers", swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0));
    Pointer<ID3D11Texture2D> backbuffer;
-   if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
-      || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("get-buffer", swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())));
+   MS_INIT_CHECK("create-rtv", device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()));
    D3D11_TEXTURE2D_DESC descriptor{};
    descriptor.Width = widthUsed;
    descriptor.Height = heightUsed;
    descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
-   // A real depth format, not typeless: the NVIDIA driver's post-processing
-   // looks for a depth surface by the resource's own format when it decides
-   // whether an application has scene depth at all. R32_TYPELESS reads as a
-   // colour surface to that check, so its depth filters found nothing. D32_FLOAT
-   // is the depth format; the R32_FLOAT view ReShade samples is still legal.
-   descriptor.Format = DXGI_FORMAT_D32_FLOAT;
+   // D32_FLOAT cannot be created with D3D11_BIND_SHADER_RESOURCE - depth formats
+   // have no SRV binding, and asking for one is E_INVALIDARG, which is what ended
+   // every session at initialization. R32_TYPELESS carries both views instead: the
+   // attachment is a D32_FLOAT depth view and the effects read R32_FLOAT.
+   descriptor.Format = DXGI_FORMAT_R32_TYPELESS;
    descriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
-   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("create-depth", device_->CreateTexture2D(&descriptor, nullptr, outputDepth_.GetAddressOf()));
    D3D11_DEPTH_STENCIL_VIEW_DESC depthView{};
    depthView.Format = DXGI_FORMAT_D32_FLOAT;
    depthView.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
@@ -258,12 +301,12 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    depthSrv.Format = DXGI_FORMAT_R32_FLOAT;
    depthSrv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
    depthSrv.Texture2D.MipLevels = 1;
-   if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
-      || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("create-dsv", device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()));
+   MS_INIT_CHECK("create-depth-srv", device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()));
    // The frame-back depth lives beside the attachment, same shape so a copy is a
    // copy: the client's surface is D32 or typeless.
-   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
-      || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
+   MS_INIT_CHECK("create-prev-depth", device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()));
+   MS_INIT_CHECK("create-prev-srv", device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()));
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;

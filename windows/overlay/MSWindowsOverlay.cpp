@@ -890,26 +890,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
-         // ReShade cannot live in the client (unsigned image, error 577), so it
-         // runs here, in the overlay's own process, and hooks this window's
-         // swapchain.  The add-on binds the depth the renderer publishes through
-         // PrismShadeOverlayDepthView, which is exported for exactly this.
-         static bool reshadeLoadTried = false;
-         if (!reshadeLoadTried) {
-            reshadeLoadTried = true;
+         // Our engine takes the slot ReShade used to hold: it is loaded into this
+         // process and hooks this window's swapchain, so nothing of ours is ever
+         // written into the client. The add-on binds the depth the renderer
+         // publishes through PrismShadeOverlayDepthView.
+         static HMODULE engineModule = nullptr;
+         static bool engineLoadTried = false;
+         if (!engineLoadTried) {
+            engineLoadTried = true;
             wchar_t exePath[MAX_PATH]{};
             const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (exeLength > 0 && exeLength < MAX_PATH) {
                std::filesystem::path beside(exePath);
-               beside.replace_filename(L"prismshade-reshade.dll");
-               ensure_screenshot_path(beside.parent_path() / L"ReShade.ini");
+               beside.replace_filename(L"PrismShadeEngine.dll");
                if (std::filesystem::exists(beside)) {
-                  const HMODULE reshade = LoadLibraryW(beside.c_str());
-                  std::fprintf(log, "RESHADE overlay-process load=%u path=%ls err=%lu\n",
-                     reshade != nullptr ? 1U : 0U, beside.c_str(),
-                     reshade != nullptr ? 0UL : GetLastError());
+                  engineModule = LoadLibraryW(beside.c_str());
+                  std::fprintf(log, "ENGINE overlay-process load=%u path=%ls err=%lu\n",
+                     engineModule != nullptr ? 1U : 0U, beside.c_str(),
+                     engineModule != nullptr ? 0UL : GetLastError());
                } else {
-                  std::fputs("RESHADE overlay-process: prismshade-reshade.dll is not beside overlay.exe\n", log);
+                  std::fputs("ENGINE overlay-process: PrismShadeEngine.dll is not beside overlay.exe\n", log);
                }
                std::fflush(log);
             }
@@ -919,6 +919,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
             break;
+         }
+         // The chain exists now, so the engine can take it: same call the proxy
+         // makes when it is loaded as dxgi, without the name or the import.
+         if (engineModule != nullptr) {
+            using AttachFn = int (*)(void *);
+            const auto attach = reinterpret_cast<AttachFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeAttachSwapchain")));
+            if (attach != nullptr) {
+               const int attached = attach(renderer->swapchain());
+               std::fprintf(log, "ENGINE attach swapchain result=%d\n", attached);
+            } else {
+               std::fputs("ENGINE attach: PrismShadeAttachSwapchain is not exported\n", log);
+            }
+            std::fflush(log);
          }
          renderingAdapter = adapter;
          if (log) {

@@ -62,6 +62,8 @@ public:
    }
    // The window's client height, which can be smaller than the swap chain's.
    UINT window_height() const { return windowHeight_; }
+   // The chain the engine attaches to, after initialize() has created it.
+   IDXGISwapChain *swapchain() const { return swap_.Get(); }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
