@@ -363,10 +363,11 @@ endif()
    # inside the target) available for bench work.  Off in a shipped build, where
    # the bridge page is the only publisher.
    option(PRISMSHADE_ALLOW_PIPE_PUBLISHER "Compile the named-pipe publisher path (development only)." OFF)
-   add_library(PrismShadeRuntime SHARED runtime/MSWindowsRuntime.cpp bridge/MSDepthCapture.cpp
+   add_library(PrismShadeRuntime SHARED runtime/MSWindowsRuntime.cpp runtime/MSRuntimeEffects.cpp
+      bridge/MSDepthCapture.cpp
       bridge/MSDepthPublisher.cpp bridge/MSColorPublisher.cpp bridge/MSSharedDepth.cpp)
    target_link_libraries(PrismShadeRuntime PRIVATE prismshade_windows_transport prismshade_windows_pipe
-      prismshade_minhook d3d11 dxgi)
+      prismshade_minhook prismfx d3d11 dxgi)
    target_compile_features(PrismShadeRuntime PRIVATE cxx_std_17)
    if(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
       target_compile_definitions(PrismShadeRuntime PRIVATE PRISMSHADE_ALLOW_PIPE_PUBLISHER)
@@ -444,6 +445,10 @@ endif()
    target_link_libraries(prismshade_proxy_effects_test PRIVATE prismfx d3d11 dxgi)
    target_compile_features(prismshade_proxy_effects_test PRIVATE cxx_std_17)
    add_test(NAME proxy_effects_offscreen COMMAND prismshade_proxy_effects_test $<TARGET_FILE:PrismShadeAddon>)
+
+   add_executable(prismshade_runtime_host_test runtime/tests/MSRuntimeHostTest.cpp)
+   target_link_libraries(prismshade_runtime_host_test PRIVATE d3d11 dxgi)
+   target_compile_features(prismshade_runtime_host_test PRIVATE cxx_std_17)
    if(MSVC)
       # C4702 is raised during code generation, which /external:W0 does not
       # cover: reshade_overlay.hpp's variadic wrappers place va_end after
