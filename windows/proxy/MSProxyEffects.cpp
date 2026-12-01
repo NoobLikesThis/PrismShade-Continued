@@ -390,7 +390,9 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    }
 
    if (host().addon_ready) {
+      log_line("menu: render begin");
       host().menu_render(backbuffer.Get());
+      log_line("menu: render end");
       static int menuFrames = 0;
       if (menuFrames++ == 30) {
          log_line("menu: drawing");

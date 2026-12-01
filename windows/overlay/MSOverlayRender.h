@@ -171,8 +171,11 @@ private:
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
-   DrawFrameFn drawFrame_ = nullptr;
-   DrawMenuFn drawMenu_ = nullptr;
+   // Static: a renderer is recreated when the adapter or the mode changes, and
+   // the bindings must survive that - a per-instance pointer left the loop
+   // drawing with no menu and no engine.
+   static inline DrawFrameFn drawFrame_ = nullptr;
+   static inline DrawMenuFn drawMenu_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;
