@@ -26,6 +26,7 @@ using MenuToggleFn = void (*)();
 
 struct Host {
    std::unique_ptr<MSEffectRuntime> runtime;
+   IDXGISwapChain *swap = nullptr;
    HMODULE addon = nullptr;
    MenuInitFn menu_init = nullptr;
    MenuRenderFn menu_render = nullptr;
@@ -72,19 +73,19 @@ std::filesystem::path module_directory() {
 }
 
 void log_line(const char *text) {
-   if (host().log == nullptr) {
-      wchar_t folder[MAX_PATH] = {};
-
-      if (GetTempPathW(MAX_PATH, folder) != 0) {
-         const std::wstring path = std::wstring(folder) + L"prismshade-engine.txt";
-         _wfopen_s(&host().log, path.c_str(), L"a");
-      }
+   wchar_t folder[MAX_PATH] = {};
+   if (GetTempPathW(MAX_PATH, folder) == 0) {
+      return;
    }
-
-   if (host().log != nullptr) {
-      std::fprintf(host().log, "%s\n", text);
-      std::fflush(host().log);
+   // Opened per line and closed again: a handle held for the session locks the
+   // file against every read, which is why these logs could not be watched live.
+   FILE *file = nullptr;
+   const std::wstring path = std::wstring(folder) + L"prismshade-engine.txt";
+   if (_wfopen_s(&file, path.c_str(), L"a") != 0 || file == nullptr) {
+      return;
    }
+   std::fprintf(file, "%s\n", text);
+   std::fclose(file);
 }
 
 std::filesystem::path pick_config(const std::filesystem::path &directory) {
@@ -198,11 +199,10 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    // ReShade compiles its library on a worker and keeps presenting; this does the
    // same. Until the thread finishes, the draw entry renders nothing and the
    // overlay keeps drawing the captured frame.
-   if (!host().runtime->load_effects(width, height, &errors)) {
-      log_line(("engine: effect load failed: " + errors).c_str());
-   } else if (!errors.empty()) {
-      log_line(errors.c_str());
-   }
+   // Effects are compiled by the worker after the menu is up. Compiling here is
+   // what held the overlay's first frame for minutes with nothing on screen.
+   host().width = width;
+   host().height = height;
 
    host().addon_directory = directory.wstring();
    host().config_path = config.wstring();
@@ -214,7 +214,9 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       window = description.OutputWindow;
    }
 
-   if (load_addon(directory)) {
+   const bool addonLoaded = load_addon(directory);
+   log_line(addonLoaded ? "addon: loaded" : "addon: not loaded");
+   if (addonLoaded) {
       PrismShadeMenuHost menu_host;
       menu_host.window = window;
       menu_host.device = device;
@@ -224,6 +226,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       menu_host.config_path = host().config_path.c_str();
 
       host().addon_ready = host().menu_init(&menu_host);
+      log_line(host().addon_ready ? "menu: init ok" : "menu: init failed");
 
       if (!host().addon_ready) {
          log_line("addon: initialization returned false");
@@ -277,6 +280,7 @@ ID3D11Texture2D *overlay_depth_texture() {
 }
 
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
+   host().swap = swapchain;
    if (swapchain == nullptr || device == nullptr || context == nullptr) {
       return false;
    }
@@ -284,30 +288,28 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
    if (FAILED(swapchain->GetDesc(&description))) {
       return false;
    }
-   // The whole initialise - runtime, menu, and the effect library - runs on this
-   // worker, as ReShade's does. Nothing the engine does can then hold the overlay's
-   // frame loop; the draw entry waits on the flag.
-   host().effects_ready.store(false);
-   host().loader = std::thread([swapchain, device, context,
-                                width = description.BufferDesc.Width,
-                                height = description.BufferDesc.Height] {
-      // An exception escaping this thread is std::terminate, and terminate inside
-      // the overlay reads as a crash in VCRUNTIME with no name on it. Catch here
-      // and the message says which call threw.
-      bool ok = false;
-      try {
-         ok = initialize(swapchain, device, context, width, height);
-      } catch (const std::exception &error) {
-         log_line((std::string("engine: init threw: ") + error.what()).c_str());
-      } catch (...) {
-         log_line("engine: init threw an unknown exception");
-      }
-      log_line(ok ? "engine: init worker done" : "engine: init worker failed");
-      host().effects_ready.store(ok);
-   });
-   return true;
+   // Synchronous, and cheap now that the library is not compiled here: the menu
+   // is up on the first frame. The compile runs afterwards on its own thread.
+   const bool ok = initialize(swapchain, device, context, description.BufferDesc.Width,
+                              description.BufferDesc.Height);
+   host().effects_ready.store(ok);
+   if (ok) {
+      host().loader = std::thread([width = description.BufferDesc.Width,
+                                   height = description.BufferDesc.Height] {
+         std::string errors;
+         try {
+            if (host().runtime->load_effects(width, height, &errors)) {
+               log_line("engine: effects ready");
+            } else {
+               log_line(("engine: effect load failed: " + errors).c_str());
+            }
+         } catch (const std::exception &error) {
+            log_line((std::string("engine: compile threw: ") + error.what()).c_str());
+         }
+      });
+   }
+   return ok;
 }
-
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                            ID3D11Texture2D *depth, std::uint64_t frame) {
    if (swapchain == nullptr || device == nullptr || context == nullptr) {
@@ -324,12 +326,13 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       return;
    }
 
-   // The worker owns initialisation. The render thread must not call it too: two
-   // threads in the same runtime was the 0xFFFFFFFF dereference this run caught.
-   if (!host().effects_ready.load()) {
+   // The menu is up as soon as init returns; effects join it when the compile
+   // thread finishes. Never wait on the compile here - that is the frame the
+   // overlay used to lose.
+   if (host().runtime == nullptr) {
       return;
    }
-   const bool effectsReady = true;
+   const bool effectsReady = host().effects_ready.load();
 
    if (description.BufferDesc.Width != host().width || description.BufferDesc.Height != host().height) {
       std::string errors;
@@ -388,7 +391,30 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 
    if (host().addon_ready) {
       host().menu_render(backbuffer.Get());
+      static int menuFrames = 0;
+      if (menuFrames++ == 30) {
+         log_line("menu: drawing");
+      }
    }
+}
+
+void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
+   log_line("menu: export called");
+   if (!host().addon_ready || host().menu_render == nullptr) {
+      return;
+   }
+   ComPtr<ID3D11Texture2D> target;
+   if (backbuffer == nullptr) {
+      if (host().swap == nullptr
+          || FAILED(host().swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+                reinterpret_cast<void **>(target.GetAddressOf())))) {
+         log_line("menu: no back buffer");
+         return;
+      }
+      backbuffer = target.Get();
+   }
+   host().menu_render(backbuffer);
+   log_line("menu: drawn");
 }
 
 void proxy_effects_shutdown() {

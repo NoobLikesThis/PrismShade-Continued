@@ -251,6 +251,15 @@ P ps(V input) {
 }
 
 #define MS_INIT_CHECK(name, call) do { const HRESULT ms_hr = (call); init_step(name, ms_hr); if (!succeeded(ms_hr)) return false; } while (0)
+void OverlayRender::draw_menu()
+{
+   if (drawMenu_ == nullptr || !swap_) return;
+   Pointer<ID3D11Texture2D> target;
+   if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(target.GetAddressOf())))) {
+      drawMenu_(target.Get());
+   }
+}
+
 bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
@@ -1184,6 +1193,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          static_cast<unsigned long long>(presented_));
    }
 
+   // The menu draws on the back buffer from here, in the overlay's own frame: the
+   // UI is ours and does not depend on the engine's per-frame entry being reached.
+   if (drawMenu_ != nullptr) {
+      Pointer<ID3D11Texture2D> menuTarget;
+      if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(menuTarget.GetAddressOf())))) {
+         drawMenu_(menuTarget.Get());
+      }
+   }
+
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.
@@ -1236,6 +1254,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The driver only reads a depth attachment at Present; with ReShade's effects
    // on it is withheld here, after the shader has filled it.
    if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+   // The menu goes on the finished frame, right before it is presented. This line
+   // runs in every mode - it is the same function that reports draw=…ms.
+   if (drawMenu_ != nullptr) {
+      drawMenu_(nullptr);
+   }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
    release_ring_color();

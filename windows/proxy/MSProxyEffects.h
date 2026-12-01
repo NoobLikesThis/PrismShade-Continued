@@ -30,4 +30,9 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 
 void proxy_effects_shutdown();
 
+// Draws only the menu, on the back buffer the overlay composed. The overlay calls
+// this from its own frame, so the UI does not depend on the engine's per-frame
+// entry being reached.
+void proxy_effects_menu(ID3D11Texture2D *backbuffer);
+
 }  // namespace prismshade::windows

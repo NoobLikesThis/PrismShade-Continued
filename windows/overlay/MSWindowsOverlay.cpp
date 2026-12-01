@@ -932,8 +932,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                GetProcAddress(engineModule, "PrismShadeDrawFrame")));
             if (init != nullptr && draw_frame != nullptr) {
                const int ready = init(renderer->swapchain(), renderer->engine_device(), renderer->engine_context());
-               std::fprintf(log, "ENGINE init=%d\n", ready);
                renderer->set_draw_frame(draw_frame);
+               using MenuFn = void (*)(ID3D11Texture2D *);
+               const auto draw_menu = reinterpret_cast<MenuFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeDrawMenu")));
+               if (draw_menu != nullptr) {
+                  renderer->set_draw_menu(draw_menu);
+               }
+               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d\n", ready,
+                  draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0);
             } else {
                std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
@@ -1358,6 +1365,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
          const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
+         // The menu is drawn here, by the overlay, immediately after the frame: this
+         // call is reached in every mode, including the captured path with frame
+         // generation off.
+         renderer->draw_menu();
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {

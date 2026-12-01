@@ -771,6 +771,12 @@ HRESULT WINAPI proxy_d3d11_create_device_and_swapchain(IDXGIAdapter *adapter, D3
 // Entry the depth host calls inside the client after LoadLibrary.  Present and
 // the shader slot are exchanged on copies of the client's own tables, so this
 // writes no code page and allocates nothing in an image region.
+extern "C" __declspec(dllexport) int PrismShadeDrawMenu(void *backbuffer)
+{
+   prismshade::windows::proxy_effects_menu(static_cast<ID3D11Texture2D *>(backbuffer));
+   return 1;
+}
+
 extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void *device, void *context)
 {
    return prismshade::windows::proxy_effects_init(static_cast<IDXGISwapChain *>(swapchain),

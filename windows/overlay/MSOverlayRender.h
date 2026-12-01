@@ -87,6 +87,11 @@ public:
    // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
    using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
    void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
+   // The menu draws on the back buffer the overlay just composed.
+   using DrawMenuFn = void (*)(ID3D11Texture2D *);
+   void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
+   // Called by the overlay after draw(); draws the menu on the back buffer.
+   void draw_menu();
    // The device and context the engine is initialised on.
    ID3D11Device *engine_device() const { return device_.Get(); }
    ID3D11DeviceContext *engine_context() const { return context_.Get(); }
@@ -167,6 +172,7 @@ private:
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
    DrawFrameFn drawFrame_ = nullptr;
+   DrawMenuFn drawMenu_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;

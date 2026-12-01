@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <cstring>
+#include <cstdio>
 
 #include <d3d11.h>
 #include <windows.h>
@@ -125,6 +127,19 @@ void load_fonts() {
 
 }  // namespace
 
+// A state file the harness can read while the overlay runs: shared for read, so
+// nothing has to hold a handle open and nothing has to guess.
+static void menu_state(const char *text) {
+   wchar_t folder[MAX_PATH] = {};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring path = std::wstring(folder) + L"prismshade-menu-state.txt";
+   HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return;
+   DWORD written = 0;
+   WriteFile(file, text, (DWORD)std::strlen(text), &written, nullptr);
+   CloseHandle(file);
+}
 extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host) {
    if (host == nullptr || host->window == nullptr || host->device == nullptr || host->context == nullptr
        || host->runtime == nullptr) {
@@ -158,10 +173,12 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
 
    g_imgui_ready = true;
    g_initialized = true;
+   menu_state("init ok");
 
    // Registered here rather than polled: the window is click-through, so a global
    // key is the only way the overlay can hear Home.
-   RegisterHotKey(g_host.window, kOverlayHotkeyId, 0, reshade::compat::overlay_key());
+   const BOOL hotkey = RegisterHotKey(g_host.window, kOverlayHotkeyId, 0, reshade::compat::overlay_key());
+   reshade::log::message(reshade::log::level::info, hotkey ? "PrismShade menu: Home registered as a hotkey." : "PrismShade menu: the overlay hotkey could not be registered.");
 
    g_original_window_proc = reinterpret_cast<WNDPROC>(
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&menu_window_proc)));
@@ -201,6 +218,13 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
 }
 
 extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer) {
+   static int frames = 0;
+   if (++frames % 60 == 1) {
+      char text[96];
+      std::snprintf(text, sizeof(text), "render open=%d frames=%d ready=%d", menu_open() ? 1 : 0,
+         frames, g_initialized && g_imgui_ready ? 1 : 0);
+      menu_state(text);
+   }
    if (!g_initialized || !g_imgui_ready || backbuffer == nullptr) {
       return;
    }
