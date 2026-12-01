@@ -254,13 +254,26 @@ namespace prismshade::windows {
 // engine's DEPTH semantic instead of an empty slot.
 ID3D11Texture2D *overlay_depth_texture() {
    using ViewFn = ID3D11ShaderResourceView *(*)();
+   using SharedFn = int (*)();
    static ViewFn view = [] {
       const HMODULE self = GetModuleHandleW(nullptr);
       return self == nullptr ? nullptr
          : reinterpret_cast<ViewFn>(reinterpret_cast<void *>(
               GetProcAddress(self, "PrismShadeOverlayDepthView")));
    }();
+   // The view is only valid while the overlay says it holds the client's own
+   // shared surface. Taking it unconditionally was the 0xc0000005 in the preview
+   // path, where no shared depth exists and the export has nothing to hand out.
+   static SharedFn shared = [] {
+      const HMODULE self = GetModuleHandleW(nullptr);
+      return self == nullptr ? nullptr
+         : reinterpret_cast<SharedFn>(reinterpret_cast<void *>(
+              GetProcAddress(self, "PrismShadeOverlayDepthShared")));
+   }();
    if (view == nullptr) {
+      return nullptr;
+   }
+   if (shared != nullptr && shared() == 0) {
       return nullptr;
    }
    ID3D11ShaderResourceView *shader_view = view();
