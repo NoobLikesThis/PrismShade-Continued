@@ -229,6 +229,13 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // The scanner walks every process on the machine, so it runs off the command
    // thread; the window keeps drawing while the session comes up.
    let overlay_name = status.overlay_name.clone().unwrap_or_else(|| "overlay.exe".to_string());
+   // A session from another install - the old Program Files build, an older kit -
+   // is still drawing its own menu and its own depth feed over the game, and it is
+   // elevated, so nothing in this session can close it politely. The launcher is
+   // elevated too, and Start is a clean start: the images go by name before the
+   // snapshot, or a click on Start reports "already running" and leaves the stale
+   // session on screen.
+   end_foreign_session(&overlay_name);
    let scanning = dir.clone();
    let running = tauri::async_runtime::spawn_blocking(move || {
       let _ = scanning;
@@ -282,6 +289,25 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 // could not load ReShade. WM_CLOSE first, because it lets the process clean up; a
 // process that does not answer within two seconds is ended, because a hung overlay
 // would otherwise block every session after it.
+// Ends any overlay and controller that is not this session's, by image name. The
+// old install's overlay is elevated and holds the Home key and the depth feed, so
+// a new session would never be the one on screen; Task Manager should not be the
+// only way out of that.
+fn end_foreign_session(overlay_name: &str) {
+   for image in [overlay_name, "injector.exe", "prismshade-injector.exe"] {
+      let mut command = std::process::Command::new("taskkill");
+      command.args(["/F", "/IM", image]);
+      #[cfg(windows)]
+      {
+         use std::os::windows::process::CommandExt;
+         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+         command.creation_flags(CREATE_NO_WINDOW);
+      }
+      let _ = command.status();
+   }
+   std::thread::sleep(std::time::Duration::from_millis(700));
+}
+
 fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
    if !running.overlay {
       return;
