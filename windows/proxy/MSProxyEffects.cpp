@@ -369,14 +369,10 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
    host().previous = now;
 
-   // A game process supplies the depth its own context bound; the overlay process
-   // has none of its own, so it borrows the client's through the overlay export.
-   ComPtr<ID3D11Texture2D> borrowed;
+   // The overlay hands the engine the depth it holds - the client's shared surface
+   // when there is one. Asking the overlay for it again through its export walked a
+   // view the overlay had already released: read of 0x20, crash in this module.
    ID3D11Texture2D *scene = depth;
-   if (scene == nullptr) {
-      borrowed.Attach(overlay_depth_texture());
-      scene = borrowed.Get();
-   }
 
    if (effectsReady) {
       host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
