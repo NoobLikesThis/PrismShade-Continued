@@ -1,0 +1,107 @@
+﻿handles in pid 27912: 166
+
+EtwRegistration x112
+   handle 0x4c  access 0x00000804 
+   handle 0xac  access 0x00000804 
+   handle 0xc4  access 0x00020019   \REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\Nls\Sorting\Versions
+   handle 0xdc  access 0x00000804 
+   handle 0xf4  access 0x001f0003 
+   handle 0x124  access 0x00020019   \REGISTRY\MACHINE
+   handle 0x13c  access 0x001f0003 
+   handle 0x154  access 0x00000804 
+   handle 0x16c  access 0x00000804 
+   handle 0x184  access 0x00000804 
+   handle 0x19c  access 0x00020019   \REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\NetworkProvider\HwOrder
+   handle 0x1b4  access 0x00100003 
+   handle 0x1cc  access 0x00000804 
+   handle 0x1e4  access 0x00100003 
+   handle 0x214  access 0x00000804 
+   handle 0x22c  access 0x00000804 
+   handle 0x244  access 0x001f0003   \Sessions\1\BaseNamedObjects\WindhawkCustomizationSessionSemaphore-pid=27912
+   handle 0x25c  access 0x00000804 
+   handle 0x274  access 0x000f003f   \REGISTRY\USER\S-1-5-21-3722263426-1075455623-3107576158-1001
+   handle 0x28c  access 0x00000804 
+   handle 0x2a4  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FolderDescriptions\{1AC14E77-02E7-4E5D-B744-2EB1AE5
+   handle 0x2bc  access 0x00000804 
+   handle 0x2d4  access 0x00000804 
+   handle 0x334  access 0x001f0003 
+   handle 0x36c  access 0x00000804 
+   handle 0x384  access 0x00000804 
+   handle 0x39c  access 0x001f0003 
+   handle 0x3bc  access 0x00000804 
+   handle 0x3d4  access 0x00100003 
+   handle 0x3ec  access 0x001f0003 
+   handle 0x408  access 0x00000804 
+   handle 0x420  access 0x00000804 
+   handle 0x438  access 0x001f0003 
+   handle 0x450  access 0x001f0003 
+   handle 0x498  access 0x001f0003 
+   handle 0x4c8  access 0x00100003 
+   handle 0x4e0  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FolderDescriptions\{FDD39AD0-238F-46AF-ADB4-6C85480
+   handle 0x528  access 0x001f0003 
+   handle 0x540  access 0x001f0003 
+   handle 0x558  access 0x001f0003 
+
+?              x28
+   handle 0x2ec  access 0x001f0001 
+   handle 0x31c  access 0x001fffff 
+   handle 0x4b0  access 0x001f0003 
+   handle 0x4f8  access 0x001fffff 
+   handle 0x510  access 0x001f0003 
+   handle 0x604  access 0x001fffff 
+   handle 0x8d8  access 0x001f0001   \Sessions\1\BaseNamedObjects\CDdf212806D6EmB31yE0c
+   handle 0x8f0  access 0x001fffff 
+   handle 0x920  access 0x001f0003 
+   handle 0x938  access 0x001fffff 
+   handle 0x950  access 0x001f0003 
+   handle 0x9b0  access 0x000f0001 
+   handle 0xac0  access 0x001f0001 
+   handle 0xb40  access 0x001f0001   \Sessions\1\BaseNamedObjects\ZonesLockedCacheCounterMutex
+   handle 0xbec  access 0x001fffff 
+   handle 0xd14  access 0x001fffff 
+   handle 0xda0  access 0x001fffff 
+   handle 0xe40  access 0x001f0001 
+   handle 0xe7c  access 0x001f0003 
+   handle 0xed4  access 0x001fffff 
+   handle 0xf08  access 0x001fffff 
+   handle 0xf40  access 0x001f0001 
+   handle 0xf8c  access 0x001f0003 
+   handle 0xfa4  access 0x001f0003 
+   handle 0xfbc  access 0x001f0003 
+   handle 0xfd4  access 0x001f0001   \BaseNamedObjects\[CoreUI]-PID(27912)-TID(58828) ecaacc5e-bd5e-4714-9b32-fe6e472990a6
+   handle 0xff4  access 0x001f0003 
+   handle 0x10dc  access 0x000f001f   \Sessions\1\BaseNamedObjects\{1BBC83F3-72CB-453B-AD96-E1028AFFB5E9}_v10_0
+
+Event          x12
+   handle 0x34  access 0x00000001 
+   handle 0x1fc  access 0x00000001 
+   handle 0x468  access 0x00000001 
+   handle 0x480  access 0x00000001 
+   handle 0x73c  access 0x00000001 
+   handle 0x754  access 0x00000001 
+   handle 0x784  access 0x00000001 
+   handle 0x7cc  access 0x00000001 
+   handle 0xaf8  access 0x00000001 
+   handle 0xb28  access 0x00000001 
+   handle 0xc50  access 0x00000001 
+   handle 0xca0  access 0x00000001 
+
+File           x8
+   handle 0x4  access 0x00101000 
+   handle 0x64  access 0x00000001 
+   handle 0x7c  access 0x00120089   \Device\Null
+   handle 0x304  access 0x00120089   \Device\MMCSS
+   handle 0x5ec  access 0x0012019f   \Device\HarddiskVolume3\Users\Kai\AppData\Local\NVIDIA\DXCache\61a9a918de9bed71.nvph
+   handle 0xa10  access 0x00100001   \Device\HarddiskVolume3\Windows\SystemResources\wininet.dll.mun
+   handle 0xe98  access 0x0012008b   \Device\NamedPipe\NvMessageBusBroadcastNVIDIA.Display.Driver
+   handle 0xf74  access 0x00120196   \Device\HarddiskVolume3\ProgramData\NVIDIA Corporation\NVIDIA App\MessageBus\MessageBus_27912.log
+
+WaitCompletionPacket x3
+   handle 0x1c  access 0x00100002 
+   handle 0x34c  access 0x00100002 
+   handle 0x67c  access 0x00100002 
+
+Semaphore      x3
+   handle 0x94  access 0x0000000f   \Sessions\1\BaseNamedObjects
+   handle 0x10c  access 0x001f0003 
+   handle 0xe08  access 0x001f0003 

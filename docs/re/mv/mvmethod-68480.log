@@ -1,0 +1,89 @@
+== manual map pid=68480 patch=1 body=24 == 
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x13a
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1d0
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19b
+DEBUG ssn name=NtTerminateThread ssn=0x53
+LOAD stage=manual-map action=start pid=68480
+MANUALMAP mapped private-base=000001F4E55F0000 size=61440
+MANUALMAP pdata fn=0x7ffb5a950a90 table=0x1f4e55f1040 count=86
+MANUALMAP release event=Local\ps-release-68480-497889343
+MANUALMAP route early-write inline=0
+MANUALMAP bridge=000001F5FCB90000 size=1048576
+MANUALMAP nt-stub delivered=1 address=0x1f4e5601000
+MANUALMAP present-signature 48 89 5c 24 10 48 89 74
+DEBUG hook[0] local=00007FFB546984C0 owner=dxgi.dll remoteBase=00007FFB54690000 addr=00007FFB546984C0
+DEBUG hook[1] local=00007FFB50A83540 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A83540
+DEBUG hook[2] local=00007FFB50A835A0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A835A0
+DEBUG hook[3] local=00007FFB50A7EBC0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A7EBC0
+DEBUG hook[4] local=00007FFB50A831B0 owner=d3d11.dll remoteBase=00007FFB50930000 addr=00007FFB50A831B0
+MANUALMAP present-derived 0x7ffb546984c0 build-match=1
+MANUALMAP present-head 48 89 5c 24 10 48 89 74
+MANUALMAP dxgi-build remote-stamp=a95b76fb remote-size=1323008 local-stamp=a95b76fb local-size=1323008 present-rva=0x84c0
+MANUALMAP hook-targets delivered=1 resolved=1 present=0x7ffb546984c0 draw=0x7ffb50a83540 drawidx=0x7ffb50a835a0
+MANUALMAP trampoline=0x7ffb54630000 size=65536
+MANUALMAP present-page writable old=0x20
+MANUALMAP swapchain-targets present=0x7ffb546984c0 draw=0x7ffb50a83540 dxgi=0x7ffb54690000
+MANUALMAP swapchain-present-scan slots=0
+MANUALMAP swapchain-scan progress bytes=269422592 regions=141 hits=0
+MANUALMAP swapchain-scan progress bytes=537268224 regions=142 hits=0
+MANUALMAP swapchain-scan progress bytes=805703680 regions=142 hits=0
+MANUALMAP swapchain-scan progress bytes=1074073600 regions=146 hits=0
+MANUALMAP swapchain-scan progress bytes=1342681088 regions=312 hits=1
+MANUALMAP swapchain-scan progress bytes=1611046912 regions=390 hits=1
+MANUALMAP swapchain-scan progress bytes=1879781376 regions=481 hits=1
+MANUALMAP swapchain-scan progress bytes=2148188160 regions=597 hits=1
+MANUALMAP swapchain-scan progress bytes=2416381952 regions=665 hits=1
+MANUALMAP swapchain-scan progress bytes=2684649472 regions=724 hits=1
+MANUALMAP swapchain-scan stats regions=2430 bytes=2916622336 readfail=0 dxgi=0x7ffb54690000 span=1323008
+MANUALMAP swapchain-scan hits=1 dxgi=0x7ffb54690000 span=1323008
+MANUALMAP swapchain-scan detail tables=148 slots=49 matched=1
+MANUALMAP swapchain-candidate[0]=0x1f4c3729860 slot8=0x7ffb546984c0 ref=140717430554952
+MANUALMAP swapchain-chosen index=0 object=0x1f4c3729860 reshade=0
+MANUALMAP factory-target address=0x7ffb546a03e0
+MANUALMAP om entry=0x7ffb50a88950 clear=0x7ffb50acbcd0 seeded=1/1
+MANUALMAP private-data payload=0x1f4e5600000 control=0x1f4e5600400
+MANUALMAP exec-region bytes=32768 widest=32768 floor=40960 under
+MANUALMAP tail-wait sleep=0x7ffb59a40e50 room=131
+MANUALMAP stub-image entry=0 blob-at=16
+MANUALMAP entry-page protect=0x20 state=0x1000 size=0x4000
+MANUALMAP entry-bytes 48 89 5c 24 08 48 89 74
+MANUALMAP entry-addr base=0x1f4e55f0000 entry=0x1f4e55f5fa0 rva=0x7280
+POOL direct handles=1001 idx=40 matches=33 ports=33 dup-err=0 reopen=0
+POOL direct callbacks-template=0x7ffb5a9d8be8 (ntdll static, +0x08)
+POOL direct posted=1 ran=1 marker=0x0 last=0x0
+MANUALMAP tpio-dispatched stub=0x1f4e5610000
+MANUALMAP stub-started pool=2 stage=0
+MANUALMAP headers blank=1 base=000001F4E55F0000
+MANUALMAP headers blanked base=000001F4E55F0000 ok=1
+MANUALMAP regions snapshot=1755
+MANUALMAP watch t=0us stage=75
+MANUALMAP pool t=0us marker=2 (ran)
+MANUALMAP dispatch t=0us marker=1
+MANUALMAP om relay probe read=1 bridge=1f5fcb90000 seq=1 bytes=0 steps=0 tramp=0 want=7ffb54630000
+MANUALMAP om relay probe read=1 bridge=1f5fcb90000 seq=1 bytes=0 steps=0 tramp=0 want=7ffb54630000
+MANUALMAP om relay probe read=1 bridge=1f5fcb90000 seq=1 bytes=0 steps=0 tramp=0 want=7ffb54630000
+MANUALMAP watch client-gone t=376704us stage=75
+MANUALMAP entry-result result=0 stage=0 peak=75
+MANUALMAP entry-identity unreadable
+MANUALMAP capture no-request
+MANUALMAP capture not-installed
+MANUALMAP table-swap no-detour
+DEBUG protect addr=000001F4E55F0000 size=4096 prot=0x4 status=0xc000010a
+MANUALMAP complete remote-base=000001F4E55F0000
+LOAD stage=manual-map result=1
+manual-exit=0 
+WATCH exited code=0xc0000141 published=0
+watch-exit=1 

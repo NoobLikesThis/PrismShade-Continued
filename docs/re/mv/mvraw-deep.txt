@@ -1,0 +1,269 @@
+# imagebase 0x140000000
+seg seg000       140001000-140080000 perm=RWX
+seg seg001       140080000-1400a8000 perm=RWX
+seg seg002       1400a8000-1400ab000 perm=RWX
+seg seg003       1400ab000-1400b1000 perm=RWX
+seg &D1]_Auo     1400b1000-1400b2000 perm=R-X
+seg ph.SS0o_     1400b2000-1400b3000 perm=RWX
+seg a7rGO1hA     1400b3000-140f69000 perm=R-X
+seg .idata       140f69000-140f69180 perm=RW-
+seg JRzlwArY     140f69180-140f6a000 perm=RW-
+seg __onKl_s     140f6a000-142719000 perm=R-X
+
+## entries
+  start                        141d21f85
+
+## imports
+
+## functions: 1245
+
+## named functions of interest
+  14007f030 __alloca_probe                                 size=78
+  1400d3d18 sub_1400D3D18                                  size=316
+  1400dd510 ___alloca_probe                                size=78
+
+## strings of interest
+  140083250 bad allocation
+  140083340 WindowsCodecs.dll
+  1400839e0 dxgi.dll
+  140083f58 RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN
+  140083f80 RESHADE_DEPTH_INPUT_IS_REVERSED
+  140083fa0 RESHADE_DEPTH_INPUT_IS_LOGARITHMIC
+  140090e68 bad allocation
+  140091250 [Depth Candidate] %ux%u fmt=%u bind=0x%X samples=%u
+  140091290 [Render Thread] tid=%lu priority %d -> TIME_CRITICAL (%s)
+  1400912d0 Reclaimed a frame slot the overlay dropped.
+  140091350 Frame transport timed out waiting for the overlay; lockstep disabled until it reconnects.
+  1400913b0 [Depth] Selected depth buffer unused for %u frames; picking again.
+  1400913f8 [Depth] Selected %ux%u fmt=%u samples=%u (score %d, was %d)
+  140091438 [Depth Debug] Forcing depth buffer %p
+  140091480 [Error] SwapChain not found; offsets probably don't match this Roblox version.
+  1400914f0 [Error] SwapChain lookup hit invalid memory; offsets don't match this Roblox version.
+  140091548 [Init] SwapChain not ready yet; retrying.
+  140091578 [Error] SwapChain has no D3D11 device.
+  1400915b8 [Hooks] Deferred context vtable %p (%s immediate %p)
+  1400915f0 [Finish] Hooks active.
+  14009277a SetThreadInformation
+  140092792 VirtualProtect
+  1400927a4 SetThreadPriority
+  1400927ce GetCurrentThreadId
+  1400927e4 GetModuleHandleA
+  140092848 DisableThreadLibraryCalls
+  140092864 GetCurrentThread
+  1400928ae GetThreadPriority
+  1400928de CreateFileMappingA
+  1400928f4 GetCurrentProcessId
+  14009290a GetModuleHandleW
+  140092986 GetForegroundWindow
+  14009299c GetWindowThreadProcessId
+  140092a06 _Cnd_do_broadcast_at_thread_exit
+  140092a48 D3DCompile
+  140092a54 D3DCOMPILER_47.dll
+  140092b26 _beginthreadex
+  140092b6c malloc
+  140092e80 .?AVbad_alloc@std@@
+  140093cc0 ReShade runtime hook: dxgi.dll is not loaded
+  140093cf0 ReShade runtime hook: loaded dxgi.dll does not contain the ReShade marker
+  140093d40 ReShade runtime hook: constructor pattern not found
+  140093d78 ReShade runtime hook: trampoline allocation failed
+  140093db0 ReShade runtime hook: target protection change failed
+  140093df0 ReShade runtime constructor hook installed: dxgi=%p constructor=%p trampoline=%p
+  140093e48 ReShade open_overlay hook: pattern not found
+  140093e78 ReShade open_overlay hook: trampoline allocation failed
+  140093eb0 ReShade open_overlay hook: target protection change failed
+  140093ef0 ReShade open_overlay hook installed: target=%p trampoline=%p (only the overlay opens the menu now)
+  140093f60 ReShade input mode: pattern not found (Overlay Control won't be clickable with ReShade's menu open unless ReShade's Input processing is set to block only on its
+  140094040 ReShade open_overlay: runtime has not been captured yet
+  140094078 ReShade open_overlay: not hooked (pattern not found?)
+  140094740 HideRobloxUI
+  1400948a8 Depth Debug (test)
+  1400948c0 Not connected to the game.
+  140094908 Game frame %llu, %u depth buffer(s) seen. Mode: %s
+  140094940 Use = share that depth buffer; turn on Depth Preview to see it. Auto = normal choice.
+  140094a18 depth_debug
+  140094b50 must be 32-bit depth at exactly the swap chain's resolution; MSAA 1100, single-sample 100.
+  140094f48 SetGPUThreadPriority(7)
+  140094fa0 Scheduling boost: power throttling off process=%d thread=%d, above-normal=%d, MMCSS=%s critical=%d, time-critical=%d
+  1400950a0 Roblox UI %s (hotkey).
+  1400950b8 Game scheduling boost: OpenProcess failed (%lu)
+  140095340 GPU load / per-process VRAM unavailable (performance counters not accessible).
+  140095398 GPU  Roblox
+  1400953a8 GPU  Overlay
+  1400953b8 CPU  Roblox %.1f%%   Overlay %.1f%%  (of all cores)
+  140095410 VRAM Roblox  %.0f MB  (+%.0f MB shared)
+  140095438 VRAM Overlay %.0f MB  (+%.0f MB shared), budget %.0f MB
+  140095470 Lots of shared GPU memory in use: VRAM may be full and spilling into system RAM.
+  140095530 Overlay: %5.1f FPS  (%.2f ms last frame)
+  140095560 GPU - overlay pass:     %.2f ms
+  1400955a0 GPU - ReShade effects:  not measurable (hook not installed)
+  140095640 Frames/s: presented %.0f -> published %.0f -> taken %.0f (dropped %.0f)
+  1400956a0 Overlay frame time
+  1400956b8 ##overlay
+  1400956f0 draw_gui hook: call site not found (different ReShade version?)
+  140095730 draw_gui hook: unexpected prologue at %p
+  140095760 draw_gui hook installed: target=%p trampoline=%p
+  1400957b0 CreateDXGIFactory1
+  1400957f8 Post-effects hook: probe CreateSwapChain
+  140095838 Post-effects hook: %s (real Present=%p)
+  140095860 DPI: process set to per-monitor aware (v2).
+  140095890 DPI: process awareness already fixed (%lu); thread set to per-monitor aware: %s
+  140095998 Another overlay is running (pid %lu); replacing it.
+  140095a28 load settings
+  140095bd0 RunOverlay start: %dx%d
+  140095c50 A newer overlay started; closing this one.
+  140095c80 Game process exited; closing the overlay.
+  140095cb0 DLL in Roblox is from a different MV build.
+  140095db8 No DLL shared block for pid %lu after 5 s.
+  140095fb0 DLL reported: swap chain not found (unsupported Roblox version?).
+  140096178 DLL reported: swap chain has no D3D11 device.
+  140096610 Adapter mismatch: Roblox on %ls, overlay on %ls.
+  140096648 ReShade menu: overlay never became foreground; cancelled.
+  140096688 Game window 0x%p closed; closing the overlay.
+  1400966b8 Game process no longer found; closing the overlay.
+  1400966f0 Found game window 0x%p.
+  140096708 Forced game window to front.
+  140096758 Resizing overlay swapchain %ux%u -> %ux%u.
+  1400967b0 No game frame for %llu ms; hiding the overlay until frames come back.
+  140096800 Not connected to Roblox (is MV injected?).
+  140096830 Waiting for Roblox to render its first frame...
+  140096860 Roblox stopped sending frames. If this doesn't fix itself, restart Roblox and MV.
+  1400968b8 No picture from Roblox
+  1400968d0 Overlay Control
+  1400968f0 GPU Device: %s
+  140096940 Connected
+  140096988 Show Performance window
+  1400969a0 Depth Preview
+  1400969b0 Hide Roblox UI
+  1400969c0 Hide Roblox UI: unavailable (flag not found)
+  1400969f0 Hide Roblox UI: finding flag...
+  140096a68 Hide Roblox UI Key
+  140096ab0 Exit Overlay
+  140096c60 imgui.ini
+  140096c70 imgui_log.txt
+  140096d48 Dear ImGui 1.92.9 WIP (19285)
+  140096e78 Window
+  140096ed8 SetActiveID() cancel MovingWindow
+
+  140097000 (Debug Log: Auto-disabled some ImGuiDebugLogFlags after 2 frames)
+
+  140097058 Forgot to call ImGui::NewFrame()?
+  1400979a0 [io] LockWheelingWindow() "%s"
+
+  140097ad8 Processed
+  140097b00 Code uses SetCursorPos()/SetCursorScreenPos() to extend window/parent boundaries.
+Please submit an item e.g. Dummy() afterwards in order to grow window/parent b
+  140097d10 [imgui-error] (current settings: Assert=%d, Log=%d, Tooltip=%d)
+
+  140097d58 [imgui-error] In window '%s': %s
+
+  140097d80 In window '%s': %s
+  140097f70 https://github.com/ocornut/imgui/blob/master/docs/FAQ.md#qa-usage
+  140098000 MESSAGE FROM DEAR IMGUI
+  1400980b8 [popup] ClosePopupsOverWindow("%s")
+
+  140098118 [popup] - Closing PopupID 0x%08X Window "%s"
+
+  140098190 Calling EndPopup() in wrong window!
+  1400981c0 [focus] FocusWindow("%s", UnlessBelowModal): prevented by "%s".
+
+  140098208 [focus] SetNavWindow("%s")
+
+  140098228 [focus] NavRestoreLayer: from "%s" to SetNavWindow("%s")
+
+  140098270 [nav] NavInitRequest: from NavInitWindow(), init_for_nav=%d, window="%s", layer=%d
+
+  1400982d0 [nav] NavInitRequest: ApplyResult: NavID 0x%08X in Layer %d Window "%s"
+
+  140098340 [nav] NavInitRequest: from move, window "%s", layer=%d
+
+  1400983f0 [focus] NavMoveRequest: SetNavWindow("%s")
+
+  140098420 [nav] NavMoveRequest: result NavID 0x%08X in Layer %d Window "%s"
+
+  140098488 ##NavUpdateWindowing
+  1400984b0 ##NavWindowingOverlay
+  140098550 [dragdrop] AcceptDragDropPayload(): 0x%08X: payload delivery
+
+  1400986a0 [imgui] 
+  140098880 Incorrect parameter. Did you swap 'thickness' and 'flags'?
+  140098a00 Called ImFontAtlas::Build() before ImGuiBackendFlags_RendererHasTextures got set! With new backends: you don't need to call Build().
+  140098ab0 While loading '%s'
+
+  140098ac8 Could not load font file!
+  140099230 Calling EndCombo() in wrong window!
+  140099710 Calling EndMenu() in wrong window!
+  1400998f7 0imgui_impl_win32
+  140099e40 imgui_impl_dx11
+  14009a29f CXXXXXXXXXXXXXXXXMVX:depth-copy:dPreprocessorDefi
+  1400a9418 .?AVbad_alloc@std@@
+  1400e11b8 bad allocation
+  1400e2690 CorExitProcess
+  1400e3120 R6034
+An application has made an attempt to load the C runtime library incorrectly.
+Please contact the application's support team for more information.
+
+  1400e3470 R6019
+- unable to open console device
+
+  1400e34c8 R6017
+- unexpected multithread lock error
+
+  1400e34f8 R6016
+- not enough space for thread data
+
+  1400e3628 R6002
+- floating point support not loaded
+
+  1400e3880 `local static thread guard'
+  1400e4110 GetProcessWindowStation
+  1400e4160 GetActiveWindow
+  1400ed448 .?AVbad_alloc@std@@
+  14013706c  D3D$
+  14039d110 fD3DD
+  1403b84fd FLD3D2
+  1404fe105 D3D$f
+  1405df36b D3D$f
+  140679e2e |4?D3Dt?H
+  14072d98c fD3D$L3
+  14078b91b fD3D4
+  14088bd0b PD3D<
+  1408d8e5d #D3D$
+  1409246b0 fD3D;
+  1409b41d0 fD3D$
+  1409d0251 fD3D$
+f
+  140de71b2 fD3D$ @
+  140e0ff34 +D3d$
+  140e6209b fD3D$
+  140e92bca fD3d$-
+  140eb17ed fD3D$
+  140ef0fbb l$(D3d$)H
+  140fad06c  D3D$
+  141213110 fD3DD
+  14122e4fd FLD3D2
+  141374105 D3D$f
+  14145536b D3D$f
+  1414efe2e |4?D3Dt?H
+  1415a398c fD3D$L3
+  14160191b fD3D4
+  141701d0b PD3D<
+  14174ee5d #D3D$
+  14179a6b0 fD3D;
+  14182a1d0 fD3D$
+  141846251 fD3D$
+f
+  141922a0a CreateDXGIFactory1
+  14193c7fa ././DXgi
+  14194414e D3DCompile
+  141953293 >espW
+  1419c7142 ./d3D11
+  1419c8e9e ImmSetCandidateWindow
+  1419e02d8 AvSetMmThreadCharacteristicsW
+  141d6674c D3D11CreateDeviceAndSwapChain
+  141d6f0ca DwmSetWindowAttribute
+  141d7226a ./d3DCOMpilER_47
+  141e70ee6 ESp;<
+  1420c63a4 aiMPQ
+  1422482b1 kaImU
+  14228a188 Esp0#
+  1422afa97 *uZESpw

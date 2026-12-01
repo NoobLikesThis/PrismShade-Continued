@@ -157,6 +157,17 @@ if(WIN32)
    target_compile_features(prismshade-injector PRIVATE cxx_std_17)
    target_link_libraries(prismshade-injector PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
    prismshade_windows_warnings(prismshade-injector)
+
+   # Same entry points without the requireAdministrator manifest: the runtime
+   # injector only needs rights on a same-user client, and asking for elevation
+   # makes a live test impossible from a normal desktop session.
+   add_executable(prismshade-injector-unelevated loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp loaders/MSDebugHold.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   target_compile_features(prismshade-injector-unelevated PRIVATE cxx_std_17)
+   target_link_libraries(prismshade-injector-unelevated PRIVATE prismshade_windows_transport prismshade_windows_pipe d3d11)
+   prismshade_windows_warnings(prismshade-injector-unelevated)
+   if(MSVC)
+      target_link_options(prismshade-injector-unelevated PRIVATE "/MANIFESTUAC:level='asInvoker'")
+   endif()
    add_executable(injector WIN32 controller/MSWindowsController.cpp platform/MSLogCrypto.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
