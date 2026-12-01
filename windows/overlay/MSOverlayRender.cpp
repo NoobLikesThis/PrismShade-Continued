@@ -268,6 +268,15 @@ void OverlayRender::draw_menu()
    }
 }
 
+void OverlayRender::present()
+{
+   if (!swap_) return;
+   try {
+      swap_->Present(0, 0);
+   } catch (...) {
+   }
+}
+
 bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
@@ -295,7 +304,32 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
+   // The engine caches views of the frame's textures; a live one makes
+   // ResizeBuffers fail with DXGI_ERROR_INVALID_CALL. Ask it to drop them first.
+   if (HMODULE engine = GetModuleHandleW(L"PrismShadeEngine.dll")) {
+      using ReleaseFn = void (*)();
+      const auto release = reinterpret_cast<ReleaseFn>(reinterpret_cast<void *>(
+         GetProcAddress(engine, "PrismShadeReleaseTargets")));
+      if (release != nullptr) {
+         release();
+      }
+   }
    MS_INIT_CHECK("resize-buffers", swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0));
+   // Menu target, recreated with the swap chain so the menu never holds a
+   // back-buffer view across a resize.
+   {
+      D3D11_TEXTURE2D_DESC menuDesc{};
+      menuDesc.Width = widthUsed;
+      menuDesc.Height = heightUsed;
+      menuDesc.MipLevels = 1;
+      menuDesc.ArraySize = 1;
+      menuDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      menuDesc.SampleDesc.Count = 1;
+      menuDesc.Usage = D3D11_USAGE_DEFAULT;
+      menuDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      menuTexture_.Reset();
+      device_->CreateTexture2D(&menuDesc, nullptr, menuTexture_.ReleaseAndGetAddressOf());
+   }
    Pointer<ID3D11Texture2D> backbuffer;
    MS_INIT_CHECK("get-buffer", swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())));
    MS_INIT_CHECK("create-rtv", device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()));
@@ -1201,14 +1235,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          static_cast<unsigned long long>(presented_));
    }
 
-   // The menu draws on the back buffer from here, in the overlay's own frame: the
-   // UI is ours and does not depend on the engine's per-frame entry being reached.
-   if (drawMenu_ != nullptr) {
-      Pointer<ID3D11Texture2D> menuTarget;
-      if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(menuTarget.GetAddressOf())))) {
-         drawMenu_(menuTarget.Get());
-      }
-   }
 
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
@@ -1266,6 +1292,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // runs in every mode - it is the same function that reports draw=…ms.
    if (drawMenu_ != nullptr) {
       drawMenu_(nullptr);
+   }
+   // The menu goes on the finished frame, immediately before it is presented:
+   // drawn after Present it never reached the screen, which is exactly the
+   // "menu=1 but nothing visible" case.
+   if (drawMenu_ != nullptr && menuTexture_) {
+      try {
+         drawMenu_(menuTexture_.Get());
+         Pointer<ID3D11Texture2D> back;
+         if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(back.GetAddressOf())))) {
+            context_->CopyResource(back.Get(), menuTexture_.Get());
+         }
+      } catch (...) {
+      }
    }
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;

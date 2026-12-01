@@ -2969,6 +2969,14 @@ bool MSEffectRuntime::load_effects(uint32_t width, uint32_t height, std::string 
    return impl_->load_effects(width, height, errors);
 }
 
+void MSEffectRuntime::release_frame_targets() {
+   impl_->color_source.Reset();
+   impl_->backbuffer_rtv.Reset();
+   impl_->color_srv.Reset();
+   impl_->depth_source.Reset();
+   impl_->depth_srv.Reset();
+}
+
 bool MSEffectRuntime::effects_ready() const {
    return impl_->effects_loaded;
 }

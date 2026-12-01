@@ -106,6 +106,10 @@ public:
    // builds its device resources. Errors from one effect do not stop the rest;
    // the combined text is returned and kept for last_errors().
    bool load_effects(uint32_t width, uint32_t height, std::string *errors = nullptr);
+   // Drops every cached view of the frame's textures. A swap chain cannot be
+   // resized while one of them is alive.
+   void release_frame_targets();
+
    bool effects_ready() const;
    // Drops built resources and compiles again on the next render.
    void reload();

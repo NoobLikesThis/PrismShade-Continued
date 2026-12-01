@@ -428,6 +428,12 @@ void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
    log_line("menu: drawn");
 }
 
+void proxy_effects_release_targets() {
+   if (host().runtime != nullptr) {
+      host().runtime->release_frame_targets();
+   }
+}
+
 void proxy_effects_shutdown() {
    if (!host().initialized) {
       return;

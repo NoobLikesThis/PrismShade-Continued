@@ -28,6 +28,8 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                            ID3D11Texture2D *depth, std::uint64_t frame);
 
+void proxy_effects_release_targets();
+
 void proxy_effects_shutdown();
 
 // Draws only the menu, on the back buffer the overlay composed. The overlay calls

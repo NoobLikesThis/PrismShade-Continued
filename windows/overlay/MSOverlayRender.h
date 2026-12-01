@@ -92,6 +92,8 @@ public:
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
    // Called by the overlay after draw(); draws the menu on the back buffer.
    void draw_menu();
+   // Presents the menu on its own when no captured frame was drawn this pass.
+   void present();
    // The device and context the engine is initialised on.
    ID3D11Device *engine_device() const { return device_.Get(); }
    ID3D11DeviceContext *engine_context() const { return context_.Get(); }
@@ -171,6 +173,9 @@ private:
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
+   // The menu renders here, never into the swap-chain buffer: a menu holding a
+   // back-buffer view made ResizeBuffers fail with DXGI_ERROR_INVALID_CALL.
+   Pointer<ID3D11Texture2D> menuTexture_;
    // Static: a renderer is recreated when the adapter or the mode changes, and
    // the bindings must survive that - a per-instance pointer left the loop
    // drawing with no menu and no engine.

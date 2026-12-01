@@ -1369,6 +1369,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // call is reached in every mode, including the captured path with frame
          // generation off.
          renderer->draw_menu();
+         // With no captured frame nothing was presented, so the menu never reached
+         // the screen. Present it here.
+         if (!drew) {
+            renderer->present();
+         }
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
