@@ -174,6 +174,8 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
    g_imgui_ready = true;
    g_initialized = true;
    menu_state("init ok");
+   // Open on start: the UI is what the person came for, and Home still toggles it.
+   toggle_menu();
 
    // Registered here rather than polled: the window is click-through, so a global
    // key is the only way the overlay can hear Home.

@@ -947,6 +947,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fflush(log);
          }
          renderingAdapter = adapter;
+         // One menu draw right here: it proves the export, the device and the
+         // addon are wired before any capture frame exists.
+         renderer->draw_menu();
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "1" : "default");
@@ -1469,6 +1472,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          static ULONGLONG frameLoggedAt = 0;
          static std::uint64_t previousPresented = 0;
          static std::uint64_t previousCaptured = 0;
+
+         // The menu is drawn here, once per loop iteration, whether or not a frame
+         // was captured: the UI belongs to the overlay and must not depend on the
+         // game handing us colour.
+         renderer->draw_menu();
 
          RECT client{};
          GetClientRect(window, &client);
