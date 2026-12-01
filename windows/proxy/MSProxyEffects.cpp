@@ -198,16 +198,11 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    // ReShade compiles its library on a worker and keeps presenting; this does the
    // same. Until the thread finishes, the draw entry renders nothing and the
    // overlay keeps drawing the captured frame.
-   host().loader = std::thread([width, height] {
-      std::string load_errors;
-      if (!host().runtime->load_effects(width, height, &load_errors)) {
-         log_line(("engine: effect load failed: " + load_errors).c_str());
-      } else if (!load_errors.empty()) {
-         log_line(load_errors.c_str());
-      }
-      host().effects_ready.store(true);
-      log_line("engine: effects ready");
-   });
+   if (!host().runtime->load_effects(width, height, &errors)) {
+      log_line(("engine: effect load failed: " + errors).c_str());
+   } else if (!errors.empty()) {
+      log_line(errors.c_str());
+   }
 
    host().addon_directory = directory.wstring();
    host().config_path = config.wstring();
@@ -289,7 +284,28 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
    if (FAILED(swapchain->GetDesc(&description))) {
       return false;
    }
-   return initialize(swapchain, device, context, description.BufferDesc.Width, description.BufferDesc.Height);
+   // The whole initialise - runtime, menu, and the effect library - runs on this
+   // worker, as ReShade's does. Nothing the engine does can then hold the overlay's
+   // frame loop; the draw entry waits on the flag.
+   host().effects_ready.store(false);
+   host().loader = std::thread([swapchain, device, context,
+                                width = description.BufferDesc.Width,
+                                height = description.BufferDesc.Height] {
+      // An exception escaping this thread is std::terminate, and terminate inside
+      // the overlay reads as a crash in VCRUNTIME with no name on it. Catch here
+      // and the message says which call threw.
+      bool ok = false;
+      try {
+         ok = initialize(swapchain, device, context, width, height);
+      } catch (const std::exception &error) {
+         log_line((std::string("engine: init threw: ") + error.what()).c_str());
+      } catch (...) {
+         log_line("engine: init threw an unknown exception");
+      }
+      log_line(ok ? "engine: init worker done" : "engine: init worker failed");
+      host().effects_ready.store(ok);
+   });
+   return true;
 }
 
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
@@ -308,13 +324,12 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       return;
    }
 
-   if (!initialize(swapchain, device, context, description.BufferDesc.Width, description.BufferDesc.Height)) {
+   // The worker owns initialisation. The render thread must not call it too: two
+   // threads in the same runtime was the 0xFFFFFFFF dereference this run caught.
+   if (!host().effects_ready.load()) {
       return;
    }
-
-   // The menu draws whether or not the library has finished compiling: the host
-   // and the runtime are up, and a menu that waits on 641 shaders looks broken.
-   const bool effectsReady = host().effects_ready.load();
+   const bool effectsReady = true;
 
    if (description.BufferDesc.Width != host().width || description.BufferDesc.Height != host().height) {
       std::string errors;

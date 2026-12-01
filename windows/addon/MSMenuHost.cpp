@@ -27,7 +27,10 @@ WNDPROC g_original_window_proc = nullptr;
 bool g_initialized = false;
 bool g_imgui_ready = false;
 bool g_overlay_key_down = false;
-std::mutex g_imgui_mutex;
+// Recursive: the window procedure can run while a render already holds this -
+// a plain mutex throws std::system_error("resource deadlock would occur") and
+// the overlay dies on it.
+std::recursive_mutex g_imgui_mutex;
 
 ComPtr<ID3D11Texture2D> g_backbuffer_source;
 ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
@@ -44,7 +47,7 @@ void toggle_menu() {
 
 LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
    if (g_initialized) {
-      std::lock_guard<std::mutex> lock(g_imgui_mutex);
+      std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
 
@@ -190,7 +193,7 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
       return;
    }
 
-   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
 
    if (backbuffer != g_backbuffer_source.Get() || g_backbuffer_view == nullptr) {
       g_backbuffer_source = backbuffer;
@@ -250,13 +253,13 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuOpen() {
-   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
 
    return menu_open();
 }
 
 extern "C" __declspec(dllexport) void PrismShadeMenuToggle() {
-   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
 
    toggle_menu();
 }
