@@ -1,4 +1,4 @@
-﻿<#
+<#
     Builds the spoofed distribution: one folder, out/spoofed, holding one
     PrismShade.exe that carries the whole kit inside itself.
 
@@ -291,7 +291,10 @@ foreach ($name in $wanted) {
         # The depth stub ships under a name the client already loads: the kit's
         # graphics_cache.dll is PrismShadeDepthStub.dll. Without the alias the pack
         # warns "missing" and the depth route has no image to map.
-        $aliases = if ($name -eq "graphics_cache.dll") { @("PrismShadeDepthStub.dll") } else { @() }
+        # graphics_cache.dll is the stub image whose delivery tail is measured good
+        # (docs/re/delivery-tail.md). A rebuilt stub has a different tail and hangs
+        # the client, so this one is never pulled from the build output.
+        $aliases = @()
         @(
             (Join-Path $normalArtifacts $name),
             (Join-Path $normalRelease $name),
