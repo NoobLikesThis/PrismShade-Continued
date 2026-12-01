@@ -253,10 +253,18 @@ P ps(V input) {
 #define MS_INIT_CHECK(name, call) do { const HRESULT ms_hr = (call); init_step(name, ms_hr); if (!succeeded(ms_hr)) return false; } while (0)
 void OverlayRender::draw_menu()
 {
-   if (drawMenu_ == nullptr || !swap_) return;
-   Pointer<ID3D11Texture2D> target;
-   if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(target.GetAddressOf())))) {
-      drawMenu_(target.Get());
+   // Nothing here may run before the renderer is fully built, and nothing here
+   // may take the process down: an exception escaping this call is the
+   // 0xc0000409 in ucrtbase that killed the overlay.
+   if (drawMenu_ == nullptr || !swap_ || !device_ || !context_ || !output_) {
+      return;
+   }
+   try {
+      Pointer<ID3D11Texture2D> target;
+      if (SUCCEEDED(swap_->GetBuffer(0, IID_PPV_ARGS(target.GetAddressOf())))) {
+         drawMenu_(target.Get());
+      }
+   } catch (...) {
    }
 }
 
