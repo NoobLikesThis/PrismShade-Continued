@@ -22,6 +22,7 @@ namespace {
 using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
+using MenuToggleFn = void (*)();
 
 struct Host {
    std::unique_ptr<MSEffectRuntime> runtime;
@@ -29,6 +30,7 @@ struct Host {
    MenuInitFn menu_init = nullptr;
    MenuRenderFn menu_render = nullptr;
    MenuShutdownFn menu_shutdown = nullptr;
+   MenuToggleFn menu_toggle = nullptr;
    std::wstring addon_directory;
    std::wstring config_path;
    bool initialized = false;
@@ -125,6 +127,7 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "PrismShadeMenuInit"));
    host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
+   host().menu_toggle = reinterpret_cast<MenuToggleFn>(GetProcAddress(host().addon, "PrismShadeMenuToggle"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -354,6 +357,18 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       loggedDepth = depthState;
       log_line(depthState ? "depth: scene depth bound to the engine"
                           : "depth: no scene depth yet; waiting on the producer");
+   }
+
+   // Home opens and closes the menu. Global key state, so it works whether the
+   // game or our window holds the focus; ReShade used to read it for us.
+   if (host().menu_toggle != nullptr) {
+      static bool homeDown = false;
+      const bool down = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
+      if (down && !homeDown) {
+         host().menu_toggle();
+         log_line("menu: Home");
+      }
+      homeDown = down;
    }
 
    if (host().addon_ready) {
