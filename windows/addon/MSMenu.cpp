@@ -3505,9 +3505,6 @@ void draw_about()
                              "loaded. Switching, editing and presets go through the PrismShade engine; the advanced view "
                              "is its full editor.");
       ImGui::Spacing();
-      ImGui::TextUnformatted("Engine, menu and hooks are PrismShade. Built with Dear ImGui by Omar Cornut (MIT) and "
-                             "MinHook by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
-      ImGui::Spacing();
 
       if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
          open_url(kWebsite);
@@ -3669,7 +3666,7 @@ constexpr PageEntry kBasePages[] = {
     "What the game, the overlay and the display are doing."},
    {Page::settings, "Settings", "Settings",
     "Where the overlay sits, how it opens and what it does at start-up."},
-   {Page::about, "About", "About", "Version, credits and the folders this build reads."},
+   {Page::about, "About", "About", "Version and the folders this build reads."},
 };
 
 constexpr PageEntry kDlss5Page = {
