@@ -161,7 +161,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   </button>
                </Row>
             )}
-            <Row title="Open a folder" text="Presets and effects live beside the overlay, where ReShade put them.">
+            <Row title="Open a folder" text="Presets and effects live beside the overlay, in the kit folder.">
                <button type="button" className="button" onClick={() => void open("kit")}>
                   Kit
                </button>

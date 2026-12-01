@@ -6,8 +6,8 @@ const SCENES = [
    { name: "rendering", label: "Rendering" },
    { name: "failed", label: "Failed" },
    { name: "setup", label: "No kit" },
-   { name: "noreshade", label: "No ReShade" },
-   { name: "limited", label: "Limited ReShade" },
+   { name: "noreshade", label: "No engine" },
+   { name: "limited", label: "Limited engine" },
 ] as const;
 
 // Only shown in the browser preview, where there is no real app to restart.

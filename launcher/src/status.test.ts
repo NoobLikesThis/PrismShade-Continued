@@ -39,8 +39,8 @@ describe("heroFor", () => {
       expect(hero.tone).toBe("bad");
    });
 
-   it("sends a missing ReShade to its download, but not for the NVIDIA kit", () => {
-      expect(heroFor({ ...FULL_KIT, reshade: false }, session(false, "idle")).action.kind).toBe("getReshade");
+   it("asks for the kit folder when the engine is missing, but not for the NVIDIA kit", () => {
+      expect(heroFor({ ...FULL_KIT, reshade: false }, session(false, "idle")).action.kind).toBe("chooseKit");
       expect(heroFor({ ...FULL_KIT, reshade: false, nvidia: true }, session(false, "idle")).action.kind).toBe("start");
    });
 
@@ -73,17 +73,17 @@ describe("stepsFor", () => {
       expect(steps.map((step) => step.state)).toEqual(["ok", "ok", "ok", "ok", "ok"]);
    });
 
-   it("warns when ReShade is the regular build", () => {
+   it("warns when the menu is the limited build", () => {
       const steps = stepsFor({ ...FULL_KIT, addon: "limitedBuild" }, null, session(false, "idle"));
       const addon = steps.find((step) => step.id === "addon");
 
       expect(addon?.state).toBe("warn");
-      expect(addon?.action?.kind).toBe("getReshade");
+      expect(addon?.action).toBeNull();
    });
 
-   it("treats ReShade as optional for the NVIDIA kit", () => {
+   it("waits on the engine for the NVIDIA kit instead of calling it missing", () => {
       const steps = stepsFor({ ...FULL_KIT, nvidia: true, reshade: false }, null, session(false, "idle"));
 
-      expect(steps.find((step) => step.id === "reshade")?.state).toBe("wait");
+      expect(steps.find((step) => step.id === "engine")?.state).toBe("wait");
    });
 });

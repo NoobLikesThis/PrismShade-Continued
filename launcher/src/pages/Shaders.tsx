@@ -122,7 +122,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                <h2>Explore collections</h2>
                <span className="muted">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
             </div>
-            <p className="muted">Grouped by their GitHub project. Downloaded effects keep their shared headers and textures. No separate ReShade setup.</p>
+            <p className="muted">Grouped by their GitHub project. Downloaded effects keep their shared headers and textures. No separate setup.</p>
             <p className="effects-note">Licenses and compatibility vary by project. Scene depth comes from inside the client and is on for every session, so depth-reading effects such as ambient occlusion and reflections work as they were written.</p>
 
             <div className="search">

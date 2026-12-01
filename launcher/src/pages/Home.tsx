@@ -89,8 +89,6 @@ export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefres
             if (folder !== null) {
                await setKitDir(folder);
             }
-         } else if (action.kind === "getReshade") {
-            await openPlace("reshade");
          } else if (action.kind === "start") {
             await startSession();
          } else if (action.kind === "openOverlay") {

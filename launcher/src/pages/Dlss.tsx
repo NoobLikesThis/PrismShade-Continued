@@ -225,7 +225,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
             </p>
             <p className="muted">
                Motion vectors come from the effect's own estimator (<code>DLSS5_MV_PROVIDER=5</code>), which is written
-               into the kit's <code>ReShade.ini</code> on install. The technique is added to the preset as{" "}
+               into the kit's settings file on install. The technique is added to the preset as{" "}
                <code>DLSS5_Feed@DLSS5_Feed.fx</code>.
             </p>
          </section>

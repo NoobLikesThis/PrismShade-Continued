@@ -4,7 +4,6 @@ export type Tone = "idle" | "live" | "warn" | "bad";
 
 export type Action =
    | { kind: "chooseKit"; label: string }
-   | { kind: "getReshade"; label: string }
    | { kind: "start"; label: string }
    | { kind: "openOverlay"; label: string }
    | { kind: "none"; label: string };
@@ -22,7 +21,7 @@ export interface Hero {
 export type StepState = "ok" | "todo" | "warn" | "wait" | "bad";
 
 export interface Step {
-   id: "kit" | "reshade" | "addon" | "roblox" | "session";
+   id: "kit" | "engine" | "addon" | "roblox" | "session";
    title: string;
    detail: string;
    state: StepState;
@@ -33,7 +32,10 @@ function kitReady(kit: KitStatus): boolean {
    return kit.dir !== null && kit.injector && kit.overlay;
 }
 
-function reshadeMissing(kit: KitStatus): boolean {
+// The kit's own effect engine, shipped as dxgi.dll. `reshade` is the field the
+// kit reader fills for "an effect runtime image is beside the overlay"; it is our
+// engine now, not ReShade.
+function engineMissing(kit: KitStatus): boolean {
    return !kit.nvidia && !kit.reshade;
 }
 
@@ -61,12 +63,12 @@ export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false
       };
    }
 
-   if (reshadeMissing(kit)) {
+   if (engineMissing(kit)) {
       return {
          tone: "warn",
-         kicker: "ReShade needed",
-         text: `Install ReShade for ${kit.overlayName ?? "the overlay"} with the full add-on support download, and choose DirectX 10/11/12.`,
-         action: { kind: "getReshade", label: "Get ReShade" },
+         kicker: "Engine missing",
+         text: "The PrismShade engine is not beside the overlay. Re-extract the whole kit into one folder.",
+         action: { kind: "chooseKit", label: "Choose kit folder" },
          canStop: false,
          energy: 0.24,
       };
@@ -177,9 +179,9 @@ export function sessionChip(running: boolean, stage: Stage): Chip {
 
 const ADDON_TEXT: Record<KitStatus["addon"], string> = {
    unknown: "Not checked yet - the overlay hasn't run this session yet.",
-   loaded: "Loaded by ReShade. The PrismShade menu is active.",
-   limitedBuild: "ReShade is installed but it's the standard build, not the add-on build. Re-install ReShade: in the installer, browse to overlay.exe in this folder and pick Direct3D 10/11/12.",
-   notLoaded: "ReShade has not confirmed that the PrismShade menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",
+   loaded: "Loaded by the PrismShade engine. The menu is active.",
+   limitedBuild: "The menu is the limited build. Re-extract the full kit.",
+   notLoaded: "The engine has not confirmed that the PrismShade menu initialized. Check Diagnostics for the overlay error; a missing add-on entry alone does not identify the cause.",
 };
 
 // The checklist on Home, each line with what to do when it is not done.
@@ -200,15 +202,13 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
    });
 
    steps.push({
-      id: "reshade",
-      title: "ReShade",
-      detail: kit.nvidia
-         ? "Optional for the NVIDIA kit."
-         : kit.reshade
-           ? "Bundled with this kit."
-           : "ReShade is missing. Re-extract the zip, or run the ReShade add-on build installer and select overlay.exe in this folder with Direct3D 10/11/12.",
+      id: "engine",
+      title: "PrismShade engine",
+      detail: kit.reshade
+         ? "Bundled with this kit."
+         : "The engine is missing from the kit folder. Re-extract the whole zip into one folder.",
       state: kit.reshade ? "ok" : kit.nvidia ? "wait" : "todo",
-      action: kit.reshade ? null : { kind: "getReshade", label: "Get ReShade add-on build" },
+      action: null,
    });
 
    const addonState: StepState =
@@ -219,7 +219,7 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
       title: "PrismShade menu",
       detail: kit.addonFile ? ADDON_TEXT[kit.addon] : "PrismShade.addon is not in the kit folder.",
       state: addonState,
-      action: kit.addon === "limitedBuild" ? { kind: "getReshade", label: "Get ReShade" } : null,
+      action: null,
    });
 
    steps.push({
