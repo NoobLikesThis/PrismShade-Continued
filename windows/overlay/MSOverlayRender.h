@@ -84,6 +84,12 @@ public:
    // to spend its depth passes on. ReShade's effects still get the client's
    // surface through the add-on's own binding.
    bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
+   // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
+   using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
+   void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
+   // The device and context the engine is initialised on.
+   ID3D11Device *engine_device() const { return device_.Get(); }
+   ID3D11DeviceContext *engine_context() const { return context_.Get(); }
    bool check_color();
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.
@@ -160,6 +166,7 @@ private:
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
+   DrawFrameFn drawFrame_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;

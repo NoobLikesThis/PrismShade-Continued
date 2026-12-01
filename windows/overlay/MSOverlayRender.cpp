@@ -1175,6 +1175,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
 
    const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
 
+   // The engine draws on the back buffer here, from the loop that owns it. No
+   // Present hook, no vtable write: the host that hung was initialising inside a
+   // hooked Present on the thread that was already mid-frame.
+   if (drawFrame_ != nullptr) {
+      ID3D11Texture2D *scene = depth_ ? depth_.Get() : sharedDepth_.Get();
+      drawFrame_(swap_.Get(), device_.Get(), context_.Get(), scene,
+         static_cast<unsigned long long>(presented_));
+   }
+
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.

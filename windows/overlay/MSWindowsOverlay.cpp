@@ -920,17 +920,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             fatal = true;
             break;
          }
-         // The chain exists now, so the engine can take it: same call the proxy
-         // makes when it is loaded as dxgi, without the name or the import.
+         // ReShade's slot, exactly: initialise here, between the swapchain being
+         // created and the first frame, when no frame is in flight. Then the draw
+         // entry only draws.
          if (engineModule != nullptr) {
-            using AttachFn = int (*)(void *);
-            const auto attach = reinterpret_cast<AttachFn>(reinterpret_cast<void *>(
-               GetProcAddress(engineModule, "PrismShadeAttachSwapchain")));
-            if (attach != nullptr) {
-               const int attached = attach(renderer->swapchain());
-               std::fprintf(log, "ENGINE attach swapchain result=%d\n", attached);
+            using InitFn = int (*)(void *, void *, void *);
+            using DrawFn = int (*)(void *, void *, void *, void *, unsigned long long);
+            const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeInitEngine")));
+            const auto draw_frame = reinterpret_cast<DrawFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeDrawFrame")));
+            if (init != nullptr && draw_frame != nullptr) {
+               const int ready = init(renderer->swapchain(), renderer->engine_device(), renderer->engine_context());
+               std::fprintf(log, "ENGINE init=%d\n", ready);
+               renderer->set_draw_frame(draw_frame);
             } else {
-               std::fputs("ENGINE attach: PrismShadeAttachSwapchain is not exported\n", log);
+               std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
             std::fflush(log);
          }

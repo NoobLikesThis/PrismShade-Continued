@@ -9,6 +9,8 @@
 #include <cstring>
 #include <filesystem>
 #include <memory>
+#include <atomic>
+#include <thread>
 #include <string>
 #include <algorithm>
 #include <vector>
@@ -31,6 +33,10 @@ struct Host {
    std::wstring config_path;
    bool initialized = false;
    bool addon_ready = false;
+   // The effect library compiles on its own thread: 641 shaders inline stopped the
+   // overlay's frame loop long enough to read as a hang.
+   std::thread loader;
+   std::atomic<bool> effects_ready{false};
    uint32_t width = 0;
    uint32_t height = 0;
    LARGE_INTEGER frequency = {};
@@ -133,12 +139,17 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    if (host().initialized) {
       return true;
    }
+   // One line per stage: the freeze this is chasing happens before the runtime
+   // writes anything, so the last line names the call that blocked.
+   log_line("initialize: begin");
 
    std::filesystem::path directory = module_directory();
+   log_line("initialize: directory");
    std::filesystem::path config = pick_config(directory);
    host().runtime = std::make_unique<MSEffectRuntime>();
    std::string errors;
 
+   log_line("initialize: runtime");
    if (!host().runtime->initialize(device, context, &errors)) {
       log_line(("engine: initialize failed: " + errors).c_str());
       return false;
@@ -181,11 +192,19 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       }
    }
 
-   if (!host().runtime->load_effects(width, height, &errors)) {
-      log_line(("engine: effect load failed: " + errors).c_str());
-   } else if (!errors.empty()) {
-      log_line(errors.c_str());
-   }
+   // ReShade compiles its library on a worker and keeps presenting; this does the
+   // same. Until the thread finishes, the draw entry renders nothing and the
+   // overlay keeps drawing the captured frame.
+   host().loader = std::thread([width, height] {
+      std::string load_errors;
+      if (!host().runtime->load_effects(width, height, &load_errors)) {
+         log_line(("engine: effect load failed: " + load_errors).c_str());
+      } else if (!load_errors.empty()) {
+         log_line(load_errors.c_str());
+      }
+      host().effects_ready.store(true);
+      log_line("engine: effects ready");
+   });
 
    host().addon_directory = directory.wstring();
    host().config_path = config.wstring();
@@ -259,6 +278,17 @@ ID3D11Texture2D *overlay_depth_texture() {
    return SUCCEEDED(cast) ? texture : nullptr;
 }
 
+bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
+   if (swapchain == nullptr || device == nullptr || context == nullptr) {
+      return false;
+   }
+   DXGI_SWAP_CHAIN_DESC description = {};
+   if (FAILED(swapchain->GetDesc(&description))) {
+      return false;
+   }
+   return initialize(swapchain, device, context, description.BufferDesc.Width, description.BufferDesc.Height);
+}
+
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                            ID3D11Texture2D *depth, std::uint64_t frame) {
    if (swapchain == nullptr || device == nullptr || context == nullptr) {
@@ -278,6 +308,10 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    if (!initialize(swapchain, device, context, description.BufferDesc.Width, description.BufferDesc.Height)) {
       return;
    }
+
+   // The menu draws whether or not the library has finished compiling: the host
+   // and the runtime are up, and a menu that waits on 641 shaders looks broken.
+   const bool effectsReady = host().effects_ready.load();
 
    if (description.BufferDesc.Width != host().width || description.BufferDesc.Height != host().height) {
       std::string errors;
@@ -310,7 +344,9 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       scene = borrowed.Get();
    }
 
-   host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
+   if (effectsReady) {
+      host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
+   }
 
    static int loggedDepth = -1;
    const int depthState = scene != nullptr ? 1 : 0;
@@ -328,6 +364,10 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 void proxy_effects_shutdown() {
    if (!host().initialized) {
       return;
+   }
+
+   if (host().loader.joinable()) {
+      host().loader.join();
    }
 
    if (host().addon_ready && host().menu_shutdown != nullptr) {

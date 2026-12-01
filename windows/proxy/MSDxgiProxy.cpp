@@ -771,6 +771,24 @@ HRESULT WINAPI proxy_d3d11_create_device_and_swapchain(IDXGIAdapter *adapter, D3
 // Entry the depth host calls inside the client after LoadLibrary.  Present and
 // the shader slot are exchanged on copies of the client's own tables, so this
 // writes no code page and allocates nothing in an image region.
+extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void *device, void *context)
+{
+   return prismshade::windows::proxy_effects_init(static_cast<IDXGISwapChain *>(swapchain),
+      static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context)) ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int PrismShadeDrawFrame(void *swapchain, void *device, void *context,
+   void *depth, unsigned long long frame)
+{
+   // Called by the overlay from its own frame loop. No hook, no vtable write, and
+   // no work triggered from inside a Present: the engine initialises on the first
+   // frame the overlay draws.
+   prismshade::windows::proxy_effects_present(static_cast<IDXGISwapChain *>(swapchain),
+      static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context),
+      static_cast<ID3D11Texture2D *>(depth), frame);
+   return 1;
+}
+
 __declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
 {
    // Started here, not in DllMain: creating a thread under the loader lock is

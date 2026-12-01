@@ -18,6 +18,11 @@
 
 namespace prismshade::windows {
 
+// Initialises the engine on the device the overlay just created. Called once,
+// between the swapchain being created and the first frame being drawn - the
+// point ReShade held, and the only point where no frame is in flight.
+bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context);
+
 // Called once per Present, on the render thread. `depth` is the scene depth the
 // proxy scored this frame, or null when it has not found one.
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
