@@ -1,0 +1,288 @@
+﻿// Offscreen positive control for the Direct3D 11 render half. It builds a
+// small device, clears a colour and a depth texture, and checks what three
+// effects write back:
+//   runtime.fx    presented colour -> back buffer copy -> render target -> present
+//   texture_test.fx  a PPM from the texture search path
+//   depth_test.fx    the supplied depth buffer as the DEPTH semantic
+
+#include "MSEffectRuntime.h"
+
+#include <wrl/client.h>
+
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+constexpr uint32_t kWidth = 128;
+constexpr uint32_t kHeight = 128;
+
+int failures = 0;
+
+void check(bool condition, const char *what) {
+   if (condition) {
+      std::printf("ok   %s\n", what);
+   } else {
+      std::printf("FAIL %s\n", what);
+      failures++;
+   }
+}
+
+bool close_to(float actual, float expected, float tolerance = 2.5f / 255.0f) {
+   return std::fabs(actual - expected) <= tolerance;
+}
+
+bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &context) {
+   D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
+   D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+
+   HRESULT result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels,
+                                      static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                      device.ReleaseAndGetAddressOf(), &level,
+                                      context.ReleaseAndGetAddressOf());
+
+   if (FAILED(result)) {
+      result = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels,
+                                 static_cast<UINT>(std::size(levels)), D3D11_SDK_VERSION,
+                                 device.ReleaseAndGetAddressOf(), &level,
+                                 context.ReleaseAndGetAddressOf());
+   }
+
+   return SUCCEEDED(result);
+}
+
+bool read_center(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *texture,
+                 float rgba[4]) {
+   D3D11_TEXTURE2D_DESC desc = {};
+   texture->GetDesc(&desc);
+
+   desc.BindFlags = 0;
+   desc.Usage = D3D11_USAGE_STAGING;
+   desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   desc.MiscFlags = 0;
+   desc.SampleDesc.Count = 1;
+
+   ComPtr<ID3D11Texture2D> staging;
+
+   if (FAILED(device->CreateTexture2D(&desc, nullptr, staging.ReleaseAndGetAddressOf()))) {
+      return false;
+   }
+
+   context->CopyResource(staging.Get(), texture);
+
+   D3D11_MAPPED_SUBRESOURCE mapped = {};
+
+   if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+      return false;
+   }
+
+   const uint8_t *row = static_cast<const uint8_t *>(mapped.pData)
+      + static_cast<size_t>(desc.Height / 2) * mapped.RowPitch;
+   const uint8_t *pixel = row + static_cast<size_t>(desc.Width / 2) * 4;
+
+   for (int channel = 0; channel < 4; channel++) {
+      rgba[channel] = pixel[channel] / 255.0f;
+   }
+
+   context->Unmap(staging.Get(), 0);
+
+   return true;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+   if (argc < 2) {
+      std::printf("usage: prismfx-runtime-test <effects directory>\n");
+      return 1;
+   }
+
+   std::string effects_directory = argv[1];
+
+   ComPtr<ID3D11Device> device;
+   ComPtr<ID3D11DeviceContext> context;
+
+   if (!create_device(device, context)) {
+      std::printf("FAIL could not create a Direct3D 11 device\n");
+      return 1;
+   }
+
+   D3D11_TEXTURE2D_DESC color_desc = {};
+   color_desc.Width = kWidth;
+   color_desc.Height = kHeight;
+   color_desc.MipLevels = 1;
+   color_desc.ArraySize = 1;
+   color_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   color_desc.SampleDesc.Count = 1;
+   color_desc.Usage = D3D11_USAGE_DEFAULT;
+   color_desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+   ComPtr<ID3D11Texture2D> color;
+
+   if (FAILED(device->CreateTexture2D(&color_desc, nullptr, color.ReleaseAndGetAddressOf()))) {
+      std::printf("FAIL could not create the colour texture\n");
+      return 1;
+   }
+
+   D3D11_TEXTURE2D_DESC depth_desc = color_desc;
+   depth_desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+   depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+   ComPtr<ID3D11Texture2D> depth;
+
+   if (FAILED(device->CreateTexture2D(&depth_desc, nullptr, depth.ReleaseAndGetAddressOf()))) {
+      std::printf("FAIL could not create the depth texture\n");
+      return 1;
+   }
+
+   ComPtr<ID3D11RenderTargetView> color_view;
+   ComPtr<ID3D11DepthStencilView> depth_view;
+   device->CreateRenderTargetView(color.Get(), nullptr, color_view.ReleaseAndGetAddressOf());
+   device->CreateDepthStencilView(depth.Get(), nullptr, depth_view.ReleaseAndGetAddressOf());
+
+   const float clear_color[4] = {0.4f, 0.6f, 0.8f, 1.0f};
+   context->ClearRenderTargetView(color_view.Get(), clear_color);
+   context->ClearDepthStencilView(depth_view.Get(), D3D11_CLEAR_DEPTH, 0.5f, 0);
+
+   MSEffectRuntime runtime;
+   std::string errors;
+
+   check(runtime.initialize(device.Get(), context.Get(), &errors), "engine initialized");
+
+   MSEffectRuntimeSettings settings;
+   settings.effect_search_paths.push_back(effects_directory);
+   settings.texture_search_paths.push_back(effects_directory);
+   runtime.set_settings(settings);
+
+   bool loaded = runtime.load_effects(kWidth, kHeight, &errors);
+   check(loaded, "effects compiled and built");
+
+   if (!errors.empty()) {
+      std::printf("--- engine messages ---\n%s", errors.c_str());
+   }
+
+   {
+      std::ofstream preset("runtime-test.ini", std::ios::trunc);
+      preset << "Techniques=RuntimeTest@runtime.fx\n";
+      preset << "TechniqueSorting=RuntimeTest@runtime.fx\n";
+      preset << "[runtime.fx]\n";
+      preset << "Scale=0.5\n";
+      preset << "Tint=1.0,0.5\n";
+   }
+
+   check(runtime.load_preset("runtime-test.ini", &errors), "runtime preset loaded");
+   check(runtime.techniques_rendered_last_frame() == 0, "nothing drawn before the first frame");
+
+   D3D11_VIEWPORT game_viewport = {};
+   game_viewport.Width = 64.0f;
+   game_viewport.Height = 64.0f;
+   game_viewport.MinDepth = 0.0f;
+   game_viewport.MaxDepth = 1.0f;
+   context->RSSetViewports(1, &game_viewport);
+   ID3D11RenderTargetView *game_target = color_view.Get();
+   context->OMSetRenderTargets(1, &game_target, depth_view.Get());
+
+   runtime.render(color.Get(), depth.Get(), 1.0, 1.0 / 60.0, 1);
+   check(runtime.techniques_rendered_last_frame() == 1, "one technique rendered");
+
+   UINT restored_viewports = 1;
+   D3D11_VIEWPORT restored_viewport = {};
+   context->RSGetViewports(&restored_viewports, &restored_viewport);
+   check(restored_viewports == 1 && restored_viewport.Width == 64.0f, "game viewport restored");
+
+   ID3D11RenderTargetView *restored_target = nullptr;
+   context->OMGetRenderTargets(1, &restored_target, nullptr);
+   check(restored_target == color_view.Get(), "game render target restored");
+
+   if (restored_target != nullptr) {
+      restored_target->Release();
+   }
+
+   float pixel[4] = {};
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "colour read back");
+   std::printf("runtime.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], 0.2f) && close_to(pixel[1], 0.15f) && close_to(pixel[2], 0.4f),
+         "preset scalar and vector uniforms scaled the presented colour");
+
+   check(runtime.save_preset("runtime-test-saved.ini", &errors), "preset saved");
+   check(runtime.load_preset("runtime-test-saved.ini", &errors), "saved preset loaded");
+
+   {
+      std::ofstream preset("texture-test.ini", std::ios::trunc);
+      preset << "Techniques=TextureTest@texture_test.fx\n";
+      preset << "TechniqueSorting=TextureTest@texture_test.fx\n";
+      preset << "[texture_test.fx]\n";
+   }
+
+   check(runtime.load_preset("texture-test.ini", &errors), "texture preset loaded");
+   runtime.render(color.Get(), depth.Get(), 2.0, 1.0 / 60.0, 2);
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "texture pixel read back");
+   std::printf("texture_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], 1.0f) && close_to(pixel[1], 128.0f / 255.0f) && close_to(pixel[2], 64.0f / 255.0f),
+         "texture source sampled from the search path");
+
+   {
+      std::ofstream preset("depth-test.ini", std::ios::trunc);
+      preset << "Techniques=DepthTest@depth_test.fx\n";
+      preset << "TechniqueSorting=DepthTest@depth_test.fx\n";
+      preset << "[depth_test.fx]\n";
+   }
+
+   check(runtime.load_preset("depth-test.ini", &errors), "depth preset loaded");
+   runtime.render(color.Get(), depth.Get(), 3.0, 1.0 / 60.0, 3);
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "depth pixel read back");
+   std::printf("depth_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], 0.5f, 0.005f), "depth texture bound as the DEPTH semantic");
+
+   runtime.set_effects_enabled(false);
+   runtime.render(color.Get(), depth.Get(), 4.0, 1.0 / 60.0, 4);
+   check(runtime.techniques_rendered_last_frame() == 0, "disabled engine draws nothing");
+   runtime.set_effects_enabled(true);
+
+   check(runtime.frames_rendered() == 4, "frame counter advanced");
+   check(runtime.last_errors().empty(), "no engine errors were reported");
+
+   runtime.shutdown();
+
+   if (argc >= 3) {
+      MSEffectRuntime shipped;
+      std::string shipped_errors;
+
+      check(shipped.initialize(device.Get(), context.Get(), &shipped_errors), "shipped effect engine initialized");
+
+      std::filesystem::path shaders = argv[2];
+      std::filesystem::path client = shaders.parent_path().parent_path();
+      bool settings_loaded = shipped.load_settings_ini(client / "ReShade.ini", &shipped_errors);
+      check(settings_loaded, "client ReShade.ini loaded");
+
+      bool shipped_loaded = shipped.load_effects(kWidth, kHeight, &shipped_errors);
+      check(shipped_loaded, "shipped PrismDepthFeed compiled and built");
+
+      if (!shipped_errors.empty()) {
+         std::printf("--- shipped engine messages ---\n%s", shipped_errors.c_str());
+      }
+
+      check(shipped.preset_loaded(), "client preset loaded through ReShade.ini");
+
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      shipped.render(color.Get(), depth.Get(), 5.0, 1.0 / 60.0, 1);
+      check(shipped.techniques_rendered_last_frame() == 1, "shipped technique rendered");
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "shipped pixel read back");
+      std::printf("PrismDepthFeed.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+      check(close_to(pixel[0], 0.4f) && close_to(pixel[1], 0.6f) && close_to(pixel[2], 0.8f),
+            "shipped effect copied the presented colour through its pass");
+
+      shipped.shutdown();
+   }
+
+   std::printf("%s\n", failures == 0 ? "all runtime checks passed" : "runtime checks failed");
+
+   return failures == 0 ? 0 : 1;
+}

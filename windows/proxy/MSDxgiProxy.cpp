@@ -8,6 +8,7 @@
 
 #include "MSSkyCluster.h"
 #include "MSProxyDepth.h"
+#include "MSProxyEffects.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -428,6 +429,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       }
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
+   if (gDevice && gContext) {
+      prismshade::windows::proxy_effects_present(swap, gDevice.Get(), gContext.Get(), gCandidate.Get(), frame);
+   }
    if (original != nullptr) return original(swap, interval, flags);
    return DXGI_ERROR_INVALID_CALL;
 }
@@ -601,6 +605,7 @@ void proxy_stop()
       VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
       gSwapchainTable = nullptr;
    }
+   prismshade::windows::proxy_effects_shutdown();
    gDevice.Reset();
    gContext.Reset();
    proxy_depth_close();

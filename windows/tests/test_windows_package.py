@@ -32,7 +32,7 @@ class WindowsKitNames(unittest.TestCase):
       struct.pack_into("<H", data, 88, 0x20B)
       for name in ("injector.exe", overlay, "PrismShadeRuntime.dll", "prismshade-injector.exe",
          "prismshade-depth.exe", "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll",
-         "PrismShadeLoaderReject.dll", "PrismShade.addon"):
+         "PrismShadeLoaderReject.dll", "PrismShade.addon", "dxgi.dll"):
          (build / name).write_bytes(data)
       (build / "windows-kit.json").write_text(json.dumps({"overlay_executable": overlay}))
       (root / "windows").mkdir()
