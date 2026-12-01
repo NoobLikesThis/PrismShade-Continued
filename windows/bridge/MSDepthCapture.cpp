@@ -2,6 +2,7 @@
 #include "MSDepthPublisher.h"
 #include "MSSharedDepth.h"
 #include "MSColorPublisher.h"
+#include "../runtime/MSRuntimeEffects.h"
 #include "../platform/MSProcessLog.h"
 #include "../platform/MSCaptureCompatibility.h"
 
@@ -614,6 +615,8 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
             }
             ++presentIndex;
             const ULONGLONG now = GetTickCount64();
+            prismshade::windows::runtime_effects_present(swap, device.Get(), context.Get(), color.Get(),
+               best != nullptr ? best->depth.Get() : nullptr, presentIndex);
             export_color(device.Get(), context.Get(), color.Get(), presentIndex, now);
             capture_progress_stage(4106);
             if (logFile && now - lastColorLog >= 2000) {
@@ -1591,6 +1594,7 @@ DWORD capture_start()
 DWORD capture_stop()
 {
    std::lock_guard<prismshade::windows::SrwMutex> lifecycleGuard(lifecycle);
+   prismshade::windows::runtime_effects_stop();
    enabled = false;
    stopping.store(true, std::memory_order_release);
    // Bounded, and skipped entirely when no detour is running: the injector

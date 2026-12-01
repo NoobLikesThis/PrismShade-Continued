@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+﻿#!/usr/bin/env bash
 # Build a distributable zip for testers from macOS.
 # Produces: out/PrismShade-Windows-x64.zip
 #
@@ -22,7 +22,7 @@ BUILD_ID="$(date -u +%Y%m%dT%H%M%SZ)-hybrid-ui"
 echo "==> checking prerequisites"
 
 if ! command -v x86_64-w64-mingw32-gcc &>/dev/null; then
-   echo "error: mingw-w64 not found — run: brew install mingw-w64" >&2
+   echo "error: mingw-w64 not found â€” run: brew install mingw-w64" >&2
    exit 1
 fi
 
@@ -32,7 +32,7 @@ if command -v 7zz &>/dev/null; then
 elif command -v 7z &>/dev/null; then
    SEVENZIP="7z"
 else
-   echo "error: 7z not found — run: brew install p7zip" >&2
+   echo "error: 7z not found â€” run: brew install p7zip" >&2
    exit 1
 fi
 
@@ -83,7 +83,7 @@ npm --prefix "$LAUNCHER" run build
 echo "==> cross-compiling launcher for Windows"
 cd "$LAUNCHER/src-tauri"
 
-# MinGW dlltool chokes on paths with spaces — build under /tmp
+# MinGW dlltool chokes on paths with spaces â€” build under /tmp
 export CARGO_TARGET_DIR="/tmp/psbuild-launcher"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="x86_64-w64-mingw32-gcc"
 # Strip devUrl so the binary embeds the frontend instead of loading from localhost
@@ -92,24 +92,6 @@ export TAURI_CONFIG='{"build":{"devUrl":null}}'
 cargo build --locked --release --target "$TARGET"
 unset TAURI_CONFIG
 
-echo "==> fetching ReShade (addon build, 64-bit)"
-RESHADE_VERSION="6.8.0"
-RESHADE_CACHE="/tmp/reshade-${RESHADE_VERSION}"
-RESHADE_DLL="$RESHADE_CACHE/ReShade64.dll"
-if [ ! -f "$RESHADE_DLL" ]; then
-   mkdir -p "$RESHADE_CACHE"
-   curl -fsSL \
-      "https://reshade.me/downloads/ReShade_Setup_${RESHADE_VERSION}_Addon.exe" \
-      -o "$RESHADE_CACHE/setup.exe"
-   "$SEVENZIP" e "$RESHADE_CACHE/setup.exe" -o"$RESHADE_CACHE" -y "ReShade64.dll" >/dev/null
-   if [ ! -f "$RESHADE_DLL" ]; then
-      echo "error: ReShade64.dll not found in installer — the filename may have changed" >&2
-      echo "       extracted files:" >&2
-      ls "$RESHADE_CACHE" >&2
-      exit 1
-   fi
-fi
-
 echo "==> fetching MSVC runtime DLLs"
 VCREDIST_CACHE="/tmp/vcredist-2022"
 VCREDIST_DLL_DIR="$VCREDIST_CACHE/dlls"
@@ -117,7 +99,7 @@ if [ ! -f "$VCREDIST_DLL_DIR/vcruntime140.dll" ]; then
    mkdir -p "$VCREDIST_CACHE"
    curl -fsSL "https://aka.ms/vs/17/release/vc_redist.x64.exe" -o "$VCREDIST_CACHE/vc_redist.exe"
 
-   # WiX Burn bundle layout: exe → outer CABs (u* files) + embedded CABs at MSCF offsets.
+   # WiX Burn bundle layout: exe â†’ outer CABs (u* files) + embedded CABs at MSCF offsets.
    # The second embedded CAB contains intermediate files (a0-a13); one of those is itself
    # a CAB holding the amd64 DLLs with _amd64 suffixes. Use Python to find and unpack them.
    python3 - "$VCREDIST_CACHE/vc_redist.exe" "$VCREDIST_DLL_DIR" <<'PYEOF'
@@ -205,7 +187,7 @@ mkdir -p "$ZIP_DIR"
 
 cp "/tmp/psbuild-launcher/$TARGET/release/prismshade-windows-launcher.exe" "$ZIP_DIR/PrismShade.exe"
 cp "$WEBVIEW2_DLL" "$ZIP_DIR/WebView2Loader.dll"
-cp "$RESHADE_DLL" "$ZIP_DIR/dxgi.dll"
+cp "$ARTIFACTS/dxgi.dll" "$ZIP_DIR/dxgi.dll"
 
 # Include offline effects, their actual search paths, the default preset and
 # the same licensed Jua face used by the other PrismShade interfaces.
@@ -232,4 +214,4 @@ shasum -a 256 "$OUT/PrismShade-Windows-x64.zip" > "$OUT/PrismShade-Windows-x64.z
 echo ""
 echo "Done: $OUT/PrismShade-Windows-x64.zip"
 echo ""
-echo "Testers: extract the zip, run PrismShade.exe, open Roblox. ReShade is bundled — no separate install needed."
+echo "Testers: extract the zip, run PrismShade.exe, open Roblox. PrismShade engine is bundled - no ReShade install needed."

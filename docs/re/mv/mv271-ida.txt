@@ -1,0 +1,63 @@
+# input: C:\Users\Kai\Downloads\MV 2.7.1 version-f0ea5da9412f4e35\eurotrucks2.exe
+# imagebase: 0x140000000
+
+## segments
+  seg000     140001000-140083000 perm=RWX class=CODE
+  seg001     140083000-1400ad000 perm=RWX class=CODE
+  seg002     1400ad000-1400b0000 perm=RWX class=CODE
+  seg003     1400b0000-1400b6000 perm=RWX class=CODE
+  Tul6?L__   1400b6000-1400b7000 perm=R-X class=CODE
+  ZYDM_&dg   1400b7000-1400b8000 perm=RWX class=CODE
+  Ug%Ee_CN   1400b8000-140fb8000 perm=R-X class=CODE
+  .idata     140fb8000-140fb8180 perm=RW- class=DATA
+  NI[C_9fU   140fb8180-140fb9000 perm=RW- class=DATA
+  BBh(m$gd   140fb9000-1427ea000 perm=R-X class=CODE
+
+## entries
+  start                    14276664e
+
+## functions: 2
+
+## interesting names
+  data 140fb8020 ShellExecuteW                                             
+  data 140fb8040 D3D11CreateDeviceAndSwapChain                             
+  data 140fb8050 D3DCompile                                                
+  data 140fb8060 CreateDXGIFactory1                                        
+  data 140fb8080 AvSetMmThreadCharacteristicsW                             
+  data 1426736a4 aDxgi                                                     
+  data 1426fce92 aShell32                                                  
+  data 142724932 aD3dcompiler47                                            
+  data 1427505d0 aD3d11                                                    
+  data 14275ba14 __IMPORT_DESCRIPTOR_KERNEL32                              
+
+## keyword strings
+  141036e41 5fD3D
+  14106180e fD3D*
+  1411153dc fD3D$
+  141173163 <KfD3D
+  1411d206e fD3DO
+  1411ea253 dfD3D
+  1412b526a !l$
+fD3D$H
+  1412bb28d (fD3D
+  1412c012b D3D$fD
+  14130c41f D3dfA
+  141389745 fD3D'fE
+  1414691f1 fD3D,
+  14149f349 D3D$#D0D$
+  1414d778f fD3D
+  14162883b 8D3D5
+  1417c2060 fD3D'
+  1417e1fa4 fD3DT
+  1418356ef fD3DD
+J
+  1420a1cfc luasZV
+  14233cb88 CreateDXGIFactory1
+  1426736a4 .\.\dxGI
+  1426fce92 ./shEll32
+  142724932 ././d3DCOmpILER_47
+  142726b7e AvSetMmThreadCharacteristicsW
+  1427505d0 .\.\d3d11
+  14275243a D3DCompile
+  14277fe04 D3D11CreateDeviceAndSwapChain
+  1427a234a ShellExecuteW

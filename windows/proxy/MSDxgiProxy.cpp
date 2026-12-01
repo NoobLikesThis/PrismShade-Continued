@@ -1,4 +1,4 @@
-#include <windows.h>
+﻿#include <windows.h>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
 #include <string>
@@ -8,6 +8,7 @@
 
 #include "MSSkyCluster.h"
 #include "MSProxyDepth.h"
+#include "MSProxyEffects.h"
 
 #include <d3d11.h>
 #include <dxgi.h>
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -58,7 +60,7 @@ void tracef(const char *format, ...)
 }
 
 HMODULE gRealDxgi = nullptr;
-std::atomic<bool> gStarted{false};
+std::mutex gStartLock;
 std::atomic<bool> gAttached{false};
 std::atomic<std::uint64_t> gFrame{0};
 std::atomic<UINT> gSwapWidth{0};
@@ -376,7 +378,7 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    const auto original = reinterpret_cast<SetShaderFn>(gOriginalSetShader);
    if (original != nullptr) original(context, shader, classInstances, classInstanceCount);
 
-   // The return address is the client's own code — exactly the call site the
+   // The return address is the client's own code â€” exactly the call site the
    // sky-pass cluster is built from.
    void *caller = PS_RETURN_ADDRESS();
    if (caller == nullptr) return;
@@ -428,6 +430,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       }
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
+   if (gDevice && gContext) {
+      prismshade::windows::proxy_effects_present(swap, gDevice.Get(), gContext.Get(), gCandidate.Get(), frame);
+   }
    if (original != nullptr) return original(swap, interval, flags);
    return DXGI_ERROR_INVALID_CALL;
 }
@@ -559,7 +564,9 @@ bool proxy_attach_swapchain(void *swapchain)
 
 bool proxy_start(HMODULE self)
 {
-   if (gStarted.exchange(true)) return true;
+   std::lock_guard<std::mutex> lock(gStartLock);
+
+   if (gRealDxgi != nullptr) return true;
    (void)self;
    wchar_t path[MAX_PATH]{};
    const UINT length = GetSystemDirectoryW(path, MAX_PATH);
@@ -571,7 +578,19 @@ bool proxy_start(HMODULE self)
    const wchar_t suffix[] = L"\\dxgi.dll";
    std::memcpy(full + length, suffix, sizeof(suffix));
    gRealDxgi = LoadLibraryW(full);
-   return gRealDxgi != nullptr;
+   if (gRealDxgi == nullptr) {
+      return false;
+   }
+   return true;
+}
+
+// The real dxgi is loaded on the first export call, never in DllMain: a
+// LoadLibrary under the loader lock deadlocks a client that loads this proxy as
+// a dependency, which is exactly how Roblox loads its dxgi.
+bool proxy_ready()
+{
+   if (gRealDxgi != nullptr) return true;
+   return proxy_start(GetModuleHandleW(nullptr));
 }
 
 void proxy_stop()
@@ -601,6 +620,7 @@ void proxy_stop()
       VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
       gSwapchainTable = nullptr;
    }
+   prismshade::windows::proxy_effects_shutdown();
    gDevice.Reset();
    gContext.Reset();
    proxy_depth_close();
@@ -608,6 +628,10 @@ void proxy_stop()
    gAttached = false;
 }
 
+}
+
+bool proxy_ready() {
+   return prismshade::windows::proxy_start(GetModuleHandleW(nullptr));
 }
 
 // The DXGI entry points a client imports.  Each one forwards to the system
@@ -619,6 +643,7 @@ extern "C" {
 HRESULT WINAPI proxy_create_factory(REFIID riid, void **factory)
 {
    using Fn = HRESULT(WINAPI *)(REFIID, void **);
+   if (!proxy_ready()) return E_FAIL;
    const Fn real = real_export<Fn>("CreateDXGIFactory");
    if (real == nullptr) return E_FAIL;
    const HRESULT result = real(riid, factory);
@@ -631,6 +656,7 @@ HRESULT WINAPI proxy_create_factory(REFIID riid, void **factory)
 HRESULT WINAPI proxy_create_factory1(REFIID riid, void **factory)
 {
    using Fn = HRESULT(WINAPI *)(REFIID, void **);
+   if (!proxy_ready()) return E_FAIL;
    const Fn real = real_export<Fn>("CreateDXGIFactory1");
    if (real == nullptr) return E_FAIL;
    const HRESULT result = real(riid, factory);
@@ -643,6 +669,7 @@ HRESULT WINAPI proxy_create_factory1(REFIID riid, void **factory)
 HRESULT WINAPI proxy_create_factory2(UINT flags, REFIID riid, void **factory)
 {
    using Fn = HRESULT(WINAPI *)(UINT, REFIID, void **);
+   if (!proxy_ready()) return E_FAIL;
    const Fn real = real_export<Fn>("CreateDXGIFactory2");
    if (real == nullptr) return E_FAIL;
    const HRESULT result = real(flags, riid, factory);
@@ -655,6 +682,7 @@ HRESULT WINAPI proxy_create_factory2(UINT flags, REFIID riid, void **factory)
 HRESULT WINAPI proxy_get_debug_interface1(UINT flags, REFIID riid, void **debug)
 {
    using Fn = HRESULT(WINAPI *)(UINT, REFIID, void **);
+   if (!proxy_ready()) return E_NOINTERFACE;
    const Fn real = real_export<Fn>("DXGIGetDebugInterface1");
    if (real == nullptr) return E_NOINTERFACE;
    return real(flags, riid, debug);
@@ -663,9 +691,70 @@ HRESULT WINAPI proxy_get_debug_interface1(UINT flags, REFIID riid, void **debug)
 HRESULT WINAPI proxy_declare_adapter_removal_support()
 {
    using Fn = HRESULT(WINAPI *)();
+   if (!proxy_ready()) return E_NOINTERFACE;
    const Fn real = real_export<Fn>("DXGIDeclareAdapterRemovalSupport");
    if (real == nullptr) return E_NOINTERFACE;
    return real();
+}
+
+// Roblox resolves D3D11 through the dxgi proxy, as ReShade's proxy does; a
+// dxgi.dll that omits these names leaves the client with no device at all.
+HMODULE ensure_d3d11()
+{
+   static std::mutex lock;
+   static HMODULE module = nullptr;
+   std::lock_guard<std::mutex> guard(lock);
+
+   if (module == nullptr) {
+      wchar_t path[MAX_PATH]{};
+      const UINT length = GetSystemDirectoryW(path, MAX_PATH);
+
+      if (length != 0 && length + 12 < MAX_PATH) {
+         std::memcpy(path + length, L"\\d3d11.dll", sizeof(L"\\d3d11.dll"));
+         module = LoadLibraryW(path);
+      }
+   }
+
+   return module;
+}
+
+HRESULT WINAPI proxy_d3d11_create_device(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type,
+   HMODULE software, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT level_count, UINT sdk_version,
+   ID3D11Device **device, D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context)
+{
+   using Fn = decltype(&D3D11CreateDevice);
+   HMODULE module = ensure_d3d11();
+
+   if (module == nullptr) return E_FAIL;
+   const Fn real = reinterpret_cast<Fn>(GetProcAddress(module, "D3D11CreateDevice"));
+
+   if (real == nullptr) return E_FAIL;
+
+   return real(adapter, driver_type, software, flags, levels, level_count, sdk_version, device, level,
+               context);
+}
+
+HRESULT WINAPI proxy_d3d11_create_device_and_swapchain(IDXGIAdapter *adapter, D3D_DRIVER_TYPE driver_type,
+   HMODULE software, UINT flags, const D3D_FEATURE_LEVEL *levels, UINT level_count, UINT sdk_version,
+   const DXGI_SWAP_CHAIN_DESC *description, IDXGISwapChain **swapchain, ID3D11Device **device,
+   D3D_FEATURE_LEVEL *level, ID3D11DeviceContext **context)
+{
+   using Fn = decltype(&D3D11CreateDeviceAndSwapChain);
+   HMODULE module = ensure_d3d11();
+
+   if (module == nullptr) return E_FAIL;
+   const Fn real = reinterpret_cast<Fn>(GetProcAddress(module, "D3D11CreateDeviceAndSwapChain"));
+
+   if (real == nullptr) return E_FAIL;
+
+   const HRESULT result = real(adapter, driver_type, software, flags, levels, level_count, sdk_version,
+                                description, swapchain, device, level, context);
+
+   if (SUCCEEDED(result) && swapchain != nullptr && *swapchain != nullptr) {
+      attach_swapchain(*swapchain);
+   }
+
+   return result;
 }
 
 // Test seam: runs one sample with whatever depth is bound right now, so the
@@ -700,7 +789,17 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
 {
    if (reason == DLL_PROCESS_ATTACH) {
       DisableThreadLibraryCalls(module);
-      prismshade::windows::proxy_start(module);
+      wchar_t folder[MAX_PATH] = {};
+      if (GetTempPathW(MAX_PATH, folder) != 0) {
+         std::wstring path = std::wstring(folder) + L"prismshade-proxy-loaded.txt";
+         HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+         if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(file, "attach\r\n", 8, &written, nullptr);
+            CloseHandle(file);
+         }
+      }
    }
    return TRUE;
 }

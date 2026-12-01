@@ -65,6 +65,10 @@ constexpr std::size_t kMaxComponents = 16;
 constexpr const char *kPrefsFileName = "PrismShade.ini";
 constexpr const char *kDepthVariable = "PRISMSHADE_DEPTH";
 constexpr const char *kBuild = PRISMSHADE_BUILD_ID;
+// The name the menu wears. ReShade is not in this build, so nothing in the
+// window may still say it is.
+constexpr const char *kProduct = "PrismShade";
+constexpr const char *kVersion = "0.1";
 constexpr const wchar_t *kWebsite = L"https://github.com/prism-shader/Windows-prism-shade";
 constexpr double kNoticeSeconds = 8.0;
 // The drag-and-drop payload of an effect row: its technique handle.
@@ -1732,7 +1736,7 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       ImGui::TextDisabled("%s", technique.effect_name.c_str());
 
       if (has_twin) {
-         ImGui::TextDisabled("ReShade loads this file from two folders; Keep one copy of each fixes that.");
+         ImGui::TextDisabled("This build loads this file from two folders; keep one copy of each to fix that.");
       }
 
       ImGui::TextDisabled("Drag to move it, right-click for more.");
@@ -2178,7 +2182,7 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    ImGui::SetItemTooltip("Copy your own .fx or .fxh files into the shaders folder and reload the chain.");
    ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
    if (material_button("Chain options")) show_advanced_view(runtime);
-   ImGui::SetItemTooltip("ReShade's full editor for this chain.");
+   ImGui::SetItemTooltip("PrismShade's full editor for this chain.");
 
    if (!state().effect_import_notice.empty()
        && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds) {
@@ -3494,14 +3498,15 @@ void draw_about()
 
    {
       ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("Build %s. ReShade add-on API %u.", kBuild, static_cast<unsigned>(RESHADE_API_VERSION));
+      ImGui::TextDisabled("%s %s. Build %s. Engine API %u.", kProduct, kVersion, kBuild,
+         static_cast<unsigned>(RESHADE_API_VERSION));
       ImGui::Spacing();
-      ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects ReShade has loaded. "
-                             "Switching, editing and presets go through the ReShade that loaded this add-on; its own pages "
-                             "are the advanced view.");
+      ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects this build has "
+                             "loaded. Switching, editing and presets go through the PrismShade engine; the advanced view "
+                             "is its full editor.");
       ImGui::Spacing();
-      ImGui::TextUnformatted("Built on ReShade by Patrick Mours (BSD-3-Clause), Dear ImGui by Omar Cornut (MIT) and MinHook "
-                             "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
+      ImGui::TextUnformatted("Engine, menu and hooks are PrismShade. Built with Dear ImGui by Omar Cornut (MIT) and "
+                             "MinHook by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
       ImGui::Spacing();
 
       if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
@@ -3724,7 +3729,7 @@ std::string depth_caption()
    }
 
    if (depth == DepthSource::candidate) {
-      return "External depth";
+      return "Depth reconstructed";
    }
 
    return "No scene depth";
@@ -3750,7 +3755,7 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
       show_advanced_view(runtime);
    }
 
-   ImGui::SetItemTooltip("ReShade's full editor");
+   ImGui::SetItemTooltip("PrismShade's full editor");
 }
 
 // The one line under a page title. Wrapped disabled text, indented to the page
@@ -3939,7 +3944,7 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
       show_advanced_view(runtime);
    }
 
-   ImGui::SetItemTooltip("ReShade's full editor");
+   ImGui::SetItemTooltip("PrismShade's full editor");
 }
 
 FrameData read_frame(effect_runtime *runtime)

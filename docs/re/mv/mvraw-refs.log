@@ -1,0 +1,59 @@
+Database C:\Users\Kai\Windows-prism-shade\out\re\mvraw\unpacked.bin.i64 already exists.
+Do you want to overwrite it? -> ~L~oad existing
+
+  bytes   pages size description
+--------- ----- ---- --------------------------------------------
+  3383296   413 8192 allocating memory for b-tree...
+163897344 20007 8192 allocating memory for virtual array...
+   262144    32 8192 allocating memory for name pointers...
+-----------------------------------------------------------------
+167542784            total memory allocated
+
+Loading processor module C:\Program Files\IDA Professional 9.0\procs\pc.dll for metapc...Initializing processor module metapc...OK
+Loading type libraries...
+Autoanalysis subsystem has been initialized.
+Database for file 'unpacked.bin' has been loaded.
+Hex-Rays Decompiler plugin has been loaded (v9.0.0.241217)
+  The hotkeys are F5: decompile, Ctrl-F5: decompile all.
+
+  Please check the Edit/Plugins menu for more information.
+Hex-rays version 9.0.0.241217 has been detected, gooMBA plugin ready to use
+tools/re/ida_refs.py: [Errno 2] No such file or directory: '/tmp/refs.txt'
+Traceback (most recent call last):
+  File "C:\Program Files\IDA Professional 9.0\python\ida_idaapi.py", line 574, in IDAPython_ExecScript
+    exec(code, g)
+    ~~~~^^^^^^^^^
+  File "tools/re/ida_refs.py", line 9, in <module>
+    for line in open(lst, encoding="utf-8"):
+                ~~~~^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/refs.txt'
+ -> OK
+Flushing buffers, please wait...ok
+Unloading IDP module C:\Program Files\IDA Professional 9.0\procs\pc.dll...Database C:\Users\Kai\Windows-prism-shade\out\re\mvraw\unpacked.bin.i64 already exists.
+Do you want to overwrite it? -> ~L~oad existing
+IDA has found an unpacked version of database: C:\Users\Kai\Windows-prism-shade\out\re\mvraw\unpacked.bin.i64
+on the disk.
+
+Should we proceed with the unpacked files?
+ -> Pro~c~eed with unpacked base
+
+  bytes   pages size description
+--------- ----- ---- --------------------------------------------
+  3383296   413 8192 allocating memory for b-tree...
+163897344 20007 8192 allocating memory for virtual array...
+   262144    32 8192 allocating memory for name pointers...
+-----------------------------------------------------------------
+167542784            total memory allocated
+
+Loading processor module C:\Program Files\IDA Professional 9.0\procs\pc.dll for metapc...Initializing processor module metapc...OK
+Loading type libraries...
+Autoanalysis subsystem has been initialized.
+Database for file 'unpacked.bin' has been loaded.
+Hex-Rays Decompiler plugin has been loaded (v9.0.0.241217)
+  The hotkeys are F5: decompile, Ctrl-F5: decompile all.
+
+  Please check the Edit/Plugins menu for more information.
+Hex-rays version 9.0.0.241217 has been detected, gooMBA plugin ready to use
+refs dumped
+Flushing buffers, please wait...ok
+Unloading IDP module C:\Program Files\IDA Professional 9.0\procs\pc.dll...
