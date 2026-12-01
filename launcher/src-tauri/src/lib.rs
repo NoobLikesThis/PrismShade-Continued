@@ -156,9 +156,11 @@ fn kit_status(app: AppHandle) -> Result<KitStatus, String> {
       return Ok(kit::inspect(Some(&embedded)));
    }
 
-   let settings = load_settings(&app)?;
-
-   Ok(kit::inspect(settings.kit_dir.as_deref().map(Path::new)))
+   // Same resolution the rest of the commands use: the kit beside the executable
+   // first, the remembered folder after it. Reading the stored path here directly
+   // let the window say "Setup needed" while every other command worked on the
+   // kit next to the exe.
+   Ok(kit::inspect(kit_dir(&app).ok().as_deref()))
 }
 
 // Remembers a folder as the kit only when it really holds the kit's watcher.
