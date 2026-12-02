@@ -13,6 +13,8 @@ static DXGI_FORMAT color_format(TextureFormat format)
    switch (format) {
       case TextureFormat::Rgba8: return DXGI_FORMAT_R8G8B8A8_UNORM;
       case TextureFormat::Bgra8: return DXGI_FORMAT_B8G8R8A8_UNORM;
+      // The client's own frame target on the current build is 10-bit.
+      case TextureFormat::Rgb10a2: return DXGI_FORMAT_R10G10B10A2_UNORM;
       default: return DXGI_FORMAT_UNKNOWN;
    }
 }
@@ -274,40 +276,51 @@ bool OverlayRender::import_color(const ColorFrame &color)
 {
    const Frame &frame = color.frame;
    if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) return false;
-   const bool changed = sharedHandle_ != frame.colorHandle || generation_ != frame.generation || session_ != frame.session;
-   if (changed) {
-      shared_.Reset();
-      ownership_.Reset();
-      colorView_.Reset();
-      color_.Reset();
+   if (generation_ != frame.generation || session_ != frame.session) {
+      for (auto &candidate : colourSlots_) candidate = ColourSlot{};
+      generation_ = frame.generation;
+      session_ = frame.session;
+      copiedIndex_ = 0;
+   }
+   ColourSlot *slot = nullptr;
+   for (auto &candidate : colourSlots_) {
+      if (candidate.handle != 0 && candidate.handle == frame.colorHandle) { slot = &candidate; break; }
+   }
+   if (slot == nullptr) {
+      // Two slots alternate; if both are taken by older handles, the one that
+      // has gone longest without a frame is the one to rebuild.
+      slot = &colourSlots_[0];
+      for (auto &candidate : colourSlots_) {
+         if (candidate.handle == 0 || candidate.lastIndex < slot->lastIndex) slot = &candidate;
+      }
+      *slot = ColourSlot{};
       const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
-      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(shared_.GetAddressOf())))) return false;
+      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(slot->shared.GetAddressOf())))) return false;
       D3D11_TEXTURE2D_DESC descriptor{};
-      shared_->GetDesc(&descriptor);
+      slot->shared->GetDesc(&descriptor);
       const bool matches = descriptor.Width == frame.colorWidth && descriptor.Height == frame.colorHeight
          && descriptor.Format == color_format(frame.colorFormat) && descriptor.SampleDesc.Count == 1
          && descriptor.ArraySize == 1 && descriptor.MipLevels == 1
          && (descriptor.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
-      if (!matches || !succeeded(shared_.As(&ownership_))) return false;
+      if (!matches || !succeeded(slot->shared.As(&slot->ownership))) return false;
       descriptor.MiscFlags = 0;
       descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, color_.GetAddressOf()))
-         || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
-      sharedHandle_ = frame.colorHandle;
-      generation_ = frame.generation;
-      session_ = frame.session;
-      copiedIndex_ = 0;
-      controlReadback_.Reset();
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, slot->local.GetAddressOf()))
+         || !succeeded(device_->CreateShaderResourceView(slot->local.Get(), nullptr, slot->view.GetAddressOf()))) return false;
+      slot->handle = frame.colorHandle;
    }
-   if (copiedIndex_ == frame.index) return true;
-   lastResult_ = ownership_->AcquireSync(frame.acquireKey, 0);
+   if (copiedIndex_ == frame.index && color_.Get() == slot->local.Get()) return true;
+   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 0);
    if (lastResult_ != S_OK) return false;
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
    context_->PSSetShaderResources(0, 2, empty);
-   context_->CopyResource(color_.Get(), shared_.Get());
+   context_->CopyResource(slot->local.Get(), slot->shared.Get());
    context_->Flush();
-   if (!succeeded(ownership_->ReleaseSync(frame.releaseKey))) return false;
+   if (!succeeded(slot->ownership->ReleaseSync(frame.releaseKey))) return false;
+   slot->lastIndex = frame.index;
    copiedIndex_ = frame.index;
+   color_ = slot->local;
+   colorView_ = slot->view;
    return true;
 }
 

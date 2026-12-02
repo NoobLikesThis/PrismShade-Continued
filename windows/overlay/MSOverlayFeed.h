@@ -4,12 +4,54 @@
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 
+#include <dxgi.h>
+
 #include <mutex>
 #include <thread>
 #include <vector>
 #include <atomic>
 
 namespace prismshade::windows {
+
+// The client publishes five words beside the depth handoff: handle, width,
+// height, frame, format.  Turning them into a frame is the one piece of the
+// colour path with no GPU in it, so it lives here and is tested directly.
+inline bool bridge_color_frame(const std::uint64_t words[5], std::uint32_t process,
+   std::uint64_t received, ColorFrame &frame)
+{
+   // The client publishes the surface's own DXGI format, and only the two
+   // 8-bit ones the importer can open are accepted.
+   const std::uint64_t dxgi = words[4];
+   TextureFormat format = TextureFormat::Unknown;
+   if (dxgi == DXGI_FORMAT_B8G8R8A8_UNORM) format = TextureFormat::Bgra8;
+   else if (dxgi == DXGI_FORMAT_R8G8B8A8_UNORM) format = TextureFormat::Rgba8;
+   // This client binds a 10-bit frame target; the enum already carried the slot.
+   else if (dxgi == DXGI_FORMAT_R10G10B10A2_UNORM) format = TextureFormat::Rgb10a2;
+   else return false;
+   const std::uint32_t width = static_cast<std::uint32_t>(words[1]);
+   const std::uint32_t height = static_cast<std::uint32_t>(words[2]);
+   if (words[0] == 0 || words[3] == 0 || width == 0 || height == 0) return false;
+   ColorFrame candidate{};
+   candidate.frame.flags = ColorValid | ViewportValid | KeyedMutex;
+   candidate.frame.session = process;
+   candidate.frame.generation = 1;
+   candidate.frame.index = words[3];
+   candidate.frame.colorHandle = words[0];
+   candidate.frame.colorWidth = width;
+   candidate.frame.colorHeight = height;
+   candidate.frame.viewportWidth = width;
+   candidate.frame.viewportHeight = height;
+   candidate.frame.colorFormat = format;
+   // Both sides use key 0: a plain lock, not a handoff.  The producer returns
+   // the key to itself, so it can publish every client frame instead of waiting
+   // for the overlay to consume the previous one.
+   candidate.frame.acquireKey = 0;
+   candidate.frame.releaseKey = 0;
+   candidate.capturedMilliseconds = received;
+   if (validate(candidate.frame) != Error::None) return false;
+   frame = candidate;
+   return true;
+}
 
 class OverlayFeed {
 public:
@@ -18,6 +60,9 @@ public:
    bool start(FILE *log = nullptr);
    void stop();
    bool color(ColorFrame &frame);
+   // The client's own colour, published into the bridge page.  Fresh or false;
+   // a dead producer never counts as a frame.
+   bool bridge_color(ColorFrame &frame);
    bool depth(DepthHeader &header, std::vector<float> &pixels);
    DWORD failure() const { return failure_.load(); }
    DWORD color_error() const { return colorError_.load(); }
@@ -37,10 +82,13 @@ private:
    std::thread bridgeWorker_;
    std::mutex colorLock_;
    std::mutex depthLock_;
+   std::mutex bridgeColorLock_;
    ColorFrame color_{};
+   ColorFrame bridgeColor_{};
    DepthHeader depth_{};
    std::vector<float> pixels_;
    bool colorConnected_ = false;
+   bool bridgeColorLive_ = false;
    bool depthAvailable_ = false;
    std::atomic<DWORD> failure_{0};
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};

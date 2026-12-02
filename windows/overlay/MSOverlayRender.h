@@ -183,6 +183,17 @@ private:
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
    Pointer<ID3D11ShaderResourceView> colorView_;
+   // The client publishes colour into two alternating shared surfaces so its
+   // copy never waits on this side.  Each one is opened once and kept.
+   struct ColourSlot {
+      std::uint64_t handle = 0;
+      std::uint64_t lastIndex = 0;
+      Pointer<ID3D11Texture2D> shared;
+      Pointer<IDXGIKeyedMutex> ownership;
+      Pointer<ID3D11Texture2D> local;
+      Pointer<ID3D11ShaderResourceView> view;
+   };
+   ColourSlot colourSlots_[2];
    // One black pixel, sampled when no frame has arrived. ReShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;

@@ -1,3 +1,4 @@
+#include "../overlay/MSOverlayFeed.h"
 #include "../transport/MSColorPacket.h"
 
 #include <cstdlib>
@@ -39,5 +40,24 @@ int main()
    require(!decode_color(packet, decoded), "Reserved data accepted");
    frame.frame.flags = 0;
    require(!decode_color(encode_color(frame), decoded), "Missing GPU color accepted");
+   // The client's bridge block: five words beside the depth handoff.
+   const std::uint64_t words[5] = {0x1234, 1920, 1080, 9, DXGI_FORMAT_B8G8R8A8_UNORM};
+   ColorFrame bridged{};
+   require(bridge_color_frame(words, 44, 2000, bridged), "Bridge colour rejected");
+   require(bridged.frame.colorHandle == 0x1234 && bridged.frame.colorWidth == 1920
+      && bridged.frame.colorHeight == 1080 && bridged.frame.index == 9,
+      "Bridge colour identity changed");
+   require(bridged.frame.session == 44 && bridged.frame.generation == 1
+      && bridged.frame.acquireKey == 0 && bridged.frame.releaseKey == 0,
+      "Bridge colour ownership was not published");
+   require(validate(bridged.frame) == Error::None, "Bridge colour is not a valid frame");
+   std::uint64_t bad[5] = {0, 1920, 1080, 9, DXGI_FORMAT_B8G8R8A8_UNORM};
+   require(!bridge_color_frame(bad, 44, 2000, bridged), "Bridge colour without a handle accepted");
+   bad[0] = 1;
+   bad[4] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+   require(!bridge_color_frame(bad, 44, 2000, bridged), "Bridge colour with an unsupported format accepted");
+   bad[4] = DXGI_FORMAT_R10G10B10A2_UNORM;
+   require(bridge_color_frame(bad, 44, 2000, bridged), "10-bit bridge colour rejected");
+   require(bridged.frame.colorFormat == TextureFormat::Rgb10a2, "10-bit bridge format lost");
    std::cout << "GPU color packet freshness and ownership controls passed\n";
 }

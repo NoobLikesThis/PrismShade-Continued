@@ -880,7 +880,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
          }
       }
-      const bool hasColor = preview || (colorFeedWanted && feed.color(color));
+      // The client's own colour, copied into a shared surface by the depth stub.
+      // It costs no window capture, pairs with the client's own frame instead of
+      // arriving one composition late, and falls back on its own: while it stops
+      // arriving, the capture below is what the session sees again.
+      const bool clientColour = !preview && feed.bridge_color(color);
+      static bool clientColourLogged = false;
+      if (clientColour != clientColourLogged) {
+         clientColourLogged = clientColour;
+         std::fprintf(log, "COLOUR source=%s\n", clientColour ? "client" : "window capture");
+         std::fflush(log);
+      }
+      const bool hasColor = preview || clientColour || (colorFeedWanted && feed.color(color));
       if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
          renderer.reset();
@@ -1008,7 +1019,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
-         const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
+         const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget)
+            && !clientColour;
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
                std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
@@ -1097,7 +1109,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "CAPTURE frame failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedCaptureResult));
          }
       }
-      if (colorFeedWanted && hasColor) {
+      // A live client colour makes the capture redundant: stop it so the session
+      // stops paying for WGC, the import and the extra copy.  `startable` above
+      // refuses to bring it back while the client's frame keeps arriving.
+      if (clientColour && capture.active()) {
+         capture.stop();
+         std::fputs("CAPTURE paused: client colour is live\n", log);
+         std::fflush(log);
+      }
+      if ((colorFeedWanted || clientColour) && hasColor) {
          const bool imported = renderer->import_color(color);
          if (!imported && renderer->last_result() != loggedImportResult) {
             loggedImportResult = renderer->last_result();
@@ -1159,7 +1179,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       const ULONGLONG now = GetTickCount64();
       const bool capturedColor = windowCapture && copiedTime != 0 && now >= copiedTime && now - copiedTime <= 1000;
-      const bool currentColor = preview || capturedColor || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
+      // The client's own frame is fresh only once it has been imported here:
+      // `copiedTime` is that proof, so a handle that opens but never copies does
+      // not hold the window up.
+      const bool clientColourFresh = clientColour && copiedTime != 0
+         && now >= copiedTime && now - copiedTime <= 1000;
+      const bool currentColor = preview || capturedColor || clientColourFresh
+         || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
@@ -1212,7 +1238,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // a browser. Before this, opening anything to capture or report the menu
          // made the menu disappear, which is why it could never be photographed.
          const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1500;
-         const bool frameReady = currentColor && (windowCapture || currentDepth);
+         const bool frameReady = currentColor && (windowCapture || clientColourFresh || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // A screenshot tool, the Game Bar or OBS takes the foreground; hiding on
          // that made the overlay impossible to photograph.  The overlay is owned
@@ -1338,7 +1364,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
+         const bool drew = renderer->draw(currentDepth, !windowCapture || clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
@@ -1426,7 +1452,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             }
             recordSelfTried = false;
          }
-      } else if (currentColor && !windowCapture) {
+      } else if (currentColor && (!windowCapture || clientColourFresh)) {
          // A pass that does not draw still waits for the next composition,
          // so the loop keeps picking the game's frames up once per refresh
          // without spinning.
@@ -1485,7 +1511,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
-      const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
+      const bool rendering = showGame && currentColor
+         && (windowCapture || clientColourFresh || currentDepth)
+         && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();
@@ -1499,7 +1527,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (!currentColor) {
          Sleep(10);
-      } else if (windowCapture) {
+      } else if (windowCapture && !clientColourFresh) {
          const double passEnd = steady_seconds();
          const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          wait_for_next_pass(capture.frame_event(), paceTimer.get(), untilDue);

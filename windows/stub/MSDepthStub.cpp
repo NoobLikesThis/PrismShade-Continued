@@ -3345,6 +3345,237 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    texture->Release();
 }
 
+// ---- colour handoff --------------------------------------------------------
+// The frame's bound colour target, copied into a keyed-mutex shared surface at
+// 60 Hz and published by handle, which is the same shape the depth handoff
+// above already uses.  MV's model exactly: the client copies into a surface the
+// other process opens, never waits on it, and a consumer that is closed costs a
+// failed 2 ms key wait rather than a frame.  The copy starts two seconds after
+// the first bind so the client's start-up deserialisation is never inside it -
+// that window is where the old always-on ring copy killed the client.
+static ID3D11Texture2D *gColourShared[2] = {nullptr, nullptr};
+static IDXGIKeyedMutex *gColourOwnership[2] = {nullptr, nullptr};
+static HANDLE gColourToken[2] = {nullptr, nullptr};
+static unsigned gColourSlot = 0;
+static UINT gColourWidth = 0;
+static UINT gColourHeight = 0;
+static DXGI_FORMAT gColourFormat = DXGI_FORMAT_UNKNOWN;
+static std::uint64_t gColourFrames = 0;
+static std::uint64_t gColourLastTick = 0;
+static std::uint64_t gColourArmTick = 0;
+static std::uint64_t gColourPendingShape = 0;
+static std::uint32_t gColourSightings = 0;
+
+static bool colour_format_shareable(DXGI_FORMAT format)
+{
+   // The client's frame target on this build is a 4x multisampled 10-bit
+   // colour buffer; the resolve below lands it in a single-sample surface of
+   // the same format, so it is accepted alongside the two 8-bit ones.
+   return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM
+      || format == DXGI_FORMAT_R10G10B10A2_UNORM;
+}
+
+static void publish_colour_handoff(std::uintptr_t page, unsigned slot)
+{
+   auto *out = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourHandle);
+   out[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gColourToken[slot]));
+   out[1] = gColourWidth;
+   out[2] = gColourHeight;
+   // The same number the depth handoff just published: the two surfaces then
+   // always describe one client frame, not two.
+   out[3] = gGpuFrames;
+   out[4] = static_cast<std::uint64_t>(gColourFormat);
+   // The depth frame this copy belongs to, from the handoff written a moment
+   // earlier in the same bind.
+   out[7] = gGpuFrames;
+   ++gColourFrames;
+}
+
+// The two delivery counters, written on every bind that published: depth is the
+// client's own frame count, colour counts the copies that actually landed.
+static void publish_colour_sync(std::uintptr_t page)
+{
+   auto *sync = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourSync);
+   sync[0] = gGpuFrames;
+   sync[1] = gColourFrames;
+}
+
+static bool create_colour_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source, unsigned slot)
+{
+   D3D11_TEXTURE2D_DESC description = source;
+   description.Usage = D3D11_USAGE_DEFAULT;
+   description.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   description.CPUAccessFlags = 0;
+   description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+   description.ArraySize = 1;
+   description.MipLevels = 1;
+   description.SampleDesc.Count = 1;
+   description.SampleDesc.Quality = 0;
+   ID3D11Texture2D *surface = nullptr;
+   if (FAILED(device->CreateTexture2D(&description, nullptr, &surface)) || surface == nullptr) return false;
+   IDXGIKeyedMutex *keyed = nullptr;
+   if (FAILED(surface->QueryInterface(__uuidof(IDXGIKeyedMutex),
+          reinterpret_cast<void **>(&keyed))) || keyed == nullptr) {
+      surface->Release();
+      return false;
+   }
+   IDXGIResource *resource = nullptr;
+   if (FAILED(surface->QueryInterface(__uuidof(IDXGIResource),
+          reinterpret_cast<void **>(&resource))) || resource == nullptr) {
+      keyed->Release();
+      surface->Release();
+      return false;
+   }
+   HANDLE token = nullptr;
+   const bool shared = SUCCEEDED(resource->GetSharedHandle(&token)) && token != nullptr;
+   resource->Release();
+   if (!shared) {
+      keyed->Release();
+      surface->Release();
+      return false;
+   }
+   gColourShared[slot] = surface;
+   gColourOwnership[slot] = keyed;
+   gColourToken[slot] = token;
+   gColourWidth = source.Width;
+   gColourHeight = source.Height;
+   gColourFormat = source.Format;
+   return true;
+}
+
+static void note_colour_stage(std::uint64_t stage, std::uint64_t seen)
+{
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   if (size < ::psbridge::kColourStage + sizeof(std::uint64_t)) return;
+   auto *out = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kColourSeen);
+   out[0] = seen;
+   out[1] = stage;
+}
+
+static std::uint64_t colour_seen(const D3D11_TEXTURE2D_DESC &desc)
+{
+   return (static_cast<std::uint64_t>(desc.Width) << 48)
+      | (static_cast<std::uint64_t>(desc.Height) << 32)
+      | (static_cast<std::uint64_t>(desc.Format) << 16)
+      | desc.SampleDesc.Count;
+}
+
+static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView *target)
+{
+   if (context == nullptr) { note_colour_stage(2, 0); return; }
+   // Keyed-mutex acquire and release bracket the copy.  On a deferred context the
+   // copy would be recorded and run later, after the key had already been handed
+   // back, so only the immediate context can carry this pair.
+   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) { note_colour_stage(1, 0); return; }
+   if (target == nullptr) { note_colour_stage(3, 0); return; }
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) { note_colour_stage(2, 0); return; }
+   if (size < ::psbridge::kColourFormat + sizeof(std::uint64_t)) { note_colour_stage(2, 0); return; }
+   ID3D11Resource *resource = nullptr;
+   target->GetResource(&resource);
+   if (resource == nullptr) { note_colour_stage(3, 0); return; }
+   ID3D11Texture2D *texture = nullptr;
+   const bool haveTexture = SUCCEEDED(resource->QueryInterface(
+      __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
+      && texture != nullptr;
+   resource->Release();
+   if (!haveTexture) { note_colour_stage(3, 0); return; }
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   const std::uint64_t seen = colour_seen(desc);
+   // The overlay's importer takes the four 8-bit formats and nothing else; an
+   // HDR or multisampled target is skipped here rather than refused there.
+   if (!colour_format_shareable(desc.Format)
+       || desc.ArraySize != 1 || desc.MipLevels != 1
+       || desc.Width < 320 || desc.Height < 200
+       || desc.Width > 8192 || desc.Height > 8192) {
+      note_colour_stage(4, seen);
+      texture->Release();
+      return;
+   }
+   const std::uint64_t now = GetTickCount64();
+   if (gColourArmTick == 0) gColourArmTick = now;
+   if (now - gColourArmTick < 2000) {
+      note_colour_stage(8, seen);
+      texture->Release();
+      return;
+   }
+   // The copy runs on every frame bind, which is exactly the rate depth is
+   // published at: colour and depth then carry the same frame number.
+   const bool sameShape = gColourShared[0] != nullptr && gColourShared[1] != nullptr
+      && gColourWidth == desc.Width
+      && gColourHeight == desc.Height && gColourFormat == desc.Format;
+   if (!sameShape) {
+      // Two sightings before rebuilding: the client alternates targets during a
+      // transition, and rebuilding on the first sight is the one-frame blink
+      // the depth path already learned to avoid.
+      const std::uint64_t shape = (static_cast<std::uint64_t>(desc.Width) << 40)
+         ^ (static_cast<std::uint64_t>(desc.Height) << 16)
+         ^ static_cast<std::uint64_t>(desc.Format);
+      if (shape != gColourPendingShape) {
+         gColourPendingShape = shape;
+         gColourSightings = 0;
+      }
+      if (++gColourSightings < 2) {
+         note_colour_stage(9, seen);
+         texture->Release();
+         return;
+      }
+      for (unsigned slot = 0; slot < 2; ++slot) {
+         if (gColourShared[slot] != nullptr) {
+            gColourShared[slot]->Release();
+            gColourShared[slot] = nullptr;
+         }
+         if (gColourOwnership[slot] != nullptr) {
+            gColourOwnership[slot]->Release();
+            gColourOwnership[slot] = nullptr;
+         }
+         gColourToken[slot] = nullptr;
+      }
+      gColourPendingShape = 0;
+      gColourSightings = 0;
+      gColourSlot = 0;
+      ID3D11Device *device = nullptr;
+      target->GetDevice(&device);
+      const bool created = device != nullptr
+         && create_colour_surface(device, desc, 0)
+         && create_colour_surface(device, desc, 1);
+      if (device != nullptr) device->Release();
+      if (!created) {
+         note_colour_stage(5, seen);
+         texture->Release();
+         return;
+      }
+   }
+   gColourLastTick = now;
+   // Two surfaces, both key 0 in and out: a plain lock, not a handoff.  The
+   // producer can publish every frame because releasing its own key returns the
+   // surface immediately; the overlay locks whichever slot was just published
+   // and the producer's next frame is already going into the other one.
+   const unsigned slot = gColourSlot;
+   if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) {
+      note_colour_stage(6, seen);
+      texture->Release();
+      return;
+   }
+   // A multisampled target cannot be copied into a single-sample surface; the
+   // colour resolve writes the shared surface directly and is the legal path
+   // for exactly this build's 4x frame buffer.
+   if (desc.SampleDesc.Count > 1) {
+      context->ResolveSubresource(gColourShared[slot], 0, texture, 0, desc.Format);
+   } else {
+      context->CopyResource(gColourShared[slot], texture);
+   }
+   gColourOwnership[slot]->ReleaseSync(0);
+   gColourSlot ^= 1;
+   publish_colour_handoff(base, slot);
+   note_colour_stage(7, seen);
+   texture->Release();
+}
+
 static void sample_depth_probe(ID3D11DeviceContext *context,
    ID3D11DepthStencilView *depth)
 {
@@ -3615,6 +3846,12 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // Always: the counter is the frame-rate baseline for every mode, and the
          // handle simply reads zero until a shared surface exists.
          publish_gpu_handoff(page);
+         // The colour target bound in the same call carries the frame's colour.
+         // Inside this guard and behind the two-second arm, so a fault in the
+         // copy cannot outlive the client's own bind.
+         if (count != 0 && targets != nullptr) gpu_copy_colour(context, targets[0]);
+         else gpu_copy_colour(context, nullptr);
+         publish_colour_sync(page);
          const bool shared = gGpuToken != nullptr;
          if (mode == 2) sample_depth_probe(context, depth);
          // The staging readback is the fallback for a host with no shared surface,

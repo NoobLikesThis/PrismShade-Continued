@@ -3,6 +3,7 @@
 #include "../bridge/MSBridgeLayout.h"
 #include "../transport/MSBridgeRing.h"
 
+#include <cstring>
 #include <exception>
 
 namespace prismshade::windows {
@@ -240,6 +241,9 @@ void OverlayFeed::receive_bridge()
    const std::size_t kHeight = 18;
    std::uint64_t lastSamples = 0;
    std::uint64_t lastGpuFrame = 0;
+   std::uint64_t lastColourFrame = 0;
+   std::uint64_t lastColourStage = ~static_cast<std::uint64_t>(0);
+   std::uint64_t colourLogged = 0;
    std::uint64_t gpuLogged = 0;
    std::uint64_t sequence = 0;
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
@@ -288,6 +292,84 @@ void OverlayFeed::receive_bridge()
          continue;
       }
       drain_pass_ring(process, base, process_);
+      // The client's colour, beside the depth handoff.  Read twice and compare:
+      // the five words land at different moments during a shape change, and a
+      // torn pair would ask the renderer to open a new handle at the old size.
+      std::uint64_t colour[8]{};
+      std::uint64_t colourAgain[8]{};
+      SIZE_T colourRead = 0;
+      if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+             colour, sizeof(colour), &colourRead) && colourRead == sizeof(colour)
+          && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+             colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
+          && std::memcmp(colour, colourAgain, sizeof(colour)) == 0) {
+         if (colour[6] != lastColourStage && log_) {
+            lastColourStage = colour[6];
+            const std::uint64_t seen = colour[5];
+            std::fprintf(log_,
+               "COLOUR stage=%llu seen=%ux%u format=%llu samples=%llu handle=0x%llx frame=%llu\n",
+               static_cast<unsigned long long>(colour[6]),
+               static_cast<unsigned>((seen >> 48) & 0xFFFF),
+               static_cast<unsigned>((seen >> 32) & 0xFFFF),
+               static_cast<unsigned long long>((seen >> 16) & 0xFFFF),
+               static_cast<unsigned long long>(seen & 0xFFFF),
+               static_cast<unsigned long long>(colour[0]),
+               static_cast<unsigned long long>(colour[3]));
+            std::fflush(log_);
+         }
+         if (colour[3] != lastColourFrame) {
+            ColorFrame fresh{};
+            if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
+               lastColourFrame = colour[3];
+               std::lock_guard<std::mutex> guard(bridgeColorLock_);
+               bridgeColor_ = fresh;
+               bridgeColorLive_ = true;
+               if (log_ && colourLogged == 0) {
+                  colourLogged = colour[0];
+                  std::fprintf(log_, "COLOUR bridge handle=0x%llx %ux%u format=%llu\n",
+                     static_cast<unsigned long long>(colour[0]),
+                     static_cast<unsigned>(colour[1]), static_cast<unsigned>(colour[2]),
+                     static_cast<unsigned long long>(colour[4]));
+                  std::fflush(log_);
+               }
+            }
+         }
+         // Once a second: the two delivery counters and their slopes.  Equal
+         // slopes are the requirement - every depth frame carries a colour copy.
+         static ULONGLONG syncLoggedAt = 0;
+         static std::uint64_t previousDepthFrames = 0;
+         static std::uint64_t previousColourFrames = 0;
+         const ULONGLONG syncNow = GetTickCount64();
+         if (log_ && syncLoggedAt != 0 && syncNow - syncLoggedAt >= 1000) {
+            std::uint64_t sync[2]{};
+            SIZE_T syncRead = 0;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSync),
+                   sync, sizeof(sync), &syncRead)
+                && syncRead == sizeof(sync)) {
+               const double seconds = (syncNow - syncLoggedAt) / 1000.0;
+               const std::uint64_t depthDelta = sync[0] - previousDepthFrames;
+               const std::uint64_t colourDelta = sync[1] - previousColourFrames;
+               previousDepthFrames = sync[0];
+               previousColourFrames = sync[1];
+               syncLoggedAt = syncNow;
+               std::fprintf(log_,
+                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s\n",
+                  static_cast<unsigned long long>(sync[0]),
+                  static_cast<unsigned long long>(sync[1]),
+                  depthDelta / seconds, colourDelta / seconds);
+               std::fflush(log_);
+            }
+         } else if (syncLoggedAt == 0) {
+            std::uint64_t sync[2]{};
+            SIZE_T syncRead = 0;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSync),
+                   sync, sizeof(sync), &syncRead) && syncRead == sizeof(sync)) {
+               previousDepthFrames = sync[0];
+               previousColourFrames = sync[1];
+               syncLoggedAt = syncNow;
+            }
+         }
+      }
       // Full-resolution path first: the stub copies the client's depth into a
       // MISC_SHARED texture every frame and publishes the legacy shared handle.
       // The renderer opens it once and samples it straight off the GPU, so the
@@ -373,6 +455,14 @@ bool OverlayFeed::color(ColorFrame &frame)
    std::lock_guard<std::mutex> guard(colorLock_);
    if (!colorConnected_ || !color_fresh(color_, GetTickCount64(), 1000)) return false;
    frame = color_;
+   return true;
+}
+
+bool OverlayFeed::bridge_color(ColorFrame &frame)
+{
+   std::lock_guard<std::mutex> guard(bridgeColorLock_);
+   if (!bridgeColorLive_ || !color_fresh(bridgeColor_, GetTickCount64(), 1000)) return false;
+   frame = bridgeColor_;
    return true;
 }
 

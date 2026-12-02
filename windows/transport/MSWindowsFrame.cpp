@@ -120,7 +120,8 @@ Error validate(const Frame &frame)
    if (color ? !viewportMetadata : !emptyViewport) return Error::Viewport;
 
    const bool ownership = (frame.flags & KeyedMutex) != 0;
-   const bool synchronized = ownership && frame.acquireKey != frame.releaseKey;
+   const bool synchronized = ownership
+      && (frame.acquireKey != frame.releaseKey || frame.acquireKey == 0);
    const bool emptySynchronization = !ownership && frame.acquireKey == 0 && frame.releaseKey == 0;
    if (color ? !synchronized : !emptySynchronization) return Error::Synchronization;
    return Error::None;
