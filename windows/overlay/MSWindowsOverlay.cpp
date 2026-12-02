@@ -1414,8 +1414,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
 
          if (!drew) {
-            std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
-            control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
+            // No captured frame yet is not a failure: keep the window and the menu
+            // alive and try again next pass. This used to end the session.
+            if (FAILED(renderer->last_result())) {
+               std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
+               control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
+               fatal = true;
+               break;
+            }
+            renderer->draw_menu();
+            renderer->present();
+            continue;
          }
          counters.presented_frames = renderer->presented();
          // Recording reads the frame back to the CPU, so it runs at 30 a second:

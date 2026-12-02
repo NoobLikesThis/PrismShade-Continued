@@ -136,6 +136,16 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    // CreateSwapChainForHwnd only accepts the flip-model effects, and the overlay
    // window is layered for click-through, which the flip model does not take -
    // the pair returned E_INVALIDARG and every session died at initialization.
+   // Create the chain at the window's own size. Starting at the 640x360 default
+   // forced a ResizeBuffers in the first second, and that resize failing is what
+   // ended every session before a frame was presented.
+   {
+      RECT client{};
+      if (GetClientRect(window, &client) && client.right > 0 && client.bottom > 0) {
+         width_ = static_cast<UINT>(client.right);
+         height_ = static_cast<UINT>(client.bottom);
+      }
+   }
    DXGI_SWAP_CHAIN_DESC description{};
    description.BufferDesc.Width = width_;
    description.BufferDesc.Height = height_;
@@ -314,7 +324,15 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
          release();
       }
    }
-   MS_INIT_CHECK("resize-buffers", swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0));
+   {
+      // A refused resize must not end the session: keep the chain we have and
+      // keep drawing. Fatal here is why the overlay vanished at 1.8 s.
+      const HRESULT resized = swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0);
+      if (FAILED(resized)) {
+         init_step("resize-kept-old", resized);
+         return true;
+      }
+   }
    // Menu target, recreated with the swap chain so the menu never holds a
    // back-buffer view across a resize.
    {
