@@ -3373,6 +3373,9 @@ static std::uint64_t gColourFrames = 0;
 // Set once a Present copy has actually published: only then may the composited
 // fallback stand down.  A patched-but-never-entered table must not kill colour.
 static volatile LONG gPresentColourLive = 0;
+// Set on the first entry to the Present body, whether or not it could copy:
+// from then on the OM path stops publishing so the ring holds one source only.
+static volatile LONG gPresentColourArmed = 0;
 // The one composited target this session copies.  Pinning it is what stops the
 // source alternating between two 8-bit targets - that alternation was the
 // flicker; the quality is the composited frame.
@@ -3508,11 +3511,11 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // copy would be recorded and run later, after the key had already been handed
    // back, so only the immediate context can carry this pair.
    if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) { note_colour_stage(1, 0); return; }
-   // Present is authoritative only once it has actually published; until then
-   // the composited fallback keeps colour alive.
-   // Present is authoritative only while it is publishing; a stall of half a
-   // second hands colour back to the composited fallback instead of freezing.
-   if (gPresentColourLive != 0 && GetTickCount64() - gColourLastTick < 500) return;
+   // Present is authoritative once it has published even once.  The fallback
+   // must never write the same ring again: two producers alternating into the
+   // same three surfaces is what made the picture look like the composited
+   // target instead of the presented frame, one moment behind itself.
+   if (gPresentColourLive != 0) return;
    std::uint64_t base = 0;
    std::uint64_t size = 0;
    if (dsv_base_size(&base, &size) == 0) { note_colour_stage(2, 0); return; }
@@ -3602,6 +3605,15 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
          texture->Release();
          return;
       }
+   }
+   // Once the Present body is live, colour comes only from the presented frame.
+   // The ring is still built here - outside Present, where creating a shared
+   // surface is safe - but nothing is copied or published on this path: two
+   // producers into one ring is the composite/present mix that reads as the old
+   // low-quality picture.
+   if (gPresentColourArmed != 0) {
+      texture->Release();
+      return;
    }
    gColourLastTick = now;
    // Two surfaces, both key 0 in and out: a plain lock, not a handoff.  The
@@ -4011,6 +4023,8 @@ static void ensure_function_table()
 static void copy_presented_colour(IDXGISwapChain *swap)
 {
    if (swap == nullptr) return;
+   // From the first Present on, the OM path stops publishing: one producer only.
+   InterlockedExchange(&gPresentColourArmed, 1);
    ID3D11DeviceContext *context = gPresentContext;
    if (context == nullptr) {
       note_colour_stage(2, 0);

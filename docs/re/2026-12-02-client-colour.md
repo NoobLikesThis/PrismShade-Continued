@@ -145,3 +145,46 @@ same frame counter.
 `manual_map_patch_om(restore=true)` now puts the four Present slots back to the
 seed's stored `originalPresent` as well as slot 33, so a stop cannot leave the
 client pointing at a stub image that a later arm replaces.
+
+## 2026-12-03 later - one producer, and the fps ceilings
+
+Three separate things were capping the frame rate, all measured:
+
+1. **Two producers into one ring.**  `gpu_copy_colour` (the composite fallback)
+   kept publishing whenever Present had paused for 500 ms, and it wrote the same
+   three surfaces at the start of every session.  The overlay therefore sampled
+   a composite/present mix - the "not the present version" picture.  The stub now
+   sets `gPresentColourArmed` on the very first entry to the Present body, and
+   the composite path only *creates* the ring after that, never copies or
+   publishes.  Ring creation stays outside Present, which is the one place it is
+   safe.
+
+2. **Sleep(1) is 15.6 ms.**  Without a 1 ms timer period, the overlay loop's
+   `Sleep(1)` woke on the system tick and capped the whole overlay at ~64
+   presents a second (measured 64 at 60 fps content, 20 under load).  The client
+   colour branch yields with `Sleep(0)` again; Present paces the loop.
+
+3. **The pacer thought every display was 60 Hz.**  `refresh_interval_seconds`
+   was called with a null window at both sites, so it never reached
+   `EnumDisplaySettings` and fell back to 1/60.  It is now called with the
+   overlay window (measured `PACING refresh=165.00Hz` on this machine).
+   The overlay swapchain also moved from bitblt `DISCARD`/2 buffers to
+   `FLIP_DISCARD`/3 buffers: bitblt presents through a DWM copy and measured
+   half the panel rate with 10.8 ms per Present; flip draws in 0.9-1.2 ms.
+
+The overlay hands the colour key back **before** `Present`, not after: the hold
+is now the draw submission (~1 ms) instead of a whole vsync interval, so the
+client's copy never finds its slot busy.
+
+### Evidence from one 20-second session
+
+```text
+stage11=0  stage13=1  stage5=0  stage6=0  stage15=0
+SYNC ×20, lag-binds max=0 avg=0
+SYNC depth=1780 colour=1658 depth-rate=61/s colour-rate=61/s lag-binds=0
+FRAME draw=0.87-1.20ms present=84fps (60 fps client, 165 Hz panel pacing)
+IMPORT calls=3544 ok=3544 busy=0
+```
+
+`stage11=0` is the important one: the composite target never publishes once
+Present is armed, so the picture is the presented frame and nothing else.

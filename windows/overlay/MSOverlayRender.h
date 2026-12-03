@@ -135,6 +135,11 @@ public:
    UINT last_depth_bands() const { return lastDepthBands_; }
    bool last_depth_copied() const { return lastDepthCopied_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
+   // Import accounting: how often the overlay called, how often it got a key,
+   // and how often the keyed mutex refused.  A gap here is the fps ceiling.
+   std::uint64_t import_calls() const { return importCalls_; }
+   std::uint64_t import_ok() const { return importOk_; }
+   std::uint64_t import_busy() const { return importBusy_; }
 
 private:
    bool service_color_ring();
@@ -226,6 +231,9 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
+   std::uint64_t importCalls_ = 0;
+   std::uint64_t importOk_ = 0;
+   std::uint64_t importBusy_ = 0;
    std::uint64_t presented_ = 0;
    UINT lastDepthBands_ = 0;
    bool lastDepthCopied_ = false;

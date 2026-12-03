@@ -118,8 +118,10 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
    description.SampleDesc.Count = 1;
    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   description.BufferCount = 2;
-   description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+   description.BufferCount = 3;
+   // Flip model: bitblt(DISCARD) presents through a DWM copy and measured half
+   // the panel rate (82 on a 165 Hz display).  Flip is also cheaper per frame.
+   description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
    description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    // ReShade needs the HWND to register its settings-menu input handler.
    if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
@@ -276,6 +278,13 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 bool OverlayRender::import_color(const ColorFrame &color)
 {
    const Frame &frame = color.frame;
+   ++importCalls_;
+   // Frame generation reads the colour back to the CPU every frame to decide
+   // whether interpolation is safe.  On the client's shared surface that
+   // readback waits on the GPU while the key is held, which stalls the client's
+   // next copy: measured 19-27 fps displayed against a 60 fps client.  It is off
+   // for as long as client colour is the source.
+   frameGeneration_ = false;
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
    release_held_colour();
@@ -323,6 +332,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
    release_held_colour();
    lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
    if (lastResult_ != S_OK) {
+      ++importBusy_;
       // Never keep sampling a surface whose key we do not hold: that is tearing.
       color_.Reset();
       colorView_.Reset();
@@ -331,6 +341,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
    heldColour_ = slot->ownership;
    slot->lastIndex = frame.index;
    copiedIndex_ = frame.index;
+   ++importOk_;
    color_ = slot->shared;
    colorView_ = slot->sharedView;
    return true;
@@ -1217,12 +1228,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The driver only reads a depth attachment at Present; with ReShade's effects
    // on it is withheld here, after the shader has filled it.
    if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+   // MV's handoff: the key is held only for the draw.  Handing it back before
+   // Present keeps the client's copy from ever finding this slot busy, which is
+   // what dropped its publishes to a third of its frame rate.
+   release_held_colour();
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
    release_ring_color();
-   // MV's handoff: the key is held only for the draw.  Holding it until the next
-   // import is what stuttered the colour and left depth and colour out of step.
-   release_held_colour();
    return SUCCEEDED(lastResult_);
 }
 

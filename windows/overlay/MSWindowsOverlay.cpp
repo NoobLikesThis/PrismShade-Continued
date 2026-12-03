@@ -827,7 +827,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (!paceTimer) paceTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
    // Presenting without waiting for the refresh, the capture path needs an
    // idle interval from its first pass, until the display's own is read.
-   if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
+   if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(window));
+   if (log) {
+      std::fprintf(log, "PACING refresh=%.2fHz\n", 1.0 / refresh_interval_seconds(window));
+      std::fflush(log);
+   }
    while (!done) {
       const double passStarted = steady_seconds();
       {
@@ -892,7 +896,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (begin_window_capture()) {
             windowCapture = true;
             colorFeedWanted = false;
-            pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
+            pacer.set_refresh_interval(refresh_interval_seconds(window));
          }
       }
       // The client's own colour, copied into a shared surface by the depth stub.
@@ -1379,7 +1383,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
+         const bool drew = renderer->draw(currentDepth, true, driverDepthExposed);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
@@ -1512,6 +1516,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "LOOP pass=%.2fms colour=%u fresh=%u current=%u\n",
                (steady_seconds() - passStarted) * 1000.0, clientColour ? 1U : 0U,
                clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
+            std::fprintf(log, "IMPORT calls=%llu ok=%llu busy=%llu\n",
+               static_cast<unsigned long long>(renderer->import_calls()),
+               static_cast<unsigned long long>(renderer->import_ok()),
+               static_cast<unsigned long long>(renderer->import_busy()));
             std::fprintf(log,
                "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
                "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
@@ -1546,8 +1554,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!currentColor) {
          Sleep(10);
       } else if (clientColourFresh || clientColour) {
-         // The present queue paces this path; a pacer wait here is what held it
-         // at the capture rate even after capture stopped.
+         // Zero: Sleep(1) is 15.6 ms without a 1 ms timer period, which caps the
+         // loop - and the overlay - at ~64 presents a second.  Present already
+         // paces this path, so the yield costs nothing.
          Sleep(0);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
