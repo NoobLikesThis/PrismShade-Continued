@@ -197,7 +197,7 @@ private:
       Pointer<IDXGIKeyedMutex> ownership;
       Pointer<ID3D11ShaderResourceView> sharedView;
    };
-   ColourSlot colourSlots_[3];
+   ColourSlot colourSlots_[5];
    // MV's shape: the key is taken before sampling and released after the draw,
    // so the surface is sampled in place instead of copied into our own texture.
    Pointer<IDXGIKeyedMutex> heldColour_;

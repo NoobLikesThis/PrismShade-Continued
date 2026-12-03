@@ -3355,9 +3355,10 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
 // failed 2 ms key wait rather than a frame.  The copy starts two seconds after
 // the first bind so the client's start-up deserialisation is never inside it -
 // that window is where the old always-on ring copy killed the client.
-static ID3D11Texture2D *gColourShared[3] = {nullptr, nullptr, nullptr};
-static IDXGIKeyedMutex *gColourOwnership[3] = {nullptr, nullptr, nullptr};
-static HANDLE gColourToken[3] = {nullptr, nullptr, nullptr};
+constexpr unsigned kColourSlots = 5;
+static ID3D11Texture2D *gColourShared[kColourSlots] = {};
+static IDXGIKeyedMutex *gColourOwnership[kColourSlots] = {};
+static HANDLE gColourToken[kColourSlots] = {};
 static unsigned gColourSlot = 0;
 // The client frame the last display-format (composite/UI) copy covered, so the
 // scene fallback knows not to shadow it.
@@ -3467,7 +3468,7 @@ static bool create_colour_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DE
 // out from under the overlay; the ring is rebuilt from the new shape at once.
 static void release_colour_ring()
 {
-   for (unsigned slot = 0; slot < 3; ++slot) {
+   for (unsigned slot = 0; slot < kColourSlots; ++slot) {
       if (gColourShared[slot] != nullptr) {
          gColourShared[slot]->Release();
          gColourShared[slot] = nullptr;
@@ -3570,10 +3571,9 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
       texture->Release();
       return;
    }
-   const bool sameShape = gColourShared[0] != nullptr && gColourShared[1] != nullptr
-      && gColourShared[2] != nullptr
-      && gColourWidth == desc.Width
-      && gColourHeight == desc.Height && gColourFormat == desc.Format;
+   bool sameShape = gColourWidth == desc.Width && gColourHeight == desc.Height
+      && gColourFormat == desc.Format;
+   for (unsigned i = 0; i < kColourSlots && sameShape; ++i) sameShape = gColourShared[i] != nullptr;
    if (!sameShape) {
       // Two sightings before rebuilding: the client alternates targets during a
       // transition, and rebuilding on the first sight is the one-frame blink
@@ -3595,10 +3595,9 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
       gColourSightings = 0;
       ID3D11Device *device = nullptr;
       target->GetDevice(&device);
-      const bool created = device != nullptr
-         && create_colour_surface(device, desc, 0)
-         && create_colour_surface(device, desc, 1)
-         && create_colour_surface(device, desc, 2);
+      bool created = device != nullptr;
+      for (unsigned i = 0; created && i < kColourSlots; ++i)
+         created = create_colour_surface(device, desc, i);
       if (device != nullptr) device->Release();
       if (!created) {
          note_colour_stage(5, seen);
@@ -3624,7 +3623,7 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) {
       // Advance anyway: retrying the same busy slot is what starved the whole
       // feed while the overlay held it.
-      gColourSlot = (gColourSlot + 1) % 3;
+      gColourSlot = (gColourSlot + 1) % kColourSlots;
       note_colour_stage(6, seen);
       texture->Release();
       return;
@@ -3638,7 +3637,7 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
       context->CopyResource(gColourShared[slot], texture);
    }
    gColourOwnership[slot]->ReleaseSync(0);
-   gColourSlot = (gColourSlot + 1) % 3;
+   gColourSlot = (gColourSlot + 1) % kColourSlots;
    publish_colour_handoff(base, slot);
    gColourDisplayFrame = gGpuFrames;
    gColourAfterFrameBind = false;
@@ -4052,8 +4051,7 @@ static void copy_presented_colour(IDXGISwapChain *swap)
        || desc.ArraySize != 1 || desc.MipLevels != 1
        || desc.Width != gColourWidth || desc.Height != gColourHeight
        || desc.Format != gColourFormat
-       || gColourShared[0] == nullptr || gColourShared[1] == nullptr
-       || gColourShared[2] == nullptr || gColourOwnership[0] == nullptr) {
+       || gColourShared[0] == nullptr || gColourOwnership[0] == nullptr) {
       note_colour_stage(5, seen);
       texture->Release();
       return;
@@ -4067,12 +4065,12 @@ static void copy_presented_colour(IDXGISwapChain *swap)
    // Three slots and one holder: try each slot once instead of round-robin, so
    // the slot the overlay is drawing from is skipped and the two free ones are
    // used.  Round-robin alone lost a third of every client's presents to stage 6.
-   for (unsigned attempt = 0; attempt < 3; ++attempt) {
-      const unsigned slot = (gColourSlot + attempt) % 3;
+   for (unsigned attempt = 0; attempt < kColourSlots; ++attempt) {
+      const unsigned slot = (gColourSlot + attempt) % kColourSlots;
       if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) continue;
       context->CopyResource(gColourShared[slot], texture);
       gColourOwnership[slot]->ReleaseSync(0);
-      gColourSlot = (slot + 1) % 3;
+      gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
       publish_colour_handoff(page, slot);
       InterlockedExchange(&gPresentColourLive, 1);
