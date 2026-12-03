@@ -295,10 +295,12 @@ void OverlayFeed::receive_bridge()
          WaitForSingleObject(stopped_.get(), 500);
          continue;
       }
-      drain_pass_ring(process, base, process_);
       // The client's colour, beside the depth handoff.  Read twice and compare:
       // the five words land at different moments during a shape change, and a
       // torn pair would ask the renderer to open a new handle at the old size.
+      // This runs before the pass ring is drained: the drain walks a whole ring
+      // of packets and is what held the colour read at about half the client's
+      // rate when the client presented at 240.
       std::uint64_t colour[8]{};
       std::uint64_t colourAgain[8]{};
       SIZE_T colourRead = 0;
@@ -386,6 +388,13 @@ void OverlayFeed::receive_bridge()
       // 32x18 grid below is only a fallback for a host that never got a surface.
       std::uint64_t gpu[4]{};
       SIZE_T gpuRead = 0;
+      // The pass ring carries depth packets; it is drained after colour so its
+      // cost never delays the colour read at the top of the pass, and only every
+      // eighth pass: walking a whole ring per look is what kept the feed at half
+      // the client's rate at 240 fps.  When shared depth is live the ring is
+      // redundant anyway.
+      static unsigned drainPass = 0;
+      if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
       const bool gpuReadable = ReadProcessMemory(process,
          reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu),
          &gpuRead) && gpuRead == sizeof(gpu);
