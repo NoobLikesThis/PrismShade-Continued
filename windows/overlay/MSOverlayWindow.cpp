@@ -187,6 +187,8 @@ bool align_overlay_window(HWND window, const RECT &bounds, bool show)
    if (sameBounds) flags |= SWP_NOMOVE | SWP_NOSIZE;
    if (show) flags |= SWP_SHOWWINDOW;
    if (!raise) flags |= SWP_NOZORDER;
+   // Topmost, not merely top: a window that another window covers is composed
+   // only occasionally by DWM, and its presents are throttled with it.
    return SetWindowPos(window, raise ? HWND_TOP : nullptr, bounds.left, bounds.top,
       width, height, flags) != FALSE;
 }

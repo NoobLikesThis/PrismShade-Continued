@@ -118,10 +118,11 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
    description.SampleDesc.Count = 1;
    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   description.BufferCount = 3;
-   // Flip model: bitblt(DISCARD) presents through a DWM copy and measured half
-   // the panel rate (82 on a 165 Hz display).  Flip is also cheaper per frame.
-   description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+   description.BufferCount = 2;
+   // Bitblt on purpose: the flip model measured the same present rate here
+   // (82 vs 84) and composed with a half-pixel bilinear blur over the whole
+   // picture, which is the softness that reads as low quality.
+   description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
    description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    // ReShade needs the HWND to register its settings-menu input handler.
    if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,

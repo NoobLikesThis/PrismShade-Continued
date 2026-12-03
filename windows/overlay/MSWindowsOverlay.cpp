@@ -1383,7 +1383,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, true, driverDepthExposed);
+         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {

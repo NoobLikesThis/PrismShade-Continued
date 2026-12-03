@@ -430,7 +430,10 @@ void OverlayFeed::receive_bridge()
             && readBytes == pixels.size() * sizeof(float);
       }
       if (!ok || header[0] == 0 || header[4] == 0 || header[4] == lastSamples) {
-         WaitForSingleObject(stopped_.get(), 250);
+         // Four milliseconds, not 250: this wait also paces the colour read at
+         // the top of the pass, and 250 ms capped the overlay at four looks a
+         // second no matter what the client delivered.
+         WaitForSingleObject(stopped_.get(), 4);
          continue;
       }
       lastSamples = header[4];
@@ -454,7 +457,7 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      WaitForSingleObject(stopped_.get(), 200);
+      WaitForSingleObject(stopped_.get(), 4);
    }
    if (cachedProcess != nullptr) CloseHandle(cachedProcess);
 }
