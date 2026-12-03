@@ -242,6 +242,11 @@ void OverlayFeed::receive_bridge()
    std::uint64_t lastSamples = 0;
    std::uint64_t lastGpuFrame = 0;
    std::uint64_t lastColourFrame = 0;
+   // Looks per second the client published, and looks this reader actually saw.
+   // The difference is the reader; colour-rate minus seen is the reader losing
+   // frames, seen minus the overlay's capture is the renderer losing them.
+   std::uint64_t seenColourFrames = 0;
+   std::uint64_t previousSeenColour = 0;
    std::uint64_t lastColourStage = ~static_cast<std::uint64_t>(0);
    std::uint64_t colourLogged = 0;
    std::uint64_t gpuLogged = 0;
@@ -324,6 +329,7 @@ void OverlayFeed::receive_bridge()
             std::fflush(log_);
          }
          if (colour[3] != lastColourFrame) {
+            ++seenColourFrames;
             ColorFrame fresh{};
             if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                lastColourFrame = colour[3];
@@ -364,11 +370,13 @@ void OverlayFeed::receive_bridge()
                // number is colour running behind depth.
                const long long lagBinds = static_cast<long long>(sync[0])
                   - static_cast<long long>(colour[7]);
+               const std::uint64_t seenDelta = seenColourFrames - previousSeenColour;
+               previousSeenColour = seenColourFrames;
                std::fprintf(log_,
-                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s lag-binds=%lld\n",
+                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s seen=%.0f/s lag-binds=%lld\n",
                   static_cast<unsigned long long>(sync[0]),
                   static_cast<unsigned long long>(sync[1]),
-                  depthDelta / seconds, colourDelta / seconds, lagBinds);
+                  depthDelta / seconds, colourDelta / seconds, seenDelta / seconds, lagBinds);
                std::fflush(log_);
             }
          } else if (syncLoggedAt == 0) {
