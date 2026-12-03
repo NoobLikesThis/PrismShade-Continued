@@ -17,6 +17,7 @@
 
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -643,6 +644,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
+   // The feed thread waits on an event every few milliseconds.  Without a 1 ms
+   // timer period that wait rounds up to the 15.6 ms system tick, which capped
+   // the whole overlay at ~64 imports a second against a 240 fps client.
+   timeBeginPeriod(1);
    ProcessLog processLog(directory, L"overlay");
    // The overlay hosts ReShade and the frame generation; it gets the same refusal
    // checks as the controller, without the header wipe (ReShade reads them).
@@ -1571,6 +1576,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (IsWindow(window)) DestroyWindow(window);
    if (veh) RemoveVectoredExceptionHandler(veh);
    g_crashLog = nullptr;
+   timeEndPeriod(1);
    return check || captureCheck ? (passed ? 0 : 1) : fatal ? 1 : 0;
    } catch (const std::exception &error) { std::fprintf(log, "ERROR overlay exception: %s\n", error.what()); }
    catch (...) { std::fputs("ERROR overlay unknown exception\n", log); }

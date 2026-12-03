@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.28)
+cmake_minimum_required(VERSION 3.28)
 # RC builds the add-on's version resource, which ReShade reads and shows on
 # its Add-ons page.
 project(PrismShadeWindowsFoundation LANGUAGES CXX)
@@ -210,7 +210,7 @@ if(WIN32)
    get_filename_component(overlay_name "${PRISMSHADE_WINDOWS_OVERLAY_NAME}" NAME_WE)
    set_target_properties(overlay PROPERTIES OUTPUT_NAME "${overlay_name}")
    target_include_directories(overlay PRIVATE "${CMAKE_BINARY_DIR}/generated")
-   target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe prismshade_spoof user32 shell32 dwmapi)
+   target_link_libraries(overlay PRIVATE prismshade_overlay_render prismshade_overlay_window prismshade_control_pipe prismshade_spoof user32 shell32 dwmapi winmm)
    prismshade_windows_warnings(overlay)
    prismshade_windows_harden(overlay)
    # These three read and write another process: the host needs a handle with
