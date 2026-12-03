@@ -246,6 +246,11 @@ void OverlayFeed::receive_bridge()
    std::uint64_t colourLogged = 0;
    std::uint64_t gpuLogged = 0;
    std::uint64_t sequence = 0;
+   // One process handle for the life of the feed: opening one every 16 ms was
+   // the bridge thread's own 30 a second ceiling, and it starved colour.
+   HANDLE cachedProcess = nullptr;
+   std::uintptr_t cachedBase = 0;
+   ULONGLONG baseReadAt = 0;
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
       {
          // Stand down only while the pipe itself is producing.  Checking the
@@ -258,35 +263,34 @@ void OverlayFeed::receive_bridge()
             continue;
          }
       }
-      wchar_t folder[MAX_PATH]{};
-      if (GetTempPathW(MAX_PATH, folder) == 0) {
+      const ULONGLONG baseNow = GetTickCount64();
+      if (cachedBase == 0 || baseNow - baseReadAt > 5000) {
+         wchar_t folder[MAX_PATH]{};
+         if (GetTempPathW(MAX_PATH, folder) != 0) {
+            wchar_t path[MAX_PATH]{};
+            _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+               static_cast<unsigned long>(process_));
+            HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file != INVALID_HANDLE_VALUE) {
+               char text[64]{};
+               DWORD got = 0;
+               ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
+               CloseHandle(file);
+               if (got != 0) {
+                  cachedBase = static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16));
+                  baseReadAt = baseNow;
+               }
+            }
+         }
+      }
+      if (cachedBase == 0) {
          WaitForSingleObject(stopped_.get(), 500);
          continue;
       }
-      wchar_t path[MAX_PATH]{};
-      _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
-         static_cast<unsigned long>(process_));
-      HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (file == INVALID_HANDLE_VALUE) {
-         WaitForSingleObject(stopped_.get(), 500);
-         continue;
-      }
-      char text[64]{};
-      DWORD got = 0;
-      ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
-      CloseHandle(file);
-      if (got == 0) {
-         WaitForSingleObject(stopped_.get(), 500);
-         continue;
-      }
-      const std::uintptr_t base = static_cast<std::uintptr_t>(
-         _strtoui64(text, nullptr, 16));
-      if (base == 0) {
-         WaitForSingleObject(stopped_.get(), 500);
-         continue;
-      }
-      HANDLE process = OpenProcess(PROCESS_VM_READ, FALSE, process_);
+      const std::uintptr_t base = cachedBase;
+      if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
+      HANDLE process = cachedProcess;
       if (process == nullptr) {
          WaitForSingleObject(stopped_.get(), 500);
          continue;
@@ -352,11 +356,17 @@ void OverlayFeed::receive_bridge()
                previousDepthFrames = sync[0];
                previousColourFrames = sync[1];
                syncLoggedAt = syncNow;
+               // Real pairing measure: live depth binds minus the depth bind the
+               // last colour copy was tagged with.  One displayed frame is ~3
+               // binds here, so a couple of binds is the same frame; a growing
+               // number is colour running behind depth.
+               const long long lagBinds = static_cast<long long>(sync[0])
+                  - static_cast<long long>(colour[7]);
                std::fprintf(log_,
-                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s\n",
+                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s lag-binds=%lld\n",
                   static_cast<unsigned long long>(sync[0]),
                   static_cast<unsigned long long>(sync[1]),
-                  depthDelta / seconds, colourDelta / seconds);
+                  depthDelta / seconds, colourDelta / seconds, lagBinds);
                std::fflush(log_);
             }
          } else if (syncLoggedAt == 0) {
@@ -381,7 +391,6 @@ void OverlayFeed::receive_bridge()
          &gpuRead) && gpuRead == sizeof(gpu);
       if (gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0 && gpu[3] != lastGpuFrame) {
          lastGpuFrame = gpu[3];
-         CloseHandle(process);
          DepthHeader frame{};
          frame.reason = DepthReason::SharedDepth;
          frame.process = process_;
@@ -407,7 +416,7 @@ void OverlayFeed::receive_bridge()
          // The handle is refreshed every client frame (60/s here); polling at
          // one display frame keeps the take fresh, so the menu stops flipping
          // between "External depth" and "No scene depth" on the 2 Hz grid.
-         WaitForSingleObject(stopped_.get(), 16);
+         WaitForSingleObject(stopped_.get(), 1);
          continue;
       }
       std::uint64_t header[5]{};
@@ -420,7 +429,6 @@ void OverlayFeed::receive_bridge()
             pixels.data(), pixels.size() * sizeof(float), &readBytes)
             && readBytes == pixels.size() * sizeof(float);
       }
-      CloseHandle(process);
       if (!ok || header[0] == 0 || header[4] == 0 || header[4] == lastSamples) {
          WaitForSingleObject(stopped_.get(), 250);
          continue;
@@ -442,12 +450,13 @@ void OverlayFeed::receive_bridge()
          bridgeFresh_ = true;
       }
       if (log_ && sequence == 1) {
-         std::fprintf(log_, "BRIDGE depth %ux%u from %ls\n", frame.width, frame.height,
-            path);
+         std::fprintf(log_, "BRIDGE depth %ux%u base=0x%llx\n", frame.width, frame.height,
+            static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
       WaitForSingleObject(stopped_.get(), 200);
    }
+   if (cachedProcess != nullptr) CloseHandle(cachedProcess);
 }
 
 bool OverlayFeed::color(ColorFrame &frame)

@@ -75,3 +75,73 @@ windows/transport/MSWindowsFrame.cpp   equal-key lock accepted
 Formats accepted by the producer: `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`,
 `R10G10B10A2_UNORM`.  Anything else (HDR float, SRGB swapchain) is refused with
 `stage=4` and the session stays on window capture.
+
+## 2026-12-03 - MV's route finished: colour copied at Present
+
+The composited-target route above was the interim.  MV's shape is now live and
+survives: the client's own `IDXGISwapChain` table slot 8 is patched in dxgi's
+read-only data, and the copied frame is the **presented back buffer**, not the
+composited target.
+
+### Install
+
+`manual_map_patch_om` (`windows/loaders/MSManualMap.cpp`):
+
+```text
+find_present_tables   slot[8] == client dxgi base + probe_local_present_rva()
+                      (0x84c0 on this Windows build; measured, never guessed)
+seed write            bridge, bytes, original OM, 0, originalPresent
+slot 33 write         the depth body, as before
+apply_present_tables  four read-only swapchain tables, 8 bytes each
+```
+
+Order is find -> seed -> apply, so the hook can never go live with a zero
+`originalPresent` behind it (that answers `E_FAIL` on the next Present).
+
+### The crash, and what caused it
+
+Every attempt that created the shared ring **inside Present** ended the client
+within one frame, with no minidump and no log line.  A forward-only hook on the
+same four tables ran 25 s untouched, so the table write and the forward were
+never the problem.  The rule that came out of it:
+
+- **nothing may be created inside Present.**  No `CreateTexture2D`, no
+  `GetDevice`, no `GetImmediateContext`, no `SetMultithreadProtected`.  Present
+  runs under dxgi's own locks; resource creation there is what killed it.
+- the ring is created on the OM path (`gpu_copy_colour`), outside Present;
+- the immediate context is **borrowed at the OM bind** (`context->AddRef()`),
+  because that is the only place this image sees the client's own context;
+- Present only does: `GetBuffer(GetCurrentBackBufferIndex())`, shape check,
+  `AcquireSync(0,0)` -> `CopyResource` -> `ReleaseSync(0)` -> publish.
+
+`ensure_function_table()` registers the mapped image's own `.pdata` with
+`RtlAddFunctionTable` once.  Without it an exception inside our `__try` has no
+unwind data and the process dies with `c0000409`
+(`FAST_FAIL_STACK_COOKIE_CHECK_FAILURE`, `MISSING_GSFRAME`) in Roblox's own
+frame.
+
+### Ring selection
+
+Three slots, and the Present body **scans** them instead of round-robin: the
+slot the overlay is drawing from is skipped and a free one is used.  Round-robin
+alone lost one publish in three to `stage=6` (measured 48-53/s against a 60 fps
+client); with the scan it is a steady 60/s and `lag-binds` stays 0.
+
+### Measured session
+
+```text
+COLOUR stage=13 seen=1920x1080 format=28 samples=1
+DEPTH  source=shared 1920x1080
+SYNC   depth=12576 colour=4071 depth-rate=183/s colour-rate=61/s lag-binds=0
+FRAME  client=1920x1080 swap=1920x1080 draw=2.2ms present=84fps
+```
+
+`depth-rate` is three frame binds per presented frame, so 180/s is a 60 fps
+client: colour matches the client's presented rate, and both handoffs carry the
+same frame counter.
+
+### Re-arm
+
+`manual_map_patch_om(restore=true)` now puts the four Present slots back to the
+seed's stored `originalPresent` as well as slot 33, so a stop cannot leave the
+client pointing at a stub image that a later arm replaces.

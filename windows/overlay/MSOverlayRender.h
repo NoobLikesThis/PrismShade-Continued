@@ -190,10 +190,13 @@ private:
       std::uint64_t lastIndex = 0;
       Pointer<ID3D11Texture2D> shared;
       Pointer<IDXGIKeyedMutex> ownership;
-      Pointer<ID3D11Texture2D> local;
-      Pointer<ID3D11ShaderResourceView> view;
+      Pointer<ID3D11ShaderResourceView> sharedView;
    };
-   ColourSlot colourSlots_[2];
+   ColourSlot colourSlots_[3];
+   // MV's shape: the key is taken before sampling and released after the draw,
+   // so the surface is sampled in place instead of copied into our own texture.
+   Pointer<IDXGIKeyedMutex> heldColour_;
+   void release_held_colour();
    // One black pixel, sampled when no frame has arrived. ReShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;

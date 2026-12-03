@@ -3,7 +3,7 @@
 // The manual mapper already delivers a payload into the client, and that route
 // is not what gets seen: a big runtime with MinHook byte patches, a worker
 // thread, a named pipe and a ReShade bridge inside the game is.  This producer
-// is the opposite shape — one image, no thread, no pipe, no code-page write.
+// is the opposite shape â€” one image, no thread, no pipe, no code-page write.
 // It only swaps two vtable pointers the client already owns, copies the bound
 // depth surface into a shared texture at the sky pass, and leaves the handle in
 // the bridge page the injector committed.  The external host reads that page
@@ -1510,7 +1510,7 @@ static void arm_fault_watch()
    armed = add(1, &fault_watch_handler) != nullptr;
 }
 
-// ── read-only sampler ─────────────────────────────────────────────────────
+// â”€â”€ read-only sampler â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The capture's vptr flip is the measured killer on this client, so the depth
 // view is found without writing anything: the host walks d3d11's RTTI for the
 // D3D11DepthStencilView vtable, scans the target's heaps for objects wearing
@@ -1817,7 +1817,7 @@ static bool safe_sample()
    }
 }
 
-// ── paced producer ─────────────────────────────────────────────────────────
+// â”€â”€ paced producer â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // No hook, no code page, no breakpoint: the client's own swapchain counter is
 // polled and every increment means a frame just landed.  Depth is sampled on
 // that edge, so the record belongs to the frame it names and the cadence is the
@@ -2147,7 +2147,7 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    return presented;
 }
 
-// ── inline detour ─────────────────────────────────────────────────────────
+// â”€â”€ inline detour â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The reference's route: patch Present itself, keep the displaced instructions
 // in a trampoline beside the target, and write nothing of the client's objects.
 // A twelve-byte `mov rax, detour; jmp rax` is used instead of a rel32 jump so
@@ -2552,7 +2552,7 @@ static bool install_present_detour(unsigned char *present, void *detour, bool wr
    return true;
 }
 
-// ── the three entry patches, published one at a time ─────────────────────────
+// â”€â”€ the three entry patches, published one at a time â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The host writes and flips one entry per acknowledged record.  Publishing all
 // three at once would need three slots and a wider contract; acknowledging one
 // before the next is a field the record already has, and the detours that run
@@ -2856,13 +2856,15 @@ static OMSetRenderTargetsAndUAVsFn gOriginalOmRecord = nullptr;
 
 // Host-installed route: the body is reached by a slot the host wrote, so nothing
 // in this image has run run_init and gBridge is still zero.  The host seeds these
-// three words (bridge base, size, original slot value) before it patches, through
-// the exported struct below.
+// three words (bridge base, size, original slot value) before it patches,
+// through the exported struct below.  The OM call is the whole route: no
+// swapchain object, no Present hook - the same shape depth proved.
 struct HostSeed {
    std::uint64_t bridgeBase;
    std::uint64_t bridgeSize;
    std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
-   std::uint64_t reserved;
+   std::uint64_t swapchain;      // the client's live IDXGISwapChain object
+   std::uint64_t originalPresent;// its real Present, for the colour detour to forward to
 };
 extern "C" __declspec(dllexport) HostSeed gHostSeed{};
 
@@ -2891,7 +2893,7 @@ static void publish_om_record()
          reinterpret_cast<std::uintptr_t>(gOmClear));
 }
 
-// ── depth thumbnail ────────────────────────────────────────────────────────
+// â”€â”€ depth thumbnail â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // Proves the recorded view is a live depth target and not just a pointer: every
 // 500 ms the body copies it to a staging texture and writes a 32x18 grid of
 // depth values into the bridge page, where the host reads them back.  Runs on
@@ -2905,7 +2907,7 @@ static std::uint64_t gThumbLastTick = 0;
 static std::uint64_t gThumbSamples = 0;
 static void *volatile gThumbView = nullptr;   // the view the grid came from
 
-// ── candidate rating ───────────────────────────────────────────────────────
+// â”€â”€ candidate rating â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // The client binds more than one depth view: a 2080x2080 D16 target (a shadow
 // atlas) and the frame's own depth both arrive on slot 33.  Each distinct view
 // is recorded with its shape and scored against the colour target bound in the
@@ -3058,7 +3060,7 @@ static float thumb_read(const std::uint8_t *row, UINT x, DXGI_FORMAT format)
    }
 }
 
-// ── per-frame probe ────────────────────────────────────────────────────────
+// â”€â”€ per-frame probe â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // MV takes depth every frame, so the capture cannot be a 2 Hz still.  Copying
 // the whole target to staging and mapping it 60 times a second would stall the
 // render thread, so the per-frame path copies one 24x16 centre box (1.5 KB) and
@@ -3071,7 +3073,7 @@ static DXGI_FORMAT gProbeFormat = DXGI_FORMAT_UNKNOWN;
 static std::uint64_t gProbeLastTick = 0;
 static std::uint64_t gProbeFrames = 0;
 
-// ── GPU handoff ────────────────────────────────────────────────────────────
+// â”€â”€ GPU handoff â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // MV's shape: copy the depth into a shared texture on the GPU and publish the
 // NT handle, so no per-frame readback ever touches the CPU.  The 2 Hz staging
 // thumbnail stays as the pixel proof; this is the per-frame path.
@@ -3353,14 +3355,29 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
 // failed 2 ms key wait rather than a frame.  The copy starts two seconds after
 // the first bind so the client's start-up deserialisation is never inside it -
 // that window is where the old always-on ring copy killed the client.
-static ID3D11Texture2D *gColourShared[2] = {nullptr, nullptr};
-static IDXGIKeyedMutex *gColourOwnership[2] = {nullptr, nullptr};
-static HANDLE gColourToken[2] = {nullptr, nullptr};
+static ID3D11Texture2D *gColourShared[3] = {nullptr, nullptr, nullptr};
+static IDXGIKeyedMutex *gColourOwnership[3] = {nullptr, nullptr, nullptr};
+static HANDLE gColourToken[3] = {nullptr, nullptr, nullptr};
 static unsigned gColourSlot = 0;
+// The client frame the last display-format (composite/UI) copy covered, so the
+// scene fallback knows not to shadow it.
+static std::uint64_t gColourDisplayFrame = 0;
+// True once the frame's scene bind has happened.  Only a display target bound
+// after it is the composite for that frame; an 8-bit target before the scene is
+// a mask or an intermediate and must not be shown.
+static bool gColourAfterFrameBind = false;
 static UINT gColourWidth = 0;
 static UINT gColourHeight = 0;
 static DXGI_FORMAT gColourFormat = DXGI_FORMAT_UNKNOWN;
 static std::uint64_t gColourFrames = 0;
+// Set once a Present copy has actually published: only then may the composited
+// fallback stand down.  A patched-but-never-entered table must not kill colour.
+static volatile LONG gPresentColourLive = 0;
+// The one composited target this session copies.  Pinning it is what stops the
+// source alternating between two 8-bit targets - that alternation was the
+// flicker; the quality is the composited frame.
+static void *gColourTarget = nullptr;
+
 static std::uint64_t gColourLastTick = 0;
 static std::uint64_t gColourArmTick = 0;
 static std::uint64_t gColourPendingShape = 0;
@@ -3383,12 +3400,11 @@ static void publish_colour_handoff(std::uintptr_t page, unsigned slot)
    out[2] = gColourHeight;
    // The same number the depth handoff just published: the two surfaces then
    // always describe one client frame, not two.
-   out[3] = gGpuFrames;
+   out[3] = ++gColourFrames;
    out[4] = static_cast<std::uint64_t>(gColourFormat);
    // The depth frame this copy belongs to, from the handoff written a moment
    // earlier in the same bind.
    out[7] = gGpuFrames;
-   ++gColourFrames;
 }
 
 // The two delivery counters, written on every bind that published: depth is the
@@ -3443,6 +3459,29 @@ static bool create_colour_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DE
    return true;
 }
 
+// Drops the three shared surfaces and the shape they published.  A reader that
+// holds a key keeps its own reference, so releasing here cannot pull a surface
+// out from under the overlay; the ring is rebuilt from the new shape at once.
+static void release_colour_ring()
+{
+   for (unsigned slot = 0; slot < 3; ++slot) {
+      if (gColourShared[slot] != nullptr) {
+         gColourShared[slot]->Release();
+         gColourShared[slot] = nullptr;
+      }
+      if (gColourOwnership[slot] != nullptr) {
+         gColourOwnership[slot]->Release();
+         gColourOwnership[slot] = nullptr;
+      }
+      gColourToken[slot] = nullptr;
+   }
+   gColourWidth = 0;
+   gColourHeight = 0;
+   gColourFormat = DXGI_FORMAT_UNKNOWN;
+   gColourSlot = 0;
+   gColourTarget = nullptr;
+}
+
 static void note_colour_stage(std::uint64_t stage, std::uint64_t seen)
 {
    std::uint64_t base = 0;
@@ -3469,23 +3508,48 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // copy would be recorded and run later, after the key had already been handed
    // back, so only the immediate context can carry this pair.
    if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) { note_colour_stage(1, 0); return; }
-   if (target == nullptr) { note_colour_stage(3, 0); return; }
+   // Present is authoritative only once it has actually published; until then
+   // the composited fallback keeps colour alive.
+   // Present is authoritative only while it is publishing; a stall of half a
+   // second hands colour back to the composited fallback instead of freezing.
+   if (gPresentColourLive != 0 && GetTickCount64() - gColourLastTick < 500) return;
    std::uint64_t base = 0;
    std::uint64_t size = 0;
    if (dsv_base_size(&base, &size) == 0) { note_colour_stage(2, 0); return; }
    if (size < ::psbridge::kColourFormat + sizeof(std::uint64_t)) { note_colour_stage(2, 0); return; }
+   // The scene target bound in the same OM call is the frame's colour, and it is
+   // the same route depth uses: no Present hook, no swapchain call, no second
+   // delivery shape.  Anything else is the class of write this client ends on.
+   if (target == nullptr) { note_colour_stage(3, 0); return; }
    ID3D11Resource *resource = nullptr;
    target->GetResource(&resource);
    if (resource == nullptr) { note_colour_stage(3, 0); return; }
    ID3D11Texture2D *texture = nullptr;
-   const bool haveTexture = SUCCEEDED(resource->QueryInterface(
-      __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
-      && texture != nullptr;
+   if (FAILED(resource->QueryInterface(
+          __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
+       || texture == nullptr) {
+      resource->Release();
+      note_colour_stage(3, 0);
+      return;
+   }
    resource->Release();
-   if (!haveTexture) { note_colour_stage(3, 0); return; }
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
    const std::uint64_t seen = colour_seen(desc);
+   const bool displayFormat = desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM
+      || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+   // The composited 8-bit target bound after the frame's scene pass is the frame
+   // the person sees, interface and gamma included.  Pin the first one and copy
+   // only it: alternating between two 8-bit targets was the flicker.  The
+   // swapchain's own buffer is not used - the client rewrites it every frame and
+   // sampling that was the soft/tearing picture.
+   if (!displayFormat) { texture->Release(); return; }
+   if (!gColourAfterFrameBind) { texture->Release(); return; }
+   if (gColourDisplayFrame == gGpuFrames) { texture->Release(); return; }
+   // Pin only an eligible (post-scene) target: pinning the first 8-bit target of
+   // the frame latched a pre-scene intermediate and colour never published.
+   if (gColourTarget == nullptr) gColourTarget = texture;
+   if (gColourTarget != texture) { texture->Release(); return; }
    // The overlay's importer takes the four 8-bit formats and nothing else; an
    // HDR or multisampled target is skipped here rather than refused there.
    if (!colour_format_shareable(desc.Format)
@@ -3503,9 +3567,8 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
       texture->Release();
       return;
    }
-   // The copy runs on every frame bind, which is exactly the rate depth is
-   // published at: colour and depth then carry the same frame number.
    const bool sameShape = gColourShared[0] != nullptr && gColourShared[1] != nullptr
+      && gColourShared[2] != nullptr
       && gColourWidth == desc.Width
       && gColourHeight == desc.Height && gColourFormat == desc.Format;
    if (!sameShape) {
@@ -3524,25 +3587,15 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
          texture->Release();
          return;
       }
-      for (unsigned slot = 0; slot < 2; ++slot) {
-         if (gColourShared[slot] != nullptr) {
-            gColourShared[slot]->Release();
-            gColourShared[slot] = nullptr;
-         }
-         if (gColourOwnership[slot] != nullptr) {
-            gColourOwnership[slot]->Release();
-            gColourOwnership[slot] = nullptr;
-         }
-         gColourToken[slot] = nullptr;
-      }
+      release_colour_ring();
       gColourPendingShape = 0;
       gColourSightings = 0;
-      gColourSlot = 0;
       ID3D11Device *device = nullptr;
       target->GetDevice(&device);
       const bool created = device != nullptr
          && create_colour_surface(device, desc, 0)
-         && create_colour_surface(device, desc, 1);
+         && create_colour_surface(device, desc, 1)
+         && create_colour_surface(device, desc, 2);
       if (device != nullptr) device->Release();
       if (!created) {
          note_colour_stage(5, seen);
@@ -3557,6 +3610,9 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // and the producer's next frame is already going into the other one.
    const unsigned slot = gColourSlot;
    if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) {
+      // Advance anyway: retrying the same busy slot is what starved the whole
+      // feed while the overlay held it.
+      gColourSlot = (gColourSlot + 1) % 3;
       note_colour_stage(6, seen);
       texture->Release();
       return;
@@ -3570,9 +3626,11 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
       context->CopyResource(gColourShared[slot], texture);
    }
    gColourOwnership[slot]->ReleaseSync(0);
-   gColourSlot ^= 1;
+   gColourSlot = (gColourSlot + 1) % 3;
    publish_colour_handoff(base, slot);
-   note_colour_stage(7, seen);
+   gColourDisplayFrame = gGpuFrames;
+   gColourAfterFrameBind = false;
+   note_colour_stage(11, seen);
    texture->Release();
 }
 
@@ -3780,11 +3838,21 @@ static void sample_depth_thumb(ID3D11DeviceContext *context,
 // Exported so the host can write its address into slot 33 without creating a
 // thread in the client: every remote-thread attempt from this image has been
 // accepted and never executed, so the install is done from outside.
+static void ensure_function_table();
+// Borrowed from the OM bind: the one place this image sees the client's own
+// immediate context.  AddRef once, released at stop.
+static ID3D11DeviceContext *gPresentContext = nullptr;
+
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
    ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
+   ensure_function_table();
+   if (gPresentContext == nullptr && context != nullptr) {
+      context->AddRef();
+      InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
+   }
    InterlockedExchangePointer(&gOmRecordDsv, static_cast<void *>(depth));
    InterlockedIncrement(&gOmRecordCount);
    // The live table and its clear entry, read off the context the client handed
@@ -3842,15 +3910,14 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       // own copy would take the game down with it.  The forward call is outside
       // the guard: whatever happens in here, the client's own bind still runs.
       __try {
+         // Depth is always published at the bind: that is the route that has
+         // worked in every session.  The Present copy can add a same-frame depth
+         // later, but it must never be the only source.
          if (mode != 3) gpu_copy_depth(context, depth);
-         // Always: the counter is the frame-rate baseline for every mode, and the
-         // handle simply reads zero until a shared surface exists.
+         // Always: the counter is the frame-rate baseline for every mode, and
+         // the handle simply reads zero until a shared surface exists.
          publish_gpu_handoff(page);
-         // The colour target bound in the same call carries the frame's colour.
-         // Inside this guard and behind the two-second arm, so a fault in the
-         // copy cannot outlive the client's own bind.
-         if (count != 0 && targets != nullptr) gpu_copy_colour(context, targets[0]);
-         else gpu_copy_colour(context, nullptr);
+         gColourAfterFrameBind = true;
          publish_colour_sync(page);
          const bool shared = gGpuToken != nullptr;
          if (mode == 2) sample_depth_probe(context, depth);
@@ -3861,6 +3928,14 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       } __except (EXCEPTION_EXECUTE_HANDLER) {
          // Nothing to report: the frame still renders and the next bind retries.
       }
+   }
+   // Colour on every OM call, not only the frame bind: the composite/UI pass is
+   // a later bind whose target is the display-format one, and that is the frame
+   // that carries the interface and display gamma.  Its own guard keeps a fault
+   // there from suppressing the client's forward call.
+   __try {
+      gpu_copy_colour(context, (count != 0 && targets != nullptr) ? targets[0] : nullptr);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
    }
    if (original != nullptr)
       original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
@@ -3875,6 +3950,165 @@ static bool install_om_record(ID3D11DeviceContext *context)
    return patch_live_slot(object, kOMSetUAVSlot,
       reinterpret_cast<void *>(&DxCacheOmRecord),
       reinterpret_cast<void **>(&gOriginalOmRecord));
+}
+
+// ---- colour at Present -----------------------------------------------------
+// The composited target we copy from the OM call is only a relative of the
+// presented frame.  This is the depth strategy applied to colour: one live slot
+// in the swapchain's own table, a body that copies the presented buffer and
+// then forwards.  No vptr flip, no copied table.
+static HRESULT(STDMETHODCALLTYPE *gOriginalPresentColour)(IDXGISwapChain *, UINT, UINT) = nullptr;
+
+// The immediate context is borrowed from the OM bind, which is the one place
+// this image sees the client's own context.  AddRef once, release at stop.
+
+
+// A manually mapped image is absent from the loader's module list, so the
+// system holds no function table for it.  Any exception inside a __try block
+// then has no unwind data: the dispatcher cannot walk the frame and the process
+// dies with a stack-cookie fastfail (c0000409), which is what took the client
+// down on the first hooked Present.  Register the image's own .pdata once.
+static void ensure_function_table()
+{
+   static volatile LONG registered = 0;
+   if (InterlockedCompareExchange(&registered, 1, 0) != 0) return;
+   std::uintptr_t base = reinterpret_cast<std::uintptr_t>(&ensure_function_table) & ~0xFFFFull;
+   for (int step = 0; step < 32 && base != 0; ++step, base -= 0x10000) {
+      MEMORY_BASIC_INFORMATION info{};
+      if (VirtualQuery(reinterpret_cast<const void *>(base), &info, sizeof(info)) == 0
+          || info.State != MEM_COMMIT || (info.Protect & PAGE_NOACCESS) != 0
+          || (info.Protect & PAGE_GUARD) != 0) {
+         continue;
+      }
+      const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+      if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+          || dos->e_lfanew > 0x1000) {
+         continue;
+      }
+      const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+      if (nt->Signature != IMAGE_NT_SIGNATURE
+          || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+         continue;
+      }
+      const auto &entry = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+      if (entry.VirtualAddress == 0
+          || entry.Size < sizeof(RUNTIME_FUNCTION)
+          || entry.Size > 0x40000) {
+         return;
+      }
+      RtlAddFunctionTable(
+         reinterpret_cast<PRUNTIME_FUNCTION>(base + entry.VirtualAddress),
+         entry.Size / sizeof(RUNTIME_FUNCTION), base);
+      return;
+   }
+}
+
+// The body of the Present hook.  It must not create anything: no texture, no
+// device, no context.  This runs inside the client's Present, under dxgi's own
+// locks, and creating a shared resource there is what ended the client on the
+// first hooked frame.  The ring is created on the OM path, outside Present, and
+// this body only copies into it.
+static void copy_presented_colour(IDXGISwapChain *swap)
+{
+   if (swap == nullptr) return;
+   ID3D11DeviceContext *context = gPresentContext;
+   if (context == nullptr) {
+      note_colour_stage(2, 0);
+      return;
+   }
+   UINT index = 0;
+   IDXGISwapChain3 *chain3 = nullptr;
+   if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
+          reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
+      index = chain3->GetCurrentBackBufferIndex();
+      chain3->Release();
+   }
+   ID3D11Texture2D *texture = nullptr;
+   if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
+          reinterpret_cast<void **>(&texture))) || texture == nullptr) {
+      return;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   const std::uint64_t seen = colour_seen(desc);
+   // The ring is built from the OM path's target, so the presented buffer has to
+   // match it in shape.  A mismatch is a skipped frame: the OM path keeps colour
+   // live, and a ring rebuild happens there, never here.
+   if (!colour_format_shareable(desc.Format) || desc.SampleDesc.Count != 1
+       || desc.ArraySize != 1 || desc.MipLevels != 1
+       || desc.Width != gColourWidth || desc.Height != gColourHeight
+       || desc.Format != gColourFormat
+       || gColourShared[0] == nullptr || gColourShared[1] == nullptr
+       || gColourShared[2] == nullptr || gColourOwnership[0] == nullptr) {
+      note_colour_stage(5, seen);
+      texture->Release();
+      return;
+   }
+   const std::uintptr_t page = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeBase : gBridge.base;
+   if (page == 0) {
+      texture->Release();
+      return;
+   }
+   // Three slots and one holder: try each slot once instead of round-robin, so
+   // the slot the overlay is drawing from is skipped and the two free ones are
+   // used.  Round-robin alone lost a third of every client's presents to stage 6.
+   for (unsigned attempt = 0; attempt < 3; ++attempt) {
+      const unsigned slot = (gColourSlot + attempt) % 3;
+      if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) continue;
+      context->CopyResource(gColourShared[slot], texture);
+      gColourOwnership[slot]->ReleaseSync(0);
+      gColourSlot = (slot + 1) % 3;
+      gColourLastTick = GetTickCount64();
+      publish_colour_handoff(page, slot);
+      InterlockedExchange(&gPresentColourLive, 1);
+      note_colour_stage(13, seen);
+      texture->Release();
+      return;
+   }
+   note_colour_stage(6, seen);
+   texture->Release();
+}
+
+extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
+   IDXGISwapChain *swap, UINT sync, UINT flags)
+{
+   ensure_function_table();
+   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {
+      note_colour_stage(15, 0);
+   }
+   if (gHostSeed.originalPresent != 0) {
+      using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+      const auto original = reinterpret_cast<PresentFn>(
+         static_cast<std::uintptr_t>(gHostSeed.originalPresent));
+      return original(swap, sync, flags);
+   }
+   return E_FAIL;
+}
+
+static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
+{
+   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+   if (gHostSeed.originalPresent != 0) {
+      using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
+      const auto original = reinterpret_cast<PresentFn>(
+         static_cast<std::uintptr_t>(gHostSeed.originalPresent));
+      return original(swap, sync, flags);
+   }
+   if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
+   return E_FAIL;
+}
+
+static void install_present_colour()
+{
+   if (gOriginalPresentColour != nullptr || gSwapchain == nullptr) return;
+   void **object = *reinterpret_cast<void ***>(gSwapchain);
+   if (object == nullptr) return;
+   // The multithread guard is set by present_context on first use, so the copy
+   // runs protected without a second QueryInterface here.
+   patch_live_slot(object, kPresentSlot,
+      reinterpret_cast<void *>(&hook_present_colour),
+      reinterpret_cast<void **>(&gOriginalPresentColour));
 }
 
 // The immediate context is where a depth target is set, so the hook goes on its
@@ -3946,6 +4180,7 @@ void attach_context(IDXGISwapChain *swap, bool swapTable)
    gContext = context;
    gDevice = device;
    gSwapchain = swap;
+   install_present_colour();
    gCluster.reset();
 }
 
@@ -4656,6 +4891,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       gContext->Release();
       gContext = nullptr;
    }
+   // Present's own context: borrowed from the OM bind, one reference kept, freed
+   // on the same stop.
+   if (gPresentContext != nullptr) {
+      gPresentContext->Release();
+      gPresentContext = nullptr;
+   }
+   release_colour_ring();
    if (gDevice != nullptr) {
       gDevice->Release();
       gDevice = nullptr;

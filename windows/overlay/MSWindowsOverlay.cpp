@@ -829,6 +829,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // idle interval from its first pass, until the display's own is read.
    if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
    while (!done) {
+      const double passStarted = steady_seconds();
+      {
+         static double lastPassLog = 0.0;
+         static int passCount = 0;
+         ++passCount;
+         if (lastPassLog != 0.0 && passStarted - lastPassLog >= 1.0) {
+            std::fprintf(log, "PASSES %d/s\n", passCount);
+            std::fflush(log);
+            lastPassLog = passStarted;
+            passCount = 0;
+         } else if (lastPassLog == 0.0) {
+            lastPassLog = passStarted;
+            passCount = 0;
+         }
+      }
       // Ansel's page sets its own pace; re-point its waits at the display period
       // once a second, so it is patched as soon as the module appears.
       {
@@ -1364,7 +1379,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture || clientColourFresh, driverDepthExposed);
+         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
@@ -1494,6 +1509,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
             drawMsSum = 0.0;
             drawCount = 0;
+            std::fprintf(log, "LOOP pass=%.2fms colour=%u fresh=%u current=%u\n",
+               (steady_seconds() - passStarted) * 1000.0, clientColour ? 1U : 0U,
+               clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
             std::fprintf(log,
                "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
                "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
@@ -1527,7 +1545,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (!currentColor) {
          Sleep(10);
-      } else if (windowCapture && !clientColourFresh) {
+      } else if (clientColourFresh || clientColour) {
+         // The present queue paces this path; a pacer wait here is what held it
+         // at the capture rate even after capture stopped.
+         Sleep(0);
+      } else if (windowCapture) {
          const double passEnd = steady_seconds();
          const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          wait_for_next_pass(capture.frame_event(), paceTimer.get(), untilDue);

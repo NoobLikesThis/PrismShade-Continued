@@ -26,6 +26,7 @@ OverlayRender *gLive = nullptr;
 OverlayRender::~OverlayRender()
 {
    if (gLive == this) gLive = nullptr;
+   release_held_colour();
    if (ring_ != nullptr) {
       UnmapViewOfFile(ring_);
       ring_ = nullptr;
@@ -275,8 +276,12 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 bool OverlayRender::import_color(const ColorFrame &color)
 {
    const Frame &frame = color.frame;
+   // A stale or invalid frame must still give the key back: the one from the
+   // last draw is held here, and the client cannot write that slot without it.
+   release_held_colour();
    if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) return false;
    if (generation_ != frame.generation || session_ != frame.session) {
+      release_held_colour();
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};
       generation_ = frame.generation;
       session_ = frame.session;
@@ -287,8 +292,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
       if (candidate.handle != 0 && candidate.handle == frame.colorHandle) { slot = &candidate; break; }
    }
    if (slot == nullptr) {
-      // Two slots alternate; if both are taken by older handles, the one that
-      // has gone longest without a frame is the one to rebuild.
+      // Three slots, like MV: while one is held for a draw, the client still has
+      // two to copy into.  The one that has gone longest without a frame is the
+      // one to rebuild.
+      release_held_colour();
       slot = &colourSlots_[0];
       for (auto &candidate : colourSlots_) {
          if (candidate.handle == 0 || candidate.lastIndex < slot->lastIndex) slot = &candidate;
@@ -303,25 +310,38 @@ bool OverlayRender::import_color(const ColorFrame &color)
          && descriptor.ArraySize == 1 && descriptor.MipLevels == 1
          && (descriptor.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
       if (!matches || !succeeded(slot->shared.As(&slot->ownership))) return false;
-      descriptor.MiscFlags = 0;
-      descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, slot->local.GetAddressOf()))
-         || !succeeded(device_->CreateShaderResourceView(slot->local.Get(), nullptr, slot->view.GetAddressOf()))) return false;
+      if (!succeeded(device_->CreateShaderResourceView(slot->shared.Get(), nullptr,
+             slot->sharedView.GetAddressOf()))) return false;
       slot->handle = frame.colorHandle;
    }
-   if (copiedIndex_ == frame.index && color_.Get() == slot->local.Get()) return true;
-   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 0);
-   if (lastResult_ != S_OK) return false;
-   ID3D11ShaderResourceView *empty[] = {nullptr, nullptr};
-   context_->PSSetShaderResources(0, 2, empty);
-   context_->CopyResource(slot->local.Get(), slot->shared.Get());
-   context_->Flush();
-   if (!succeeded(slot->ownership->ReleaseSync(frame.releaseKey))) return false;
+   // MV's shape: the key is held from here to the end of the draw and the shared
+   // surface is sampled in place.  A private copy cost a full-frame blit per
+   // import and put the image a frame behind the client.
+   // One key at a time: a repeat import releases the old hold before taking the
+   // new one, and the bounded wait means a dead producer skips a frame, not the
+   // overlay.
+   release_held_colour();
+   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
+   if (lastResult_ != S_OK) {
+      // Never keep sampling a surface whose key we do not hold: that is tearing.
+      color_.Reset();
+      colorView_.Reset();
+      return false;
+   }
+   heldColour_ = slot->ownership;
    slot->lastIndex = frame.index;
    copiedIndex_ = frame.index;
-   color_ = slot->local;
-   colorView_ = slot->view;
+   color_ = slot->shared;
+   colorView_ = slot->sharedView;
    return true;
+}
+
+void OverlayRender::release_held_colour()
+{
+   if (heldColour_) {
+      heldColour_->ReleaseSync(0);
+      heldColour_.Reset();
+   }
 }
 
 bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
@@ -1200,6 +1220,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
    if (SUCCEEDED(lastResult_)) ++presented_;
    release_ring_color();
+   // MV's handoff: the key is held only for the draw.  Holding it until the next
+   // import is what stuttered the colour and left depth and colour out of step.
+   release_held_colour();
    return SUCCEEDED(lastResult_);
 }
 
