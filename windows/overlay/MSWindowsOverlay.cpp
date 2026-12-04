@@ -1142,7 +1142,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fflush(log);
       }
       if ((colorFeedWanted || clientColour) && hasColor) {
+         LARGE_INTEGER importStart{};
+         LARGE_INTEGER importEnd{};
+         QueryPerformanceCounter(&importStart);
          const bool imported = renderer->import_color(color);
+         QueryPerformanceCounter(&importEnd);
+         {
+            static double importMsTotal = 0.0;
+            static unsigned importCount = 0;
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            if (frequency.QuadPart != 0) {
+               importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
+                  * 1000.0 / static_cast<double>(frequency.QuadPart);
+               ++importCount;
+            }
+            static ULONGLONG importLoggedAt = 0;
+            const ULONGLONG importNow = GetTickCount64();
+            if (importLoggedAt == 0) importLoggedAt = importNow;
+            if (importNow - importLoggedAt >= 1000 && importCount != 0) {
+               std::fprintf(log, "IMPORTMS ms=%.2f n=%u\n", importMsTotal / importCount, importCount);
+               std::fflush(log);
+               importLoggedAt = importNow;
+               importMsTotal = 0.0;
+               importCount = 0;
+            }
+         }
          if (!imported && renderer->last_result() != loggedImportResult) {
             loggedImportResult = renderer->last_result();
             std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
@@ -1521,6 +1546,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "LOOP pass=%.2fms colour=%u fresh=%u current=%u\n",
                (steady_seconds() - passStarted) * 1000.0, clientColour ? 1U : 0U,
                clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
+            std::fprintf(log, "PRESENT ms=%.2f\n",
+               renderer ? renderer->present_call_ms() : 0.0);
             std::fprintf(log, "IMPORT calls=%llu ok=%llu busy=%llu\n",
                static_cast<unsigned long long>(renderer->import_calls()),
                static_cast<unsigned long long>(renderer->import_ok()),

@@ -135,6 +135,9 @@ public:
    UINT last_depth_bands() const { return lastDepthBands_; }
    bool last_depth_copied() const { return lastDepthCopied_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
+   // Milliseconds the last Present call itself blocked.  Timing only: the draw
+   // average already contains it, and the split names which side is the ceiling.
+   double present_call_ms() const { return presentCallMs_; }
    // Import accounting: how often the overlay called, how often it got a key,
    // and how often the keyed mutex refused.  A gap here is the fps ceiling.
    std::uint64_t import_calls() const { return importCalls_; }
@@ -231,6 +234,7 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
+   double presentCallMs_ = 0.0;
    std::uint64_t importCalls_ = 0;
    std::uint64_t importOk_ = 0;
    std::uint64_t importBusy_ = 0;

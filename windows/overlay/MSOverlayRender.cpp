@@ -1233,7 +1233,20 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Present keeps the client's copy from ever finding this slot busy, which is
    // what dropped its publishes to a third of its frame rate.
    release_held_colour();
-   lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+   {
+      // Timing only: how long Present itself blocks, split from the shader.
+      LARGE_INTEGER presentStart{};
+      LARGE_INTEGER presentEnd{};
+      QueryPerformanceCounter(&presentStart);
+      lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+      QueryPerformanceCounter(&presentEnd);
+      LARGE_INTEGER frequency{};
+      QueryPerformanceFrequency(&frequency);
+      presentCallMs_ = frequency.QuadPart != 0
+         ? static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+            / static_cast<double>(frequency.QuadPart)
+         : 0.0;
+   }
    if (SUCCEEDED(lastResult_)) ++presented_;
    release_ring_color();
    return SUCCEEDED(lastResult_);
