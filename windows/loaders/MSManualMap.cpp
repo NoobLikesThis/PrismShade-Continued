@@ -6771,7 +6771,11 @@ static std::size_t find_present_tables(HANDLE process, DWORD pid,
       for (std::uint64_t at = 0;
            at + 0x48 <= bytes && slotAddresses.size() < kMaxTables; at += 8) {
          const auto *slot = reinterpret_cast<const std::uint64_t *>(image.data() + offset + at);
-         // Slot 8 has to be one of the exact Present RVAs for this machine.
+         // Slot 8 is Present of this dxgi build - or our own body from an
+         // earlier arm.  A restart leaves the module table pointing at the
+         // previous stub image; matching only the untouched Present made that
+         // restart find no table at all, which is why colour came back on the
+         // composite path after every relaunch.
          bool presentMatch = false;
          if (exactMatch != 0) {
             presentMatch = slot[8] == exactMatch;
@@ -6784,7 +6788,13 @@ static std::size_t find_present_tables(HANDLE process, DWORD pid,
                }
             }
          }
-         if (!presentMatch) continue;
+         bool previouslyHooked = false;
+         if (!presentMatch && exactMatch == 0 && slot[8] != 0
+             && (slot[8] < base || slot[8] >= base + span)) {
+            previouslyHooked = !probeCandidates.empty();
+            if (previouslyHooked) matchedPresent = probeCandidates.front();
+         }
+         if (!presentMatch && !previouslyHooked) continue;
          bool table = true;
          for (unsigned k = 0; k < 8 && table; ++k)
             table = inside(code, codeCount, slot[k]);
