@@ -295,20 +295,11 @@ fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
       .and_then(|path| path.canonicalize().ok())
       .is_none_or(|actual| Some(&actual) != ours.as_ref());
 
-   // The log from the last session says whether ReShade initialised. A session that
-   // logged load=0 has no menu, whatever the window looks like.
-   let unhealthy = kit_dir
-      .join("logs")
-      .is_dir()
-      .then(|| logs::newest(&kit_dir.join("logs"), "overlay-"))
-      .flatten()
-      .map(|file| {
-         let tail = logs::tail_text(&file);
-         tail.contains("RESHADE overlay-process load=0")
-      })
-      .unwrap_or(false);
-
-   if !foreign && !unhealthy {
+   // The explicit `prismshade-reshade.dll` load fails in a healthy session too:
+   // ReShade boots as the local dxgi.dll first, and that line is a second attempt.
+   // Treating it as unhealthy killed working overlays at Start, which reads as
+   // "it didn't boot".  Only an overlay that is not this kit's file is stale.
+   if !foreign {
       return;
    }
 
