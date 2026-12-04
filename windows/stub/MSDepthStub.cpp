@@ -3912,6 +3912,37 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       if (frameArea > gBestArea) gBestArea = frameArea;
       const std::uintptr_t page = static_cast<std::uintptr_t>(
          gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
+      // The scene viewport, for Dynamic Resolution Scaling.  The client renders
+      // 3D into a top-left sub-rect of the full-size targets and upscales on
+      // composite; a consumer sampling 1:1 against the drawable needs the rect.
+      if (page != 0 && context != nullptr) {
+         D3D11_VIEWPORT views[16]{};
+         UINT viewCount = 16;
+         context->RSGetViewports(&viewCount, views);
+         {
+            std::uint64_t left = 0, top = 0, right = 0, bottom = 0;
+            double bestArea = 0.0;
+            for (UINT i = 0; i < viewCount && i < 16; ++i) {
+               const double width = views[i].Width;
+               const double height = views[i].Height;
+               if (width < 16.0 || height < 16.0) continue;
+               if (bestArea != 0.0 && width * height >= bestArea) continue;
+               bestArea = width * height;
+               left = static_cast<std::uint64_t>(views[i].TopLeftX < 0 ? 0 : views[i].TopLeftX);
+               top = static_cast<std::uint64_t>(views[i].TopLeftY < 0 ? 0 : views[i].TopLeftY);
+               right = left + static_cast<std::uint64_t>(width);
+               bottom = top + static_cast<std::uint64_t>(height);
+            }
+            if (bestArea != 0.0) {
+               auto *rect = reinterpret_cast<volatile std::uint64_t *>(
+                  page + ::psbridge::kSceneViewport);
+               rect[0] = left;
+               rect[1] = top;
+               rect[2] = right;
+               rect[3] = bottom;
+            }
+         }
+      }
       // 0 (an untouched page) means the GPU path: it is the shape that should
       // run when nobody has chosen.  3 is count-only, the baseline for the
       // frame-rate measurement; 2 adds the CPU readback on top of the GPU copy.

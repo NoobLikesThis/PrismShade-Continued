@@ -108,6 +108,12 @@ inline constexpr std::uintptr_t kColourDepthFrame = 0x1DF8; // u64
 // as of the end of the last bind that published both.  Read once a second, their
 // slopes are the two delivery rates.
 inline constexpr std::uintptr_t kColourSync = 0x1E00;   // 2 x u64: depth, colour
+// The viewport the client rendered the 3D scene into, in pixels: left, top,
+// right, bottom.  Under Dynamic Resolution Scaling the scene occupies a
+// top-left sub-rect of the full-size colour and depth textures and is upscaled
+// when compositing; a consumer that samples depth 1:1 against the drawable sees
+// the sub-rect in the corner instead of the scene.  Full size means no scaling.
+inline constexpr std::uintptr_t kSceneViewport = 0x1E10; // 4 x u64
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

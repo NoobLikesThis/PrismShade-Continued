@@ -64,6 +64,16 @@ public:
    // a dead producer never counts as a frame.
    bool bridge_color(ColorFrame &frame);
    bool depth(DepthHeader &header, std::vector<float> &pixels);
+   // The client's scene viewport, for Dynamic Resolution Scaling.  Full-size
+   // means the scene covers the target and no remap is needed.
+   bool scene_rect(int out[4]) const
+   {
+      out[0] = static_cast<int>(sceneLeft_.load());
+      out[1] = static_cast<int>(sceneTop_.load());
+      out[2] = static_cast<int>(sceneRight_.load());
+      out[3] = static_cast<int>(sceneBottom_.load());
+      return out[2] > out[0] && out[3] > out[1];
+   }
    DWORD failure() const { return failure_.load(); }
    DWORD color_error() const { return colorError_.load(); }
    DWORD depth_error() const { return depthError_.load(); }
@@ -90,6 +100,10 @@ private:
    bool colorConnected_ = false;
    bool bridgeColorLive_ = false;
    bool depthAvailable_ = false;
+   std::atomic<std::uint64_t> sceneLeft_{0};
+   std::atomic<std::uint64_t> sceneTop_{0};
+   std::atomic<std::uint64_t> sceneRight_{0};
+   std::atomic<std::uint64_t> sceneBottom_{0};
    std::atomic<DWORD> failure_{0};
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};

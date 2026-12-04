@@ -372,11 +372,24 @@ void OverlayFeed::receive_bridge()
                   - static_cast<long long>(colour[7]);
                const std::uint64_t seenDelta = seenColourFrames - previousSeenColour;
                previousSeenColour = seenColourFrames;
+               std::uint64_t viewport[4]{};
+               SIZE_T viewportRead = 0;
+               if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                      viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)) {
+                  sceneLeft_.store(viewport[0]);
+                  sceneTop_.store(viewport[1]);
+                  sceneRight_.store(viewport[2]);
+                  sceneBottom_.store(viewport[3]);
+               }
                std::fprintf(log_,
-                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s seen=%.0f/s lag-binds=%lld\n",
+                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s seen=%.0f/s lag-binds=%lld vp=%llux%llu+%llu+%llu\n",
                   static_cast<unsigned long long>(sync[0]),
                   static_cast<unsigned long long>(sync[1]),
-                  depthDelta / seconds, colourDelta / seconds, seenDelta / seconds, lagBinds);
+                  depthDelta / seconds, colourDelta / seconds, seenDelta / seconds, lagBinds,
+                  static_cast<unsigned long long>(viewport[2] - viewport[0]),
+                  static_cast<unsigned long long>(viewport[3] - viewport[1]),
+                  static_cast<unsigned long long>(viewport[0]),
+                  static_cast<unsigned long long>(viewport[1]));
                std::fflush(log_);
             }
          } else if (syncLoggedAt == 0) {
