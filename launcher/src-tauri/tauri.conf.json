@@ -40,10 +40,6 @@
             "installerHooks": "./installer.nsh",
             "installMode": "perMachine"
          }
-      },
-      "resources": {
-         "../../out/launcher-kit/*": "./",
-         "../../out/launcher-kit/reshade-shaders/Shaders/*": "./reshade-shaders/Shaders/"
       }
    }
 }
