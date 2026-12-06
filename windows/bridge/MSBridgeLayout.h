@@ -114,6 +114,10 @@ inline constexpr std::uintptr_t kColourSync = 0x1E00;   // 2 x u64: depth, colou
 // when compositing; a consumer that samples depth 1:1 against the drawable sees
 // the sub-rect in the corner instead of the scene.  Full size means no scaling.
 inline constexpr std::uintptr_t kSceneViewport = 0x1E10; // 4 x u64
+// Which producer wrote the colour block last: 1 = the composited target (OM
+// path), 2 = the presented frame (Present hook).  A session that shows 1 has
+// not armed Present and is therefore the soft, tonemapped composite.
+inline constexpr std::uintptr_t kColourSource = 0x1E30;  // u64
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

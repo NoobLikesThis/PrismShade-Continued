@@ -3411,6 +3411,14 @@ static void publish_colour_handoff(std::uintptr_t page, unsigned slot)
    out[7] = gGpuFrames;
 }
 
+// Which producer owns the colour block: 1 the composited target, 2 the presented
+// frame.  The overlay logs it, so a session on the soft composite is visible
+// instead of guessed at from how the picture looks.
+static void publish_colour_source(std::uintptr_t page, std::uint64_t source)
+{
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourSource) = source;
+}
+
 // The two delivery counters, written on every bind that published: depth is the
 // client's own frame count, colour counts the copies that actually landed.
 static void publish_colour_sync(std::uintptr_t page)
@@ -3639,6 +3647,7 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    gColourOwnership[slot]->ReleaseSync(0);
    gColourSlot = (gColourSlot + 1) % kColourSlots;
    publish_colour_handoff(base, slot);
+   publish_colour_source(base, 1);
    gColourDisplayFrame = gGpuFrames;
    gColourAfterFrameBind = false;
    note_colour_stage(11, seen);
@@ -3912,37 +3921,6 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       if (frameArea > gBestArea) gBestArea = frameArea;
       const std::uintptr_t page = static_cast<std::uintptr_t>(
          gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
-      // The scene viewport, for Dynamic Resolution Scaling.  The client renders
-      // 3D into a top-left sub-rect of the full-size targets and upscales on
-      // composite; a consumer sampling 1:1 against the drawable needs the rect.
-      if (page != 0 && context != nullptr) {
-         D3D11_VIEWPORT views[16]{};
-         UINT viewCount = 16;
-         context->RSGetViewports(&viewCount, views);
-         {
-            std::uint64_t left = 0, top = 0, right = 0, bottom = 0;
-            double bestArea = 0.0;
-            for (UINT i = 0; i < viewCount && i < 16; ++i) {
-               const double width = views[i].Width;
-               const double height = views[i].Height;
-               if (width < 16.0 || height < 16.0) continue;
-               if (bestArea != 0.0 && width * height >= bestArea) continue;
-               bestArea = width * height;
-               left = static_cast<std::uint64_t>(views[i].TopLeftX < 0 ? 0 : views[i].TopLeftX);
-               top = static_cast<std::uint64_t>(views[i].TopLeftY < 0 ? 0 : views[i].TopLeftY);
-               right = left + static_cast<std::uint64_t>(width);
-               bottom = top + static_cast<std::uint64_t>(height);
-            }
-            if (bestArea != 0.0) {
-               auto *rect = reinterpret_cast<volatile std::uint64_t *>(
-                  page + ::psbridge::kSceneViewport);
-               rect[0] = left;
-               rect[1] = top;
-               rect[2] = right;
-               rect[3] = bottom;
-            }
-         }
-      }
       // 0 (an untouched page) means the GPU path: it is the shape that should
       // run when nobody has chosen.  3 is count-only, the baseline for the
       // frame-rate measurement; 2 adds the CPU readback on top of the GPU copy.
@@ -4104,6 +4082,7 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
       publish_colour_handoff(page, slot);
+      publish_colour_source(page, 2);
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
       texture->Release();
