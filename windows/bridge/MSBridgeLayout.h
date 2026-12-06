@@ -118,6 +118,11 @@ inline constexpr std::uintptr_t kSceneViewport = 0x1E10; // 4 x u64
 // path), 2 = the presented frame (Present hook).  A session that shows 1 has
 // not armed Present and is therefore the soft, tonemapped composite.
 inline constexpr std::uintptr_t kColourSource = 0x1E30;  // u64
+// A ring shape the presented frame needs, packed like kColourSeen (width,
+// height, format, samples).  The Present body writes it when the ring does not
+// match - after a resize or a fullscreen toggle - because it may not create
+// surfaces itself; the OM path reads it, rebuilds the ring there and clears it.
+inline constexpr std::uintptr_t kColourWant = 0x1E38;    // u64
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

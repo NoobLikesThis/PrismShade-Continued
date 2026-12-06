@@ -3092,7 +3092,19 @@ static std::uint64_t gGpuPendingShape = 0;
 static HANDLE gGpuToken = nullptr;
 static UINT gGpuWidth = 0;
 static UINT gGpuHeight = 0;
+// The source target the shared copy was last accepted from, so the "never
+// shrink" rule compares like with like while the shared surface is cropped.
+static UINT gGpuSourceWidth = 0;
+static UINT gGpuSourceHeight = 0;
 static DXGI_FORMAT gGpuFormat = DXGI_FORMAT_UNKNOWN;
+// The scene viewport, captured at the frame bind.  Under Dynamic Resolution
+// Scaling the client renders 3D into this top-left sub-rect of the full-size
+// depth target, so the shared copy is cropped to it: a consumer then samples
+// the scene 1:1 against the drawable instead of the scene in a corner.
+static std::uint64_t gSceneLeft = 0;
+static std::uint64_t gSceneTop = 0;
+static std::uint64_t gSceneRight = 0;
+static std::uint64_t gSceneBottom = 0;
 static std::uint64_t gGpuFrames = 0;
 
 static std::uint64_t gpu_mode(std::uintptr_t page)
@@ -3230,6 +3242,22 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    if (!haveTexture) return;
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
+   // The scene may occupy only a sub-rect of this target (dynamic resolution,
+   // or a windowed client on a full-size target).  The copy is cropped to it, so
+   // the shared surface holds exactly the scene and a consumer samples it 1:1.
+   std::uint64_t rectLeft = gSceneLeft;
+   std::uint64_t rectTop = gSceneTop;
+   std::uint64_t rectRight = gSceneRight;
+   std::uint64_t rectBottom = gSceneBottom;
+   if (rectRight <= rectLeft || rectBottom <= rectTop
+       || rectRight > desc.Width || rectBottom > desc.Height) {
+      rectLeft = 0;
+      rectTop = 0;
+      rectRight = desc.Width;
+      rectBottom = desc.Height;
+   }
+   const UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
+   const UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
    // Graphics 9 and 10 raise the client's MSAA, and a multisampled depth can
    // neither be shared nor copied into a single-sample shared surface.  It is
    // resolved into a single-sample surface of the same format first, and that is
@@ -3242,15 +3270,15 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       texture->Release();
       return;
    }
-   const bool sameShape = gGpuShared != nullptr && gGpuWidth == desc.Width
-      && gGpuHeight == desc.Height && gGpuFormat == desc.Format
+   const bool sameShape = gGpuShared != nullptr && gGpuWidth == outWidth
+      && gGpuHeight == outHeight && gGpuFormat == desc.Format
       && gGpuMultisampled == multisampled;
    if (sameShape) {
       gGpuMismatch = 0;
       gGpuPendingShape = 0;
    } else {
-      const std::uint64_t shape = (static_cast<std::uint64_t>(desc.Width) << 40)
-         ^ (static_cast<std::uint64_t>(desc.Height) << 16)
+      const std::uint64_t shape = (static_cast<std::uint64_t>(outWidth) << 44)
+         ^ (static_cast<std::uint64_t>(outHeight) << 20)
          ^ (static_cast<std::uint64_t>(desc.Format) << 4)
          ^ static_cast<std::uint64_t>(desc.SampleDesc.Count);
       if (shape != gGpuPendingShape) {
@@ -3261,9 +3289,11 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       }
       // Never shrink the handoff: a smaller view is a shadow or effect target,
       // and rebuilding to it is what dropped the picture to a corner of the map.
+      // Compared against the source target that was accepted last, not against
+      // the cropped surface, so a crop is never read as a shrink.
       const bool smaller = gGpuShared != nullptr
          && static_cast<std::uint64_t>(desc.Width) * desc.Height
-            < static_cast<std::uint64_t>(gGpuWidth) * gGpuHeight;
+            < static_cast<std::uint64_t>(gGpuSourceWidth) * gGpuSourceHeight;
       if (gGpuShared != nullptr && (smaller || gGpuMismatch < 3)) {
          texture->Release();
          return;
@@ -3282,6 +3312,8 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
          gGpuResolved = nullptr;
       }
       D3D11_TEXTURE2D_DESC shared = desc;
+      shared.Width = outWidth;
+      shared.Height = outHeight;
       shared.Usage = D3D11_USAGE_DEFAULT;
       shared.BindFlags = D3D11_BIND_SHADER_RESOURCE;
       shared.CPUAccessFlags = 0;
@@ -3306,14 +3338,19 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
             // The resolve writes into this through a shader pass, so it needs to
             // be a render target as well as a shader resource.
             D3D11_TEXTURE2D_DESC resolved = shared;
+            // The resolve runs at the source size; the crop happens on the copy.
+            resolved.Width = desc.Width;
+            resolved.Height = desc.Height;
             resolved.MiscFlags = 0;
             resolved.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
             device->CreateTexture2D(&resolved, nullptr, &gGpuResolved);
          }
          device->Release();
       }
-      gGpuWidth = desc.Width;
-      gGpuHeight = desc.Height;
+      gGpuWidth = outWidth;
+      gGpuHeight = outHeight;
+      gGpuSourceWidth = desc.Width;
+      gGpuSourceHeight = desc.Height;
       gGpuFormat = desc.Format;
       gGpuMultisampled = multisampled;
    }
@@ -3338,11 +3375,23 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
          return;
       }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
-      context->CopyResource(gGpuShared, gGpuResolved);
+      if (outWidth != desc.Width || outHeight != desc.Height) {
+         const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
+            static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
+         context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, gGpuResolved, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared, gGpuResolved);
+      }
    } else {
       // Same format on both sides, so this is a straight GPU blit: no resolve, no
       // map, no stall on the render thread.  This is the graphics 1-8 path.
-      context->CopyResource(gGpuShared, texture);
+      if (outWidth != desc.Width || outHeight != desc.Height) {
+         const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
+            static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
+         context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, texture, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared, texture);
+      }
    }
    texture->Release();
 }
@@ -3513,21 +3562,64 @@ static std::uint64_t colour_seen(const D3D11_TEXTURE2D_DESC &desc)
       | desc.SampleDesc.Count;
 }
 
-static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView *target)
+// Rebuilds the colour ring at the shape the presented frame asked for.  The
+// Present body cannot create surfaces, so it leaves the request in the bridge;
+// this runs on the OM path, outside Present, and does the creating.  Throttled:
+// the same request is retried at most twice a second.
+static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *target,
+   std::uint64_t now)
 {
-   if (context == nullptr) { note_colour_stage(2, 0); return; }
+   const std::uint64_t want = *reinterpret_cast<volatile std::uint64_t *>(
+      base + ::psbridge::kColourWant);
+   if (want == 0) return;
+   static std::uint64_t lastWant = 0;
+   static std::uint64_t lastWantTick = 0;
+   if (want == lastWant && now - lastWantTick <= 500) return;
+   lastWant = want;
+   lastWantTick = now;
+   D3D11_TEXTURE2D_DESC wanted{};
+   wanted.Width = static_cast<UINT>((want >> 48) & 0xFFFF);
+   wanted.Height = static_cast<UINT>((want >> 32) & 0xFFFF);
+   wanted.Format = static_cast<DXGI_FORMAT>((want >> 16) & 0xFFFF);
+   wanted.SampleDesc.Count = 1;
+   wanted.ArraySize = 1;
+   wanted.MipLevels = 1;
+   const bool shapeDiffers = gColourShared[0] == nullptr
+      || gColourWidth != wanted.Width || gColourHeight != wanted.Height
+      || gColourFormat != wanted.Format;
+   if (shapeDiffers && wanted.Width >= 320 && wanted.Height >= 200
+       && colour_format_shareable(wanted.Format)) {
+      ID3D11Device *device = nullptr;
+      target->GetDevice(&device);
+      release_colour_ring();
+      bool created = device != nullptr;
+      for (unsigned i = 0; created && i < kColourSlots; ++i)
+         created = create_colour_surface(device, wanted, i);
+      if (device != nullptr) device->Release();
+      note_colour_stage(created ? 18 : 5, want);
+   }
+   *reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kColourWant) = 0;
+}
+
+static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView *target)
+{   if (context == nullptr) { note_colour_stage(2, 0); return; }
    // Keyed-mutex acquire and release bracket the copy.  On a deferred context the
    // copy would be recorded and run later, after the key had already been handed
    // back, so only the immediate context can carry this pair.
    if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) { note_colour_stage(1, 0); return; }
+   std::uint64_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) { note_colour_stage(2, 0); return; }
+   // A ring shape the presented frame asked for (a resize, F11) is rebuilt here,
+   // where creating a surface is safe and legal - and before the early return
+   // below, because once Present is live this path returns at once and the
+   // request would otherwise never be seen.
+   if (target != nullptr) maintain_present_ring(base, target, GetTickCount64());
    // Present is authoritative once it has published even once.  The fallback
    // must never write the same ring again: two producers alternating into the
    // same three surfaces is what made the picture look like the composited
    // target instead of the presented frame, one moment behind itself.
    if (gPresentColourLive != 0) return;
-   std::uint64_t base = 0;
-   std::uint64_t size = 0;
-   if (dsv_base_size(&base, &size) == 0) { note_colour_stage(2, 0); return; }
    if (size < ::psbridge::kColourFormat + sizeof(std::uint64_t)) { note_colour_stage(2, 0); return; }
    // The scene target bound in the same OM call is the frame's colour, and it is
    // the same route depth uses: no Present hook, no swapchain call, no second
@@ -3899,6 +3991,18 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // reaches the guarded block below.
    bool publishNow = false;
    std::uint64_t frameArea = 0;
+   // The pin has to expire.  After a fullscreen toggle the frame's depth view is
+   // a new object, often smaller than the pinned one, so the "largest wins" rule
+   // refused it forever and going back to fullscreen was the only way out.  A
+   // view that has not been bound for a while is no longer the frame's.
+   static std::uint64_t bindsSincePublished = 0;
+   if (gPublishedView != nullptr && depth == gPublishedView) bindsSincePublished = 0;
+   else ++bindsSincePublished;
+   if (gPublishedView != nullptr && bindsSincePublished > 240) {
+      gPublishedView = nullptr;
+      gBestArea = 0;
+      bindsSincePublished = 0;
+   }
    __try {
       const bool frame = is_frame_depth(depth, count, targets);
       publishNow = frame || is_best_view(depth)
@@ -3930,6 +4034,25 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       // own copy would take the game down with it.  The forward call is outside
       // the guard: whatever happens in here, the client's own bind still runs.
       __try {
+         // The scene viewport, for dynamic resolution.  Read here, at the
+         // frame's depth bind, from the client's own context; the whole block
+         // is already guarded, so a fault costs a frame, not the client.
+         if (context != nullptr) {
+            D3D11_VIEWPORT views[16]{};
+            UINT viewCount = 16;
+            context->RSGetViewports(&viewCount, views);
+            double bestArea = 0.0;
+            for (UINT i = 0; i < viewCount && i < 16; ++i) {
+               if (views[i].Width < 16.0f || views[i].Height < 16.0f) continue;
+               const double area = static_cast<double>(views[i].Width) * views[i].Height;
+               if (bestArea != 0.0 && area >= bestArea) continue;
+               bestArea = area;
+               gSceneLeft = views[i].TopLeftX < 0 ? 0 : static_cast<std::uint64_t>(views[i].TopLeftX);
+               gSceneTop = views[i].TopLeftY < 0 ? 0 : static_cast<std::uint64_t>(views[i].TopLeftY);
+               gSceneRight = gSceneLeft + static_cast<std::uint64_t>(views[i].Width);
+               gSceneBottom = gSceneTop + static_cast<std::uint64_t>(views[i].Height);
+            }
+         }
          // Depth is always published at the bind: that is the route that has
          // worked in every session.  The Present copy can add a same-frame depth
          // later, but it must never be the only source.
@@ -4053,11 +4176,20 @@ static void copy_presented_colour(IDXGISwapChain *swap)
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
    const std::uint64_t seen = colour_seen(desc);
+   const std::uintptr_t page = gHostSeed.bridgeBase != 0
+      ? gHostSeed.bridgeBase : gBridge.base;
+   const bool eligible = colour_format_shareable(desc.Format)
+      && desc.SampleDesc.Count == 1 && desc.ArraySize == 1 && desc.MipLevels == 1
+      && desc.Width >= 320 && desc.Height >= 200;
    // The ring is built from the OM path's target, so the presented buffer has to
-   // match it in shape.  A mismatch is a skipped frame: the OM path keeps colour
-   // live, and a ring rebuild happens there, never here.
-   if (!colour_format_shareable(desc.Format) || desc.SampleDesc.Count != 1
-       || desc.ArraySize != 1 || desc.MipLevels != 1
+   // match it in shape.  On a mismatch ask for a ring of this shape: the OM path
+   // creates it (this body never creates anything), and colour resumes.
+   if (page != 0 && eligible
+       && (desc.Width != gColourWidth || desc.Height != gColourHeight
+           || desc.Format != gColourFormat)) {
+      *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourWant) = seen;
+   }
+   if (!eligible
        || desc.Width != gColourWidth || desc.Height != gColourHeight
        || desc.Format != gColourFormat
        || gColourShared[0] == nullptr || gColourOwnership[0] == nullptr) {
@@ -4065,8 +4197,6 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       texture->Release();
       return;
    }
-   const std::uintptr_t page = gHostSeed.bridgeBase != 0
-      ? gHostSeed.bridgeBase : gBridge.base;
    if (page == 0) {
       texture->Release();
       return;
