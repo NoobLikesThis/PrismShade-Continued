@@ -120,14 +120,20 @@ fn supervise(kit_dir: &Path) {
 }
 
 fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<std::process::ExitStatus, String> {
-   let executable = kit_dir.join(HOST);
-   let mut command = Command::new(&executable);
+   // The depth host runs from the launcher's own payload, in a child of this
+   // executable: nothing of it is written to disk.  The child inherits this
+   // process's elevation, which the host needs to open the client.
+   let host = std::env::current_exe()
+      .map_err(|error| format!("could not locate the launcher: {error}"))?;
+   let mut command = Command::new(&host);
    command
       .current_dir(kit_dir)
       // The mapper only commits the bridge page and starts the stub's own entry
       // when this is set; without it patchom reports bridge=0 and the client has
       // nowhere to publish the route the dump reads.
       .env("PRISMSHADE_BRINGUP", "1")
+      .arg("--ps-run")
+      .arg(HOST)
       .args(arguments)
       .stdin(Stdio::null())
       .stdout(Stdio::from(log.try_clone().map_err(|error| error.to_string())?))
@@ -157,10 +163,6 @@ fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<s
 // touched; the client's own ClearDepthStencilView keeps being called through the
 // forwarder the slot holds.
 fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
-   let executable = kit_dir.join(HOST);
-   if !executable.is_file() {
-      return Err(format!("{HOST} is missing from the kit folder"));
-   }
    let stub = kit_dir.join(STUB);
    if !stub.is_file() {
       return Err(format!("{STUB} is missing from the kit folder"));

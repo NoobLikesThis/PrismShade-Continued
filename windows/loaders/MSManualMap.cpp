@@ -7094,19 +7094,34 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
       && bridge != 0;
    bool seedWritten = false;
+   // RSSetViewports (slot 44) carries the scene viewport to the crop.  Its slot
+   // is eleven entries past the OM slot in the same live table, and its real
+   // entry is read from the client before anything is written there.
+   DWORD rsHookRva = 0;
+   const bool haveRsHook = find_export_rva(
+      laidOut.data(), laidOut.size(), nt, "DxCacheRsViewports", rsHookRva);
+   constexpr std::size_t kRsSlot = 44;
+   const std::size_t rsOffset = (kRsSlot - slotIndex) * sizeof(std::uint64_t);
+   std::uint64_t originalRs = 0;
+   const bool haveRsOriginal = haveRsHook
+      && read_remote(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
+            &originalRs, sizeof(originalRs)) && originalRs != 0
+      && originalRs != static_cast<std::uint64_t>(imageBase) + rsHookRva;
    if (haveBridge) {
       // A re-arm can run while the hook is already live.  If this scan found no
       // table (slot 8 is now our body), the forward address has to be carried
       // over: zeroing it under a live hook answers E_FAIL on the next Present.
-      std::uint64_t previousSeed[5]{};
+      std::uint64_t previousSeed[6]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
+      const std::uint64_t rs = haveRsOriginal ? originalRs
+         : haveSeed ? previousSeed[5] : 0;
       // The swapchain object is not part of this route: the vtable is what the
       // scan identifies, so the fourth word stays zero.
-      const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward };
+      const std::uint64_t seed[6] = { static_cast<std::uint64_t>(bridge),
+         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward, rs };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
@@ -7134,6 +7149,28 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(hook),
       static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
       written ? 1U : 0U);
+   // The RS slot, last before the Present tables: the seed already carries its
+   // original, so the hook can never be live with nothing to forward to.
+   if (written && haveRsOriginal) {
+      const std::uint64_t rsHook = static_cast<std::uint64_t>(imageBase) + rsHookRva;
+      DWORD rsOld = 0;
+      if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
+             sizeof(std::uint64_t), PAGE_READWRITE, &rsOld)) {
+         const bool rsWritten = write_remote(process.get(),
+            reinterpret_cast<void *>(slotAddress + rsOffset), &rsHook, sizeof(rsHook));
+         DWORD rsBack = 0;
+         VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
+            sizeof(std::uint64_t), rsOld, &rsBack);
+         FlushInstructionCache(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
+            sizeof(std::uint64_t));
+         log("PATCHOM rs slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
+            static_cast<unsigned long long>(slotAddress + rsOffset),
+            static_cast<unsigned long long>(rsHook),
+            static_cast<unsigned long long>(originalRs), rsWritten ? 1U : 0U);
+      } else {
+         log("PATCHOM rs protect-failed err=%lu\n", GetLastError());
+      }
+   }
    // Last, and only with the seed in place: a hook that went live before
    // gHostSeed.originalPresent was written would answer E_FAIL on the first
    // Present and take the client with it.

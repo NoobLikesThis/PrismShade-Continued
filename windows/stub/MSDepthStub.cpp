@@ -78,6 +78,8 @@ using OMSetRenderTargetsAndUAVsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContex
    ID3D11UnorderedAccessView *const *, const UINT *);
 using ClearDepthStencilViewFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *,
    ID3D11DepthStencilView *, UINT, FLOAT, UINT8);
+using RsSetViewportsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   const D3D11_VIEWPORT *);
 
 struct Bridge {
    std::uint64_t base = 0;
@@ -2853,6 +2855,7 @@ static void *volatile gOmForward = nullptr;
 // host anchors the table search on.
 constexpr std::size_t kOmClearSlot = 53;
 static OMSetRenderTargetsAndUAVsFn gOriginalOmRecord = nullptr;
+static RsSetViewportsFn gOriginalRs = nullptr;
 
 // Host-installed route: the body is reached by a slot the host wrote, so nothing
 // in this image has run run_init and gBridge is still zero.  The host seeds these
@@ -2865,6 +2868,7 @@ struct HostSeed {
    std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
    std::uint64_t swapchain;      // the client's live IDXGISwapChain object
    std::uint64_t originalPresent;// its real Present, for the colour detour to forward to
+   std::uint64_t originalRs;     // slot 44, RSSetViewports, for the scene viewport
 };
 extern "C" __declspec(dllexport) HostSeed gHostSeed{};
 
@@ -3105,6 +3109,11 @@ static std::uint64_t gSceneLeft = 0;
 static std::uint64_t gSceneTop = 0;
 static std::uint64_t gSceneRight = 0;
 static std::uint64_t gSceneBottom = 0;
+// The last plausible scene viewport seen since the previous frame commit.
+static std::uint64_t gCandidateLeft = 0;
+static std::uint64_t gCandidateTop = 0;
+static std::uint64_t gCandidateRight = 0;
+static std::uint64_t gCandidateBottom = 0;
 static std::uint64_t gGpuFrames = 0;
 
 static std::uint64_t gpu_mode(std::uintptr_t page)
@@ -3242,6 +3251,29 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    if (!haveTexture) return;
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
+   // Commit the scene viewport the RS hook recorded for this frame, then let
+   // the next frame start clean.
+   if (gCandidateRight > gCandidateLeft && gCandidateBottom > gCandidateTop) {
+      gSceneLeft = gCandidateLeft;
+      gSceneTop = gCandidateTop;
+      gSceneRight = gCandidateRight;
+      gSceneBottom = gCandidateBottom;
+      gCandidateLeft = gCandidateTop = gCandidateRight = gCandidateBottom = 0;
+   }
+   {
+      // Publish the committed rect: the overlay logs it as vp=, so a session can
+      // show whether the crop is following the scene instead of being guessed at.
+      const std::uintptr_t page = static_cast<std::uintptr_t>(
+         gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
+      if (page != 0) {
+         auto *rect = reinterpret_cast<volatile std::uint64_t *>(
+            page + ::psbridge::kSceneViewport);
+         rect[0] = gSceneLeft;
+         rect[1] = gSceneTop;
+         rect[2] = gSceneRight;
+         rect[3] = gSceneBottom;
+      }
+   }
    // The scene may occupy only a sub-rect of this target (dynamic resolution,
    // or a windowed client on a full-size target).  The copy is cropped to it, so
    // the shared surface holds exactly the scene and a consumer samples it 1:1.
@@ -4073,6 +4105,45 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    }
    if (original != nullptr)
       original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+}
+
+// RSSetViewports (slot 44), the only place the scene's viewport can be learned
+// without querying the context from inside one of its own hooks - which killed
+// the client twice.  It records the last plausible scene viewport of the frame;
+// gpu_copy_depth commits it when the frame depth is bound, and the shared depth
+// copy is cropped to it.  Dynamic resolution (and a windowed client on a
+// full-size target) renders 3D into this sub-rect and upscales on composite, so
+// a consumer that samples the whole target sees the scene in a corner.
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheRsViewports(
+   ID3D11DeviceContext *context, UINT count, const D3D11_VIEWPORT *viewports)
+{
+   ensure_function_table();
+   __try {
+      if (viewports != nullptr && gGpuSourceWidth != 0 && gGpuSourceHeight != 0) {
+         const double targetAspect = static_cast<double>(gGpuSourceWidth)
+            / static_cast<double>(gGpuSourceHeight);
+         for (UINT i = 0; i < count && i < 16; ++i) {
+            const double width = viewports[i].Width;
+            const double height = viewports[i].Height;
+            if (width < 16.0 || height < 16.0) continue;
+            if (width > gGpuSourceWidth || height > gGpuSourceHeight) continue;
+            const double aspect = width / height;
+            if (aspect < targetAspect * 0.98 || aspect > targetAspect * 1.02) continue;
+            const double area = width * height;
+            const double targetArea = static_cast<double>(gGpuSourceWidth) * gGpuSourceHeight;
+            if (area < targetArea * 0.2) continue;
+            gCandidateLeft = viewports[i].TopLeftX < 0 ? 0 : static_cast<std::uint64_t>(viewports[i].TopLeftX);
+            gCandidateTop = viewports[i].TopLeftY < 0 ? 0 : static_cast<std::uint64_t>(viewports[i].TopLeftY);
+            gCandidateRight = gCandidateLeft + static_cast<std::uint64_t>(width);
+            gCandidateBottom = gCandidateTop + static_cast<std::uint64_t>(height);
+         }
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   }
+   auto original = gOriginalRs;
+   if (original == nullptr && gHostSeed.originalRs != 0)
+      original = reinterpret_cast<RsSetViewportsFn>(gHostSeed.originalRs);
+   if (original != nullptr) original(context, count, viewports);
 }
 
 // One slot, nothing else: the immediate context's live table, slot 33.

@@ -621,7 +621,9 @@ void enable_debug_privilege()
 
 } // namespace
 
-int wmain(int count, wchar_t **arguments)
+// Exported so the launcher's RAM host can call this image directly, with the
+// arguments it was given, instead of relying on the process command line.
+extern "C" __declspec(dllexport) int PsHostMain(int count, wchar_t **arguments)
 {
    enable_debug_privilege();
    // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
@@ -982,5 +984,9 @@ int wmain(int count, wchar_t **arguments)
    if (count >= 2 && wcscmp(arguments[1], L"external") == 0)
       return external_command(count, arguments);
    return runtime_command(count, arguments);
+}
+int wmain(int count, wchar_t **arguments)
+{
+   return PsHostMain(count, arguments);
 }
 #endif
