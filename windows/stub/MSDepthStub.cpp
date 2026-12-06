@@ -3287,14 +3287,16 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       } else {
          ++gGpuMismatch;
       }
-      // Never shrink the handoff: a smaller view is a shadow or effect target,
-      // and rebuilding to it is what dropped the picture to a corner of the map.
-      // Compared against the source target that was accepted last, not against
-      // the cropped surface, so a crop is never read as a shrink.
+      // Never shrink the handoff on a transient target: a smaller view bound for
+      // a pass or two is a shadow or effect target, and rebuilding to it is what
+      // dropped the picture to a corner of the map.  A smaller shape that holds
+      // for a long run is a resize (un-fullscreen), and refusing it left the
+      // depth stuck at the old size until fullscreen came back.
       const bool smaller = gGpuShared != nullptr
          && static_cast<std::uint64_t>(desc.Width) * desc.Height
             < static_cast<std::uint64_t>(gGpuSourceWidth) * gGpuSourceHeight;
-      if (gGpuShared != nullptr && (smaller || gGpuMismatch < 3)) {
+      const unsigned needed = smaller ? 60u : 3u;
+      if (gGpuShared != nullptr && gGpuMismatch < needed) {
          texture->Release();
          return;
       }
@@ -3991,18 +3993,12 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // reaches the guarded block below.
    bool publishNow = false;
    std::uint64_t frameArea = 0;
-   // The pin has to expire.  After a fullscreen toggle the frame's depth view is
-   // a new object, often smaller than the pinned one, so the "largest wins" rule
-   // refused it forever and going back to fullscreen was the only way out.  A
-   // view that has not been bound for a while is no longer the frame's.
-   static std::uint64_t bindsSincePublished = 0;
-   if (gPublishedView != nullptr && depth == gPublishedView) bindsSincePublished = 0;
-   else ++bindsSincePublished;
-   if (gPublishedView != nullptr && bindsSincePublished > 240) {
-      gPublishedView = nullptr;
-      gBestArea = 0;
-      bindsSincePublished = 0;
-   }
+   // A sustained smaller frame target is the new truth.  The "largest wins" pin
+   // exists so a shadow or effect target cannot replace the frame's depth, but
+   // it also refused the frame itself after an un-fullscreen, and going back to
+   // fullscreen was the only way out.  A frame target that stays smaller for a
+   // long run is a resize, not a cascade.
+   static std::uint64_t smallerFrameBinds = 0;
    __try {
       const bool frame = is_frame_depth(depth, count, targets);
       publishNow = frame || is_best_view(depth)
@@ -4014,7 +4010,17 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
             // A smaller target must never replace the frame's own depth, so the
             // largest one seen wins and stays until a larger one appears (a
             // resolution change), never a cascade that happened to bind later.
-            if (depth != gPublishedView && frameArea < gBestArea) publishNow = false;
+            if (depth != gPublishedView && frameArea < gBestArea) {
+               if (++smallerFrameBinds < 120) {
+                  publishNow = false;
+               } else {
+                  smallerFrameBinds = 0;
+                  gPublishedView = nullptr;
+                  gBestArea = 0;
+               }
+            } else {
+               smallerFrameBinds = 0;
+            }
          }
       }
    } __except (EXCEPTION_EXECUTE_HANDLER) {
