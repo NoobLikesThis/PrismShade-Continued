@@ -4034,25 +4034,10 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       // own copy would take the game down with it.  The forward call is outside
       // the guard: whatever happens in here, the client's own bind still runs.
       __try {
-         // The scene viewport, for dynamic resolution.  Read here, at the
-         // frame's depth bind, from the client's own context; the whole block
-         // is already guarded, so a fault costs a frame, not the client.
-         if (context != nullptr) {
-            D3D11_VIEWPORT views[16]{};
-            UINT viewCount = 16;
-            context->RSGetViewports(&viewCount, views);
-            double bestArea = 0.0;
-            for (UINT i = 0; i < viewCount && i < 16; ++i) {
-               if (views[i].Width < 16.0f || views[i].Height < 16.0f) continue;
-               const double area = static_cast<double>(views[i].Width) * views[i].Height;
-               if (bestArea != 0.0 && area >= bestArea) continue;
-               bestArea = area;
-               gSceneLeft = views[i].TopLeftX < 0 ? 0 : static_cast<std::uint64_t>(views[i].TopLeftX);
-               gSceneTop = views[i].TopLeftY < 0 ? 0 : static_cast<std::uint64_t>(views[i].TopLeftY);
-               gSceneRight = gSceneLeft + static_cast<std::uint64_t>(views[i].Width);
-               gSceneBottom = gSceneTop + static_cast<std::uint64_t>(views[i].Height);
-            }
-         }
+         // The scene viewport, for dynamic resolution, must come from somewhere
+         // that is not this context: querying the immediate context from inside
+         // one of its own hooked methods crashed the client twice.  The crop
+         // below stays dormant until the viewport is delivered another way.
          // Depth is always published at the bind: that is the route that has
          // worked in every session.  The Present copy can add a same-frame depth
          // later, but it must never be the only source.
