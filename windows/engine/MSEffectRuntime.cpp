@@ -1,0 +1,3205 @@
+#include "MSEffectRuntime.h"
+
+#include "MSImage.h"
+#include "MSEffectCompiler.h"
+#include "MSEffectIni.h"
+
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+namespace fs = std::filesystem;
+
+namespace {
+
+std::string lower(std::string text) {
+   std::transform(text.begin(), text.end(), text.begin(),
+                  [](unsigned char character) { return static_cast<char>(std::tolower(character)); });
+
+   return text;
+}
+
+std::string trim(const std::string &text) {
+   const char *whitespace = " \t\r\n";
+   size_t first = text.find_first_not_of(whitespace);
+
+   if (first == std::string::npos) {
+      return std::string();
+   }
+
+   size_t last = text.find_last_not_of(whitespace);
+
+   return text.substr(first, last - first + 1);
+}
+
+std::vector<std::string> split_list(const std::string &text, char separator) {
+   std::vector<std::string> items;
+   std::string current;
+   std::istringstream stream(text);
+
+   while (std::getline(stream, current, separator)) {
+      std::string item = trim(current);
+
+      if (!item.empty()) {
+         items.push_back(item);
+      }
+   }
+
+   return items;
+}
+
+std::string join_list(const std::vector<std::string> &items) {
+   std::string text;
+
+   for (size_t index = 0; index < items.size(); index++) {
+      if (index != 0) {
+         text += ',';
+      }
+
+      text += items[index];
+   }
+
+   return text;
+}
+
+std::string annotation_string(const std::vector<reshadefx::annotation> &annotations, const char *name) {
+   for (const reshadefx::annotation &annotation : annotations) {
+      if (annotation.name == name) {
+         return annotation.value.string_data;
+      }
+   }
+
+   return std::string();
+}
+
+int annotation_int(const std::vector<reshadefx::annotation> &annotations, const char *name, int fallback) {
+   for (const reshadefx::annotation &annotation : annotations) {
+      if (annotation.name == name) {
+         return annotation.value.as_int[0];
+      }
+   }
+
+   return fallback;
+}
+
+float annotation_float(const std::vector<reshadefx::annotation> &annotations, const char *name, float fallback) {
+   for (const reshadefx::annotation &annotation : annotations) {
+      if (annotation.name == name) {
+         return annotation.value.as_float[0];
+      }
+   }
+
+   return fallback;
+}
+
+uint32_t component_count(const reshadefx::type &type) {
+   return static_cast<uint32_t>(type.rows) * static_cast<uint32_t>(type.cols);
+}
+
+MSEffectAnnotationView annotation_view(const reshadefx::annotation &annotation) {
+   MSEffectAnnotationView view;
+   view.name = annotation.name;
+
+   switch (annotation.type.base) {
+      case reshadefx::type::t_bool:
+         view.kind = MSEffectAnnotationKind::boolean;
+         view.boolean = annotation.value.as_uint[0] != 0;
+         break;
+      case reshadefx::type::t_int:
+      case reshadefx::type::t_min16int:
+         view.kind = MSEffectAnnotationKind::signed_integer;
+         view.integer = annotation.value.as_int[0];
+         break;
+      case reshadefx::type::t_uint:
+      case reshadefx::type::t_min16uint:
+         view.kind = MSEffectAnnotationKind::unsigned_integer;
+         view.unsigned_integer = annotation.value.as_uint[0];
+         break;
+      case reshadefx::type::t_float:
+      case reshadefx::type::t_min16float:
+         view.kind = MSEffectAnnotationKind::floating;
+         view.floating = annotation.value.as_float[0];
+         break;
+      default:
+         view.kind = MSEffectAnnotationKind::string;
+         view.text = annotation.value.string_data;
+         break;
+   }
+
+   return view;
+}
+
+MSEffectValueType value_type(const reshadefx::type &type) {
+   switch (type.base) {
+      case reshadefx::type::t_bool:
+         return MSEffectValueType::boolean;
+      case reshadefx::type::t_int:
+      case reshadefx::type::t_min16int:
+         return MSEffectValueType::signed_integer;
+      case reshadefx::type::t_uint:
+      case reshadefx::type::t_min16uint:
+         return MSEffectValueType::unsigned_integer;
+      case reshadefx::type::t_float:
+      case reshadefx::type::t_min16float:
+      default:
+         return MSEffectValueType::floating;
+   }
+}
+
+uint64_t make_handle(size_t group, size_t item) {
+   return (static_cast<uint64_t>(group) + 1) << 32 | (static_cast<uint64_t>(item) + 1);
+}
+
+bool split_handle(uint64_t handle, size_t &group, size_t &item) {
+   uint64_t high = handle >> 32;
+   uint64_t low = handle & 0xFFFFFFFFu;
+
+   if (high == 0 || low == 0) {
+      return false;
+   }
+
+   group = static_cast<size_t>(high - 1);
+   item = static_cast<size_t>(low - 1);
+
+   return true;
+}
+
+DXGI_FORMAT dxgi_format(reshadefx::texture_format format) {
+   switch (format) {
+      case reshadefx::texture_format::r8:
+         return DXGI_FORMAT_R8_UNORM;
+      case reshadefx::texture_format::r16f:
+         return DXGI_FORMAT_R16_FLOAT;
+      case reshadefx::texture_format::r16:
+         return DXGI_FORMAT_R16_UNORM;
+      case reshadefx::texture_format::r32f:
+         return DXGI_FORMAT_R32_FLOAT;
+      case reshadefx::texture_format::r32u:
+         return DXGI_FORMAT_R32_UINT;
+      case reshadefx::texture_format::r32i:
+         return DXGI_FORMAT_R32_SINT;
+      case reshadefx::texture_format::rg8:
+         return DXGI_FORMAT_R8G8_UNORM;
+      case reshadefx::texture_format::rg16f:
+         return DXGI_FORMAT_R16G16_FLOAT;
+      case reshadefx::texture_format::rg16:
+         return DXGI_FORMAT_R16G16_UNORM;
+      case reshadefx::texture_format::rg32f:
+         return DXGI_FORMAT_R32G32_FLOAT;
+      case reshadefx::texture_format::rgba8:
+         return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case reshadefx::texture_format::rgba16f:
+         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      case reshadefx::texture_format::rgba16:
+         return DXGI_FORMAT_R16G16B16A16_UNORM;
+      case reshadefx::texture_format::rgba32f:
+         return DXGI_FORMAT_R32G32B32A32_FLOAT;
+      case reshadefx::texture_format::rgba32u:
+         return DXGI_FORMAT_R32G32B32A32_UINT;
+      case reshadefx::texture_format::rgba32i:
+         return DXGI_FORMAT_R32G32B32A32_SINT;
+      case reshadefx::texture_format::rgb10a2:
+         return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case reshadefx::texture_format::rg11b10f:
+         return DXGI_FORMAT_R11G11B10_FLOAT;
+      default:
+         return DXGI_FORMAT_R8G8B8A8_UNORM;
+   }
+}
+
+// A typeless colour texture needs a typed format for its view. ReShade does
+// the same before it creates the effect's copy of the back buffer.
+DXGI_FORMAT typed_format(DXGI_FORMAT format) {
+   switch (format) {
+      case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+         return DXGI_FORMAT_R8G8B8A8_UNORM;
+      case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+         return DXGI_FORMAT_B8G8R8A8_UNORM;
+      case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+         return DXGI_FORMAT_R10G10B10A2_UNORM;
+      case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+         return DXGI_FORMAT_R16G16B16A16_FLOAT;
+      default:
+         return format;
+   }
+}
+
+// An SRV of a depth texture reads one channel, and a typeless depth resource
+// cannot be read directly.
+DXGI_FORMAT depth_srv_format(DXGI_FORMAT format) {
+   switch (format) {
+      case DXGI_FORMAT_R32_TYPELESS:
+      case DXGI_FORMAT_D32_FLOAT:
+         return DXGI_FORMAT_R32_FLOAT;
+      case DXGI_FORMAT_R32G32_TYPELESS:
+      case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+      case DXGI_FORMAT_R24G8_TYPELESS:
+      case DXGI_FORMAT_D24_UNORM_S8_UINT:
+         return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+      case DXGI_FORMAT_R16_TYPELESS:
+      case DXGI_FORMAT_D16_UNORM:
+         return DXGI_FORMAT_R16_UNORM;
+      default:
+         return format;
+   }
+}
+
+D3D11_FILTER dxgi_filter(reshadefx::filter_mode filter) {
+   switch (filter) {
+      case reshadefx::filter_mode::min_mag_mip_point:
+         return D3D11_FILTER_MIN_MAG_MIP_POINT;
+      case reshadefx::filter_mode::min_mag_point_mip_linear:
+         return D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR;
+      case reshadefx::filter_mode::min_point_mag_linear_mip_point:
+         return D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT;
+      case reshadefx::filter_mode::min_point_mag_mip_linear:
+         return D3D11_FILTER_MIN_POINT_MAG_MIP_LINEAR;
+      case reshadefx::filter_mode::min_linear_mag_mip_point:
+         return D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT;
+      case reshadefx::filter_mode::min_linear_mag_point_mip_linear:
+         return D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR;
+      case reshadefx::filter_mode::min_mag_linear_mip_point:
+         return D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+      case reshadefx::filter_mode::anisotropic:
+         return D3D11_FILTER_ANISOTROPIC;
+      case reshadefx::filter_mode::min_mag_mip_linear:
+      default:
+         return D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+   }
+}
+
+D3D11_TEXTURE_ADDRESS_MODE dxgi_address(reshadefx::texture_address_mode mode) {
+   switch (mode) {
+      case reshadefx::texture_address_mode::wrap:
+         return D3D11_TEXTURE_ADDRESS_WRAP;
+      case reshadefx::texture_address_mode::mirror:
+         return D3D11_TEXTURE_ADDRESS_MIRROR;
+      case reshadefx::texture_address_mode::border:
+         return D3D11_TEXTURE_ADDRESS_BORDER;
+      case reshadefx::texture_address_mode::clamp:
+      default:
+         return D3D11_TEXTURE_ADDRESS_CLAMP;
+   }
+}
+
+D3D11_BLEND dxgi_blend(reshadefx::blend_factor factor) {
+   switch (factor) {
+      case reshadefx::blend_factor::zero:
+         return D3D11_BLEND_ZERO;
+      case reshadefx::blend_factor::one:
+         return D3D11_BLEND_ONE;
+      case reshadefx::blend_factor::source_color:
+         return D3D11_BLEND_SRC_COLOR;
+      case reshadefx::blend_factor::one_minus_source_color:
+         return D3D11_BLEND_INV_SRC_COLOR;
+      case reshadefx::blend_factor::dest_color:
+         return D3D11_BLEND_DEST_COLOR;
+      case reshadefx::blend_factor::one_minus_dest_color:
+         return D3D11_BLEND_INV_DEST_COLOR;
+      case reshadefx::blend_factor::source_alpha:
+         return D3D11_BLEND_SRC_ALPHA;
+      case reshadefx::blend_factor::one_minus_source_alpha:
+         return D3D11_BLEND_INV_SRC_ALPHA;
+      case reshadefx::blend_factor::dest_alpha:
+         return D3D11_BLEND_DEST_ALPHA;
+      case reshadefx::blend_factor::one_minus_dest_alpha:
+         return D3D11_BLEND_INV_DEST_ALPHA;
+      default:
+         return D3D11_BLEND_ONE;
+   }
+}
+
+D3D11_BLEND_OP dxgi_blend_op(reshadefx::blend_op op) {
+   switch (op) {
+      case reshadefx::blend_op::subtract:
+         return D3D11_BLEND_OP_SUBTRACT;
+      case reshadefx::blend_op::reverse_subtract:
+         return D3D11_BLEND_OP_REV_SUBTRACT;
+      case reshadefx::blend_op::min:
+         return D3D11_BLEND_OP_MIN;
+      case reshadefx::blend_op::max:
+         return D3D11_BLEND_OP_MAX;
+      case reshadefx::blend_op::add:
+      default:
+         return D3D11_BLEND_OP_ADD;
+   }
+}
+
+D3D11_STENCIL_OP dxgi_stencil_op(reshadefx::stencil_op op) {
+   switch (op) {
+      case reshadefx::stencil_op::zero:
+         return D3D11_STENCIL_OP_ZERO;
+      case reshadefx::stencil_op::replace:
+         return D3D11_STENCIL_OP_REPLACE;
+      case reshadefx::stencil_op::increment_saturate:
+         return D3D11_STENCIL_OP_INCR_SAT;
+      case reshadefx::stencil_op::decrement_saturate:
+         return D3D11_STENCIL_OP_DECR_SAT;
+      case reshadefx::stencil_op::invert:
+         return D3D11_STENCIL_OP_INVERT;
+      case reshadefx::stencil_op::increment:
+         return D3D11_STENCIL_OP_INCR;
+      case reshadefx::stencil_op::decrement:
+         return D3D11_STENCIL_OP_DECR;
+      case reshadefx::stencil_op::keep:
+      default:
+         return D3D11_STENCIL_OP_KEEP;
+   }
+}
+
+D3D11_COMPARISON_FUNC dxgi_compare(reshadefx::stencil_func func) {
+   switch (func) {
+      case reshadefx::stencil_func::never:
+         return D3D11_COMPARISON_NEVER;
+      case reshadefx::stencil_func::less:
+         return D3D11_COMPARISON_LESS;
+      case reshadefx::stencil_func::equal:
+         return D3D11_COMPARISON_EQUAL;
+      case reshadefx::stencil_func::less_equal:
+         return D3D11_COMPARISON_LESS_EQUAL;
+      case reshadefx::stencil_func::greater:
+         return D3D11_COMPARISON_GREATER;
+      case reshadefx::stencil_func::not_equal:
+         return D3D11_COMPARISON_NOT_EQUAL;
+      case reshadefx::stencil_func::greater_equal:
+         return D3D11_COMPARISON_GREATER_EQUAL;
+      case reshadefx::stencil_func::always:
+      default:
+         return D3D11_COMPARISON_ALWAYS;
+   }
+}
+
+D3D11_PRIMITIVE_TOPOLOGY dxgi_topology(reshadefx::primitive_topology topology) {
+   switch (topology) {
+      case reshadefx::primitive_topology::point_list:
+         return D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
+      case reshadefx::primitive_topology::line_list:
+         return D3D11_PRIMITIVE_TOPOLOGY_LINELIST;
+      case reshadefx::primitive_topology::line_strip:
+         return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
+      case reshadefx::primitive_topology::triangle_strip:
+         return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+      case reshadefx::primitive_topology::triangle_list:
+      default:
+         return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+   }
+}
+
+}  // namespace
+
+struct MSEffectRuntime::Impl {
+   ID3D11Device *device = nullptr;
+   ID3D11DeviceContext *context = nullptr;
+
+   MSEffectRuntimeSettings settings;
+
+   struct Texture {
+      ComPtr<ID3D11Resource> resource;
+      ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11UnorderedAccessView> uav;
+
+      std::string unique_name;
+      std::string semantic;
+      std::string source;
+      DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+      uint32_t width = 1;
+      uint32_t height = 1;
+      uint32_t depth = 1;
+      uint32_t levels = 1;
+      bool render_target = false;
+      bool storage = false;
+      bool mip_autogen = false;
+      bool is_2d = true;
+   };
+
+   using TexturePtr = std::shared_ptr<Texture>;
+
+   enum class Special {
+      none,
+      frame_time,
+      frame_count,
+      random,
+      ping_pong,
+      date,
+      timer,
+      key,
+      mouse_point,
+      mouse_delta,
+      mouse_button,
+      mouse_wheel,
+      overlay_open,
+      overlay_active,
+      overlay_hovered,
+      screenshot,
+      buffer_ready_depth,
+      unknown,
+   };
+
+   struct Uniform {
+      reshadefx::uniform info;
+      Special special = Special::none;
+      float ping_pong[2] = {0.0f, 0.0f};
+      bool ping_pong_started = false;
+   };
+
+   struct Pass {
+      bool compute = false;
+      ComPtr<ID3D11VertexShader> vertex_shader;
+      ComPtr<ID3D11PixelShader> pixel_shader;
+      ComPtr<ID3D11ComputeShader> compute_shader;
+      ComPtr<ID3D11BlendState> blend_state;
+      ComPtr<ID3D11DepthStencilState> depth_stencil_state;
+      std::vector<std::string> targets;
+      std::vector<std::pair<uint32_t, size_t>> textures;
+      std::vector<std::pair<uint32_t, size_t>> storages;
+      bool generate_mipmaps = true;
+      bool clear_targets = false;
+      bool uses_stencil = false;
+      uint8_t stencil_reference = 0;
+      D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+      uint32_t vertices = 3;
+      uint32_t viewport_width = 0;
+      uint32_t viewport_height = 0;
+      uint32_t dispatch_z = 1;
+   };
+
+   struct Technique {
+      std::string name;
+      bool enabled = false;
+      std::vector<Pass> passes;
+   };
+
+   // Everything the engine changes on the context, captured before the first
+   // technique and put back after the last. The game's own state survives a
+   // frame that ran effects.
+   struct SavedState {
+      ComPtr<ID3D11RenderTargetView> render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
+      UINT render_target_count = 0;
+      ComPtr<ID3D11DepthStencilView> depth_stencil;
+      D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+      UINT viewport_count = 0;
+      D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+      UINT scissor_count = 0;
+      ComPtr<ID3D11BlendState> blend_state;
+      FLOAT blend_factor[4] = {};
+      UINT sample_mask = 0;
+      ComPtr<ID3D11DepthStencilState> depth_stencil_state;
+      UINT stencil_reference = 0;
+      ComPtr<ID3D11RasterizerState> rasterizer_state;
+      ComPtr<ID3D11InputLayout> input_layout;
+      D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+      ComPtr<ID3D11VertexShader> vertex_shader;
+      ComPtr<ID3D11PixelShader> pixel_shader;
+      ComPtr<ID3D11ComputeShader> compute_shader;
+      ComPtr<ID3D11GeometryShader> geometry_shader;
+      ComPtr<ID3D11HullShader> hull_shader;
+      ComPtr<ID3D11DomainShader> domain_shader;
+      ComPtr<ID3D11Buffer> vertex_constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+      ComPtr<ID3D11Buffer> pixel_constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+      ComPtr<ID3D11Buffer> compute_constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT];
+      ComPtr<ID3D11ShaderResourceView> vertex_resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+      ComPtr<ID3D11ShaderResourceView> pixel_resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+      ComPtr<ID3D11ShaderResourceView> compute_resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT];
+      ComPtr<ID3D11SamplerState> vertex_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+      ComPtr<ID3D11SamplerState> pixel_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+      ComPtr<ID3D11SamplerState> compute_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT];
+      ComPtr<ID3D11UnorderedAccessView> compute_access[D3D11_PS_CS_UAV_REGISTER_COUNT];
+      UINT compute_access_counts[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+   };
+
+   struct Effect {
+      std::string file;
+      fs::path path;
+      MSEffectCompileResult compiled;
+      std::map<std::string, TexturePtr> textures;
+      std::map<std::string, ComPtr<ID3D11SamplerState>> samplers;
+      std::vector<ComPtr<ID3D11UnorderedAccessView>> storage_views;
+      ComPtr<ID3D11Buffer> constants;
+      std::vector<Uniform> uniforms;
+      std::vector<uint8_t> uniform_data;
+      std::vector<Technique> techniques;
+      std::map<std::string, ComPtr<ID3D11VertexShader>> vertex_shaders;
+      std::map<std::string, ComPtr<ID3D11PixelShader>> pixel_shaders;
+      std::map<std::string, ComPtr<ID3D11ComputeShader>> compute_shaders;
+      std::string errors;
+   };
+
+   std::vector<Effect> effects;
+   std::vector<std::pair<size_t, size_t>> technique_order;
+   bool effects_loaded = false;
+   bool effects_enabled = true;
+   uint32_t loaded_width = 0;
+   uint32_t loaded_height = 0;
+
+   MSEffectIni preset;
+   fs::path preset_path;
+   bool has_preset = false;
+
+   ComPtr<ID3D11RasterizerState> rasterizer_state;
+
+   ComPtr<ID3D11Texture2D> color_source;
+   ComPtr<ID3D11RenderTargetView> backbuffer_rtv;
+   ComPtr<ID3D11Texture2D> color_copy;
+   ComPtr<ID3D11ShaderResourceView> color_srv;
+   uint32_t color_copy_width = 0;
+   uint32_t color_copy_height = 0;
+   DXGI_FORMAT color_copy_format = DXGI_FORMAT_UNKNOWN;
+
+   ComPtr<ID3D11Texture2D> depth_source;
+   ComPtr<ID3D11Texture2D> depth_copy;
+   ComPtr<ID3D11ShaderResourceView> depth_srv;
+   uint32_t depth_copy_width = 0;
+   uint32_t depth_copy_height = 0;
+   DXGI_FORMAT depth_copy_format = DXGI_FORMAT_UNKNOWN;
+
+   ComPtr<ID3D11Texture2D> stencil_texture;
+   ComPtr<ID3D11DepthStencilView> stencil_view;
+   uint32_t stencil_width = 0;
+   uint32_t stencil_height = 0;
+
+   bool overlay_open = false;
+   bool overlay_active = false;
+   bool overlay_hovered = false;
+   bool screenshot_active = false;
+
+   uint32_t width = 0;
+   uint32_t height = 0;
+   double frame_time = 0.0;
+   double delta_time = 0.0;
+   uint64_t frame_count = 0;
+   uint64_t frames_rendered = 0;
+   uint32_t techniques_rendered_last_frame = 0;
+   std::string errors;
+
+   bool initialize(ID3D11Device *new_device, ID3D11DeviceContext *new_context, std::string *out_errors);
+   void shutdown();
+   void capture_state(SavedState &state);
+   void restore_state(const SavedState &state);
+   bool load_settings_ini(const fs::path &path, std::string *out_errors);
+   bool load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors);
+   void reload();
+   void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds, double delta_seconds,
+               uint64_t new_frame_count);
+   bool build_effect(Effect &effect);
+   bool ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth);
+   void render_technique(Effect &effect, Technique &technique);
+   void render_pass(Effect &effect, Pass &pass);
+   void upload_constants(Effect &effect);
+   void update_specials(Effect &effect);
+   void write_defaults(Effect &effect);
+   void write_uniform_default(Effect &effect, Uniform &uniform);
+   void apply_preset();
+   void rebuild_order();
+   bool set_technique_enabled(const std::string &technique, const std::string &effect_file, bool enabled);
+   bool save_preset(const fs::path &path, std::string *out_errors);
+   std::vector<MSEffectTechniqueInfo> technique_list() const;
+   std::size_t uniform_count() const;
+   bool uniform_at(std::size_t index, MSEffectUniformView *view,
+                   std::vector<MSEffectAnnotationView> *annotations) const;
+   bool uniform_handle(std::size_t index, uint64_t *handle) const;
+   std::size_t technique_count() const;
+   bool technique_at(std::size_t index, MSEffectTechniqueView *view,
+                     std::vector<MSEffectAnnotationView> *annotations) const;
+   bool decode_technique(uint64_t handle, size_t &effect, size_t &technique) const;
+   bool decode_uniform(uint64_t handle, size_t &effect, size_t &uniform) const;
+   bool move_technique(uint64_t handle, uint64_t target_handle);
+   bool set_technique_enabled_handle(uint64_t handle, bool enabled);
+   bool set_technique_order(const uint64_t *handles, std::size_t count);
+
+   TexturePtr find_texture(Effect &effect, const std::string &unique_name);
+   ComPtr<ID3D11ShaderResourceView> resolve_texture(Effect &effect, const std::string &unique_name);
+   ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
+   TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors);
+   fs::path find_texture_file(const std::string &name) const;
+
+   void write_scalar(Effect &effect, Uniform &uniform, double value);
+   void write_bytes(Effect &effect, size_t offset, const void *bytes, size_t size);
+   bool apply_uniform_text(Effect &effect, Uniform &uniform, const std::string &text);
+   std::string format_uniform(const Effect &effect, const Uniform &uniform) const;
+   static Special special_from_annotations(const std::vector<reshadefx::annotation> &annotations);
+};
+
+namespace {
+
+std::string format_float(float value) {
+   char text[64];
+   std::snprintf(text, sizeof(text), "%.9g", value);
+
+   return text;
+}
+
+void unbind_pipeline(ID3D11DeviceContext *context) {
+   ID3D11ShaderResourceView *null_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   ID3D11SamplerState *null_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+   ID3D11UnorderedAccessView *null_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+
+   context->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
+   context->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
+   context->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
+   context->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
+   context->VSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
+   context->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
+   context->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, null_uavs, nullptr);
+   context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+}  // namespace
+
+bool MSEffectRuntime::Impl::initialize(ID3D11Device *new_device, ID3D11DeviceContext *new_context,
+                                       std::string *out_errors) {
+   if (new_device == nullptr || new_context == nullptr) {
+      if (out_errors != nullptr) {
+         *out_errors = "the engine needs a Direct3D 11 device and context";
+      }
+
+      return false;
+   }
+
+   device = new_device;
+   context = new_context;
+
+   D3D11_RASTERIZER_DESC rasterizer = {};
+   rasterizer.FillMode = D3D11_FILL_SOLID;
+   rasterizer.CullMode = D3D11_CULL_NONE;
+   rasterizer.DepthClipEnable = TRUE;
+   rasterizer.ScissorEnable = FALSE;
+   rasterizer.MultisampleEnable = FALSE;
+   rasterizer.AntialiasedLineEnable = FALSE;
+
+   HRESULT result = device->CreateRasterizerState(&rasterizer, rasterizer_state.ReleaseAndGetAddressOf());
+
+   if (FAILED(result)) {
+      if (out_errors != nullptr) {
+         *out_errors = "could not create the rasterizer state";
+      }
+
+      return false;
+   }
+
+   std::srand(static_cast<unsigned int>(std::time(nullptr)));
+
+   return true;
+}
+
+void MSEffectRuntime::Impl::shutdown() {
+   effects.clear();   technique_order.clear();
+   effects_loaded = false;
+   color_source.Reset();
+   backbuffer_rtv.Reset();
+   color_copy.Reset();
+   color_srv.Reset();
+   color_copy_width = 0;
+   color_copy_height = 0;
+   color_copy_format = DXGI_FORMAT_UNKNOWN;
+   depth_source.Reset();
+   depth_copy.Reset();
+   depth_srv.Reset();
+   depth_copy_width = 0;
+   depth_copy_height = 0;
+   depth_copy_format = DXGI_FORMAT_UNKNOWN;
+   stencil_texture.Reset();
+   stencil_view.Reset();
+   stencil_width = 0;
+   stencil_height = 0;
+   rasterizer_state.Reset();
+   preset = MSEffectIni();
+   preset_path.clear();
+   has_preset = false;
+   device = nullptr;
+   context = nullptr;
+   width = 0;
+   height = 0;
+}
+
+void MSEffectRuntime::Impl::capture_state(SavedState &state) {
+   ID3D11RenderTargetView *render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+   context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_targets,
+                               state.depth_stencil.ReleaseAndGetAddressOf());
+
+   for (size_t index = 0; index < std::size(render_targets); index++) {
+      state.render_targets[index].Attach(render_targets[index]);
+   }
+
+   // Direct3D does not report how many slots were filled; restoring all eight,
+   // with nulls where the game had none, is the same state.
+   state.render_target_count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+
+   state.viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   context->RSGetViewports(&state.viewport_count, state.viewports);
+   state.scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   context->RSGetScissorRects(&state.scissor_count, state.scissors);
+   context->OMGetBlendState(state.blend_state.ReleaseAndGetAddressOf(), state.blend_factor, &state.sample_mask);
+   context->OMGetDepthStencilState(state.depth_stencil_state.ReleaseAndGetAddressOf(), &state.stencil_reference);
+   context->RSGetState(state.rasterizer_state.ReleaseAndGetAddressOf());
+   context->IAGetInputLayout(state.input_layout.ReleaseAndGetAddressOf());
+   context->IAGetPrimitiveTopology(&state.topology);
+   context->VSGetShader(state.vertex_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   context->PSGetShader(state.pixel_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   context->CSGetShader(state.compute_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   context->GSGetShader(state.geometry_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   context->HSGetShader(state.hull_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   context->DSGetShader(state.domain_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+
+   ID3D11Buffer *constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+   context->VSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+   for (size_t index = 0; index < std::size(constants); index++) {
+      state.vertex_constants[index].Attach(constants[index]);
+   }
+   std::fill(std::begin(constants), std::end(constants), nullptr);
+   context->PSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+   for (size_t index = 0; index < std::size(constants); index++) {
+      state.pixel_constants[index].Attach(constants[index]);
+   }
+   std::fill(std::begin(constants), std::end(constants), nullptr);
+   context->CSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+   for (size_t index = 0; index < std::size(constants); index++) {
+      state.compute_constants[index].Attach(constants[index]);
+   }
+
+   ID3D11ShaderResourceView *resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   context->VSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+   for (size_t index = 0; index < std::size(resources); index++) {
+      state.vertex_resources[index].Attach(resources[index]);
+   }
+   std::fill(std::begin(resources), std::end(resources), nullptr);
+   context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+   for (size_t index = 0; index < std::size(resources); index++) {
+      state.pixel_resources[index].Attach(resources[index]);
+   }
+   std::fill(std::begin(resources), std::end(resources), nullptr);
+   context->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+   for (size_t index = 0; index < std::size(resources); index++) {
+      state.compute_resources[index].Attach(resources[index]);
+   }
+
+   ID3D11SamplerState *samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+   context->VSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      state.vertex_samplers[index].Attach(samplers[index]);
+   }
+   std::fill(std::begin(samplers), std::end(samplers), nullptr);
+   context->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      state.pixel_samplers[index].Attach(samplers[index]);
+   }
+   std::fill(std::begin(samplers), std::end(samplers), nullptr);
+   context->CSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      state.compute_samplers[index].Attach(samplers[index]);
+   }
+
+   ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+   context->CSGetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, access);
+   for (size_t index = 0; index < std::size(access); index++) {
+      state.compute_access[index].Attach(access[index]);
+   }
+
+   // -1 leaves each UAV's hidden counter as it was when it is bound again.
+   std::fill(std::begin(state.compute_access_counts), std::end(state.compute_access_counts), 0xFFFFFFFFu);
+}
+
+void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
+   ID3D11RenderTargetView *render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+
+   for (size_t index = 0; index < std::size(render_targets); index++) {
+      render_targets[index] = state.render_targets[index].Get();
+   }
+
+   context->OMSetRenderTargets(state.render_target_count, render_targets, state.depth_stencil.Get());
+   context->RSSetViewports(state.viewport_count, state.viewports);
+   context->RSSetScissorRects(state.scissor_count, state.scissors);
+   context->OMSetBlendState(state.blend_state.Get(), state.blend_factor, state.sample_mask);
+   context->OMSetDepthStencilState(state.depth_stencil_state.Get(), state.stencil_reference);
+   context->RSSetState(state.rasterizer_state.Get());
+   context->IASetInputLayout(state.input_layout.Get());
+   context->IASetPrimitiveTopology(state.topology);
+   context->VSSetShader(state.vertex_shader.Get(), nullptr, 0);
+   context->PSSetShader(state.pixel_shader.Get(), nullptr, 0);
+   context->CSSetShader(state.compute_shader.Get(), nullptr, 0);
+   context->GSSetShader(state.geometry_shader.Get(), nullptr, 0);
+   context->HSSetShader(state.hull_shader.Get(), nullptr, 0);
+   context->DSSetShader(state.domain_shader.Get(), nullptr, 0);
+
+   ID3D11Buffer *constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
+
+   for (size_t index = 0; index < std::size(constants); index++) {
+      constants[index] = state.vertex_constants[index].Get();
+   }
+
+   context->VSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+
+   for (size_t index = 0; index < std::size(constants); index++) {
+      constants[index] = state.pixel_constants[index].Get();
+   }
+
+   context->PSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+
+   for (size_t index = 0; index < std::size(constants); index++) {
+      constants[index] = state.compute_constants[index].Get();
+   }
+
+   context->CSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
+
+   ID3D11ShaderResourceView *resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+
+   for (size_t index = 0; index < std::size(resources); index++) {
+      resources[index] = state.vertex_resources[index].Get();
+   }
+
+   context->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+
+   for (size_t index = 0; index < std::size(resources); index++) {
+      resources[index] = state.pixel_resources[index].Get();
+   }
+
+   context->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+
+   for (size_t index = 0; index < std::size(resources); index++) {
+      resources[index] = state.compute_resources[index].Get();
+   }
+
+   context->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
+
+   ID3D11SamplerState *samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      samplers[index] = state.vertex_samplers[index].Get();
+   }
+
+   context->VSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      samplers[index] = state.pixel_samplers[index].Get();
+   }
+
+   context->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+
+   for (size_t index = 0; index < std::size(samplers); index++) {
+      samplers[index] = state.compute_samplers[index].Get();
+   }
+
+   context->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
+
+   ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+
+   for (size_t index = 0; index < std::size(access); index++) {
+      access[index] = state.compute_access[index].Get();
+   }
+
+   context->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, access,
+                                      state.compute_access_counts);
+}
+
+bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string *out_errors) {
+   MSEffectIni ini;
+   std::string load_errors;
+
+   if (!ini.load(path, &load_errors)) {
+      if (out_errors != nullptr) {
+         *out_errors = load_errors;
+      }
+
+      return false;
+   }
+
+   fs::path base = path.parent_path();
+   MSEffectRuntimeSettings loaded;
+
+   auto resolve = [&base](const std::string &text) -> fs::path {
+      fs::path value = text;
+
+      while (!value.empty() && (value.filename() == "**" || value.filename() == "*")) {
+         value = value.parent_path();
+      }
+
+      if (value.empty()) {
+         value = ".";
+      }
+
+      return value.is_absolute() ? value : base / value;
+   };
+
+   for (const std::string &entry : split_list(ini.get("GENERAL", "EffectSearchPaths"), ',')) {
+      loaded.effect_search_paths.push_back(resolve(entry));
+   }
+
+   for (const std::string &entry : split_list(ini.get("GENERAL", "TextureSearchPaths"), ',')) {
+      loaded.texture_search_paths.push_back(resolve(entry));
+   }
+
+   for (const std::string &entry : split_list(ini.get("GENERAL", "PreprocessorDefinitions"), ',')) {
+      size_t equals = entry.find('=');
+
+      if (equals == std::string::npos) {
+         loaded.definitions.emplace_back(entry, "1");
+      } else {
+         loaded.definitions.emplace_back(trim(entry.substr(0, equals)), trim(entry.substr(equals + 1)));
+      }
+   }
+
+   std::string preset_value = trim(ini.get("GENERAL", "PresetPath"));
+
+   if (!preset_value.empty()) {
+      loaded.preset_path = resolve(preset_value);
+   }
+
+   loaded.performance_mode = trim(ini.get("GENERAL", "PerformanceMode")) == "1";
+
+   settings = loaded;
+   preset_path = loaded.preset_path;
+   has_preset = !preset_path.empty() && fs::exists(preset_path);
+
+   if (has_preset) {
+      std::string preset_errors;
+
+      if (!preset.load(preset_path, &preset_errors) && out_errors != nullptr) {
+         *out_errors = preset_errors;
+      }
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors) {
+   effects.clear();
+   technique_order.clear();
+   errors.clear();
+   effects_loaded = false;
+
+   if (device == nullptr || context == nullptr) {
+      errors = "the engine is not initialized";
+
+      if (out_errors != nullptr) {
+         *out_errors = errors;
+      }
+
+      return false;
+   }
+
+   loaded_width = new_width == 0 ? 1 : new_width;
+   loaded_height = new_height == 0 ? 1 : new_height;
+
+   std::vector<fs::path> files;
+   std::set<std::string> seen;
+
+   for (const fs::path &root : settings.effect_search_paths) {
+      std::error_code code;
+
+      if (!fs::exists(root, code)) {
+         continue;
+      }
+
+      if (fs::is_regular_file(root, code)) {
+         files.push_back(root);
+         continue;
+      }
+
+      for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
+           it != end && !code; it.increment(code)) {
+         if (!it->is_regular_file(code)) {
+            continue;
+         }
+
+         if (lower(it->path().extension().string()) == ".fx") {
+            files.push_back(it->path());
+         }
+      }
+   }
+
+   std::sort(files.begin(), files.end());
+
+   for (const fs::path &file : files) {
+      std::string key = lower(file.filename().string());
+
+      if (!seen.insert(key).second) {
+         continue;
+      }
+
+      Effect effect;
+      effect.file = file.filename().string();
+      effect.path = file;
+
+      MSEffectCompileRequest request;
+      request.source_file = file;
+      request.buffer_width = loaded_width;
+      request.buffer_height = loaded_height;
+      request.definitions = settings.definitions;
+      request.performance_mode = settings.performance_mode;
+      request.include_paths.push_back(file.parent_path());
+
+      for (const fs::path &root : settings.effect_search_paths) {
+         request.include_paths.push_back(root);
+      }
+
+      effect.compiled = ms_effect_compile_on_large_stack(request);
+
+      if (!effect.compiled.success) {
+         effect.errors = effect.compiled.errors;
+
+         if (effect.errors.empty()) {
+            effect.errors = "the effect did not compile";
+         }
+
+         errors += "[" + effect.file + "] " + effect.errors;
+
+         if (errors.back() != '\n') {
+            errors += '\n';
+         }
+
+         continue;
+      }
+
+      std::string build_errors;
+
+      if (!build_effect(effect)) {
+         errors += "[" + effect.file + "] " + effect.errors + '\n';
+         continue;
+      }
+
+      effects.push_back(std::move(effect));
+   }
+
+   effects_loaded = true;
+
+   if (effects.empty() && errors.empty()) {
+      errors = "no effect files were found in the effect search paths\n";
+   }
+
+   apply_preset();
+   rebuild_order();
+
+   if (out_errors != nullptr) {
+      *out_errors = errors;
+   }
+
+   return !effects.empty();
+}
+
+void MSEffectRuntime::Impl::reload() {
+   effects_loaded = false;
+}
+
+void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
+                                   double delta_seconds, uint64_t new_frame_count) {
+   if (device == nullptr || context == nullptr || color == nullptr) {
+      return;
+   }
+
+   SavedState saved;
+   capture_state(saved);
+
+   struct RestoreGuard {
+      Impl *impl;
+      SavedState *state;
+
+      ~RestoreGuard() {
+         impl->restore_state(*state);
+      }
+   } guard = {this, &saved};
+
+   D3D11_TEXTURE2D_DESC color_desc = {};
+   color->GetDesc(&color_desc);
+
+   if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
+      std::string load_errors;
+      load_effects(color_desc.Width, color_desc.Height, &load_errors);
+   }
+
+   if (!effects_loaded) {
+      return;
+   }
+
+   width = color_desc.Width;
+   height = color_desc.Height;
+   frame_time = time_seconds;
+   delta_time = delta_seconds;
+   frame_count = new_frame_count;
+   techniques_rendered_last_frame = 0;
+
+   if (!effects_enabled) {
+      frames_rendered++;
+      return;
+   }
+
+   if (!ensure_frame_targets(color, depth)) {
+      return;
+   }
+
+   for (Effect &effect : effects) {
+      update_specials(effect);
+      upload_constants(effect);
+   }
+
+   unbind_pipeline(context);
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+
+      Effect &effect = effects[entry.first];
+
+      if (entry.second >= effect.techniques.size()) {
+         continue;
+      }
+
+      Technique &technique = effect.techniques[entry.second];
+
+      if (!technique.enabled) {
+         continue;
+      }
+
+      render_technique(effect, technique);
+      techniques_rendered_last_frame++;
+   }
+
+   unbind_pipeline(context);
+   frames_rendered++;
+}
+
+MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::find_texture(Effect &effect,
+                                                                     const std::string &unique_name) {
+   auto found = effect.textures.find(unique_name);
+
+   return found == effect.textures.end() ? nullptr : found->second;
+}
+
+ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &effect,
+                                                                        const std::string &unique_name) {
+   TexturePtr texture = find_texture(effect, unique_name);
+
+   if (texture == nullptr) {
+      return nullptr;
+   }
+
+   if (!texture->semantic.empty()) {
+      std::string semantic = lower(texture->semantic);
+
+      if (semantic == "color" || semantic == "backbuffer") {
+         return color_srv;
+      }
+
+      if (semantic == "depth") {
+         return depth_srv;
+      }
+
+      return nullptr;
+   }
+
+   return texture->srv;
+}
+
+fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name) const {
+   if (name.empty()) {
+      return {};
+   }
+
+   std::string normalized = name;
+   std::replace(normalized.begin(), normalized.end(), '\\', '/');
+
+   fs::path relative(normalized);
+   std::error_code code;
+
+   for (const fs::path &root : settings.texture_search_paths) {
+      fs::path direct = root / relative;
+
+      if (fs::is_regular_file(direct, code)) {
+         return direct;
+      }
+   }
+
+   std::string filename = relative.filename().string();
+
+   for (const fs::path &root : settings.texture_search_paths) {
+      if (!fs::exists(root, code)) {
+         continue;
+      }
+
+      for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
+           it != end && !code; it.increment(code)) {
+         if (it->is_regular_file(code) && lower(it->path().filename().string()) == lower(filename)) {
+            return it->path();
+         }
+      }
+   }
+
+   return {};
+}
+
+MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(const reshadefx::texture &info,
+                                                                        std::string &out_errors) {
+   TexturePtr texture = std::make_shared<Texture>();
+
+   texture->unique_name = info.unique_name;
+   texture->semantic = info.semantic;
+   texture->source = annotation_string(info.annotations, "source");
+   texture->render_target = info.render_target;
+   texture->storage = info.storage_access;
+   texture->width = std::max<uint32_t>(info.width, 1);
+   texture->height = std::max<uint32_t>(info.height, 1);
+   texture->depth = std::max<uint32_t>(info.depth, 1);
+   texture->levels = std::max<uint32_t>(info.levels, 1);
+
+   if (!texture->semantic.empty()) {
+      return texture;
+   }
+
+   texture->format = dxgi_format(info.format);
+
+   std::vector<uint8_t> pixels;
+   bool has_source = !texture->source.empty();
+
+   if (has_source) {
+      fs::path file = find_texture_file(texture->source);
+
+      if (file.empty()) {
+         out_errors += "texture '" + texture->source + "' was not found; the effect samples black\n";
+         has_source = false;
+      } else {
+         int image_width = 0;
+         int image_height = 0;
+         std::string image_errors;
+
+         if (!ms_load_image_rgba8(file, image_width, image_height, pixels, &image_errors)) {
+            out_errors += image_errors + "; the effect samples black\n";
+            has_source = false;
+         } else {
+            texture->width = std::max<uint32_t>(static_cast<uint32_t>(image_width), 1);
+            texture->height = std::max<uint32_t>(static_cast<uint32_t>(image_height), 1);
+            // Source images are RGBA8 and sample as float4 whatever precision
+            // the declaration asks for; a float texture would only change how
+            // the same eight bits reach the shader.
+            texture->format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            texture->levels = 1;
+         }
+      }
+   }
+
+   UINT format_support = 0;
+   device->CheckFormatSupport(texture->format, &format_support);
+
+   if (texture->render_target) {
+      texture->mip_autogen = (format_support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0;
+      texture->levels = info.levels > 1 ? info.levels : (texture->mip_autogen ? 0 : 1);
+   }
+
+   UINT bind_flags = D3D11_BIND_SHADER_RESOURCE;
+
+   if (texture->render_target) {
+      bind_flags |= D3D11_BIND_RENDER_TARGET;
+   }
+
+   if (texture->storage) {
+      bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
+   }
+
+   if (info.type == reshadefx::texture_type::texture_1d && !texture->render_target) {
+      D3D11_TEXTURE1D_DESC desc = {};
+      desc.Width = texture->width;
+      desc.MipLevels = texture->levels;
+      desc.ArraySize = 1;
+      desc.Format = texture->format;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = bind_flags;
+      desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+
+      D3D11_SUBRESOURCE_DATA data = {};
+      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.SysMemPitch = texture->width * 4;
+
+      ComPtr<ID3D11Texture1D> resource;
+      HRESULT result = device->CreateTexture1D(&desc, has_source ? &data : nullptr,
+                                                resource.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         out_errors += "could not create texture '" + info.unique_name + "'\n";
+
+         return nullptr;
+      }
+
+      texture->resource = resource;
+      texture->is_2d = false;
+      texture->depth = 1;
+   } else if (info.type == reshadefx::texture_type::texture_3d) {
+      D3D11_TEXTURE3D_DESC desc = {};
+      desc.Width = texture->width;
+      desc.Height = texture->height;
+      desc.Depth = texture->depth;
+      desc.MipLevels = texture->levels;
+      desc.Format = texture->format;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = bind_flags;
+      desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+
+      D3D11_SUBRESOURCE_DATA data = {};
+      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.SysMemPitch = texture->width * 4;
+      data.SysMemSlicePitch = texture->width * texture->height * 4;
+
+      ComPtr<ID3D11Texture3D> resource;
+      HRESULT result = device->CreateTexture3D(&desc, has_source ? &data : nullptr,
+                                                resource.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         out_errors += "could not create texture '" + info.unique_name + "'\n";
+
+         return nullptr;
+      }
+
+      texture->resource = resource;
+      texture->is_2d = false;
+   } else {
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = texture->width;
+      desc.Height = texture->height;
+      desc.MipLevels = texture->levels;
+      desc.ArraySize = 1;
+      desc.Format = texture->format;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = bind_flags;
+      desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
+
+      D3D11_SUBRESOURCE_DATA data = {};
+      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.SysMemPitch = texture->width * 4;
+
+      ComPtr<ID3D11Texture2D> resource;
+      HRESULT result = device->CreateTexture2D(&desc, has_source ? &data : nullptr,
+                                                resource.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         out_errors += "could not create texture '" + info.unique_name + "'\n";
+
+         return nullptr;
+      }
+
+      texture->resource = resource;
+   }
+
+   D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
+   srv.Format = texture->format;
+   srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+
+   if (info.type == reshadefx::texture_type::texture_1d && !texture->is_2d) {
+      srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE1D;
+      srv.Texture1D.MostDetailedMip = 0;
+      srv.Texture1D.MipLevels = texture->levels == 0 ? static_cast<UINT>(-1) : texture->levels;
+   } else if (info.type == reshadefx::texture_type::texture_3d) {
+      srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE3D;
+      srv.Texture3D.MostDetailedMip = 0;
+      srv.Texture3D.MipLevels = texture->levels == 0 ? static_cast<UINT>(-1) : texture->levels;
+   } else {
+      srv.Texture2D.MostDetailedMip = 0;
+      srv.Texture2D.MipLevels = texture->levels == 0 ? static_cast<UINT>(-1) : texture->levels;
+   }
+
+   HRESULT result = device->CreateShaderResourceView(texture->resource.Get(), &srv,
+                                                      texture->srv.ReleaseAndGetAddressOf());
+
+   if (FAILED(result)) {
+      out_errors += "could not create a view for texture '" + info.unique_name + "'\n";
+
+      return nullptr;
+   }
+
+   if (texture->render_target && texture->is_2d) {
+      result = device->CreateRenderTargetView(texture->resource.Get(), nullptr,
+                                               texture->rtv.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         out_errors += "texture '" + info.unique_name + "' cannot be a render target\n";
+
+         return nullptr;
+      }
+   }
+
+   if (texture->storage && texture->is_2d) {
+      D3D11_UNORDERED_ACCESS_VIEW_DESC uav = {};
+      uav.Format = texture->format;
+      uav.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+      uav.Texture2D.MipSlice = 0;
+
+      device->CreateUnorderedAccessView(texture->resource.Get(), &uav,
+                                        texture->uav.ReleaseAndGetAddressOf());
+   }
+
+   return texture;
+}
+
+ComPtr<ID3D11SamplerState> MSEffectRuntime::Impl::create_sampler(const reshadefx::sampler &info,
+                                                                  std::string &out_errors) {
+   D3D11_SAMPLER_DESC desc = {};
+   desc.Filter = dxgi_filter(info.filter);
+   desc.AddressU = dxgi_address(info.address_u);
+   desc.AddressV = dxgi_address(info.address_v);
+   desc.AddressW = dxgi_address(info.address_w);
+   desc.MipLODBias = info.lod_bias;
+   desc.MaxAnisotropy = info.filter == reshadefx::filter_mode::anisotropic ? 16 : 1;
+   desc.ComparisonFunc = D3D11_COMPARISON_ALWAYS;
+   desc.BorderColor[0] = 0.0f;
+   desc.BorderColor[1] = 0.0f;
+   desc.BorderColor[2] = 0.0f;
+   desc.BorderColor[3] = 0.0f;
+   desc.MinLOD = std::max(info.min_lod, 0.0f);
+   desc.MaxLOD = info.max_lod >= 1000.0f ? D3D11_FLOAT32_MAX : std::max(info.max_lod, desc.MinLOD);
+
+   ComPtr<ID3D11SamplerState> sampler;
+   HRESULT result = device->CreateSamplerState(&desc, sampler.ReleaseAndGetAddressOf());
+
+   if (FAILED(result)) {
+      out_errors += "could not create sampler '" + info.unique_name + "'\n";
+
+      return nullptr;
+   }
+
+   return sampler;
+}
+
+bool MSEffectRuntime::Impl::build_effect(Effect &effect) {
+   const reshadefx::effect_module &module = effect.compiled.module;
+   std::string &build_errors = effect.errors;
+
+   for (const reshadefx::texture &info : module.textures) {
+      TexturePtr texture = create_texture(info, build_errors);
+
+      if (texture == nullptr) {
+         continue;
+      }
+
+      effect.textures.emplace(texture->unique_name, texture);
+   }
+
+   for (const reshadefx::sampler &info : module.samplers) {
+      ComPtr<ID3D11SamplerState> sampler = create_sampler(info, build_errors);
+
+      if (sampler != nullptr) {
+         effect.samplers.emplace(info.unique_name, sampler);
+      }
+   }
+
+   for (const std::pair<std::string, MSEffectEntryPoint> &entry : effect.compiled.entry_points) {
+      const MSEffectEntryPoint &shader = entry.second;
+
+      if (shader.bytecode.empty()) {
+         continue;
+      }
+
+      if (shader.type == reshadefx::shader_type::vertex) {
+         ComPtr<ID3D11VertexShader> object;
+         HRESULT result = device->CreateVertexShader(shader.bytecode.data(), shader.bytecode.size(), nullptr,
+                                                      object.ReleaseAndGetAddressOf());
+
+         if (SUCCEEDED(result)) {
+            effect.vertex_shaders.emplace(entry.first, object);
+         } else {
+            build_errors += "could not create vertex shader '" + entry.first + "'\n";
+         }
+      } else if (shader.type == reshadefx::shader_type::pixel) {
+         ComPtr<ID3D11PixelShader> object;
+         HRESULT result = device->CreatePixelShader(shader.bytecode.data(), shader.bytecode.size(), nullptr,
+                                                     object.ReleaseAndGetAddressOf());
+
+         if (SUCCEEDED(result)) {
+            effect.pixel_shaders.emplace(entry.first, object);
+         } else {
+            build_errors += "could not create pixel shader '" + entry.first + "'\n";
+         }
+      } else if (shader.type == reshadefx::shader_type::compute) {
+         ComPtr<ID3D11ComputeShader> object;
+         HRESULT result = device->CreateComputeShader(shader.bytecode.data(), shader.bytecode.size(), nullptr,
+                                                       object.ReleaseAndGetAddressOf());
+
+         if (SUCCEEDED(result)) {
+            effect.compute_shaders.emplace(entry.first, object);
+         } else {
+            build_errors += "could not create compute shader '" + entry.first + "'\n";
+         }
+      }
+   }
+
+   effect.uniform_data.assign((module.total_uniform_size + 15u) & ~15u, 0);
+
+   for (const reshadefx::uniform &info : module.uniforms) {
+      Uniform uniform;
+      uniform.info = info;
+      uniform.special = special_from_annotations(info.annotations);
+      effect.uniforms.push_back(std::move(uniform));
+   }
+
+   write_defaults(effect);
+
+   if (!effect.uniform_data.empty()) {
+      D3D11_BUFFER_DESC desc = {};
+      desc.ByteWidth = static_cast<UINT>(effect.uniform_data.size());
+      desc.Usage = D3D11_USAGE_DYNAMIC;
+      desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+      desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+
+      HRESULT result = device->CreateBuffer(&desc, nullptr, effect.constants.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         build_errors += "could not create the constant buffer\n";
+      }
+   }
+
+   for (const reshadefx::storage &info : module.storages) {
+      TexturePtr texture = find_texture(effect, info.texture_name);
+
+      if (texture == nullptr || texture->resource == nullptr) {
+         effect.storage_views.push_back(nullptr);
+         continue;
+      }
+
+      D3D11_UNORDERED_ACCESS_VIEW_DESC desc = {};
+      desc.Format = texture->format;
+      desc.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+      desc.Texture2D.MipSlice = static_cast<UINT>(info.level);
+
+      ComPtr<ID3D11UnorderedAccessView> view;
+      HRESULT result = device->CreateUnorderedAccessView(texture->resource.Get(), &desc,
+                                                          view.ReleaseAndGetAddressOf());
+
+      if (FAILED(result)) {
+         build_errors += "could not create a storage view for '" + info.texture_name + "'\n";
+      }
+
+      effect.storage_views.push_back(view);
+   }
+
+   for (const reshadefx::technique &info : module.techniques) {
+      Technique technique;
+      technique.name = info.name;
+
+      for (const reshadefx::pass &pass_info : info.passes) {
+         Pass pass;
+         pass.compute = !pass_info.cs_entry_point.empty();
+
+         if (pass.compute) {
+            auto found = effect.compute_shaders.find(pass_info.cs_entry_point);
+
+            if (found == effect.compute_shaders.end()) {
+               build_errors += "technique '" + info.name + "' has no compute shader '" + pass_info.cs_entry_point + "'\n";
+               continue;
+            }
+
+            pass.compute_shader = found->second;
+            pass.viewport_width = pass_info.viewport_width;
+            pass.viewport_height = pass_info.viewport_height;
+            pass.dispatch_z = pass_info.viewport_dispatch_z == 0 ? 1 : pass_info.viewport_dispatch_z;
+         } else {
+            auto vertex = effect.vertex_shaders.find(pass_info.vs_entry_point);
+            auto pixel = effect.pixel_shaders.find(pass_info.ps_entry_point);
+
+            if (vertex == effect.vertex_shaders.end() || pixel == effect.pixel_shaders.end()) {
+               build_errors += "technique '" + info.name + "' is missing a shader\n";
+               continue;
+            }
+
+            pass.vertex_shader = vertex->second;
+            pass.pixel_shader = pixel->second;
+            pass.topology = dxgi_topology(pass_info.topology);
+            pass.vertices = pass_info.num_vertices == 0 ? 3 : pass_info.num_vertices;
+
+            D3D11_BLEND_DESC blend = {};
+            blend.AlphaToCoverageEnable = FALSE;
+            blend.IndependentBlendEnable = TRUE;
+
+            for (size_t index = 0; index < 8; index++) {
+               blend.RenderTarget[index].BlendEnable = pass_info.blend_enable[index] ? TRUE : FALSE;
+               blend.RenderTarget[index].SrcBlend = dxgi_blend(pass_info.source_color_blend_factor[index]);
+               blend.RenderTarget[index].DestBlend = dxgi_blend(pass_info.dest_color_blend_factor[index]);
+               blend.RenderTarget[index].BlendOp = dxgi_blend_op(pass_info.color_blend_op[index]);
+               blend.RenderTarget[index].SrcBlendAlpha = dxgi_blend(pass_info.source_alpha_blend_factor[index]);
+               blend.RenderTarget[index].DestBlendAlpha = dxgi_blend(pass_info.dest_alpha_blend_factor[index]);
+               blend.RenderTarget[index].BlendOpAlpha = dxgi_blend_op(pass_info.alpha_blend_op[index]);
+               blend.RenderTarget[index].RenderTargetWriteMask = pass_info.render_target_write_mask[index];
+            }
+
+            HRESULT result = device->CreateBlendState(&blend, pass.blend_state.ReleaseAndGetAddressOf());
+
+            if (FAILED(result)) {
+               build_errors += "could not create blend state for '" + info.name + "'\n";
+            }
+
+            if (pass_info.stencil_enable) {
+               D3D11_DEPTH_STENCIL_DESC depth_stencil = {};
+               depth_stencil.DepthEnable = FALSE;
+               depth_stencil.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+               depth_stencil.DepthFunc = D3D11_COMPARISON_ALWAYS;
+               depth_stencil.StencilEnable = TRUE;
+               depth_stencil.StencilReadMask = pass_info.stencil_read_mask;
+               depth_stencil.StencilWriteMask = pass_info.stencil_write_mask;
+
+               D3D11_DEPTH_STENCILOP_DESC front = {};
+               front.StencilFailOp = dxgi_stencil_op(pass_info.stencil_fail_op);
+               front.StencilDepthFailOp = dxgi_stencil_op(pass_info.stencil_depth_fail_op);
+               front.StencilPassOp = dxgi_stencil_op(pass_info.stencil_pass_op);
+               front.StencilFunc = dxgi_compare(pass_info.stencil_comparison_func);
+
+               depth_stencil.FrontFace = front;
+               depth_stencil.BackFace = front;
+
+               result = device->CreateDepthStencilState(&depth_stencil,
+                                                        pass.depth_stencil_state.ReleaseAndGetAddressOf());
+
+               if (SUCCEEDED(result)) {
+                  pass.uses_stencil = true;
+                  pass.stencil_reference = pass_info.stencil_reference_value;
+               } else {
+                  build_errors += "could not create stencil state for '" + info.name + "'\n";
+               }
+            }
+         }
+
+         for (const std::string &target : pass_info.render_target_names) {
+            if (target.empty()) {
+               break;
+            }
+
+            pass.targets.push_back(target);
+         }
+
+         for (const reshadefx::texture_binding &binding : pass_info.texture_bindings) {
+            pass.textures.emplace_back(binding.entry_point_binding, binding.index);
+         }
+
+         for (const reshadefx::storage_binding &binding : pass_info.storage_bindings) {
+            pass.storages.emplace_back(binding.entry_point_binding, binding.index);
+         }
+
+         pass.generate_mipmaps = pass_info.generate_mipmaps;
+         pass.clear_targets = pass_info.clear_render_targets;
+         technique.passes.push_back(std::move(pass));
+      }
+
+      if (!technique.passes.empty()) {
+         effect.techniques.push_back(std::move(technique));
+      }
+   }
+
+   return !effect.techniques.empty();
+}
+
+bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth) {
+   if (color == nullptr) {
+      return false;
+   }
+
+   D3D11_TEXTURE2D_DESC color_desc = {};
+   color->GetDesc(&color_desc);
+
+   DXGI_FORMAT color_view_format = typed_format(color_desc.Format);
+
+   if (color_source.Get() != color || backbuffer_rtv == nullptr) {
+      color_source = color;
+      backbuffer_rtv.Reset();
+
+      D3D11_RENDER_TARGET_VIEW_DESC rtv = {};
+      rtv.Format = color_view_format;
+      rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+
+      if (FAILED(device->CreateRenderTargetView(color, &rtv, backbuffer_rtv.ReleaseAndGetAddressOf()))) {
+         errors = "the presented texture cannot be a render target";
+         backbuffer_rtv.Reset();
+
+         return false;
+      }
+   }
+
+   // A flip-model swap chain alternates between a few textures, so the copy
+   // and its view are keyed on the description, not on the pointer. Only the
+   // render-target view has to follow the presented texture.
+   if (color_copy == nullptr || color_copy_width != color_desc.Width || color_copy_height != color_desc.Height
+       || color_copy_format != color_view_format) {
+      color_copy.Reset();
+      color_srv.Reset();
+
+      D3D11_TEXTURE2D_DESC copy_desc = color_desc;
+      copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      copy_desc.Usage = D3D11_USAGE_DEFAULT;
+      copy_desc.CPUAccessFlags = 0;
+      copy_desc.MiscFlags = 0;
+      copy_desc.SampleDesc.Count = 1;
+      copy_desc.SampleDesc.Quality = 0;
+      copy_desc.MipLevels = 1;
+      copy_desc.ArraySize = 1;
+
+      if (color_desc.SampleDesc.Count > 1) {
+         copy_desc.Format = color_view_format;
+      }
+
+      ComPtr<ID3D11Texture2D> copy;
+
+      if (FAILED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
+         errors = "could not create the effect's copy of the presented texture";
+
+         return false;
+      }
+
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
+      srv.Format = typed_format(copy_desc.Format);
+      srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv.Texture2D.MostDetailedMip = 0;
+      srv.Texture2D.MipLevels = 1;
+
+      if (FAILED(device->CreateShaderResourceView(copy.Get(), &srv, color_srv.ReleaseAndGetAddressOf()))) {
+         errors = "could not read the effect's copy of the presented texture";
+
+         return false;
+      }
+
+      color_copy = copy;
+      color_copy_width = color_desc.Width;
+      color_copy_height = color_desc.Height;
+      color_copy_format = color_view_format;
+   }
+
+   if (color_desc.SampleDesc.Count > 1) {
+      context->ResolveSubresource(color_copy.Get(), 0, color, 0, typed_format(color_desc.Format));
+   } else {
+      context->CopyResource(color_copy.Get(), color);
+   }
+
+   if (depth != depth_source.Get()) {
+      depth_source = depth;
+
+      if (depth == nullptr) {
+         depth_copy.Reset();
+         depth_srv.Reset();
+      }
+   }
+
+   if (depth != nullptr) {
+      D3D11_TEXTURE2D_DESC depth_desc = {};
+      depth->GetDesc(&depth_desc);
+
+      if (depth_desc.SampleDesc.Count != 1) {
+         depth_copy.Reset();
+         depth_srv.Reset();
+         return true;
+      }
+
+      bool copy_matches = depth_copy != nullptr && depth_copy_width == depth_desc.Width
+         && depth_copy_height == depth_desc.Height && depth_copy_format == depth_desc.Format;
+
+      if (!copy_matches) {
+         depth_copy.Reset();
+         depth_srv.Reset();
+
+         if (depth_desc.SampleDesc.Count == 1) {
+            D3D11_TEXTURE2D_DESC copy_desc = depth_desc;
+            copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            copy_desc.Usage = D3D11_USAGE_DEFAULT;
+            copy_desc.CPUAccessFlags = 0;
+            copy_desc.MiscFlags = 0;
+            copy_desc.MipLevels = 1;
+            copy_desc.ArraySize = 1;
+
+            // A depth SRV needs a typeless resource for the R24/R32 view, and
+            // many games create their depth buffer in the typed format. The
+            // copy is typeless so the view exists, and copying between the
+            // typed source and typeless destination is the format-compatible
+            // case Direct3D allows.
+            switch (depth_desc.Format) {
+               case DXGI_FORMAT_D32_FLOAT:
+                  copy_desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                  break;
+               case DXGI_FORMAT_D24_UNORM_S8_UINT:
+                  copy_desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+                  break;
+               case DXGI_FORMAT_D16_UNORM:
+                  copy_desc.Format = DXGI_FORMAT_R16_TYPELESS;
+                  break;
+               case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+                  copy_desc.Format = DXGI_FORMAT_R32G32_TYPELESS;
+                  break;
+               default:
+                  copy_desc.Format = depth_desc.Format;
+                  break;
+            }
+
+            ComPtr<ID3D11Texture2D> copy;
+
+            if (SUCCEEDED(device->CreateTexture2D(&copy_desc, nullptr, copy.ReleaseAndGetAddressOf()))) {
+               D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
+               srv.Format = depth_srv_format(depth_desc.Format);
+               srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+               srv.Texture2D.MostDetailedMip = 0;
+               srv.Texture2D.MipLevels = 1;
+
+               if (SUCCEEDED(device->CreateShaderResourceView(copy.Get(), &srv,
+                                                               depth_srv.ReleaseAndGetAddressOf()))) {
+                  depth_copy = copy;
+                  depth_copy_width = depth_desc.Width;
+                  depth_copy_height = depth_desc.Height;
+                  depth_copy_format = depth_desc.Format;
+               }
+            }
+         }
+      }
+   }
+
+   if (depth != nullptr && depth_copy != nullptr) {
+      context->CopyResource(depth_copy.Get(), depth);
+   }
+
+   bool needs_stencil = false;
+
+   for (const Effect &effect : effects) {
+      for (const Technique &technique : effect.techniques) {
+         for (const Pass &pass : technique.passes) {
+            needs_stencil = needs_stencil || pass.uses_stencil;
+         }
+      }
+   }
+
+   if (needs_stencil && (stencil_texture == nullptr || stencil_width != color_desc.Width
+                         || stencil_height != color_desc.Height)) {
+      stencil_texture.Reset();
+      stencil_view.Reset();
+
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = color_desc.Width;
+      desc.Height = color_desc.Height;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+      if (SUCCEEDED(device->CreateTexture2D(&desc, nullptr, stencil_texture.ReleaseAndGetAddressOf()))) {
+         device->CreateDepthStencilView(stencil_texture.Get(), nullptr, stencil_view.ReleaseAndGetAddressOf());
+         stencil_width = color_desc.Width;
+         stencil_height = color_desc.Height;
+      }
+   }
+
+   if (needs_stencil && stencil_view != nullptr) {
+      context->ClearDepthStencilView(stencil_view.Get(), D3D11_CLEAR_STENCIL, 0.0f, 0);
+   }
+
+   return true;
+}
+
+void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &technique) {
+   for (Pass &pass : technique.passes) {
+      render_pass(effect, pass);
+   }
+}
+
+void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
+   unbind_pipeline(context);
+
+   const reshadefx::effect_module &module = effect.compiled.module;
+
+   if (pass.compute) {
+      context->CSSetShader(pass.compute_shader.Get(), nullptr, 0);
+
+      ID3D11Buffer *constant_buffer = effect.constants.Get();
+
+      if (constant_buffer != nullptr) {
+         context->CSSetConstantBuffers(0, 1, &constant_buffer);
+      }
+
+      std::vector<ID3D11ShaderResourceView *> srvs;
+      std::vector<ID3D11SamplerState *> samplers;
+
+      for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
+         if (binding.second >= module.samplers.size()) {
+            continue;
+         }
+
+         const reshadefx::sampler &info = module.samplers[binding.second];
+         ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name);
+
+         if (binding.first >= srvs.size()) {
+            srvs.resize(binding.first + 1, nullptr);
+            samplers.resize(binding.first + 1, nullptr);
+         }
+
+         srvs[binding.first] = view.Get();
+
+         auto state = effect.samplers.find(info.unique_name);
+
+         if (state != effect.samplers.end()) {
+            samplers[binding.first] = state->second.Get();
+         }
+      }
+
+      if (!srvs.empty()) {
+         context->CSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+      }
+
+      if (!samplers.empty()) {
+         context->CSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
+      }
+
+      std::vector<ID3D11UnorderedAccessView *> uavs;
+
+      for (const std::pair<uint32_t, size_t> &binding : pass.storages) {
+         if (binding.second >= effect.storage_views.size()) {
+            continue;
+         }
+
+         if (binding.first >= uavs.size()) {
+            uavs.resize(binding.first + 1, nullptr);
+         }
+
+         uavs[binding.first] = effect.storage_views[binding.second].Get();
+      }
+
+      if (!uavs.empty()) {
+         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(uavs.size()), uavs.data(), nullptr);
+      }
+
+      context->Dispatch(pass.viewport_width, pass.viewport_height, pass.dispatch_z);
+
+      if (!uavs.empty()) {
+         std::vector<ID3D11UnorderedAccessView *> empty(uavs.size(), nullptr);
+         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(empty.size()), empty.data(), nullptr);
+      }
+
+      return;
+   }
+
+   std::vector<ID3D11RenderTargetView *> views;
+   uint32_t target_width = width;
+   uint32_t target_height = height;
+   std::vector<TexturePtr> targets;
+
+   if (pass.targets.empty()) {
+      if (backbuffer_rtv == nullptr) {
+         return;
+      }
+
+      views.push_back(backbuffer_rtv.Get());
+   } else {
+      for (const std::string &name : pass.targets) {
+         TexturePtr texture = find_texture(effect, name);
+
+         if (texture == nullptr || texture->rtv == nullptr) {
+            return;
+         }
+
+         targets.push_back(texture);
+         views.push_back(texture->rtv.Get());
+
+         if (targets.size() == 1) {
+            target_width = texture->width;
+            target_height = texture->height;
+         }
+      }
+   }
+
+   if (views.empty()) {
+      return;
+   }
+
+   ID3D11DepthStencilView *depth_view = pass.uses_stencil ? stencil_view.Get() : nullptr;
+
+   context->OMSetRenderTargets(static_cast<UINT>(views.size()), views.data(), depth_view);
+
+   if (pass.clear_targets) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+      for (ID3D11RenderTargetView *view : views) {
+         context->ClearRenderTargetView(view, black);
+      }
+   }
+
+   D3D11_VIEWPORT viewport = {};
+   viewport.Width = static_cast<float>(pass.viewport_width != 0 ? pass.viewport_width : target_width);
+   viewport.Height = static_cast<float>(pass.viewport_height != 0 ? pass.viewport_height : target_height);
+   viewport.MinDepth = 0.0f;
+   viewport.MaxDepth = 1.0f;
+
+   context->RSSetViewports(1, &viewport);
+   context->RSSetState(rasterizer_state.Get());
+
+   if (pass.blend_state != nullptr) {
+      const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      context->OMSetBlendState(pass.blend_state.Get(), blend_factor, 0xFFFFFFFF);
+   } else {
+      context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   }
+
+   if (pass.uses_stencil) {
+      context->OMSetDepthStencilState(pass.depth_stencil_state.Get(), pass.stencil_reference);
+   } else {
+      context->OMSetDepthStencilState(nullptr, 0);
+   }
+
+   context->IASetInputLayout(nullptr);
+   context->IASetPrimitiveTopology(pass.topology);
+
+   context->VSSetShader(pass.vertex_shader.Get(), nullptr, 0);
+   context->PSSetShader(pass.pixel_shader.Get(), nullptr, 0);
+   context->CSSetShader(nullptr, nullptr, 0);
+   context->GSSetShader(nullptr, nullptr, 0);
+   context->HSSetShader(nullptr, nullptr, 0);
+   context->DSSetShader(nullptr, nullptr, 0);
+
+   ID3D11Buffer *constant_buffer = effect.constants.Get();
+
+   if (constant_buffer != nullptr) {
+      context->VSSetConstantBuffers(0, 1, &constant_buffer);
+      context->PSSetConstantBuffers(0, 1, &constant_buffer);
+   }
+
+   std::vector<ID3D11ShaderResourceView *> srvs;
+   std::vector<ID3D11SamplerState *> samplers;
+
+   for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
+      if (binding.second >= module.samplers.size()) {
+         continue;
+      }
+
+      const reshadefx::sampler &info = module.samplers[binding.second];
+      ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name);
+
+      if (binding.first >= srvs.size()) {
+         srvs.resize(binding.first + 1, nullptr);
+         samplers.resize(binding.first + 1, nullptr);
+      }
+
+      srvs[binding.first] = view.Get();
+
+      auto state = effect.samplers.find(info.unique_name);
+
+      if (state != effect.samplers.end()) {
+         samplers[binding.first] = state->second.Get();
+      }
+   }
+
+   if (!srvs.empty()) {
+      context->VSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+      context->PSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+   }
+
+   if (!samplers.empty()) {
+      context->VSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
+      context->PSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
+   }
+
+   context->Draw(pass.vertices, 0);
+
+   if (pass.generate_mipmaps) {
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      unbind_pipeline(context);
+
+      for (const TexturePtr &texture : targets) {
+         if (texture != nullptr && texture->mip_autogen && texture->srv != nullptr) {
+            context->GenerateMips(texture->srv.Get());
+         }
+      }
+   }
+}
+
+void MSEffectRuntime::Impl::upload_constants(Effect &effect) {
+   if (effect.constants == nullptr || effect.uniform_data.empty()) {
+      return;
+   }
+
+   D3D11_MAPPED_SUBRESOURCE mapped = {};
+
+   if (SUCCEEDED(context->Map(effect.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      std::memcpy(mapped.pData, effect.uniform_data.data(), effect.uniform_data.size());
+      context->Unmap(effect.constants.Get(), 0);
+   }
+}
+
+void MSEffectRuntime::Impl::write_bytes(Effect &effect, size_t offset, const void *bytes, size_t size) {
+   if (offset + size > effect.uniform_data.size()) {
+      return;
+   }
+
+   std::memcpy(effect.uniform_data.data() + offset, bytes, size);
+}
+
+void MSEffectRuntime::Impl::write_scalar(Effect &effect, Uniform &uniform, double value) {
+   uint32_t offset = uniform.info.offset;
+
+   switch (uniform.info.type.base) {
+      case reshadefx::type::t_bool: {
+         uint32_t converted = value != 0.0 ? 1u : 0u;
+         write_bytes(effect, offset, &converted, sizeof(converted));
+         break;
+      }
+      case reshadefx::type::t_int:
+      case reshadefx::type::t_min16int: {
+         int32_t converted = static_cast<int32_t>(value);
+         write_bytes(effect, offset, &converted, sizeof(converted));
+         break;
+      }
+      case reshadefx::type::t_uint:
+      case reshadefx::type::t_min16uint: {
+         uint32_t converted = static_cast<uint32_t>(value);
+         write_bytes(effect, offset, &converted, sizeof(converted));
+         break;
+      }
+      case reshadefx::type::t_float:
+      case reshadefx::type::t_min16float:
+      default: {
+         float converted = static_cast<float>(value);
+         write_bytes(effect, offset, &converted, sizeof(converted));
+         break;
+      }
+   }
+}
+
+void MSEffectRuntime::Impl::write_defaults(Effect &effect) {
+   for (Uniform &uniform : effect.uniforms) {
+      write_uniform_default(effect, uniform);
+   }
+}
+
+void MSEffectRuntime::Impl::write_uniform_default(Effect &effect, Uniform &uniform) {
+   if (!uniform.info.has_initializer_value || uniform.info.size == 0) {
+      return;
+   }
+
+   const reshadefx::type &type = uniform.info.type;
+   uint32_t components = component_count(type);
+   uint32_t elements = 1;
+
+   if (type.array_length != 0 && type.array_length != 0xFFFFFFFFu && components != 0) {
+      elements = type.array_length;
+   }
+
+   size_t available = uniform.info.size / sizeof(uint32_t);
+
+   if (components == 0 || static_cast<size_t>(components) * elements > available) {
+      return;
+   }
+
+   if (type.array_length != 0 && !uniform.info.initializer_value.array_data.empty()) {
+      for (uint32_t element = 0; element < elements; element++) {
+         const reshadefx::constant &value = uniform.info.initializer_value.array_data[
+            std::min<size_t>(element, uniform.info.initializer_value.array_data.size() - 1)];
+
+         write_bytes(effect, uniform.info.offset + element * components * sizeof(uint32_t),
+                     value.as_uint, components * sizeof(uint32_t));
+      }
+
+      return;
+   }
+
+   for (uint32_t element = 0; element < elements; element++) {
+      write_bytes(effect, uniform.info.offset + element * components * sizeof(uint32_t),
+                  uniform.info.initializer_value.as_uint, components * sizeof(uint32_t));
+   }
+}
+
+MSEffectRuntime::Impl::Special MSEffectRuntime::Impl::special_from_annotations(
+   const std::vector<reshadefx::annotation> &annotations) {
+   std::string special = lower(annotation_string(annotations, "source"));
+
+   if (special.empty()) {
+      return Special::none;
+   }
+
+   if (special == "frametime") {
+      return Special::frame_time;
+   }
+   if (special == "framecount") {
+      return Special::frame_count;
+   }
+   if (special == "random") {
+      return Special::random;
+   }
+   if (special == "pingpong") {
+      return Special::ping_pong;
+   }
+   if (special == "date") {
+      return Special::date;
+   }
+   if (special == "timer") {
+      return Special::timer;
+   }
+   if (special == "key") {
+      return Special::key;
+   }
+   if (special == "mousepoint") {
+      return Special::mouse_point;
+   }
+   if (special == "mousedelta") {
+      return Special::mouse_delta;
+   }
+   if (special == "mousebutton") {
+      return Special::mouse_button;
+   }
+   if (special == "mousewheel") {
+      return Special::mouse_wheel;
+   }
+   if (special == "ui_open" || special == "overlay_open") {
+      return Special::overlay_open;
+   }
+   if (special == "ui_active" || special == "overlay_active") {
+      return Special::overlay_active;
+   }
+   if (special == "ui_hovered" || special == "overlay_hovered") {
+      return Special::overlay_hovered;
+   }
+   if (special == "screenshot") {
+      return Special::screenshot;
+   }
+   if (special == "bufready_depth") {
+      return Special::buffer_ready_depth;
+   }
+
+   return Special::unknown;
+}
+
+void MSEffectRuntime::Impl::update_specials(Effect &effect) {
+   for (Uniform &uniform : effect.uniforms) {
+      switch (uniform.special) {
+         case Special::frame_time:
+            write_scalar(effect, uniform, delta_time);
+            break;
+         case Special::frame_count:
+            if (uniform.info.type.is_boolean()) {
+               write_scalar(effect, uniform, (frame_count % 2) == 0 ? 1.0 : 0.0);
+            } else {
+               write_scalar(effect, uniform, static_cast<double>(frame_count % 0xFFFFFFFFu));
+            }
+            break;
+         case Special::random: {
+            int minimum = annotation_int(uniform.info.annotations, "min", 0);
+            int maximum = annotation_int(uniform.info.annotations, "max", RAND_MAX);
+            int span = std::abs(maximum - minimum) + 1;
+            int value = span <= 0 ? 0 : minimum + (std::rand() % span);
+            write_scalar(effect, uniform, value);
+            break;
+         }
+         case Special::ping_pong: {
+            float minimum = annotation_float(uniform.info.annotations, "min", 0.0f);
+            float maximum = annotation_float(uniform.info.annotations, "max", 1.0f);
+            float step = annotation_float(uniform.info.annotations, "step", 1.0f);
+            float smoothing = annotation_float(uniform.info.annotations, "smoothing", 0.0f);
+
+            if (!uniform.ping_pong_started) {
+               if (uniform.info.offset + sizeof(float) <= effect.uniform_data.size()) {
+                  std::memcpy(&uniform.ping_pong[0], effect.uniform_data.data() + uniform.info.offset,
+                              sizeof(float));
+               }
+
+               uniform.ping_pong[1] = 1.0f;
+               uniform.ping_pong_started = true;
+            }
+
+            float increment = std::max(step, 0.05f);
+
+            if (uniform.ping_pong[1] >= 0.0f) {
+               increment = std::max(increment - std::max(0.0f, smoothing - (maximum - uniform.ping_pong[0])), 0.05f);
+               uniform.ping_pong[0] += increment * static_cast<float>(delta_time);
+
+               if (uniform.ping_pong[0] >= maximum) {
+                  uniform.ping_pong[0] = maximum;
+                  uniform.ping_pong[1] = -1.0f;
+               }
+            } else {
+               increment = std::max(increment - std::max(0.0f, smoothing - (uniform.ping_pong[0] - minimum)), 0.05f);
+               uniform.ping_pong[0] -= increment * static_cast<float>(delta_time);
+
+               if (uniform.ping_pong[0] <= minimum) {
+                  uniform.ping_pong[0] = minimum;
+                  uniform.ping_pong[1] = 1.0f;
+               }
+            }
+
+            write_scalar(effect, uniform, uniform.ping_pong[0]);
+            break;
+         }
+         case Special::date: {
+            std::time_t now = std::time(nullptr);
+            std::tm local = {};
+            localtime_s(&local, &now);
+            int value[4] = {local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
+                            local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec};
+            write_bytes(effect, uniform.info.offset, value, sizeof(value));
+            break;
+         }
+         case Special::timer:
+            write_scalar(effect, uniform, frame_time * 1000.0);
+            break;
+         case Special::overlay_open:
+            write_scalar(effect, uniform, overlay_open ? 1.0 : 0.0);
+            break;
+         case Special::overlay_active:
+            write_scalar(effect, uniform, overlay_active ? 1.0 : 0.0);
+            break;
+         case Special::overlay_hovered:
+            write_scalar(effect, uniform, overlay_hovered ? 1.0 : 0.0);
+            break;
+         case Special::screenshot:
+            write_scalar(effect, uniform, screenshot_active ? 1.0 : 0.0);
+            break;
+         case Special::buffer_ready_depth:
+            write_scalar(effect, uniform, depth_srv != nullptr ? 1.0 : 0.0);
+            break;
+         case Special::key:
+         case Special::mouse_point:
+         case Special::mouse_delta:
+         case Special::mouse_button:
+         case Special::mouse_wheel:
+         case Special::unknown:
+         case Special::none:
+         default:
+            break;
+      }
+   }
+}
+
+bool MSEffectRuntime::Impl::apply_uniform_text(Effect &effect, Uniform &uniform, const std::string &text) {
+   std::vector<std::string> values = split_list(text, ',');
+
+   if (values.empty()) {
+      return false;
+   }
+
+   const reshadefx::type &type = uniform.info.type;
+   uint32_t components = component_count(type);
+
+   if (components == 0) {
+      return false;
+   }
+
+   uint32_t elements = 1;
+
+   if (type.array_length != 0 && type.array_length != 0xFFFFFFFFu) {
+      elements = type.array_length;
+   }
+
+   size_t slots = static_cast<size_t>(components) * elements;
+
+   if (slots * sizeof(uint32_t) > uniform.info.size) {
+      slots = uniform.info.size / sizeof(uint32_t);
+   }
+
+   for (size_t index = 0; index < slots && index < values.size(); index++) {
+      const std::string &token = values[index];
+      size_t offset = uniform.info.offset + index * sizeof(uint32_t);
+      bool is_bool = type.base == reshadefx::type::t_bool;
+      bool is_int = type.base == reshadefx::type::t_int || type.base == reshadefx::type::t_min16int;
+      bool is_uint = type.base == reshadefx::type::t_uint || type.base == reshadefx::type::t_min16uint;
+      bool is_float = type.base == reshadefx::type::t_float || type.base == reshadefx::type::t_min16float;
+
+      if (is_bool) {
+         uint32_t value = lower(token) == "true" || std::strtod(token.c_str(), nullptr) != 0.0 ? 1u : 0u;
+         write_bytes(effect, offset, &value, sizeof(value));
+      } else if (is_int) {
+         int32_t value = static_cast<int32_t>(std::strtol(token.c_str(), nullptr, 10));
+         write_bytes(effect, offset, &value, sizeof(value));
+      } else if (is_uint) {
+         uint32_t value = static_cast<uint32_t>(std::strtoul(token.c_str(), nullptr, 10));
+         write_bytes(effect, offset, &value, sizeof(value));
+      } else if (is_float) {
+         float value = std::strtof(token.c_str(), nullptr);
+         write_bytes(effect, offset, &value, sizeof(value));
+      }
+   }
+
+   return true;
+}
+
+std::string MSEffectRuntime::Impl::format_uniform(const Effect &effect, const Uniform &uniform) const {
+   const reshadefx::type &type = uniform.info.type;
+   uint32_t components = component_count(type);
+
+   if (components == 0 || uniform.info.offset + uniform.info.size > effect.uniform_data.size()) {
+      return std::string();
+   }
+
+   size_t slots = uniform.info.size / sizeof(uint32_t);
+   std::string text;
+
+   for (size_t index = 0; index < slots; index++) {
+      uint32_t bits = 0;
+      std::memcpy(&bits, effect.uniform_data.data() + uniform.info.offset + index * sizeof(uint32_t),
+                  sizeof(bits));
+
+      if (index != 0) {
+         text += ',';
+      }
+
+      switch (type.base) {
+         case reshadefx::type::t_bool:
+            text += (bits != 0) ? "1" : "0";
+            break;
+         case reshadefx::type::t_int:
+         case reshadefx::type::t_min16int: {
+            int32_t value = static_cast<int32_t>(bits);
+            text += std::to_string(value);
+            break;
+         }
+         case reshadefx::type::t_uint:
+         case reshadefx::type::t_min16uint:
+            text += std::to_string(bits);
+            break;
+         case reshadefx::type::t_float:
+         case reshadefx::type::t_min16float:
+         default: {
+            float value = 0.0f;
+            std::memcpy(&value, &bits, sizeof(value));
+            text += format_float(value);
+            break;
+         }
+      }
+   }
+
+   return text;
+}
+
+void MSEffectRuntime::Impl::rebuild_order() {
+   technique_order.clear();
+
+   std::vector<std::string> sorting;
+
+   if (has_preset) {
+      sorting = split_list(preset.get(std::string(), "TechniqueSorting"), ',');
+   }
+
+   auto add_entry = [this](const std::string &entry) {
+      size_t at = entry.find('@');
+
+      if (at == std::string::npos) {
+         return;
+      }
+
+      std::string technique = lower(trim(entry.substr(0, at)));
+      std::string file = lower(trim(entry.substr(at + 1)));
+
+      for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
+         if (lower(effects[effect_index].file) != file) {
+            continue;
+         }
+
+         for (size_t technique_index = 0; technique_index < effects[effect_index].techniques.size();
+              technique_index++) {
+            if (lower(effects[effect_index].techniques[technique_index].name) != technique) {
+               continue;
+            }
+
+            std::pair<size_t, size_t> pair = {effect_index, technique_index};
+            if (std::find(technique_order.begin(), technique_order.end(), pair) == technique_order.end()) {
+               technique_order.push_back(pair);
+            }
+
+            return;
+         }
+      }
+   };
+
+   for (const std::string &entry : sorting) {
+      add_entry(entry);
+   }
+
+   for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
+      for (size_t technique_index = 0; technique_index < effects[effect_index].techniques.size();
+           technique_index++) {
+         std::pair<size_t, size_t> pair = {effect_index, technique_index};
+
+         if (std::find(technique_order.begin(), technique_order.end(), pair) == technique_order.end()) {
+            technique_order.push_back(pair);
+         }
+      }
+   }
+}
+
+void MSEffectRuntime::Impl::apply_preset() {
+   if (effects.empty()) {
+      return;
+   }
+
+   for (Effect &effect : effects) {
+      for (Technique &technique : effect.techniques) {
+         technique.enabled = true;
+      }
+   }
+
+   if (has_preset && preset.has(std::string(), "Techniques")) {
+      std::vector<std::string> enabled = split_list(preset.get(std::string(), "Techniques"), ',');
+      std::set<std::string> wanted;
+
+      for (const std::string &entry : enabled) {
+         wanted.insert(lower(trim(entry)));
+      }
+
+      for (Effect &effect : effects) {
+         for (Technique &technique : effect.techniques) {
+            std::string key = lower(technique.name + "@" + effect.file);
+            technique.enabled = wanted.count(key) != 0;
+         }
+      }
+   }
+
+   for (Effect &effect : effects) {
+      std::string effect_section;
+
+      for (const std::string &section : preset.sections()) {
+         if (lower(section) == lower(effect.file)) {
+            effect_section = section;
+            break;
+         }
+      }
+
+      if (effect_section.empty()) {
+         continue;
+      }
+
+      for (const std::pair<std::string, std::string> &entry : preset.keys(effect_section)) {
+         if (lower(entry.first) == "techniques" || lower(entry.first) == "techniquesorting"
+             || lower(entry.first) == "preprocessordefinitions") {
+            continue;
+         }
+
+         for (Uniform &uniform : effect.uniforms) {
+            if (uniform.special != Special::none && uniform.special != Special::unknown) {
+               continue;
+            }
+
+            std::string name = uniform.info.name;
+            std::string key = entry.first;
+            size_t name_separator = name.find_last_of(":.");
+            size_t key_separator = key.find_last_of(":.");
+
+            std::string bare_name = name_separator == std::string::npos ? name : name.substr(name_separator + 1);
+            std::string bare_key = key_separator == std::string::npos ? key : key.substr(key_separator + 1);
+
+            if (lower(name) == lower(key) || (bare_name == bare_key && !bare_key.empty())) {
+               apply_uniform_text(effect, uniform, entry.second);
+               break;
+            }
+         }
+      }
+   }
+
+   rebuild_order();
+}
+
+bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, const std::string &effect_file,
+                                                  bool enabled) {
+   bool found = false;
+
+   for (Effect &effect : effects) {
+      if (!effect_file.empty() && lower(effect.file) != lower(effect_file)) {
+         continue;
+      }
+
+      for (Technique &candidate : effect.techniques) {
+         if (lower(candidate.name) == lower(technique)) {
+            candidate.enabled = enabled;
+            found = true;
+         }
+      }
+   }
+
+   if (!found) {
+      return false;
+   }
+
+   std::vector<std::string> enabled_entries;
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size() || entry.second >= effects[entry.first].techniques.size()) {
+         continue;
+      }
+
+      Technique &candidate = effects[entry.first].techniques[entry.second];
+
+      if (candidate.enabled) {
+         enabled_entries.push_back(candidate.name + "@" + effects[entry.first].file);
+      }
+   }
+
+   preset.set(std::string(), "Techniques", join_list(enabled_entries));
+   has_preset = true;
+
+   if (!preset_path.empty()) {
+      std::string save_errors;
+      save_preset(preset_path, &save_errors);
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_errors) {
+   std::vector<std::string> sorting;
+   std::vector<std::string> enabled;
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size() || entry.second >= effects[entry.first].techniques.size()) {
+         continue;
+      }
+
+      Technique &technique = effects[entry.first].techniques[entry.second];
+      std::string key = technique.name + "@" + effects[entry.first].file;
+      sorting.push_back(key);
+
+      if (technique.enabled) {
+         enabled.push_back(key);
+      }
+   }
+
+   MSEffectIni output;
+   output.set(std::string(), "Techniques", join_list(enabled));
+   output.set(std::string(), "TechniqueSorting", join_list(sorting));
+
+   for (Effect &effect : effects) {
+      for (Uniform &uniform : effect.uniforms) {
+         if (uniform.special != Special::none && uniform.special != Special::unknown) {
+            continue;
+         }
+
+         std::string value = format_uniform(effect, uniform);
+
+         if (!value.empty()) {
+            output.set(effect.file, uniform.info.name, value);
+         }
+      }
+   }
+
+   if (!output.save(path, out_errors)) {
+      return false;
+   }
+
+   preset = output;
+   preset_path = path;
+   has_preset = true;
+
+   return true;
+}
+
+std::vector<MSEffectTechniqueInfo> MSEffectRuntime::Impl::technique_list() const {
+   std::vector<MSEffectTechniqueInfo> list;
+
+   for (const Effect &effect : effects) {
+      for (const Technique &technique : effect.techniques) {
+         MSEffectTechniqueInfo info;
+         info.name = technique.name;
+         info.effect_file = effect.file;
+         info.enabled = technique.enabled;
+         list.push_back(std::move(info));
+      }
+   }
+
+   return list;
+}
+
+bool MSEffectRuntime::Impl::decode_uniform(uint64_t handle, size_t &effect_index, size_t &uniform_index) const {
+   if (!split_handle(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   return effect_index < effects.size() && uniform_index < effects[effect_index].uniforms.size();
+}
+
+bool MSEffectRuntime::Impl::decode_technique(uint64_t handle, size_t &effect_index,
+                                             size_t &technique_index) const {
+   if (!split_handle(handle, effect_index, technique_index)) {
+      return false;
+   }
+
+   return effect_index < effects.size() && technique_index < effects[effect_index].techniques.size();
+}
+
+std::size_t MSEffectRuntime::Impl::uniform_count() const {
+   std::size_t count = 0;
+
+   for (const Effect &effect : effects) {
+      count += effect.uniforms.size();
+   }
+
+   return count;
+}
+
+bool MSEffectRuntime::Impl::uniform_handle(std::size_t index, uint64_t *handle) const {
+   std::size_t seen = 0;
+
+   for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
+      const Effect &effect = effects[effect_index];
+
+      if (index < seen + effect.uniforms.size()) {
+         if (handle != nullptr) {
+            *handle = make_handle(effect_index, index - seen);
+         }
+
+         return true;
+      }
+
+      seen += effect.uniforms.size();
+   }
+
+   return false;
+}
+
+bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *view,
+                                       std::vector<MSEffectAnnotationView> *annotations) const {
+   std::size_t seen = 0;
+
+   for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
+      const Effect &effect = effects[effect_index];
+
+      if (index >= seen + effect.uniforms.size()) {
+         seen += effect.uniforms.size();
+         continue;
+      }
+
+      const Uniform &uniform = effect.uniforms[index - seen];
+
+      if (view != nullptr) {
+         view->handle = make_handle(effect_index, index - seen);
+         view->name = uniform.info.name;
+         view->effect_file = effect.file;
+         view->type = value_type(uniform.info.type);
+         view->rows = uniform.info.type.rows;
+         view->columns = uniform.info.type.cols;
+         view->array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
+         view->components = component_count(uniform.info.type);
+      }
+
+      if (annotations != nullptr) {
+         annotations->clear();
+
+         for (const reshadefx::annotation &annotation : uniform.info.annotations) {
+            annotations->push_back(annotation_view(annotation));
+         }
+      }
+
+      return true;
+   }
+
+   return false;
+}
+
+std::size_t MSEffectRuntime::Impl::technique_count() const {
+   return technique_order.size();
+}
+
+bool MSEffectRuntime::Impl::technique_at(std::size_t index, MSEffectTechniqueView *view,
+                                         std::vector<MSEffectAnnotationView> *annotations) const {
+   if (index >= technique_order.size()) {
+      return false;
+   }
+
+   size_t effect_index = technique_order[index].first;
+   size_t technique_index = technique_order[index].second;
+
+   if (effect_index >= effects.size() || technique_index >= effects[effect_index].techniques.size()) {
+      return false;
+   }
+
+   const Effect &effect = effects[effect_index];
+   const Technique &technique = effect.techniques[technique_index];
+
+   if (view != nullptr) {
+      view->handle = make_handle(effect_index, technique_index);
+      view->name = technique.name;
+      view->effect_file = effect.file;
+      view->enabled = technique.enabled;
+      view->hidden = false;
+
+      const reshadefx::technique *source = nullptr;
+
+      for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
+         if (candidate.name == technique.name) {
+            source = &candidate;
+            break;
+         }
+      }
+
+      if (source != nullptr) {
+         for (const reshadefx::annotation &annotation : source->annotations) {
+            if (annotation.name == "hidden") {
+               view->hidden = annotation.value.as_uint[0] != 0;
+            }
+         }
+      }
+   }
+
+   if (annotations != nullptr) {
+      annotations->clear();
+
+      for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
+         if (candidate.name != technique.name) {
+            continue;
+         }
+
+         for (const reshadefx::annotation &annotation : candidate.annotations) {
+            annotations->push_back(annotation_view(annotation));
+         }
+
+         break;
+      }
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::Impl::move_technique(uint64_t handle, uint64_t target_handle) {
+   size_t source_effect = 0;
+   size_t source_technique = 0;
+   size_t target_effect = 0;
+   size_t target_technique = 0;
+
+   if (!decode_technique(handle, source_effect, source_technique)
+       || !decode_technique(target_handle, target_effect, target_technique)) {
+      return false;
+   }
+
+   std::pair<size_t, size_t> source = {source_effect, source_technique};
+   std::pair<size_t, size_t> target = {target_effect, target_technique};
+   auto from = std::find(technique_order.begin(), technique_order.end(), source);
+   auto to = std::find(technique_order.begin(), technique_order.end(), target);
+
+   if (from == technique_order.end() || to == technique_order.end() || from == to) {
+      return false;
+   }
+
+   technique_order.erase(from);
+   to = std::find(technique_order.begin(), technique_order.end(), target);
+   technique_order.insert(to, source);
+
+   return true;
+}
+
+bool MSEffectRuntime::Impl::set_technique_enabled_handle(uint64_t handle, bool enabled) {
+   size_t effect_index = 0;
+   size_t technique_index = 0;
+
+   if (!decode_technique(handle, effect_index, technique_index)) {
+      return false;
+   }
+
+   return set_technique_enabled(effects[effect_index].techniques[technique_index].name,
+                                effects[effect_index].file, enabled);
+}
+
+bool MSEffectRuntime::Impl::set_technique_order(const uint64_t *handles, std::size_t count) {
+   if (handles == nullptr) {
+      return false;
+   }
+
+   std::vector<std::pair<size_t, size_t>> order;
+
+   for (std::size_t index = 0; index < count; index++) {
+      size_t effect_index = 0;
+      size_t technique_index = 0;
+
+      if (!decode_technique(handles[index], effect_index, technique_index)) {
+         continue;
+      }
+
+      std::pair<size_t, size_t> entry = {effect_index, technique_index};
+
+      if (std::find(order.begin(), order.end(), entry) == order.end()) {
+         order.push_back(entry);
+      }
+   }
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (std::find(order.begin(), order.end(), entry) == order.end()) {
+         order.push_back(entry);
+      }
+   }
+
+   technique_order = std::move(order);
+
+   return true;
+}
+
+MSEffectRuntime::MSEffectRuntime() : impl_(std::make_unique<Impl>()) {}
+MSEffectRuntime::~MSEffectRuntime() = default;
+
+bool MSEffectRuntime::initialize(ID3D11Device *device, ID3D11DeviceContext *context, std::string *errors) {
+   return impl_->initialize(device, context, errors);
+}
+
+void MSEffectRuntime::shutdown() {
+   impl_->shutdown();
+}
+
+void MSEffectRuntime::set_settings(MSEffectRuntimeSettings settings) {
+   impl_->settings = std::move(settings);
+   impl_->preset_path = impl_->settings.preset_path;
+   impl_->has_preset = !impl_->preset_path.empty() && fs::exists(impl_->preset_path);
+
+   if (impl_->has_preset) {
+      impl_->preset.load(impl_->preset_path);
+   }
+}
+
+const MSEffectRuntimeSettings &MSEffectRuntime::settings() const {
+   return impl_->settings;
+}
+
+void MSEffectRuntime::set_performance_mode(bool enabled) {
+   if (impl_->settings.performance_mode == enabled) {
+      return;
+   }
+
+   impl_->settings.performance_mode = enabled;
+   impl_->reload();
+}
+
+bool MSEffectRuntime::load_settings_ini(const fs::path &path, std::string *errors) {
+   return impl_->load_settings_ini(path, errors);
+}
+
+bool MSEffectRuntime::load_effects(uint32_t width, uint32_t height, std::string *errors) {
+   return impl_->load_effects(width, height, errors);
+}
+
+bool MSEffectRuntime::effects_ready() const {
+   return impl_->effects_loaded;
+}
+
+void MSEffectRuntime::reload() {
+   impl_->reload();
+}
+
+bool MSEffectRuntime::effects_enabled() const {
+   return impl_->effects_enabled;
+}
+
+void MSEffectRuntime::set_effects_enabled(bool enabled) {
+   impl_->effects_enabled = enabled;
+}
+
+void MSEffectRuntime::set_overlay_state(bool open, bool active, bool hovered) {
+   impl_->overlay_open = open;
+   impl_->overlay_active = active;
+   impl_->overlay_hovered = hovered;
+}
+
+void MSEffectRuntime::set_screenshot_active(bool active) {
+   impl_->screenshot_active = active;
+}
+
+void MSEffectRuntime::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
+                             double delta_seconds, uint64_t frame_count) {
+   impl_->render(color, depth, time_seconds, delta_seconds, frame_count);
+}
+
+std::vector<MSEffectTechniqueInfo> MSEffectRuntime::techniques() const {
+   return impl_->technique_list();
+}
+
+bool MSEffectRuntime::set_technique_enabled(const std::string &technique, const std::string &effect_file,
+                                            bool enabled) {
+   return impl_->set_technique_enabled(technique, effect_file, enabled);
+}
+
+std::size_t MSEffectRuntime::uniform_count() const {
+   return impl_->uniform_count();
+}
+
+bool MSEffectRuntime::uniform_at(std::size_t index, MSEffectUniformView *view,
+                                 std::vector<MSEffectAnnotationView> *annotations) const {
+   return impl_->uniform_at(index, view, annotations);
+}
+
+bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const {
+   return impl_->uniform_handle(index, handle);
+}
+
+bool MSEffectRuntime::uniform_annotations(uint64_t handle,
+                                          std::vector<MSEffectAnnotationView> *annotations) const {
+   size_t effect_index = 0;
+   size_t uniform_index = 0;
+
+   if (!impl_->decode_uniform(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   if (annotations != nullptr) {
+      annotations->clear();
+
+      for (const reshadefx::annotation &annotation : impl_->effects[effect_index].uniforms[uniform_index].info.annotations) {
+         annotations->push_back(annotation_view(annotation));
+      }
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const {
+   size_t effect_index = 0;
+   size_t uniform_index = 0;
+
+   if (data == nullptr || !impl_->decode_uniform(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   const MSEffectRuntime::Impl::Effect &effect = impl_->effects[effect_index];
+   const MSEffectRuntime::Impl::Uniform &uniform = effect.uniforms[uniform_index];
+   std::size_t copy = std::min(bytes, static_cast<std::size_t>(uniform.info.size));
+
+   if (uniform.info.offset + copy > effect.uniform_data.size()) {
+      return false;
+   }
+
+   std::memcpy(data, effect.uniform_data.data() + uniform.info.offset, copy);
+   std::memset(static_cast<uint8_t *>(data) + copy, 0, bytes - copy);
+
+   return true;
+}
+
+bool MSEffectRuntime::set_uniform_bytes(uint64_t handle, const void *data, std::size_t bytes) {
+   size_t effect_index = 0;
+   size_t uniform_index = 0;
+
+   if (data == nullptr || !impl_->decode_uniform(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   MSEffectRuntime::Impl::Effect &effect = impl_->effects[effect_index];
+   MSEffectRuntime::Impl::Uniform &uniform = effect.uniforms[uniform_index];
+   std::size_t copy = std::min(bytes, static_cast<std::size_t>(uniform.info.size));
+
+   if (uniform.info.offset + copy > effect.uniform_data.size()) {
+      return false;
+   }
+
+   std::memcpy(effect.uniform_data.data() + uniform.info.offset, data, copy);
+
+   return true;
+}
+
+bool MSEffectRuntime::reset_uniform(uint64_t handle) {
+   size_t effect_index = 0;
+   size_t uniform_index = 0;
+
+   if (!impl_->decode_uniform(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   impl_->write_uniform_default(impl_->effects[effect_index], impl_->effects[effect_index].uniforms[uniform_index]);
+
+   return true;
+}
+
+std::size_t MSEffectRuntime::technique_count() const {
+   return impl_->technique_count();
+}
+
+bool MSEffectRuntime::technique_at(std::size_t index, MSEffectTechniqueView *view,
+                                   std::vector<MSEffectAnnotationView> *annotations) const {
+   return impl_->technique_at(index, view, annotations);
+}
+
+bool MSEffectRuntime::technique_annotations(uint64_t handle,
+                                            std::vector<MSEffectAnnotationView> *annotations) const {
+   size_t effect_index = 0;
+   size_t technique_index = 0;
+
+   if (!impl_->decode_technique(handle, effect_index, technique_index)) {
+      return false;
+   }
+
+   if (annotations != nullptr) {
+      annotations->clear();
+      const std::string &name = impl_->effects[effect_index].techniques[technique_index].name;
+
+      for (const reshadefx::technique &candidate : impl_->effects[effect_index].compiled.module.techniques) {
+         if (candidate.name != name) {
+            continue;
+         }
+
+         for (const reshadefx::annotation &annotation : candidate.annotations) {
+            annotations->push_back(annotation_view(annotation));
+         }
+
+         break;
+      }
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::set_technique_enabled_handle(uint64_t handle, bool enabled) {
+   return impl_->set_technique_enabled_handle(handle, enabled);
+}
+
+bool MSEffectRuntime::move_technique(uint64_t handle, uint64_t target_handle) {
+   return impl_->move_technique(handle, target_handle);
+}
+
+bool MSEffectRuntime::set_technique_order(const uint64_t *handles, std::size_t count) {
+   return impl_->set_technique_order(handles, count);
+}
+
+const std::filesystem::path &MSEffectRuntime::preset_path() const {
+   return impl_->preset_path;
+}
+
+bool MSEffectRuntime::set_preset_path(const std::filesystem::path &path, std::string *errors) {
+   return load_preset(path, errors);
+}
+
+bool MSEffectRuntime::load_preset(const fs::path &path, std::string *errors) {
+   MSEffectIni loaded;
+   std::string load_errors;
+
+   if (!loaded.load(path, &load_errors)) {
+      if (errors != nullptr) {
+         *errors = load_errors;
+      }
+
+      return false;
+   }
+
+   impl_->preset = std::move(loaded);
+   impl_->preset_path = path;
+   impl_->has_preset = true;
+   impl_->apply_preset();
+
+   return true;
+}
+
+bool MSEffectRuntime::save_preset(const fs::path &path, std::string *errors) const {
+   return impl_->save_preset(path, errors);
+}
+
+bool MSEffectRuntime::preset_loaded() const {
+   return impl_->has_preset;
+}
+
+uint32_t MSEffectRuntime::frame_width() const {
+   return impl_->width;
+}
+
+uint32_t MSEffectRuntime::frame_height() const {
+   return impl_->height;
+}
+
+uint64_t MSEffectRuntime::frames_rendered() const {
+   return impl_->frames_rendered;
+}
+
+uint32_t MSEffectRuntime::techniques_rendered_last_frame() const {
+   return impl_->techniques_rendered_last_frame;
+}
+
+const std::string &MSEffectRuntime::last_errors() const {
+   return impl_->errors;
+}

@@ -1,0 +1,167 @@
+﻿handles in pid 80236: 164
+
+EtwRegistration x50
+   handle 0x4c  access 0x00000804 
+   handle 0xac  access 0x00000804 
+   handle 0xc4  access 0x00000804 
+   handle 0xdc  access 0x00000804 
+   handle 0xf4  access 0x00000804 
+   handle 0x10c  access 0x000f037f   \Sessions\1\Windows\WindowStations\WinSta0
+   handle 0x124  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\Ole
+   handle 0x13c  access 0x00000804 
+   handle 0x16c  access 0x00000804 
+   handle 0x184  access 0x00000804 
+   handle 0x1b4  access 0x00000804 
+   handle 0x1cc  access 0x00000804 
+   handle 0x1e4  access 0x00000804 
+   handle 0x214  access 0x00000804 
+   handle 0x22c  access 0x00000804 
+   handle 0x25c  access 0x00000804 
+   handle 0x274  access 0x00000804 
+   handle 0x28c  access 0x00000804 
+   handle 0x2a4  access 0x00000804 
+   handle 0x2bc  access 0x00000804 
+   handle 0x2d4  access 0x00000804 
+   handle 0x304  access 0x00000804 
+   handle 0x34c  access 0x00000804 
+   handle 0x37c  access 0x00000804 
+   handle 0x394  access 0x00000804 
+   handle 0x3e0  access 0x00000804 
+   handle 0x3f8  access 0x00000804 
+   handle 0x42c  access 0x00000804 
+   handle 0x504  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\FolderDescriptions\{905e63b6-c1bf-494e-b29c-65b732d
+   handle 0x66c  access 0x00020019   \REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\crypt32
+   handle 0x684  access 0x00020019   \REGISTRY\USER
+   handle 0x6cc  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\SystemCertificates\ROOT
+   handle 0x6e4  access 0x00020019   \REGISTRY\USER\S-1-5-21-3722263426-1075455623-3107576158-1001\Software\Microsoft\SystemCertificates\TrustedPeople
+   handle 0x6fc  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\EnterpriseCertificates\Trust
+   handle 0xa04  access 0x00020019   \REGISTRY\MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\5.0\Cache
+   handle 0xa34  access 0x00020019   \REGISTRY\USER\S-1-5-21-3722263426-1075455623-3107576158-1001\Software
+   handle 0xa64  access 0x00000804 
+   handle 0xa7c  access 0x00020019   \REGISTRY\USER\S-1-5-21-3722263426-1075455623-3107576158-1001\Software\Microsoft\Internet Explorer\Security
+   handle 0xa94  access 0x00000804 
+   handle 0xab4  access 0x00000804 
+
+Key            x42
+   handle 0x154  access 0x001f0003 
+   handle 0x19c  access 0x001f0003 
+   handle 0x2ec  access 0x001f0003 
+   handle 0x334  access 0x001f0003 
+   handle 0x3c4  access 0x001f0003 
+   handle 0x414  access 0x001f0003 
+   handle 0x444  access 0x001f0003 
+   handle 0x45c  access 0x001f0003 
+   handle 0x474  access 0x001f0003 
+   handle 0x4bc  access 0x001f0003 
+   handle 0x4d4  access 0x001f0003 
+   handle 0x564  access 0x001f0003 
+   handle 0x57c  access 0x001f0003 
+   handle 0x594  access 0x001f0003 
+   handle 0x5ac  access 0x001f0003 
+   handle 0x5c4  access 0x001f0003 
+   handle 0x5dc  access 0x001f0003 
+   handle 0x5f4  access 0x001f0003 
+   handle 0x60c  access 0x001f0003 
+   handle 0x654  access 0x001f0003 
+   handle 0x714  access 0x001f0003 
+   handle 0x72c  access 0x001f0003 
+   handle 0x744  access 0x001f0003 
+   handle 0x75c  access 0x001f0003 
+   handle 0x774  access 0x001f0003 
+   handle 0x78c  access 0x001f0003 
+   handle 0x7a4  access 0x001f0003 
+   handle 0x7d4  access 0x001f0003 
+   handle 0x7ec  access 0x001f0003 
+   handle 0x808  access 0x001f0003 
+   handle 0x86c  access 0x001f0003 
+   handle 0x884  access 0x001f0003 
+   handle 0x8b4  access 0x001f0003 
+   handle 0x8cc  access 0x001f0003 
+   handle 0x8e4  access 0x001f0003 
+   handle 0x8fc  access 0x001f0003 
+   handle 0xa4c  access 0x001f0003 
+   handle 0xb0c  access 0x001f0003 
+   handle 0xb24  access 0x001f0003 
+   handle 0xb3c  access 0x001f0003 
+
+?              x34
+   handle 0x150000001f0003  access 0x00000000 
+   handle 0x31c  access 0x001f0001 
+   handle 0x364  access 0x001f0001   \Sessions\1\BaseNamedObjects\AudioDevProps2Mtx64
+   handle 0x48c  access 0x000f0003 
+   handle 0x51c  access 0x001fffff 
+   handle 0x534  access 0x001f0003 
+   handle 0x54c  access 0x001fffff 
+   handle 0x624  access 0x001f0003 
+   handle 0x63c  access 0x001f0003 
+   handle 0x854  access 0x001f0003 
+   handle 0x89c  access 0x001f0003 
+   handle 0x92c  access 0x001fffff 
+   handle 0x944  access 0x001f0003 
+   handle 0x95c  access 0x001fffff 
+   handle 0x98c  access 0x001f0003 
+   handle 0x9a4  access 0x00100001   \Sessions\1\BaseNamedObjects\{2627E361-24E2-4F14-99ED-A20D0685D8DD}_v23_0
+   handle 0x9bc  access 0x001f0003 
+   handle 0x9d4  access 0x00000003 
+   handle 0xae8  access 0x001f0001 
+   handle 0xc74  access 0x001fffff 
+   handle 0xd08  access 0x00000000 
+   handle 0xd40  access 0x001fffff 
+   handle 0xd94  access 0x001fffff 
+   handle 0xdc4  access 0x001f0003 
+   handle 0xde0  access 0x001fffff 
+   handle 0xdfc  access 0x001f0003 
+   handle 0xe30  access 0x001f0003 
+   handle 0xe48  access 0x001f0003 
+   handle 0xe88  access 0x001fffff 
+   handle 0xec8  access 0x001fffff 
+   handle 0xefc  access 0x001fffff 
+   handle 0xf54  access 0x001f0003 
+   handle 0xf6c  access 0x001f0003 
+   handle 0xfbc  access 0x00000000 
+
+Directory      x22
+   handle 0x94  access 0x001f0003   \Sessions\1\BaseNamedObjects\SM0:80236:304:WilStaging_02_p0
+   handle 0x244  access 0x001f0003   \Sessions\1\BaseNamedObjects\WindhawkCustomizationSessionSemaphore-pid=80236
+   handle 0x4ec  access 0x00100003 
+   handle 0x6b4  access 0x001f0003 
+   handle 0x914  access 0x001f0003 
+   handle 0x974  access 0x001f0003 
+   handle 0x9ec  access 0x00100003 
+   handle 0xc14  access 0x00100003 
+   handle 0xc2c  access 0x00100003 
+   handle 0xc44  access 0x00100003 
+   handle 0xc5c  access 0x00100003 
+   handle 0xca4  access 0x00100003 
+   handle 0xcd4  access 0x001f0003 
+   handle 0xcec  access 0x001f0003 
+   handle 0xd58  access 0x001f0003 
+   handle 0xd74  access 0x001f0003 
+   handle 0xdac  access 0x001f0003 
+   handle 0xe18  access 0x001f0003 
+   handle 0xe64  access 0x001f0003 
+   handle 0xea8  access 0x001f0003 
+   handle 0xf1c  access 0x001f0003 
+   handle 0xf3c  access 0x001f0003 
+
+File           x7
+   handle 0x4  access 0x00101000 
+   handle 0x64  access 0x00000001 
+   handle 0x7c  access 0x00100001   \Device\KsecDD
+   handle 0x3ac  access 0x00120089   \Device\HarddiskVolume3\Windows\apppatch\DirectXApps.sdb
+   handle 0xa1c  access 0x00100001   \Device\HarddiskVolume3\Windows\SystemResources\wininet.dll.mun
+   handle 0xd24  access 0x00100000 
+   handle 0xf84  access 0x0012019f   \Device\HarddiskVolume3\Users\Kai\AppData\Roaming\NVIDIA\ComputeCache\.metadata
+
+Event          x7
+   handle 0x34  access 0x00000001 
+   handle 0x1fc  access 0x00000001 
+   handle 0x4a4  access 0x00000001 
+   handle 0x69c  access 0x00000001 
+   handle 0x7bc  access 0x00000001 
+   handle 0x820  access 0x00000001 
+   handle 0x838  access 0x00000001 
+
+WaitCompletionPacket x2
+   handle 0x1c  access 0x00100002 
+   handle 0xb54  access 0x00100002 

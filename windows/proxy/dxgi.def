@@ -8,3 +8,5 @@ EXPORTS
     CreateDXGIFactory2=proxy_create_factory2
     DXGIGetDebugInterface1=proxy_get_debug_interface1
     DXGIDeclareAdapterRemovalSupport=proxy_declare_adapter_removal_support
+    D3D11CreateDevice=proxy_d3d11_create_device
+    D3D11CreateDeviceAndSwapChain=proxy_d3d11_create_device_and_swapchain

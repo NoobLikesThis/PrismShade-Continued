@@ -1,0 +1,262 @@
+#include "MSMenuHost.h"
+
+#include "MSMenu.h"
+#include "MSReShadeCompat.h"
+
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_win32.h"
+
+#include <filesystem>
+#include <mutex>
+#include <string>
+
+#include <d3d11.h>
+#include <windows.h>
+#include <wrl/client.h>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND window, UINT message, WPARAM wparam,
+                                                             LPARAM lparam);
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+PrismShadeMenuHost g_host;
+WNDPROC g_original_window_proc = nullptr;
+bool g_initialized = false;
+bool g_imgui_ready = false;
+bool g_overlay_key_down = false;
+std::mutex g_imgui_mutex;
+
+ComPtr<ID3D11Texture2D> g_backbuffer_source;
+ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
+
+bool menu_open() {
+   return prismshade::menu::ui_open();
+}
+
+void toggle_menu() {
+   if (reshade::compat::runtime() != nullptr) {
+      prismshade::menu::on_open_overlay(reshade::compat::runtime(), true, reshade::api::input_source::keyboard);
+   }
+}
+
+LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
+   if (g_initialized) {
+      std::lock_guard<std::mutex> lock(g_imgui_mutex);
+      const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+      const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
+
+      if (release_message && static_cast<std::uint32_t>(wparam) == reshade::compat::overlay_key()) {
+         g_overlay_key_down = false;
+      }
+
+      if (toggle_message && static_cast<std::uint32_t>(wparam) == reshade::compat::overlay_key()) {
+         if (!g_overlay_key_down) {
+            g_overlay_key_down = true;
+            toggle_menu();
+         }
+
+         return 0;
+      }
+
+      const bool is_open = menu_open();
+
+      if (is_open) {
+         if (ImGui_ImplWin32_WndProcHandler(window, message, wparam, lparam)) {
+            return 0;
+         }
+
+         const bool mouse_message = message >= WM_MOUSEFIRST && message <= WM_MOUSELAST;
+         const bool key_message = message >= WM_KEYFIRST && message <= WM_KEYLAST;
+
+         if (mouse_message || key_message) {
+            return 0;
+         }
+      }
+   }
+
+   if (g_original_window_proc != nullptr) {
+      return CallWindowProcW(g_original_window_proc, window, message, wparam, lparam);
+   }
+
+   return DefWindowProcW(window, message, wparam, lparam);
+}
+
+void load_fonts() {
+   ImGuiIO &io = ImGui::GetIO();
+   const char *path = "C:\\Windows\\Fonts\\segoeui.ttf";
+   ImFont *base = nullptr;
+
+   if (std::filesystem::exists(path)) {
+      base = io.Fonts->AddFontFromFileTTF(path, 15.0f);
+   }
+
+   if (base == nullptr) {
+      base = io.Fonts->AddFontDefault();
+   }
+
+   if (g_host.addon_directory != nullptr) {
+      std::filesystem::path icons = std::filesystem::path(g_host.addon_directory) / "fonts"
+         / "fontawesome-webfont.ttf";
+
+      if (std::filesystem::exists(icons)) {
+         static const ImWchar ranges[] = {0xF000, 0xF8FF, 0};
+         ImFontConfig config;
+         config.MergeMode = true;
+         config.PixelSnapH = true;
+         config.GlyphRanges = ranges;
+         io.Fonts->AddFontFromFileTTF(icons.string().c_str(), 15.0f, &config);
+      }
+   }
+}
+
+}  // namespace
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host) {
+   if (host == nullptr || host->window == nullptr || host->device == nullptr || host->context == nullptr
+       || host->runtime == nullptr) {
+      return false;
+   }
+
+   g_host = *host;
+
+   std::filesystem::path addon_directory = host->addon_directory != nullptr ? host->addon_directory
+                                                                            : std::filesystem::path();
+   std::filesystem::path config_path = host->config_path != nullptr ? host->config_path : std::filesystem::path();
+
+   reshade::compat::attach(g_host.window, g_host.device, g_host.context, g_host.runtime, config_path);
+
+   prismshade::menu::initialize(addon_directory);
+
+   IMGUI_CHECKVERSION();
+   ImGui::CreateContext();
+   ImGuiIO &io = ImGui::GetIO();
+   io.IniFilename = nullptr;
+   io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+   load_fonts();
+
+   if (!ImGui_ImplWin32_Init(g_host.window) || !ImGui_ImplDX11_Init(g_host.device, g_host.context)) {
+      ImGui_ImplDX11_Shutdown();
+      ImGui_ImplWin32_Shutdown();
+      ImGui::DestroyContext();
+      reshade::compat::detach();
+      return false;
+   }
+
+   g_imgui_ready = true;
+   g_initialized = true;
+
+   g_original_window_proc = reinterpret_cast<WNDPROC>(
+      SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&menu_window_proc)));
+
+   prismshade::menu::initialize_runtime(reshade::compat::runtime());
+
+   reshade::log::message(reshade::log::level::info, "PrismShade menu hosted by the PrismShade engine.");
+
+   return true;
+}
+
+extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
+   if (!g_initialized) {
+      return;
+   }
+
+   prismshade::menu::destroy_runtime(reshade::compat::runtime());
+   prismshade::menu::shutdown();
+
+   if (g_original_window_proc != nullptr && IsWindow(g_host.window)) {
+      SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_original_window_proc));
+   }
+
+   g_original_window_proc = nullptr;
+   g_backbuffer_view.Reset();
+   g_backbuffer_source.Reset();
+
+   if (g_imgui_ready) {
+      ImGui_ImplDX11_Shutdown();
+      ImGui_ImplWin32_Shutdown();
+      ImGui::DestroyContext();
+      g_imgui_ready = false;
+   }
+
+   g_initialized = false;
+   reshade::compat::detach();
+}
+
+extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer) {
+   if (!g_initialized || !g_imgui_ready || backbuffer == nullptr) {
+      return;
+   }
+
+   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+
+   if (backbuffer != g_backbuffer_source.Get() || g_backbuffer_view == nullptr) {
+      g_backbuffer_source = backbuffer;
+      g_backbuffer_view.Reset();
+
+      if (FAILED(g_host.device->CreateRenderTargetView(backbuffer, nullptr,
+                                                       g_backbuffer_view.ReleaseAndGetAddressOf()))) {
+         g_backbuffer_view.Reset();
+         return;
+      }
+   }
+
+   ImGui_ImplDX11_NewFrame();
+   ImGui_ImplWin32_NewFrame();
+   ImGui::GetIO().MouseDrawCursor = menu_open();
+   ImGui::NewFrame();
+
+   prismshade::menu::draw_overlay(reshade::compat::runtime());
+
+   ImGui::Render();
+
+   D3D11_TEXTURE2D_DESC description = {};
+   backbuffer->GetDesc(&description);
+
+   ID3D11RenderTargetView *previous_view = nullptr;
+   ID3D11DepthStencilView *previous_depth = nullptr;
+   g_host.context->OMGetRenderTargets(1, &previous_view, &previous_depth);
+
+   UINT viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+   D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+   g_host.context->RSGetViewports(&viewport_count, previous_viewports);
+
+   ID3D11RenderTargetView *target = g_backbuffer_view.Get();
+   g_host.context->OMSetRenderTargets(1, &target, nullptr);
+
+   D3D11_VIEWPORT viewport = {};
+   viewport.Width = static_cast<float>(description.Width);
+   viewport.Height = static_cast<float>(description.Height);
+   viewport.MaxDepth = 1.0f;
+   g_host.context->RSSetViewports(1, &viewport);
+
+   ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+
+   g_host.context->OMSetRenderTargets(1, &previous_view, previous_depth);
+
+   if (previous_view != nullptr) {
+      previous_view->Release();
+   }
+
+   if (previous_depth != nullptr) {
+      previous_depth->Release();
+   }
+
+   if (viewport_count > 0) {
+      g_host.context->RSSetViewports(viewport_count, previous_viewports);
+   }
+}
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuOpen() {
+   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+
+   return menu_open();
+}
+
+extern "C" __declspec(dllexport) void PrismShadeMenuToggle() {
+   std::lock_guard<std::mutex> lock(g_imgui_mutex);
+
+   toggle_menu();
+}

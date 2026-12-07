@@ -1,0 +1,56 @@
+Possible file format: Portable executable for AMD64 (PE) (C:\Program Files\IDA Professional 9.0\loaders\pe.dll)
+
+  bytes   pages size description
+--------- ----- ---- --------------------------------------------
+134217728 16384 8192 allocating memory for b-tree...
+164003840 20020 8192 allocating memory for virtual array...
+   262144    32 8192 allocating memory for name pointers...
+-----------------------------------------------------------------
+298483712            total memory allocated
+
+Loading file 'C:\Users\Kai\Windows-prism-shade\out\re\mvraw\unpacked.bin' into database...
+Detected file format: Portable executable for AMD64 (PE)
+Loading processor module C:\Program Files\IDA Professional 9.0\procs\pc.dll for metapc...Initializing processor module metapc...OK
+Autoanalysis subsystem has been initialized.
+  0. Creating a new segment  (0000000140001000-0000000140080000) ... ... OK
+  1. Creating a new segment  (0000000140080000-00000001400A8000) ... ... OK
+  2. Creating a new segment  (00000001400A8000-00000001400AB000) ... ... OK
+  3. Creating a new segment  (00000001400AB000-00000001400B1000) ... ... OK
+  4. Creating a new segment  (00000001400B1000-00000001400B2000) ... ... OK
+  5. Creating a new segment  (00000001400B2000-00000001400B3000) ... ... OK
+  6. Creating a new segment  (00000001400B3000-0000000140F69000) ... ... OK
+  7. Creating a new segment  (0000000140F69000-0000000140F6A000) ... ... OK
+  8. Creating a new segment  (0000000140F6A000-0000000142719000) ... ... OK
+Reading imports directory...
+Reading exception directory (.pdata)...
+142715658: function entry has invalid unwind data, ignoring.
+142715664: function entry has invalid unwind data, ignoring.
+142715670: function entry has invalid unwind data, ignoring.
+142715718: function entry has invalid unwind data, ignoring.
+142715724: function entry has invalid unwind data, ignoring.
+142715730: function entry has invalid unwind data, ignoring.
+14271573C: function entry has invalid unwind data, ignoring.
+142715748: function entry has invalid unwind data, ignoring.
+142715754: function entry has invalid unwind data, ignoring.
+too many function entries with invalid unwind data, skipping the rest.
+268 out of 2786 function entries had invalid unwind data and were skipped.
+Warning: load configuration directory size (320) is invalid; ignoring.
+  9. Creating a new segment  (0000000140F69180-0000000140F6A000) ... ... OK
+internal error code 0
+Assuming __fastcall calling convention by default
+Type library 'mssdk64_win7' loaded. Applying types...
+Types applied to 22 names.
+Plan  FLIRT signature: SEH for vc64 7-14
+Marking typical code sequences...
+Flushing buffers, please wait...ok
+File 'C:\Users\Kai\Windows-prism-shade\out\re\mvraw\unpacked.bin' has been successfully loaded into the database.
+Hex-Rays Decompiler plugin has been loaded (v9.0.0.241217)
+  The hotkeys are F5: decompile, Ctrl-F5: decompile all.
+
+  Please check the Edit/Plugins menu for more information.
+Hex-rays version 9.0.0.241217 has been detected, gooMBA plugin ready to use
+IDA is analysing the input file...
+You may start to explore the input file right now.
+deep dump done
+Flushing buffers, please wait...ok
+Unloading IDP module C:\Program Files\IDA Professional 9.0\procs\pc.dll...

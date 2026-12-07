@@ -63,6 +63,7 @@ $direct = @(
     "PrismShadeLoaderControl.dll",
     "PrismShadeLoaderReject.dll",
     "PrismShade.addon",
+    "dxgi.dll",
     "windows-kit.json"
 )
 

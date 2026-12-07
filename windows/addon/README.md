@@ -1,11 +1,9 @@
-# PrismShade add-on
+﻿# PrismShade add-on
 
-`PrismShade.addon` is the Windows menu: the macOS overlay's simple view as the add-on's own
-window, drawn through the ReShade that the tester installs into `overlay.exe`, with ReShade's
-own window as the advanced view. [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)
-records why it is an add-on rather than a second interface in the overlay process, and
-[ADR 0037](../../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md) why the simple
-view is a window of its own rather than a tab in ReShade's.
+`PrismShade.addon` is the Windows menu: the macOS overlay's simple view, hosted by the
+PrismShade engine instead of ReShade. The dxgi proxy owns the game's device and
+engine; this DLL draws the menu into the same back buffer through ImGui and edits the
+engine's effects, uniforms and presets directly. It imports no ReShade module.
 
 | File | Responsibility |
 | --- | --- |
@@ -17,14 +15,16 @@ view is a window of its own rather than a tab in ReShade's.
 | `MSMenuShell.{h,cpp}` | The window's shell: tone surfaces, the logo mark, the top strip with its tab pills and close bubble, effect rows and their settings bubble, chips, pill switches, the status dot, cards, the Look card, shortcut, choice, slider and folder rows, the Activity tiles and meters, the button and the FPS readout over the game, through ImGui's draw list. Every corner follows the roundness preference and every row the density. |
 | `MSSystemStats.{h,cpp}` | Processor, graphics and memory load for the system, the game and the overlay, sampled once a second on a thread of its own while the Performance page asks. |
 | `MSMenu.{h,cpp}` | The simple window (top strip, Effects, Activity, Customize, About, footer), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until ReShade next starts, the Folders card, the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
-| `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
-| `MSAddonVersion.rc.in` | The version resource ReShade shows beside the add-on's name; CMake fills its numbers. |
+| `MSAddonEntry.cpp` | The legacy add-on entry exports; the engine host does not call them. |
+| `MSReShadeCompat.{h,cpp}` | The ReShade add-on API subset the menu uses, backed by `MSEffectRuntime` and ImGui. |
+| `MSMenuHost.{h,cpp}` | The engine-side host: ImGui/D3D11 context, window-proc subclass, overlay key and present-time draw. |
+| `MSAddonVersion.rc.in` | The file version resource; CMake fills its numbers. |
 | `MSMenuImGui.h` | The one include of `imgui.h` and `reshade.hpp`, in the order ReShade requires. |
 | `MSMenuIcons.h` | The Fork Awesome glyphs ReShade's font carries. |
 
-The add-on compiles against `third_party/reshade-api/` and `third_party/imgui-docking/`
-only. It needs the ReShade build with full add-on support: ReShade's regular build does not
-load `.addon` files and says so in `ReShade.log`. Edits save to the current preset a second
+The menu compiles against the vendored ImGui headers and `MSReShadeCompat.h`,
+the engine-backed subset of the ReShade add-on API. It imports no ReShade
+module; `dxgi.dll` owns the game device and engine and loads this DLL. Edits save to the current preset a second
 after the last change, or at once with the Save button.
 
 The effect list follows ReShade's render order, which the preset saves as its technique

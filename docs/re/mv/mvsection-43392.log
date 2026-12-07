@@ -1,0 +1,33 @@
+== mapsection pid=43392 == 
+DEBUG ssn name=NtOpenProcess ssn=0x26
+DEBUG ssn name=NtOpenThread ssn=0x13a
+DEBUG ssn name=NtClose ssn=0xf
+DEBUG ssn name=NtCreateSection ssn=0x4a
+DEBUG ssn name=NtMapViewOfSection ssn=0x28
+DEBUG ssn name=NtUnmapViewOfSection ssn=0x2a
+DEBUG ssn name=NtWriteVirtualMemory ssn=0x3a
+DEBUG ssn name=NtReadVirtualMemory ssn=0x3f
+DEBUG ssn name=NtProtectVirtualMemory ssn=0x50
+DEBUG ssn name=NtQueryVirtualMemory ssn=0x23
+DEBUG ssn name=NtAllocateVirtualMemory ssn=0x18
+DEBUG ssn name=NtFreeVirtualMemory ssn=0x1e
+DEBUG ssn name=NtSuspendThread ssn=0x1d0
+DEBUG ssn name=NtResumeThread ssn=0x52
+DEBUG ssn name=NtGetContextThread ssn=0xfb
+DEBUG ssn name=NtSetContextThread ssn=0x19b
+DEBUG ssn name=NtTerminateThread ssn=0x53
+MANUALMAP section base=0x7ffb42e40000 size=0xd000
+mapsection ok base=0x7ffb42e40000MANUALMAP swapchain-scan progress bytes=268578816 regions=165 hits=0
+MANUALMAP swapchain-scan progress bytes=537669632 regions=178 hits=0
+MANUALMAP swapchain-scan progress bytes=805449728 regions=205 hits=0
+MANUALMAP swapchain-scan progress bytes=1074036736 regions=333 hits=1
+MANUALMAP swapchain-scan progress bytes=1342672896 regions=460 hits=1
+MANUALMAP swapchain-scan progress bytes=1610817536 regions=489 hits=1
+MANUALMAP swapchain-scan stats regions=1548 bytes=1847844864 readfail=0 dxgi=0x7ffb54690000 span=1323008
+MANUALMAP present-discovered slot=0x7ffb546984c0 offset=0x84c0 swapchain=0x18c0842f010 ref=140717430554952
+MANUALMAP section bring-up entry=0x7ffb42e4639c rva=0x639c chain=0x18c0842f010 bridge=0x18cc20b0000
+
+mapsection bringup=1
+mapsection-exit=0 
+WATCH exited code=0xc0000409 published=0
+watch-exit=1 
