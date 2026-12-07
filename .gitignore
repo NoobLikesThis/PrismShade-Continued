@@ -21,3 +21,4 @@ soak-final.log
 .msprotect.seed
 launcher/src-tauri/target/
 graphify-out/
+dumps/
