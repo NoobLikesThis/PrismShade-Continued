@@ -238,3 +238,36 @@ present=120 = capture=120 = colour-rate=120   seen=120   lag-binds=0
 - A panel-rate draw cap and the flip-model swapchain were both measured and
   dropped: the cap saved nothing once the pass is GPU-bound, and flip measured
   identical (120/120, PRESENT 2.3-2.8 ms).
+
+## 2026-12-07 - Home key, and what Ansel actually needs
+
+### Home
+
+The input chord (`Ctrl+Home` by default) switched the overlay into editing and
+then called `SetForegroundWindow`, which Windows refuses unless the caller
+already owns the foreground - the overlay's own log showed
+`SetForegroundWindow returned=0`.  The window went editable but never focused,
+so `Home` went to the game and ReShade's menu never opened.  `switch_input` now
+attaches to the foreground thread's input queue for the call
+(`take_foreground`).
+
+### Ansel
+
+MV's host dumps carry `NvCamera64.dll` and its own messages - `AnselSDK DLL
+found in process`, `Loaded App: "%ls.exe"` - so Ansel's filters are applied by
+NvCamera inside the host process, and the host integrates `AnselSDK64.dll`.
+
+Two things gate it, and only one is ours:
+
+1. **The image name.** Measured: rewriting the PEB `ImagePathName` to
+   `eurotrucks2.exe` succeeds (`image name rewrote ... -> ...`) but
+   `GetModuleFileName` inside the hosted overlay still reports `PrismShade.exe`,
+   because it reads the loader's module list, not the PEB string.  NVIDIA's
+   per-game arming is keyed on the process image, so a hosted process cannot
+   present as another image from user mode.
+2. **The SDK integration.** Our overlay never loads `AnselSDK64.dll`; MV's
+   host does.
+
+So Ansel needs a real `eurotrucks2.exe` image on disk (the user vetoed that),
+and the SDK wiring on top.  Without the file, Ansel cannot arm, whatever the
+packing.

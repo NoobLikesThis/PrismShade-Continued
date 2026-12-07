@@ -445,6 +445,24 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
       foregroundPid, className, imagePath.c_str());
 }
 
+// SetForegroundWindow is refused unless the caller already owns the
+// foreground, which the overlay does not - so the chord switched the window
+// into editing but it never received a key, and Home went to the game.  Sharing
+// the foreground thread's input queue for the call makes it succeed.
+static bool take_foreground(HWND window)
+{
+   const HWND foreground = GetForegroundWindow();
+   const DWORD foregroundThread = foreground != nullptr
+      ? GetWindowThreadProcessId(foreground, nullptr) : 0;
+   const DWORD ownThread = GetCurrentThreadId();
+   const bool attached = foregroundThread != 0 && foregroundThread != ownThread
+      && AttachThreadInput(foregroundThread, ownThread, TRUE) != FALSE;
+   const bool raised = SetForegroundWindow(window) != FALSE
+      || (SetActiveWindow(window) != nullptr);
+   if (attached) AttachThreadInput(foregroundThread, ownThread, FALSE);
+   return raised;
+}
+
 // Input on takes the foreground so the menu gets keys; input off hands it
 // back to the game. A request to turn input off always clears the person's
 // wish, so a menu closed while the game was not in front stays closed.
@@ -460,7 +478,7 @@ static void switch_input(HWND window, bool wanted)
    if (!set_overlay_editing(window, wanted)) return;
    editing = wanted;
    editingWanted = editing;
-   SetForegroundWindow(editing ? window : targetWindow);
+   take_foreground(editing ? window : targetWindow);
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
@@ -684,6 +702,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const bool preview = launch.mode == OverlayMode::Setup || captureCheck;
    const bool manual = launch.mode == OverlayMode::Manual || launch.mode == OverlayMode::ManualCheck;
    targetPid = launch.pid;
+   {
+      wchar_t self[MAX_PATH]{};
+      GetModuleFileNameW(nullptr, self, MAX_PATH);
+      std::fprintf(log, "IMAGE path=%ls\n", self);
+   }
    std::fprintf(log, "START mode=%s target=%lu\n", captureCheck ? "capture-check" : preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
    outputHeight = requested_output_height();
