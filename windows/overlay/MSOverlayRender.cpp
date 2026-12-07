@@ -119,9 +119,9 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    description.SampleDesc.Count = 1;
    description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
    description.BufferCount = 2;
-   // Bitblt on purpose: the flip model measured the same present rate here
-   // (82 vs 84) and composed with a half-pixel bilinear blur over the whole
-   // picture, which is the softness that reads as low quality.
+   // Bitblt on purpose: flip measured the same present rate and cost here
+   // (120/120, PRESENT 2.3-2.8 ms) and an earlier flip attempt looked soft, so
+   // the proven model stays.
    description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
    description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
    // ReShade needs the HWND to register its settings-menu input handler.

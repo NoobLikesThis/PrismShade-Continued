@@ -826,6 +826,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    HRESULT loggedImportResult = S_OK;
    std::uint64_t copiedTime = 0;
    bool gameFramePending = false;
+   double lastClientDraw = 0.0;
+   std::uint64_t lastClientFrameAt = 0;
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
    RECT loggedBounds{};
@@ -1153,7 +1155,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fputs("CAPTURE paused: client colour is live\n", log);
          std::fflush(log);
       }
-      if ((colorFeedWanted || clientColour) && hasColor) {
+      // A bridge colour frame is only new when its index changes, and every
+      // import costs a keyed-mutex acquire and release.  Import once per frame,
+      // not once per pass: the loop spins several times faster than the client
+      // presents.  A failed import is retried, since the index is only recorded
+      // once one succeeded.
+      static std::uint64_t lastColourIndex = 0;
+      const bool newColourFrame = hasColor && color.frame.index != lastColourIndex;
+      if ((colorFeedWanted || clientColour) && hasColor && (!clientColour || newColourFrame)) {
          LARGE_INTEGER importStart{};
          LARGE_INTEGER importEnd{};
          QueryPerformanceCounter(&importStart);
@@ -1185,6 +1194,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
          }
          if (imported && renderer->copied_index() != previousIndex) {
+            lastColourIndex = color.frame.index;
             copiedTime = color.capturedMilliseconds;
             ++counters.captured_frames;
             freshFrame = true;
@@ -1415,10 +1425,24 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          pacer.record_draw(passTime);
          drawsThisPass = true;
       } else if (currentColor) {
-         drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
+         if (clientColour) {
+            // One picture per client frame, plus a floor so a menu or a
+            // stalled client stays responsive.  A panel-rate cap was tried and
+            // dropped: at 240 fps the effect pass is already the ceiling, so
+            // skipping frames saved nothing, and a mis-read refresh made it
+            // cost half the frames at 120.
+            const bool menuLive = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1500;
+            drawsThisPass = freshFrame || menuLive || passTime - lastClientDraw >= 0.1;
+         } else {
+            drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
+         }
       }
       if (drawsThisPass) {
          gameFramePending = false;
+         if (clientColour) {
+            lastClientDraw = passTime;
+            lastClientFrameAt = color.capturedMilliseconds;
+         }
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
          // Cost of the draw, and the four numbers a resize can disagree about:
@@ -1514,10 +1538,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             recordSelfTried = false;
          }
       } else if (currentColor && (!windowCapture || clientColourFresh)) {
-         // A pass that does not draw still waits for the next composition,
-         // so the loop keeps picking the game's frames up once per refresh
-         // without spinning.
-         DwmFlush();
+         // A pass that does not draw still yields, so the loop keeps picking
+         // the game's frames up.  DwmFlush waits for a whole composition, which
+         // with gated draws became the loop's rate (64 presents a second on a
+         // 120 fps client); a zero-millisecond yield waits for nothing.
+         if (clientColour) Sleep(0);
+         else DwmFlush();
       }
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
