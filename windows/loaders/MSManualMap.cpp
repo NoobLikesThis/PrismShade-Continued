@@ -6498,11 +6498,70 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    // compare, and the part that makes the view look like a system image.
    const std::size_t start = std::min<std::size_t>(
       nt.OptionalHeader.SizeOfHeaders, laidOut.size());
+   {
+      const HMODULE kernel = prismshade::windows::api::kernel32();
+      const void *found = prismshade::windows::api::export_by_hash(kernel, 0x00014c8eu);
+      const HMODULE byNameKernel = GetModuleHandleW(L"kernel32.dll");
+      const HMODULE byNameNtdll = GetModuleHandleW(L"ntdll.dll");
+      const HMODULE byNameSelf = GetModuleHandleW(nullptr);
+      const auto callFn = reinterpret_cast<void *>(
+         static_cast<HMODULE(WINAPI *)(LPCWSTR)>(GetModuleHandleW));
+      const auto realFn = reinterpret_cast<void *>(
+         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetModuleHandleW"));
+      log("DISGUISE api kernel32=0x%llx protect-export=0x%llx byName k=0x%llx n=0x%llx self=0x%llx fn=0x%llx real=0x%llx\n",
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(kernel)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(found)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameKernel)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameNtdll)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameSelf)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(callFn)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(realFn)));
+   }
+   {
+      MEMORY_BASIC_INFORMATION atBase{};
+      MEMORY_BASIC_INFORMATION atStart{};
+      const bool haveBase = VirtualQueryEx(process.get(), base, &atBase, sizeof(atBase)) != 0;
+      const bool haveStart = VirtualQueryEx(process.get(),
+         static_cast<std::uint8_t *>(base) + start, &atStart, sizeof(atStart)) != 0;
+      log("DISGUISE view size=0x%llx base-region=0x%llx state=0x%lx protect=0x%lx start-region=0x%llx state=0x%lx protect=0x%lx\n",
+         static_cast<unsigned long long>(viewSize),
+         haveBase ? static_cast<unsigned long long>(atBase.RegionSize) : 0ULL,
+         haveBase ? atBase.State : 0UL, haveBase ? atBase.Protect : 0UL,
+         haveStart ? static_cast<unsigned long long>(atStart.RegionSize) : 0ULL,
+         haveStart ? atStart.State : 0UL, haveStart ? atStart.Protect : 0UL);
+      for (std::size_t offset = start; offset < laidOut.size();) {
+         MEMORY_BASIC_INFORMATION page{};
+         if (VirtualQueryEx(process.get(),
+                static_cast<std::uint8_t *>(base) + offset, &page, sizeof(page)) == 0) {
+            log("DISGUISE query-stopped at 0x%llx err=%lu\n",
+               static_cast<unsigned long long>(offset), GetLastError());
+            break;
+         }
+         if (page.State != MEM_COMMIT || (page.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            log("DISGUISE bad-page at 0x%llx state=0x%lx protect=0x%lx\n",
+               static_cast<unsigned long long>(offset), page.State, page.Protect);
+         }
+         const std::size_t step = page.RegionSize != 0 ? page.RegionSize : 0x1000;
+         offset = ((offset + step) / 0x1000) * 0x1000;
+      }
+   }
    DWORD old = 0;
    if (start < laidOut.size()) {
-      VirtualProtectEx(process.get(),
+      const BOOL protectedOk = VirtualProtectEx(process.get(),
          static_cast<std::uint8_t *>(base) + start, laidOut.size() - start,
          PAGE_EXECUTE_READWRITE, &old);
+      const DWORD protectError = GetLastError();
+      const auto resolvedProtect = reinterpret_cast<void *>(
+         static_cast<BOOL(WINAPI *)(HANDLE, void *, SIZE_T, DWORD, PDWORD)>(VirtualProtectEx));
+      const auto realProtect = reinterpret_cast<void *>(
+         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "VirtualProtectEx"));
+      log("DISGUISE write base=0x%llx start=0x%llx laid=0x%llx protect=%d err=%lu fn=0x%llx real=0x%llx handle=0x%llx\n",
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)),
+         static_cast<unsigned long long>(start),
+         static_cast<unsigned long long>(laidOut.size()), protectedOk ? 1 : 0, protectError,
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(resolvedProtect)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(realProtect)),
+         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(process.get())));
       if (!write_remote(process.get(), static_cast<std::uint8_t *>(base) + start,
              laidOut.data() + start, laidOut.size() - start)) {
          log("DISGUISE write-failed err=%lu\n", GetLastError());
@@ -6918,6 +6977,9 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::uint64_t localSlot = reinterpret_cast<std::uint64_t>(table[slotIndex]);
    const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
    const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
+   // Read every entry before the release: the table belongs to the context, and
+   // reading it afterwards is a use-after-free that faulted intermittently.
+   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -6929,7 +6991,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    }
    // Locate the table by slot 33 whatever slot is being patched: the hit is then
    // always at table+0x108, and the requested slot is an offset from that base.
-   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
    const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);

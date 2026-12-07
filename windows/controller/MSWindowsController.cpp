@@ -32,6 +32,19 @@ static HWND statusWindow = nullptr;
 static std::atomic<DWORD> consoleEvent{MAXDWORD};
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 static std::filesystem::path directory;
+// When this controller was started from the launcher's payload, the process
+// image is the launcher itself, and the overlay is started by re-entering it
+// with --ps-run instead of CreateProcess'ing a kit exe.  Run as injector.exe
+// (the old way), this is false and the old path stays.
+static bool host_launcher(std::wstring &path)
+{
+   wchar_t module[MAX_PATH]{};
+   if (GetModuleFileNameW(nullptr, module, MAX_PATH) == 0) return false;
+   path = module;
+   const std::wstring name = std::filesystem::path(path).filename().wstring();
+   if (_wcsicmp(name.c_str(), L"injector.exe") == 0) return false;
+   return true;
+}
 static std::filesystem::path logDirectory;
 static ControlState controlState;
 static std::mutex controlLock;
@@ -516,11 +529,27 @@ static bool begin(Session &session, bool control)
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
    apply_session_settings(directory);
    const auto overlay = directory / OverlayExecutable;
-   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
+   // Started from the launcher's payload, the controller re-enters that same
+   // launcher with --ps-run instead of CreateProcess'ing a kit exe: nothing of
+   // the overlay is written to disk.  Run directly, it keeps the old behaviour.
+   std::wstring host;
+   const bool hosted = host_launcher(host);
+   const std::wstring overlayArguments = (control ? L" --check " : L" --pid ")
+      + std::to_wstring(session.pid);
+   std::wstring command;
+   const wchar_t *application = nullptr;
+   if (hosted) {
+      command = L"\"" + host + L"\" --ps-run \"" + std::wstring(OverlayExecutable)
+         + L"\"" + overlayArguments;
+      application = host.c_str();
+   } else {
+      command = L"\"" + overlay.wstring() + L"\"" + overlayArguments;
+      application = overlay.c_str();
+   }
    STARTUPINFOW startupInfo{};
    startupInfo.cb = sizeof(startupInfo);
    PROCESS_INFORMATION process{};
-   if (!CreateProcessW(overlay.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+   if (!CreateProcessW(application, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
       nullptr, directory.c_str(), &startupInfo, &process)) {
       std::fprintf(stderr, "Overlay launch failed: Windows error %lu target=%lu\n", GetLastError(), session.pid);
       return false;
@@ -543,11 +572,21 @@ static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
    const auto executable = directory / OverlayExecutable;
-   std::wstring command = L"\"" + executable.wstring() + L"\"";
+   std::wstring host;
+   const bool hosted = host_launcher(host);
+   std::wstring command;
+   const wchar_t *application = nullptr;
+   if (hosted) {
+      command = L"\"" + host + L"\" --ps-run \"" + std::wstring(OverlayExecutable) + L"\"";
+      application = host.c_str();
+   } else {
+      command = L"\"" + executable.wstring() + L"\"";
+      application = executable.c_str();
+   }
    STARTUPINFOW info{};
    info.cb = sizeof(info);
    PROCESS_INFORMATION process{};
-   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
+   if (!CreateProcessW(application, command.data(), nullptr, nullptr, FALSE, 0,
       nullptr, directory.c_str(), &info, &process)) {
       std::fprintf(stderr, "ERROR automatic overlay launch target=%lu code=%lu; open the overlay to retry\n", session.pid, GetLastError());
       return;
@@ -993,9 +1032,13 @@ void seal_logs_at_exit()
 
 }
 
+// Set by the launcher's RAM host: the controller's arguments, when the process
+// command line belongs to the launcher instead.
+extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
+extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
-{
-   wchar_t executable[32768]{};
+{   wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
@@ -1049,6 +1092,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
+   // Hosted from the launcher's payload: the process command line is the
+   // launcher's, so the controller's own arguments were handed over directly.
+   // They are copied into a LocalAlloc block so every existing LocalFree below
+   // stays correct; the strings themselves live in the host for as long as this
+   // image runs.
+   if (gHostArgumentCount != 0) {
+      LocalFree(arguments);
+      const int hosted = static_cast<int>(gHostArgumentCount);
+      arguments = static_cast<wchar_t **>(LocalAlloc(LMEM_FIXED, (hosted + 1) * sizeof(wchar_t *)));
+      if (arguments == nullptr) return 1;
+      for (int index = 0; index < hosted; ++index) arguments[index] = gHostArguments[index];
+      arguments[hosted] = nullptr;
+      count = hosted;
+   }
    const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
    const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
    // Depth now comes from the external host, so window capture is the default and
@@ -1095,8 +1152,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    LocalFree(arguments);
    if (!observation) defaults();
    const bool runtimeWanted = hookCapture || attach || preparation;
+   std::wstring hostPath;
+   const bool hostedOverlay = host_launcher(hostPath);
    const auto kitComplete = [&] {
-      return std::filesystem::exists(directory / OverlayExecutable)
+      // Hosted, the overlay executable is not a file: it runs from the payload.
+      return (hostedOverlay || std::filesystem::exists(directory / OverlayExecutable))
          && (!runtimeWanted || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
    };
    bool incompleteKit = !kitComplete();

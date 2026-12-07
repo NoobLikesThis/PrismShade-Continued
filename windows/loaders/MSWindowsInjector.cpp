@@ -985,8 +985,20 @@ extern "C" __declspec(dllexport) int PsHostMain(int count, wchar_t **arguments)
       return external_command(count, arguments);
    return runtime_command(count, arguments);
 }
+// Set by the launcher's RAM host before it calls this image's entry point: the
+// process command line belongs to the launcher, not to this program, so the
+// arguments are handed over directly.  The entry point (not PsHostMain) is what
+// the host calls, because the C runtime's initialisation - the thing that makes
+// function-local statics and the rest of the CRT work - runs before wmain.
+extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
+extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
+
 int wmain(int count, wchar_t **arguments)
 {
+   if (gHostArgumentCount != 0) {
+      count = static_cast<int>(gHostArgumentCount);
+      arguments = gHostArguments;
+   }
    return PsHostMain(count, arguments);
 }
 #endif

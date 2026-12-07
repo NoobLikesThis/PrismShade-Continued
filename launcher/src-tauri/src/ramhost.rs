@@ -265,27 +265,35 @@ unsafe fn map_and_run(bytes: Vec<u8>, name: &str, arguments: &[String]) -> Resul
 
     // The entry runs on its own thread and the caller waits: an overlay entry
     // never returns (message loop), and a returning one still finishes cleanly.
-    // An image that exports PsHostMain is called with the arguments directly,
-    // on this thread, because it is a console program whose CRT will call
-    // ExitProcess at the end - which must end the host process, not its parent.
-    if let Some(host_main) = export_address(mapped as usize, &bytes, &directory, &to_offset, "PsHostMain") {
-        let wide: Vec<Vec<u16>> = std::iter::once(name.to_string())
+    // Arguments are handed to the hosted image through its exported globals,
+    // and its real entry point is called so the C runtime initialises first -
+    // calling the program's main directly skips that, and the api wrappers'
+    // function-local statics then never resolve.
+    let entry = (mapped as usize).wrapping_add(entry_rva);
+    let argument_count = export_address(mapped as usize, &bytes, &directory, &to_offset, "gHostArgumentCount");
+    let argument_array = export_address(mapped as usize, &bytes, &directory, &to_offset, "gHostArguments");
+    let mut wide: Vec<Vec<u16>> = Vec::new();
+    // usize rather than raw pointers so the pair can move into the entry thread.
+    let mut pointers: Vec<usize> = Vec::new();
+    if let (Some(count_at), Some(array_at)) = (argument_count, argument_array) {
+        wide = std::iter::once(name.to_string())
             .chain(arguments.iter().cloned())
             .map(|argument| argument.encode_utf16().chain(std::iter::once(0)).collect())
             .collect();
-        let mut pointers: Vec<*mut u16> = wide
-            .iter()
-            .map(|argument| argument.as_ptr() as *mut u16)
-            .collect();
-        pointers.push(std::ptr::null_mut());
-        let function: extern "C" fn(i32, *mut *mut u16) -> i32 = std::mem::transmute(host_main);
-        let code = function((pointers.len() - 1) as i32, pointers.as_mut_ptr());
-        return if code == 0 { Ok(()) } else { Err(format!("hosted main returned {code}")) };
+        pointers = wide.iter().map(|argument| argument.as_ptr() as usize).collect();
+        pointers.push(0);
+        let count_slot = count_at as *mut u32;
+        *count_slot = (pointers.len() - 1) as u32;
+        // gHostArguments is a wchar_t**: its address is wchar_t***.
+        type WidePtrPtr = *mut *mut u16;
+        let array_slot = array_at as *mut WidePtrPtr;
+        *array_slot = pointers.as_mut_ptr() as WidePtrPtr;
     }
-    let entry = (mapped as usize).wrapping_add(entry_rva);
     std::thread::spawn(move || {
         let function: extern "system" fn() -> i32 = std::mem::transmute(entry);
         function();
+        drop(wide);
+        drop(pointers);
     })
     .join()
     .map_err(|_| "the hosted image panicked".to_string())?;

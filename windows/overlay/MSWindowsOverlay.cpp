@@ -638,6 +638,10 @@ static void ensure_screenshot_path(const std::filesystem::path &ini)
    if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 
+// Set by the launcher's RAM host before it calls this image's entry point.
+extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
+extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -664,8 +668,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(log, "ERROR command line parsing error=%lu\n", GetLastError()); return 1; }
+   // Hosted from the launcher's payload: the process command line belongs to
+   // the launcher, so the arguments were handed over directly.
+   const bool hostedArguments = gHostArgumentCount != 0;
+   if (hostedArguments) {
+      LocalFree(arguments);
+      count = static_cast<int>(gHostArgumentCount);
+      arguments = gHostArguments;
+   }
    const OverlayLaunch launch = overlay_launch(count, arguments);
-   LocalFree(arguments);
+   if (!hostedArguments) LocalFree(arguments);
    if (launch.mode == OverlayMode::Invalid) { std::fputs("ERROR invalid launch arguments\n", log); return 2; }
    const bool check = launch.mode == OverlayMode::Check || launch.mode == OverlayMode::ManualCheck;
    const bool captureCheck = launch.mode == OverlayMode::CaptureCheck;
