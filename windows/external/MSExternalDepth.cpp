@@ -1707,15 +1707,18 @@ int external_command(int count, wchar_t **arguments)
       // stream running instead of gating every test on a capture landing.  0 is
       // far everywhere (black), 0.5 is the half-coverage surface other builds
       // ship; PRISMSHADE_FLAT_DEPTH takes either, in 0..1.
-      static const float flatDepth = [] {
+      // Zero-initialised, filled once: no magic-static guard (those do not
+      // initialise in a hand-mapped image).
+      static float flatDepth = -1.0f;
+      if (flatDepth < 0.0f) {
          wchar_t text[32]{};
          const DWORD len = GetEnvironmentVariableW(L"PRISMSHADE_FLAT_DEPTH", text, 32);
-         if (len == 0 || len >= 32) return 0.5f;
-         const double parsed = _wtof(text);
-         if (parsed < 0.0) return 0.0f;
-         if (parsed > 1.0) return 1.0f;
-         return static_cast<float>(parsed);
-      }();
+         flatDepth = 0.5f;
+         if (len != 0 && len < 32) {
+            const double parsed = _wtof(text);
+            flatDepth = parsed < 0.0 ? 0.0f : parsed > 1.0 ? 1.0f : static_cast<float>(parsed);
+         }
+      }
       const bool flat = !publishable;
       DepthHeader header = make_header(target, raster.width(), raster.height(), ++frame,
          flat ? 1U : points,

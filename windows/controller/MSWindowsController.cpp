@@ -874,7 +874,10 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          RECT bounds{};
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
-            const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
+            std::wstring hostCheck;
+            const bool hostedOverlay = host_launcher(hostCheck);
+            const bool requiredFiles = (hostedOverlay
+                  || std::filesystem::exists(directory / OverlayExecutable))
                && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");

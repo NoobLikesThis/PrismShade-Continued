@@ -213,23 +213,30 @@ struct Runtime {
    }
 };
 
+// Zero-initialised namespace-scope state, not a function-local static with a
+// dynamic initialiser: this code also runs inside an image the launcher maps by
+// hand, where the C++ runtime's magic-static guards are never initialised
+// (measured: the guard stayed zero and the dll lookup reported "procedure not
+// found" while the same call worked from a normally loaded exe).
+Runtime g_runtime{};
+bool g_runtimeTried = false;
+
 const Runtime &runtime()
 {
-   static const Runtime loaded = [] {
-      Runtime result;
+   if (!g_runtimeTried) {
+      g_runtimeTried = true;
       const HMODULE combase = LoadLibraryW(L"combase.dll");
       const HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
       if (combase) {
-         result.initialize = function_address<decltype(result.initialize)>(combase, "RoInitialize");
-         result.activation_factory = function_address<decltype(result.activation_factory)>(combase, "RoGetActivationFactory");
-         result.string_reference = function_address<decltype(result.string_reference)>(combase, "WindowsCreateStringReference");
+         g_runtime.initialize = function_address<decltype(g_runtime.initialize)>(combase, "RoInitialize");
+         g_runtime.activation_factory = function_address<decltype(g_runtime.activation_factory)>(combase, "RoGetActivationFactory");
+         g_runtime.string_reference = function_address<decltype(g_runtime.string_reference)>(combase, "WindowsCreateStringReference");
       }
       if (d3d11) {
-         result.device_from_dxgi = function_address<decltype(result.device_from_dxgi)>(d3d11, "CreateDirect3D11DeviceFromDXGIDevice");
+         g_runtime.device_from_dxgi = function_address<decltype(g_runtime.device_from_dxgi)>(d3d11, "CreateDirect3D11DeviceFromDXGIDevice");
       }
-      return result;
-   }();
-   return loaded;
+   }
+   return g_runtime;
 }
 
 HRESULT initialize_runtime()

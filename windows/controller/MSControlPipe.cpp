@@ -53,7 +53,14 @@ bool process_image_matches(HANDLE process, const std::filesystem::path &image)
    DWORD size = 32768;
    if (!QueryFullProcessImageNameW(process, 0, path, &size)) return false;
    std::error_code error;
-   return std::filesystem::equivalent(path, image, error) && !error;
+   if (std::filesystem::equivalent(path, image, error) && !error) return true;
+   // Hosted from the launcher's payload, both peers run from the launcher's
+   // image rather than the kit's exes: accept that image too.
+   wchar_t own[32768]{};
+   const DWORD ownSize = 32768;
+   if (GetModuleFileNameW(nullptr, own, ownSize) == 0) return false;
+   error.clear();
+   return std::filesystem::equivalent(path, own, error) && !error;
 }
 
 std::wstring control_pipe_name()
@@ -125,8 +132,16 @@ bool control_exchange(const ControlMessage &request, ControlMessage &response,
 bool control_request(HANDLE pipe, ControlMessage &request, const std::filesystem::path &renderer, HANDLE stop)
 {
    ControlPacket packet{};
-   if (!pipe_transfer(pipe, packet.data(), static_cast<DWORD>(packet.size()), false, stop, 1000)
-      || !decode_control(packet, request)) { SetLastError(ERROR_INVALID_DATA); return false; }
+   const bool transferred = pipe_transfer(pipe, packet.data(),
+      static_cast<DWORD>(packet.size()), false, stop, 1000);
+   const DWORD transferError = transferred ? 0 : GetLastError();
+   const bool decoded = transferred && decode_control(packet, request);
+   if (!transferred || !decoded) {
+      std::fprintf(stderr, "CONTROL request rejected transfer=%u error=%lu decode=%u\n",
+         transferred ? 1U : 0U, transferError, decoded ? 1U : 0U);
+      SetLastError(ERROR_INVALID_DATA);
+      return false;
+   }
    ULONG pid = 0;
    if (!GetNamedPipeClientProcessId(pipe, &pid)) return false;
    Handle client(OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
