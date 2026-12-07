@@ -527,16 +527,12 @@ fn written_to_disk(destination: &Path) -> bool {
    if name.ends_with(".ini") || name.ends_with(".fx") || name.ends_with(".fxh") {
       return true;
    }
-   matches!(
-      name.as_str(),
-      "graphics_cache.dll"
-         | "anselsdk64.dll"
-         | "dxgi.dll"
-         | "d3d11.dll"
-         | "prismshade-reshade.dll"
-         | "prismshade.addon"
-         | "windows-kit.json"
-   )
+   // Every dll is exempt too: ReShade's install and the runtime dlls the engine
+   // loads by path.
+   if name.ends_with(".dll") {
+      return true;
+   }
+   matches!(name.as_str(), "windows-kit.json" | "prismshade.addon")
 }
 
 fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {   let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
