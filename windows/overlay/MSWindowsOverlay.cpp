@@ -949,8 +949,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             wchar_t exePath[MAX_PATH]{};
             const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (exeLength > 0 && exeLength < MAX_PATH) {
-               std::filesystem::path beside(exePath);
-               beside.replace_filename(L"prismshade-reshade.dll");
+               const std::filesystem::path besideDir = std::filesystem::path(exePath).parent_path();
+               // ReShade's install may sit beside the launcher (the installed
+               // layout) or in the session kit (the overlay runs from the
+               // launcher's payload, so its own directory is the launcher's).
+               std::filesystem::path folders[3];
+               unsigned folderCount = 0;
+               folders[folderCount++] = besideDir;
+               wchar_t working[MAX_PATH]{};
+               if (GetCurrentDirectoryW(MAX_PATH, working) != 0) {
+                  folders[folderCount++] = working;
+               }
+               wchar_t local[MAX_PATH]{};
+               if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
+                  folders[folderCount++] = std::filesystem::path(local) / L"PrismShade" / L"kit";
+               }
+               std::filesystem::path beside;
+               for (unsigned index = 0; index < folderCount && beside.empty(); ++index) {
+                  const auto candidate = folders[index] / L"prismshade-reshade.dll";
+                  std::error_code error;
+                  if (std::filesystem::exists(candidate, error) && !error) beside = candidate;
+               }
+               if (beside.empty()) beside = besideDir / L"prismshade-reshade.dll";
                ensure_screenshot_path(beside.parent_path() / L"ReShade.ini");
                if (std::filesystem::exists(beside)) {
                   const HMODULE reshade = LoadLibraryW(beside.c_str());
@@ -958,7 +978,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      reshade != nullptr ? 1U : 0U, beside.c_str(),
                      reshade != nullptr ? 0UL : GetLastError());
                } else {
-                  std::fputs("RESHADE overlay-process: prismshade-reshade.dll is not beside overlay.exe\n", log);
+                  std::fprintf(log, "RESHADE overlay-process: prismshade-reshade.dll not found beside %ls, in the working directory, or in the kit\n", besideDir.c_str());
                }
                std::fflush(log);
             }
