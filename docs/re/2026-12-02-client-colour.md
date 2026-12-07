@@ -188,3 +188,53 @@ IMPORT calls=3544 ok=3544 busy=0
 
 `stage11=0` is the important one: the composite target never publishes once
 Present is armed, so the picture is the presented frame and nothing else.
+
+## 2026-12-07 - the kit runs from memory, and the overlay's real costs
+
+### Everything but files that must exist runs inside the launcher
+
+`PrismShade.exe` carries the kit as a `.pskit` section and re-enters itself with
+`--ps-run <image>` for each exe: the controller, the overlay and the depth host.
+`launcher/src-tauri/src/ramhost.rs` maps the image (sections with RVA to file
+offset translation, relocations, imports, TLS callbacks, per-section
+protections) and calls its **entry point**. Arguments arrive through exported
+`gHostArgumentCount` / `gHostArguments`, because the process command line is the
+launcher's.
+
+Extraction writes only what must be a file: every `.dll`, `PrismShade.addon`,
+the `.ini` files, the `.fx` effects and `windows-kit.json` - measured 21 files,
+zero executables.
+
+### Four faults found by making it run
+
+1. Calling the program's main directly skipped C-runtime init; function-local
+   statics in `MSApiResolve.h` then never resolved (`kernel32()` returned 0
+   while an inlined `GetModuleHandleW` call worked).
+2. The same magic-static failure in `MSWindowCapture.cpp`'s WinRT lookup made
+   window capture report "procedure not found" - the four statics there, in
+   `MSAddonEntry.cpp`, `MSRecorder.cpp` and `MSExternalDepth.cpp` are now
+   zero-initialised state.
+3. `patchom` read the local context's vtable after releasing the context: a
+   use-after-free that faulted intermittently.
+4. The control pipe compares peer image names; hosted, both peers are the
+   launcher, so the check now accepts it.
+
+Verified on a live client: hosted controller -> hosted overlay ->
+`CAPTURE mode=automatic supported=1` -> `STATUS Rendering`; `DEPTH source=shared`,
+`COLOUR SOURCE present`, 120/120 with `lag-binds=0`.
+
+### What the overlay actually costs, measured at a 120 fps client
+
+```
+draw=2.4-2.8ms   PRESENT=2.1-2.5ms   IMPORTMS=0.10ms
+present=120 = capture=120 = colour-rate=120   seen=120   lag-binds=0
+```
+
+- Imports are now 1:1 with frames (were 250/s for 120 frames).
+- At a 240 fps client the effect pass inflates to 7-9 ms while the game holds
+  the GPU, which is what caps the overlay at ~124 there - the handoff itself
+  (import + Present) stays under 4 ms. Effects off on the same client: draw 1.7
+  ms, overlay 85-98 fps.
+- A panel-rate draw cap and the flip-model swapchain were both measured and
+  dropped: the cap saved nothing once the pass is GPU-bound, and flip measured
+  identical (120/120, PRESENT 2.3-2.8 ms).
