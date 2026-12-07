@@ -45,6 +45,51 @@ static bool host_launcher(std::wstring &path)
    if (_wcsicmp(name.c_str(), L"injector.exe") == 0) return false;
    return true;
 }
+
+// The overlay host has to present as eurotrucks2.exe - that name is what NVIDIA
+// Ansel recognises as a supported game - but no second executable may sit on
+// disk.  A hardlink gives the same file a second name: the process image is
+// eurotrucks2.exe and not one extra byte exists that the launcher does not
+// already carry.  If the name already points at this image it is reused; a
+// stale file with that name is replaced.
+static bool overlay_host(std::wstring &path)
+{
+   wchar_t module[MAX_PATH]{};
+   if (GetModuleFileNameW(nullptr, module, MAX_PATH) == 0) return false;
+   const std::wstring name = std::filesystem::path(module).filename().wstring();
+   if (_wcsicmp(name.c_str(), L"eurotrucks2.exe") == 0) {
+      path = module;
+      return true;
+   }
+   const std::filesystem::path link =
+      std::filesystem::path(module).parent_path() / L"eurotrucks2.exe";
+   const auto same_file = [](const wchar_t *first, const std::wstring &second) {
+      HANDLE one = CreateFileW(first, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      if (one == INVALID_HANDLE_VALUE) return false;
+      HANDLE two = CreateFileW(second.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+      bool same = false;
+      if (two != INVALID_HANDLE_VALUE) {
+         BY_HANDLE_FILE_INFORMATION a{};
+         BY_HANDLE_FILE_INFORMATION b{};
+         same = GetFileInformationByHandle(one, &a) && GetFileInformationByHandle(two, &b)
+            && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
+         CloseHandle(two);
+      }
+      CloseHandle(one);
+      return same;
+   };
+   if (std::filesystem::exists(link) && !same_file(link.c_str(), module)) {
+      DeleteFileW(link.c_str());
+   }
+   if (!std::filesystem::exists(link) && !CreateHardLinkW(link.c_str(), module, nullptr)) {
+      return false;
+   }
+   path = link.wstring();
+   return true;
+}
 static std::filesystem::path logDirectory;
 static ControlState controlState;
 static std::mutex controlLock;
@@ -534,14 +579,16 @@ static bool begin(Session &session, bool control)
    // the overlay is written to disk.  Run directly, it keeps the old behaviour.
    std::wstring host;
    const bool hosted = host_launcher(host);
+   std::wstring overlayHost;
+   const bool hostedOverlayPath = overlay_host(overlayHost);
    const std::wstring overlayArguments = (control ? L" --check " : L" --pid ")
       + std::to_wstring(session.pid);
    std::wstring command;
    const wchar_t *application = nullptr;
-   if (hosted) {
-      command = L"\"" + host + L"\" --ps-run \"" + std::wstring(OverlayExecutable)
+   if (hosted && hostedOverlayPath) {
+      command = L"\"" + overlayHost + L"\" --ps-run \"" + std::wstring(OverlayExecutable)
          + L"\"" + overlayArguments;
-      application = host.c_str();
+      application = overlayHost.c_str();
    } else {
       command = L"\"" + overlay.wstring() + L"\"" + overlayArguments;
       application = overlay.c_str();
@@ -574,11 +621,13 @@ static void start_renderer(Session &session)
    const auto executable = directory / OverlayExecutable;
    std::wstring host;
    const bool hosted = host_launcher(host);
+   std::wstring overlayHost;
+   const bool hostedOverlayPath = overlay_host(overlayHost);
    std::wstring command;
    const wchar_t *application = nullptr;
-   if (hosted) {
-      command = L"\"" + host + L"\" --ps-run \"" + std::wstring(OverlayExecutable) + L"\"";
-      application = host.c_str();
+   if (hosted && hostedOverlayPath) {
+      command = L"\"" + overlayHost + L"\" --ps-run \"" + std::wstring(OverlayExecutable) + L"\"";
+      application = overlayHost.c_str();
    } else {
       command = L"\"" + executable.wstring() + L"\"";
       application = executable.c_str();

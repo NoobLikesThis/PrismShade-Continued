@@ -448,7 +448,8 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
 // SetForegroundWindow is refused unless the caller already owns the
 // foreground, which the overlay does not - so the chord switched the window
 // into editing but it never received a key, and Home went to the game.  Sharing
-// the foreground thread's input queue for the call makes it succeed.
+// the foreground thread's input queue for the call makes it succeed, and the
+// Alt-key unlock is the documented fallback when the queue cannot be shared.
 static bool take_foreground(HWND window)
 {
    const HWND foreground = GetForegroundWindow();
@@ -457,8 +458,17 @@ static bool take_foreground(HWND window)
    const DWORD ownThread = GetCurrentThreadId();
    const bool attached = foregroundThread != 0 && foregroundThread != ownThread
       && AttachThreadInput(foregroundThread, ownThread, TRUE) != FALSE;
-   const bool raised = SetForegroundWindow(window) != FALSE
-      || (SetActiveWindow(window) != nullptr);
+   bool raised = SetForegroundWindow(window) != FALSE && GetForegroundWindow() == window;
+   if (!raised) {
+      keybd_event(VK_MENU, 0, 0, 0);
+      raised = SetForegroundWindow(window) != FALSE && GetForegroundWindow() == window;
+      keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+   }
+   if (!raised) {
+      BringWindowToTop(window);
+      SetActiveWindow(window);
+      raised = GetForegroundWindow() == window;
+   }
    if (attached) AttachThreadInput(foregroundThread, ownThread, FALSE);
    return raised;
 }
@@ -479,6 +489,31 @@ static void switch_input(HWND window, bool wanted)
    editing = wanted;
    editingWanted = editing;
    take_foreground(editing ? window : targetWindow);
+}
+
+// ReShade only sees keys while our window has focus, and the overlay window is
+// click-through - so Home (ReShade's menu key, KeyOverlay in ReShade.ini) went to
+// the game and the menu could never open.  Poll the key and hand it to our own
+// window as a message, which is exactly what ReShade's window procedure reads.
+static void forward_menu_key(HWND window)
+{
+   static int menuKey = -1;
+   static bool wasDown = false;
+   if (menuKey < 0) {
+      wchar_t text[32]{};
+      GetPrivateProfileStringW(L"INPUT", L"KeyOverlay", L"36,0,0,0", text, 32,
+         L"ReShade.ini");
+      menuKey = _wtoi(text);
+      if (menuKey <= 0) menuKey = VK_HOME;
+   }
+   // Held with the input chord's modifiers, the key belongs to the chord.
+   const bool chordHeld = (inputModifiers & MOD_CONTROL) != 0 && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+   const bool down = !chordHeld && (GetAsyncKeyState(menuKey) & 0x8000) != 0;
+   if (down && !wasDown) {
+      PostMessageW(window, WM_KEYDOWN, static_cast<WPARAM>(menuKey), 0x001E0001);
+      PostMessageW(window, WM_KEYUP, static_cast<WPARAM>(menuKey), 0xC01E0001);
+   }
+   wasDown = down;
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
@@ -1650,6 +1685,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
+      if (!preview && !check) forward_menu_key(window);
       const bool rendering = showGame && currentColor
          && (windowCapture || clientColourFresh || currentDepth)
          && renderer->last_result() == S_OK && IsWindowVisible(window);
