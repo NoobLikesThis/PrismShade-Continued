@@ -445,34 +445,6 @@ static void log_foreground(FILE *log, HWND foreground, DWORD foregroundPid, ULON
       foregroundPid, className, imagePath.c_str());
 }
 
-// SetForegroundWindow is refused unless the caller already owns the
-// foreground, which the overlay does not - so the chord switched the window
-// into editing but it never received a key, and Home went to the game.  Sharing
-// the foreground thread's input queue for the call makes it succeed, and the
-// Alt-key unlock is the documented fallback when the queue cannot be shared.
-static bool take_foreground(HWND window)
-{
-   const HWND foreground = GetForegroundWindow();
-   const DWORD foregroundThread = foreground != nullptr
-      ? GetWindowThreadProcessId(foreground, nullptr) : 0;
-   const DWORD ownThread = GetCurrentThreadId();
-   const bool attached = foregroundThread != 0 && foregroundThread != ownThread
-      && AttachThreadInput(foregroundThread, ownThread, TRUE) != FALSE;
-   bool raised = SetForegroundWindow(window) != FALSE && GetForegroundWindow() == window;
-   if (!raised) {
-      keybd_event(VK_MENU, 0, 0, 0);
-      raised = SetForegroundWindow(window) != FALSE && GetForegroundWindow() == window;
-      keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
-   }
-   if (!raised) {
-      BringWindowToTop(window);
-      SetActiveWindow(window);
-      raised = GetForegroundWindow() == window;
-   }
-   if (attached) AttachThreadInput(foregroundThread, ownThread, FALSE);
-   return raised;
-}
-
 // Input on takes the foreground so the menu gets keys; input off hands it
 // back to the game. A request to turn input off always clears the person's
 // wish, so a menu closed while the game was not in front stays closed.
@@ -488,32 +460,7 @@ static void switch_input(HWND window, bool wanted)
    if (!set_overlay_editing(window, wanted)) return;
    editing = wanted;
    editingWanted = editing;
-   take_foreground(editing ? window : targetWindow);
-}
-
-// ReShade only sees keys while our window has focus, and the overlay window is
-// click-through - so Home (ReShade's menu key, KeyOverlay in ReShade.ini) went to
-// the game and the menu could never open.  Poll the key and hand it to our own
-// window as a message, which is exactly what ReShade's window procedure reads.
-static void forward_menu_key(HWND window)
-{
-   static int menuKey = -1;
-   static bool wasDown = false;
-   if (menuKey < 0) {
-      wchar_t text[32]{};
-      GetPrivateProfileStringW(L"INPUT", L"KeyOverlay", L"36,0,0,0", text, 32,
-         L"ReShade.ini");
-      menuKey = _wtoi(text);
-      if (menuKey <= 0) menuKey = VK_HOME;
-   }
-   // Held with the input chord's modifiers, the key belongs to the chord.
-   const bool chordHeld = (inputModifiers & MOD_CONTROL) != 0 && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-   const bool down = !chordHeld && (GetAsyncKeyState(menuKey) & 0x8000) != 0;
-   if (down && !wasDown) {
-      PostMessageW(window, WM_KEYDOWN, static_cast<WPARAM>(menuKey), 0x001E0001);
-      PostMessageW(window, WM_KEYUP, static_cast<WPARAM>(menuKey), 0xC01E0001);
-   }
-   wasDown = down;
+   SetForegroundWindow(editing ? window : targetWindow);
 }
 
 // Poll only the configured chord's held state, never the unreliable low bit.
@@ -691,10 +638,6 @@ static void ensure_screenshot_path(const std::filesystem::path &ini)
    if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
 }
 
-// Set by the launcher's RAM host before it calls this image's entry point.
-extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
-extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -721,27 +664,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(log, "ERROR command line parsing error=%lu\n", GetLastError()); return 1; }
-   // Hosted from the launcher's payload: the process command line belongs to
-   // the launcher, so the arguments were handed over directly.
-   const bool hostedArguments = gHostArgumentCount != 0;
-   if (hostedArguments) {
-      LocalFree(arguments);
-      count = static_cast<int>(gHostArgumentCount);
-      arguments = gHostArguments;
-   }
    const OverlayLaunch launch = overlay_launch(count, arguments);
-   if (!hostedArguments) LocalFree(arguments);
+   LocalFree(arguments);
    if (launch.mode == OverlayMode::Invalid) { std::fputs("ERROR invalid launch arguments\n", log); return 2; }
    const bool check = launch.mode == OverlayMode::Check || launch.mode == OverlayMode::ManualCheck;
    const bool captureCheck = launch.mode == OverlayMode::CaptureCheck;
    const bool preview = launch.mode == OverlayMode::Setup || captureCheck;
    const bool manual = launch.mode == OverlayMode::Manual || launch.mode == OverlayMode::ManualCheck;
    targetPid = launch.pid;
-   {
-      wchar_t self[MAX_PATH]{};
-      GetModuleFileNameW(nullptr, self, MAX_PATH);
-      std::fprintf(log, "IMAGE path=%ls\n", self);
-   }
    std::fprintf(log, "START mode=%s target=%lu\n", captureCheck ? "capture-check" : preview ? "setup" : check ? "check" : manual ? "manual" : "game", targetPid);
    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
    outputHeight = requested_output_height();
@@ -884,8 +814,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    HRESULT loggedImportResult = S_OK;
    std::uint64_t copiedTime = 0;
    bool gameFramePending = false;
-   double lastClientDraw = 0.0;
-   std::uint64_t lastClientFrameAt = 0;
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
    RECT loggedBounds{};
@@ -1007,28 +935,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             wchar_t exePath[MAX_PATH]{};
             const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
             if (exeLength > 0 && exeLength < MAX_PATH) {
-               const std::filesystem::path besideDir = std::filesystem::path(exePath).parent_path();
-               // ReShade's install may sit beside the launcher (the installed
-               // layout) or in the session kit (the overlay runs from the
-               // launcher's payload, so its own directory is the launcher's).
-               std::filesystem::path folders[3];
-               unsigned folderCount = 0;
-               folders[folderCount++] = besideDir;
-               wchar_t working[MAX_PATH]{};
-               if (GetCurrentDirectoryW(MAX_PATH, working) != 0) {
-                  folders[folderCount++] = working;
-               }
-               wchar_t local[MAX_PATH]{};
-               if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
-                  folders[folderCount++] = std::filesystem::path(local) / L"PrismShade" / L"kit";
-               }
-               std::filesystem::path beside;
-               for (unsigned index = 0; index < folderCount && beside.empty(); ++index) {
-                  const auto candidate = folders[index] / L"prismshade-reshade.dll";
-                  std::error_code error;
-                  if (std::filesystem::exists(candidate, error) && !error) beside = candidate;
-               }
-               if (beside.empty()) beside = besideDir / L"prismshade-reshade.dll";
+               std::filesystem::path beside(exePath);
+               beside.replace_filename(L"prismshade-reshade.dll");
                ensure_screenshot_path(beside.parent_path() / L"ReShade.ini");
                if (std::filesystem::exists(beside)) {
                   const HMODULE reshade = LoadLibraryW(beside.c_str());
@@ -1036,7 +944,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      reshade != nullptr ? 1U : 0U, beside.c_str(),
                      reshade != nullptr ? 0UL : GetLastError());
                } else {
-                  std::fprintf(log, "RESHADE overlay-process: prismshade-reshade.dll not found beside %ls, in the working directory, or in the kit\n", besideDir.c_str());
+                  std::fputs("RESHADE overlay-process: prismshade-reshade.dll is not beside overlay.exe\n", log);
                }
                std::fflush(log);
             }
@@ -1233,14 +1141,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fputs("CAPTURE paused: client colour is live\n", log);
          std::fflush(log);
       }
-      // A bridge colour frame is only new when its index changes, and every
-      // import costs a keyed-mutex acquire and release.  Import once per frame,
-      // not once per pass: the loop spins several times faster than the client
-      // presents.  A failed import is retried, since the index is only recorded
-      // once one succeeded.
-      static std::uint64_t lastColourIndex = 0;
-      const bool newColourFrame = hasColor && color.frame.index != lastColourIndex;
-      if ((colorFeedWanted || clientColour) && hasColor && (!clientColour || newColourFrame)) {
+      if ((colorFeedWanted || clientColour) && hasColor) {
          LARGE_INTEGER importStart{};
          LARGE_INTEGER importEnd{};
          QueryPerformanceCounter(&importStart);
@@ -1272,7 +1173,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
          }
          if (imported && renderer->copied_index() != previousIndex) {
-            lastColourIndex = color.frame.index;
             copiedTime = color.capturedMilliseconds;
             ++counters.captured_frames;
             freshFrame = true;
@@ -1503,24 +1403,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          pacer.record_draw(passTime);
          drawsThisPass = true;
       } else if (currentColor) {
-         if (clientColour) {
-            // One picture per client frame, plus a floor so a menu or a
-            // stalled client stays responsive.  A panel-rate cap was tried and
-            // dropped: at 240 fps the effect pass is already the ceiling, so
-            // skipping frames saved nothing, and a mis-read refresh made it
-            // cost half the frames at 120.
-            const bool menuLive = menuSeenAt != 0 && GetTickCount64() - menuSeenAt < 1500;
-            drawsThisPass = freshFrame || menuLive || passTime - lastClientDraw >= 0.1;
-         } else {
-            drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
-         }
+         drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
       }
       if (drawsThisPass) {
          gameFramePending = false;
-         if (clientColour) {
-            lastClientDraw = passTime;
-            lastClientFrameAt = color.capturedMilliseconds;
-         }
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
          // Cost of the draw, and the four numbers a resize can disagree about:
@@ -1616,12 +1502,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             recordSelfTried = false;
          }
       } else if (currentColor && (!windowCapture || clientColourFresh)) {
-         // A pass that does not draw still yields, so the loop keeps picking
-         // the game's frames up.  DwmFlush waits for a whole composition, which
-         // with gated draws became the loop's rate (64 presents a second on a
-         // 120 fps client); a zero-millisecond yield waits for nothing.
-         if (clientColour) Sleep(0);
-         else DwmFlush();
+         // A pass that does not draw still waits for the next composition,
+         // so the loop keeps picking the game's frames up once per refresh
+         // without spinning.
+         DwmFlush();
       }
       if (showGame && !align_overlay_window(window, targetBounds, true)) {
          std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
@@ -1685,7 +1569,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
-      if (!preview && !check) forward_menu_key(window);
       const bool rendering = showGame && currentColor
          && (windowCapture || clientColourFresh || currentDepth)
          && renderer->last_result() == S_OK && IsWindowVisible(window);

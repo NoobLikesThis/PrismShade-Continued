@@ -6498,70 +6498,11 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    // compare, and the part that makes the view look like a system image.
    const std::size_t start = std::min<std::size_t>(
       nt.OptionalHeader.SizeOfHeaders, laidOut.size());
-   {
-      const HMODULE kernel = prismshade::windows::api::kernel32();
-      const void *found = prismshade::windows::api::export_by_hash(kernel, 0x00014c8eu);
-      const HMODULE byNameKernel = GetModuleHandleW(L"kernel32.dll");
-      const HMODULE byNameNtdll = GetModuleHandleW(L"ntdll.dll");
-      const HMODULE byNameSelf = GetModuleHandleW(nullptr);
-      const auto callFn = reinterpret_cast<void *>(
-         static_cast<HMODULE(WINAPI *)(LPCWSTR)>(GetModuleHandleW));
-      const auto realFn = reinterpret_cast<void *>(
-         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetModuleHandleW"));
-      log("DISGUISE api kernel32=0x%llx protect-export=0x%llx byName k=0x%llx n=0x%llx self=0x%llx fn=0x%llx real=0x%llx\n",
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(kernel)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(found)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameKernel)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameNtdll)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(byNameSelf)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(callFn)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(realFn)));
-   }
-   {
-      MEMORY_BASIC_INFORMATION atBase{};
-      MEMORY_BASIC_INFORMATION atStart{};
-      const bool haveBase = VirtualQueryEx(process.get(), base, &atBase, sizeof(atBase)) != 0;
-      const bool haveStart = VirtualQueryEx(process.get(),
-         static_cast<std::uint8_t *>(base) + start, &atStart, sizeof(atStart)) != 0;
-      log("DISGUISE view size=0x%llx base-region=0x%llx state=0x%lx protect=0x%lx start-region=0x%llx state=0x%lx protect=0x%lx\n",
-         static_cast<unsigned long long>(viewSize),
-         haveBase ? static_cast<unsigned long long>(atBase.RegionSize) : 0ULL,
-         haveBase ? atBase.State : 0UL, haveBase ? atBase.Protect : 0UL,
-         haveStart ? static_cast<unsigned long long>(atStart.RegionSize) : 0ULL,
-         haveStart ? atStart.State : 0UL, haveStart ? atStart.Protect : 0UL);
-      for (std::size_t offset = start; offset < laidOut.size();) {
-         MEMORY_BASIC_INFORMATION page{};
-         if (VirtualQueryEx(process.get(),
-                static_cast<std::uint8_t *>(base) + offset, &page, sizeof(page)) == 0) {
-            log("DISGUISE query-stopped at 0x%llx err=%lu\n",
-               static_cast<unsigned long long>(offset), GetLastError());
-            break;
-         }
-         if (page.State != MEM_COMMIT || (page.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
-            log("DISGUISE bad-page at 0x%llx state=0x%lx protect=0x%lx\n",
-               static_cast<unsigned long long>(offset), page.State, page.Protect);
-         }
-         const std::size_t step = page.RegionSize != 0 ? page.RegionSize : 0x1000;
-         offset = ((offset + step) / 0x1000) * 0x1000;
-      }
-   }
    DWORD old = 0;
    if (start < laidOut.size()) {
-      const BOOL protectedOk = VirtualProtectEx(process.get(),
+      VirtualProtectEx(process.get(),
          static_cast<std::uint8_t *>(base) + start, laidOut.size() - start,
          PAGE_EXECUTE_READWRITE, &old);
-      const DWORD protectError = GetLastError();
-      const auto resolvedProtect = reinterpret_cast<void *>(
-         static_cast<BOOL(WINAPI *)(HANDLE, void *, SIZE_T, DWORD, PDWORD)>(VirtualProtectEx));
-      const auto realProtect = reinterpret_cast<void *>(
-         GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "VirtualProtectEx"));
-      log("DISGUISE write base=0x%llx start=0x%llx laid=0x%llx protect=%d err=%lu fn=0x%llx real=0x%llx handle=0x%llx\n",
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)),
-         static_cast<unsigned long long>(start),
-         static_cast<unsigned long long>(laidOut.size()), protectedOk ? 1 : 0, protectError,
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(resolvedProtect)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(realProtect)),
-         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(process.get())));
       if (!write_remote(process.get(), static_cast<std::uint8_t *>(base) + start,
              laidOut.data() + start, laidOut.size() - start)) {
          log("DISGUISE write-failed err=%lu\n", GetLastError());
@@ -6977,9 +6918,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::uint64_t localSlot = reinterpret_cast<std::uint64_t>(table[slotIndex]);
    const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
    const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
-   // Read every entry before the release: the table belongs to the context, and
-   // reading it afterwards is a use-after-free that faulted intermittently.
-   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -6991,6 +6929,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    }
    // Locate the table by slot 33 whatever slot is being patched: the hit is then
    // always at table+0x108, and the requested slot is an offset from that base.
+   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
    const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
@@ -7155,34 +7094,19 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
       && bridge != 0;
    bool seedWritten = false;
-   // RSSetViewports (slot 44) carries the scene viewport to the crop.  Its slot
-   // is eleven entries past the OM slot in the same live table, and its real
-   // entry is read from the client before anything is written there.
-   DWORD rsHookRva = 0;
-   const bool haveRsHook = find_export_rva(
-      laidOut.data(), laidOut.size(), nt, "DxCacheRsViewports", rsHookRva);
-   constexpr std::size_t kRsSlot = 44;
-   const std::size_t rsOffset = (kRsSlot - slotIndex) * sizeof(std::uint64_t);
-   std::uint64_t originalRs = 0;
-   const bool haveRsOriginal = haveRsHook
-      && read_remote(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
-            &originalRs, sizeof(originalRs)) && originalRs != 0
-      && originalRs != static_cast<std::uint64_t>(imageBase) + rsHookRva;
    if (haveBridge) {
       // A re-arm can run while the hook is already live.  If this scan found no
       // table (slot 8 is now our body), the forward address has to be carried
       // over: zeroing it under a live hook answers E_FAIL on the next Present.
-      std::uint64_t previousSeed[6]{};
+      std::uint64_t previousSeed[5]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      const std::uint64_t rs = haveRsOriginal ? originalRs
-         : haveSeed ? previousSeed[5] : 0;
       // The swapchain object is not part of this route: the vtable is what the
       // scan identifies, so the fourth word stays zero.
-      const std::uint64_t seed[6] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward, rs };
+      const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
+         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
@@ -7210,28 +7134,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(hook),
       static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
       written ? 1U : 0U);
-   // The RS slot, last before the Present tables: the seed already carries its
-   // original, so the hook can never be live with nothing to forward to.
-   if (written && haveRsOriginal) {
-      const std::uint64_t rsHook = static_cast<std::uint64_t>(imageBase) + rsHookRva;
-      DWORD rsOld = 0;
-      if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
-             sizeof(std::uint64_t), PAGE_READWRITE, &rsOld)) {
-         const bool rsWritten = write_remote(process.get(),
-            reinterpret_cast<void *>(slotAddress + rsOffset), &rsHook, sizeof(rsHook));
-         DWORD rsBack = 0;
-         VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
-            sizeof(std::uint64_t), rsOld, &rsBack);
-         FlushInstructionCache(process.get(), reinterpret_cast<void *>(slotAddress + rsOffset),
-            sizeof(std::uint64_t));
-         log("PATCHOM rs slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
-            static_cast<unsigned long long>(slotAddress + rsOffset),
-            static_cast<unsigned long long>(rsHook),
-            static_cast<unsigned long long>(originalRs), rsWritten ? 1U : 0U);
-      } else {
-         log("PATCHOM rs protect-failed err=%lu\n", GetLastError());
-      }
-   }
    // Last, and only with the seed in place: a hook that went live before
    // gHostSeed.originalPresent was written would answer E_FAIL on the first
    // Present and take the client with it.

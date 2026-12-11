@@ -10,7 +10,6 @@ mod logs;
 mod offsets;
 mod payload;
 mod processes;
-mod ramhost;
 mod roblox;
 mod settings;
 mod shaders;
@@ -639,11 +638,6 @@ fn dlss5_open_folder() -> Result<(), String> {
 pub fn start_guard() {
    #[cfg(feature = "spoof")]
    guard::start();
-}
-
-// Runs one of the kit's own exes from the payload, in memory.
-pub fn run_from_payload(name: &str, arguments: &[String]) -> Result<(), String> {
-   ramhost::run(name, arguments)
 }
 
 pub fn run() {

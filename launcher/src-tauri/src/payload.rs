@@ -510,32 +510,8 @@ fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path
    }
 }
 
-// What may exist as a file on the person's disk: the client stub, NVIDIA's SDK
-// dll, ReShade's install (proxy, runtime, add-on, ini files) and the effects it
-// compiles.  Everything else in the payload - the overlay, the controller, the
-// depth host, their runtime dlls - runs from the launcher's image.
-fn written_to_disk(destination: &Path) -> bool {
-   let text = destination.to_string_lossy().to_ascii_lowercase();
-   if text.contains("\\reshade-shaders\\") || text.contains("/reshade-shaders/") {
-      return true;
-   }
-   let name = destination
-      .file_name()
-      .and_then(|name| name.to_str())
-      .unwrap_or_default()
-      .to_ascii_lowercase();
-   if name.ends_with(".ini") || name.ends_with(".fx") || name.ends_with(".fxh") {
-      return true;
-   }
-   // Every dll is exempt too: ReShade's install and the runtime dlls the engine
-   // loads by path.
-   if name.ends_with(".dll") {
-      return true;
-   }
-   matches!(name.as_str(), "windows-kit.json" | "prismshade.addon")
-}
-
-fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {   let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {
+   let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
 
    for index in 0..archive.len() {
       let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
@@ -543,14 +519,9 @@ fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {   let mut archiv
          continue;
       };
       let destination = folder.join(relative);
+
       if entry.is_dir() {
          fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
-         continue;
-      }
-      // Only what must exist as a file is written: the client stub, NVIDIA's
-      // SDK dll, ReShade's own install and the effect files.  The kit's
-      // executables run from this launcher's image, so they stay in it.
-      if !written_to_disk(&destination) {
          continue;
       }
 

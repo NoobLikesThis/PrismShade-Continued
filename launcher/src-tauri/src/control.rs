@@ -13,20 +13,11 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
    let injector = kit_dir.join("injector.exe");
 
-   // The controller runs from this launcher's payload, in memory, so no kit exe
-   // is written to disk.  Its image checks accept the launcher as the host.
-   let mut command = if crate::payload::kit().is_some() {
-      let launcher = std::env::current_exe()
-         .map_err(|error| format!("could not locate the launcher: {error}"))?;
-      let mut hosted = Command::new(launcher);
-      hosted.arg("--ps-run").arg("injector.exe");
-      hosted
-   } else {
-      if !injector.is_file() {
-         return Err("injector.exe is not in the kit folder".to_string());
-      }
-      Command::new(&injector)
-   };
+   if !injector.is_file() {
+      return Err("injector.exe is not in the kit folder".to_string());
+   }
+
+   let mut command = Command::new(&injector);
 
    command.current_dir(kit_dir);
    // The controller decides whether ending it ends the game: 1 kills the adopted

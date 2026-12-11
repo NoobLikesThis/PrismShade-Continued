@@ -645,12 +645,12 @@ bool shell_list_row(const char *label, const char *source, bool *enabled, bool l
 
    if (shows_source) {
       float label_width = ImGui::CalcTextSize(label).x;
-      float caption_size = font * kCaptionScale;
+      float small = font * kCaptionScale;
       float source_width = sized_width(source, kCaptionScale);
       float source_x = std::max(text_left + label_width + font * 0.8f, text_right - source_width - font * 0.6f);
 
       draw->PushClipRect(ImVec2(text_left + label_width + font * 0.5f, origin.y), ImVec2(text_right, end.y), true);
-      sized_text(draw, ImVec2(source_x, middle - caption_size * 0.5f), kCaptionScale,
+      sized_text(draw, ImVec2(source_x, middle - small * 0.5f), kCaptionScale,
                  ImGui::GetColorU32(with_alpha(surface.text_secondary, 0.55f * dim)), source);
       draw->PopClipRect();
    }

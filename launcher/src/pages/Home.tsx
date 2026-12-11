@@ -189,14 +189,12 @@ export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefres
                      </AnimatePresence>
                   </Magnetic>
                   <AnimatePresence>
-                     {offsets ? (
+                     {offsets?.outdated ? (
                         <motion.button
                            type="button"
                            className="button button--ghost"
                            disabled={busy || offsetsBusy}
-                           title={offsets.outdated
-                              ? "Boots Roblox hidden, reads the offsets, then closes it"
-                              : "Offsets are current; this re-reads them anyway"}
+                           title="Boots Roblox hidden, reads the offsets, then closes it"
                            initial={{ opacity: 0, x: -8 }}
                            animate={{ opacity: 1, x: 0 }}
                            exit={{ opacity: 0, x: -8 }}

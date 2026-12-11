@@ -200,15 +200,8 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
    // older kit shipped overlay.exe. Resolve the host by the export it carries -
    // its main module first, then every loaded module - so neither name is
    // load-bearing and a rename cannot silently drop the handoff.
-   //
-   // Zero-initialised state, not a function-local static with a dynamic
-   // initialiser: this add-on also runs inside an image the launcher maps by
-   // hand, where magic-static guards never initialise (measured elsewhere in
-   // this tree), and the host would silently read as "not found".
-   static HostDepth host{};
-   static bool tried = false;
-   if (!tried) {
-      tried = true;
+   static const HostDepth host = []() -> HostDepth {
+      HostDepth found{};
       HMODULE module = GetModuleHandleW(nullptr);
       if (!carries_depth_export(module)) {
          module = nullptr;
@@ -225,11 +218,11 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
             CloseHandle(snapshot);
          }
       }
-      if (module != nullptr) {
-         host.view = reinterpret_cast<void *(__cdecl *)()>(GetProcAddress(module, kOverlayDepthExport));
-         host.shared = reinterpret_cast<int (__cdecl *)()>(GetProcAddress(module, kOverlayDepthSharedExport));
-      }
-   }
+      if (module == nullptr) return found;
+      found.view = reinterpret_cast<void *(__cdecl *)()>(GetProcAddress(module, kOverlayDepthExport));
+      found.shared = reinterpret_cast<int (__cdecl *)()>(GetProcAddress(module, kOverlayDepthSharedExport));
+      return found;
+   }();
 
    // The client's own surface, when the overlay has one, is the real depth: it is the
    // game's buffer, not a reconstruction and not ReShade's copy. Binding it first is

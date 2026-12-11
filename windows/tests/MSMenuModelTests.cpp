@@ -114,7 +114,7 @@ static void test_notices()
    require(empty_notice(listed).empty(), "a filled list draws no notice");
 
    EmptyState none;
-   require(empty_notice(none).find("effects were found") != std::string::npos, "no techniques says where effects come from");
+   require(empty_notice(none).find("no effects") != std::string::npos, "no techniques says where effects come from");
 
    EmptyState unused;
    unused.technique_count = 12;

@@ -10,12 +10,6 @@
 // Resolution happens on first use and a failure behaves like the call failing.
 // Include this AFTER <windows.h> and every other header: the macros rename the
 // identifiers for the code below them, never for a declaration above.
-//
-// The caches are namespace-scope pointers, not function-local statics: this
-// header is also compiled into images the launcher maps by hand, and the C++
-// runtime's magic-static guards do not initialise there (measured: the guard
-// stayed zero, the wrapper returned FALSE with no error).  A zero-initialised
-// pointer needs no guard, and a double resolve under a race is harmless.
 
 #include <windows.h>
 
@@ -54,68 +48,49 @@ inline void *export_by_hash(HMODULE module, std::uint32_t hash)
    return nullptr;
 }
 
-inline HMODULE kernel32_module = nullptr;
-
 inline HMODULE kernel32()
 {
-   if (kernel32_module == nullptr) kernel32_module = GetModuleHandleW(L"kernel32.dll");
-   return kernel32_module;
+   static HMODULE module = GetModuleHandleW(L"kernel32.dll");
+   return module;
 }
-
-inline LPVOID(WINAPI *virtual_alloc_ex_fn)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD) = nullptr;
 
 inline LPVOID WINAPI virtual_alloc_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type, DWORD protect)
 {
-   if (virtual_alloc_ex_fn == nullptr)
-      virtual_alloc_ex_fn = reinterpret_cast<decltype(virtual_alloc_ex_fn)>(
-         export_by_hash(kernel32(), 0xaeb6049cu));   // VirtualAllocEx
-   return virtual_alloc_ex_fn != nullptr ? virtual_alloc_ex_fn(process, address, size, type, protect) : nullptr;
+   using Fn = LPVOID(WINAPI *)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD);
+   static Fn fn = reinterpret_cast<Fn>(export_by_hash(kernel32(), 0xaeb6049cu));   // VirtualAllocEx
+   return fn != nullptr ? fn(process, address, size, type, protect) : nullptr;
 }
-
-inline BOOL(WINAPI *write_process_memory_fn)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T *) = nullptr;
 
 inline BOOL WINAPI write_process_memory(HANDLE process, LPVOID address, LPCVOID buffer,
    SIZE_T size, SIZE_T *written)
 {
-   if (write_process_memory_fn == nullptr)
-      write_process_memory_fn = reinterpret_cast<decltype(write_process_memory_fn)>(
-         export_by_hash(kernel32(), 0xc0088eeau));   // WriteProcessMemory
-   return write_process_memory_fn != nullptr ? write_process_memory_fn(process, address, buffer, size, written) : FALSE;
+   using Fn = BOOL(WINAPI *)(HANDLE, LPVOID, LPCVOID, SIZE_T, SIZE_T *);
+   static Fn fn = reinterpret_cast<Fn>(export_by_hash(kernel32(), 0xc0088eeau));   // WriteProcessMemory
+   return fn != nullptr ? fn(process, address, buffer, size, written) : FALSE;
 }
-
-inline HANDLE(WINAPI *create_remote_thread_fn)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE,
-   LPVOID, DWORD, LPDWORD) = nullptr;
 
 inline HANDLE WINAPI create_remote_thread(HANDLE process, LPSECURITY_ATTRIBUTES attributes,
    SIZE_T stack, LPTHREAD_START_ROUTINE start, LPVOID parameter, DWORD flags, LPDWORD id)
 {
-   if (create_remote_thread_fn == nullptr)
-      create_remote_thread_fn = reinterpret_cast<decltype(create_remote_thread_fn)>(
-         export_by_hash(kernel32(), 0xc398c463u));   // CreateRemoteThread
-   return create_remote_thread_fn != nullptr
-      ? create_remote_thread_fn(process, attributes, stack, start, parameter, flags, id) : nullptr;
+   using Fn = HANDLE(WINAPI *)(HANDLE, LPSECURITY_ATTRIBUTES, SIZE_T, LPTHREAD_START_ROUTINE,
+      LPVOID, DWORD, LPDWORD);
+   static Fn fn = reinterpret_cast<Fn>(export_by_hash(kernel32(), 0xc398c463u));   // CreateRemoteThread
+   return fn != nullptr ? fn(process, attributes, stack, start, parameter, flags, id) : nullptr;
 }
-
-inline BOOL(WINAPI *virtual_protect_ex_fn)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD) = nullptr;
 
 inline BOOL WINAPI virtual_protect_ex(HANDLE process, LPVOID address, SIZE_T size,
    DWORD protect, PDWORD previous)
 {
-   if (virtual_protect_ex_fn == nullptr)
-      virtual_protect_ex_fn = reinterpret_cast<decltype(virtual_protect_ex_fn)>(
-         export_by_hash(kernel32(), 0x00014c8eu));   // VirtualProtectEx
-   return virtual_protect_ex_fn != nullptr
-      ? virtual_protect_ex_fn(process, address, size, protect, previous) : FALSE;
+   using Fn = BOOL(WINAPI *)(HANDLE, LPVOID, SIZE_T, DWORD, PDWORD);
+   static Fn fn = reinterpret_cast<Fn>(export_by_hash(kernel32(), 0x00014c8eu));   // VirtualProtectEx
+   return fn != nullptr ? fn(process, address, size, protect, previous) : FALSE;
 }
-
-inline BOOL(WINAPI *virtual_free_ex_fn)(HANDLE, LPVOID, SIZE_T, DWORD) = nullptr;
 
 inline BOOL WINAPI virtual_free_ex(HANDLE process, LPVOID address, SIZE_T size, DWORD type)
 {
-   if (virtual_free_ex_fn == nullptr)
-      virtual_free_ex_fn = reinterpret_cast<decltype(virtual_free_ex_fn)>(
-         export_by_hash(kernel32(), 0xe93e8317u));   // VirtualFreeEx
-   return virtual_free_ex_fn != nullptr ? virtual_free_ex_fn(process, address, size, type) : FALSE;
+   using Fn = BOOL(WINAPI *)(HANDLE, LPVOID, SIZE_T, DWORD);
+   static Fn fn = reinterpret_cast<Fn>(export_by_hash(kernel32(), 0xe93e8317u));   // VirtualFreeEx
+   return fn != nullptr ? fn(process, address, size, type) : FALSE;
 }
 
 } // namespace prismshade::windows::api

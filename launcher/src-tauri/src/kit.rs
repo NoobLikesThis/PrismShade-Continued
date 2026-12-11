@@ -78,10 +78,6 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
    };
 
    let overlay = overlay_name(dir);
-   // A payload build runs the kit's exes from the launcher's own image, so they
-   // are never files in the kit folder; only the stub, ReShade and the effects
-   // are written there.
-   let embedded = crate::payload::kit().is_some();
    let reshade = dir.join("dxgi.dll").is_file() || dir.join("d3d11.dll").is_file();
    // The tail, not the file: ReShade.log grows for the life of an install and this
    // runs on a four-second timer. The lines this reads are written at start-up.
@@ -93,8 +89,8 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
       dir: Some(dir.to_path_buf()),
       overlay_name: overlay.map(str::to_string),
       nvidia: overlay == Some(NVIDIA_OVERLAY),
-      injector: embedded || dir.join("injector.exe").is_file(),
-      overlay: embedded || overlay.is_some(),
+      injector: dir.join("injector.exe").is_file(),
+      overlay: overlay.is_some(),
       addon_file: dir.join("PrismShade.addon").is_file(),
       reshade,
       addon,

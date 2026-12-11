@@ -137,8 +137,8 @@ std::string empty_notice(const EmptyState &state)
    }
 
    if (state.technique_count == 0) {
-      return "No effects were found. Put .fx files in the shaders folder (Settings > Folders), then reload "
-             "effects there.";
+      return "ReShade found no effects. Put .fx files in its effect search paths (Settings in ReShade's own "
+             "menu), then reload effects there.";
    }
 
    return "This preset turns no effects on. Add one below, from the " + std::to_string(state.technique_count)
@@ -996,8 +996,8 @@ EngineStatus engine_status(const EngineSummary &summary)
    if (summary.technique_count == 0) {
       status.light = EngineLight::loading;
       status.label = "Loading effects";
-      status.detail = "Waiting for the engine";
-      status.tooltip = "The engine is compiling its effect library, or found no effects in its search paths.";
+      status.detail = "Waiting for ReShade";
+      status.tooltip = "ReShade is compiling its effect library, or found no effects in its search paths.";
    } else if (!summary.effects_enabled) {
       status.light = EngineLight::off;
       status.label = "Effects off";
@@ -1034,8 +1034,9 @@ std::string depth_notice(DepthSource source)
          return "Depth unavailable. Color effects work; effects that need scene depth remain available in the library, "
             "but need a validated depth source to render correctly.";
       case DepthSource::candidate:
-         return "Depth reconstructed from the game's scene each frame, refreshed with every color frame. "
-            "It is not the client's own depth buffer, so thin objects and transparent surfaces are approximate.";
+         return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
+            "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "
+            "surfaces are approximate.";
       case DepthSource::preview:
          return "Depth preview: synthetic test pattern, not game geometry.";
       case DepthSource::validated:

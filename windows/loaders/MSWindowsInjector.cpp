@@ -621,9 +621,7 @@ void enable_debug_privilege()
 
 } // namespace
 
-// Exported so the launcher's RAM host can call this image directly, with the
-// arguments it was given, instead of relying on the process command line.
-extern "C" __declspec(dllexport) int PsHostMain(int count, wchar_t **arguments)
+int wmain(int count, wchar_t **arguments)
 {
    enable_debug_privilege();
    // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
@@ -984,21 +982,5 @@ extern "C" __declspec(dllexport) int PsHostMain(int count, wchar_t **arguments)
    if (count >= 2 && wcscmp(arguments[1], L"external") == 0)
       return external_command(count, arguments);
    return runtime_command(count, arguments);
-}
-// Set by the launcher's RAM host before it calls this image's entry point: the
-// process command line belongs to the launcher, not to this program, so the
-// arguments are handed over directly.  The entry point (not PsHostMain) is what
-// the host calls, because the C runtime's initialisation - the thing that makes
-// function-local statics and the rest of the CRT work - runs before wmain.
-extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
-extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
-
-int wmain(int count, wchar_t **arguments)
-{
-   if (gHostArgumentCount != 0) {
-      count = static_cast<int>(gHostArgumentCount);
-      arguments = gHostArguments;
-   }
-   return PsHostMain(count, arguments);
 }
 #endif

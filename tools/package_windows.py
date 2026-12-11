@@ -31,7 +31,7 @@ def package_windows(root, build):
    kit_name = "PrismShade-Windows-NVIDIA-Test-x64" if nvidia else "PrismShade-Windows-ReShade-Test-x64"
    names = ("injector.exe", overlay, "PrismShadeRuntime.dll",
       "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
-      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon", "dxgi.dll")
+      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon")
    # The stub the depth supervisor maps, and the producer the mapper delivers.
    # Both are built under other names (graphics_cache.dll) or beside the
    # artifacts folder, so a name-driven copy missed them and a kit shipped

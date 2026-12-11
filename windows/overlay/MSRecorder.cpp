@@ -32,14 +32,11 @@ constexpr std::uint32_t kVideoBitrate = 12'000'000;
 
 std::int64_t now_microseconds()
 {
-   // Zero-initialised and filled once: no magic-static guard, which does not
-   // initialise in a hand-mapped image and would leave the frequency at 0.
-   static std::int64_t frequency = 0;
-   if (frequency == 0) {
+   static const std::int64_t frequency = [] {
       LARGE_INTEGER value{};
       QueryPerformanceFrequency(&value);
-      frequency = value.QuadPart != 0 ? value.QuadPart : 1;
-   }
+      return value.QuadPart != 0 ? value.QuadPart : 1;
+   }();
    LARGE_INTEGER counter{};
    QueryPerformanceCounter(&counter);
    return counter.QuadPart * 1'000'000 / frequency;

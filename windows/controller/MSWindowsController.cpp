@@ -32,64 +32,6 @@ static HWND statusWindow = nullptr;
 static std::atomic<DWORD> consoleEvent{MAXDWORD};
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 static std::filesystem::path directory;
-// When this controller was started from the launcher's payload, the process
-// image is the launcher itself, and the overlay is started by re-entering it
-// with --ps-run instead of CreateProcess'ing a kit exe.  Run as injector.exe
-// (the old way), this is false and the old path stays.
-static bool host_launcher(std::wstring &path)
-{
-   wchar_t module[MAX_PATH]{};
-   if (GetModuleFileNameW(nullptr, module, MAX_PATH) == 0) return false;
-   path = module;
-   const std::wstring name = std::filesystem::path(path).filename().wstring();
-   if (_wcsicmp(name.c_str(), L"injector.exe") == 0) return false;
-   return true;
-}
-
-// The overlay host has to present as eurotrucks2.exe - that name is what NVIDIA
-// Ansel recognises as a supported game - but no second executable may sit on
-// disk.  A hardlink gives the same file a second name: the process image is
-// eurotrucks2.exe and not one extra byte exists that the launcher does not
-// already carry.  If the name already points at this image it is reused; a
-// stale file with that name is replaced.
-static bool overlay_host(std::wstring &path)
-{
-   wchar_t module[MAX_PATH]{};
-   if (GetModuleFileNameW(nullptr, module, MAX_PATH) == 0) return false;
-   const std::wstring name = std::filesystem::path(module).filename().wstring();
-   if (_wcsicmp(name.c_str(), L"eurotrucks2.exe") == 0) {
-      path = module;
-      return true;
-   }
-   const std::filesystem::path link =
-      std::filesystem::path(module).parent_path() / L"eurotrucks2.exe";
-   const auto same_file = [](const wchar_t *first, const std::wstring &second) {
-      HANDLE one = CreateFileW(first, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-      if (one == INVALID_HANDLE_VALUE) return false;
-      HANDLE two = CreateFileW(second.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-      bool same = false;
-      if (two != INVALID_HANDLE_VALUE) {
-         BY_HANDLE_FILE_INFORMATION a{};
-         BY_HANDLE_FILE_INFORMATION b{};
-         same = GetFileInformationByHandle(one, &a) && GetFileInformationByHandle(two, &b)
-            && a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
-            && a.nFileIndexHigh == b.nFileIndexHigh && a.nFileIndexLow == b.nFileIndexLow;
-         CloseHandle(two);
-      }
-      CloseHandle(one);
-      return same;
-   };
-   if (std::filesystem::exists(link) && !same_file(link.c_str(), module)) {
-      DeleteFileW(link.c_str());
-   }
-   if (!std::filesystem::exists(link) && !CreateHardLinkW(link.c_str(), module, nullptr)) {
-      return false;
-   }
-   path = link.wstring();
-   return true;
-}
 static std::filesystem::path logDirectory;
 static ControlState controlState;
 static std::mutex controlLock;
@@ -574,29 +516,11 @@ static bool begin(Session &session, bool control)
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
    apply_session_settings(directory);
    const auto overlay = directory / OverlayExecutable;
-   // Started from the launcher's payload, the controller re-enters that same
-   // launcher with --ps-run instead of CreateProcess'ing a kit exe: nothing of
-   // the overlay is written to disk.  Run directly, it keeps the old behaviour.
-   std::wstring host;
-   const bool hosted = host_launcher(host);
-   std::wstring overlayHost;
-   const bool hostedOverlayPath = overlay_host(overlayHost);
-   const std::wstring overlayArguments = (control ? L" --check " : L" --pid ")
-      + std::to_wstring(session.pid);
-   std::wstring command;
-   const wchar_t *application = nullptr;
-   if (hosted && hostedOverlayPath) {
-      command = L"\"" + overlayHost + L"\" --ps-run \"" + std::wstring(OverlayExecutable)
-         + L"\"" + overlayArguments;
-      application = overlayHost.c_str();
-   } else {
-      command = L"\"" + overlay.wstring() + L"\"" + overlayArguments;
-      application = overlay.c_str();
-   }
+   std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
    STARTUPINFOW startupInfo{};
    startupInfo.cb = sizeof(startupInfo);
    PROCESS_INFORMATION process{};
-   if (!CreateProcessW(application, command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
+   if (!CreateProcessW(overlay.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_SUSPENDED,
       nullptr, directory.c_str(), &startupInfo, &process)) {
       std::fprintf(stderr, "Overlay launch failed: Windows error %lu target=%lu\n", GetLastError(), session.pid);
       return false;
@@ -619,23 +543,11 @@ static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
    const auto executable = directory / OverlayExecutable;
-   std::wstring host;
-   const bool hosted = host_launcher(host);
-   std::wstring overlayHost;
-   const bool hostedOverlayPath = overlay_host(overlayHost);
-   std::wstring command;
-   const wchar_t *application = nullptr;
-   if (hosted && hostedOverlayPath) {
-      command = L"\"" + overlayHost + L"\" --ps-run \"" + std::wstring(OverlayExecutable) + L"\"";
-      application = overlayHost.c_str();
-   } else {
-      command = L"\"" + executable.wstring() + L"\"";
-      application = executable.c_str();
-   }
+   std::wstring command = L"\"" + executable.wstring() + L"\"";
    STARTUPINFOW info{};
    info.cb = sizeof(info);
    PROCESS_INFORMATION process{};
-   if (!CreateProcessW(application, command.data(), nullptr, nullptr, FALSE, 0,
+   if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, 0,
       nullptr, directory.c_str(), &info, &process)) {
       std::fprintf(stderr, "ERROR automatic overlay launch target=%lu code=%lu; open the overlay to retry\n", session.pid, GetLastError());
       return;
@@ -923,10 +835,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
          RECT bounds{};
          const bool visible = target_client_bounds(process_window(pid), bounds);
          if (!session.attempted && visible) {
-            std::wstring hostCheck;
-            const bool hostedOverlay = host_launcher(hostCheck);
-            const bool requiredFiles = (hostedOverlay
-                  || std::filesystem::exists(directory / OverlayExecutable))
+            const bool requiredFiles = std::filesystem::exists(directory / OverlayExecutable)
                && (windowCapture || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
             const bool effectsReady = fixture != 0 || NvidiaFilenameExperiment || std::filesystem::exists(directory / L"dxgi.dll")
                || std::filesystem::exists(directory / L"d3d11.dll");
@@ -1084,13 +993,9 @@ void seal_logs_at_exit()
 
 }
 
-// Set by the launcher's RAM host: the controller's arguments, when the process
-// command line belongs to the launcher instead.
-extern "C" __declspec(dllexport) unsigned long gHostArgumentCount = 0;
-extern "C" __declspec(dllexport) wchar_t **gHostArguments = nullptr;
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
-{   wchar_t executable[32768]{};
+{
+   wchar_t executable[32768]{};
    GetModuleFileNameW(nullptr, executable, 32768);
    directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
@@ -1144,20 +1049,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
    if (!arguments) { std::fprintf(stderr, "ERROR command line parsing failed error=%lu\n", GetLastError()); return 1; }
-   // Hosted from the launcher's payload: the process command line is the
-   // launcher's, so the controller's own arguments were handed over directly.
-   // They are copied into a LocalAlloc block so every existing LocalFree below
-   // stays correct; the strings themselves live in the host for as long as this
-   // image runs.
-   if (gHostArgumentCount != 0) {
-      LocalFree(arguments);
-      const int hosted = static_cast<int>(gHostArgumentCount);
-      arguments = static_cast<wchar_t **>(LocalAlloc(LMEM_FIXED, (hosted + 1) * sizeof(wchar_t *)));
-      if (arguments == nullptr) return 1;
-      for (int index = 0; index < hosted; ++index) arguments[index] = gHostArguments[index];
-      arguments[hosted] = nullptr;
-      count = hosted;
-   }
    const bool uninstall = count == 2 && wcscmp(arguments[1], L"--uninstall") == 0;
    const bool watchMode = count == 2 && wcscmp(arguments[1], L"--watch") == 0;
    // Depth now comes from the external host, so window capture is the default and
@@ -1204,11 +1095,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    LocalFree(arguments);
    if (!observation) defaults();
    const bool runtimeWanted = hookCapture || attach || preparation;
-   std::wstring hostPath;
-   const bool hostedOverlay = host_launcher(hostPath);
    const auto kitComplete = [&] {
-      // Hosted, the overlay executable is not a file: it runs from the payload.
-      return (hostedOverlay || std::filesystem::exists(directory / OverlayExecutable))
+      return std::filesystem::exists(directory / OverlayExecutable)
          && (!runtimeWanted || std::filesystem::exists(directory / L"PrismShadeRuntime.dll"));
    };
    bool incompleteKit = !kitComplete();
