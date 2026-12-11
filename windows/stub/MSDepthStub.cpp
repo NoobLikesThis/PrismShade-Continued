@@ -3256,8 +3256,21 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       rectRight = desc.Width;
       rectBottom = desc.Height;
    }
-   const UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
-   const UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
+   UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
+   UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
+   // The scene target is not the drawable: Roblox renders the 3D scene at its
+   // own size (a shorter surface) and composites UI over it later.  A consumer
+   // samples depth with the same UVs as the colour frame, so a surface that is
+   // only the scene size is stretched over the whole frame and everything
+   // shifts.  Pad to the swapchain's size, scene at the top-left.
+   if (gSwapchain != nullptr) {
+      DXGI_SWAP_CHAIN_DESC swap{};
+      if (SUCCEEDED(gSwapchain->GetDesc(&swap)) && swap.BufferDesc.Width >= outWidth
+          && swap.BufferDesc.Height >= outHeight) {
+         outWidth = swap.BufferDesc.Width;
+         outHeight = swap.BufferDesc.Height;
+      }
+   }
    // Graphics 9 and 10 raise the client's MSAA, and a multisampled depth can
    // neither be shared nor copied into a single-sample shared surface.  It is
    // resolved into a single-sample surface of the same format first, and that is
@@ -3377,22 +3390,20 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
          return;
       }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
-      if (outWidth != desc.Width || outHeight != desc.Height) {
+      {
+         // Always a sub-region copy: the shared surface is the drawable size
+         // and the scene lands at the top-left of it.
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
          context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, gGpuResolved, 0, &box);
-      } else {
-         context->CopyResource(gGpuShared, gGpuResolved);
       }
    } else {
       // Same format on both sides, so this is a straight GPU blit: no resolve, no
       // map, no stall on the render thread.  This is the graphics 1-8 path.
-      if (outWidth != desc.Width || outHeight != desc.Height) {
+      {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
          context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, texture, 0, &box);
-      } else {
-         context->CopyResource(gGpuShared, texture);
       }
    }
    texture->Release();

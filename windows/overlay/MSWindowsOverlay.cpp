@@ -1413,6 +1413,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
+         // Depth and colour come from different producers: bind the depth of the
+         // frame being drawn, not whatever arrived most recently.
+         if (currentDepth && clientColour) renderer->match_depth_to_frame(color.frame.index);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;

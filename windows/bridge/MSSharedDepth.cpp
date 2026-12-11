@@ -17,11 +17,14 @@ using Microsoft::WRL::ComPtr;
 // process.
 constexpr DWORD kAcquireTimeoutMilliseconds = 2;
 
-ComPtr<ID3D11Texture2D> shared;
-ComPtr<IDXGIKeyedMutex> ownership;
+// Two surfaces, alternated per frame: one is being sampled by the overlay
+// while the other is being written, so depth can never belong to a frame the
+// colour has not reached.  One surface made every sample race the next copy.
+ComPtr<ID3D11Texture2D> shared[2];
+ComPtr<IDXGIKeyedMutex> ownership[2];
 ComPtr<ID3D11Device> producer;
 D3D11_TEXTURE2D_DESC descriptor{};
-std::uint64_t handle = 0;
+std::uint64_t handle[2] = {0, 0};
 
 // The surface keeps whatever depth format the client chose; a consumer that
 // wants a sampleable view makes its own on its own device.
@@ -38,21 +41,23 @@ bool create_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
    description.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
    description.ArraySize = 1;
    description.MipLevels = 1;
-   ComPtr<ID3D11Texture2D> created;
-   if (FAILED(device->CreateTexture2D(&description, nullptr, created.GetAddressOf()))) return false;
-   ComPtr<IDXGIKeyedMutex> keyed;
-   // Without the interface the surface would be shared but unsynchronised;
-   // refuse it rather than race the consumer.
-   if (FAILED(created.As(&keyed)) || !keyed) return false;
-   ComPtr<IDXGIResource> resource;
-   if (FAILED(created.As(&resource))) return false;
-   HANDLE token = nullptr;
-   if (FAILED(resource->GetSharedHandle(&token)) || token == nullptr) return false;
-   shared = created;
-   ownership = keyed;
+   for (unsigned slot = 0; slot < 2; ++slot) {
+      ComPtr<ID3D11Texture2D> created;
+      if (FAILED(device->CreateTexture2D(&description, nullptr, created.GetAddressOf()))) return false;
+      ComPtr<IDXGIKeyedMutex> keyed;
+      // Without the interface the surface would be shared but unsynchronised;
+      // refuse it rather than race the consumer.
+      if (FAILED(created.As(&keyed)) || !keyed) return false;
+      ComPtr<IDXGIResource> resource;
+      if (FAILED(created.As(&resource))) return false;
+      HANDLE token = nullptr;
+      if (FAILED(resource->GetSharedHandle(&token)) || token == nullptr) return false;
+      shared[slot] = created;
+      ownership[slot] = keyed;
+      handle[slot] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
+   }
    producer = device;
    descriptor = description;
-   handle = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(token));
    return true;
 }
 
@@ -67,30 +72,37 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
    if (source.Width == 0 || source.Height == 0 || source.Width > 4096 || source.Height > 4096) return false;
    if (source.SampleDesc.Count != 1) return false;
 
-   const bool usable = shared && producer.Get() == device
+   const bool usable = shared[0] && shared[1] && producer.Get() == device
       && descriptor.Width == source.Width && descriptor.Height == source.Height
       && descriptor.Format == source.Format;
    if (!usable && !create_surface(device, source)) return false;
 
+   // The surface the consumer is not holding.  A counter, not the frame
+   // number: the frame counter steps by even amounts on some routes, so its
+   // low bit never changed and the writer stayed on one surface.
+   static unsigned publishCount = 0;
+   const unsigned slot = publishCount++ & 1U;
    // Bounded acquire.  A stale handle or a dead consumer gives a failure here
    // and the frame is dropped; the game keeps rendering either way.
-   if (!ownership) return false;
-   const HRESULT acquired = ownership->AcquireSync(0, kAcquireTimeoutMilliseconds);
+   if (!ownership[slot]) return false;
+   const HRESULT acquired = ownership[slot]->AcquireSync(0, kAcquireTimeoutMilliseconds);
    if (FAILED(acquired)) return false;
-   context->CopyResource(shared.Get(), depth);
-   ownership->ReleaseSync(0);
+   context->CopyResource(shared[slot].Get(), depth);
+   ownership[slot]->ReleaseSync(0);
 
-   publisher_shared_depth(handle, source.Width, source.Height,
+   publisher_shared_depth(handle[slot], source.Width, source.Height,
       static_cast<std::uint32_t>(source.Format), frame);
    return true;
 }
 
 void shared_depth_release()
 {
-   ownership.Reset();
-   shared.Reset();
+   for (unsigned slot = 0; slot < 2; ++slot) {
+      ownership[slot].Reset();
+      shared[slot].Reset();
+      handle[slot] = 0;
+   }
    producer.Reset();
-   handle = 0;
 }
 
 }
