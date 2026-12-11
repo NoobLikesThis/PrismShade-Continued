@@ -634,7 +634,8 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
                   // Real depth leaves the process here: one shared GPU copy per
                   // frame instead of a readback, so the overlay samples the
                   // client's own depth instead of a reconstruction.
-                  if (shared_depth_publish(device.Get(), context.Get(), best->depth.Get(), presentIndex))
+                  if (shared_depth_publish(device.Get(), context.Get(), best->depth.Get(), presentIndex,
+   colorDesc.Width, colorDesc.Height))
                      capture_progress_stage(4107 + 0);
                   header.width = best->descriptor.Width;
                   header.height = best->descriptor.Height;

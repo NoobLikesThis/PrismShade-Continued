@@ -19,11 +19,16 @@
 namespace prismshade::windows {
 
 // Copies `depth` into the shared surface, creating it the first time and again
-// when the game resizes or changes format.  Returns true when a handle was
-// published this frame.  Safe to call every frame from the Present detour: on a
-// failure it returns false and the previous record stays untouched.
+// when the game resizes or changes format.  The shared surface is at least
+// targetWidth x targetHeight - the drawable - with the scene at the top-left:
+// a consumer samples depth with the colour frame's UVs, so a scene-sized
+// surface would be stretched over the whole frame and everything would shift.
+// Returns true when a handle was published this frame.  Safe to call every
+// frame from the Present detour: on a failure it returns false and the
+// previous record stays untouched.
 bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
-   ID3D11Texture2D *depth, std::uint64_t frame);
+   ID3D11Texture2D *depth, std::uint64_t frame,
+   std::uint32_t targetWidth = 0, std::uint32_t targetHeight = 0);
 
 // Drops the shared surface and the published record (device going away).
 void shared_depth_release();

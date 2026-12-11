@@ -28,9 +28,13 @@ std::uint64_t handle[2] = {0, 0};
 
 // The surface keeps whatever depth format the client chose; a consumer that
 // wants a sampleable view makes its own on its own device.
-bool create_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
+bool create_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source,
+   std::uint32_t targetWidth, std::uint32_t targetHeight)
 {
    D3D11_TEXTURE2D_DESC description = source;
+   // The drawable, not the scene: the scene is copied into the top-left.
+   if (targetWidth > description.Width) description.Width = targetWidth;
+   if (targetHeight > description.Height) description.Height = targetHeight;
    description.Usage = D3D11_USAGE_DEFAULT;
    // A surface created with no bind flags can be opened but not viewed: the
    // consumer's CreateShaderResourceView fails and every frame is rejected.
@@ -64,18 +68,21 @@ bool create_surface(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
 }
 
 bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
-   ID3D11Texture2D *depth, std::uint64_t frame)
+   ID3D11Texture2D *depth, std::uint64_t frame,
+   std::uint32_t targetWidth, std::uint32_t targetHeight)
 {
    if (!device || !context || !depth) return false;
    D3D11_TEXTURE2D_DESC source{};
    depth->GetDesc(&source);
    if (source.Width == 0 || source.Height == 0 || source.Width > 4096 || source.Height > 4096) return false;
    if (source.SampleDesc.Count != 1) return false;
+   const std::uint32_t wantedWidth = targetWidth > source.Width ? targetWidth : source.Width;
+   const std::uint32_t wantedHeight = targetHeight > source.Height ? targetHeight : source.Height;
 
    const bool usable = shared[0] && shared[1] && producer.Get() == device
-      && descriptor.Width == source.Width && descriptor.Height == source.Height
+      && descriptor.Width == wantedWidth && descriptor.Height == wantedHeight
       && descriptor.Format == source.Format;
-   if (!usable && !create_surface(device, source)) return false;
+   if (!usable && !create_surface(device, source, targetWidth, targetHeight)) return false;
 
    // The surface the consumer is not holding.  A counter, not the frame
    // number: the frame counter steps by even amounts on some routes, so its
@@ -87,10 +94,15 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
    if (!ownership[slot]) return false;
    const HRESULT acquired = ownership[slot]->AcquireSync(0, kAcquireTimeoutMilliseconds);
    if (FAILED(acquired)) return false;
-   context->CopyResource(shared[slot].Get(), depth);
+   // Scene at the top-left of the drawable-sized surface; the rest keeps its
+   // last content, which is outside the scene and covered by UI anyway.
+   const D3D11_BOX box{0, 0, 0, source.Width, source.Height, 1};
+   context->CopySubresourceRegion(shared[slot].Get(), 0, 0, 0, 0, depth, 0, &box);
    ownership[slot]->ReleaseSync(0);
 
-   publisher_shared_depth(handle[slot], source.Width, source.Height,
+   // The consumer samples this with the colour frame's UVs: it must be told
+   // the padded shape, not the scene's.
+   publisher_shared_depth(handle[slot], descriptor.Width, descriptor.Height,
       static_cast<std::uint32_t>(source.Format), frame);
    return true;
 }
