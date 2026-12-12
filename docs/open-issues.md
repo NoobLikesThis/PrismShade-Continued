@@ -225,3 +225,17 @@ Next step: confirm the overlap - patch the OM route only (no Present relay) and
 see whether the runtime's capture then runs for the whole session (tag climbs,
 two handles appear). If it does, the fix is to keep Present single-owner: the
 runtime captures, the stub only patches the OM bind.
+
+## Depth pairing: Present bisect run (2026-12-12, later still)
+
+Ran the OM-only bisect with the existing isolate switch `PRISMSHADE_SKIP_PRESENT=1`
+on a fresh client: `PATCHOM present export-missing` (Present hook not installed),
+OM slot 33 patched (`ok=1`). The record tag still read 1 in all 1086 takes and
+the reader still held slots=1.
+
+That REFUTES the two-Present-owners theory: the stub's Present relay is not what
+stops the capture. The remaining suspect is the capture lifecycle itself -
+`enabled` is only cleared by `capture_stop()`, which the runtime exports as
+`DxCacheClose`/`DxCacheEnd`; if the loader calls the end export after
+mapping, capture stops right after the first frame. Next probe: tag the detour
+entry with `enabled` (or log DxCacheEnd calls), one armed run.
