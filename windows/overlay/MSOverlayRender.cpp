@@ -236,9 +236,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
-   previousDepth_.Reset();
-   previousDepthSrv_.Reset();
-   previousDepthValid_ = false;
+   for (DepthCopy &copy : depthCopies_) { copy.texture.Reset(); copy.view.Reset(); copy.frame = 0; }
+   depthCopyBound_ = ~0u;
    controlDepthReadback_.Reset();
    if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
    Pointer<ID3D11Texture2D> backbuffer;
@@ -267,9 +266,12 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
    // The frame-back depth lives beside the attachment, same shape so a copy is a
-   // copy: the client's surface is D32 or typeless.
-   if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
-      || !succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &depthSrv, previousDepthSrv_.GetAddressOf()))) return false;
+   // copy: the client's surface is D32 or typeless.  Two of them, so the copy for
+   // the colour's own frame is still held while the next one is made.
+   for (DepthCopy &copy : depthCopies_) {
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, copy.texture.GetAddressOf()))
+         || !succeeded(device_->CreateShaderResourceView(copy.texture.Get(), &depthSrv, copy.view.GetAddressOf()))) return false;
+   }
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;
@@ -345,6 +347,9 @@ bool OverlayRender::import_color(const ColorFrame &color)
    ++importOk_;
    color_ = slot->shared;
    colorView_ = slot->sharedView;
+   // The client frame this colour belongs to.  The depth side is matched
+   // against exactly this number, so the pair on screen is one frame.
+   colourFrame_ = frame.index;
    return true;
 }
 
@@ -654,26 +659,28 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(header.drawVertices));
    if (token == nullptr || header.width == 0 || header.height == 0) return false;
 
+   depthFrame_ = header.frame;
    if (sharedDepthHandle_ == header.drawVertices && sharedDepth_) {
-      pendingDepthHandle_ = 0;
-      pendingDepthSightings_ = 0;
+      // Same surface, newer frame: the tag moves with it, or the pairing would
+      // compare against the frame the surface was first opened on.
+      if (activeDepthSlot_ < depthSlotCount_) depthSlots_[activeDepthSlot_].frame = header.frame;
       return true;
    }
 
-   // A shape change is only accepted after three frames that agree on it. The
-   // client alternates between two views on some graphics levels, and swapping
-   // on the first sighting rebuilt the surface every frame: new open, new view,
-   // new key, so the depth alternated with it. The first adoption is immediate -
-   // there is nothing to flicker between yet.
-   const bool first = sharedDepth_ == nullptr;
-   if (!first) {
-      if (pendingDepthHandle_ == header.drawVertices) {
-         ++pendingDepthSightings_;
-      } else {
-         pendingDepthHandle_ = header.drawVertices;
-         pendingDepthSightings_ = 1;
-      }
-      if (pendingDepthSightings_ < 3) return true;
+   // A handle already opened is switched to at once.  The client alternates
+   // between surfaces by design, and waiting for a stable handle meant the
+   // depth stayed on whichever surface was adopted first while the client kept
+   // writing the other - the one-frame lag depth effects showed on some frames.
+   for (unsigned index = 0; index < depthSlotCount_; ++index) {
+      SharedDepthSlot &slot = depthSlots_[index];
+      if (slot.handle != header.drawVertices) continue;
+      sharedDepth_ = slot.shared;
+      sharedDepthSrv_ = slot.view;
+      sharedDepthOwnership_ = slot.ownership;
+      sharedDepthHandle_ = slot.handle;
+      activeDepthSlot_ = index;
+      depthCopyBound_ = ~0u;
+      return true;
    }
 
    {
@@ -683,6 +690,8 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       // "depth disappears for a frame".  Keeping it costs one stale frame.
       Pointer<ID3D11Texture2D> opened;
       const long openedResult = device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf()));
+      sharedAttemptHandle_ = header.drawVertices;
+      sharedAttemptResult_ = openedResult;
       if (!succeeded(openedResult)) {
          // The one fact a failed depth session needs. A wrong adapter and a surface
          // the vGPU driver will not share both land here, with different codes.
@@ -692,9 +701,17 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       D3D11_TEXTURE2D_DESC source{};
       opened->GetDesc(&source);
       // The client's surface is typeless or D32; the sampler wants a float view.
+      // A packed depth/stencil (the depth lower graphics levels bind) cannot be
+      // viewed as R32_FLOAT at all - the view failed and every frame came back
+      // rejected, which is why depth effects were dead below graphics 9 while
+      // colour worked.  Its depth channel has its own view format.
       Pointer<ID3D11ShaderResourceView> view;
       D3D11_SHADER_RESOURCE_VIEW_DESC description{};
-      description.Format = DXGI_FORMAT_R32_FLOAT;
+      description.Format = source.Format == DXGI_FORMAT_R24G8_TYPELESS
+         ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+         : source.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+            ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            : DXGI_FORMAT_R32_FLOAT;
       description.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
       description.Texture2D.MipLevels = 1;
       const long viewed = device_->CreateShaderResourceView(opened.Get(), &description, view.GetAddressOf());
@@ -715,15 +732,98 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       // interface.  Absent, the surface is plain shared and needs no lock.
       Pointer<IDXGIKeyedMutex> ownership;
       opened.As(&ownership);
+      // Keep it: the next frame may name the same handle again, and reopening
+      // an already-open shared resource per frame is the flicker this cache
+      // exists to prevent.  When full, the slot after the active one goes - it
+      // is the least recently used by construction.
+      const unsigned index = depthSlotCount_ < 4 ? depthSlotCount_++ : (activeDepthSlot_ + 1) % 4;
+      SharedDepthSlot &slot = depthSlots_[index];
+      slot.handle = header.drawVertices;
+      slot.frame = header.frame;
+      slot.shared = opened;
+      slot.view = view;
+      slot.ownership = ownership;
+      activeDepthSlot_ = index;
       sharedDepthOwnership_ = ownership;
       sharedDepthSrv_ = view;
       sharedDepth_ = opened;
-      previousDepthValid_ = false;
+      depthCopyBound_ = ~0u;
       sharedDepthHandle_ = header.drawVertices;
-      pendingDepthHandle_ = 0;
-      pendingDepthSightings_ = 0;
    }
    return true;
+}
+
+// Called in the same pass as import_color, so the colour and the depth are both
+// the client's newest frame at one instant.  The copy is what the coming draw
+// samples; the live surface may be rewritten before that draw runs.
+bool OverlayRender::capture_depth_snapshot()
+{
+   if (sharedDepth_ == nullptr || context_ == nullptr) return false;
+   D3D11_TEXTURE2D_DESC source{};
+   sharedDepth_->GetDesc(&source);
+   DepthCopy &copy = depthCopies_[0];
+   bool hold = copy.texture != nullptr;
+   if (hold) {
+      D3D11_TEXTURE2D_DESC held{};
+      copy.texture->GetDesc(&held);
+      hold = held.Width == source.Width && held.Height == source.Height
+         && (held.Format == source.Format
+            || (held.Format == DXGI_FORMAT_D32_FLOAT && source.Format == DXGI_FORMAT_R32_TYPELESS)
+            || (held.Format == DXGI_FORMAT_R32_TYPELESS && source.Format == DXGI_FORMAT_D32_FLOAT));
+   }
+   if (!hold) {
+      copy.texture.Reset();
+      copy.view.Reset();
+      D3D11_TEXTURE2D_DESC descriptor = source;
+      descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
+      descriptor.Usage = D3D11_USAGE_DEFAULT;
+      descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      descriptor.CPUAccessFlags = 0;
+      descriptor.MiscFlags = 0;
+      D3D11_SHADER_RESOURCE_VIEW_DESC heldView{};
+      heldView.Format = source.Format == DXGI_FORMAT_R24G8_TYPELESS
+         ? DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+         : source.Format == DXGI_FORMAT_R32G8X24_TYPELESS
+            ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+            : DXGI_FORMAT_R32_FLOAT;
+      heldView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      heldView.Texture2D.MipLevels = 1;
+      hold = succeeded(device_->CreateTexture2D(&descriptor, nullptr, copy.texture.GetAddressOf()))
+         && succeeded(device_->CreateShaderResourceView(copy.texture.Get(), &heldView,
+            copy.view.GetAddressOf()));
+      if (!hold) { copy.texture.Reset(); copy.view.Reset(); return false; }
+   }
+   context_->CopyResource(copy.texture.Get(), sharedDepth_.Get());
+   copy.frame = colourFrame_;
+   depthCopyBound_ = 0;
+   return true;
+}
+
+void OverlayRender::match_depth_to_frame(std::uint64_t colourFrame)
+{
+   if (depthSlotCount_ == 0) return;
+   // Newest depth not ahead of the colour frame.  Frames are the client's own
+   // counter on both sides; a producer that never fills the frame leaves 0,
+   // which always qualifies and keeps the newest-slot behaviour.
+   // Exact frame, MV's contract: depth is bound only when its frame number is
+   // the colour frame's.  "Newest not ahead" still lets a one-frame-old depth
+   // ride with a newer colour, which is the lag that shows on camera movement.
+   unsigned best = ~0u;
+   for (unsigned index = 0; index < depthSlotCount_; ++index) {
+      const SharedDepthSlot &slot = depthSlots_[index];
+      if (slot.shared == nullptr) continue;
+      if (colourFrame != 0 && slot.frame != colourFrame) continue;
+      if (best == ~0u || slot.frame >= depthSlots_[best].frame) best = index;
+   }
+   if (best == ~0u) return;   // no surface for this frame yet; keep what is bound
+   if (best == activeDepthSlot_) return;
+   SharedDepthSlot &slot = depthSlots_[best];
+   sharedDepth_ = slot.shared;
+   sharedDepthSrv_ = slot.view;
+   sharedDepthOwnership_ = slot.ownership;
+   sharedDepthHandle_ = slot.handle;
+   activeDepthSlot_ = best;
+   depthCopyBound_ = ~0u;
 }
 
 bool OverlayRender::preview()
@@ -1056,14 +1156,22 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // where the depth attachment matches the client surface.
    // The held copy is created lazily now: it has to match the client's shape,
    // which is only known from the shared surface itself.
-   const bool delayDepth = !directColour_;
+   // Always take a copy under the producer's key, and sample that copy.  This is
+   // not the window-capture-era hold: the copy is made and used in the same
+   // draw, so it adds no frame of delay - it just means the depth cannot change
+   // underneath the effect pass.  Sampling the live shared surface read the
+   // client's next frame mid-draw, which is the skew that only shows on fast
+   // camera movement.
+   // The depth the effects sample is the snapshot taken when this frame's colour
+   // was imported (capture_depth_snapshot): both surfaces read at one instant,
+   // so they describe the same client frame.  A copy taken here, some milliseconds
+   // after the colour, is what let the depth run a frame ahead of the picture.
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
-   // Copy the client's own surface straight into this frame's depth attachment
-   // while the producer's key is held, then let go of the key before the draw.
-   // Holding it across the whole 32-band draw is what made the depth trail: the
-   // producer could not publish while this consumer was drawing.
+   if (haveShared && depthCopyBound_ < 2 && depthCopies_[depthCopyBound_].view != nullptr) {
+      depthInput = depthCopies_[depthCopyBound_].view.Get();
+   }
    bool depthCopied = false;
-   if (haveShared && sharedDepth_ && sharedHeld) {
+   if (haveShared && sharedDepth_ && exposeDriverDepth) {
       D3D11_TEXTURE2D_DESC source{};
       D3D11_TEXTURE2D_DESC target{};
       sharedDepth_->GetDesc(&source);
@@ -1072,52 +1180,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          && (source.Format == target.Format
             || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
-      // The held copy is sized to the client's own surface, not the swapchain.
-      // With output scaling those differ (1080p client into a 1440p output), and
-      // a copy needs identical shapes - the old copy could never run, so the
-      // held depth that effects and the add-on read was the cleared attachment.
-      if (delayDepth) {
-         bool hold = previousDepth_ != nullptr;
-         if (hold) {
-            D3D11_TEXTURE2D_DESC held{};
-            previousDepth_->GetDesc(&held);
-            hold = held.Width == source.Width && held.Height == source.Height
-               && (held.Format == source.Format
-                  || (held.Format == DXGI_FORMAT_D32_FLOAT && source.Format == DXGI_FORMAT_R32_TYPELESS)
-                  || (held.Format == DXGI_FORMAT_R32_TYPELESS && source.Format == DXGI_FORMAT_D32_FLOAT));
-         }
-         if (!hold) {
-            previousDepth_.Reset();
-            previousDepthSrv_.Reset();
-            previousDepthValid_ = false;
-            D3D11_TEXTURE2D_DESC descriptor = source;
-            descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
-            descriptor.Usage = D3D11_USAGE_DEFAULT;
-            descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            descriptor.CPUAccessFlags = 0;
-            descriptor.MiscFlags = 0;
-            D3D11_SHADER_RESOURCE_VIEW_DESC heldView{};
-            heldView.Format = DXGI_FORMAT_R32_FLOAT;
-            heldView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-            heldView.Texture2D.MipLevels = 1;
-            hold = succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
-               && succeeded(device_->CreateShaderResourceView(previousDepth_.Get(), &heldView,
-                  previousDepthSrv_.GetAddressOf()));
-            if (!hold) {
-               previousDepth_.Reset();
-               previousDepthSrv_.Reset();
-            }
-         }
-         if (hold) {
-            context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
-            previousDepthValid_ = true;
-            depthInput = previousDepthSrv_.Get();
-         }
-      }
-      if (same && exposeDriverDepth) {
-         // A full-frame copy only when the driver attachment is actually bound.
-         // With effects on it is withheld and the add-on samples the private
-         // held copy, so this was a second full depth copy per frame for nothing.
+      if (same) {
+         // Only when the driver attachment is actually bound: with effects on it
+         // is withheld and the add-on samples the snapshot instead.
          context_->CopyResource(outputDepth_.Get(), sharedDepth_.Get());
          depthCopied = true;
       }

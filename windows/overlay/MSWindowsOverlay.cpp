@@ -1146,6 +1146,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER importEnd{};
          QueryPerformanceCounter(&importStart);
          const bool imported = renderer->import_color(color);
+         // Same instant as the colour: the depth the pair is drawn from.
+         if (imported) renderer->capture_depth_snapshot();
          QueryPerformanceCounter(&importEnd);
          {
             static double importMsTotal = 0.0;
@@ -1222,6 +1224,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                depthReady && renderer->depth_validated() ? 1U : 0U,
                renderer->shared_depth_live() ? 1U : 0U, depthAge);
             std::fflush(log);
+            // Once a second: the colour frame being drawn, the frame the shared
+            // surface holds now, and the frame of the copy actually bound.  The
+            // last two should agree; depth ahead of colour is the rim-light skew.
+            static ULONGLONG pairLoggedAt = 0;
+            if (nowTick - pairLoggedAt >= 1000) {
+               pairLoggedAt = nowTick;
+               std::fprintf(log, "PAIR colour-frame=%llu depth-frame=%llu bound-frame=%llu slots=%u active=%u\n",
+                  static_cast<unsigned long long>(renderer->colour_frame()),
+                  static_cast<unsigned long long>(renderer->depth_frame()),
+                  static_cast<unsigned long long>(renderer->bound_depth_frame()),
+                  renderer->depth_slot_count(), renderer->active_depth_slot());
+               std::fflush(log);
+            }
          }
          if (check && colorControl && depthControl && depthRenderControl
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }
