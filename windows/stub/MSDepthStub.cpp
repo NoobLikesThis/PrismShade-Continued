@@ -3127,6 +3127,9 @@ static std::uint64_t gFrameClock = 0;
 // function this client calls, which is what a composite colour source says.
 static volatile LONG gPresentHooks = 0;
 static volatile LONG gPresentCopyOk = 0;
+// Whether the depth copy at the top of this Present produced a surface; the
+// colour copy later in the same call publishes the pair.
+static volatile LONG gPresentDepthCopiedNow = 0;
 
 // The bridge word the host seeds to select the depth path.
 static std::uint64_t gpu_mode(std::uintptr_t page)
@@ -4385,12 +4388,12 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
 // two different frames.
 static void publish_present_depth()
 {
-   if (gSelected == nullptr || gContext == nullptr) return;
+   if (gSelected == nullptr && gFrameDepthTexture == nullptr) { gPresentDepthCopiedNow = 0; return; }
+   if (gContext == nullptr) { gPresentDepthCopiedNow = 0; return; }
    const std::uintptr_t page = static_cast<std::uintptr_t>(
       gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
    if (page == 0) return;
-   if (gpu_mode(page) == 3) return;   // count-only mode: no copies
-   publish_frame_depth(gContext);
+   gPresentDepthCopiedNow = copy_frame_depth(gContext) ? 1 : 0;
 }
 
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
