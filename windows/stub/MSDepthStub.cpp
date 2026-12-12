@@ -3977,7 +3977,19 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // presentation queue.  PRISMSHADE_PRESENT_COLOUR=1 turns it on for testing.
    if (gSwapchain == nullptr && gHostSeed.swapchain != 0) {
       wchar_t gate[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_COLOUR", gate, 8) != 0) {
+      bool enabled = GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_COLOUR", gate, 8) != 0;
+      if (!enabled) {
+         // A file beside the kit is easier to flip between two runs than the
+         // client's environment: create it to test the presented frame, delete
+         // it to go back to the window capture.
+         wchar_t path[MAX_PATH]{};
+         if (GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH) != 0) {
+            wchar_t file[MAX_PATH]{};
+            swprintf_s(file, L"%s\\PrismShade\\present-colour.flag", path);
+            enabled = GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES;
+         }
+      }
+      if (enabled) {
          gSwapchain = reinterpret_cast<IDXGISwapChain *>(
             static_cast<std::uintptr_t>(gHostSeed.swapchain));
          __try {
