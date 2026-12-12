@@ -27,7 +27,7 @@ int depth_frame_offset()
 {
    static const int offset = [] {
       char value[16]{};
-      if (GetEnvironmentVariableA("PRISMSHADE_DEPTH_OFFSET", value, sizeof(value)) == 0) return 1;
+      if (GetEnvironmentVariableA("PRISMSHADE_DEPTH_OFFSET", value, sizeof(value)) == 0) return 0;
       return static_cast<int>(std::strtol(value, nullptr, 10));
    }();
    return offset;
