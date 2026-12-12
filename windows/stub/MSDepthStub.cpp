@@ -3514,7 +3514,9 @@ static void publish_frame_pair(std::uintptr_t page, unsigned colourSlot, bool ha
    ++gFrameClock;
    if (haveDepth) publish_gpu_handoff(page);
    publish_colour_handoff(page, colourSlot);
-   InterlockedExchange(&gFramePublishLive, 1);
+   // Only stand the bind path down once a depth copy has actually been published.
+   // Marking it live without one is what left the reader with no depth at all.
+   if (haveDepth) InterlockedExchange(&gFramePublishLive, 1);
 }
 
 static void publish_frame_depth(ID3D11DeviceContext *context)
