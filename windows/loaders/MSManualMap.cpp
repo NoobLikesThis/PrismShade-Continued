@@ -7103,10 +7103,33 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      // The swapchain object is not part of this route: the vtable is what the
-      // scan identifies, so the fourth word stays zero.
+      // Identify the client's live swapchain and carry it in the seed.  It was
+      // left zero here, which is why the stub's in-process colour read reported
+      // result=1 and the overlay fell back to a window capture: one compositor
+      // frame old, two client frames at 120 fps.  Same scan the mapping route
+      // uses; the table whose slot 8 is the real Present is the chain.
+      std::uint64_t chainObject = haveSeed ? previousSeed[3] : 0;
+      {
+         const DWORD64 presentAddress = static_cast<DWORD64>(originalPresent != 0
+            ? originalPresent : forward);
+         if (presentAddress != 0) {
+            DWORD64 chainHits[8]{};
+            DWORD64 chainSlots[8]{};
+            DWORD64 chainRefs[8]{};
+            const std::size_t chainCount = scan_swapchain_for_present(process.get(),
+               presentAddress, chainHits, chainSlots, chainRefs, 8);
+            for (std::size_t i = 0; i < chainCount; ++i) {
+               if (chainSlots[i] == presentAddress) { chainObject = chainHits[i]; break; }
+            }
+            if (chainObject == 0 && chainCount != 0) chainObject = chainHits[0];
+            if (chainObject != 0) {
+               log("PATCHOM swapchain object=0x%llx\n",
+                  static_cast<unsigned long long>(chainObject));
+            }
+         }
+      }
       const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward };
+         static_cast<std::uint64_t>(bridgeBytes), original, chainObject, forward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
