@@ -188,15 +188,6 @@ private:
    DepthCopy depthCopies_[2];
    unsigned depthCopyNext_ = 0;
    unsigned depthCopyBound_ = ~0u;
-   // One-frame colour delay copies.  Written on import, the other one drawn on
-   // the next frame, so the colour trails the client by exactly one frame.
-   struct ColourCopy {
-      Pointer<ID3D11Texture2D> texture;
-      Pointer<ID3D11ShaderResourceView> view;
-   };
-   ColourCopy colourCopies_[2];
-   unsigned colourCopyNext_ = 0;
-   unsigned colourCopyBound_ = ~0u;
    std::uint64_t colourFrame_ = 0;
    std::uint64_t depthFrame_ = 0;
    // Present only when the producer published a keyed-mutex surface.  Held for

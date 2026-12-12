@@ -380,47 +380,6 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // The client frame this colour belongs to.  The depth side is matched
    // against exactly this number, so the pair on screen is one frame.
    colourFrame_ = frame.index;
-   // One-frame colour delay, off unless PRISMSHADE_COLOUR_DELAY=1.  The depth
-   // read at the frame end holds the previous frame, so the previous frame's
-   // colour is the one it belongs to; drawing that pair keeps them in sync at
-   // the cost of exactly one frame, which was the trade asked for.
-   static const bool colourDelay = [] {
-      char value[16]{};
-      if (GetEnvironmentVariableA("PRISMSHADE_COLOUR_DELAY", value, sizeof(value)) == 0) return false;
-      return std::strtoll(value, nullptr, 10) != 0;
-   }();
-   if (colourDelay) {
-      D3D11_TEXTURE2D_DESC source{};
-      slot->shared->GetDesc(&source);
-      unsigned target = colourCopyNext_;
-      bool ready = colourCopies_[target].texture != nullptr;
-      if (ready) {
-         D3D11_TEXTURE2D_DESC held{};
-         colourCopies_[target].texture->GetDesc(&held);
-         ready = held.Width == source.Width && held.Height == source.Height
-            && held.Format == source.Format;
-      }
-      if (!ready) {
-         colourCopies_[target].texture.Reset();
-         colourCopies_[target].view.Reset();
-         D3D11_TEXTURE2D_DESC descriptor = source;
-         descriptor.MipLevels = descriptor.ArraySize = descriptor.SampleDesc.Count = 1;
-         descriptor.Usage = D3D11_USAGE_DEFAULT;
-         descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-         descriptor.CPUAccessFlags = 0;
-         descriptor.MiscFlags = 0;
-         ready = succeeded(device_->CreateTexture2D(&descriptor, nullptr,
-                  colourCopies_[target].texture.GetAddressOf()))
-            && succeeded(device_->CreateShaderResourceView(colourCopies_[target].texture.Get(),
-                  nullptr, colourCopies_[target].view.GetAddressOf()));
-      }
-      if (ready) {
-         context_->CopyResource(colourCopies_[target].texture.Get(), slot->shared.Get());
-         colourCopyNext_ = (colourCopyNext_ + 1) % 2;
-         // The draw that follows uses the copy made on the previous import.
-         colourCopyBound_ = colourCopyNext_;
-      }
-   }
    return true;
 }
 
@@ -1206,27 +1165,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // still there and is not being overwritten while it is bound.
    const bool ringColour = acquire_ring_color();
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
-   // Selection is switchable: "match" picks the surface whose frame tag equals
-   // the colour's, "newest" uses the one the feed adopted last (the behaviour SSR
-   // was clean on).  A tag that disagrees with its content makes match bind an
-   // older surface, so this has to be testable without a rebuild.
-   static const bool selectByFrame = [] {
-      char value[16]{};
-      if (GetEnvironmentVariableA("PRISMSHADE_DEPTH_SELECT", value, sizeof(value)) == 0) return true;
-      return std::strcmp(value, "newest") != 0;
-   }();
-   // A delayed colour copy is one client frame behind: pair it with the depth of
-   // that same older frame, or the delay itself becomes a new split.
-   const bool delayedColour = colourCopyBound_ < 2 && colourCopies_[colourCopyBound_].view != nullptr;
-   if (haveShared && colourFrame_ != 0 && selectByFrame) {
-      const long long target = static_cast<long long>(colourFrame_) + depth_frame_offset()
-         - (delayedColour ? 1 : 0);
+   if (haveShared && colourFrame_ != 0) {
+      const long long target = static_cast<long long>(colourFrame_) + depth_frame_offset();
       if (target > 0) match_depth_to_frame(static_cast<std::uint64_t>(target));
    }
    directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
-   ID3D11ShaderResourceView *colour = delayedColour ? colourCopies_[colourCopyBound_].view.Get()
-      : ringColour ? ringView_[ringSlot_].Get()
+   ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
       : haveColour ? colorView_.Get() : blankView_.Get();
    const float clear[] = {0, 0, 0, 0};
    context_->ClearRenderTargetView(output_.Get(), clear);
