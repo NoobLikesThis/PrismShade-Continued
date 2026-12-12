@@ -127,9 +127,6 @@ public:
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
-   // Whether the client's own surface has a shader view (it is what the add-on
-   // reports, and what the driver filters see).
-   bool depth_view_bound() const { return sharedDepthSrv_ != nullptr; }
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }

@@ -3098,10 +3098,6 @@ static bool gGpuMultisampled = false;
 static unsigned gGpuMismatch = 0;
 static std::uint64_t gGpuPendingShape = 0;
 static HANDLE gGpuToken[kDepthSlots] = {};
-// Keyed mutex per slot, so the client's copy and the reader's sample of the same
-// surface can never overlap.  Without it a write landing mid-sample shows as a
-// one-frame-looking offset that only appears while the camera moves.
-static IDXGIKeyedMutex *gGpuMutex[kDepthSlots] = {};
 static UINT gGpuWidth = 0;
 static UINT gGpuHeight = 0;
 // The source target the shared copy was last accepted from, so the "never
@@ -3250,22 +3246,6 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    return recorded;
 }
 
-// Copy into one ring slot under its keyed mutex: the client and the reader can
-// never touch the same surface at once.
-static void copy_into_slot(ID3D11DeviceContext *context, unsigned slot, ID3D11Texture2D *source,
-   bool cropped, std::uint64_t left, std::uint64_t top, std::uint64_t right, std::uint64_t bottom)
-{
-   IDXGIKeyedMutex *key = gGpuMutex[slot];
-   if (key != nullptr && key->AcquireSync(0, 4) != S_OK) return;
-   if (cropped) {
-      const D3D11_BOX box{ static_cast<UINT>(left), static_cast<UINT>(top), 0,
-         static_cast<UINT>(right), static_cast<UINT>(bottom), 1 };
-      context->CopySubresourceRegion(gGpuShared[slot], 0, 0, 0, 0, source, 0, &box);
-   } else {
-      context->CopyResource(gGpuShared[slot], source);
-   }
-   if (key != nullptr) key->ReleaseSync(0);
-}
 static void gpu_copy_depth_texture(ID3D11DeviceContext *context, ID3D11Texture2D *texture)
 {
    // Takes the reference it is given and releases it on every path.
@@ -3342,7 +3322,6 @@ static void gpu_copy_depth_texture(ID3D11DeviceContext *context, ID3D11Texture2D
             gGpuShared[i] = nullptr;
          }
          gGpuToken[i] = nullptr;
-         if (gGpuMutex[i] != nullptr) { gGpuMutex[i]->Release(); gGpuMutex[i] = nullptr; }
       }
       gGpuSlot = 0;
       gGpuLastSlot = 0;
@@ -3356,7 +3335,7 @@ static void gpu_copy_depth_texture(ID3D11DeviceContext *context, ID3D11Texture2D
       shared.Usage = D3D11_USAGE_DEFAULT;
       shared.BindFlags = D3D11_BIND_SHADER_RESOURCE;
       shared.CPUAccessFlags = 0;
-      shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+      shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
       shared.ArraySize = 1;
       shared.MipLevels = 1;
       shared.SampleDesc.Count = 1;
@@ -3371,9 +3350,6 @@ static void gpu_copy_depth_texture(ID3D11DeviceContext *context, ID3D11Texture2D
             if (SUCCEEDED(gGpuShared[i]->QueryInterface(__uuidof(IDXGIResource),
                    reinterpret_cast<void **>(&dxgi))) && dxgi != nullptr) {
                dxgi->GetSharedHandle(&gGpuToken[i]);
-            // The same surface exposes its keyed mutex to the reader.
-            gGpuShared[i]->QueryInterface(__uuidof(IDXGIKeyedMutex),
-               reinterpret_cast<void **>(&gGpuMutex[i]));
                dxgi->Release();
             }
          }
@@ -3425,16 +3401,26 @@ static void gpu_copy_depth_texture(ID3D11DeviceContext *context, ID3D11Texture2D
       const unsigned slot = gGpuSlot;
       gGpuSlot = (gGpuSlot + 1) % kDepthSlots;
       gGpuLastSlot = slot;
-      copy_into_slot(context, slot, gGpuResolved, outWidth != desc.Width || outHeight != desc.Height,
-         rectLeft, rectTop, rectRight, rectBottom);
+      if (outWidth != desc.Width || outHeight != desc.Height) {
+         const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
+            static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
+         context->CopySubresourceRegion(gGpuShared[slot], 0, 0, 0, 0, gGpuResolved, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared[slot], gGpuResolved);
+      }
    } else {
       // Same format on both sides, so this is a straight GPU blit: no resolve, no
       // map, no stall on the render thread.  This is the graphics 1-8 path.
       const unsigned slot = gGpuSlot;
       gGpuSlot = (gGpuSlot + 1) % kDepthSlots;
       gGpuLastSlot = slot;
-      copy_into_slot(context, slot, texture, outWidth != desc.Width || outHeight != desc.Height,
-         rectLeft, rectTop, rectRight, rectBottom);
+      if (outWidth != desc.Width || outHeight != desc.Height) {
+         const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
+            static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
+         context->CopySubresourceRegion(gGpuShared[slot], 0, 0, 0, 0, texture, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared[slot], texture);
+      }
    }
    texture->Release();
 }
