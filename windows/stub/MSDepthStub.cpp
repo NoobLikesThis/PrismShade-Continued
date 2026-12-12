@@ -1009,7 +1009,12 @@ std::uint64_t presented_frames()
    return ++gColourFrames;
 }
 
-bool publish_depth_texture(ID3D11Texture2D *depth)
+// `atPresent` skips the frame-edge gate: Present is the frame boundary itself,
+// and the copy there is the only one that reads the COMPLETED frame.  A copy at
+// a bind reads the depth as it was when that bind happened - for the first bind
+// of a frame, that is the previous frame's depth, which is exactly a one-frame
+// lag that only shows while the camera moves.
+bool publish_depth_texture(ID3D11Texture2D *depth, bool atPresent = false)
 {
    D3D11_TEXTURE2D_DESC source{};
    depth->GetDesc(&source);
@@ -1061,7 +1066,7 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    // while colour kept going (measured: om33 called 127k times, record
    // published=0 in eight seconds).
    const std::uint64_t frameNow = presented_frames();
-   if (frameNow == lastCopiedFrame) {
+   if (!atPresent && frameNow == lastCopiedFrame) {
       if (gStage != nullptr) *gStage = 89;   // 89: same frame edge, nothing new to copy
       return true;
    }
@@ -4268,6 +4273,10 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
       publish_colour_handoff(page, slot);
+      // The completed frame's depth, once per present.  The bind copies run
+      // mid-frame and can read the target before that frame has finished with
+      // it; this is the only copy taken at the frame boundary.
+      if (gSelected != nullptr) publish_depth_texture(gSelected, true);
       publish_colour_source(page, 2);
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
