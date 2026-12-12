@@ -894,8 +894,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // No colour producer: capture the window instead, so the depth take has
       // something to composite onto.  A session with a working colour pipe
       // never gets here and never pays for capture.
+      //
+      // The stub arms its colour ring two seconds after the first bind, so a 1.5 s
+      // deadline guaranteed this fallback fired first and locked the session onto
+      // window capture - a compositor grab that is one to two frames behind the
+      // live depth it is composited with.  Wait past the producer's own arming.
       if (!windowCapture && colorFeedWanted && feed.color_error() != 0
-         && GetTickCount64() - started > 1500) {
+         && GetTickCount64() - started > 6000) {
          std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
             static_cast<unsigned long long>(GetTickCount64() - started));
          if (begin_window_capture()) {
@@ -909,6 +914,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // arriving one composition late, and falls back on its own: while it stops
       // arriving, the capture below is what the session sees again.
       const bool clientColour = !preview && feed.bridge_color(color);
+      // Client colour beats a window grab: the grab is a compositor frame late,
+      // which is invisible at 60 and two client frames at 120.  Abandon capture
+      // the moment the client's own surface arrives.
+      if (windowCapture && !preview && feed.bridge_color(color)) {
+         std::fprintf(log, "CAPTURE released: client colour live\
+");
+         std::fflush(log);
+         windowCapture = false;
+         colorFeedWanted = true;
+      }
       // MV: colour and depth ride one control block.  When this fails the colour
       // is coming from the pass ring instead, and the two records have no shared
       // sequence to pair on - which is the drift.
