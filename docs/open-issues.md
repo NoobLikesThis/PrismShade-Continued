@@ -184,3 +184,27 @@ in-game menu grows a DLSS 5 page only while `dlss5-feed.addon64` and
 `DLSS5_Feed.fx` are in the kit, and carries the RTX 50 warning for every other
 card. Nothing is bundled: the feeder and OptiScaler are other people's work, and
 the NVIDIA runtimes are not redistributable.
+
+## Depth/colour pairing (open, 2026-12-12)
+
+Geometry is fixed: the shared depth is published at the drawable's size with the
+scene at the top-left (DEPTH 1920x1080 against a 1920x1080 colour frame,
+age=0ms, lag-binds=0, ahead=0 in every take).
+
+Temporal pairing is NOT confirmed. The record's tag lane (the writer's publish
+counter, carried through records' reserved field) reads 1 in every measured
+take, with no failure tags, and the reader holds one surface (slots=1, h1=0).
+So shared_depth_publish succeeds once and is never reached again: the
+overlay samples one surface while the client writes it.
+
+Ruled out: the consumer's keyed-mutex pair (acquire at MSOverlayRender.cpp:1082,
+release at :1157) - straight-line code between them, no early return.
+
+Next probe: log `best` and `candidatesCollected` at MSDepthCapture.cpp:637
+(`if (candidatesCollected && now - lastCopy >= 100)`). If the site is reached
+with a non-null `best`, the acquire path is at fault; if not, the candidate
+collection gate (`collecting`, MSDepthCapture.cpp:580/698).
+
+Related: MSSharedDepth alternates two surfaces on a publish counter; the reader
+(MSOverlayRender) caches surfaces by handle. Both are on main but unproven
+end-to-end.
