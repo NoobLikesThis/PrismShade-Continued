@@ -7103,25 +7103,10 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      // The live swapchain object goes in the fourth word.  The table sweep finds
-      // nothing on this client (slots=0), but the object is discoverable: the
-      // injector learns a swapchain's vtable from a probe chain and finds the
-      // object whose first qword is that vtable.  With the object the stub
-      // patches slot 8 of its *live* vtable and copies the presented buffer,
-      // which is how colour was delivered before this route was dropped.
-      std::uint64_t chainObject = haveSeed ? previousSeed[3] : 0;
-      {
-         std::uint64_t found = 0;
-         if (manual_map_find_swapchain(pid, &found) && found != 0) {
-            chainObject = found;
-            log("PATCHOM swapchain object=0x%llx\n",
-               static_cast<unsigned long long>(chainObject));
-         } else {
-            log("PATCHOM swapchain not-found");
-         }
-      }
+      // The swapchain object is not part of this route: the vtable is what the
+      // scan identifies, so the fourth word stays zero.
       const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, chainObject, forward };
+         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());

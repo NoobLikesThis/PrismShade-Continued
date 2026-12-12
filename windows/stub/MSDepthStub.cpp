@@ -1802,10 +1802,6 @@ bool sample_bound_depth()
 // write into a read-only table page - no code byte changes.
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
-static void install_present_colour();
-static void copy_presented_colour(IDXGISwapChain *swap);
-static LONG present_colour_count();
-static void *presenting_swapchain();
 
 // A fault while sampling must not take the client with it, and the stage left
 // behind names the call that faulted: 82/83 around the render-target read, 84/85
@@ -3970,17 +3966,95 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    ensure_function_table();
-   // The host discovered the client's live swapchain and seeded it.  Installing
-   // here is what makes colour work: this export is the one entry that reliably
-   // runs on this client, and slot 8 of the object's live vtable is where the
-   // presented frame comes from.  No creation, no table copy, no code patch.
-   if (gSwapchain == nullptr && gHostSeed.swapchain != 0) {
-      gSwapchain = reinterpret_cast<IDXGISwapChain *>(
-         static_cast<std::uintptr_t>(gHostSeed.swapchain));
-      __try {
-         install_present_colour();
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         note_colour_stage(16, 0);
+   // ---- client colour, self-contained -------------------------------------
+   // This export is the body the host patches into slot 33 on this client, and
+   // it receives the immediate context with a real render target (count=1).  The
+   // client's frame is read from the swapchain the host seeded.  Every exit
+   // stamps its own word (kColourDepthFrame), which nothing else writes:
+   //   1 no swapchain, 3 GetBuffer, 4 format, 5 device, 6 ring create,
+   //   7 key wait, 8 copied+published.
+   if (context != nullptr) {
+      static ULONGLONG colourTick = 0;
+      const ULONGLONG colourNow = GetTickCount64();
+      const std::uintptr_t colourPage = static_cast<std::uintptr_t>(
+         gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
+      if (colourPage != 0 && colourNow - colourTick >= 4) {
+         colourTick = colourNow;
+         auto *result = reinterpret_cast<volatile std::uint64_t *>(
+            colourPage + ::psbridge::kColourDepthFrame);
+         if (gHostSeed.swapchain == 0) {
+            *result = 1;
+         } else {
+            auto *swap = reinterpret_cast<IDXGISwapChain *>(
+               static_cast<std::uintptr_t>(gHostSeed.swapchain));
+            UINT presented = 0;
+            IDXGISwapChain3 *chain3 = nullptr;
+            if (SUCCEEDED(swap->QueryInterface(IID_PPV_ARGS(&chain3))) && chain3 != nullptr) {
+               const UINT current = chain3->GetCurrentBackBufferIndex();
+               chain3->Release();
+               DXGI_SWAP_CHAIN_DESC chain{};
+               if (SUCCEEDED(swap->GetDesc(&chain)) && chain.BufferCount > 1) {
+                  presented = (current + chain.BufferCount - 1) % chain.BufferCount;
+               }
+            }
+            ID3D11Texture2D *backbuffer = nullptr;
+            if (FAILED(swap->GetBuffer(presented, __uuidof(ID3D11Texture2D),
+                  reinterpret_cast<void **>(&backbuffer))) || backbuffer == nullptr) {
+               *result = 3;
+            } else {
+               D3D11_TEXTURE2D_DESC desc{};
+               backbuffer->GetDesc(&desc);
+               bool shaped = colour_format_shareable(desc.Format) && desc.SampleDesc.Count == 1
+                  && desc.Width >= 320 && desc.Height >= 200;
+               for (unsigned i = 0; i < kColourSlots && shaped; ++i) shaped = gColourShared[i] != nullptr;
+               if (!colour_format_shareable(desc.Format) || desc.SampleDesc.Count != 1) {
+                  *result = 4;
+               } else {
+                  if (!shaped) {
+                     ID3D11Device *device = nullptr;
+                     if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+                           reinterpret_cast<void **>(&device))) || device == nullptr) {
+                        *result = 5;
+                     } else {
+                        release_colour_ring();
+                        bool created = true;
+                        for (unsigned i = 0; i < kColourSlots && created; ++i)
+                           created = create_colour_surface(device, desc, i);
+                        device->Release();
+                        if (created) {
+                           gColourWidth = desc.Width;
+                           gColourHeight = desc.Height;
+                           gColourFormat = desc.Format;
+                           shaped = true;
+                        } else {
+                           *result = 6;
+                        }
+                     }
+                  }
+                  if (shaped) {
+                     unsigned slot = ~0u;
+                     for (unsigned attempt = 0; attempt < kColourSlots; ++attempt) {
+                        const unsigned candidate = (gColourSlot + attempt) % kColourSlots;
+                        if (gColourOwnership[candidate] == nullptr) continue;
+                        if (gColourOwnership[candidate]->AcquireSync(0, 1) != S_OK) continue;
+                        slot = candidate;
+                        break;
+                     }
+                     if (slot == ~0u) {
+                        *result = 7;
+                     } else {
+                        context->CopyResource(gColourShared[slot], backbuffer);
+                        gColourOwnership[slot]->ReleaseSync(0);
+                        gColourSlot = (slot + 1) % kColourSlots;
+                        publish_colour_handoff(colourPage, slot);
+                        publish_colour_source(colourPage, 2);
+                        *result = 8;
+                     }
+                  }
+               }
+               backbuffer->Release();
+            }
+         }
       }
    }
    if (gPresentContext == nullptr && context != nullptr) {
@@ -4068,21 +4142,6 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // worked in every session.  The Present copy can add a same-frame depth
          // later, but it must never be the only source.
          if (mode != 3) gpu_copy_depth(context, depth);
-         // Colour is copied here, in the same call as the depth, and never inside
-         // Present.  Both copies then describe one client frame taken at one
-         // instant - the depth at this bind, the colour from the buffer that was
-         // presented just before it - which is what keeps the two aligned.  A
-         // copy in Present costs the queue (measured 118 fps -> 28).
-         {
-            static LONG copiedPresents = 0;
-            const LONG presents = present_colour_count();
-            IDXGISwapChain *presenting =
-               reinterpret_cast<IDXGISwapChain *>(presenting_swapchain());
-            if (presenting != nullptr && presents != copiedPresents) {
-               copiedPresents = presents;
-               copy_presented_colour(presenting);
-            }
-         }
          // Always: the counter is the frame-rate baseline for every mode, and
          // the handle simply reads zero until a shared surface exists.
          publish_gpu_handoff(page);
@@ -4193,12 +4252,6 @@ static void copy_presented_colour(IDXGISwapChain *swap)
           reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
       index = chain3->GetCurrentBackBufferIndex();
       chain3->Release();
-      // The buffer that was just presented is the one before the current index:
-      // current names the buffer the client is rendering into now.
-      DXGI_SWAP_CHAIN_DESC chain{};
-      if (SUCCEEDED(swap->GetDesc(&chain)) && chain.BufferCount > 1) {
-         index = (index + chain.BufferCount - 1) % chain.BufferCount;
-      }
    }
    ID3D11Texture2D *texture = nullptr;
    if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
@@ -4270,36 +4323,16 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
    return E_FAIL;
 }
 
-static volatile LONG gPresentedCount = 0;
-static void *gPresentingSwap = nullptr;
-
-static LONG present_colour_count()
-{
-   return *static_cast<volatile LONG *>(&gPresentedCount);
-}
-
-static void *presenting_swapchain()
-{
-   return *static_cast<void *volatile *>(&gPresentingSwap);
-}
-
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
-   // No GPU work here.  A copy issued inside Present makes the driver finish the
-   // frame before dxgi takes it, so this only records the chain that is really
-   // presenting and counts the present.  The client builds a new swapchain when
-   // it leaves a loading screen, so the chain is adopted, never assumed.
-   InterlockedExchangePointer(&gPresentingSwap, swap);
-   InterlockedIncrement(&gPresentedCount);
-   // Forward through the entry this slot held before the write: that is the only
-   // pointer guaranteed not to be this body.  The host's forward is the fallback.
-   if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
+   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
    if (gHostSeed.originalPresent != 0) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       const auto original = reinterpret_cast<PresentFn>(
          static_cast<std::uintptr_t>(gHostSeed.originalPresent));
       return original(swap, sync, flags);
    }
+   if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
    return E_FAIL;
 }
 
