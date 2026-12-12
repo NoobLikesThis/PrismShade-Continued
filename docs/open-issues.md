@@ -208,3 +208,20 @@ collection gate (`collecting`, MSDepthCapture.cpp:580/698).
 Related: MSSharedDepth alternates two surfaces on a publish counter; the reader
 (MSOverlayRender) caches surfaces by handle. Both are on main but unproven
 end-to-end.
+
+## Depth pairing: two Present hooks (2026-12-12, later)
+
+The attempt tag stayed at 1 even after adding no-best (0x80000000) and guard
+(0x40000000) tags, so the depth detour stops doing work after the first frame
+while the depth host keeps forwarding the stale record.
+
+New suspect: the Present entry has two owners. `patchom` installs the stub's
+own Present relay (MSManualMap.cpp:238 "Present hook claims a trampoline slot",
+:457 "present relay"), and the runtime's MinHook detour (MSDepthCapture.cpp)
+wants the same entry. Whichever installs second can bypass the other, which
+matches exactly one publish followed by silence.
+
+Next step: confirm the overlap - patch the OM route only (no Present relay) and
+see whether the runtime's capture then runs for the whole session (tag climbs,
+two handles appear). If it does, the fix is to keep Present single-owner: the
+runtime captures, the stub only patches the OM bind.
