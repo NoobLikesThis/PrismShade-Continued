@@ -759,6 +759,13 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
 bool OverlayRender::capture_depth_snapshot()
 {
    if (sharedDepth_ == nullptr || context_ == nullptr) return false;
+   // One snapshot per client frame: the colour is published once per frame, but
+   // this is called on every import, and a second full-frame copy for the same
+   // frame buys nothing.
+   if (depthCopyBound_ < 2 && depthCopies_[depthCopyBound_].view != nullptr
+      && depthCopies_[depthCopyBound_].frame == colourFrame_ && colourFrame_ != 0) {
+      return true;
+   }
    D3D11_TEXTURE2D_DESC source{};
    sharedDepth_->GetDesc(&source);
    DepthCopy &copy = depthCopies_[0];
