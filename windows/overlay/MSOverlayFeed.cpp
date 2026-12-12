@@ -455,6 +455,40 @@ void OverlayFeed::receive_bridge()
       // redundant anyway.
       static unsigned drainPass = 0;
       if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
+      // Twice a second, measure the footprint the scene occupies inside the depth
+      // target from the stub's 32x18 grid.  A client that renders the scene at a
+      // lower internal resolution fills only part of that target, and the
+      // footprint is what effects need to be given.
+      static ULONGLONG rectCheckedAt = 0;
+      const ULONGLONG rectNow = GetTickCount64();
+      if (rectNow - rectCheckedAt >= 500) {
+         rectCheckedAt = rectNow;
+         std::uint64_t thumbHeader[5]{};
+         SIZE_T thumbRead = 0;
+         float grid[kWidth * kHeight]{};
+         if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kHeader),
+                thumbHeader, sizeof(thumbHeader), &thumbRead) && thumbRead == sizeof(thumbHeader)
+             && thumbHeader[0] != 0 && thumbHeader[4] != 0
+             && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kThumb),
+                grid, sizeof(grid), &thumbRead) && thumbRead == sizeof(grid)) {
+            unsigned left = kWidth, top = kHeight, right = 0, bottom = 0;
+            for (unsigned y = 0; y < static_cast<unsigned>(kHeight); ++y) {
+               for (unsigned x = 0; x < static_cast<unsigned>(kWidth); ++x) {
+                  if (grid[y * kWidth + x] >= 0.999f) continue;   // cleared to far
+                  if (x < left) left = x;
+                  if (x > right) right = x;
+                  if (y < top) top = y;
+                  if (y > bottom) bottom = y;
+               }
+            }
+            if (right >= left && bottom >= top) {
+               sceneLeft_ = left;
+               sceneTop_ = top;
+               sceneRight_ = right + 1;
+               sceneBottom_ = bottom + 1;
+            }
+         }
+      }
       const bool gpuReadable = ReadProcessMemory(process,
          reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu),
          &gpuRead) && gpuRead == sizeof(gpu);

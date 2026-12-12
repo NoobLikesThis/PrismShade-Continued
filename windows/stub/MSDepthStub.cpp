@@ -43,9 +43,11 @@ namespace {
 
 namespace pw = prismshade::windows;
 
-// IDXGISwapChain: IUnknown's three, IDXGIObject's four, GetDevice at 7,
-// Present at 8.
-constexpr std::size_t kPresentSlot = 8;
+// IDXGISwapChain: IUnknown's three, IDXGIObject's four, GetDevice at 7, so
+// Present is 17 on the real object table and Present1 (IDXGISwapChain1) is 22.
+// Slot 8 is GetBuffer; hooking it looked like a Present hook that never ran.
+constexpr std::size_t kPresentSlot = 17;
+constexpr std::size_t kPresent1Slot = 22;
 // ID3D11DeviceContext: IUnknown's three, ID3D11DeviceChild's four,
 // VSSetConstantBuffers at 7, PSSetShader at 9.
 constexpr std::size_t kSetShaderSlot = 9;
@@ -4367,16 +4369,43 @@ static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT 
    return E_FAIL;
 }
 
+static HRESULT(STDMETHODCALLTYPE *gOriginalPresent1)(IDXGISwapChain1 *, UINT, UINT,
+   const DXGI_PRESENT_PARAMETERS *) = nullptr;
+
+// Present1 is the call a modern client actually presents with; it was never
+// hooked, which is why the frame-boundary copy never ran.
+static HRESULT STDMETHODCALLTYPE hook_present1(IDXGISwapChain1 *swap, UINT sync, UINT flags,
+   const DXGI_PRESENT_PARAMETERS *parameters)
+{
+   __try { publish_present_depth(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+   if (gOriginalPresent1 != nullptr) return gOriginalPresent1(swap, sync, flags, parameters);
+   return E_FAIL;
+}
+
 static void install_present_colour()
 {
-   if (gOriginalPresentColour != nullptr || gSwapchain == nullptr) return;
+   if (gSwapchain == nullptr) return;
    void **object = *reinterpret_cast<void ***>(gSwapchain);
    if (object == nullptr) return;
    // The multithread guard is set by present_context on first use, so the copy
    // runs protected without a second QueryInterface here.
-   patch_live_slot(object, kPresentSlot,
-      reinterpret_cast<void *>(&hook_present_colour),
-      reinterpret_cast<void **>(&gOriginalPresentColour));
+   if (gOriginalPresentColour == nullptr) {
+      patch_live_slot(object, kPresentSlot,
+         reinterpret_cast<void *>(&hook_present_colour),
+         reinterpret_cast<void **>(&gOriginalPresentColour));
+   }
+   // Only a swapchain that actually exposes IDXGISwapChain1 has the Present1
+   // slot; patching slot 22 on a shorter table would land on another function.
+   IDXGISwapChain1 *chain1 = nullptr;
+   if (SUCCEEDED(gSwapchain->QueryInterface(__uuidof(IDXGISwapChain1),
+          reinterpret_cast<void **>(&chain1))) && chain1 != nullptr) {
+      void **object1 = *reinterpret_cast<void ***>(chain1);
+      patch_live_slot(object1, kPresent1Slot,
+         reinterpret_cast<void *>(&hook_present1),
+         reinterpret_cast<void **>(&gOriginalPresent1));
+      chain1->Release();
+   }
 }
 
 // The immediate context is where a depth target is set, so the hook goes on its

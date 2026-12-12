@@ -1206,7 +1206,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       const ULONGLONG probeNow = GetTickCount64();
       if (probeNow - lastProbeTick >= 2000) {
          lastProbeTick = probeNow;
-         probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
+         probe_.measure(true);
+      probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
       }
    }
    ID3D11RenderTargetView *output = output_.Get();

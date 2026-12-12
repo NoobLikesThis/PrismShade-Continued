@@ -1224,6 +1224,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                depthReady && renderer->depth_validated() ? 1U : 0U,
                renderer->shared_depth_live() ? 1U : 0U, depthAge);
             std::fflush(log);
+            // The footprint the scene occupies inside the depth target, in grid
+            // cells of 32x18.  Full extent means no downscale; a smaller box is
+            // the client rendering the scene at a lower internal resolution.
+            int sceneGrid[4]{};
+            unsigned boundLeft = 0, boundTop = 0, boundRight = 0, boundBottom = 0;
+            static ULONGLONG footprintLoggedAt = 0;
+            if (nowTick - footprintLoggedAt >= 2000) {
+               if (renderer->depth_bounds(boundLeft, boundTop, boundRight, boundBottom)) {
+                  footprintLoggedAt = nowTick;
+                  std::fprintf(log, "DEPTH scene-footprint=%u,%u-%u,%u of 64x36\n",
+                     boundLeft, boundTop, boundRight, boundBottom);
+                  std::fflush(log);
+               }
+            }
+            if (nowTick - footprintLoggedAt >= 2000 && feed.scene_rect(sceneGrid)) {
+               footprintLoggedAt = nowTick;
+               std::fprintf(log, "DEPTH scene-footprint=%d,%d-%d,%d of 32x18\n",
+                  sceneGrid[0], sceneGrid[1], sceneGrid[2], sceneGrid[3]);
+               std::fflush(log);
+            }
             // Once a second: the colour frame being drawn, the frame the shared
             // surface holds now, and the frame of the copy actually bound.  The
             // last two should agree; depth ahead of colour is the rim-light skew.
