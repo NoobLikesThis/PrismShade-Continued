@@ -1803,6 +1803,9 @@ bool sample_bound_depth()
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
 static void install_present_colour();
+static void copy_presented_colour(IDXGISwapChain *swap);
+static LONG present_colour_count();
+static void *presenting_swapchain();
 
 // A fault while sampling must not take the client with it, and the stage left
 // behind names the call that faulted: 82/83 around the render-target read, 84/85
@@ -3971,34 +3974,16 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // here is what makes colour work: this export is the one entry that reliably
    // runs on this client, and slot 8 of the object's live vtable is where the
    // presented frame comes from.  No creation, no table copy, no code patch.
-   // Opt-in until the copy's cost is down: measured 83-87 fps with the present
-   // copy live against 115-118 on the window capture, so the route works and
-   // pairs correctly (lag-binds=0) but the per-frame copy still stalls the
-   // presentation queue.  PRISMSHADE_PRESENT_COLOUR=1 turns it on for testing.
    if (gSwapchain == nullptr && gHostSeed.swapchain != 0) {
-      wchar_t gate[8]{};
-      bool enabled = GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_COLOUR", gate, 8) != 0;
-      if (!enabled) {
-         // A file beside the kit is easier to flip between two runs than the
-         // client's environment: create it to test the presented frame, delete
-         // it to go back to the window capture.
-         wchar_t path[MAX_PATH]{};
-         if (GetEnvironmentVariableW(L"LOCALAPPDATA", path, MAX_PATH) != 0) {
-            wchar_t file[MAX_PATH]{};
-            swprintf_s(file, L"%s\\PrismShade\\present-colour.flag", path);
-            enabled = GetFileAttributesW(file) != INVALID_FILE_ATTRIBUTES;
-         }
+      gSwapchain = reinterpret_cast<IDXGISwapChain *>(
+         static_cast<std::uintptr_t>(gHostSeed.swapchain));
+      __try {
+         install_present_colour();
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         note_colour_stage(16, 0);
       }
-      if (enabled) {
-         gSwapchain = reinterpret_cast<IDXGISwapChain *>(
-            static_cast<std::uintptr_t>(gHostSeed.swapchain));
-         __try {
-            install_present_colour();
-         } __except (EXCEPTION_EXECUTE_HANDLER) {
-            note_colour_stage(16, 0);
-         }
-      }
-   }   if (gPresentContext == nullptr && context != nullptr) {
+   }
+   if (gPresentContext == nullptr && context != nullptr) {
       context->AddRef();
       InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
    }
@@ -4083,6 +4068,21 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // worked in every session.  The Present copy can add a same-frame depth
          // later, but it must never be the only source.
          if (mode != 3) gpu_copy_depth(context, depth);
+         // Colour is copied here, in the same call as the depth, and never inside
+         // Present.  Both copies then describe one client frame taken at one
+         // instant - the depth at this bind, the colour from the buffer that was
+         // presented just before it - which is what keeps the two aligned.  A
+         // copy in Present costs the queue (measured 118 fps -> 28).
+         {
+            static LONG copiedPresents = 0;
+            const LONG presents = present_colour_count();
+            IDXGISwapChain *presenting =
+               reinterpret_cast<IDXGISwapChain *>(presenting_swapchain());
+            if (presenting != nullptr && presents != copiedPresents) {
+               copiedPresents = presents;
+               copy_presented_colour(presenting);
+            }
+         }
          // Always: the counter is the frame-rate baseline for every mode, and
          // the handle simply reads zero until a shared surface exists.
          publish_gpu_handoff(page);
@@ -4193,6 +4193,12 @@ static void copy_presented_colour(IDXGISwapChain *swap)
           reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
       index = chain3->GetCurrentBackBufferIndex();
       chain3->Release();
+      // The buffer that was just presented is the one before the current index:
+      // current names the buffer the client is rendering into now.
+      DXGI_SWAP_CHAIN_DESC chain{};
+      if (SUCCEEDED(swap->GetDesc(&chain)) && chain.BufferCount > 1) {
+         index = (index + chain.BufferCount - 1) % chain.BufferCount;
+      }
    }
    ID3D11Texture2D *texture = nullptr;
    if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
@@ -4264,9 +4270,27 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
    return E_FAIL;
 }
 
+static volatile LONG gPresentedCount = 0;
+static void *gPresentingSwap = nullptr;
+
+static LONG present_colour_count()
+{
+   return *static_cast<volatile LONG *>(&gPresentedCount);
+}
+
+static void *presenting_swapchain()
+{
+   return *static_cast<void *volatile *>(&gPresentingSwap);
+}
+
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
-   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+   // No GPU work here.  A copy issued inside Present makes the driver finish the
+   // frame before dxgi takes it, so this only records the chain that is really
+   // presenting and counts the present.  The client builds a new swapchain when
+   // it leaves a loading screen, so the chain is adopted, never assumed.
+   InterlockedExchangePointer(&gPresentingSwap, swap);
+   InterlockedIncrement(&gPresentedCount);
    // Forward through the entry this slot held before the write: that is the only
    // pointer guaranteed not to be this body.  The host's forward is the fallback.
    if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
