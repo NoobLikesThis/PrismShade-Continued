@@ -1248,6 +1248,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                depthReady && renderer->depth_validated() ? 1U : 0U,
                renderer->shared_depth_live() ? 1U : 0U, depthAge);
             std::fflush(log);
+            // The colour copy's own outcome word, once a second: 1 no swapchain,
+            // 2 no context, 3 GetBuffer, 4 format, 5 ring, 6 key, 9 copied, 7 published.
+            static ULONGLONG colourResultLoggedAt = 0;
+            if (nowTick - colourResultLoggedAt >= 1000) {
+               colourResultLoggedAt = nowTick;
+               std::fprintf(log, "COLOUR result=%llu\n",
+                  static_cast<unsigned long long>(feed.colour_result()));
+               std::fflush(log);
+            }
          }
          if (check && colorControl && depthControl && depthRenderControl
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }

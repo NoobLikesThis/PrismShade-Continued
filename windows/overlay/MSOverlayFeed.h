@@ -74,6 +74,8 @@ public:
       out[3] = static_cast<int>(sceneBottom_.load());
       return out[2] > out[0] && out[3] > out[1];
    }
+   // Outcome code of the swapchain colour copy, from its own bridge word.
+   std::uint64_t colour_result() const { return colourResult_.load(); }
    DWORD failure() const { return failure_.load(); }
    DWORD color_error() const { return colorError_.load(); }
    DWORD depth_error() const { return depthError_.load(); }
@@ -104,6 +106,7 @@ private:
    std::atomic<std::uint64_t> sceneTop_{0};
    std::atomic<std::uint64_t> sceneRight_{0};
    std::atomic<std::uint64_t> sceneBottom_{0};
+   std::atomic<std::uint64_t> colourResult_{0};
    std::atomic<DWORD> failure_{0};
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};

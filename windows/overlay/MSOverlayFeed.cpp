@@ -443,6 +443,18 @@ void OverlayFeed::receive_bridge()
       // redundant anyway.
       static unsigned drainPass = 0;
       if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
+      // The colour copy's own outcome word: no other writer touches it, so what
+      // the host logs is the last thing the copy actually did.
+      {
+         std::uint64_t colourResultWord = 0;
+         SIZE_T colourResultRead = 0;
+         if (ReadProcessMemory(process,
+                reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthFrame),
+                &colourResultWord, sizeof(colourResultWord), &colourResultRead)
+             && colourResultRead == sizeof(colourResultWord)) {
+            colourResult_.store(colourResultWord);
+         }
+      }
       if (gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0 && gpu[3] != lastGpuFrame) {
          lastGpuFrame = gpu[3];
          DepthHeader frame{};
