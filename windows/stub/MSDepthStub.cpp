@@ -357,7 +357,12 @@ void publish_record(std::uint64_t handle, std::uint32_t width, std::uint32_t hei
    // Frame period in microseconds, unmasked: the overlay uses it to show the
    // client's own rate, so a stale or missing value must read as zero, not as
    // noise that decodes into a plausible number.
-   record->reserved = gFramePeriodMicroseconds;
+   // Diagnostic signature: the stub's writer marks its records 0xD.., the
+   // runtime's publisher marks its own with its attempt counter.  The reader's
+   // tag field then says which writer produced the record, instead of that
+   // being inferred from counters that disagree for unknown reasons.
+   record->reserved = static_cast<std::uint32_t>(
+      0xD0000000u | static_cast<unsigned>(frame & 0xFFFFu));
    MemoryBarrier();   // every field is visible before the sequence goes even
    record->sequence = record->sequence + 1;
 }
@@ -981,6 +986,28 @@ bool consider_depth_candidate(ID3D11Texture2D *texture)
 // The presented-frame counter, shared by the colour copy and the depth record
 // so both name the same client frame (MV's contract).
 std::uint64_t gColourFrames = 0;
+// What the last bind copy left in the shared surface.  Present republishes it
+// under the frame just presented: the bind path alone can miss frames, and a
+// record that misses frames falls further behind the colour every second.
+std::uint64_t gLastDepthHandle = 0;
+std::uint32_t gLastDepthWidth = 0;
+std::uint32_t gLastDepthHeight = 0;
+std::uint32_t gLastDepthFormat = 0;
+
+// The client's own presented-frame count.  Every copy of this image in the
+// process reads the same number from the same swapchain, so depth and colour
+// can never disagree about which frame they belong to - a static counter per
+// image copy did exactly that when two instances were mapped.
+std::uint64_t presented_frames()
+{
+   if (gSwapchain != nullptr) {
+      UINT count = 0;
+      if (SUCCEEDED(gSwapchain->GetLastPresentCount(&count)) && count != 0) return count;
+   }
+   // No swapchain yet (or it refused): keep the counter moving, or the colour
+   // record reads frame 0 for the whole session.
+   return ++gColourFrames;
+}
 
 bool publish_depth_texture(ID3D11Texture2D *depth)
 {
@@ -1027,7 +1054,13 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    // previous copy has not finished being issued.  No timer, no stale stills.
    static std::atomic_flag copyBusy = ATOMIC_FLAG_INIT;
    static std::uint64_t lastCopiedFrame = ~0ull;
-   const std::uint64_t frameNow = gFrame.load(std::memory_order_relaxed);
+   // The frame edge comes from the client's own Present count, not gFrame:
+   // gFrame only advances in the Present detour, and when that detour is not
+   // the one the client calls, gFrame never moves and this gate allowed exactly
+   // ONE copy for the whole session - a depth surface frozen at the first frame
+   // while colour kept going (measured: om33 called 127k times, record
+   // published=0 in eight seconds).
+   const std::uint64_t frameNow = presented_frames();
    if (frameNow == lastCopiedFrame) {
       if (gStage != nullptr) *gStage = 89;   // 89: same frame edge, nothing new to copy
       return true;
@@ -1096,7 +1129,11 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    // that frame was drawn with.  gColourFrames is still N-1 during frame N's
    // binds, so +1 names the frame under construction.  A separate counter here
    // was the whole pairing bug: depth and colour each counted their own events.
-   const std::uint64_t publishedFrame = gColourFrames + 1;
+   const std::uint64_t publishedFrame = presented_frames();
+   gLastDepthHandle = gHandle;
+   gLastDepthWidth = source.Width;
+   gLastDepthHeight = source.Height;
+   gLastDepthFormat = static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT);
    publish_record(gHandle, source.Width, source.Height,
       static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT), publishedFrame);
    gSelectedMissed = 0;
@@ -3131,7 +3168,12 @@ static void publish_gpu_handoff(std::uintptr_t page)
    handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken));
    handle[1] = gGpuWidth;
    handle[2] = gGpuHeight;
-   handle[3] = ++gGpuFrames;
+   // The local publish counter stays for the colour path's own de-duplication,
+   // but the word the reader sees is the client's presented-frame count: the
+   // colour handoff stamps the same number, so the two can be paired.  A local
+   // counter here was the whole "different clocks" problem.
+   ++gGpuFrames;
+   handle[3] = presented_frames();
 }
 
 // Diagnostic: what the copy path actually sees.  A multisampled depth is the
@@ -3269,21 +3311,12 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       rectRight = desc.Width;
       rectBottom = desc.Height;
    }
-   UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
-   UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
-   // The scene target is not the drawable: Roblox renders the 3D scene at its
-   // own size (a shorter surface) and composites UI over it later.  A consumer
-   // samples depth with the same UVs as the colour frame, so a surface that is
-   // only the scene size is stretched over the whole frame and everything
-   // shifts.  Pad to the swapchain's size, scene at the top-left.
-   if (gSwapchain != nullptr) {
-      DXGI_SWAP_CHAIN_DESC swap{};
-      if (SUCCEEDED(gSwapchain->GetDesc(&swap)) && swap.BufferDesc.Width >= outWidth
-          && swap.BufferDesc.Height >= outHeight) {
-         outWidth = swap.BufferDesc.Width;
-         outHeight = swap.BufferDesc.Height;
-      }
-   }
+   const UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
+   const UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
+   // Scene-sized on purpose.  Roblox composites the scene into the drawable by
+   // stretching it, so depth at the scene's own size is sampled with the same
+   // UVs as the colour and matches.  Padding it to the drawable at the origin
+   // put the scene in the top-left corner whenever the scene was smaller.
    // Graphics 9 and 10 raise the client's MSAA, and a multisampled depth can
    // neither be shared nor copied into a single-sample shared surface.  It is
    // resolved into a single-sample surface of the same format first, and that is
@@ -3403,20 +3436,22 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
          return;
       }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
-      {
-         // Always a sub-region copy: the shared surface is the drawable size
-         // and the scene lands at the top-left of it.
+      if (outWidth != desc.Width || outHeight != desc.Height) {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
          context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, gGpuResolved, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared, gGpuResolved);
       }
    } else {
       // Same format on both sides, so this is a straight GPU blit: no resolve, no
       // map, no stall on the render thread.  This is the graphics 1-8 path.
-      {
+      if (outWidth != desc.Width || outHeight != desc.Height) {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
          context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, texture, 0, &box);
+      } else {
+         context->CopyResource(gGpuShared, texture);
       }
    }
    texture->Release();
@@ -3476,10 +3511,17 @@ static void publish_colour_handoff(std::uintptr_t page, unsigned slot)
    out[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gColourToken[slot]));
    out[1] = gColourWidth;
    out[2] = gColourHeight;
-   // The same number the depth handoff just published: the two surfaces then
-   // always describe one client frame, not two.
-   out[3] = ++gColourFrames;
+   // The same number the depth handoff carries: the two surfaces then always
+   // describe one client frame, not two.
+   out[3] = presented_frames();
    out[4] = static_cast<std::uint64_t>(gColourFormat);
+   // Depth at the same frame boundary.  The bind path only publishes when it
+   // has something new to copy, and the frames it misses are exactly how depth
+   // fell behind colour (measured: the gap grew by 36 frames in one session).
+   // Republishing the last copied surface under this frame number keeps the
+   // pair locked; the surface itself is live and protected by the keyed mutex.
+   if (gLastDepthHandle != 0)
+      publish_record(gLastDepthHandle, gLastDepthWidth, gLastDepthHeight, gLastDepthFormat, presented_frames());
    // The depth frame this copy belongs to, from the handoff written a moment
    // earlier in the same bind.
    out[7] = gGpuFrames;
@@ -4234,6 +4276,30 @@ static void copy_presented_colour(IDXGISwapChain *swap)
    }
    note_colour_stage(6, seen);
    texture->Release();
+}
+
+// The four-argument OM entry (slot 32).  The 8-arg UAV variant is not the call
+// this client binds its depth through - measured: 534k calls on slot 33, almost
+// all with no depth view - and the 4-arg body has its own signature, so it gets
+// its own export.  Same bookkeeping as the 8-arg entry, then the body replays
+// the client's original call and samples.
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord32(
+   ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
+   ID3D11DepthStencilView *depth)
+{
+   if (gPresentContext == nullptr && context != nullptr) {
+      context->AddRef();
+      InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
+   }
+   InterlockedExchangePointer(&gOmRecordDsv, static_cast<void *>(depth));
+   InterlockedIncrement(&gOmRecordCount);
+   publish_om_record();
+   record_dsv(context, depth, count, targets);
+   // The host seeds the slot's original entry; the body replays it and runs the
+   // same sampling the UAV route does.
+   if (gOriginalOMSet == nullptr && gHostSeed.originalOm != 0)
+      gOriginalOMSet = reinterpret_cast<void *>(gHostSeed.originalOm);
+   hook_om_set_targets(context, count, targets, depth);
 }
 
 extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
