@@ -909,6 +909,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // arriving one composition late, and falls back on its own: while it stops
       // arriving, the capture below is what the session sees again.
       const bool clientColour = !preview && feed.bridge_color(color);
+      // MV: colour and depth ride one control block.  When this fails the colour
+      // is coming from the pass ring instead, and the two records have no shared
+      // sequence to pair on - which is the drift.
+      if (!preview) {
+         static bool bridgeColourLogged = true;   // log the first state, even if absent
+         if (clientColour != bridgeColourLogged) {
+            bridgeColourLogged = clientColour;
+            if (log) std::fprintf(log, "COLOUR bridge=%s\n", clientColour ? "live" : "absent");
+         }
+      }
       static bool clientColourLogged = false;
       if (clientColour != clientColourLogged) {
          clientColourLogged = clientColour;
@@ -1214,10 +1224,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
                ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
             const char *depthStatusFormat = MS_STR(0x0304,
-               "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n");
+               "DEPTH status=%u reason=%s frame=%llu colour-frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n");
             std::fprintf(log, depthStatusFormat,
                static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
                static_cast<unsigned long long>(depth.frame),
+               static_cast<unsigned long long>(color.frame.index),
                depth.width, depth.height, depthReady ? 1U : 0U,
                depthReady && renderer->depth_validated() ? 1U : 0U,
                renderer->shared_depth_live() ? 1U : 0U, depthAge);

@@ -3106,6 +3106,9 @@ static std::uint64_t gSceneTop = 0;
 static std::uint64_t gSceneRight = 0;
 static std::uint64_t gSceneBottom = 0;
 static std::uint64_t gGpuFrames = 0;
+// One frame number for both records.  They used to count their own publishes,
+// so a reader could never tell which colour a depth surface belonged to.
+static std::uint64_t gFrameClock = 0;
 
 static std::uint64_t gpu_mode(std::uintptr_t page)
 {
@@ -3118,7 +3121,7 @@ static void publish_gpu_handoff(std::uintptr_t page)
    handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken));
    handle[1] = gGpuWidth;
    handle[2] = gGpuHeight;
-   handle[3] = ++gGpuFrames;
+   handle[3] = ++gFrameClock;
 }
 
 // Diagnostic: what the copy path actually sees.  A multisampled depth is the
@@ -3455,7 +3458,7 @@ static void publish_colour_handoff(std::uintptr_t page, unsigned slot)
    out[2] = gColourHeight;
    // The same number the depth handoff just published: the two surfaces then
    // always describe one client frame, not two.
-   out[3] = ++gColourFrames;
+   out[3] = gFrameClock;
    out[4] = static_cast<std::uint64_t>(gColourFormat);
    // The depth frame this copy belongs to, from the handoff written a moment
    // earlier in the same bind.
