@@ -1146,12 +1146,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // source; a missed key costs one frame of the same surface, never a different
    // depth.
    bool sharedHeld = false;
-   // Take the key only when a copy is actually going to be made.  With effects
-   // on the attachment is withheld and nothing is copied, so acquiring every
-   // frame just held the producer off for no reason - that is what starved the
-   // client's writes whenever this side was drawing steadily.
-   const bool willCopy = haveShared && sharedDepth_ != nullptr && exposeDriverDepth;
-   if (willCopy && sharedDepthOwnership_) {
+   if (haveShared && sharedDepthOwnership_) {
+      // Bounded, and its result no longer selects a different surface: a dead
+      // producer must not stall the consumer, and a live one must not be
+      // replaced by a stand-in mid-session.
+      // Six milliseconds rather than two. Two was short enough that a producer
+      // publishing late lost the key, the attachment kept the previous depth, and a
+      // depth-hungry effect (MXAO) smeared the difference across the frame as
+      // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
       sharedHeld = sharedDepthOwnership_->AcquireSync(0, 6) == S_OK;
    }
    // The capture path presents colour one frame after the client drew it, so the
