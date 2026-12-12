@@ -20,6 +20,19 @@ static DXGI_FORMAT color_format(TextureFormat format)
 }
 
 namespace {
+// Diagnostic: shift which depth frame is bound, in client frames.  0 binds the
+// colour's own frame.  -1 binds one older, +1 one newer.  Read from the
+// environment so a direction can be tested by restarting only the overlay.
+int depth_frame_offset()
+{
+   static const int offset = [] {
+      char value[16]{};
+      if (GetEnvironmentVariableA("PRISMSHADE_DEPTH_OFFSET", value, sizeof(value)) == 0) return 1;
+      return static_cast<int>(std::strtol(value, nullptr, 10));
+   }();
+   return offset;
+}
+
 OverlayRender *gLive = nullptr;
 }
 
@@ -41,6 +54,11 @@ ID3D11ShaderResourceView *overlay_depth_shader_view()
 {
    if (gLive == nullptr) return nullptr;
    return gLive->depth_shader_view();
+}
+
+int overlay_depth_offset()
+{
+   return depth_frame_offset();
 }
 
 // ReShade is loaded into this process, so its add-on can resolve this export and
@@ -826,7 +844,17 @@ void OverlayRender::match_depth_to_frame(std::uint64_t colourFrame)
       if (colourFrame != 0 && slot.frame != colourFrame) continue;
       if (best == ~0u || slot.frame >= depthSlots_[best].frame) best = index;
    }
-   if (best == ~0u) return;   // no surface for this frame yet; keep what is bound
+   // No surface on that exact frame (or an offset asked for one not yet
+   // published): take the newest that is not past the target.  Never bind a
+   // surface ahead of the requested frame - that is the skew itself.
+   if (best == ~0u && colourFrame != 0) {
+      for (unsigned index = 0; index < depthSlotCount_; ++index) {
+         const SharedDepthSlot &slot = depthSlots_[index];
+         if (slot.shared == nullptr || slot.frame > colourFrame) continue;
+         if (best == ~0u || slot.frame > depthSlots_[best].frame) best = index;
+      }
+   }
+   if (best == ~0u) return;   // every surface is ahead; keep what is bound
    if (best == activeDepthSlot_) return;
    SharedDepthSlot &slot = depthSlots_[best];
    sharedDepth_ = slot.shared;
@@ -1125,7 +1153,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // still there and is not being overwritten while it is bound.
    const bool ringColour = acquire_ring_color();
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
-   if (haveShared && colourFrame_ != 0) match_depth_to_frame(colourFrame_);
+   if (haveShared && colourFrame_ != 0) {
+      const long long target = static_cast<long long>(colourFrame_) + depth_frame_offset();
+      if (target > 0) match_depth_to_frame(static_cast<std::uint64_t>(target));
+   }
    directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
    ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()

@@ -341,5 +341,7 @@ private:
 // overlay is gone, so a stale add-on frame binds nothing rather than a dead
 // resource.
 ID3D11ShaderResourceView *overlay_depth_shader_view();
+// The depth-frame offset this session is running with, for the log.
+int overlay_depth_offset();
 
 }

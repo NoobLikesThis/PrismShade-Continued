@@ -1228,11 +1228,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             static ULONGLONG pairLoggedAt = 0;
             if (nowTick - pairLoggedAt >= 1000) {
                pairLoggedAt = nowTick;
-               std::fprintf(log, "PAIR colour-frame=%llu depth-frame=%llu bound-frame=%llu slots=%u active=%u\n",
+               std::fprintf(log, "PAIR colour-frame=%llu depth-frame=%llu bound-frame=%llu slots=%u active=%u offset=%d\n",
                   static_cast<unsigned long long>(renderer->colour_frame()),
                   static_cast<unsigned long long>(renderer->depth_frame()),
                   static_cast<unsigned long long>(renderer->bound_depth_frame()),
-                  renderer->depth_slot_count(), renderer->active_depth_slot());
+                  renderer->depth_slot_count(), renderer->active_depth_slot(), overlay_depth_offset());
                std::fflush(log);
             }
          }
