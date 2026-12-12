@@ -241,7 +241,7 @@ public:
    std::uint64_t colour_frame() const { return colourFrame_; }
    std::uint64_t depth_frame() const { return depthFrame_; }
    std::uint64_t bound_depth_frame() const
-   { return activeDepthSlot_ < depthSlotCount_ ? depthSlots_[activeDepthSlot_].frame : 0; }
+   { return depthCopyBound_ < 2 ? depthCopies_[depthCopyBound_].frame : 0; }
 private:
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
@@ -290,10 +290,6 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
-   // Measured client frame interval, from the colour records themselves, so the
-   // keyed-mutex wait follows the client's rate instead of a 60 fps constant.
-   std::uint64_t lastImportTick_ = 0;
-   double frameIntervalMs_ = 16.0;
    double presentCallMs_ = 0.0;
    std::uint64_t importCalls_ = 0;
    std::uint64_t importOk_ = 0;
@@ -345,7 +341,5 @@ private:
 // overlay is gone, so a stale add-on frame binds nothing rather than a dead
 // resource.
 ID3D11ShaderResourceView *overlay_depth_shader_view();
-// The depth-frame offset this session is running with, for the log.
-int overlay_depth_offset();
 
 }

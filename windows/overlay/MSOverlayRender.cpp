@@ -1,7 +1,6 @@
 #include "MSOverlayRender.h"
 
 #include <d3dcompiler.h>
-#include <algorithm>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -21,19 +20,6 @@ static DXGI_FORMAT color_format(TextureFormat format)
 }
 
 namespace {
-// Diagnostic: shift which depth frame is bound, in client frames.  0 binds the
-// colour's own frame.  -1 binds one older, +1 one newer.  Read from the
-// environment so a direction can be tested by restarting only the overlay.
-int depth_frame_offset()
-{
-   static const int offset = [] {
-      char value[16]{};
-      if (GetEnvironmentVariableA("PRISMSHADE_DEPTH_OFFSET", value, sizeof(value)) == 0) return 0;
-      return static_cast<int>(std::strtol(value, nullptr, 10));
-   }();
-   return offset;
-}
-
 OverlayRender *gLive = nullptr;
 }
 
@@ -55,11 +41,6 @@ ID3D11ShaderResourceView *overlay_depth_shader_view()
 {
    if (gLive == nullptr) return nullptr;
    return gLive->depth_shader_view();
-}
-
-int overlay_depth_offset()
-{
-   return depth_frame_offset();
 }
 
 // ReShade is loaded into this process, so its add-on can resolve this export and
@@ -352,18 +333,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // new one, and the bounded wait means a dead producer skips a frame, not the
    // overlay.
    release_held_colour();
-   // Wait for the producer for most of one client frame.  A fixed 6 ms was 36%
-   // of a frame at 60 fps but 87% at 144, so a faster client lost imports and
-   // skipped colour frames the depth never skipped.  The interval comes from the
-   // records themselves, so it follows whatever rate the client is running.
-   if (color.capturedMilliseconds != 0 && lastImportTick_ != 0
-      && color.capturedMilliseconds > lastImportTick_) {
-      frameIntervalMs_ = static_cast<double>(color.capturedMilliseconds - lastImportTick_);
-   }
-   lastImportTick_ = color.capturedMilliseconds;
-   const double waitMs = frameIntervalMs_ > 0.0
-      ? std::clamp(frameIntervalMs_ * 0.75, 2.0, 12.0) : 6.0;
-   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, static_cast<DWORD>(waitMs));
+   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
    if (lastResult_ != S_OK) {
       ++importBusy_;
       // Never keep sampling a surface whose key we do not hold: that is tearing.
@@ -704,10 +674,6 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    for (unsigned index = 0; index < depthSlotCount_; ++index) {
       SharedDepthSlot &slot = depthSlots_[index];
       if (slot.handle != header.drawVertices) continue;
-      // The client rotates surfaces, so each handle comes back on a later frame:
-      // the tag has to move with it or selection is against the frame the
-      // surface was first opened on.
-      slot.frame = header.frame;
       sharedDepth_ = slot.shared;
       sharedDepthSrv_ = slot.view;
       sharedDepthOwnership_ = slot.ownership;
@@ -856,17 +822,7 @@ void OverlayRender::match_depth_to_frame(std::uint64_t colourFrame)
       if (colourFrame != 0 && slot.frame != colourFrame) continue;
       if (best == ~0u || slot.frame >= depthSlots_[best].frame) best = index;
    }
-   // No surface on that exact frame (or an offset asked for one not yet
-   // published): take the newest that is not past the target.  Never bind a
-   // surface ahead of the requested frame - that is the skew itself.
-   if (best == ~0u && colourFrame != 0) {
-      for (unsigned index = 0; index < depthSlotCount_; ++index) {
-         const SharedDepthSlot &slot = depthSlots_[index];
-         if (slot.shared == nullptr || slot.frame > colourFrame) continue;
-         if (best == ~0u || slot.frame > depthSlots_[best].frame) best = index;
-      }
-   }
-   if (best == ~0u) return;   // every surface is ahead; keep what is bound
+   if (best == ~0u) return;   // no surface for this frame yet; keep what is bound
    if (best == activeDepthSlot_) return;
    SharedDepthSlot &slot = depthSlots_[best];
    sharedDepth_ = slot.shared;
@@ -1158,17 +1114,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The client's own frame, written into a surface this process owns: one hop,
    // no capture.  A client that has not attached, or a slot whose key is held,
    // falls back to the capture that is already running.
-   // Bind the depth whose client frame is exactly the colour's.  Colour is read
-   // at the top of this pass and depth later, so without this a publish landing
-   // between the two reads puts depth one frame ahead - the residual offset.
-   // The ring holds every surface the client has written, so the matching one is
-   // still there and is not being overwritten while it is bound.
    const bool ringColour = acquire_ring_color();
-   const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
-   if (haveShared && colourFrame_ != 0) {
-      const long long target = static_cast<long long>(colourFrame_) + depth_frame_offset();
-      if (target > 0) match_depth_to_frame(static_cast<std::uint64_t>(target));
-   }
    directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
    ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
@@ -1184,6 +1130,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The copy runs whenever a producer exists, even while the attachment is
    // withheld: ReShade must sample a private surface, never the client's live
    // one, which it writes at the same time.
+   const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
    if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
