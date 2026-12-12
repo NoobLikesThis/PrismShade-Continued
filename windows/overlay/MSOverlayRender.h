@@ -99,34 +99,21 @@ public:
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const
    {
-      // A client that disconnected leaves its last shared depth open. Once the
-      // producer stops, the attachment is cleared; effects must sample that, not
-      // the stale buffer that was on screen when the session ended.
+      // The client's own depth surface, sampled where it lives.  That is what MV
+      // binds: the game's buffer, not a copy and not a resampled stand-in, so the
+      // effect reads the same pixels the frame was rendered with.  Its size may
+      // differ from the colour (measured 1920x1009 against 1080) - normalised UVs
+      // map it onto the frame correctly, which a 1:1 copy cannot do.
+      if (sharedDepthSrv_ != nullptr) return sharedDepthSrv_.Get();
       if (!depthFresh_) return outputDepthSrv_.Get();
-      // While the output is scaled, the colour on screen is one capture behind the
-      // depth the client just published. An effect that reads depth (a rim light,
-      // an AO pass) would draw against the next frame and sit one edge off. The
-      // mirror below keeps the pair on the same frame.
-      // While ReShade's effects are on the driver attachment is withheld, so the
-      // held copy is no longer refreshed: handing it to an effect would blur
-      // against the frame that was up when effects were switched on.  Effects
-      // get the live surface; the held copy is the driver's timing, kept for
-      // when the attachment is exposed again.
-      // With the colour one capture behind, the matching depth is the held
-      // copy - and it is refreshed every frame now, whether the attachment is
-      // exposed or not, so it is no longer the frozen frame that broke DOF.
-      if (directColour_) return outputDepthSrv_.Get();
-      // The ring presents the client's current frame, so its depth is the
-      // current one too; only the capture path needs the held pair.
-      if (!directColour_ && upscale_ && depthCopyBound_ < 2
-         && depthCopies_[depthCopyBound_].view != nullptr) {
-         return depthCopies_[depthCopyBound_].view.Get();
-      }
       return outputDepthSrv_.Get();
    }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
+   // Whether the surface handed to ReShade as DEPTH is the client's own, with a
+   // shader view that was created successfully.
+   bool depth_view_bound() const { return sharedDepthSrv_ != nullptr; }
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
