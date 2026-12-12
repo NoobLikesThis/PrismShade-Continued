@@ -7103,10 +7103,23 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      // The swapchain object is not part of this route: the vtable is what the
-      // scan identifies, so the fourth word stays zero.
+      // The live swapchain object goes in the fourth word.  The vtable sweep finds
+      // nothing on this client, but the object is discoverable: the injector learns
+      // a swapchain's vtable from its own probe chain and finds the object whose
+      // first qword is that vtable.  MV's client-side payload needs that object.
+      std::uint64_t chainObject = haveSeed ? previousSeed[3] : 0;
+      {
+         std::uint64_t found = 0;
+         if (manual_map_find_swapchain(pid, &found) && found != 0) {
+            chainObject = found;
+            log("PATCHOM swapchain object=0x%llx\n",
+               static_cast<unsigned long long>(chainObject));
+         } else {
+            log("PATCHOM swapchain not-found\n");
+         }
+      }
       const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, 0, forward };
+         static_cast<std::uint64_t>(bridgeBytes), original, chainObject, forward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
@@ -7266,7 +7279,18 @@ bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain)
       return false;
    }
    DWORD64 object = 0;
-   const DWORD64 present = discover_remote_present(process, pid, &object);
+   DWORD64 present = 0;
+   // The scan walks the target's address space, and a region that changes between
+   // the query and the read faults.  It must not take the injector with it: a
+   // failed discovery means "seed nothing and carry on", not "no depth at all".
+   __try {
+      present = discover_remote_present(process, pid, &object);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      log("MANUALMAP find-swapchain faulted code=%08lx\x0a",
+         static_cast<unsigned long>(GetExceptionCode()));
+      present = 0;
+      object = 0;
+   }
    CloseHandle(process);
    if (present == 0 || object == 0) return false;
    if (swapchain != nullptr) *swapchain = object;
