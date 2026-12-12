@@ -127,10 +127,6 @@ public:
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
-   // Footprint of the scene inside the depth target, in the probe's 64x36 grid.
-   void measure_depth_bounds(bool on) { probe_.measure(on); }
-   bool depth_bounds(unsigned &left, unsigned &top, unsigned &right, unsigned &bottom) const
-   { return probe_.bounds(left, top, right, bottom); }
    // Whether DXGI accepted a frame queue of one.
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }

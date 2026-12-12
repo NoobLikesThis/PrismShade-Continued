@@ -78,7 +78,7 @@ bool DepthProbe::initialize(ID3D11Device *device)
 bool DepthProbe::tick(ID3D11Device *device, ID3D11DeviceContext *context,
    ID3D11VertexShader *vertex, ID3D11ShaderResourceView *depth)
 {
-   if (verified_ && !measuring_) return true;
+   if (verified_) return true;
    if (!device || !context || !vertex || !depth) return false;
 
    if (pending_) {
@@ -95,27 +95,6 @@ bool DepthProbe::tick(ID3D11Device *device, ID3D11DeviceContext *context,
                kWidth * sizeof(float));
          }
          context->Unmap(staging_.Get(), 0);
-         // Where the scene actually is inside the depth target.  The rest of a
-         // downscaled target is the cleared far value.
-         {
-            unsigned left = kWidth, top = kHeight, right = 0, bottom = 0;
-            for (unsigned y = 0; y < kHeight; ++y) {
-               for (unsigned x = 0; x < kWidth; ++x) {
-                  if (samples[static_cast<std::size_t>(y) * kWidth + x] >= 0.999f) continue;
-                  if (x < left) left = x;
-                  if (x > right) right = x;
-                  if (y < top) top = y;
-                  if (y > bottom) bottom = y;
-               }
-            }
-            if (right >= left && bottom >= top) {
-               boundLeft_ = left;
-               boundTop_ = top;
-               boundRight_ = right + 1;
-               boundBottom_ = bottom + 1;
-               boundsValid_ = true;
-            }
-         }
          verified_ = has_scene_depth(samples.data(), samples.size());
          if (verified_) {
             last_ = S_OK;

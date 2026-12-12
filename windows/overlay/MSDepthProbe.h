@@ -32,19 +32,6 @@ public:
    // validated frame is enough to know the handoff is real, and re-validating
    // every frame would only re-prove it.
    bool validated() const { return verified_; }
-   // Footprint of the scene inside the depth image, in the 64x36 sample grid:
-   // a client that renders the scene at a lower internal resolution fills only
-   // part of the target.  False until a measurement has landed.
-   void measure(bool on) { measuring_ = on; }
-   bool bounds(unsigned &left, unsigned &top, unsigned &right, unsigned &bottom) const
-   {
-      if (!boundsValid_) return false;
-      left = boundLeft_;
-      top = boundTop_;
-      right = boundRight_;
-      bottom = boundBottom_;
-      return true;
-   }
    HRESULT result() const { return last_; }
    // Drops the target and the result, for a device change.
    void reset();
@@ -68,9 +55,6 @@ private:
    Pointer<ID3D11Texture2D> staging_;
    bool pending_ = false;
    bool verified_ = false;
-   bool measuring_ = false;
-   bool boundsValid_ = false;
-   unsigned boundLeft_ = 0, boundTop_ = 0, boundRight_ = 0, boundBottom_ = 0;
    HRESULT last_ = S_OK;
    std::chrono::steady_clock::time_point next_{};
 };
