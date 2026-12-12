@@ -290,6 +290,10 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
+   // Measured client frame interval, from the colour records themselves, so the
+   // keyed-mutex wait follows the client's rate instead of a 60 fps constant.
+   std::uint64_t lastImportTick_ = 0;
+   double frameIntervalMs_ = 16.0;
    double presentCallMs_ = 0.0;
    std::uint64_t importCalls_ = 0;
    std::uint64_t importOk_ = 0;

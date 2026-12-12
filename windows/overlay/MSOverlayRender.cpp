@@ -1,6 +1,7 @@
 #include "MSOverlayRender.h"
 
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -351,7 +352,18 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // new one, and the bounded wait means a dead producer skips a frame, not the
    // overlay.
    release_held_colour();
-   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
+   // Wait for the producer for most of one client frame.  A fixed 6 ms was 36%
+   // of a frame at 60 fps but 87% at 144, so a faster client lost imports and
+   // skipped colour frames the depth never skipped.  The interval comes from the
+   // records themselves, so it follows whatever rate the client is running.
+   if (color.capturedMilliseconds != 0 && lastImportTick_ != 0
+      && color.capturedMilliseconds > lastImportTick_) {
+      frameIntervalMs_ = static_cast<double>(color.capturedMilliseconds - lastImportTick_);
+   }
+   lastImportTick_ = color.capturedMilliseconds;
+   const double waitMs = frameIntervalMs_ > 0.0
+      ? std::clamp(frameIntervalMs_ * 0.75, 2.0, 12.0) : 6.0;
+   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, static_cast<DWORD>(waitMs));
    if (lastResult_ != S_OK) {
       ++importBusy_;
       // Never keep sampling a surface whose key we do not hold: that is tearing.
