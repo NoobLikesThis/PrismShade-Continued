@@ -3981,20 +3981,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       } __except (EXCEPTION_EXECUTE_HANDLER) {
       }
    }
-   // The presented frame, copied here - outside Present - once per present, in
-   // the same call as the depth copy so the two describe one client frame.
-   {
-      static LONG copiedPresents = 0;
-      const LONG presents = present_colour_count();
-      IDXGISwapChain *presenting = static_cast<IDXGISwapChain *>(presenting_swapchain());
-      if (presenting != nullptr && presents != copiedPresents) {
-         copiedPresents = presents;
-         __try {
-            copy_presented_colour(presenting);
-         } __except (EXCEPTION_EXECUTE_HANDLER) {
-         }
-      }
-   }   if (gPresentContext == nullptr && context != nullptr) {
+   if (gPresentContext == nullptr && context != nullptr) {
       context->AddRef();
       InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
    }
@@ -4078,11 +4065,39 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // Depth is always published at the bind: that is the route that has
          // worked in every session.  The Present copy can add a same-frame depth
          // later, but it must never be the only source.
-         if (mode != 3) gpu_copy_depth(context, depth);
+         // One depth copy per frame, at the frame boundary the colour copy uses:
+         // the first bind after a present.  Copying on every bind made the newest
+         // depth the last bind of the frame - after rendering - while the colour was
+         // still the previous present, so the two were a frame apart no matter what
+         // frame number they carried.
+         static LONG depthPresents = -1;
+         {
+            const LONG framePresents = present_colour_count();
+            if (mode != 3 && framePresents != depthPresents) {
+               depthPresents = framePresents;
+               gpu_copy_depth(context, depth);
+            }
+         }
          // Always: the counter is the frame-rate baseline for every mode, and
          // the handle simply reads zero until a shared surface exists.
          publish_gpu_handoff(page);
-         gColourAfterFrameBind = true;
+         // Colour is copied immediately after the depth publish, in this same call:
+         // the record then carries the frame number the depth just published, so the
+         // overlay pairs images from one frame instead of colour N with depth N-1.
+         // No second depth copy - a duplicate cost 118 fps -> 4.
+         {
+            static LONG copiedPresents = 0;
+            const LONG presents = present_colour_count();
+            IDXGISwapChain *presenting =
+               static_cast<IDXGISwapChain *>(presenting_swapchain());
+            if (presenting != nullptr && presents != copiedPresents) {
+               copiedPresents = presents;
+               __try {
+                  copy_presented_colour(presenting);
+               } __except (EXCEPTION_EXECUTE_HANDLER) {
+               }
+            }
+         }         gColourAfterFrameBind = true;
          publish_colour_sync(page);
          const bool shared = gGpuToken != nullptr;
          if (mode == 2) sample_depth_probe(context, depth);

@@ -7095,31 +7095,17 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       && bridge != 0;
    bool seedWritten = false;
    if (haveBridge) {
-      // A re-arm can run while the hook is already live.  If this scan found no
-      // table (slot 8 is now our body), the forward address has to be carried
-      // over: zeroing it under a live hook answers E_FAIL on the next Present.
+      // A re-arm can run while the hook is already live.  If a scan found no table
+      // (slot 8 is now our body), the forward address has to be carried over:
+      // zeroing it under a live hook answers E_FAIL on the next Present.
       std::uint64_t previousSeed[5]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      // The live swapchain object goes in the fourth word.  The vtable sweep finds
-      // nothing on this client, but the object is discoverable: the injector learns
-      // a swapchain's vtable from its own probe chain and finds the object whose
-      // first qword is that vtable.  MV's client-side payload needs that object.
-      std::uint64_t chainObject = haveSeed ? previousSeed[3] : 0;
-      {
-         std::uint64_t found = 0;
-         if (manual_map_find_swapchain(pid, &found) && found != 0) {
-            chainObject = found;
-            log("PATCHOM swapchain object=0x%llx\n",
-               static_cast<unsigned long long>(chainObject));
-         } else {
-            log("PATCHOM swapchain not-found\n");
-         }
-      }
       const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original, chainObject, forward };
+         static_cast<std::uint64_t>(bridgeBytes), original,
+         haveSeed ? previousSeed[3] : 0, forward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
@@ -7147,7 +7133,28 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(hook),
       static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
       written ? 1U : 0U);
-   // Last, and only with the seed in place: a hook that went live before
+   // The swapchain object is found here, after the OM slot is live.  The scan walks
+   // the whole address space and may fault; depth must never wait on it, which is
+   // exactly what happened when this ran first - a failed scan cost the session its
+   // depth as well as its colour.
+   if (haveBridge) {
+      std::uint64_t found = 0;
+      if (manual_map_find_swapchain(pid, &found) && found != 0) {
+         std::uint64_t seed[5]{};
+         if (read_remote(process.get(),
+                reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
+            seed[3] = found;
+            if (write_remote(process.get(),
+                   reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
+               seedWritten = true;
+               log("PATCHOM swapchain object=0x%llx\n",
+                  static_cast<unsigned long long>(found));
+            }
+         }
+      } else {
+         log("PATCHOM swapchain not-found\n");
+      }
+   }   // Last, and only with the seed in place: a hook that went live before
    // gHostSeed.originalPresent was written would answer E_FAIL on the first
    // Present and take the client with it.
    if (written && havePresentHook && seedWritten && !presentSlots.empty()) {
