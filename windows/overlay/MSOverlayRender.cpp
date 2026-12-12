@@ -674,6 +674,10 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    for (unsigned index = 0; index < depthSlotCount_; ++index) {
       SharedDepthSlot &slot = depthSlots_[index];
       if (slot.handle != header.drawVertices) continue;
+      // The client rotates surfaces, so each handle comes back on a later frame:
+      // the tag has to move with it or selection is against the frame the
+      // surface was first opened on.
+      slot.frame = header.frame;
       sharedDepth_ = slot.shared;
       sharedDepthSrv_ = slot.view;
       sharedDepthOwnership_ = slot.ownership;
@@ -1114,7 +1118,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The client's own frame, written into a surface this process owns: one hop,
    // no capture.  A client that has not attached, or a slot whose key is held,
    // falls back to the capture that is already running.
+   // Bind the depth whose client frame is exactly the colour's.  Colour is read
+   // at the top of this pass and depth later, so without this a publish landing
+   // between the two reads puts depth one frame ahead - the residual offset.
+   // The ring holds every surface the client has written, so the matching one is
+   // still there and is not being overwritten while it is bound.
    const bool ringColour = acquire_ring_color();
+   const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
+   if (haveShared && colourFrame_ != 0) match_depth_to_frame(colourFrame_);
    directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
    ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
@@ -1130,7 +1141,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The copy runs whenever a producer exists, even while the attachment is
    // withheld: ReShade must sample a private surface, never the client's live
    // one, which it writes at the same time.
-   const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
    if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the

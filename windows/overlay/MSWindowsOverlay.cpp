@@ -1146,8 +1146,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER importEnd{};
          QueryPerformanceCounter(&importStart);
          const bool imported = renderer->import_color(color);
-         // Same instant as the colour: the depth the pair is drawn from.
-         if (imported) renderer->capture_depth_snapshot();
          QueryPerformanceCounter(&importEnd);
          {
             static double importMsTotal = 0.0;

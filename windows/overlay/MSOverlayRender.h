@@ -241,7 +241,7 @@ public:
    std::uint64_t colour_frame() const { return colourFrame_; }
    std::uint64_t depth_frame() const { return depthFrame_; }
    std::uint64_t bound_depth_frame() const
-   { return depthCopyBound_ < 2 ? depthCopies_[depthCopyBound_].frame : 0; }
+   { return activeDepthSlot_ < depthSlotCount_ ? depthSlots_[activeDepthSlot_].frame : 0; }
 private:
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
