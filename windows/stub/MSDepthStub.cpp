@@ -4254,8 +4254,17 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      publish_colour_handoff(page, slot);
-      publish_colour_source(page, 2);
+      // One frame late on purpose: at 120 Hz the depth copied at this boundary is
+      // the previous frame's, while the buffer just presented is the current one.
+      // Publishing the slot filled last time pairs the two images that belong to
+      // one frame, which is the trade accepted: everything one frame behind,
+      // together, rather than colour live and depth a frame out.
+      static unsigned pendingPublish = ~0u;
+      if (pendingPublish != ~0u) {
+         publish_colour_handoff(page, pendingPublish);
+         publish_colour_source(page, 2);
+      }
+      pendingPublish = slot;
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
       texture->Release();

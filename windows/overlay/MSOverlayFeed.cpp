@@ -376,7 +376,19 @@ void OverlayFeed::receive_bridge()
                const std::uint64_t depthDelta = sync[0] - previousDepthFrames;
                const std::uint64_t colourDelta = sync[1] - previousColourFrames;
                previousDepthFrames = sync[0];
-               previousColourFrames = sync[1];
+
+               // The measurement that ends the guessing: the frame id the colour
+               // record carries and the one the depth record carries, every second.
+               // Equal means the overlay is reading one client frame; a constant
+               // difference names which surface is late and by how much.
+               if (log_) {
+                  std::fprintf(log_,
+                     "ALIGN colour-frame=%llu depth-frame=%llu delta=%lld\n",
+                     static_cast<unsigned long long>(colour[3]),
+                     static_cast<unsigned long long>(gpu[3]),
+                     static_cast<long long>(colour[3]) - static_cast<long long>(gpu[3]));
+                  std::fflush(log_);
+               }               previousColourFrames = sync[1];
                syncLoggedAt = syncNow;
                // Real pairing measure: live depth binds minus the depth bind the
                // last colour copy was tagged with.  One displayed frame is ~3
