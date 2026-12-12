@@ -3475,46 +3475,20 @@ static void record_frame_depth(ID3D11DepthStencilView *view)
 // handoff a few lines later: the two records cannot describe different frames.
 // A depth published at a mid-frame bind is always one frame ahead of the colour
 // that arrives at the end of that frame - the offset that scales with frame time.
-// Copies the frame's scene depth into a shared surface.  No publish here: the
-// colour of the frame this depth belongs to is the one copied on the previous
-// frame, and the pair is published together below.
-static void publish_colour_handoff(std::uintptr_t page, unsigned slot);
-// Colour slot published on the NEXT frame: its content is the picture the depth
-// copied at that frame's end belongs to, so the pair is one frame, together.
-static volatile LONG gPresentDepthCopiedNow = 0;
-static volatile LONG gFramePresentDepthReady = 0;
-static unsigned gColourSlotPrev = ~0u;
-
-static bool copy_frame_depth_now(ID3D11DeviceContext *context)
+static void publish_frame_depth(ID3D11DeviceContext *context)
 {
    const std::uintptr_t page = static_cast<std::uintptr_t>(
       gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
-   if (page == 0 || context == nullptr) return false;
+   if (page == 0 || context == nullptr) return;
    ID3D11Texture2D *texture = gFrameDepthTexture != nullptr ? gFrameDepthTexture : gSelected;
-   if (texture == nullptr) return false;
-   if (gpu_mode(page) == 3) return false;   // count-only mode: no copies
+   if (texture == nullptr) return;
+   if (gpu_mode(page) == 3) return;   // count-only mode: no copies
+   ++gFrameClock;
    // The copy consumes its reference; the recorded surface keeps its own.
    texture->AddRef();
    gpu_copy_depth_texture(context, texture);
-   return true;
-}
-
-// One frame, one number: the depth copied now, the colour copied on the previous
-// frame.  The depth read at a frame's end still holds the frame before it, so the
-// previous colour is the picture that depth belongs to.  Both records then
-// describe the same client frame, one frame behind - together.
-static void publish_colour_depth_pair(std::uintptr_t page, unsigned slot,
-   ID3D11DeviceContext *context)
-{
-   const bool haveDepth = copy_frame_depth_now(context);
-   if (gColourSlotPrev != ~0u) {
-      ++gFrameClock;
-      if (haveDepth) publish_gpu_handoff(page);
-      publish_colour_handoff(page, gColourSlotPrev);
-      // Only stand the bind publish down once a depth copy actually landed.
-      if (haveDepth) InterlockedExchange(&gFramePublishLive, 1);
-   }
-   gColourSlotPrev = slot;
+   publish_gpu_handoff(page);
+   InterlockedExchange(&gFramePublishLive, 1);
 }
 
 // ---- colour handoff --------------------------------------------------------
@@ -3529,9 +3503,10 @@ constexpr unsigned kColourSlots = 5;
 static ID3D11Texture2D *gColourShared[kColourSlots] = {};
 static IDXGIKeyedMutex *gColourOwnership[kColourSlots] = {};
 static HANDLE gColourToken[kColourSlots] = {};
+// Colour captured at the end of the previous frame, published together with the
+// depth copied at the next frame's first bind - one frame, one number.
+static unsigned gColourPendingSlot = ~0u;
 static unsigned gColourSlot = 0;
-// Colour slot published on the NEXT frame: its content is the picture the depth
-// copied at that frame's end belongs to.
 // The client frame the last display-format (composite/UI) copy covered, so the
 // scene fallback knows not to shadow it.
 static std::uint64_t gColourDisplayFrame = 0;
@@ -3863,8 +3838,9 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    }
    gColourOwnership[slot]->ReleaseSync(0);
    gColourSlot = (gColourSlot + 1) % kColourSlots;
-   // Depth and colour leave as one frame, one number.
-   publish_colour_depth_pair(base, slot, context);
+   // Hold the colour; it is published with the depth of this frame, copied at
+   // the first bind of the NEXT frame while the target is still this frame.
+   gColourPendingSlot = slot;
    publish_colour_source(base, 1);
    gColourDisplayFrame = gGpuFrames;
    gColourAfterFrameBind = false;
@@ -4176,7 +4152,20 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // Deferred to the frame-end publish once that has run even once: a bind
          // is mid-frame, and a depth published there is a frame ahead of the
          // colour that arrives when the frame finishes.
-         if (mode != 3 && gFramePublishLive == 0) gpu_copy_depth(context, depth);
+         // A colour captured at the end of the previous frame is waiting.  Copy
+         // the depth NOW, at the first bind of this frame, while the target still
+         // holds the finished previous frame - at the frame end the client may
+         // already be rendering into it, which is a depth that leads the colour.
+         if (mode != 3 && gColourPendingSlot != ~0u) {
+            ++gFrameClock;
+            gpu_copy_depth(context, depth);
+            publish_gpu_handoff(page);
+            publish_colour_handoff(page, gColourPendingSlot);
+            gColourPendingSlot = ~0u;
+            InterlockedExchange(&gFramePublishLive, 1);
+         } else if (mode != 3 && gFramePublishLive == 0) {
+            gpu_copy_depth(context, depth);
+         }
          // Always: the counter is the frame-rate baseline for every mode, and
          // the handle simply reads zero until a shared surface exists.
          if (gFramePublishLive == 0) publish_gpu_handoff(page);
@@ -4332,8 +4321,8 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      // Depth and colour leave as one frame, one number.
-      publish_colour_depth_pair(page, slot, context);
+      // Hold the colour for the pair published on the next frame's first bind.
+      gColourPendingSlot = slot;
       publish_colour_source(page, 2);
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
@@ -4375,10 +4364,7 @@ static void publish_present_depth()
       gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
    if (page == 0) return;
    if (gpu_mode(page) == 3) return;   // count-only mode: no copies
-   // Present path: copy the depth here; the colour copy in the same hook publishes
-   // the pair with the previous frame's colour.
-   gPresentDepthCopiedNow = copy_frame_depth_now(gContext) ? 1 : 0;
-   InterlockedExchange(&gFramePresentDepthReady, gPresentDepthCopiedNow);
+   publish_frame_depth(gContext);
 }
 
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
