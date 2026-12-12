@@ -3122,6 +3122,11 @@ static std::uint64_t gGpuFrames = 0;
 // DXGI reporting its own count: this client never enters the Present slot we
 // patch, and a clock that stalled at 0 took the handoff down with it.
 static std::uint64_t gFrameClock = 0;
+// Diagnostics for the frame-boundary path: how many calls entered a Present hook,
+// and how many of those copies published.  Both zero means the hook is not on the
+// function this client calls, which is what a composite colour source says.
+static volatile LONG gPresentHooks = 0;
+static volatile LONG gPresentCopyOk = 0;
 
 // The bridge word the host seeds to select the depth path.
 static std::uint64_t gpu_mode(std::uintptr_t page)
@@ -3136,6 +3141,10 @@ static void publish_gpu_handoff(std::uintptr_t page)
    handle[1] = gGpuWidth;
    handle[2] = gGpuHeight;
    handle[3] = gFrameClock;
+   // Diagnostics the reader logs: whether Present is entered at all, and whether
+   // the presented-buffer copy lands.  Their absence explains a composite source.
+   handle[5] = static_cast<std::uint64_t>(gPresentHooks);
+   handle[6] = static_cast<std::uint64_t>(gPresentCopyOk);
    // Local bind counter, kept only for the copy gates ("a bind happened since"),
    // never published: the reader pairs on the frame number above.
    ++gGpuFrames;
@@ -3477,18 +3486,40 @@ static void record_frame_depth(ID3D11DepthStencilView *view)
 // handoff a few lines later: the two records cannot describe different frames.
 // A depth published at a mid-frame bind is always one frame ahead of the colour
 // that arrives at the end of that frame - the offset that scales with frame time.
+static bool copy_frame_depth(ID3D11DeviceContext *context)
+{
+   const std::uintptr_t page = static_cast<std::uintptr_t>(
+      gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
+   if (page == 0 || context == nullptr) return false;
+   ID3D11Texture2D *texture = gFrameDepthTexture != nullptr ? gFrameDepthTexture : gSelected;
+   if (texture == nullptr) return false;
+   if (gpu_mode(page) == 3) return false;   // count-only mode: no copies
+   // The copy consumes its reference; the recorded surface keeps its own.
+   texture->AddRef();
+   gpu_copy_depth_texture(context, texture);
+   return true;
+}
+
+static void publish_colour_handoff(std::uintptr_t page, unsigned slot);
+
+// Publishes the pair as one frame: the depth copied now, the colour copied on the
+// previous frame.  The depth read at a frame's end still holds the frame before
+// it, so the previous colour copy is the one it belongs to.  Both records carry
+// the same number, and both sides are one frame behind - together.
+static void publish_frame_pair(std::uintptr_t page, unsigned colourSlot, bool haveDepth)
+{
+   ++gFrameClock;
+   if (haveDepth) publish_gpu_handoff(page);
+   publish_colour_handoff(page, colourSlot);
+   InterlockedExchange(&gFramePublishLive, 1);
+}
+
 static void publish_frame_depth(ID3D11DeviceContext *context)
 {
    const std::uintptr_t page = static_cast<std::uintptr_t>(
       gHostSeed.bridgeBase != 0 ? gHostSeed.bridgeBase : gBridge.base);
    if (page == 0 || context == nullptr) return;
-   ID3D11Texture2D *texture = gFrameDepthTexture != nullptr ? gFrameDepthTexture : gSelected;
-   if (texture == nullptr) return;
-   if (gpu_mode(page) == 3) return;   // count-only mode: no copies
-   ++gFrameClock;
-   // The copy consumes its reference; the recorded surface keeps its own.
-   texture->AddRef();
-   gpu_copy_depth_texture(context, texture);
+   if (!copy_frame_depth(context)) return;
    publish_gpu_handoff(page);
    InterlockedExchange(&gFramePublishLive, 1);
 }
@@ -3506,6 +3537,9 @@ static ID3D11Texture2D *gColourShared[kColourSlots] = {};
 static IDXGIKeyedMutex *gColourOwnership[kColourSlots] = {};
 static HANDLE gColourToken[kColourSlots] = {};
 static unsigned gColourSlot = 0;
+// Colour slot published on the NEXT frame: its content belongs to the same frame
+// as the depth copied at that frame's end, so the pair is one frame behind.
+static unsigned gColourSlotPrev = ~0u;
 // The client frame the last display-format (composite/UI) copy covered, so the
 // scene fallback knows not to shadow it.
 static std::uint64_t gColourDisplayFrame = 0;
@@ -4308,11 +4342,15 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      // The frame's depth, published in the same call as its colour.
-      publish_frame_depth(context);
-      publish_colour_handoff(page, slot);
+      const bool haveDepth = copy_frame_depth(context);
+      // Publish the pair as one frame: the depth copied now (the frame that just
+      // ended) with the colour copied on the previous frame, which is the frame
+      // that depth belongs to.  One frame behind, both sides together.
+      if (gColourSlotPrev != ~0u) publish_frame_pair(page, gColourSlotPrev, haveDepth);
+      gColourSlotPrev = slot;
       publish_colour_source(page, 2);
       InterlockedExchange(&gPresentColourLive, 1);
+      InterlockedIncrement(&gPresentCopyOk);
       note_colour_stage(13, seen);
       texture->Release();
       return;
@@ -4357,6 +4395,7 @@ static void publish_present_depth()
 
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
+   InterlockedIncrement(&gPresentHooks);
    __try { publish_present_depth(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
    __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
    if (gHostSeed.originalPresent != 0) {
@@ -4377,6 +4416,7 @@ static HRESULT(STDMETHODCALLTYPE *gOriginalPresent1)(IDXGISwapChain1 *, UINT, UI
 static HRESULT STDMETHODCALLTYPE hook_present1(IDXGISwapChain1 *swap, UINT sync, UINT flags,
    const DXGI_PRESENT_PARAMETERS *parameters)
 {
+   InterlockedIncrement(&gPresentHooks);
    __try { publish_present_depth(); } __except (EXCEPTION_EXECUTE_HANDLER) {}
    __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
    if (gOriginalPresent1 != nullptr) return gOriginalPresent1(swap, sync, flags, parameters);

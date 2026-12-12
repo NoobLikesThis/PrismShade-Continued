@@ -446,7 +446,7 @@ void OverlayFeed::receive_bridge()
       // MISC_SHARED texture every frame and publishes the legacy shared handle.
       // The renderer opens it once and samples it straight off the GPU, so the
       // 32x18 grid below is only a fallback for a host that never got a surface.
-      std::uint64_t gpu[4]{};
+      std::uint64_t gpu[8]{};
       SIZE_T gpuRead = 0;
       // The pass ring carries depth packets; it is drained after colour so its
       // cost never delays the colour read at the top of the pass, and only every
@@ -513,8 +513,7 @@ void OverlayFeed::receive_bridge()
             depthAvailable_ = true;
             bridgeFresh_ = true;
          }
-         if (log_ && gpuLogged != gpu[0]) {
-            gpuLogged = gpu[0];
+         if (log_ && gpuLogged != gpu[0]) {            gpuLogged = gpu[0];
             std::fprintf(log_, "BRIDGE gpu handle=0x%llx %ux%u\n",
                static_cast<unsigned long long>(gpu[0]), frame.width, frame.height);
             std::fflush(log_);
