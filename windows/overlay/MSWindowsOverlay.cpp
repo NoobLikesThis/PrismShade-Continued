@@ -914,10 +914,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // arriving one composition late, and falls back on its own: while it stops
       // arriving, the capture below is what the session sees again.
       const bool clientColour = !preview && feed.bridge_color(color);
+      // Once client colour has arrived, a transient gap must not re-arm the
+      // capture: the release below then fights the fallback above and the capture
+      // starts and stops every pass (measured 6000 attempts in 90 seconds).  A
+      // gap longer than three seconds is a real loss and does fall back.
+      static ULONGLONG colourSeenTick = 0;
+      if (clientColour) colourSeenTick = GetTickCount64();
+      const bool colourLost = GetTickCount64() - colourSeenTick > 3000;
+      if (!windowCapture && colorFeedWanted && feed.color_error() != 0
+         && GetTickCount64() - started > 6000 && colourLost) {
+         std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
+            static_cast<unsigned long long>(GetTickCount64() - started));
+         if (begin_window_capture()) {
+            windowCapture = true;
+            colorFeedWanted = false;
+            pacer.set_refresh_interval(refresh_interval_seconds(window));
+         }
+      }
       // Client colour beats a window grab: the grab is a compositor frame late,
       // which is invisible at 60 and two client frames at 120.  Abandon capture
       // the moment the client's own surface arrives.
-      if (windowCapture && !preview && feed.bridge_color(color)) {
+      if (windowCapture && clientColour) {
          std::fprintf(log, "CAPTURE released: client colour live\
 ");
          std::fflush(log);
