@@ -196,6 +196,11 @@ private:
    SharedDepthSlot depthSlots_[4];
    unsigned depthSlotCount_ = 0;
    unsigned activeDepthSlot_ = ~0u;
+   // The last handle offered that was not already held, and what opening it
+   // returned: a second surface that fails to open would otherwise look
+   // exactly like a producer that only ever publishes one.
+   std::uint64_t sharedAttemptHandle_ = 0;
+   long sharedAttemptResult_ = 0;
 public:
    // Picks the depth whose client frame is the newest one not ahead of the
    // colour about to be drawn.  Depth and colour are produced by different
@@ -203,6 +208,15 @@ public:
    // reached; sampling it is exactly the depth-ahead-of-colour skew that made
    // effects look misaligned during motion.
    void match_depth_to_frame(std::uint64_t colourFrame);
+   // Direct evidence for the depth pairing: every surface the reader holds and
+   // which one is bound.  Printed in the status line so a log shows the
+   // alternation instead of it having to be inferred.
+   unsigned depth_slot_count() const { return depthSlotCount_; }
+   unsigned active_depth_slot() const { return activeDepthSlot_; }
+   std::uint64_t depth_slot_handle(unsigned index) const
+   { return index < depthSlotCount_ ? depthSlots_[index].handle : 0; }
+   std::uint64_t depth_attempt_handle() const { return sharedAttemptHandle_; }
+   long depth_attempt_result() const { return sharedAttemptResult_; }
 private:
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;

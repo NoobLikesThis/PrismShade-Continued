@@ -33,4 +33,10 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
 // Drops the shared surface and the published record (device going away).
 void shared_depth_release();
 
+// The surface named by the last successful publish, for a caller that has to
+// publish a diagnostic record when it has no candidate of its own.  False until
+// the first publish.
+bool shared_depth_last(std::uint64_t &handleOut, std::uint32_t &width,
+   std::uint32_t &height, std::uint32_t &format);
+
 }

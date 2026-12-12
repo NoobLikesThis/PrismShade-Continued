@@ -965,7 +965,11 @@ bool consider_depth_candidate(ID3D11Texture2D *texture)
       gSelectedMissed = 0;
       return true;
    }
-   if (score <= gSelectedScore) return false;
+   // Strictly worse loses; an equal score on a different object still wins.
+   // The client hands a fresh depth object every frame, so refusing equals
+   // pinned the selection to the first frame forever and the shared copy (and
+   // its publish) never ran again - depth froze while colour kept moving.
+   if (score < gSelectedScore) return false;
    if (gSelected != nullptr) gSelected->Release();
    texture->AddRef();
    gSelected = texture;
@@ -973,6 +977,10 @@ bool consider_depth_candidate(ID3D11Texture2D *texture)
    gSelectedMissed = 0;
    return true;
 }
+
+// The presented-frame counter, shared by the colour copy and the depth record
+// so both name the same client frame (MV's contract).
+std::uint64_t gColourFrames = 0;
 
 bool publish_depth_texture(ID3D11Texture2D *depth)
 {
@@ -1082,8 +1090,13 @@ bool publish_depth_texture(ID3D11Texture2D *depth)
    // 18:15 session: real depth went out on the pipe (connected=1, 346 submits,
    // handle 1073757250) and the overlay dropped every packet because
    // header.frame was never greater than the last one it took.
-   const std::uint64_t publishedFrame =
-      gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
+   // MV's contract: the depth of frame N carries N, the same number the colour
+   // copy publishes at that frame's Present.  Binds happen several times per
+   // frame; the last one before Present wins the record, which is the depth
+   // that frame was drawn with.  gColourFrames is still N-1 during frame N's
+   // binds, so +1 names the frame under construction.  A separate counter here
+   // was the whole pairing bug: depth and colour each counted their own events.
+   const std::uint64_t publishedFrame = gColourFrames + 1;
    publish_record(gHandle, source.Width, source.Height,
       static_cast<std::uint32_t>(DXGI_FORMAT_R32_FLOAT), publishedFrame);
    gSelectedMissed = 0;
@@ -3432,7 +3445,6 @@ static bool gColourAfterFrameBind = false;
 static UINT gColourWidth = 0;
 static UINT gColourHeight = 0;
 static DXGI_FORMAT gColourFormat = DXGI_FORMAT_UNKNOWN;
-static std::uint64_t gColourFrames = 0;
 // Set once a Present copy has actually published: only then may the composited
 // fallback stand down.  A patched-but-never-entered table must not kill colour.
 static volatile LONG gPresentColourLive = 0;

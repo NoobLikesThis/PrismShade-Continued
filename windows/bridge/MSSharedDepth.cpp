@@ -25,6 +25,12 @@ ComPtr<IDXGIKeyedMutex> ownership[2];
 ComPtr<ID3D11Device> producer;
 D3D11_TEXTURE2D_DESC descriptor{};
 std::uint64_t handle[2] = {0, 0};
+// The surface named by the last successful publish, read by the capture's
+// diagnostic record when it has no candidate of its own.
+std::uint64_t gLastHandle = 0;
+std::uint32_t gLastWidth = 0;
+std::uint32_t gLastHeight = 0;
+std::uint32_t gLastFormat = 0;
 
 // The surface keeps whatever depth format the client chose; a consumer that
 // wants a sampleable view makes its own on its own device.
@@ -88,12 +94,22 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
    // number: the frame counter steps by even amounts on some routes, so its
    // low bit never changed and the writer stayed on one surface.
    static unsigned publishCount = 0;
-   const unsigned slot = publishCount++ & 1U;
+   static unsigned failedCount = 0;
+   const unsigned attempt = ++publishCount;
+   const unsigned slot = (attempt - 1U) & 1U;
    // Bounded acquire.  A stale handle or a dead consumer gives a failure here
    // and the frame is dropped; the game keeps rendering either way.
    if (!ownership[slot]) return false;
    const HRESULT acquired = ownership[slot]->AcquireSync(0, kAcquireTimeoutMilliseconds);
-   if (FAILED(acquired)) return false;
+   if (FAILED(acquired)) {
+      ++failedCount;
+      // Keep the last good surface named but advance the tag, so a log shows
+      // "called and failed" (tag climbing, handle unchanged) instead of it
+      // looking like a producer that was never called again.
+      if (gLastHandle != 0) publisher_shared_depth(gLastHandle, gLastWidth, gLastHeight, gLastFormat,
+         frame, (static_cast<std::uint64_t>(failedCount) << 32) | attempt);
+      return false;
+   }
    // Scene at the top-left of the drawable-sized surface; the rest keeps its
    // last content, which is outside the scene and covered by UI anyway.
    const D3D11_BOX box{0, 0, 0, source.Width, source.Height, 1};
@@ -102,9 +118,22 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
 
    // The consumer samples this with the colour frame's UVs: it must be told
    // the padded shape, not the scene's.
-   publisher_shared_depth(handle[slot], descriptor.Width, descriptor.Height,
-      static_cast<std::uint32_t>(source.Format), frame);
+   gLastHandle = handle[slot];
+   gLastWidth = descriptor.Width;
+   gLastHeight = descriptor.Height;
+   gLastFormat = static_cast<std::uint32_t>(source.Format);
+   publisher_shared_depth(gLastHandle, gLastWidth, gLastHeight, gLastFormat, frame, attempt);
    return true;
+}
+
+bool shared_depth_last(std::uint64_t &handleOut, std::uint32_t &width,
+   std::uint32_t &height, std::uint32_t &format)
+{
+   handleOut = gLastHandle;
+   width = gLastWidth;
+   height = gLastHeight;
+   format = gLastFormat;
+   return gLastHandle != 0;
 }
 
 void shared_depth_release()

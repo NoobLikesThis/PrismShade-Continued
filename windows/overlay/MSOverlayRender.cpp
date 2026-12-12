@@ -679,6 +679,8 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       // "depth disappears for a frame".  Keeping it costs one stale frame.
       Pointer<ID3D11Texture2D> opened;
       const long openedResult = device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf()));
+      sharedAttemptHandle_ = header.drawVertices;
+      sharedAttemptResult_ = openedResult;
       if (!succeeded(openedResult)) {
          // The one fact a failed depth session needs. A wrong adapter and a surface
          // the vGPU driver will not share both land here, with different codes.

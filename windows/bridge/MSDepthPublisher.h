@@ -33,6 +33,7 @@ void publisher_diag_value(unsigned index, unsigned long long value);
 // shape it was created with.  The injector relays it to the overlay, which
 // opens the texture on its own device and reads real depth off the GPU.
 void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
-   std::uint32_t height, std::uint32_t format, std::uint64_t frame);
+   std::uint32_t height, std::uint32_t format, std::uint64_t frame,
+   std::uint64_t tag = 0);
 
 }

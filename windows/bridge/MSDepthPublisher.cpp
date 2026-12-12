@@ -36,7 +36,7 @@ void publisher_set_bridge(unsigned long long base, unsigned long long size)
 }
 
 void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
-   std::uint32_t height, std::uint32_t format, std::uint64_t frame)
+   std::uint32_t height, std::uint32_t format, std::uint64_t frame, std::uint64_t tag)
 {
    if (bridgeBase == 0) return;
    auto *record = reinterpret_cast<volatile BridgeSharedDepth *>(
@@ -48,7 +48,9 @@ void publisher_shared_depth(std::uint64_t handle, std::uint32_t width,
    record->width = bridge_field32(width, bridgeKey, BridgeLaneSharedWidth);
    record->height = bridge_field32(height, bridgeKey, BridgeLaneSharedHeight);
    record->format = bridge_field32(format, bridgeKey, BridgeLaneSharedFormat);
-   record->reserved = 0;
+   // Diagnostic tag (the writer's publish counter): the only field that says
+   // which of the alternating surfaces this record names.
+   record->reserved = static_cast<std::uint32_t>(tag);
    MemoryBarrier();
    record->sequence = record->sequence + 1;
 }
