@@ -531,9 +531,7 @@ bool read_shared_depth(SharedDepthRecord &state, std::uint32_t pid,
    header.process = pid;
    header.width = width;
    header.height = height;
-   // The sample count is always one for a shared surface; carry the writer's
-   // publish counter here instead, as the tag that says which surface this is.
-   header.samples = static_cast<std::uint32_t>(record.reserved);
+   header.samples = 1;
    header.frame = bridge_field(record.frame, key, BridgeLaneFrame);
    header.capturedMilliseconds = GetTickCount64();
    // The handle rides in the field the pipe already carries as a 64-bit word.

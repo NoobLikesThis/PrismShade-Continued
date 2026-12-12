@@ -630,22 +630,11 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
                header.process = GetCurrentProcessId();
                header.frame = presentIndex;
                header.capturedMilliseconds = now;
-               if (!best) {
-                  // Diagnostic: the copy gate was reached with nothing to copy.
-                  // Tag 0x80000000 says exactly that, so a log can tell it from
-                  // "the gate was never reached" (tag stays at its old value).
-                  std::uint64_t last = 0;
-                  std::uint32_t lastWidth = 0, lastHeight = 0, lastFormat = 0;
-                  if (shared_depth_last(last, lastWidth, lastHeight, lastFormat))
-                     publisher_shared_depth(last, lastWidth, lastHeight, lastFormat, presentIndex,
-                        0x80000000ull);
-               }
                if (best) {
                   // Real depth leaves the process here: one shared GPU copy per
                   // frame instead of a readback, so the overlay samples the
                   // client's own depth instead of a reconstruction.
-                  if (shared_depth_publish(device.Get(), context.Get(), best->depth.Get(), presentIndex,
-   colorDesc.Width, colorDesc.Height))
+                  if (shared_depth_publish(device.Get(), context.Get(), best->depth.Get(), presentIndex))
                      capture_progress_stage(4107 + 0);
                   header.width = best->descriptor.Width;
                   header.height = best->descriptor.Height;
@@ -711,14 +700,6 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
          }
          capture_progress_stage(4109);
          candidates = {};
-      } else {
-         // Diagnostic: the Present detour ran but could not take the
-         // observation lock.  Tag 0x40000000 makes that visible in the record
-         // instead of the session looking like a producer that stopped.
-         std::uint64_t last = 0;
-         std::uint32_t lastWidth = 0, lastHeight = 0, lastFormat = 0;
-         if (shared_depth_last(last, lastWidth, lastHeight, lastFormat))
-            publisher_shared_depth(last, lastWidth, lastHeight, lastFormat, presentIndex, 0x40000000ull);
       }
    }
    capture_progress_stage(4110);

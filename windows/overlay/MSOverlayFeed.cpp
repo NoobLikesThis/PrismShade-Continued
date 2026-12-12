@@ -256,8 +256,18 @@ void OverlayFeed::receive_bridge()
    HANDLE cachedProcess = nullptr;
    std::uintptr_t cachedBase = 0;
    ULONGLONG baseReadAt = 0;
-   std::uint64_t lastSharedSequence = 0;
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
+      {
+         // Stand down only while the pipe itself is producing.  Checking the
+         // depth state alone locked this loop out after its own first publish,
+         // because a byte frame is kept rather than consumed and so stays
+         // "available" forever - the thumbnail then froze on frame 1.
+         const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
+         if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
+            WaitForSingleObject(stopped_.get(), 200);
+            continue;
+         }
+      }
       const ULONGLONG baseNow = GetTickCount64();
       if (cachedBase == 0 || baseNow - baseReadAt > 5000) {
          wchar_t folder[MAX_PATH]{};
@@ -289,40 +299,6 @@ void OverlayFeed::receive_bridge()
       if (process == nullptr) {
          WaitForSingleObject(stopped_.get(), 500);
          continue;
-      }
-      // The shared depth record, read straight from the producer's page.  MV's
-      // shape: the consumer opens the shared texture itself instead of waiting
-      // for a copy to travel through a host process and a pipe - that relay is
-      // where the frames of lag came from.  The record is the same one the
-      // depth host reads, but here it is taken every millisecond, in place.
-      {
-         std::uint64_t key = 0;
-         BridgeSharedDepth record{};
-         SIZE_T keyGot = 0;
-         SIZE_T recordGot = 0;
-         if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + BridgeKeyOffset),
-                &key, sizeof(key), &keyGot) && keyGot == sizeof(key)
-             && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + BridgeSharedOffset),
-                &record, sizeof(record), &recordGot) && recordGot == sizeof(record)
-             && record.sequence != 0 && (record.sequence & 1U) == 0
-             && record.sequence != lastSharedSequence) {
-            lastSharedSequence = record.sequence;
-            DepthHeader header{};
-            header.reason = DepthReason::SharedDepth;
-            header.process = process_;
-            header.width = bridge_field32(record.width, key, BridgeLaneSharedWidth);
-            header.height = bridge_field32(record.height, key, BridgeLaneSharedHeight);
-            header.drawVertices = bridge_field(record.handle, key, BridgeLaneSharedHandle);
-            header.frame = bridge_field(record.frame, key, BridgeLaneFrame);
-            header.samples = record.reserved;
-            header.capturedMilliseconds = GetTickCount64();
-            if (header.drawVertices != 0 && header.width != 0 && header.height != 0) {
-               std::lock_guard<std::mutex> guard(depthLock_);
-               depth_ = header;
-               pixels_.clear();
-               depthAvailable_ = true;
-            }
-         }
       }
       // The client's colour, beside the depth handoff.  Read twice and compare:
       // the five words land at different moments during a shape change, and a
@@ -466,10 +442,7 @@ void OverlayFeed::receive_bridge()
          frame.width = static_cast<std::uint32_t>(gpu[1]);
          frame.height = static_cast<std::uint32_t>(gpu[2]);
          frame.samples = 1;
-         // The client's frame number, carried by the handoff (gpu[3]): the same
-         // clock the colour record uses.  A local take counter here was never
-         // comparable with the colour frame, so the pairing check was moot.
-         frame.frame = gpu[3];
+         frame.frame = ++sequence;
          frame.capturedMilliseconds = GetTickCount64();
          frame.drawVertices = gpu[0];
          {

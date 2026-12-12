@@ -654,22 +654,26 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
    const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(header.drawVertices));
    if (token == nullptr || header.width == 0 || header.height == 0) return false;
 
-   if (sharedDepthHandle_ == header.drawVertices && sharedDepth_) return true;
-
-   // A handle already opened is switched to at once.  The client alternates
-   // between surfaces by design, and waiting for a stable handle meant the
-   // depth stayed on whichever surface was adopted first while the client kept
-   // writing the other - the one-frame lag depth effects showed on some frames.
-   for (unsigned index = 0; index < depthSlotCount_; ++index) {
-      SharedDepthSlot &slot = depthSlots_[index];
-      if (slot.handle != header.drawVertices) continue;
-      sharedDepth_ = slot.shared;
-      sharedDepthSrv_ = slot.view;
-      sharedDepthOwnership_ = slot.ownership;
-      sharedDepthHandle_ = slot.handle;
-      activeDepthSlot_ = index;
-      previousDepthValid_ = false;
+   if (sharedDepthHandle_ == header.drawVertices && sharedDepth_) {
+      pendingDepthHandle_ = 0;
+      pendingDepthSightings_ = 0;
       return true;
+   }
+
+   // A shape change is only accepted after three frames that agree on it. The
+   // client alternates between two views on some graphics levels, and swapping
+   // on the first sighting rebuilt the surface every frame: new open, new view,
+   // new key, so the depth alternated with it. The first adoption is immediate -
+   // there is nothing to flicker between yet.
+   const bool first = sharedDepth_ == nullptr;
+   if (!first) {
+      if (pendingDepthHandle_ == header.drawVertices) {
+         ++pendingDepthSightings_;
+      } else {
+         pendingDepthHandle_ = header.drawVertices;
+         pendingDepthSightings_ = 1;
+      }
+      if (pendingDepthSightings_ < 3) return true;
    }
 
    {
@@ -679,8 +683,6 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       // "depth disappears for a frame".  Keeping it costs one stale frame.
       Pointer<ID3D11Texture2D> opened;
       const long openedResult = device_->OpenSharedResource(token, IID_PPV_ARGS(opened.GetAddressOf()));
-      sharedAttemptHandle_ = header.drawVertices;
-      sharedAttemptResult_ = openedResult;
       if (!succeeded(openedResult)) {
          // The one fact a failed depth session needs. A wrong adapter and a surface
          // the vGPU driver will not share both land here, with different codes.
@@ -713,49 +715,15 @@ bool OverlayRender::adopt_shared_depth(const DepthHeader &header)
       // interface.  Absent, the surface is plain shared and needs no lock.
       Pointer<IDXGIKeyedMutex> ownership;
       opened.As(&ownership);
-      // Keep it: the next frame may name the same handle again, and reopening
-      // an already-open shared resource per frame is the flicker this cache
-      // exists to prevent.  When full, the slot after the active one goes - it
-      // is the least recently used by construction.
-      const unsigned index = depthSlotCount_ < 4 ? depthSlotCount_++ : (activeDepthSlot_ + 1) % 4;
-      SharedDepthSlot &slot = depthSlots_[index];
-      slot.handle = header.drawVertices;
-      slot.frame = header.frame;
-      slot.shared = opened;
-      slot.view = view;
-      slot.ownership = ownership;
-      activeDepthSlot_ = index;
       sharedDepthOwnership_ = ownership;
       sharedDepthSrv_ = view;
       sharedDepth_ = opened;
       previousDepthValid_ = false;
       sharedDepthHandle_ = header.drawVertices;
+      pendingDepthHandle_ = 0;
+      pendingDepthSightings_ = 0;
    }
    return true;
-}
-
-void OverlayRender::match_depth_to_frame(std::uint64_t colourFrame)
-{
-   if (depthSlotCount_ == 0) return;
-   // Newest depth not ahead of the colour frame.  Frames are the client's own
-   // counter on both sides; a producer that never fills the frame leaves 0,
-   // which always qualifies and keeps the newest-slot behaviour.
-   unsigned best = ~0u;
-   for (unsigned index = 0; index < depthSlotCount_; ++index) {
-      const SharedDepthSlot &slot = depthSlots_[index];
-      if (slot.shared == nullptr) continue;
-      if (slot.frame > colourFrame && colourFrame != 0) continue;
-      if (best == ~0u || slot.frame >= depthSlots_[best].frame) best = index;
-   }
-   if (best == ~0u) return;   // every surface is ahead; keep what is bound
-   if (best == activeDepthSlot_) return;
-   SharedDepthSlot &slot = depthSlots_[best];
-   sharedDepth_ = slot.shared;
-   sharedDepthSrv_ = slot.view;
-   sharedDepthOwnership_ = slot.ownership;
-   sharedDepthHandle_ = slot.handle;
-   activeDepthSlot_ = best;
-   previousDepthValid_ = false;
 }
 
 bool OverlayRender::preview()

@@ -181,43 +181,12 @@ private:
    // frame falls back to the uploaded depth instead of blocking.
    Pointer<IDXGIKeyedMutex> sharedDepthOwnership_;
    std::uint64_t sharedDepthHandle_ = 0;
-   // The client alternates depth surfaces by design, so each handle is opened
-   // once and kept.  The old rule waited for three consecutive sightings of a
-   // new handle before switching, which an alternating client never gives it:
-   // depth stayed on the first surface while the client wrote the other one, a
-   // frame behind for SSR and friends.  Same shape as the colour slots above.
-   struct SharedDepthSlot {
-      std::uint64_t handle = 0;
-      std::uint64_t frame = 0;
-      Pointer<ID3D11Texture2D> shared;
-      Pointer<ID3D11ShaderResourceView> view;
-      Pointer<IDXGIKeyedMutex> ownership;
-   };
-   SharedDepthSlot depthSlots_[4];
-   unsigned depthSlotCount_ = 0;
-   unsigned activeDepthSlot_ = ~0u;
-   // The last handle offered that was not already held, and what opening it
-   // returned: a second surface that fails to open would otherwise look
-   // exactly like a producer that only ever publishes one.
-   std::uint64_t sharedAttemptHandle_ = 0;
-   long sharedAttemptResult_ = 0;
-public:
-   // Picks the depth whose client frame is the newest one not ahead of the
-   // colour about to be drawn.  Depth and colour are produced by different
-   // threads, so the newest depth can belong to a frame the colour has not
-   // reached; sampling it is exactly the depth-ahead-of-colour skew that made
-   // effects look misaligned during motion.
-   void match_depth_to_frame(std::uint64_t colourFrame);
-   // Direct evidence for the depth pairing: every surface the reader holds and
-   // which one is bound.  Printed in the status line so a log shows the
-   // alternation instead of it having to be inferred.
-   unsigned depth_slot_count() const { return depthSlotCount_; }
-   unsigned active_depth_slot() const { return activeDepthSlot_; }
-   std::uint64_t depth_slot_handle(unsigned index) const
-   { return index < depthSlotCount_ ? depthSlots_[index].handle : 0; }
-   std::uint64_t depth_attempt_handle() const { return sharedAttemptHandle_; }
-   long depth_attempt_result() const { return sharedAttemptResult_; }
-private:
+   // A client that alternates between two views would otherwise rebuild this
+   // surface on every frame - new open, new view, new key - which reads as
+   // flicker. The documented rule is three consecutive sightings before a shape
+   // change is accepted; the first adoption is immediate.
+   std::uint64_t pendingDepthHandle_ = 0;
+   unsigned pendingDepthSightings_ = 0;
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
