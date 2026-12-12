@@ -312,15 +312,6 @@ void on_init_effects_state(reshade::api::effect_runtime *runtime)
    static bool told = false;
    if (told || runtime == nullptr) return;
    told = true;
-   // Measurement switch: effects on is the state in which this client presents
-   // through the hooked Present, which is the colour producer being measured.
-   // Unset in normal use - it changes nothing unless the variable is present.
-   {
-      wchar_t forced[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_FX_ON", forced, 8) != 0) {
-         runtime->set_effects_state(true);
-      }
-   }
    // NvCamera64 is injected into this process when the driver has Ansel armed for
    // it. Its filters and ReShade are both full-screen chains on this swapchain, so
    // ReShade starts off and the overlay keeps its depth attachment bound: that

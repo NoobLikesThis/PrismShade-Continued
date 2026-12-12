@@ -1802,6 +1802,7 @@ bool sample_bound_depth()
 // write into a read-only table page - no code byte changes.
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
+static void install_present_colour();
 
 // A fault while sampling must not take the client with it, and the stage left
 // behind names the call that faulted: 82/83 around the render-target read, 84/85
@@ -3571,8 +3572,8 @@ static std::uint64_t colour_seen(const D3D11_TEXTURE2D_DESC &desc)
 // Present body cannot create surfaces, so it leaves the request in the bridge;
 // this runs on the OM path, outside Present, and does the creating.  Throttled:
 // the same request is retried at most twice a second.
-static void maintain_present_ring(std::uintptr_t base, ID3D11DeviceContext *context,
-   ID3D11RenderTargetView *target, std::uint64_t now)
+static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *target,
+   std::uint64_t now)
 {
    const std::uint64_t want = *reinterpret_cast<volatile std::uint64_t *>(
       base + ::psbridge::kColourWant);
@@ -3595,8 +3596,7 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11DeviceContext *cont
    if (shapeDiffers && wanted.Width >= 320 && wanted.Height >= 200
        && colour_format_shareable(wanted.Format)) {
       ID3D11Device *device = nullptr;
-      if (target != nullptr) target->GetDevice(&device);
-      else context->GetDevice(&device);
+      target->GetDevice(&device);
       release_colour_ring();
       bool created = device != nullptr;
       for (unsigned i = 0; created && i < kColourSlots; ++i)
@@ -3620,8 +3620,7 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // where creating a surface is safe and legal - and before the early return
    // below, because once Present is live this path returns at once and the
    // request would otherwise never be seen.
-   if (target != nullptr
-       || gPresentColourLive == 0) maintain_present_ring(base, context, target, GetTickCount64());
+   if (target != nullptr) maintain_present_ring(base, target, GetTickCount64());
    // Present is authoritative once it has published even once.  The fallback
    // must never write the same ring again: two producers alternating into the
    // same three surfaces is what made the picture look like the composited
@@ -3962,175 +3961,32 @@ static void ensure_function_table();
 // immediate context.  AddRef once, released at stop.
 static ID3D11DeviceContext *gPresentContext = nullptr;
 
-// ---- Present detour by measured vtable ------------------------------------
-// The loader's sweep cannot identify the table this client presents through, so
-// no object can be seeded and no slot can be written.  The Present entry point
-// itself is shared by every swapchain in the process: a throwaway 1x1 swapchain
-// built here, on the client's own device, reports it from vtable index 8 (and
-// Present1 from 22).  Detouring that code catches every present from any chain,
-// including the one this client actually uses, and needs no object at all.
-// Nothing is created inside Present; this runs from the OM export, once.
-static void *gTrampPresent = nullptr;
-static void *gTrampPresent1 = nullptr;
-static IDXGISwapChain *gDummySwap = nullptr;
-static void copy_presented_colour(IDXGISwapChain *swap);
-
-static HRESULT STDMETHODCALLTYPE hook_present_code(IDXGISwapChain *swap, UINT sync, UINT flags)
-{
-   __try {
-      if (swap != nullptr && swap != gDummySwap) copy_presented_colour(swap);
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-   }
-   using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
-   const auto forward = reinterpret_cast<PresentFn>(gTrampPresent);
-   return forward != nullptr ? forward(swap, sync, flags) : E_FAIL;
-}
-
-static HRESULT STDMETHODCALLTYPE hook_present1_code(IDXGISwapChain *swap, UINT sync,
-   UINT flags, const DXGI_PRESENT_PARAMETERS *params)
-{
-   __try {
-      if (swap != nullptr && swap != gDummySwap) copy_presented_colour(swap);
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-   }
-   using Present1Fn = HRESULT(STDMETHODCALLTYPE *)(
-      IDXGISwapChain *, UINT, UINT, const DXGI_PRESENT_PARAMETERS *);
-   const auto forward = reinterpret_cast<Present1Fn>(gTrampPresent1);
-   return forward != nullptr ? forward(swap, sync, flags, params) : E_FAIL;
-}
-
-static void *install_code_trampoline(unsigned char *target, void *hook)
-{
-   std::size_t stolen = 0;
-   while (stolen < 5) {
-      hde64s decoded{};
-      const unsigned length = hde64_disasm(target + stolen, &decoded);
-      if (length == 0 || (decoded.flags & F_ERROR) != 0) return nullptr;
-      // A branch in the prologue cannot be relocated by a blind copy.
-      if (decoded.opcode == 0xE8 || (decoded.opcode & 0xFD) == 0xE9) return nullptr;
-      stolen += length;
-   }
-   auto *trampoline = static_cast<unsigned char *>(
-      VirtualAlloc(nullptr, 64, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-   if (trampoline == nullptr) return nullptr;
-   std::memcpy(trampoline, target, stolen);
-   trampoline[stolen] = 0xE9;
-   *reinterpret_cast<std::int32_t *>(trampoline + stolen + 1) = static_cast<std::int32_t>(
-      (target + stolen) - (trampoline + stolen + 5));
-   DWORD old = 0;
-   if (VirtualProtect(target, stolen, PAGE_EXECUTE_READWRITE, &old) == FALSE) {
-      VirtualFree(trampoline, 0, MEM_RELEASE);
-      return nullptr;
-   }
-   target[0] = 0xE9;
-   *reinterpret_cast<std::int32_t *>(target + 1) = static_cast<std::int32_t>(
-      reinterpret_cast<unsigned char *>(hook) - (target + 5));
-   for (std::size_t i = 5; i < stolen; ++i) target[i] = 0x90;
-   VirtualProtect(target, stolen, old, &old);
-   return trampoline;
-}
-
-static void install_present_detour(ID3D11DeviceContext *context)
-{
-   // Off unless asked for.  Patching another process's Present prologue is only
-   // safe once the relocation has been proven on that build, so the probe runs
-   // when PRISMSHADE_PRESENT_PROBE is set and never on a normal launch.
-   {
-      wchar_t gate[8]{};
-      if (GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE", gate, 8) == 0) return;
-   }
-   static volatile LONG installed = 0;
-   if (installed != 0) return;
-   if (InterlockedCompareExchange(&installed, 1, 0) != 0) return;
-   if (context == nullptr) { installed = 0; return; }
-   ID3D11Device *device = nullptr;
-   context->GetDevice(&device);
-   if (device == nullptr) { installed = 0; return; }
-   IDXGIDevice *dxgiDevice = nullptr;
-   IDXGIAdapter *adapter = nullptr;
-   IDXGIFactory *factory = nullptr;
-   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgiDevice))) || dxgiDevice == nullptr
-       || FAILED(dxgiDevice->GetAdapter(&adapter)) || adapter == nullptr
-       || FAILED(adapter->GetParent(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-      if (factory != nullptr) factory->Release();
-      if (adapter != nullptr) adapter->Release();
-      if (dxgiDevice != nullptr) dxgiDevice->Release();
-      device->Release();
-      installed = 0;
-      return;
-   }
-   // A throwaway chain on the client's own device: its vtable is the shared one.
-   WNDCLASSEXW windowClass{};
-   windowClass.cbSize = sizeof(windowClass);
-   windowClass.lpfnWndProc = DefWindowProcW;
-   windowClass.hInstance = GetModuleHandleW(nullptr);
-   windowClass.lpszClassName = L"PrismShadePresentProbe";
-   if (RegisterClassExW(&windowClass) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
-      factory->Release();
-      adapter->Release();
-      dxgiDevice->Release();
-      device->Release();
-      installed = 0;
-      return;
-   }
-   HWND window = CreateWindowExW(0, windowClass.lpszClassName, L"", WS_POPUP,
-      0, 0, 8, 8, nullptr, nullptr, windowClass.hInstance, nullptr);
-   if (window == nullptr) {
-      factory->Release();
-      adapter->Release();
-      dxgiDevice->Release();
-      device->Release();
-      installed = 0;
-      return;
-   }
-   DXGI_SWAP_CHAIN_DESC chain{};
-   chain.BufferCount = 1;
-   chain.BufferDesc.Width = 8;
-   chain.BufferDesc.Height = 8;
-   chain.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-   chain.SampleDesc.Count = 1;
-   chain.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   chain.OutputWindow = window;
-   chain.Windowed = TRUE;
-   chain.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-   IDXGISwapChain *probe = nullptr;
-   if (FAILED(factory->CreateSwapChain(device, &chain, &probe)) || probe == nullptr) {
-      DestroyWindow(window);
-      factory->Release();
-      adapter->Release();
-      dxgiDevice->Release();
-      device->Release();
-      installed = 0;
-      return;
-   }
-   void **vtable = *reinterpret_cast<void ***>(probe);
-   if (vtable != nullptr) {
-      gTrampPresent = install_code_trampoline(
-         reinterpret_cast<unsigned char *>(vtable[8]),
-         reinterpret_cast<void *>(&hook_present_code));
-      if (vtable[22] != nullptr) {
-         gTrampPresent1 = install_code_trampoline(
-            reinterpret_cast<unsigned char *>(vtable[22]),
-            reinterpret_cast<void *>(&hook_present1_code));
-      }
-   }
-   gDummySwap = probe;
-   note_colour_stage(gTrampPresent != nullptr ? 19 : 20, 0);
-   DestroyWindow(window);
-   factory->Release();
-   adapter->Release();
-   dxgiDevice->Release();
-   device->Release();
-}
-
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
    ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    ensure_function_table();
-   install_present_detour(context);
-   if (gPresentContext == nullptr && context != nullptr) {
+   // The host discovered the client's live swapchain and seeded it.  Installing
+   // here is what makes colour work: this export is the one entry that reliably
+   // runs on this client, and slot 8 of the object's live vtable is where the
+   // presented frame comes from.  No creation, no table copy, no code patch.
+   // Opt-in until the copy's cost is down: measured 83-87 fps with the present
+   // copy live against 115-118 on the window capture, so the route works and
+   // pairs correctly (lag-binds=0) but the per-frame copy still stalls the
+   // presentation queue.  PRISMSHADE_PRESENT_COLOUR=1 turns it on for testing.
+   if (gSwapchain == nullptr && gHostSeed.swapchain != 0) {
+      wchar_t gate[8]{};
+      if (GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_COLOUR", gate, 8) != 0) {
+         gSwapchain = reinterpret_cast<IDXGISwapChain *>(
+            static_cast<std::uintptr_t>(gHostSeed.swapchain));
+         __try {
+            install_present_colour();
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            note_colour_stage(16, 0);
+         }
+      }
+   }   if (gPresentContext == nullptr && context != nullptr) {
       context->AddRef();
       InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
    }
@@ -4399,13 +4255,15 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
    __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+   // Forward through the entry this slot held before the write: that is the only
+   // pointer guaranteed not to be this body.  The host's forward is the fallback.
+   if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
    if (gHostSeed.originalPresent != 0) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       const auto original = reinterpret_cast<PresentFn>(
          static_cast<std::uintptr_t>(gHostSeed.originalPresent));
       return original(swap, sync, flags);
    }
-   if (gOriginalPresentColour != nullptr) return gOriginalPresentColour(swap, sync, flags);
    return E_FAIL;
 }
 

@@ -899,16 +899,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // deadline guaranteed this fallback fired first and locked the session onto
       // window capture - a compositor grab that is one to two frames behind the
       // live depth it is composited with.  Wait past the producer's own arming.
-      // Once the client's own colour has arrived, a transient gap must not
-      // re-arm the capture: the release below fights this block and the capture
-      // starts and stops every few frames.  A gap longer than three seconds is
-      // treated as a real loss and does fall back.
-      const bool clientColour = !preview && feed.bridge_color(color);
-      static ULONGLONG colourSeenTick = 0;
-      if (clientColour) colourSeenTick = GetTickCount64();
-      const bool colourLost = GetTickCount64() - colourSeenTick > 3000;
       if (!windowCapture && colorFeedWanted && feed.color_error() != 0
-         && GetTickCount64() - started > 6000 && colourLost) {
+         && GetTickCount64() - started > 6000) {
          std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
             static_cast<unsigned long long>(GetTickCount64() - started));
          if (begin_window_capture()) {
@@ -921,10 +913,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // It costs no window capture, pairs with the client's own frame instead of
       // arriving one composition late, and falls back on its own: while it stops
       // arriving, the capture below is what the session sees again.
+      const bool clientColour = !preview && feed.bridge_color(color);
       // Client colour beats a window grab: the grab is a compositor frame late,
       // which is invisible at 60 and two client frames at 120.  Abandon capture
       // the moment the client's own surface arrives.
-      if (windowCapture && clientColour) {
+      if (windowCapture && !preview && feed.bridge_color(color)) {
          std::fprintf(log, "CAPTURE released: client colour live\
 ");
          std::fflush(log);
