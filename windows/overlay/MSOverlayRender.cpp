@@ -1056,7 +1056,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // where the depth attachment matches the client surface.
    // The held copy is created lazily now: it has to match the client's shape,
    // which is only known from the shared surface itself.
-   const bool delayDepth = !directColour_;
+      // The held copy is sized to the client's own surface, not the swapchain: it is
+      // the client's depth, not the output's.
+      // Always on now: the stub publishes the client's colour one frame late so the
+      // pair shares a frame number, therefore the depth that belongs to the colour
+      // on screen is the previous frame's on every path - client colour included.
+      // It used to be `!directColour_`, which left direct colour pairing a live
+      // depth with last frame's colour: one edge off, and worse with output scaling.
+      const bool delayDepth = true;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
