@@ -346,6 +346,15 @@ if (Test-Path $shaders) {
     Write-Warning "no reshade-shaders beside the kit; the distribution will have no effect library"
 }
 
+# Zeal's Rim Light is not ours to redistribute. It stays in the author's own
+# user-effects library (which is outside the kit and never shipped); the packaged
+# kit, and therefore the installer, must not carry a copy of it.
+$zeal = Get-ChildItem $staging -Recurse -File -Filter "Zeal_RimLight.fx" -ErrorAction SilentlyContinue
+foreach ($file in $zeal) {
+    Remove-Item $file.FullName -Force
+    Write-Host "  removed from the package (copyright): $($file.FullName.Substring($staging.Length + 1))"
+}
+
 # Nothing key-shaped is allowed into the kit.
 $strays = Get-ChildItem $staging -Recurse -File | Where-Object { $_.Extension -in @(".key", ".pem", ".pfx") }
 if ($strays.Count -gt 0) {

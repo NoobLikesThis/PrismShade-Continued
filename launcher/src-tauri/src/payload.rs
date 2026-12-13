@@ -250,51 +250,10 @@ pub fn kit() -> Option<PathBuf> {
 
          let _ = fs::write(&stamp, &wanted);
          adopt_user_effects(&bytes, &folder);
-         link_user_effects(&folder);
          configure_reshade_cache(&folder);
          Some(folder)
       })
       .clone()
-}
-
-// The person's library lives in `%LOCALAPPDATA%\PrismShade\user-effects`, outside
-// the kit, so an update cannot take it. ReShade only looks inside the kit, and the
-// kit is rewritten on every launch, so the library is linked back in each time. A
-// junction rather than a copy: 300 MB of effects should not be duplicated on every
-// start, and junctions need no privilege.
-fn link_user_effects(kit: &Path) {
-   let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else {
-      return;
-   };
-   let keep = base.join("PrismShade").join("user-effects");
-
-   if !keep.is_dir() {
-      return;
-   }
-
-   for name in ["Shaders", "Textures"] {
-      let target = keep.join(name);
-
-      if !target.is_dir() {
-         continue;
-      }
-
-      let parent = kit.join("reshade-shaders").join(name);
-      let link = parent.join("User");
-
-      if link.exists() {
-         continue;
-      }
-
-      let _ = fs::create_dir_all(&parent);
-      let _ = std::process::Command::new("cmd")
-         .args(["/C", "mklink", "/J"])
-         .arg(&link)
-         .arg(&target)
-         .stdout(std::process::Stdio::null())
-         .stderr(std::process::Stdio::null())
-         .status();
-   }
 }
 
 // ReShade keeps its preprocessed shader cache and its log inside the kit, and the
@@ -315,6 +274,37 @@ fn configure_reshade_cache(folder: &Path) {
          *line = format!("IntermediateCachePath={}", cache.display());
       } else if trimmed.starts_with("skiploadingdisabledeffects=") {
          *line = "SkipLoadingDisabledEffects=1".to_string();
+      }
+   }
+
+   // The person's own library lives outside the kit so an update cannot take it.
+   // A junction from inside the kit does not work: ReShade's scan skips reparse
+   // points, so 971 installed shaders were invisible and the menu showed only the
+   // handful the kit ships. Point the search paths at the real folder instead -
+   // no copy, and the library survives every reinstall.
+   let keep = base.join("PrismShade").join("user-effects");
+   for (key, name, sub) in [
+      ("effectsearchpaths=", "EffectSearchPaths", "Shaders"),
+      ("texturesearchpaths=", "TextureSearchPaths", "Textures"),
+   ] {
+      let folder = keep.join(sub);
+      let value = format!(
+         "{}=\".\\reshade-shaders\\{sub}\\**\";\"{}\\**\"",
+         name,
+         folder.display()
+      );
+      match lines
+         .iter()
+         .position(|line| line.trim_start().to_ascii_lowercase().starts_with(key))
+      {
+         Some(at) => lines[at] = value,
+         None => {
+            if let Some(general) =
+               lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[GENERAL]"))
+            {
+               lines.insert(general + 1, value);
+            }
+         }
       }
    }
 
