@@ -115,11 +115,15 @@ public:
       // With the colour one capture behind, the matching depth is the held
       // copy - and it is refreshed every frame now, whether the attachment is
       // exposed or not, so it is no longer the frozen frame that broke DOF.
-      // Scaled output is the case the held copy exists for: there the depth
-      // attachment and the client's surface differ in size, so effects and the
-      // add-on read the copy made at the client's own shape. At 1:1 with client
-      // colour the live surface is used, which is the state measured aligned.
-      if ((clientScaled_ || !directColour_) && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      // Client colour: the final pass writes this attachment every frame from the
+      // same depth the colour is drawn with, sampled at the output's own UVs. That
+      // makes it both the resampled and the aligned depth - with or without the
+      // game's upscaler. A held copy is one frame older and shows as an edge offset,
+      // which is why scaling looked misaligned when it was used here.
+      if (directColour_) return outputDepthSrv_.Get();
+      // Capture path: colour is one compositor frame behind the published depth, so
+      // the matching depth is the held copy.
+      if (previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();
