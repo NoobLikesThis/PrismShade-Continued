@@ -1058,7 +1058,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // which is only known from the shared surface itself.
    // Held copy when the capture lags or the output is scaled; at 1:1 with client
    // colour the live depth is the same frame and is used directly.
-   const bool delayDepth = !directColour_ || upscale_;
+   const bool delayDepth = !directColour_ || clientScaled_;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
@@ -1069,6 +1069,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       D3D11_TEXTURE2D_DESC source{};
       D3D11_TEXTURE2D_DESC target{};
       sharedDepth_->GetDesc(&source);
+      // The game's own upscaler makes the client's render size differ from the
+      // swapchain's; the overlay's supersampling is a different flag, and gating
+      // the held copy on it was why scaling still had no depth.
+      {
+         D3D11_TEXTURE2D_DESC swapShape{};
+         if (color_ != nullptr) color_->GetDesc(&swapShape);
+         clientScaled_ = swapShape.Width != 0
+            && (swapShape.Width != source.Width || swapShape.Height != source.Height);
+      }
       outputDepth_->GetDesc(&target);
       const bool same = source.Width == target.Width && source.Height == target.Height
          && (source.Format == target.Format

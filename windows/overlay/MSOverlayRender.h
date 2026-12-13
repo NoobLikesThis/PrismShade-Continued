@@ -119,7 +119,7 @@ public:
       // attachment and the client's surface differ in size, so effects and the
       // add-on read the copy made at the client's own shape. At 1:1 with client
       // colour the live surface is used, which is the state measured aligned.
-      if ((upscale_ || !directColour_) && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      if ((clientScaled_ || !directColour_) && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();
@@ -191,6 +191,11 @@ private:
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
+   // True when the client renders at one resolution and presents at another: the
+   // game's own upscaler, not the overlay's supersampling. The depth surface then
+   // has the render size while the colour on screen has the output size, and the
+   // held copy is the one that matches the client's own frame.
+   bool clientScaled_ = false;
    Pointer<ID3D11ShaderResourceView> colorView_;
    // The client publishes colour into two alternating shared surfaces so its
    // copy never waits on this side.  Each one is opened once and kept.
