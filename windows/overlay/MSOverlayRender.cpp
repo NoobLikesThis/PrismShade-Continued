@@ -1056,7 +1056,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // where the depth attachment matches the client surface.
    // The held copy is created lazily now: it has to match the client's shape,
    // which is only known from the shared surface itself.
-   const bool delayDepth = !directColour_;
+   // Held copy when the capture lags or the output is scaled; at 1:1 with client
+   // colour the live depth is the same frame and is used directly.
+   const bool delayDepth = !directColour_ || upscale_;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
