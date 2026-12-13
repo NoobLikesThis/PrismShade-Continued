@@ -3339,15 +3339,7 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       const bool smaller = gGpuShared != nullptr
          && static_cast<std::uint64_t>(desc.Width) * desc.Height
             < static_cast<std::uint64_t>(gGpuSourceWidth) * gGpuSourceHeight;
-      // A different resolution at the same aspect is the upscaler or dynamic
-      // resolution, not a different target: its size changes from frame to frame,
-      // so the three-sighting rule below never fires and the shared surface was
-      // never rebuilt - which is exactly "no depth with upscaling on".
-      const bool sameAspect = gGpuShared != nullptr && gGpuWidth != 0 && gGpuHeight != 0
-         && std::llabs(static_cast<long long>(outWidth) * static_cast<long long>(gGpuHeight)
-               - static_cast<long long>(outHeight) * static_cast<long long>(gGpuWidth)) * 100
-            <= static_cast<long long>(gGpuWidth) * static_cast<long long>(gGpuHeight);
-      const unsigned needed = sameAspect ? 1u : (smaller ? 60u : 3u);
+      const unsigned needed = smaller ? 60u : 3u;
       if (gGpuShared != nullptr && gGpuMismatch < needed) {
          depth_diag("shape-wait", &desc);
          texture->Release();
