@@ -1079,6 +1079,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             && (swapShape.Width != source.Width || swapShape.Height != source.Height);
       }
       outputDepth_->GetDesc(&target);
+      // With the game's upscaler on, the shader has already written depth into the
+      // output-sized attachment at this frame's UVs. That surface is the resampled
+      // depth, so the hold is taken from it - copying the client-sized surface can
+      // never run (shapes differ) and effects were left reading the cleared target.
+      ID3D11Texture2D *holdSource = sharedDepth_.Get();
+      if (clientScaled_ && outputDepth_ != nullptr) {
+         outputDepth_->GetDesc(&source);
+         holdSource = outputDepth_.Get();
+      }
       const bool same = source.Width == target.Width && source.Height == target.Height
          && (source.Format == target.Format
             || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
@@ -1120,7 +1129,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             }
          }
          if (hold) {
-            context_->CopyResource(previousDepth_.Get(), sharedDepth_.Get());
+            context_->CopyResource(previousDepth_.Get(), holdSource);
             previousDepthValid_ = true;
             depthInput = previousDepthSrv_.Get();
          }
