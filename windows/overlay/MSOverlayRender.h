@@ -115,15 +115,13 @@ public:
       // With the colour one capture behind, the matching depth is the held
       // copy - and it is refreshed every frame now, whether the attachment is
       // exposed or not, so it is no longer the frozen frame that broke DOF.
-      // Client colour: the final pass writes this attachment every frame from the
-      // same depth the colour is drawn with, sampled at the output's own UVs. That
-      // makes it both the resampled and the aligned depth - with or without the
-      // game's upscaler. A held copy is one frame older and shows as an edge offset,
-      // which is why scaling looked misaligned when it was used here.
-      // Scaled output or capture path: the held copy is the depth that belongs to
-      // the colour being sampled. Handing effects the attachment directly gives no
-      // depth at all once the game upscales, because ReShade's pass runs after ours.
-      if ((clientScaled_ || !directColour_) && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      // Client colour: the shared surface is the client's own depth for the frame
+      // being drawn, sampled with the output's UVs, so it is aligned at any scale -
+      // softer only when the game renders smaller, never a frame out. The attachment
+      // is a resampled copy of it and the held copy is a frame older; neither is both
+      // present and aligned once the game upscales.
+      if (directColour_ && sharedDepthSrv_ != nullptr) return sharedDepthSrv_.Get();
+      if (!directColour_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();

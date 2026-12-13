@@ -1060,7 +1060,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // colour the live depth is the same frame and is used directly.
    // Direct client colour hands effects the attachment itself; only the capture path
    // needs the held copy, because only that path's colour is a frame behind.
-   const bool delayDepth = !directColour_ || clientScaled_;
+   const bool delayDepth = !directColour_;
    ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
