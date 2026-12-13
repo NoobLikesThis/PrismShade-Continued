@@ -115,11 +115,10 @@ public:
       // With the colour one capture behind, the matching depth is the held
       // copy - and it is refreshed every frame now, whether the attachment is
       // exposed or not, so it is no longer the frozen frame that broke DOF.
-      // Colour is published one frame late by the stub, so the depth that belongs
-      // to the colour on screen is always the held copy - the client's own frame
-      // included, and at any output scale. The live surface is only correct when
-      // the held copy has not been made yet.
-      if (previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      if (directColour_) return outputDepthSrv_.Get();
+      // The ring presents the client's current frame, so its depth is the
+      // current one too; only the capture path needs the held pair.
+      if (!directColour_ && upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();
