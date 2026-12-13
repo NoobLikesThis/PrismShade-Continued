@@ -3257,7 +3257,7 @@ static void depth_diag(const char *stage, const D3D11_TEXTURE2D_DESC *desc)
    if (out == INVALID_HANDLE_VALUE) return;
    char text[400]{};
    const int length = _snprintf_s(text, sizeof(text), _TRUNCATE,
-      "stage=%s in=%ux%u fmt=%u shared=%ux%u sharedfmt=%u mismatch=%llu aspect=%d scene=%llu,%llu,%llu,%llu\n",
+      "stage=%s in=%ux%u fmt=%u shared=%ux%u sharedfmt=%u mismatch=%llu scene=%llu,%llu,%llu,%llu\n",
       stage,
       desc != nullptr ? desc->Width : 0, desc != nullptr ? desc->Height : 0,
       desc != nullptr ? static_cast<unsigned>(desc->Format) : 0,
