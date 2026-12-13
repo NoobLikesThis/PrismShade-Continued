@@ -99,17 +99,73 @@ fn set_armed(pid: Option<u32>) {
 // tried every five seconds so a graphics-level change would recover by itself,
 // but it found already-patched tables and faulted the injector (0xC0000005), so
 // the arm stays one-shot: a level change means restarting Roblox.
+// The client process, found directly.  The supervisor used to ask a shared
+// snapshot with a background refresher for this, and on a machine where that
+// refresher had not produced anything the list stayed empty - the supervisor
+// armed nothing and wrote no log, which is exactly the "installed, no depth"
+// report.  Nothing here is shared: one refresh, one name match.
+fn roblox_pid() -> Option<u32> {
+   let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+   system.refresh_processes_specifics(
+      sysinfo::ProcessesToUpdate::All,
+      true,
+      sysinfo::ProcessRefreshKind::nothing(),
+   );
+
+   system
+      .processes()
+      .values()
+      .find(|process| {
+         let name = process.name().to_string_lossy();
+         name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
+            || name.eq_ignore_ascii_case("RobloxPlayerBeta")
+      })
+      .map(|process| process.pid().as_u32())
+}
+
+// One line per change: what the supervisor saw and what it did with it.  A depth
+// route that does nothing must leave a trace, or the next report is another guess.
+fn note(kit_dir: &Path, line: &str) {
+   let logs = kit_dir.join("logs");
+   let _ = std::fs::create_dir_all(&logs);
+
+   if let Ok(mut file) = std::fs::OpenOptions::new()
+      .create(true)
+      .append(true)
+      .open(logs.join("depth-supervisor.log"))
+   {
+      use std::io::Write;
+      let _ = writeln!(file, "{line}");
+   }
+}
+
 fn supervise(kit_dir: &Path) {
+   note(kit_dir, "supervisor: started");
+   let mut seen = String::new();
+
    while !STOPPING.load(Ordering::SeqCst) {
-      let live = crate::processes::snapshot("overlay.exe").roblox.first().copied();
+      let live = roblox_pid();
+      let state = match live {
+         Some(pid) => format!("client pid {pid}"),
+         None => "no client".to_string(),
+      };
+
+      if state != seen {
+         seen = state;
+         note(kit_dir, &format!("supervisor: {seen}"));
+      }
+
       match live {
          Some(pid) => {
             if armed() != Some(pid) {
+               note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
                if let Err(error) = spawn(kit_dir, pid) {
                   record(kit_dir, &error);
+                  note(kit_dir, &format!("supervisor: arm failed: {error}"));
                   release();
                   return;
                }
+               note(kit_dir, &format!("supervisor: armed pid {pid}"));
             }
          }
          None => set_armed(None),
