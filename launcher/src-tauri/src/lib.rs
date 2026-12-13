@@ -642,6 +642,15 @@ pub fn start_guard() {
 
 pub fn run() {
    tauri::Builder::default()
+      // The depth supervisor starts with the app, not with a session action. With
+      // the game auto-booting, the launcher window could be open and Roblox running
+      // with nothing ever arming the depth host - no depth log, no map, no depth.
+      .setup(|app| {
+         if let Ok(dir) = kit_dir(&app.handle()) {
+            depth::start(dir);
+         }
+         Ok(())
+      })
       .plugin(tauri_plugin_dialog::init())
       .invoke_handler(tauri::generate_handler![
          app_info,
