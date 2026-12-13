@@ -4079,7 +4079,10 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          static LONG depthPresents = -1;
          {
             const LONG framePresents = present_colour_count();
-            if (mode != 3 && framePresents != depthPresents) {
+            // Without the colour hook the present counter never moves, so a gate on
+            // it froze depth after one copy.  Zero means "no hook": copy on every
+            // bind, which is the behaviour depth has always had.
+            if (mode != 3 && (framePresents == 0 || framePresents != depthPresents)) {
                depthPresents = framePresents;
                gpu_copy_depth(context, depth);
             }
