@@ -3239,6 +3239,37 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    return recorded;
 }
 
+// One line a second saying exactly what the depth copy saw and which gate stopped
+// it. Written to %TEMP%\ps-depth-diag.txt: a route that publishes nothing must be
+// readable from outside instead of guessed at.
+static void depth_diag(const char *stage, const D3D11_TEXTURE2D_DESC *desc)
+{
+   static ULONGLONG tick = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (now - tick < 1000) return;
+   tick = now;
+   wchar_t temp[MAX_PATH]{};
+   if (GetEnvironmentVariableW(L"TEMP", temp, MAX_PATH) == 0) return;
+   wchar_t file[MAX_PATH]{};
+   swprintf_s(file, L"%s\\ps-depth-diag.txt", temp);
+   HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (out == INVALID_HANDLE_VALUE) return;
+   char text[400]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE,
+      "stage=%s in=%ux%u fmt=%u shared=%ux%u sharedfmt=%u mismatch=%llu aspect=%d scene=%llu,%llu,%llu,%llu\n",
+      stage,
+      desc != nullptr ? desc->Width : 0, desc != nullptr ? desc->Height : 0,
+      desc != nullptr ? static_cast<unsigned>(desc->Format) : 0,
+      gGpuWidth, gGpuHeight, static_cast<unsigned>(gGpuFormat),
+      static_cast<unsigned long long>(gGpuMismatch),
+      static_cast<unsigned long long>(gSceneLeft), static_cast<unsigned long long>(gSceneTop),
+      static_cast<unsigned long long>(gSceneRight), static_cast<unsigned long long>(gSceneBottom));
+   DWORD wrote = 0;
+   if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+   CloseHandle(out);
+}
+
 static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)
 {
    if (context == nullptr || depth == nullptr) return;
@@ -3275,8 +3306,10 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    // copied; a single-sample view (graphics 1-8) keeps the straight copy it has
    // always used.  A packed depth/stencil has no 32-bit resolve target at all, so
    // it is still refused.
+   depth_diag("desc", &desc);
    const bool multisampled = desc.SampleDesc.Count > 1;
    if (multisampled && !resolves_to_r32(desc.Format)) {
+      depth_diag("msaa-refuse", &desc);
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 1);
       texture->Release();
       return;
@@ -3316,6 +3349,7 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
             <= static_cast<long long>(gGpuWidth) * static_cast<long long>(gGpuHeight);
       const unsigned needed = sameAspect ? 1u : (smaller ? 60u : 3u);
       if (gGpuShared != nullptr && gGpuMismatch < needed) {
+         depth_diag("shape-wait", &desc);
          texture->Release();
          return;
       }
