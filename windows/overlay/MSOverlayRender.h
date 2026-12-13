@@ -120,10 +120,10 @@ public:
       // makes it both the resampled and the aligned depth - with or without the
       // game's upscaler. A held copy is one frame older and shows as an edge offset,
       // which is why scaling looked misaligned when it was used here.
-      if (directColour_) return outputDepthSrv_.Get();
-      // Capture path: colour is one compositor frame behind the published depth, so
-      // the matching depth is the held copy.
-      if (previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      // Scaled output or capture path: the held copy is the depth that belongs to
+      // the colour being sampled. Handing effects the attachment directly gives no
+      // depth at all once the game upscales, because ReShade's pass runs after ours.
+      if ((clientScaled_ || !directColour_) && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();
