@@ -23,7 +23,7 @@ const MSMaterialScheme &material_scheme(const Prefs &prefs)
 {
    auto channel = [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
    const std::uint32_t seed = prefs.accent_enabled ? 0xFF000000u | (channel(prefs.accent[0]) << 16)
-      | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2]) : 0xFF6496F0u;
+      | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2]) : 0xFFE9A0A0u;
    const bool dark = prefs.tone != Tone::light;
    static std::uint32_t previous_seed = 0;
    static bool previous_dark = false;

@@ -3997,6 +3997,18 @@ void draw_simple_window(effect_runtime *runtime)
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
+      // The warm diagonal wash: image-3's surface, painted under everything else in
+      // this window. Two corner colours on one rectangle, drawn first so every panel
+      // and pill sits on top of it.
+      {
+         ImDrawList *wash = ImGui::GetWindowDrawList();
+         const ImVec2 at = ImGui::GetWindowPos();
+         const ImVec2 to(at.x + ImGui::GetWindowWidth(), at.y + ImGui::GetWindowHeight());
+         const ImU32 warm = ImGui::GetColorU32(ImVec4(0.36f, 0.16f, 0.17f, 0.96f));
+         const ImU32 deep = ImGui::GetColorU32(ImVec4(0.12f, 0.06f, 0.07f, 0.96f));
+         const ImU32 glow = ImGui::GetColorU32(ImVec4(0.52f, 0.24f, 0.24f, 0.96f));
+         wash->AddRectFilledMultiColor(at, to, glow, warm, deep, deep);
+      }
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
       prefs.height = ImGui::GetWindowHeight();
