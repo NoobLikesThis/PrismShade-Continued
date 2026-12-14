@@ -34,6 +34,13 @@ at the first bind after Present):
 - `publish_gpu_handoff` sets `gGpuFrames = handle[3]`, and `gColourFrames`
   increments on each colour publish, so `SYNC depth/colour` rates are real again
   and `colour[7]` carries the depth's frame id.
+- `DxCachePresentHook` (the dxgi table slot the loader patches, reached through
+  the copied table) now **forwards only** — it no longer calls
+  `copy_presented_colour`. It was a second copy inside Present, so the slot it
+  filled (frame N's colour) was what the pending publish carried at the OM
+  bind, while the depth copied there is frame N-1's: colour came out one frame
+  ahead of depth even with the delayed publish. One copy per frame, at the OM
+  bind, and no GPU work inside Present.
 
 ## Rules
 

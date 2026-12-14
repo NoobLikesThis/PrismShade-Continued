@@ -4335,9 +4335,11 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
    IDXGISwapChain *swap, UINT sync, UINT flags)
 {
    ensure_function_table();
-   __try { copy_presented_colour(swap); } __except (EXCEPTION_EXECUTE_HANDLER) {
-      note_colour_stage(15, 0);
-   }
+   // Forward only. The colour copy runs once per frame on the OM export (the
+   // first bind after Present). Copying here as well made two copies per
+   // Present: the OM copy filled a slot with frame N's colour, so the
+   // pending-publish stream carried frame N while depth at that bind is frame
+   // N-1 - colour one frame ahead. No GPU work inside Present either.
    if (gHostSeed.originalPresent != 0) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       const auto original = reinterpret_cast<PresentFn>(
