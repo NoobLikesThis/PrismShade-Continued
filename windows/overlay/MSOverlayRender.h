@@ -2,7 +2,6 @@
 
 #include "../platform/MSWin32.h"
 #include "MSDepthProbe.h"
-#include "MSOwnUi.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 #include "../bridge/MSRingLayout.h"
@@ -83,9 +82,6 @@ public:
    // to spend its depth passes on. ReShade's effects still get the client's
    // surface through the add-on's own binding.
    bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
-   // PrismShade's own menu, painted on this overlay's back buffer from ReShade's
-   // overlay callback (after effects, before Present). No ImGui involved.
-   bool paint_own_ui(int tab);
    bool check_color();
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.
@@ -172,8 +168,6 @@ private:
    Pointer<ID3D11DepthStencilState> depthKeepState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
-   prismshade::ownui::Surface ownUi_;
-   bool ownUiReady_ = false;
    Pointer<ID3D11Texture2D> outputDepth_;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;

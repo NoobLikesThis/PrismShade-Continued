@@ -3241,9 +3241,15 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
 
 // One line a second saying exactly what the depth copy saw and which gate stopped
 // it. Written to %TEMP%\ps-depth-diag.txt: a route that publishes nothing must be
-// readable from outside instead of guessed at.
+// readable from outside instead of guessed at. Off by default: it does file I/O
+// from inside the client's OM hook, and that is what ended the client on every
+// arm after it was added (the handoff named it as the remaining new code). Set
+// PRISMSHADE_DEPTH_DIAG=1 in the host environment to turn it on for a run.
+static bool gDepthDiagOn = false;
+
 static void depth_diag(const char *stage, const D3D11_TEXTURE2D_DESC *desc)
 {
+   if (!gDepthDiagOn) return;
    static ULONGLONG tick = 0;
    const ULONGLONG now = GetTickCount64();
    if (now - tick < 1000) return;
@@ -4659,6 +4665,10 @@ static DWORD run_init(pw::ManualMapArg *a)
       a->stage = 145;   // 145: header page blanked by the host, image resident
    }
 
+   wchar_t diagMode[8]{};
+   if (GetEnvironmentVariableW(L"PRISMSHADE_DEPTH_DIAG", diagMode, 8) > 0
+       && diagMode[0] == L'1')
+      gDepthDiagOn = true;
    wchar_t producerMode[8]{};
    if (GetEnvironmentVariableW(L"PRISMSHADE_PRODUCER", producerMode, 8) > 0) {
       if (producerMode[0] == L'1') gBodyStage = 15;
