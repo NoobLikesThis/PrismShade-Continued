@@ -23,7 +23,7 @@ use crate::kit::KitStatus;
 use crate::logs::Reading;
 use crate::processes::Running;
 use crate::roblox::Install;
-use crate::settings::Settings;
+use crate::settings::{Accent, Settings};
 
 /// Called before Tauri starts: the children the kit launches inherit this
 /// process token, so this is the one place elevation has to happen.
