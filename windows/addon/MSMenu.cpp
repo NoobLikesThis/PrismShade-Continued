@@ -3965,7 +3965,61 @@ FrameData read_frame(effect_runtime *runtime)
 }
 
 // The floating window keeps its own geometry, independent of ReShade docking.
-void draw_simple_window(effect_runtime *runtime)
+namespace {
+// The launcher's snow switch, from Session.ini beside this module. Cached for a
+// second so a file read never lands in a draw.
+bool session_snow()
+{
+   static bool cached = false;
+   static ULONGLONG read_at = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (now - read_at < 1000) return cached;
+   read_at = now;
+   cached = false;
+
+   wchar_t path[MAX_PATH]{};
+   HMODULE self = nullptr;
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+          | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&session_snow), &self) == FALSE) return false;
+   if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return false;
+   if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
+   wcscat_s(path, L"\\Session.ini");
+
+   HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return false;
+   char text[512]{};
+   DWORD got = 0;
+   const BOOL read = ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(file);
+   if (read == FALSE) return false;
+   cached = strstr(text, "snow=1") != nullptr;
+   return cached;
+}
+
+// Falling snow inside the menu window: a fixed field of flakes, each with its own
+// speed, size and phase, advanced from ImGui's clock so no state has to be kept.
+void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
+{
+   const float t = static_cast<float>(ImGui::GetTime());
+   const int flakes = 110;
+   for (int i = 0; i < flakes; ++i) {
+      const float seed = static_cast<float>(i) * 12.9898f;
+      const float phase = seed - static_cast<float>(static_cast<int>(seed));
+      const float speed = 18.0f + phase * 46.0f;
+      const float drift = 6.0f + (1.0f - phase) * 14.0f;
+      const float radius = 0.9f + phase * 1.7f;
+      const float y = at.y + std::fmod(phase * size.y + t * speed, size.y);
+      const float x = at.x + std::fmod(phase * size.x + std::sin(t * 0.6f + seed) * drift, size.x);
+      const int alpha = 40 + static_cast<int>(phase * 90.0f);
+      draw->AddCircleFilled(ImVec2(x, y), radius,
+         ImGui::GetColorU32(ImVec4(1.0f, 0.94f, 0.94f, alpha / 255.0f)));
+   }
+   (void)tint;
+}
+}
+      void draw_simple_window(effect_runtime *runtime)
 {
    MenuState &menu = state();
    Prefs &prefs = menu.prefs;
@@ -3997,7 +4051,7 @@ void draw_simple_window(effect_runtime *runtime)
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
-      // The warm wash: a four-corner fill with the same colour on each side, so it
+// The warm wash: a four-corner fill with the same colour on each side, so it
       // interpolates vertically only. Identical left/right corners mean no diagonal
       // seam, and one quad means no strip banding at the bottom edge.
       {
@@ -4007,7 +4061,7 @@ void draw_simple_window(effect_runtime *runtime)
          const ImVec4 glow = accent_color(prefs);
          const ImU32 top = ImGui::GetColorU32(ImVec4(glow.x * 0.42f, glow.y * 0.34f, glow.z * 0.34f, 0.97f));
          const ImU32 bottom = ImGui::GetColorU32(ImVec4(0.10f, 0.05f, 0.06f, 0.97f));
-         wash->AddRectFilledMultiColor(at, to, top, top, bottom, bottom);
+         wash->AddRectFilledMultiColor(at, to, top, top, bottom, bottom); if (session_snow()) draw_snow(wash, at, ImVec2(to.x - at.x, to.y - at.y), 0);
       }
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
