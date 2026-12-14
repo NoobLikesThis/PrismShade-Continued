@@ -1274,6 +1274,18 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    return SUCCEEDED(lastResult_);
 }
 
+bool OverlayRender::paint_own_ui(int tab)
+{
+   if (!device_ || !context_ || !output_) return false;
+   if (!ownUiReady_) {
+      ownUiReady_ = ownUi_.begin(device_.Get());
+      if (!ownUiReady_) return false;
+   }
+   ID3D11RenderTargetView *target = output_.Get();
+   context_->OMSetRenderTargets(1, &target, nullptr);
+   return ownUi_.paint(context_.Get(), static_cast<int>(width_), static_cast<int>(height_), tab);
+}
+
 bool OverlayRender::check_color()
 {
    if (!color_) return false;

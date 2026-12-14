@@ -29,6 +29,18 @@
 
 using namespace prismshade::windows;
 
+// The live overlay renderer, for PrismShade's own UI: the add-on (loaded by the
+// ReShade in this process) calls the export below from ReShade's overlay event and
+// the menu is painted on this overlay's back buffer with our own shaders.
+static OverlayRender *gLiveRenderer = nullptr;
+
+extern "C" __declspec(dllexport) int PrismShadeOwnUiPaint(int tab)
+{
+   OverlayRender *renderer = gLiveRenderer;
+   if (renderer == nullptr || tab < 0) return 0;
+   return renderer->paint_own_ui(tab) ? 1 : 0;
+}
+
 // Whether the window currently takes input, and whether the person asked for
 // it. They differ while the overlay is hidden: the window must go back to
 // click-through so it never eats input it cannot show, and the menu comes
@@ -955,11 +967,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
          renderer.reset();
+         gLiveRenderer = nullptr;
          copiedTime = 0;
          depthReady = false;
       }
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
+         gLiveRenderer = renderer.get();
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // ReShade cannot live in the client (unsigned image, error 577), so it
          // runs here, in the overlay's own process, and hooks this window's

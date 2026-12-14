@@ -99,6 +99,9 @@ bool session_own_ui()
 
 using OwnUiEntry = int (*)(int);
 
+// The overlay executable (this same process - ReShade and the add-on live in the
+// overlay, not in the client) exports the own-UI painter. Nothing in the client
+// process is touched for the menu.
 OwnUiEntry own_ui_entry()
 {
    static OwnUiEntry cached = nullptr;
@@ -107,32 +110,17 @@ OwnUiEntry own_ui_entry()
    if (now - read_at < 2000) return cached;
    read_at = now;
    cached = nullptr;
-   wchar_t base[MAX_PATH]{};
-   if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) == 0) return nullptr;
-   wchar_t file[MAX_PATH]{};
-   swprintf_s(file, L"%s\\PrismShade\\ownui.txt", base);
-   HANDLE handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-      FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (handle == INVALID_HANDLE_VALUE) return nullptr;
-   char text[64]{};
-   DWORD got = 0;
-   const BOOL ok = ReadFile(handle, text, sizeof(text) - 1, &got, nullptr);
-   CloseHandle(handle);
-   if (ok == FALSE) return nullptr;
-   // The file is "<pid> <hex address>" and only this process's stub counts; a file
-   // left by an earlier session has a different pid and a dead address.
-   unsigned long pid = 0;
-   unsigned long long address = 0;
-   if (sscanf_s(text, "%lu %llx", &pid, &address) != 2
-       || pid != static_cast<unsigned long>(GetCurrentProcessId()) || address == 0) return nullptr;
-   cached = reinterpret_cast<OwnUiEntry>(static_cast<std::uintptr_t>(address));
+   HMODULE host = GetModuleHandleW(nullptr);
+   if (host == nullptr) return nullptr;
+   cached = reinterpret_cast<OwnUiEntry>(reinterpret_cast<void *>(
+      GetProcAddress(host, "PrismShadeOwnUiPaint")));
    return cached;
 }
 }
 void draw_overlay(reshade::api::effect_runtime *runtime)
 {
-   // Own UI: the stub paints the menu with its own shaders on the client's device,
-   // and ImGui's menu is not drawn at all. This is the switch the whole change
+   // Own UI: the overlay process paints the menu with its own shaders on its own
+   // device; ImGui's menu is not drawn at all. This is the switch the whole change
    // hangs on, so it logs what it did.
    if (session_own_ui()) {
       static ULONGLONG logged_at = 0;
