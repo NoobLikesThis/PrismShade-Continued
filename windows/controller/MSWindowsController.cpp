@@ -542,6 +542,10 @@ static bool begin(Session &session, bool control)
 static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
+   // The overlay reads its output height and frame generation from the environment.
+   // The automatic start used to skip this, so the launcher settings never reached
+   // a renderer the controller started: Session.ini has to be applied here too.
+   apply_session_settings(directory);
    const auto executable = directory / OverlayExecutable;
    std::wstring command = L"\"" + executable.wstring() + L"\"";
    STARTUPINFOW info{};
