@@ -119,7 +119,13 @@ OwnUiEntry own_ui_entry()
    const BOOL ok = ReadFile(handle, text, sizeof(text) - 1, &got, nullptr);
    CloseHandle(handle);
    if (ok == FALSE) return nullptr;
-   cached = reinterpret_cast<OwnUiEntry>(static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16)));
+   // The file is "<pid> <hex address>" and only this process's stub counts; a file
+   // left by an earlier session has a different pid and a dead address.
+   unsigned long pid = 0;
+   unsigned long long address = 0;
+   if (sscanf_s(text, "%lu %llx", &pid, &address) != 2
+       || pid != static_cast<unsigned long>(GetCurrentProcessId()) || address == 0) return nullptr;
+   cached = reinterpret_cast<OwnUiEntry>(static_cast<std::uintptr_t>(address));
    return cached;
 }
 }

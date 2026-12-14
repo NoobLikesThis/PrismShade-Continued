@@ -4005,61 +4005,113 @@ static void ensure_function_table();
 static ID3D11DeviceContext *gPresentContext = nullptr;
 
 // ---- PrismShade's own UI ---------------------------------------------------
-// The add-on only *asks* for the menu; every GPU call happens here, on the OM
-// export, which is outside Present. The docs forbid creation inside Present
-// (`docs/re/2026-12-02-client-colour.md`: no GetDevice, no GetImmediateContext,
-// no resource creation there), and the first version of this painted from the
-// add-on callback - inside Present, exactly the retired hazard. Nothing is
-// created or bound from the add-on now.
-static volatile LONG gOwnUiWanted = 0;
+// The add-on's `reshade_overlay` callback runs at the end of the frame, inside
+// ReShade's present, after effects and before Present. It calls the export below
+// to draw; everything the draw needs (device, context, back-buffer views, shaders,
+// vertex buffer) is created once in prepare_own_ui() on the OM export, outside
+// Present. The docs forbid creation inside Present (`docs/re/2026-12-02-client-
+// colour.md`: no GetDevice, no GetImmediateContext, no resource creation there).
+static void *presenting_swapchain();
 
-// Cached once, on the first OM call after the request, never inside Present.
+static volatile LONG gOwnUiWanted = 0;
+static volatile LONG gOwnUiDraws = 0;
+
 struct OwnUiTargets {
    ID3D11Device *device = nullptr;
    ID3D11DeviceContext *context = nullptr;
-   ID3D11Texture2D *backbuffer = nullptr;
-   ID3D11RenderTargetView *target = nullptr;
+   IDXGISwapChain3 *chain = nullptr;
+   ID3D11RenderTargetView *views[8] = {};
+   void *swap = nullptr;
+   UINT viewCount = 0;
    int width = 0;
    int height = 0;
+   bool surfaceReady = false;
 };
 static OwnUiTargets gOwnUi;
+static prismshade::ownui::Surface gOwnUiSurface;
 
+static void release_own_ui_views()
+{
+   for (UINT i = 0; i < gOwnUi.viewCount; ++i) {
+      if (gOwnUi.views[i] != nullptr) gOwnUi.views[i]->Release();
+      gOwnUi.views[i] = nullptr;
+   }
+   gOwnUi.viewCount = 0;
+   if (gOwnUi.chain != nullptr) { gOwnUi.chain->Release(); gOwnUi.chain = nullptr; }
+   gOwnUi.swap = nullptr;
+}
+
+// Called by the add-on from ReShade's overlay callback: draw only, with objects
+// created earlier on the OM path. Returns 1 when the frame was painted, 0 while
+// the first request waits for the next OM call to create the objects.
 extern "C" __declspec(dllexport) int PrismShadeOwnUiPaint(int tab)
 {
-   // Flag only: no D3D11 call may run from the add-on's present-time callback.
    InterlockedExchange(&gOwnUiWanted, tab >= 0 ? 1 : 0);
+   if (gOwnUiWanted == 0 || !gOwnUi.surfaceReady || gOwnUi.context == nullptr) return 0;
+   UINT index = 0;
+   if (gOwnUi.chain != nullptr) index = gOwnUi.chain->GetCurrentBackBufferIndex();
+   if (index >= gOwnUi.viewCount || gOwnUi.views[index] == nullptr) index = 0;
+   ID3D11RenderTargetView *target = gOwnUi.views[index];
+   if (target == nullptr) return 0;
+   // No OMGetRenderTargets here: the docs retire that call from a detour ("sample
+   // only a view already held"). Bind our target, paint, and let the client's own
+   // next OMSetRenderTargets set its own state - nothing of its is read.
+   gOwnUi.context->OMSetRenderTargets(1, &target, nullptr);
+   if (!gOwnUiSurface.paint(gOwnUi.context, gOwnUi.width, gOwnUi.height, tab)) return 0;
+   InterlockedIncrement(&gOwnUiDraws);
    return 1;
 }
 
-static void paint_own_ui()
+// OM path only: create the device, context, per-buffer views and painter state
+// once. Rebuilt if the chain or its buffer shape changes (a resize changes both).
+static void prepare_own_ui()
 {
    if (gOwnUiWanted == 0) return;
-   auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(gHostSeed.swapchain));
+   void *presenting = presenting_swapchain();
+   auto *swap = static_cast<IDXGISwapChain *>(presenting != nullptr ? presenting
+      : reinterpret_cast<void *>(static_cast<std::uintptr_t>(gHostSeed.swapchain)));
    if (swap == nullptr) return;
-   if (gOwnUi.target == nullptr) {
+   if (gOwnUi.device == nullptr) {
       if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void **>(&gOwnUi.device)))
           || gOwnUi.device == nullptr) return;
       gOwnUi.device->GetImmediateContext(&gOwnUi.context);
       if (gOwnUi.context == nullptr) return;
-      if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
-             reinterpret_cast<void **>(&gOwnUi.backbuffer))) || gOwnUi.backbuffer == nullptr) return;
-      D3D11_TEXTURE2D_DESC desc{};
-      gOwnUi.backbuffer->GetDesc(&desc);
-      D3D11_RENDER_TARGET_VIEW_DESC view{};
-      view.Format = desc.Format;
-      view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-      if (FAILED(gOwnUi.device->CreateRenderTargetView(gOwnUi.backbuffer, &view, &gOwnUi.target))
-          || gOwnUi.target == nullptr) return;
+   }
+   ID3D11Texture2D *first = nullptr;
+   if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+          reinterpret_cast<void **>(&first))) || first == nullptr) return;
+   D3D11_TEXTURE2D_DESC desc{};
+   first->GetDesc(&desc);
+   first->Release();
+   DXGI_SWAP_CHAIN_DESC chainDesc{};
+   if (FAILED(swap->GetDesc(&chainDesc)) || chainDesc.BufferCount == 0) return;
+   const UINT wanted = chainDesc.BufferCount < 8 ? chainDesc.BufferCount : 8;
+   const bool same = gOwnUi.swap == swap && gOwnUi.viewCount == wanted
+      && gOwnUi.width == static_cast<int>(desc.Width)
+      && gOwnUi.height == static_cast<int>(desc.Height) && gOwnUi.views[0] != nullptr;
+   if (!same) {
+      release_own_ui_views();
+      swap->QueryInterface(__uuidof(IDXGISwapChain3), reinterpret_cast<void **>(&gOwnUi.chain));
+      UINT made = 0;
+      for (UINT i = 0; i < wanted; ++i) {
+         ID3D11Texture2D *buffer = nullptr;
+         if (FAILED(swap->GetBuffer(i, __uuidof(ID3D11Texture2D),
+                reinterpret_cast<void **>(&buffer))) || buffer == nullptr) break;
+         ID3D11RenderTargetView *view = nullptr;
+         const HRESULT hr = gOwnUi.device->CreateRenderTargetView(buffer, nullptr, &view);
+         buffer->Release();
+         if (FAILED(hr) || view == nullptr) break;
+         gOwnUi.views[made++] = view;
+      }
+      if (made != wanted) { release_own_ui_views(); return; }
+      gOwnUi.viewCount = made;
+      gOwnUi.swap = swap;
       gOwnUi.width = static_cast<int>(desc.Width);
       gOwnUi.height = static_cast<int>(desc.Height);
    }
-   static prismshade::ownui::Surface surface;
-   if (!surface.begin(gOwnUi.device)) return;
-   // No OMGetRenderTargets here: the docs retire that call from a detour ("sample
-   // only a view already held"). Bind our target, paint, and let the client's own
-   // next OMSetRenderTargets set its own state - nothing of its is read.
-   gOwnUi.context->OMSetRenderTargets(1, &gOwnUi.target, nullptr);
-   surface.paint(gOwnUi.context, gOwnUi.width, gOwnUi.height, 0);
+   if (!gOwnUi.surfaceReady) {
+      gOwnUi.surfaceReady = gOwnUiSurface.begin(gOwnUi.device);
+   }
 }
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
@@ -4067,7 +4119,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    ensure_function_table();
-   paint_own_ui();
+   prepare_own_ui();
    // Publish this image's own-UI entry once per process: the add-on lives in this
    // same process but cannot enumerate a manually mapped module, so it reads the
    // address from the profile instead.
@@ -4084,8 +4136,9 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
             HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
             if (out != INVALID_HANDLE_VALUE) {
-               char text[32]{};
-               const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx",
+               char text[48]{};
+               const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%lu %llx",
+                  static_cast<unsigned long>(GetCurrentProcessId()),
                   static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&PrismShadeOwnUiPaint)));
                DWORD wrote = 0;
                if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);

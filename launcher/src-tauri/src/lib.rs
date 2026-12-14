@@ -351,7 +351,7 @@ fn write_session_file(dir: &std::path::Path, settings: &Settings) {
       Accent::Amber => "E8B063",
    };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\nsnow={}\n",
+      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\nsnow={}\nui=own\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
       settings.capture_fps.value(),
