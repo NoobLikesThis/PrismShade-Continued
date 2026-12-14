@@ -3997,28 +3997,17 @@ void draw_simple_window(effect_runtime *runtime)
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
-      // The warm wash: vertical strips, not a four-corner fill. A four-corner fill is
-      // two triangles and its diagonal is a visible seam down the window; strips
-      // interpolate in one direction only, so there is nothing to see.
+      // The warm wash: a four-corner fill with the same colour on each side, so it
+      // interpolates vertically only. Identical left/right corners mean no diagonal
+      // seam, and one quad means no strip banding at the bottom edge.
       {
          ImDrawList *wash = ImGui::GetWindowDrawList();
          const ImVec2 at = ImGui::GetWindowPos();
-         const float washWidth = ImGui::GetWindowWidth();
-         const float washHeight = ImGui::GetWindowHeight();
+         const ImVec2 to(at.x + ImGui::GetWindowWidth(), at.y + ImGui::GetWindowHeight());
          const ImVec4 glow = accent_color(prefs);
-         const ImVec4 top(glow.x * 0.42f, glow.y * 0.34f, glow.z * 0.34f, 0.97f);
-         const ImVec4 bottom(0.10f, 0.05f, 0.06f, 0.97f);
-         const int steps = 64;
-         for (int i = 0; i < steps; ++i) {
-            const float t0 = static_cast<float>(i) / steps;
-            const float t1 = static_cast<float>(i + 1) / steps;
-            auto mix = [&](float t) {
-               return ImVec4(top.x + (bottom.x - top.x) * t, top.y + (bottom.y - top.y) * t,
-                  top.z + (bottom.z - top.z) * t, top.w + (bottom.w - top.w) * t);
-            };
-            wash->AddRectFilled(ImVec2(at.x, at.y + washHeight * t0), ImVec2(at.x + washWidth, at.y + washHeight * t1),
-               ImGui::GetColorU32(mix(t0 + (t1 - t0) * 0.5f)));
-         }
+         const ImU32 top = ImGui::GetColorU32(ImVec4(glow.x * 0.42f, glow.y * 0.34f, glow.z * 0.34f, 0.97f));
+         const ImU32 bottom = ImGui::GetColorU32(ImVec4(0.10f, 0.05f, 0.06f, 0.97f));
+         wash->AddRectFilledMultiColor(at, to, top, top, bottom, bottom);
       }
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
