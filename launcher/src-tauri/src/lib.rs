@@ -351,11 +351,12 @@ fn write_session_file(dir: &std::path::Path, settings: &Settings) {
       Accent::Amber => "E8B063",
    };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\n",
+      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\nsnow={}\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
       settings.capture_fps.value(),
       accent,
+      u8::from(settings.snow),
    );
 
    if let Err(error) = std::fs::write(dir.join("Session.ini"), contents) {

@@ -11,6 +11,7 @@ export interface Settings {
    onboarded: boolean;
    accent: Accent;
    animatedBackground: boolean;
+   snow: boolean;
    animations: Animations;
    quality: Quality;
    outputScale: OutputScale;

@@ -130,6 +130,13 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(animatedBackground) => update({ animatedBackground })}
                />
             </Row>
+            <Row title="Snow" text="Falling snow over the launcher and the in-game menu.">
+               <Toggle
+                  label="Snow"
+                  checked={settings.snow}
+                  onChange={(snow) => update({ snow })}
+               />
+            </Row>
             <Row title="Animations" text="Reduced keeps the interface still: no sliding, fading or moving shaders.">
                <Segmented
                   label="Animations"

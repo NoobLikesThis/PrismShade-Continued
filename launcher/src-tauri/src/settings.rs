@@ -80,6 +80,9 @@ pub struct Settings {
    pub onboarded: bool,
    pub accent: Accent,
    pub animated_background: bool,
+   // Falling snow over the launcher and, when the menu reads the session file,
+   // over the in-game overlay too.
+   pub snow: bool,
    pub animations: Animations,
    pub quality: Quality,
    pub output_scale: OutputScale,
@@ -108,6 +111,7 @@ impl Default for Settings {
          onboarded: false,
          accent: Accent::Blue,
          animated_background: true,
+      snow: false,
          animations: Animations::Full,
          quality: Quality::High,
          output_scale: OutputScale::Off,

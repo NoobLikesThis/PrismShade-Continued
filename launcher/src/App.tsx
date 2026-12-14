@@ -28,6 +28,13 @@ import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
 import { Settings } from "./pages/Settings";
 import { Shaders } from "./pages/Shaders";
+import "./snow.js";
+
+declare global {
+   interface Window {
+      createSnowOverlay?: (canvas: HTMLCanvasElement) => { setEnabled(on: boolean): void; setPaused(paused: boolean): void };
+   }
+}
 
 const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
@@ -111,6 +118,15 @@ export default function App() {
       root.dataset.motion = settings.animations;
    }, [settings]);
 
+   // Snow: one canvas over the whole shell, driven by the launcher's own snow switch.
+   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void } | null>(null);
+   useEffect(() => {
+      const canvas = document.getElementById("snow-canvas") as HTMLCanvasElement | null;
+      if (!canvas || !window.createSnowOverlay) return;
+      if (!snowOverlay.current) snowOverlay.current = window.createSnowOverlay(canvas);
+      snowOverlay.current?.setEnabled(!!settings?.snow);
+   }, [settings?.snow]);
+
    const kitReady = kit.dir !== null && kit.injector && kit.overlay;
 
    useEffect(() => {
@@ -147,6 +163,7 @@ export default function App() {
             <Tooltip.Provider delayDuration={350}>
                <div className="shell">
                   {settings.onboarded ? <Backdrop /> : null}
+                  <canvas id="snow-canvas" style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }} />
                   <TitleBar running={session.running.injector} stage={session.reading.stage} />
                   <div className="shell__body">
                      <Sidebar page={page} onPage={setPage} />
