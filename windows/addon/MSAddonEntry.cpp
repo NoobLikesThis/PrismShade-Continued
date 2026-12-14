@@ -60,8 +60,87 @@ void draw_switch_tab(reshade::api::effect_runtime *runtime)
    prismshade::menu::draw_switch_tab(runtime);
 }
 
+namespace {
+// Session flag + the stub's own-UI entry, both read from disk because the mapped
+// image cannot be enumerated from here. Cached: two file reads a second at most.
+std::wstring own_ui_directory()
+{
+   wchar_t path[MAX_PATH]{};
+   HMODULE self = nullptr;
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+          | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&own_ui_directory), &self) == FALSE) return {};
+   if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return {};
+   if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
+   return path;
+}
+
+bool session_own_ui()
+{
+   static bool cached = false;
+   static ULONGLONG read_at = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (now - read_at < 1000) return cached;
+   read_at = now;
+   cached = false;
+   const std::wstring folder = own_ui_directory();
+   if (folder.empty()) return false;
+   const std::wstring file = folder + L"\\Session.ini";
+   HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (handle == INVALID_HANDLE_VALUE) return false;
+   char text[512]{};
+   DWORD got = 0;
+   const BOOL ok = ReadFile(handle, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(handle);
+   cached = ok && strstr(text, "ui=own") != nullptr;
+   return cached;
+}
+
+using OwnUiEntry = int (*)(int);
+
+OwnUiEntry own_ui_entry()
+{
+   static OwnUiEntry cached = nullptr;
+   static ULONGLONG read_at = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (now - read_at < 2000) return cached;
+   read_at = now;
+   cached = nullptr;
+   wchar_t base[MAX_PATH]{};
+   if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) == 0) return nullptr;
+   wchar_t file[MAX_PATH]{};
+   swprintf_s(file, L"%s\\PrismShade\\ownui.txt", base);
+   HANDLE handle = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+      FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (handle == INVALID_HANDLE_VALUE) return nullptr;
+   char text[64]{};
+   DWORD got = 0;
+   const BOOL ok = ReadFile(handle, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(handle);
+   if (ok == FALSE) return nullptr;
+   cached = reinterpret_cast<OwnUiEntry>(static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16)));
+   return cached;
+}
+}
 void draw_overlay(reshade::api::effect_runtime *runtime)
 {
+   // Own UI: the stub paints the menu with its own shaders on the client's device,
+   // and ImGui's menu is not drawn at all. This is the switch the whole change
+   // hangs on, so it logs what it did.
+   if (session_own_ui()) {
+      static ULONGLONG logged_at = 0;
+      const OwnUiEntry entry = own_ui_entry();
+      const int painted = entry != nullptr ? entry(0) : 0;
+      if (GetTickCount64() - logged_at >= 1000) {
+         logged_at = GetTickCount64();
+         char line[160]{};
+         _snprintf_s(line, sizeof(line), _TRUNCATE, "OWNUI layer=own tab=effects painted=%d entry=%p",
+            painted, reinterpret_cast<void *>(entry));
+         reshade::log::message(reshade::log::level::info, line);
+      }
+      return;
+   }
    prismshade::menu::draw_overlay(runtime);
 }
 

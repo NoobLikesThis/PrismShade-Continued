@@ -304,7 +304,7 @@ endif()
 
    endif()
    target_compile_features(PrismShadeDepthStub PRIVATE cxx_std_17)
-   target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi)
+   target_link_libraries(PrismShadeDepthStub PRIVATE d3d11 dxgi d3dcompiler)
    prismshade_windows_warnings(PrismShadeDepthStub)
    add_executable(prismshade_stub_self_test tests/MSStubSelfTest.cpp)
    target_compile_features(prismshade_stub_self_test PRIVATE cxx_std_17)

@@ -31,6 +31,7 @@
 
 #include <tlhelp32.h>
 #include "hde64.h"
+#include "../overlay/MSOwnUi.h"
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -4003,12 +4004,83 @@ static void ensure_function_table();
 // immediate context.  AddRef once, released at stop.
 static ID3D11DeviceContext *gPresentContext = nullptr;
 
+// ---- PrismShade's own UI, drawn on the client's device ---------------------
+// The add-on runs inside this process but only ever sees ReShade's runtime; this
+// export is the hand-off it calls instead of ImGui. It paints the menu frame, the
+// five-tab rail and the Effects page onto the presented back buffer with our own
+// shaders. The address is published to the profile so the add-on can find a
+// manually mapped image without enumerating modules.
+extern "C" __declspec(dllexport) int PrismShadeOwnUiPaint(int tab)
+{
+   auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(gHostSeed.swapchain));
+   if (swap == nullptr) return 0;
+   ID3D11Device *device = nullptr;
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void **>(&device))) || device == nullptr) return 0;
+   ID3D11DeviceContext *context = nullptr;
+   device->GetImmediateContext(&context);
+   ID3D11Texture2D *backbuffer = nullptr;
+   int painted = 0;
+   if (context != nullptr
+       && SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backbuffer)))
+       && backbuffer != nullptr) {
+      D3D11_TEXTURE2D_DESC desc{};
+      backbuffer->GetDesc(&desc);
+      D3D11_RENDER_TARGET_VIEW_DESC view{};
+      view.Format = desc.Format;
+      view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      ID3D11RenderTargetView *target = nullptr;
+      if (SUCCEEDED(device->CreateRenderTargetView(backbuffer, &view, &target)) && target != nullptr) {
+         ID3D11RenderTargetView *previous = nullptr;
+         ID3D11DepthStencilView *previousDepth = nullptr;
+         context->OMGetRenderTargets(1, &previous, &previousDepth);
+         context->OMSetRenderTargets(1, &target, nullptr);
+         static prismshade::ownui::Surface surface;
+         if (surface.begin(device)) {
+            painted = surface.paint(context, static_cast<int>(desc.Width), static_cast<int>(desc.Height), tab) ? 1 : 0;
+         }
+         context->OMSetRenderTargets(1, previous != nullptr ? &previous : nullptr, previousDepth);
+         if (previous != nullptr) previous->Release();
+         if (previousDepth != nullptr) previousDepth->Release();
+         target->Release();
+      }
+      backbuffer->Release();
+   }
+   if (context != nullptr) context->Release();
+   device->Release();
+   return painted;
+}
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
    ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    ensure_function_table();
+   // Publish this image's own-UI entry once per process: the add-on lives in this
+   // same process but cannot enumerate a manually mapped module, so it reads the
+   // address from the profile instead.
+   {
+      static LONG published = 0;
+      if (InterlockedCompareExchange(&published, 1, 0) == 0) {
+         wchar_t base[MAX_PATH]{};
+         if (GetEnvironmentVariableW(L"LOCALAPPDATA", base, MAX_PATH) != 0) {
+            wchar_t folder[MAX_PATH]{};
+            swprintf_s(folder, L"%s\\PrismShade", base);
+            CreateDirectoryW(folder, nullptr);
+            wchar_t file[MAX_PATH]{};
+            swprintf_s(file, L"%s\\ownui.txt", folder);
+            HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (out != INVALID_HANDLE_VALUE) {
+               char text[32]{};
+               const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx",
+                  static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(&PrismShadeOwnUiPaint)));
+               DWORD wrote = 0;
+               if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+               CloseHandle(out);
+            }
+         }
+      }
+   }
    // ---- MV's route: the copied swapchain table, Present redirected ----------
    // Copy the chain's method table, point its Present slot at our body, and flip
    // the object to the copy.  That is the whole of MV's client-side hook, and it
