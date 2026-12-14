@@ -4004,50 +4004,62 @@ static void ensure_function_table();
 // immediate context.  AddRef once, released at stop.
 static ID3D11DeviceContext *gPresentContext = nullptr;
 
-// ---- PrismShade's own UI, drawn on the client's device ---------------------
-// The add-on runs inside this process but only ever sees ReShade's runtime; this
-// export is the hand-off it calls instead of ImGui. It paints the menu frame, the
-// five-tab rail and the Effects page onto the presented back buffer with our own
-// shaders. The address is published to the profile so the add-on can find a
-// manually mapped image without enumerating modules.
+// ---- PrismShade's own UI ---------------------------------------------------
+// The add-on only *asks* for the menu; every GPU call happens here, on the OM
+// export, which is outside Present. The docs forbid creation inside Present
+// (`docs/re/2026-12-02-client-colour.md`: no GetDevice, no GetImmediateContext,
+// no resource creation there), and the first version of this painted from the
+// add-on callback - inside Present, exactly the retired hazard. Nothing is
+// created or bound from the add-on now.
+static volatile LONG gOwnUiWanted = 0;
+
+// Cached once, on the first OM call after the request, never inside Present.
+struct OwnUiTargets {
+   ID3D11Device *device = nullptr;
+   ID3D11DeviceContext *context = nullptr;
+   ID3D11Texture2D *backbuffer = nullptr;
+   ID3D11RenderTargetView *target = nullptr;
+   int width = 0;
+   int height = 0;
+};
+static OwnUiTargets gOwnUi;
+
 extern "C" __declspec(dllexport) int PrismShadeOwnUiPaint(int tab)
 {
+   // Flag only: no D3D11 call may run from the add-on's present-time callback.
+   InterlockedExchange(&gOwnUiWanted, tab >= 0 ? 1 : 0);
+   return 1;
+}
+
+static void paint_own_ui()
+{
+   if (gOwnUiWanted == 0) return;
    auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(gHostSeed.swapchain));
-   if (swap == nullptr) return 0;
-   ID3D11Device *device = nullptr;
-   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void **>(&device))) || device == nullptr) return 0;
-   ID3D11DeviceContext *context = nullptr;
-   device->GetImmediateContext(&context);
-   ID3D11Texture2D *backbuffer = nullptr;
-   int painted = 0;
-   if (context != nullptr
-       && SUCCEEDED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&backbuffer)))
-       && backbuffer != nullptr) {
+   if (swap == nullptr) return;
+   if (gOwnUi.target == nullptr) {
+      if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void **>(&gOwnUi.device)))
+          || gOwnUi.device == nullptr) return;
+      gOwnUi.device->GetImmediateContext(&gOwnUi.context);
+      if (gOwnUi.context == nullptr) return;
+      if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D),
+             reinterpret_cast<void **>(&gOwnUi.backbuffer))) || gOwnUi.backbuffer == nullptr) return;
       D3D11_TEXTURE2D_DESC desc{};
-      backbuffer->GetDesc(&desc);
+      gOwnUi.backbuffer->GetDesc(&desc);
       D3D11_RENDER_TARGET_VIEW_DESC view{};
       view.Format = desc.Format;
       view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-      ID3D11RenderTargetView *target = nullptr;
-      if (SUCCEEDED(device->CreateRenderTargetView(backbuffer, &view, &target)) && target != nullptr) {
-         ID3D11RenderTargetView *previous = nullptr;
-         ID3D11DepthStencilView *previousDepth = nullptr;
-         context->OMGetRenderTargets(1, &previous, &previousDepth);
-         context->OMSetRenderTargets(1, &target, nullptr);
-         static prismshade::ownui::Surface surface;
-         if (surface.begin(device)) {
-            painted = surface.paint(context, static_cast<int>(desc.Width), static_cast<int>(desc.Height), tab) ? 1 : 0;
-         }
-         context->OMSetRenderTargets(1, previous != nullptr ? &previous : nullptr, previousDepth);
-         if (previous != nullptr) previous->Release();
-         if (previousDepth != nullptr) previousDepth->Release();
-         target->Release();
-      }
-      backbuffer->Release();
+      if (FAILED(gOwnUi.device->CreateRenderTargetView(gOwnUi.backbuffer, &view, &gOwnUi.target))
+          || gOwnUi.target == nullptr) return;
+      gOwnUi.width = static_cast<int>(desc.Width);
+      gOwnUi.height = static_cast<int>(desc.Height);
    }
-   if (context != nullptr) context->Release();
-   device->Release();
-   return painted;
+   static prismshade::ownui::Surface surface;
+   if (!surface.begin(gOwnUi.device)) return;
+   // No OMGetRenderTargets here: the docs retire that call from a detour ("sample
+   // only a view already held"). Bind our target, paint, and let the client's own
+   // next OMSetRenderTargets set its own state - nothing of its is read.
+   gOwnUi.context->OMSetRenderTargets(1, &gOwnUi.target, nullptr);
+   surface.paint(gOwnUi.context, gOwnUi.width, gOwnUi.height, 0);
 }
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
@@ -4055,6 +4067,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
 {
    ensure_function_table();
+   paint_own_ui();
    // Publish this image's own-UI entry once per process: the add-on lives in this
    // same process but cannot enumerate a manually mapped module, so it reads the
    // address from the profile instead.
