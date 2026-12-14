@@ -123,6 +123,7 @@ inline constexpr std::uintptr_t kColourSource = 0x1E30;  // u64
 // match - after a resize or a fullscreen toggle - because it may not create
 // surfaces itself; the OM path reads it, rebuilds the ring there and clears it.
 inline constexpr std::uintptr_t kColourWant = 0x1E38;    // u64
+inline constexpr std::uintptr_t kColourDepthHandle = 0x1E40; // u64: depth ring handle paired with the published colour slot
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

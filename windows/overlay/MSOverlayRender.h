@@ -207,11 +207,19 @@ private:
       Pointer<ID3D11Texture2D> shared;
       Pointer<IDXGIKeyedMutex> ownership;
       Pointer<ID3D11ShaderResourceView> sharedView;
+      // The depth surface from the same stub ring slot, published with this
+      // colour handle: both describe one client frame.
+      std::uint64_t depthHandle = 0;
+      Pointer<ID3D11Texture2D> depthShared;
+      Pointer<ID3D11ShaderResourceView> depthView;
    };
    ColourSlot colourSlots_[5];
    // MV's shape: the key is taken before sampling and released after the draw,
    // so the surface is sampled in place instead of copied into our own texture.
    Pointer<IDXGIKeyedMutex> heldColour_;
+   // The paired depth surface of the client frame currently imported.
+   Pointer<ID3D11Texture2D> pairedDepthTexture_;
+   Pointer<ID3D11ShaderResourceView> pairedDepthSrv_;
    void release_held_colour();
    // One black pixel, sampled when no frame has arrived. ReShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.

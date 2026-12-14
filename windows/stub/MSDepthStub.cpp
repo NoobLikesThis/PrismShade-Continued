@@ -1802,7 +1802,7 @@ bool sample_bound_depth()
 // write into a read-only table page - no code byte changes.
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
-static void copy_presented_colour(IDXGISwapChain *swap);
+static bool copy_presented_colour(IDXGISwapChain *swap, unsigned *outSlot, std::uint64_t *outSeen);
 static LONG present_colour_count();
 static void *presenting_swapchain();
 
@@ -3080,7 +3080,14 @@ static std::uint64_t gProbeFrames = 0;
 // MV's shape: copy the depth into a shared texture on the GPU and publish the
 // NT handle, so no per-frame readback ever touches the CPU.  The 2 Hz staging
 // thumbnail stays as the pixel proof; this is the per-frame path.
-static ID3D11Texture2D *gGpuShared = nullptr;
+// One shared depth surface per colour slot: the same slot index holds the depth
+// and the colour of one client frame, both plain shared (no cross-process key
+// wait - a single key handoff throttled the producer to 34/s, docs/re/2026-12-02).
+constexpr unsigned kGpuDepthSlots = 5;
+static ID3D11Texture2D *gGpuShared[kGpuDepthSlots] = {};
+static HANDLE gGpuToken[kGpuDepthSlots] = {};
+// Which slot the last publish carried; publish_gpu_handoff reads it.
+static unsigned gGpuPublishedSlot = 0;
 // Single-sample destination for the multisampled (graphics 9 and 10) case.
 static ID3D11Texture2D *gGpuResolved = nullptr;
 static bool gGpuMultisampled = false;
@@ -3092,7 +3099,6 @@ static bool gGpuMultisampled = false;
 // flickered with every new handle.
 static unsigned gGpuMismatch = 0;
 static std::uint64_t gGpuPendingShape = 0;
-static HANDLE gGpuToken = nullptr;
 static UINT gGpuWidth = 0;
 static UINT gGpuHeight = 0;
 // The source target the shared copy was last accepted from, so the "never
@@ -3121,7 +3127,11 @@ static std::uint64_t gpu_mode(std::uintptr_t page)
 static void publish_gpu_handoff(std::uintptr_t page)
 {
    auto *handle = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kGpuHandle);
-   handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken));
+   const unsigned slot = gGpuPublishedSlot < kGpuDepthSlots ? gGpuPublishedSlot : 0;
+   // The depth handle for this published frame; the colour block names it too.
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourDepthHandle) =
+      static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken[slot]));
+   handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken[slot]));
    handle[1] = gGpuWidth;
    handle[2] = gGpuHeight;
    // The frame id is the present count, not a per-call counter: it moves exactly
@@ -3278,18 +3288,18 @@ static void depth_diag(const char *stage, const D3D11_TEXTURE2D_DESC *desc)
    CloseHandle(out);
 }
 
-static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth)
+static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth, unsigned slot)
 {
-   if (context == nullptr || depth == nullptr) return;
+   if (context == nullptr || depth == nullptr || slot >= kGpuDepthSlots) return false;
    ID3D11Resource *resource = nullptr;
    depth->GetResource(&resource);
-   if (resource == nullptr) return;
+   if (resource == nullptr) return false;
    ID3D11Texture2D *texture = nullptr;
    const bool haveTexture = SUCCEEDED(resource->QueryInterface(
       __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))
       && texture != nullptr;
    resource->Release();
-   if (!haveTexture) return;
+   if (!haveTexture) return false;
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
    // The scene may occupy only a sub-rect of this target (dynamic resolution,
@@ -3308,21 +3318,15 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    }
    const UINT outWidth = static_cast<UINT>(rectRight - rectLeft);
    const UINT outHeight = static_cast<UINT>(rectBottom - rectTop);
-   // Graphics 9 and 10 raise the client's MSAA, and a multisampled depth can
-   // neither be shared nor copied into a single-sample shared surface.  It is
-   // resolved into a single-sample surface of the same format first, and that is
-   // copied; a single-sample view (graphics 1-8) keeps the straight copy it has
-   // always used.  A packed depth/stencil has no 32-bit resolve target at all, so
-   // it is still refused.
    depth_diag("desc", &desc);
    const bool multisampled = desc.SampleDesc.Count > 1;
    if (multisampled && !resolves_to_r32(desc.Format)) {
       depth_diag("msaa-refuse", &desc);
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 1);
       texture->Release();
-      return;
+      return false;
    }
-   const bool sameShape = gGpuShared != nullptr && gGpuWidth == outWidth
+   const bool sameShape = gGpuShared[0] != nullptr && gGpuWidth == outWidth
       && gGpuHeight == outHeight && gGpuFormat == desc.Format
       && gGpuMultisampled == multisampled;
    if (sameShape) {
@@ -3339,28 +3343,25 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       } else {
          ++gGpuMismatch;
       }
-      // Never shrink the handoff on a transient target: a smaller view bound for
-      // a pass or two is a shadow or effect target, and rebuilding to it is what
-      // dropped the picture to a corner of the map.  A smaller shape that holds
-      // for a long run is a resize (un-fullscreen), and refusing it left the
-      // depth stuck at the old size until fullscreen came back.
-      const bool smaller = gGpuShared != nullptr
+      const bool smaller = gGpuShared[0] != nullptr
          && static_cast<std::uint64_t>(desc.Width) * desc.Height
             < static_cast<std::uint64_t>(gGpuSourceWidth) * gGpuSourceHeight;
       const unsigned needed = smaller ? 60u : 3u;
-      if (gGpuShared != nullptr && gGpuMismatch < needed) {
+      if (gGpuShared[0] != nullptr && gGpuMismatch < needed) {
          depth_diag("shape-wait", &desc);
          texture->Release();
-         return;
+         return false;
       }
       gGpuMismatch = 0;
       gGpuPendingShape = 0;
    }
    if (!sameShape) {
-      if (gGpuShared != nullptr) {
-         gGpuShared->Release();
-         gGpuShared = nullptr;
-         gGpuToken = nullptr;
+      for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
+         if (gGpuShared[i] != nullptr) {
+            gGpuShared[i]->Release();
+            gGpuShared[i] = nullptr;
+         }
+         gGpuToken[i] = nullptr;
       }
       if (gGpuResolved != nullptr) {
          gGpuResolved->Release();
@@ -3380,20 +3381,19 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       ID3D11Device *device = nullptr;
       depth->GetDevice(&device);
       if (device != nullptr) {
-         if (SUCCEEDED(device->CreateTexture2D(&shared, nullptr, &gGpuShared))
-             && gGpuShared != nullptr) {
-            IDXGIResource *dxgi = nullptr;
-            if (SUCCEEDED(gGpuShared->QueryInterface(__uuidof(IDXGIResource),
-                   reinterpret_cast<void **>(&dxgi))) && dxgi != nullptr) {
-               dxgi->GetSharedHandle(&gGpuToken);
-               dxgi->Release();
+         for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
+            if (SUCCEEDED(device->CreateTexture2D(&shared, nullptr, &gGpuShared[i]))
+                && gGpuShared[i] != nullptr) {
+               IDXGIResource *dxgi = nullptr;
+               if (SUCCEEDED(gGpuShared[i]->QueryInterface(__uuidof(IDXGIResource),
+                      reinterpret_cast<void **>(&dxgi))) && dxgi != nullptr) {
+                  dxgi->GetSharedHandle(&gGpuToken[i]);
+                  dxgi->Release();
+               }
             }
          }
          if (multisampled) {
-            // The resolve writes into this through a shader pass, so it needs to
-            // be a render target as well as a shader resource.
             D3D11_TEXTURE2D_DESC resolved = shared;
-            // The resolve runs at the source size; the crop happens on the copy.
             resolved.Width = desc.Width;
             resolved.Height = desc.Height;
             resolved.MiscFlags = 0;
@@ -3409,48 +3409,42 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       gGpuFormat = desc.Format;
       gGpuMultisampled = multisampled;
    }
-   if (gGpuShared == nullptr) {
+   ID3D11Texture2D *dest = gGpuShared[slot];
+   if (dest == nullptr) {
       texture->Release();
-      return;
+      return false;
    }
    if (multisampled) {
       if (gGpuResolved == nullptr) {
          note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 2);
          texture->Release();
-         return;
+         return false;
       }
-      // Both sides carry the source format, so this resolve is legal: it
-      // collapses the multisampled depth into the single-sample surface the
-      // shared copy needs.
-      // A shader pass, not ResolveSubresource: that one is the colour path and
-      // leaves a depth resource untouched.
       if (!resolve_msaa_depth(context, texture, gGpuResolved, desc.Width, desc.Height)) {
          note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 5);
          texture->Release();
-         return;
+         return false;
       }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
       if (outWidth != desc.Width || outHeight != desc.Height) {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
-         context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, gGpuResolved, 0, &box);
+         context->CopySubresourceRegion(dest, 0, 0, 0, 0, gGpuResolved, 0, &box);
       } else {
-         context->CopyResource(gGpuShared, gGpuResolved);
+         context->CopyResource(dest, gGpuResolved);
       }
    } else {
-      // Same format on both sides, so this is a straight GPU blit: no resolve, no
-      // map, no stall on the render thread.  This is the graphics 1-8 path.
       if (outWidth != desc.Width || outHeight != desc.Height) {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
             static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
-         context->CopySubresourceRegion(gGpuShared, 0, 0, 0, 0, texture, 0, &box);
+         context->CopySubresourceRegion(dest, 0, 0, 0, 0, texture, 0, &box);
       } else {
-         context->CopyResource(gGpuShared, texture);
+         context->CopyResource(dest, texture);
       }
    }
    texture->Release();
+   return true;
 }
-
 // ---- colour handoff --------------------------------------------------------
 // The frame's bound colour target, copied into a keyed-mutex shared surface at
 // 60 Hz and published by handle, which is the same shape the depth handoff
@@ -3460,6 +3454,7 @@ static void gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
 // the first bind so the client's start-up deserialisation is never inside it -
 // that window is where the old always-on ring copy killed the client.
 constexpr unsigned kColourSlots = 5;
+static_assert(kColourSlots == kGpuDepthSlots, "depth ring must mirror the colour ring");
 static ID3D11Texture2D *gColourShared[kColourSlots] = {};
 static IDXGIKeyedMutex *gColourOwnership[kColourSlots] = {};
 static HANDLE gColourToken[kColourSlots] = {};
@@ -3481,9 +3476,17 @@ static volatile LONG gPresentColourLive = 0;
 // Set on the first entry to the Present body, whether or not it could copy:
 // from then on the OM path stops publishing so the ring holds one source only.
 static volatile LONG gPresentColourArmed = 0;
-// Back buffer index Present was called on, recorded before the flip (used by
-// the OM-side colour copy, which runs after Present has advanced the index).
+// Back buffer index Present was called on, recorded before the flip (fallback
+// for the OM-side colour copy when no texture could be captured at Present).
 static volatile LONG gPresentedColourIndex = -1;
+// The buffer Present was called on, held across the flip. After Present the
+// swapchain index names a different buffer; this texture is the frame actually
+// presented (content stays until the client renders two frames later).
+static ID3D11Texture2D *volatile gPresentedTexture = nullptr;
+// The buffer presented at the boundary before: the depth bound at the first OM
+// bind after Present N is the finished frame N-1's, so the colour copied beside
+// it is the buffer presented at N-1 (this one), not the one just flipped.
+static ID3D11Texture2D *volatile gPreviousPresentedTexture = nullptr;
 // The one composited target this session copies.  Pinning it is what stops the
 // source alternating between two 8-bit targets - that alternation was the
 // flicker; the quality is the composited frame.
@@ -4121,39 +4124,62 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // depth the last bind of the frame - after rendering - while the colour was
          // still the previous present, so the two were a frame apart no matter what
          // frame number they carried.
-         static LONG depthPresents = -1;
+         static LONG copiedPresents = 0;
+         // Before the first Present there is no colour pair yet: depth alone keeps
+         // the early frames alive.
          {
             const LONG framePresents = present_colour_count();
-            // Without the colour hook the present counter never moves, so a gate on
-            // it froze depth after one copy.  Zero means "no hook": copy on every
-            // bind, which is the behaviour depth has always had.
-            if (mode != 3 && (framePresents == 0 || framePresents != depthPresents)) {
+            static LONG depthPresents = -1;
+            if (mode != 3 && framePresents == 0 && framePresents != depthPresents) {
                depthPresents = framePresents;
-               gpu_copy_depth(context, depth);
+               bool copied = false;
+               __try { copied = gpu_copy_depth(context, depth, 0); } __except (EXCEPTION_EXECUTE_HANDLER) { copied = false; }
+               if (copied) {
+                  gGpuPublishedSlot = 0;
+                  publish_gpu_handoff(page);
+               }
             }
          }
-         // Always: the counter is the frame-rate baseline for every mode, and
-         // the handle simply reads zero until a shared surface exists.
-         publish_gpu_handoff(page);
-         // Colour is copied immediately after the depth publish, in this same call:
-         // the record then carries the frame number the depth just published, so the
-         // overlay pairs images from one frame instead of colour N with depth N-1.
-         // No second depth copy - a duplicate cost 118 fps -> 4.
+         // One pair per frame: the colour buffer presented at the previous
+         // Present and the depth bound at this boundary are the same finished
+         // frame, into ring slot N.  Both surfaces are plain shared and the
+         // publish names both handles, so the overlay samples one client frame
+         // without any cross-process key wait (the pair gate throttled the
+         // producer and collapsed fps - docs/re/2026-12-02-client-colour.md).
          {
-            static LONG copiedPresents = 0;
             const LONG presents = present_colour_count();
             IDXGISwapChain *presenting =
                static_cast<IDXGISwapChain *>(presenting_swapchain());
-            if (presenting != nullptr && presents != copiedPresents) {
-               copiedPresents = presents;
+            if (mode != 3 && presenting != nullptr && presents > 0 && presents != copiedPresents) {
+               unsigned slot = 0;
+               std::uint64_t seen = 0;
+               bool colourCopied = false;
                __try {
-                  copy_presented_colour(presenting);
+                  colourCopied = copy_presented_colour(presenting, &slot, &seen);
                } __except (EXCEPTION_EXECUTE_HANDLER) {
+                  colourCopied = false;
                }
-            }
-         }         gColourAfterFrameBind = true;
+               if (colourCopied) {
+                  bool depthCopied = false;
+                  __try {
+                     depthCopied = gpu_copy_depth(context, depth, slot);
+                  } __except (EXCEPTION_EXECUTE_HANDLER) {
+                     depthCopied = false;
+                  }
+                  if (depthCopied) {
+                     gGpuPublishedSlot = slot;
+                     publish_gpu_handoff(page);
+                     publish_colour_handoff(page, slot);
+                     publish_colour_source(page, 2);
+                     ++gColourFrames;
+                     copiedPresents = presents;
+                     InterlockedExchange(&gPresentColourLive, 1);
+                     note_colour_stage(13, seen);
+                  }
+               }
+            }         }         gColourAfterFrameBind = true;
          publish_colour_sync(page);
-         const bool shared = gGpuToken != nullptr;
+         const bool shared = gGpuToken[0] != nullptr;
          if (mode == 2) sample_depth_probe(context, depth);
          // The staging readback is the fallback for a host with no shared surface,
          // so it is skipped once the handoff exists: it allocates and maps a
@@ -4242,34 +4268,43 @@ static void ensure_function_table()
 // locks, and creating a shared resource there is what ended the client on the
 // first hooked frame.  The ring is created on the OM path, outside Present, and
 // this body only copies into it.
-static void copy_presented_colour(IDXGISwapChain *swap)
+static bool copy_presented_colour(IDXGISwapChain *swap, unsigned *outSlot, std::uint64_t *outSeen)
 {
-   if (swap == nullptr) return;
+   if (swap == nullptr) return false;
    // From the first Present on, the OM path stops publishing: one producer only.
    InterlockedExchange(&gPresentColourArmed, 1);
    ID3D11DeviceContext *context = gPresentContext;
    if (context == nullptr) {
       note_colour_stage(2, 0);
-      return;
+      return false;
    }
-   // Recorded at Present: that is the buffer being presented. Asking DXGI now
-   // returns the next back buffer, whose content is an older frame.
-   UINT index = 0;
-   const LONG presented = InterlockedCompareExchange(&gPresentedColourIndex, 0, 0);
-   if (presented >= 0) {
-      index = static_cast<UINT>(presented);
-   } else {
-      IDXGISwapChain3 *chain3 = nullptr;
-      if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
-             reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
-         index = chain3->GetCurrentBackBufferIndex();
-         chain3->Release();
-      }
-   }
+   // The depth copied at this boundary is the previous finished frame's, so the
+   // colour is the buffer presented at the previous Present too.  In the flip
+   // model its content is intact until the client renders into it next, and the
+   // copy queued here runs on the same context before that render.
    ID3D11Texture2D *texture = nullptr;
-   if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
-          reinterpret_cast<void **>(&texture))) || texture == nullptr) {
-      return;
+   ID3D11Texture2D *recorded = static_cast<ID3D11Texture2D *>(
+      InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), nullptr, nullptr));
+   if (recorded != nullptr) {
+      recorded->AddRef();
+      texture = recorded;
+   } else {
+      UINT index = 0;
+      const LONG presented = InterlockedCompareExchange(&gPresentedColourIndex, 0, 0);
+      if (presented >= 0) {
+         index = static_cast<UINT>(presented);
+      } else {
+         IDXGISwapChain3 *chain3 = nullptr;
+         if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
+                reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
+            index = chain3->GetCurrentBackBufferIndex();
+            chain3->Release();
+         }
+      }
+      if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
+             reinterpret_cast<void **>(&texture))) || texture == nullptr) {
+         return false;
+      }
    }
    D3D11_TEXTURE2D_DESC desc{};
    texture->GetDesc(&desc);
@@ -4293,15 +4328,14 @@ static void copy_presented_colour(IDXGISwapChain *swap)
        || gColourShared[0] == nullptr || gColourOwnership[0] == nullptr) {
       note_colour_stage(5, seen);
       texture->Release();
-      return;
+      return false;
    }
    if (page == 0) {
       texture->Release();
-      return;
+      return false;
    }
-   // Three slots and one holder: try each slot once instead of round-robin, so
-   // the slot the overlay is drawing from is skipped and the two free ones are
-   // used.  Round-robin alone lost a third of every client's presents to stage 6.
+   // One slot per frame, plain key-0 lock held only for the copy: the producer
+   // never waits on the overlay (docs/re/2026-12-02-client-colour.md).
    for (unsigned attempt = 0; attempt < kColourSlots; ++attempt) {
       const unsigned slot = (gColourSlot + attempt) % kColourSlots;
       if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) continue;
@@ -4309,26 +4343,14 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      // The depth copied at this boundary is the previous frame's: measured
-      // visually on 2026-12-14, live colour copied from the presented buffer was
-      // one frame ahead of the depth bound here, so publishing the slot just
-      // filled left depth one frame behind colour. Publish the slot filled at the
-      // previous boundary instead: C(n-1) here pairs with D(n-1) from this same
-      // bind - everything one frame behind, together.
-      static unsigned pendingPublish = ~0u;
-      if (pendingPublish != ~0u) {
-         publish_colour_handoff(page, pendingPublish);
-         publish_colour_source(page, 2);
-         ++gColourFrames;
-      }
-      pendingPublish = slot;
-      InterlockedExchange(&gPresentColourLive, 1);
-      note_colour_stage(13, seen);
+      *outSlot = slot;
+      *outSeen = seen;
       texture->Release();
-      return;
+      return true;
    }
    note_colour_stage(6, seen);
    texture->Release();
+   return false;
 }
 
 extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
@@ -4380,6 +4402,18 @@ static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT 
              reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
          InterlockedExchange(&gPresentedColourIndex, static_cast<LONG>(chain3->GetCurrentBackBufferIndex()));
          chain3->Release();
+      }
+      ID3D11Texture2D *buffer = nullptr;
+      const UINT at = static_cast<UINT>(InterlockedCompareExchange(&gPresentedColourIndex, 0, 0));
+      if (SUCCEEDED(swap->GetBuffer(at, __uuidof(ID3D11Texture2D),
+             reinterpret_cast<void **>(&buffer))) && buffer != nullptr) {
+         ID3D11Texture2D *previous = static_cast<ID3D11Texture2D *>(
+            InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPresentedTexture), buffer));
+         if (previous != nullptr) {
+            ID3D11Texture2D *older = static_cast<ID3D11Texture2D *>(
+               InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), previous));
+            if (older != nullptr) older->Release();
+         }
       }
    }
    if (gOriginalPresent != nullptr) {

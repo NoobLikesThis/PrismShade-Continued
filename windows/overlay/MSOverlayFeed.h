@@ -3,6 +3,7 @@
 #include "../transport/MSWindowsPipe.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
+#include "../bridge/MSBridgeLayout.h"
 
 #include <dxgi.h>
 

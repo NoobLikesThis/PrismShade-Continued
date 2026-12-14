@@ -23,14 +23,24 @@ at the first bind after Present):
 
 - `hook_present_colour` records `GetCurrentBackBufferIndex()` **before**
   forwarding to the real Present (`gPresentedColourIndex`).
-- `copy_presented_colour` copies `GetBuffer(gPresentedColourIndex)` — the
-  presented frame — and publishes the slot filled at the **previous** boundary
-  (`pendingPublish`). Measured live 2026-12-14: with the just-filled slot
-  published, depth was one frame behind colour — the depth copied at the first
-  OM bind after Present is the previous frame's (the frame just presented has
-  finished rendering; the bound depth belongs to the frame before it). Holding
-  the publish back one boundary pairs C(n-1) with D(n-1): one frame behind,
-  together.
+- `copy_presented_colour` copies `gPreviousPresentedTexture` — the buffer that
+  was presented at the previous Present — not the one just flipped: measured live
+  2026-12-14, the depth bound at the first OM bind after Present N is the
+  finished frame N-1's. Both go into ring slot N of matching rings:
+  `gColourShared[5]` (keyed-mutex, lock held only for the copy) and
+  `gGpuShared[5]` (plain shared). `publish_gpu_handoff` and
+  `publish_colour_handoff` name both handles for the same slot.
+- **Do not use a cross-process key gate.** A first attempt at a single
+  keyed-mutex gate on a 4x4 shared texture (held across the copy + publish, and
+  by the overlay across the draw) dropped the client to 13-15 fps. This is the
+  same lesson as `2026-12-02-client-colour.md`: a shared key handoff throttles
+  the producer; plain key-0 locks held only for the copy keep it at the client's
+  frame rate.
+- The overlay `ColorFrame` carries `pairedDepthHandle` (bridge offset
+  `kColourDepthHandle`, 0x1E40). `OverlayRender::import_color` opens the depth
+  handle beside the colour slot and `draw` samples that paired depth instead of
+  the live shared-depth surface, so the colour slot and depth surface are always
+  the same client frame (both one frame behind, together).
 - `publish_gpu_handoff` sets `gGpuFrames = handle[3]`, and `gColourFrames`
   increments on each colour publish, so `SYNC depth/colour` rates are real again
   and `colour[7]` carries the depth's frame id.

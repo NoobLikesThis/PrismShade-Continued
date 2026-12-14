@@ -345,7 +345,19 @@ void OverlayFeed::receive_bridge()
          if (colour[3] != lastColourFrame) {
             ++seenColourFrames;
             ColorFrame fresh{};
+            std::uint64_t pairedDepth = 0;
+            std::uint64_t pairedDepthAgain = 0;
+            SIZE_T pairedRead = 0;
+            bool pairedStable = ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                  &pairedDepth, sizeof(pairedDepth), &pairedRead) && pairedRead == sizeof(pairedDepth)
+               && ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                  &pairedDepthAgain, sizeof(pairedDepthAgain), &pairedRead)
+                  && pairedRead == sizeof(pairedDepthAgain)
+               && pairedDepth == pairedDepthAgain;
             if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
+               fresh.pairedDepthHandle = pairedStable ? pairedDepth : 0;
                lastColourFrame = colour[3];
                std::lock_guard<std::mutex> guard(bridgeColorLock_);
                bridgeColor_ = fresh;

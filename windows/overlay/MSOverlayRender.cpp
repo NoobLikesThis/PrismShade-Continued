@@ -341,6 +341,34 @@ bool OverlayRender::import_color(const ColorFrame &color)
    }
    heldColour_ = slot->ownership;
    slot->lastIndex = frame.index;
+   // Open the depth surface published beside this colour slot once per handle.
+   // It lives in the stub's depth ring at the same slot index, so colour and
+   // depth are always the same client frame; plain shared, no key wait.
+   if (color.pairedDepthHandle != 0 && color.pairedDepthHandle != slot->depthHandle) {
+      slot->depthShared.Reset();
+      slot->depthView.Reset();
+      slot->depthHandle = 0;
+      Pointer<ID3D11Texture2D> depth;
+      const HANDLE depthToken = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(color.pairedDepthHandle));
+      if (succeeded(device_->OpenSharedResource(depthToken, IID_PPV_ARGS(depth.GetAddressOf()))) && depth) {
+         D3D11_TEXTURE2D_DESC depthDesc{};
+         depth->GetDesc(&depthDesc);
+         D3D11_SHADER_RESOURCE_VIEW_DESC depthViewDesc{};
+         depthViewDesc.Format = (depthDesc.Format == DXGI_FORMAT_R32_TYPELESS
+            || depthDesc.Format == DXGI_FORMAT_D32_FLOAT) ? DXGI_FORMAT_R32_FLOAT : depthDesc.Format;
+         depthViewDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+         depthViewDesc.Texture2D.MipLevels = 1;
+         Pointer<ID3D11ShaderResourceView> depthView;
+         if (succeeded(device_->CreateShaderResourceView(depth.Get(), &depthViewDesc, depthView.GetAddressOf()))
+             && depthView) {
+            slot->depthShared = depth;
+            slot->depthView = depthView;
+            slot->depthHandle = color.pairedDepthHandle;
+         }
+      }
+   }
+   pairedDepthTexture_ = slot->depthShared;
+   pairedDepthSrv_ = slot->depthView;
    copiedIndex_ = frame.index;
    ++importOk_;
    color_ = slot->shared;
@@ -1092,8 +1120,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // colour the live depth is the same frame and is used directly.
    // Direct client colour hands effects the attachment itself; only the capture path
    // needs the held copy, because only that path's colour is a frame behind.
-   const bool delayDepth = !directColour_;
-   ID3D11ShaderResourceView *depthInput = haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
+   // Client colour arrives as a keyed colour slot + depth pair, so the live
+   // shared depth is already this frame's; only the capture path holds it back.
+   const bool delayDepth = !directColour_ && !clientColour_;
+   ID3D11ShaderResourceView *depthInput = (clientColour_ && pairedDepthSrv_)
+      ? pairedDepthSrv_.Get() : haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
    // Holding it across the whole 32-band draw is what made the depth trail: the

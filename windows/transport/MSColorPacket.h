@@ -9,6 +9,9 @@ namespace prismshade::windows {
 struct ColorFrame {
    Frame frame{};
    std::uint64_t capturedMilliseconds = 0;
+   // Bridge client colour only: the depth ring handle published beside the
+   // colour slot, same slot index = same client frame.
+   std::uint64_t pairedDepthHandle = 0;
 };
 
 using ColorPacket = std::array<std::uint8_t, PacketSize + 8>;
