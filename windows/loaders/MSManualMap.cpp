@@ -6915,9 +6915,15 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // produced an address below the module base (a wrapped, unreadable one).  The
    // entry is what the host already translates successfully when it seeds the
    // relay, so use it and then find the live slot that holds it.
+   // Read every slot before the context is released.  The table is not d3d11's
+   // .rdata on this build: the context carries a heap copy of it, and Release
+   // frees that page (or unmaps it).  Reading table[33] after Release was a
+   // use-after-free - the fault was at RVA 0x1bf0e, `mov r12,[rbx+108h]`, and
+   // it's why patchom randomly exited 0xC0000005.
    const std::uint64_t localSlot = reinterpret_cast<std::uint64_t>(table[slotIndex]);
    const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
    const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
+   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -6929,7 +6935,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    }
    // Locate the table by slot 33 whatever slot is being patched: the hit is then
    // always at table+0x108, and the requested slot is an offset from that base.
-   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
    const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
