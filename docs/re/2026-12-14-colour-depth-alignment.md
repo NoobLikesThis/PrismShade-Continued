@@ -1,0 +1,46 @@
+# Colour / depth pairing — the fix (2026-12-14)
+
+`ALIGN colour-frame=N depth-frame=N delta=0` was never an alignment proof. Both
+records are stamped with `present_colour_count()` in the same OM call, so the
+check reads equal whatever pixels the records actually carry. The 120/60 Hz
+offset was visible on the rim light: HUD boxes sat a few frames off the models.
+
+## What was wrong (two things, same function)
+
+`windows/stub/MSDepthStub.cpp`, `copy_presented_colour` (runs on the OM export
+at the first bind after Present):
+
+1. **Colour was copied from the wrong back buffer.** After `Present` returns,
+   `IDXGISwapChain3::GetCurrentBackBufferIndex()` names the *next* back buffer
+   (the one the client will render into), whose contents are an older frame.
+   The buffer that was actually presented is the one Present was called on.
+2. **Colour was published one boundary late.** The `pendingPublish` block
+   published the slot filled at the previous boundary. Combined with the live
+   shared depth (overwritten every boundary), the overlay drew the current
+   depth against a frame-old colour.
+
+## The fix
+
+- `hook_present_colour` records `GetCurrentBackBufferIndex()` **before**
+  forwarding to the real Present (`gPresentedColourIndex`).
+- `copy_presented_colour` copies `GetBuffer(gPresentedColourIndex)` — the
+  presented frame — and publishes the slot it just filled
+  (`publish_colour_handoff(page, slot)`). No delayed publish.
+- `publish_gpu_handoff` sets `gGpuFrames = handle[3]`, and `gColourFrames`
+  increments on each colour copy, so `SYNC depth/colour` rates are real again
+  and `colour[7]` carries the depth's frame id.
+
+## Rules
+
+- Colour and depth are copied and published in the **same OM call**; the frame
+  id is the present count for both.
+- Copy the buffer Present was called on (index recorded in the Present slot),
+  never `GetCurrentBackBufferIndex()` read after Present.
+- The checks that matter are `SYNC … src=present`, the per-frame `DEPTH status`
+  and the **visual** check on a moving rim light. `ALIGN … delta=0` alone is
+  not evidence.
+- Diagnostics must not do file I/O from inside the client's OM hook
+  (`depth_diag` is gated behind `PRISMSHADE_DEPTH_DIAG=1` for that reason).
+
+Code: `windows/stub/MSDepthStub.cpp` — `publish_gpu_handoff`,
+`hook_present_colour`, `copy_presented_colour`.

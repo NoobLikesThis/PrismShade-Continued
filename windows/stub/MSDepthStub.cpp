@@ -3130,6 +3130,8 @@ static void publish_gpu_handoff(std::uintptr_t page)
    // records drifted - at 120 Hz the depth read a frame behind and snapped back.
    const LONG presents = present_colour_count();
    handle[3] = presents > 0 ? static_cast<std::uint64_t>(presents) : ++gFrameClock;
+   // One frame id for both records: the colour handoff carries this same number.
+   gGpuFrames = handle[3];
 }
 
 // Diagnostic: what the copy path actually sees.  A multisampled depth is the
@@ -3479,6 +3481,9 @@ static volatile LONG gPresentColourLive = 0;
 // Set on the first entry to the Present body, whether or not it could copy:
 // from then on the OM path stops publishing so the ring holds one source only.
 static volatile LONG gPresentColourArmed = 0;
+// Back buffer index Present was called on, recorded before the flip (used by
+// the OM-side colour copy, which runs after Present has advanced the index).
+static volatile LONG gPresentedColourIndex = -1;
 // The one composited target this session copies.  Pinning it is what stops the
 // source alternating between two 8-bit targets - that alternation was the
 // flicker; the quality is the composited frame.
@@ -4247,12 +4252,19 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       note_colour_stage(2, 0);
       return;
    }
+   // Recorded at Present: that is the buffer being presented. Asking DXGI now
+   // returns the next back buffer, whose content is an older frame.
    UINT index = 0;
-   IDXGISwapChain3 *chain3 = nullptr;
-   if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
-          reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
-      index = chain3->GetCurrentBackBufferIndex();
-      chain3->Release();
+   const LONG presented = InterlockedCompareExchange(&gPresentedColourIndex, 0, 0);
+   if (presented >= 0) {
+      index = static_cast<UINT>(presented);
+   } else {
+      IDXGISwapChain3 *chain3 = nullptr;
+      if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
+             reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
+         index = chain3->GetCurrentBackBufferIndex();
+         chain3->Release();
+      }
    }
    ID3D11Texture2D *texture = nullptr;
    if (FAILED(swap->GetBuffer(index, __uuidof(ID3D11Texture2D),
@@ -4297,17 +4309,12 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      // One frame late on purpose: at 120 Hz the depth copied at this boundary is
-      // the previous frame's, while the buffer just presented is the current one.
-      // Publishing the slot filled last time pairs the two images that belong to
-      // one frame, which is the trade accepted: everything one frame behind,
-      // together, rather than colour live and depth a frame out.
-      static unsigned pendingPublish = ~0u;
-      if (pendingPublish != ~0u) {
-         publish_colour_handoff(page, pendingPublish);
-         publish_colour_source(page, 2);
-      }
-      pendingPublish = slot;
+      // Same boundary as the depth copy in this OM call, same frame id: publish
+      // the slot just filled. Holding the publish back a boundary (the old
+      // pendingPublish) paired the current depth with a frame-old colour.
+      publish_colour_handoff(page, slot);
+      publish_colour_source(page, 2);
+      ++gColourFrames;
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
       texture->Release();
@@ -4355,6 +4362,17 @@ static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT 
    // every present, and the copy runs on the OM export later in the frame.
    InterlockedExchangePointer(&gPresentingSwap, swap);
    InterlockedIncrement(&gPresentedCount);
+   // Remember which buffer Present is about to flip: after Present returns
+   // GetCurrentBackBufferIndex names the NEXT buffer (an older frame), so the
+   // copy at the OM boundary has to use the index recorded here instead.
+   {
+      IDXGISwapChain3 *chain3 = nullptr;
+      if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
+             reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
+         InterlockedExchange(&gPresentedColourIndex, static_cast<LONG>(chain3->GetCurrentBackBufferIndex()));
+         chain3->Release();
+      }
+   }
    if (gOriginalPresent != nullptr) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       return reinterpret_cast<PresentFn>(gOriginalPresent)(swap, sync, flags);
