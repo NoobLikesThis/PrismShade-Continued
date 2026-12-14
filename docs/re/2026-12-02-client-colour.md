@@ -1,5 +1,14 @@
 # Client colour, delivered beside depth (2026-12-02)
 
+> **Historical / superseded.** The early composite-target route (producer,
+> two-slot ring, consumer, layout) below is the 2026-12-02 design; it no longer
+> describes the code. The "2026-12-03 - MV's route finished: colour copied at
+> Present" section is also historical: Present now forwards only and all copies
+> run at the OM bind. Current contract: `docs/re/2026-12-14-colour-depth-alignment.md`
+> §9 (colour block `0x1DC0`, paired depth handle `0x1E40`, matching 5-slot
+> rings, pair once per presented frame, fail-closed). See "Current state" at the
+> end of this file.
+
 Live on Roblox `version-a6be0dc9d0dd480e` (749, PE stamp `d9a40754`), overlay
 `bad87e4`-era menu code, colour hooks added on top.
 
@@ -18,7 +27,7 @@ there, after the depth handoff, on the same client frame:
 - only the immediate context carries the copy: the keyed-mutex pair around a
   deferred command list would release the key before the copy executed.
 
-## Two slots, key 0 in and out
+## Two slots, key 0 in and out (historical)
 
 One shared surface with a key handoff (producer releases 1, consumer takes 1 and
 returns 0) is throttled by the consumer: the producer cannot start the next copy
@@ -76,7 +85,10 @@ Formats accepted by the producer: `R8G8B8A8_UNORM`, `B8G8R8A8_UNORM`,
 `R10G10B10A2_UNORM`.  Anything else (HDR float, SRGB swapchain) is refused with
 `stage=4` and the session stays on window capture.
 
-## 2026-12-03 - MV's route finished: colour copied at Present
+## 2026-12-03 - MV's route finished: colour copied at Present (historical)
+
+> **Superseded.** Present is now forward-only; both colour and depth are copied
+> in the same OM call into the same paired slot (see 2026-12-14 doc §9).
 
 The composited-target route above was the interim.  MV's shape is now live and
 survives: the client's own `IDXGISwapChain` table slot 8 is patched in dxgi's
@@ -171,6 +183,9 @@ Three separate things were capping the frame rate, all measured:
    The overlay swapchain also moved from bitblt `DISCARD`/2 buffers to
    `FLIP_DISCARD`/3 buffers: bitblt presents through a DWM copy and measured
    half the panel rate with 10.8 ms per Present; flip draws in 0.9-1.2 ms.
+   **Correction:** flip was tried and reverted; the overlay swapchain is still
+   bitblt `DISCARD`/2. The claim above was outdated when this was re-checked on
+   the 2026-12-14 build.
 
 The overlay hands the colour key back **before** `Present`, not after: the hold
 is now the draw submission (~1 ms) instead of a whole vsync interval, so the
@@ -188,3 +203,21 @@ IMPORT calls=3544 ok=3544 busy=0
 
 `stage11=0` is the important one: the composite target never publishes once
 Present is armed, so the picture is the presented frame and nothing else.
+
+---
+
+## Current state (2026-12-14 audit fix pass)
+
+- Live route: colour block at `0x1DC0`, paired depth handle at `0x1E40`
+  (recorded as the third handoff token in `docs/re/mv-route.md`).
+- Present forwards only. `copy_presented_colour` locks a free colour slot
+  first, copies depth into the same slot via `gpu_copy_depth`, and copies
+  colour only if depth succeeded (stage 13 success, stage 14 failure; on
+  failure the key is released, the slot is not advanced, nothing is published).
+  Pair attempt is once per presented frame.
+- Client colour depth is sampled only from the paired depth surface
+  (`pairedDepthSrv_`); no live shared-depth fallback. `pairedDepthHandle == 0`
+  clears the paired pointers.
+- Overlay swapchain: bitblt `DISCARD`/2 (flip was tried and reverted).
+- Evidence and overlay/stub fix details: `docs/re/2026-12-14-colour-depth-alignment.md`
+  §9.

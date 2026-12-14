@@ -133,11 +133,21 @@ export function Captures() {
          {problem !== null ? <p className="prefs__problem">{problem}</p> : null}
 
          {captures === null ? (
-            <p className="muted">Reading the captures folder…</p>
+            <div className="captures-empty" role="status">
+               <span className="captures-empty__icon" aria-hidden="true">
+                  <RiRefreshLine size={20} />
+               </span>
+               <p className="muted">Reading the captures folder…</p>
+            </div>
          ) : captures.length === 0 ? (
-            <p className="muted">
-               No takes yet. Turn on Record in the in-game menu; a take appears here when you stop.
-            </p>
+            <div className="captures-empty">
+               <span className="captures-empty__icon" aria-hidden="true">
+                  <RiMovie2Line size={20} />
+               </span>
+               <p className="muted">
+                  No takes yet. Turn on Record in the in-game menu; a take appears here when you stop.
+               </p>
+            </div>
          ) : (
             <div className="captures">
                {captures.map((capture) => (
@@ -146,7 +156,7 @@ export function Captures() {
                         <RiMovie2Line size={18} />
                      </span>
                      <span className="captures__text">
-                        <span className="captures__name">{capture.name}</span>
+                        <span className="captures__name" title={capture.name}>{capture.name}</span>
                         <span className="muted">{caption(capture)}</span>
                      </span>
                      <Dropdown

@@ -4,6 +4,18 @@ Written 2026-11-22, for review. Everything the spoofed distribution does to make
 build harder to read, and what each piece is worth. Nothing here claims impossibility;
 the limits are at the end and they are real.
 
+Current after 2026-12-14 performance fix pass: log sealing is now incremental, not
+re-encrypted per controller tick. `MSLogCrypto` exposes append-only `LogSealer` with
+per-file offsets, 8 MiB chunks and 64 MiB `.plog` rotation to `.plog.1` (`LogView`
+reads `.plog`). The controller's 500 ms thread uses `LogSealer` (no re-encrypting the
+same bytes, no truncating open logs); start-up also append-seals to avoid racing live
+depth logs, and exit seals remaining data; only closed plaintext logs are removed (open
+writers are left sealed in place). Live `ReShade.plog` stayed
+~10 KB in a 20 s session versus ~627 MB in 18 min before. The payload and in-memory
+description below reflect the `.pskit` design; note that the spoofed single-exe reads,
+decrypts, extracts and deletes the plaintext kit each launch (ADR 0048 is historical
+on the earlier versioned-kit preparation design).
+
 ## 1. Payload encryption
 
 The kit - overlay, controller, depth host and stub, injector, renderer, add-on,

@@ -47,6 +47,7 @@ const DEFAULTS: Settings = {
    outputScale: "off",
    captureFps: "thirty",
    frameGeneration: false,
+   snow: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    autoLaunchRoblox: false,

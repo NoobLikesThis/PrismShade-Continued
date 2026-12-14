@@ -149,13 +149,14 @@ impl Settings {
       // new revision, so presence has to be checked on the raw document. A file
       // without the key predates the watcher start default and its stored
       // `false` means "never chose", not "opted out".
-      let legacy = text
+      let document = text
          .as_deref()
-         .and_then(|document| serde_json::from_str::<serde_json::Value>(document).ok())
+         .and_then(|document| serde_json::from_str::<serde_json::Value>(document).ok());
+      let legacy = document
+         .as_ref()
          .is_some_and(|document| document.get("settingsRevision").is_none());
-      let mut settings = text
-         .as_deref()
-         .and_then(|document| serde_json::from_str::<Settings>(document).ok())
+      let mut settings = document
+         .and_then(|document| serde_json::from_value::<Settings>(document).ok())
          .unwrap_or_default()
          .sanitized();
 

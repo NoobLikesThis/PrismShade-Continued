@@ -1802,7 +1802,8 @@ bool sample_bound_depth()
 // write into a read-only table page - no code byte changes.
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
-static bool copy_presented_colour(IDXGISwapChain *swap, unsigned *outSlot, std::uint64_t *outSeen);
+static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *context,
+   ID3D11DepthStencilView *depth, unsigned *outSlot, std::uint64_t *outSeen);
 static LONG present_colour_count();
 static void *presenting_swapchain();
 
@@ -3175,6 +3176,32 @@ static ID3D11PixelShader *gMsaaPs = nullptr;
 static ID3D11RasterizerState *gMsaaRaster = nullptr;
 static ID3D11Device *gMsaaDevice = nullptr;
 static ID3D11DeviceContext *gMsaaDeferred = nullptr;
+// The resolve's SRV and RTV used to be created and released every frame.  Cache
+// them by source/target identity and release on device change or when the
+// resolved target is rebuilt; the source/target references pin the identity so
+// a freed address cannot be reused behind the cache.
+static ID3D11ShaderResourceView *gMsaaSrv = nullptr;
+static ID3D11Texture2D *gMsaaSrvSource = nullptr;
+static ID3D11RenderTargetView *gMsaaRtv = nullptr;
+static ID3D11Texture2D *gMsaaRtvTarget = nullptr;
+
+static void release_msaa_srv()
+{
+   if (gMsaaSrv != nullptr) { gMsaaSrv->Release(); gMsaaSrv = nullptr; }
+   if (gMsaaSrvSource != nullptr) { gMsaaSrvSource->Release(); gMsaaSrvSource = nullptr; }
+}
+
+static void release_msaa_rtv()
+{
+   if (gMsaaRtv != nullptr) { gMsaaRtv->Release(); gMsaaRtv = nullptr; }
+   if (gMsaaRtvTarget != nullptr) { gMsaaRtvTarget->Release(); gMsaaRtvTarget = nullptr; }
+}
+
+static void release_msaa_views()
+{
+   release_msaa_srv();
+   release_msaa_rtv();
+}
 
 static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *source,
    ID3D11Texture2D *target, UINT width, UINT height)
@@ -3183,6 +3210,7 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    source->GetDevice(&device);
    if (device == nullptr) return false;
    if (gMsaaDevice != device) {
+      release_msaa_views();
       if (gMsaaVs != nullptr) { gMsaaVs->Release(); gMsaaVs = nullptr; }
       if (gMsaaPs != nullptr) { gMsaaPs->Release(); gMsaaPs = nullptr; }
       if (gMsaaRaster != nullptr) { gMsaaRaster->Release(); gMsaaRaster = nullptr; }
@@ -3204,24 +3232,35 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    }
    if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDeferred == nullptr) return false;
 
-   D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
-   sourceView.Format = DXGI_FORMAT_R32_FLOAT;
-   sourceView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
-   ID3D11ShaderResourceView *input = nullptr;
-   if (FAILED(gMsaaDevice->CreateShaderResourceView(source, &sourceView, &input))
-       || input == nullptr) {
-      return false;
+   if (gMsaaSrvSource != source) {
+      release_msaa_srv();
+      source->AddRef();
+      gMsaaSrvSource = source;
+      D3D11_SHADER_RESOURCE_VIEW_DESC sourceView{};
+      sourceView.Format = DXGI_FORMAT_R32_FLOAT;
+      sourceView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+      if (FAILED(gMsaaDevice->CreateShaderResourceView(source, &sourceView, &gMsaaSrv))
+          || gMsaaSrv == nullptr) {
+         release_msaa_srv();
+         return false;
+      }
    }
-   D3D11_RENDER_TARGET_VIEW_DESC targetView{};
-   targetView.Format = DXGI_FORMAT_R32_FLOAT;
-   targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-   targetView.Texture2D.MipSlice = 0;
-   ID3D11RenderTargetView *output = nullptr;
-   if (FAILED(gMsaaDevice->CreateRenderTargetView(target, &targetView, &output))
-       || output == nullptr) {
-      input->Release();
-      return false;
+   if (gMsaaRtvTarget != target) {
+      release_msaa_rtv();
+      target->AddRef();
+      gMsaaRtvTarget = target;
+      D3D11_RENDER_TARGET_VIEW_DESC targetView{};
+      targetView.Format = DXGI_FORMAT_R32_FLOAT;
+      targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      targetView.Texture2D.MipSlice = 0;
+      if (FAILED(gMsaaDevice->CreateRenderTargetView(target, &targetView, &gMsaaRtv))
+          || gMsaaRtv == nullptr) {
+         release_msaa_rtv();
+         return false;
+      }
    }
+   ID3D11ShaderResourceView *input = gMsaaSrv;
+   ID3D11RenderTargetView *output = gMsaaRtv;
 
    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(width),
       static_cast<FLOAT>(height), 0.0f, 1.0f};
@@ -3246,8 +3285,6 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
       context->ExecuteCommandList(list, TRUE);
       list->Release();
    }
-   output->Release();
-   input->Release();
    return recorded;
 }
 
@@ -3364,6 +3401,7 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
          gGpuToken[i] = nullptr;
       }
       if (gGpuResolved != nullptr) {
+         release_msaa_rtv();
          gGpuResolved->Release();
          gGpuResolved = nullptr;
       }
@@ -3664,7 +3702,26 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *t
 }
 
 static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView *target)
-{   if (context == nullptr) { note_colour_stage(2, 0); return; }
+{
+   // Present is authoritative once it has published even once.  The fallback
+   // must never write the same ring again, and the steady bind path should not
+   // pay a COM GetType per bind: only a pending ring-shape request from Present
+   // (resize, F11) still needs work here.
+   if (gPresentColourLive != 0) {
+      const std::uint64_t liveBase = gHostSeed.bridgeBase != 0
+         ? gHostSeed.bridgeBase : gBridge.base;
+      const std::uint64_t liveSize = gHostSeed.bridgeBase != 0
+         ? gHostSeed.bridgeSize : gBridge.size;
+      if (liveBase == 0 || liveSize < ::psbridge::kColourWant + sizeof(std::uint64_t)) return;
+      const std::uint64_t want = *reinterpret_cast<volatile std::uint64_t *>(
+         static_cast<std::uintptr_t>(liveBase) + ::psbridge::kColourWant);
+      if (want == 0) return;
+      if (target != nullptr) {
+         maintain_present_ring(static_cast<std::uintptr_t>(liveBase), target, GetTickCount64());
+      }
+      return;
+   }
+   if (context == nullptr) { note_colour_stage(2, 0); return; }
    // Keyed-mutex acquire and release bracket the copy.  On a deferred context the
    // copy would be recorded and run later, after the key had already been handed
    // back, so only the immediate context can carry this pair.
@@ -4072,6 +4129,9 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // long run is a resize, not a cascade.
    static std::uint64_t smallerFrameBinds = 0;
    __try {
+      // Keep the original predicate order: the downsize counter resets only
+      // when the bound view also matches the frame target, which matters when
+      // the client alternates the old published view with a resized one.
       const bool frame = is_frame_depth(depth, count, targets);
       publishNow = frame || is_best_view(depth)
          || (depth != nullptr && depth == gPublishedView);
@@ -4125,6 +4185,10 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // still the previous present, so the two were a frame apart no matter what
          // frame number they carried.
          static LONG copiedPresents = 0;
+         // One attempt per presented frame: a failed depth copy must not make
+         // every OM bind of the same present repeat the work; the next Present
+         // is the retry edge.
+         static LONG attemptedPresents = -1;
          // Before the first Present there is no colour pair yet: depth alone keeps
          // the early frames alive.
          {
@@ -4150,32 +4214,26 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
             const LONG presents = present_colour_count();
             IDXGISwapChain *presenting =
                static_cast<IDXGISwapChain *>(presenting_swapchain());
-            if (mode != 3 && presenting != nullptr && presents > 0 && presents != copiedPresents) {
+            if (mode != 3 && presenting != nullptr && presents > 0
+                && presents != copiedPresents && presents != attemptedPresents) {
+               attemptedPresents = presents;
                unsigned slot = 0;
                std::uint64_t seen = 0;
-               bool colourCopied = false;
+               bool paired = false;
                __try {
-                  colourCopied = copy_presented_colour(presenting, &slot, &seen);
+                  paired = copy_presented_colour(presenting, context, depth, &slot, &seen);
                } __except (EXCEPTION_EXECUTE_HANDLER) {
-                  colourCopied = false;
+                  paired = false;
                }
-               if (colourCopied) {
-                  bool depthCopied = false;
-                  __try {
-                     depthCopied = gpu_copy_depth(context, depth, slot);
-                  } __except (EXCEPTION_EXECUTE_HANDLER) {
-                     depthCopied = false;
-                  }
-                  if (depthCopied) {
-                     gGpuPublishedSlot = slot;
-                     publish_gpu_handoff(page);
-                     publish_colour_handoff(page, slot);
-                     publish_colour_source(page, 2);
-                     ++gColourFrames;
-                     copiedPresents = presents;
-                     InterlockedExchange(&gPresentColourLive, 1);
-                     note_colour_stage(13, seen);
-                  }
+               if (paired) {
+                  gGpuPublishedSlot = slot;
+                  publish_gpu_handoff(page);
+                  publish_colour_handoff(page, slot);
+                  publish_colour_source(page, 2);
+                  ++gColourFrames;
+                  copiedPresents = presents;
+                  InterlockedExchange(&gPresentColourLive, 1);
+                  note_colour_stage(13, seen);
                }
             }         }         gColourAfterFrameBind = true;
          publish_colour_sync(page);
@@ -4268,11 +4326,14 @@ static void ensure_function_table()
 // locks, and creating a shared resource there is what ended the client on the
 // first hooked frame.  The ring is created on the OM path, outside Present, and
 // this body only copies into it.
-static bool copy_presented_colour(IDXGISwapChain *swap, unsigned *outSlot, std::uint64_t *outSeen)
+static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *depthContext,
+   ID3D11DepthStencilView *depth, unsigned *outSlot, std::uint64_t *outSeen)
 {
    if (swap == nullptr) return false;
    // From the first Present on, the OM path stops publishing: one producer only.
    InterlockedExchange(&gPresentColourArmed, 1);
+   // The colour copy stays on the context the Present path borrowed, exactly as
+   // before; depth uses the context this OM bind arrived on.
    ID3D11DeviceContext *context = gPresentContext;
    if (context == nullptr) {
       note_colour_stage(2, 0);
@@ -4334,23 +4395,52 @@ static bool copy_presented_colour(IDXGISwapChain *swap, unsigned *outSlot, std::
       texture->Release();
       return false;
    }
-   // One slot per frame, plain key-0 lock held only for the copy: the producer
-   // never waits on the overlay (docs/re/2026-12-02-client-colour.md).
+   // One slot per frame, plain key-0 lock held for the pair: choose and lock the
+   // slot first, then copy depth into it, and only copy colour if depth landed.
+   // The producer never waits on the overlay (docs/re/2026-12-02-client-colour.md).
+   unsigned slot = 0;
+   bool locked = false;
    for (unsigned attempt = 0; attempt < kColourSlots; ++attempt) {
-      const unsigned slot = (gColourSlot + attempt) % kColourSlots;
-      if (gColourOwnership[slot]->AcquireSync(0, 0) != S_OK) continue;
-      context->CopyResource(gColourShared[slot], texture);
-      gColourOwnership[slot]->ReleaseSync(0);
-      gColourSlot = (slot + 1) % kColourSlots;
-      gColourLastTick = GetTickCount64();
-      *outSlot = slot;
-      *outSeen = seen;
-      texture->Release();
-      return true;
+      const unsigned candidate = (gColourSlot + attempt) % kColourSlots;
+      if (gColourOwnership[candidate]->AcquireSync(0, 0) != S_OK) continue;
+      slot = candidate;
+      locked = true;
+      break;
    }
-   note_colour_stage(6, seen);
+   if (!locked) {
+      note_colour_stage(6, seen);
+      texture->Release();
+      return false;
+   }
+   bool depthCopied = false;
+   __try {
+      depthCopied = gpu_copy_depth(depthContext, depth, slot);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      depthCopied = false;
+   }
+   if (!depthCopied) {
+      // The depth never landed, so nothing is copied and gColourSlot does not
+      // advance; the key is released and the same slot stays reusable.
+      gColourOwnership[slot]->ReleaseSync(0);
+      note_colour_stage(14, seen);
+      texture->Release();
+      return false;
+   }
+   __try {
+      context->CopyResource(gColourShared[slot], texture);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      gColourOwnership[slot]->ReleaseSync(0);
+      note_colour_stage(14, seen);
+      texture->Release();
+      return false;
+   }
+   gColourOwnership[slot]->ReleaseSync(0);
+   gColourSlot = (slot + 1) % kColourSlots;
+   gColourLastTick = GetTickCount64();
+   *outSlot = slot;
+   *outSeen = seen;
    texture->Release();
-   return false;
+   return true;
 }
 
 extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
@@ -5226,6 +5316,11 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       gPresentContext = nullptr;
    }
    release_colour_ring();
+   release_msaa_views();
+   if (gGpuResolved != nullptr) {
+      gGpuResolved->Release();
+      gGpuResolved = nullptr;
+   }
    if (gDevice != nullptr) {
       gDevice->Release();
       gDevice = nullptr;

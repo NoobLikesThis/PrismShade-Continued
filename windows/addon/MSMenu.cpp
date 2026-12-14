@@ -13,6 +13,7 @@
 #include <system_error>
 #include <utility>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <objbase.h>
@@ -55,6 +56,11 @@ void release_grain(MenuGrainTexture &grain)
    if (grain.texture.handle != 0) grain.device->destroy_resource(grain.texture);
 }
 
+ImVec4 with_alpha(const ImVec4 &color, float alpha)
+{
+   return ImVec4(color.x, color.y, color.z, alpha);
+}
+
 constexpr float kSettingsWidgetShare = 0.55f;
 constexpr float kWindowShare = 0.36f;
 constexpr float kWindowMinimumFonts = 24.0f;
@@ -91,6 +97,9 @@ constexpr float kBadgeMarginFonts = 1.0f;
 // Roblox's top bar, which a readout in a top corner stays below.
 constexpr float kGameTopBarFonts = 3.6f;
 constexpr double kBytesPerGigabyte = 1024.0 * 1024.0 * 1024.0;
+constexpr ULONGLONG kPresetPathCacheMilliseconds = 500;
+constexpr ULONGLONG kEffectFilesCacheMilliseconds = 1000;
+constexpr ULONGLONG kUniformCacheMilliseconds = 250;
 
 // The picker's title. Its address also names this module to
 // GetModuleHandleExW, since the text lives in the module's image.
@@ -113,6 +122,7 @@ struct TechniqueView {
    std::string tooltip;
    bool enabled = false;
    bool listable = true;
+   std::size_t copies = 1;
 };
 
 // One uniform's value, in every representation the widgets edit.
@@ -133,6 +143,12 @@ struct UniformView {
    bool is_special = false;
 };
 
+struct UniformCacheEntry {
+   effect_runtime *runtime = nullptr;
+   ULONGLONG refreshed_at = 0;
+   std::vector<UniformView> uniforms;
+};
+
 // A line under a row saying what an action did, shown for a few seconds.
 struct Notice {
    std::string text;
@@ -151,13 +167,21 @@ struct RemovedEffect {
    bool was_enabled = false;
 };
 
-// The effect file names ReShade loads from more than one place, found when
-// a page first needs them and again after a move, a put-back or a reload.
+// The effect file names ReShade loads from more than one place, found on a
+// worker thread when a page first needs them and again after a move, a
+// put-back or a reload. The worker fills the `scanned_*` fields and sets
+// `finished`; the drawing thread applies them to the visible fields.
 struct DuplicateScan {
    bool stale = true;
+   bool running = false;
    fs::path base;
    fs::path store;
    std::vector<SearchFolder> folders;
+   std::atomic<bool> finished{false};
+   HANDLE worker = nullptr;
+   std::vector<DuplicateEffect> scanned_duplicates;
+   std::size_t scanned_extra_count = 0;
+   std::size_t scanned_set_aside_count = 0;
    std::vector<DuplicateEffect> duplicates;
    std::size_t extra_count = 0;
    std::size_t set_aside_count = 0;
@@ -289,6 +313,22 @@ struct MenuState {
    double preset_dirty_since = 0.0;
    // The technique whose row is being dragged, zero when none.
    std::uint64_t dragging = 0;
+   // The list is virtualized while every row is collapsed; an open settings
+   // panel gives the row a variable height and the full list is drawn instead.
+   bool effects_expanded = false;
+   std::vector<const TechniqueView *> effect_rows;
+   std::unordered_map<std::string, UniformCacheEntry> uniform_cache;
+   std::string scanned_preset;
+   // The cached current preset path and the DLSS 5 files check.
+   std::string cached_preset_path;
+   effect_runtime *cached_preset_runtime = nullptr;
+   ULONGLONG cached_preset_at = 0;
+   bool preset_path_cached = false;
+   bool dlss5_checked = false;
+   bool dlss5_present = false;
+   ULONGLONG dlss5_checked_at = 0;
+   fs::path dlss5_folder;
+   bool frame_dirty = false;
    Removal removal;
    DuplicateScan duplicate_scan;
    Page page = Page::home;
@@ -305,6 +345,9 @@ struct MenuState {
 struct FrameData {
    std::vector<TechniqueView> techniques;
    std::vector<std::uint64_t> listed;
+   std::unordered_map<std::uint64_t, std::size_t> index_by_handle;
+   std::unordered_set<std::uint64_t> listed_handles;
+   std::vector<std::uint64_t> all_order;
 };
 
 MenuState &state()
@@ -312,6 +355,13 @@ MenuState &state()
    static MenuState *instance = new MenuState();
 
    return *instance;
+}
+
+// Drops the 150 ms FrameData cache so a change made inside the menu shows on
+// the very next frame instead of waiting for the timer.
+void invalidate_frame()
+{
+   state().frame_dirty = true;
 }
 
 std::string uniform_string(effect_runtime *runtime, effect_uniform_variable variable, const char *annotation)
@@ -353,12 +403,36 @@ std::string overlay_key_label(effect_runtime *runtime)
    return key_chord_label(chord);
 }
 
-std::string current_preset_path(effect_runtime *runtime)
+void invalidate_preset_path()
+{
+   state().preset_path_cached = false;
+   invalidate_frame();
+}
+
+std::string query_current_preset_path(effect_runtime *runtime)
 {
    return read_reshade_string([&](char *buffer, std::size_t *size) {
       runtime->get_current_preset_path(buffer, size);
       return *size > 0;
    });
+}
+
+std::string current_preset_path(effect_runtime *runtime)
+{
+   MenuState &menu = state();
+   const ULONGLONG now = GetTickCount64();
+
+   if (menu.preset_path_cached && menu.cached_preset_runtime == runtime
+       && now - menu.cached_preset_at < kPresetPathCacheMilliseconds) {
+      return menu.cached_preset_path;
+   }
+
+   menu.cached_preset_path = query_current_preset_path(runtime);
+   menu.cached_preset_runtime = runtime;
+   menu.cached_preset_at = now;
+   menu.preset_path_cached = true;
+
+   return menu.cached_preset_path;
 }
 
 std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
@@ -477,6 +551,33 @@ std::vector<UniformView> read_uniforms(effect_runtime *runtime, const std::strin
    }, &uniforms);
 
    return uniforms;
+}
+
+const std::vector<UniformView> &cached_uniforms(effect_runtime *runtime, const std::string &effect_name)
+{
+   MenuState &menu = state();
+   const ULONGLONG now = GetTickCount64();
+   auto found = menu.uniform_cache.find(effect_name);
+
+   if (found != menu.uniform_cache.end()) {
+      UniformCacheEntry &entry = found->second;
+
+      if (entry.runtime == runtime && now - entry.refreshed_at < kUniformCacheMilliseconds) {
+         return entry.uniforms;
+      }
+
+      entry.runtime = runtime;
+      entry.refreshed_at = now;
+      entry.uniforms = read_uniforms(runtime, effect_name);
+      return entry.uniforms;
+   }
+
+   UniformCacheEntry entry;
+   entry.runtime = runtime;
+   entry.refreshed_at = now;
+   entry.uniforms = read_uniforms(runtime, effect_name);
+   auto inserted = menu.uniform_cache.emplace(effect_name, std::move(entry));
+   return inserted.first->second.uniforms;
 }
 
 std::size_t component_count(const UniformView &uniform)
@@ -812,6 +913,7 @@ void preset_picker(effect_runtime *runtime, float width)
 
       if (ImGui::Selectable(file.stem().u8string().c_str(), is_current)) {
          runtime->set_current_preset_path(file.u8string().c_str());
+         invalidate_preset_path();
          menu.preset_dirty = false;
       }
    }
@@ -836,6 +938,7 @@ void step_preset(effect_runtime *runtime, int direction)
    std::size_t next = direction < 0 ? (index + count - 1) % count : (index + 1) % count;
 
    runtime->set_current_preset_path(files[next].u8string().c_str());
+   invalidate_preset_path();
    menu.preset_dirty = false;
 }
 
@@ -854,6 +957,7 @@ bool export_preset(effect_runtime *runtime)
    }
 
    runtime->save_current_preset();
+   invalidate_frame();
 
    fs::path folder;
    PWSTR downloads = nullptr;
@@ -1197,6 +1301,7 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
 
    if (copied > 0) {
       runtime->reload_effect_next_frame(nullptr);
+      invalidate_frame();
    }
 
    std::string notice;
@@ -1347,6 +1452,7 @@ void import_presets(effect_runtime *runtime, const std::vector<fs::path> &files)
    }
 
    runtime->set_current_preset_path(imported.front().u8string().c_str());
+   invalidate_preset_path();
    menu.preset_dirty = false;
    log_import(reshade::log::level::info, "loaded '" + imported.front().u8string() + "'.");
 
@@ -1411,28 +1517,7 @@ BOOL CALLBACK close_picker_window(HWND window, LPARAM)
    return TRUE;
 }
 
-// The square button beside the preset picker.
-void import_button(effect_runtime *runtime, float size)
-{
-   bool picking = state().preset_import.picking;
-
-   ImGui::BeginDisabled(picking);
-
-   if (material_button(MS_ICON_PLUS "##import_presets", ImVec2(size, size))) {
-      start_preset_import(runtime);
-   }
-
-   ImGui::EndDisabled();
-
-   bool shows_tooltip = ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled);
-
-   if (shows_tooltip && ImGui::BeginTooltip()) {
-      ImGui::TextUnformatted(picking ? "Choose presets in the window that opened." : "Import custom presets.");
-      ImGui::EndTooltip();
-   }
-}
-
-// One line under the preset row: what the last import did, or that the
+// One line under the preset bar: what the last import did, or that the
 // picker is waiting.
 void import_notice()
 {
@@ -1445,54 +1530,118 @@ void import_notice()
    }
 }
 
-void preset_row(effect_runtime *runtime)
+void show_advanced_view(effect_runtime *runtime);
+
+// The overflow menu beside the preset picker: the less-used actions live here
+// so Home keeps one slim toolbar.
+void preset_menu_popup(effect_runtime *runtime, float menu_width)
 {
-   ImGuiStyle &style = ImGui::GetStyle();
-   float button = ImGui::GetFrameHeight();
-
-   if (ImGui::ArrowButton("##previous_preset", ImGuiDir_Left)) {
-      step_preset(runtime, -1);
+   if (material_button("Reload effects", ImVec2(menu_width, 0.0f))) {
+      runtime->reload_effect_next_frame(nullptr);
+      invalidate_frame();
    }
 
-   ImGui::SetItemTooltip("Previous preset");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   ImGui::SetItemTooltip("Load newly installed effects and retry shaders that failed to compile.");
 
-   if (ImGui::ArrowButton("##next_preset", ImGuiDir_Right)) {
-      step_preset(runtime, 1);
+   ImGui::BeginDisabled(state().effect_import_running);
+
+   if (material_button("Import .fx", ImVec2(menu_width, 0.0f))) {
+      start_effect_import(runtime);
    }
 
-   ImGui::SetItemTooltip("Next preset");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   ImGui::EndDisabled();
+   ImGui::SetItemTooltip("Copy your own .fx or .fxh files into the shaders folder and reload the chain.");
 
-   // The export control is a word, not a square, so its width comes from the font
-   // rather than from the frame height the other two use.
-   const float export_width = ImGui::CalcTextSize("Export").x + style.FramePadding.x * 2.0f;
-   float picker_width = ImGui::GetContentRegionAvail().x - button * 2.0f - export_width
-      - style.ItemInnerSpacing.x * 3.0f;
-   preset_picker(runtime, picker_width);
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-   import_button(runtime, button);
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
+   if (material_button("Chain options", ImVec2(menu_width, 0.0f))) {
+      show_advanced_view(runtime);
+   }
 
-   // A text label, not an icon: this build sets ReShade's font to Segoe UI, which
-   // carries none of the Font Awesome range the MS_ICON_* glyphs come from, so an
-   // icon-only control renders as an empty button.
-   if (material_button("Export##export_preset")) {
+   ImGui::SetItemTooltip("ReShade's full editor for this chain.");
+
+   shell_divider();
+
+   bool picking = state().preset_import.picking;
+
+   ImGui::BeginDisabled(picking);
+
+   if (material_button(MS_ICON_PLUS " Import presets##import_presets", ImVec2(menu_width, 0.0f))) {
+      start_preset_import(runtime);
+   }
+
+   ImGui::EndDisabled();
+
+   if (ImGui::IsItemHovered(ImGuiHoveredFlags_ForTooltip | ImGuiHoveredFlags_AllowWhenDisabled) && ImGui::BeginTooltip()) {
+      ImGui::TextUnformatted(picking ? "Choose presets in the window that opened." : "Import custom presets.");
+      ImGui::EndTooltip();
+   }
+
+   if (material_button("Export##export_preset", ImVec2(menu_width, 0.0f))) {
       export_preset(runtime);
    }
 
    ImGui::SetItemTooltip("Export the current preset to your Downloads folder.");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
 
-   if (material_button(MS_ICON_REFRESH "##reload", ImVec2(button, button))) {
+   if (material_button(MS_ICON_REFRESH " Reload preset & effects##reload", ImVec2(menu_width, 0.0f))) {
       state().duplicate_scan.stale = true;
       runtime->reload_effect_next_frame(nullptr);
+      invalidate_frame();
    }
 
    ImGui::SetItemTooltip("Load the preset and every effect again, including effects added since ReShade started.");
 
-   if (notice_showing(state().export_notice)) {
+   bool effect_notice = !state().effect_import_notice.empty()
+      && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds;
+   bool notice_active = state().preset_import.picking || notice_showing(state().preset_import.notice)
+      || notice_showing(state().export_notice) || effect_notice;
+
+   if (notice_active) {
+      shell_divider();
+      import_notice();
       draw_notice(state().export_notice);
+
+      if (effect_notice) {
+         draw_notice_text(state().effect_import_notice.c_str(), false);
+      }
+   }
+}
+
+// The slim top toolbar: preset arrows, picker and the overflow menu.
+void preset_row(effect_runtime *runtime)
+{
+   ImGuiStyle &style = ImGui::GetStyle();
+   float font = ImGui::GetFontSize();
+   float button = ImGui::GetFrameHeight();
+   float gap = style.ItemInnerSpacing.x;
+   float width = ImGui::GetContentRegionAvail().x;
+   const float more_width = ImGui::CalcTextSize("More").x + style.FramePadding.x * 2.0f;
+   const float picker_width = std::max(font * 3.0f, width - button * 2.0f - more_width - gap * 3.0f);
+
+   if (shell_arrow_button("##previous_preset", ImGuiDir_Left, ImVec2(button, button))) {
+      step_preset(runtime, -1);
+   }
+
+   ImGui::SetItemTooltip("Previous preset");
+   ImGui::SameLine(0.0f, gap);
+
+   if (shell_arrow_button("##next_preset", ImGuiDir_Right, ImVec2(button, button))) {
+      step_preset(runtime, 1);
+   }
+
+   ImGui::SetItemTooltip("Next preset");
+   ImGui::SameLine(0.0f, gap);
+
+   preset_picker(runtime, picker_width);
+   ImGui::SameLine(0.0f, gap);
+
+   if (material_button("More", ImVec2(more_width, button))) {
+      ImGui::OpenPopup("##preset_more");
+   }
+
+   ImGui::SetItemTooltip("Import, export, reload and ReShade chain options.");
+
+   if (ImGui::BeginPopup("##preset_more")) {
+      preset_menu_popup(runtime, font * 15.0f);
+      ImGui::EndPopup();
    }
 }
 
@@ -1522,6 +1671,7 @@ void move_effect(effect_runtime *runtime, const FrameData &frame, std::uint64_t 
 
    runtime->reorder_techniques(handles.size(), handles.data());
    mark_preset_dirty();
+   invalidate_frame();
 }
 
 // Turns the effects off and takes them off the list; their settings stay in
@@ -1552,6 +1702,7 @@ void remove_effects(effect_runtime *runtime, const std::vector<const TechniqueVi
                              : "Removed " + std::to_string(techniques.size()) + " effects that were off.";
    show_notice(removal.notice, text, false);
    mark_preset_dirty();
+   invalidate_frame();
 }
 
 void undo_removal(effect_runtime *runtime)
@@ -1576,13 +1727,14 @@ void undo_removal(effect_runtime *runtime)
       }
 
       mark_preset_dirty();
+      invalidate_frame();
    }
 
    removal.effects.clear();
    removal.notice.until = 0.0;
 }
 
-// The line under the search row after a removal, with its Undo.
+// The slim inline row under the toolbar after a removal, with its Undo.
 void removal_notice(effect_runtime *runtime)
 {
    Removal &removal = state().removal;
@@ -1591,10 +1743,10 @@ void removal_notice(effect_runtime *runtime)
       return;
    }
 
-   ImGui::TextDisabled("%s", removal.notice.text.c_str());
-   ImGui::SameLine();
+   ShellBanner banner = shell_banner("##removal_notice", removal.notice.text.c_str(), "Undo", palette().accent, false,
+                                     removal.notice.text.c_str());
 
-   if (ImGui::SmallButton("Undo")) {
+   if (banner.action) {
       undo_removal(runtime);
    }
 }
@@ -1613,9 +1765,10 @@ void effect_menu(effect_runtime *runtime, const FrameData &frame, const Techniqu
    if (ImGui::MenuItem(technique.enabled ? "Turn off" : "Turn on", nullptr, false, true)) {
       runtime->set_technique_state(technique.handle, !technique.enabled);
       mark_preset_dirty();
+      invalidate_frame();
    }
 
-   std::vector<UniformView> uniforms = read_uniforms(runtime, technique.effect_name);
+   const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
    bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
       return !uniform.is_special && !uniform.annotations.hidden;
    });
@@ -1632,6 +1785,7 @@ void effect_menu(effect_runtime *runtime, const FrameData &frame, const Techniqu
          }
 
          mark_preset_dirty();
+         invalidate_frame();
       }
 
       ImGui::EndMenu();
@@ -1668,12 +1822,10 @@ void effect_menu(effect_runtime *runtime, const FrameData &frame, const Techniqu
    std::vector<const TechniqueView *> off;
 
    for (std::uint64_t listed : frame.listed) {
-      auto found = std::find_if(frame.techniques.begin(), frame.techniques.end(), [listed](const TechniqueView &candidate) {
-         return candidate.handle.handle == listed;
-      });
+      auto found = frame.index_by_handle.find(listed);
 
-      if (found != frame.techniques.end() && !found->enabled) {
-         off.push_back(&*found);
+      if (found != frame.index_by_handle.end() && !frame.techniques[found->second].enabled) {
+         off.push_back(&frame.techniques[found->second]);
       }
    }
 
@@ -1695,8 +1847,8 @@ bool performance_mode(effect_runtime *runtime);
 
 // `has_twin` when ReShade loaded the same file name from another folder too,
 // so another row carries the same file and technique name.
-void effect_row(effect_runtime *runtime, const FrameData &frame, const TechniqueView &technique, bool has_twin,
-                bool listed, std::vector<std::string> &effects_drawn)
+bool effect_row(effect_runtime *runtime, const FrameData &frame, const TechniqueView &technique, bool has_twin,
+                bool listed, bool show_settings, std::unordered_set<std::string> &effects_drawn)
 {
    MenuState &menu = state();
    std::uint64_t id = technique.handle.handle;
@@ -1718,6 +1870,7 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    if (enabled != technique.enabled) {
       runtime->set_technique_state(technique.handle, enabled);
       mark_preset_dirty();
+      invalidate_frame();
    }
 
    ImVec2 row_end = ImGui::GetItemRectMax();
@@ -1776,8 +1929,8 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       ImGui::EndPopup();
    }
 
-   if (open) {
-      bool drawn_above = std::find(effects_drawn.begin(), effects_drawn.end(), technique.effect_name) != effects_drawn.end();
+   if (open && show_settings) {
+      bool drawn_above = effects_drawn.find(technique.effect_name) != effects_drawn.end();
 
       shell_settings_begin();
 
@@ -1788,14 +1941,14 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       } else if (performance_mode(runtime)) {
          // Performance mode compiles the settings in as constants, so ReShade
          // has no variables left to list.
-         effects_drawn.push_back(technique.effect_name);
+         effects_drawn.insert(technique.effect_name);
          ImGui::PushTextWrapPos();
          ImGui::TextDisabled("Performance mode has built these settings into the effect at their saved values. Turn it off "
                              "at the bottom of this page to change them.");
          ImGui::PopTextWrapPos();
       } else {
-         effects_drawn.push_back(technique.effect_name);
-         std::vector<UniformView> uniforms = read_uniforms(runtime, technique.effect_name);
+         effects_drawn.insert(technique.effect_name);
+         const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
          bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
             return !uniform.is_special && !uniform.annotations.hidden;
          });
@@ -1816,14 +1969,8 @@ void effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
 
    ImGui::PopID();
    ImGui::PopID();
-}
 
-// How many loaded techniques share this one's file and technique name.
-std::size_t technique_copies(const FrameData &frame, const TechniqueView &technique)
-{
-   return static_cast<std::size_t>(std::count_if(frame.techniques.begin(), frame.techniques.end(), [&](const TechniqueView &other) {
-      return other.effect_name == technique.effect_name && other.name == technique.name;
-   }));
+   return open;
 }
 
 void effect_list(effect_runtime *runtime, const FrameData &frame)
@@ -1835,17 +1982,21 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       EmptyState empty;
       empty.technique_count = frame.techniques.size();
       empty.listed_count = 0;
+      float font = ImGui::GetFontSize();
 
-      ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("%s", empty_notice(empty).c_str());
+      ImGui::Dummy(ImVec2(0.0f, font * 1.1f));
+      ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
+      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(font * 8.0f, ImGui::GetContentRegionAvail().x - font * 1.5f));
+      ImGui::TextUnformatted(empty_notice(empty).c_str());
       ImGui::PopTextWrapPos();
+      ImGui::PopStyleColor();
+      ImGui::Dummy(ImVec2(0.0f, font * 1.1f));
 
       return;
    }
 
    bool searching = menu.search[0] != '\0';
-   std::size_t shown = 0;
-   std::vector<std::string> effects_drawn;
+   std::unordered_set<std::string> effects_drawn;
    const ImGuiPayload *payload = ImGui::GetDragDropPayload();
    bool dragging_effect = payload && payload->IsDataType(kEffectPayload);
 
@@ -1853,45 +2004,59 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       menu.dragging = 0;
    }
 
-   std::vector<std::uint64_t> order = frame.listed;
-
-   if (menu.show_all) {
-      std::vector<TechniqueEntry> entries;
-      entries.reserve(frame.techniques.size());
-
-      for (const TechniqueView &technique : frame.techniques) {
-         TechniqueEntry entry;
-         entry.id = technique.handle.handle;
-         entry.enabled = technique.enabled;
-         entry.listable = technique.listable;
-         entries.push_back(entry);
-      }
-
-      order = all_effects_order(frame.listed, entries);
-   }
+   const std::vector<std::uint64_t> &order = menu.show_all ? frame.all_order : frame.listed;
+   std::vector<const TechniqueView *> &rows = menu.effect_rows;
+   rows.clear();
 
    for (std::uint64_t id : order) {
-      auto found = std::find_if(frame.techniques.begin(), frame.techniques.end(), [id](const TechniqueView &technique) {
-         return technique.handle.handle == id;
-      });
+      auto found = frame.index_by_handle.find(id);
 
-      if (found == frame.techniques.end()) {
+      if (found == frame.index_by_handle.end()) {
          continue;
       }
 
-      bool hidden_by_search = searching && !matches_filter(found->label, found->effect_name, menu.search);
+      const TechniqueView &technique = frame.techniques[found->second];
 
-      if (hidden_by_search) {
+      if (searching && !matches_filter(technique.label, technique.effect_name, menu.search)) {
          continue;
       }
 
-      bool listed = std::find(frame.listed.begin(), frame.listed.end(), id) != frame.listed.end();
-      effect_row(runtime, frame, *found, technique_copies(frame, *found) > 1, listed, effects_drawn);
-      shown++;
+      rows.push_back(&technique);
    }
 
-   if (searching && shown == 0) {
-      ImGui::TextDisabled(menu.show_all ? "No loaded effect matches." : "No effect in this preset matches.");
+   auto draw_row = [&](std::size_t index, bool show_settings) {
+      const TechniqueView &technique = *rows[index];
+      bool listed = frame.listed_handles.find(technique.handle.handle) != frame.listed_handles.end();
+      return effect_row(runtime, frame, technique, technique.copies > 1, listed, show_settings, effects_drawn);
+   };
+
+   if (menu.effects_expanded) {
+      bool any_open = false;
+
+      for (std::size_t index = 0; index < rows.size(); index++) {
+         any_open = draw_row(index, true) || any_open;
+      }
+
+      menu.effects_expanded = any_open;
+   } else {
+      bool any_open = false;
+      ImGuiListClipper clipper;
+      clipper.Begin(static_cast<int>(rows.size()), shell_list_row_height() + ImGui::GetStyle().ItemSpacing.y);
+
+      while (clipper.Step()) {
+         for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; index++) {
+            // An expanded row is drawn from next frame in the unclipped
+            // branch, so its variable height never shifts a clipped list.
+            any_open = draw_row(static_cast<std::size_t>(index), false) || any_open;
+         }
+      }
+
+      menu.effects_expanded = any_open;
+   }
+
+   if (searching && rows.empty()) {
+      ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.6f));
+      ImGui::TextDisabled("%s", menu.show_all ? "No loaded effect matches." : "No effect in this preset matches.");
    }
 
    // So an effect can travel past the rows that fit in the card.
@@ -1936,6 +2101,19 @@ bool performance_mode(effect_runtime *runtime)
    return enabled;
 }
 
+bool skip_loading_disabled_effects(effect_runtime *runtime)
+{
+   bool skipped = false;
+
+   if (reshade::get_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", skipped)) {
+      return skipped;
+   }
+
+   reshade::get_config_value(nullptr, "GENERAL", "SkipLoadingDisabledEffects", skipped);
+
+   return skipped;
+}
+
 // The reload reads the preset file, so edits not yet saved are saved first.
 void save_before_reload(effect_runtime *runtime)
 {
@@ -1947,6 +2125,20 @@ void save_before_reload(effect_runtime *runtime)
    }
 }
 
+// Switches ReShade from loading only the preset's effects to loading every
+// installed effect, then reloads so the All effects view lists the library.
+// The write goes through the runtime so ReShade reloads its configuration
+// and picks up the new skip flag before the queued effect reload runs.
+void load_installed_effect_library(effect_runtime *runtime)
+{
+   save_before_reload(runtime);
+   reshade::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "0");
+   runtime->reload_effect_next_frame(nullptr);
+   invalidate_frame();
+   reshade::log::message(reshade::log::level::info,
+      "Loading every installed effect: SkipLoadingDisabledEffects=0; reloading effects.");
+}
+
 // ReShade reads its whole configuration again when an add-on writes to it
 // through the runtime, as its own Reload button does, so the new mode holds
 // for the reload asked for here. Performance mode compiles the values the
@@ -1956,6 +2148,7 @@ void set_performance_mode(effect_runtime *runtime, bool enabled)
    save_before_reload(runtime);
    reshade::set_config_value(runtime, "GENERAL", "PerformanceMode", enabled);
    runtime->reload_effect_next_frame(nullptr);
+   invalidate_frame();
    reshade::log::message(reshade::log::level::info,
                          enabled ? "Performance mode on; reloading effects." : "Performance mode off; reloading effects.");
 }
@@ -1984,13 +2177,74 @@ std::string joined_names(const std::vector<std::string> &names)
    return text;
 }
 
-// Finds the effect file names ReShade loads more than once, on the first
-// frame that needs them and again after anything that moves files.
-void scan_duplicates(effect_runtime *runtime)
+// The scan worker: holds a reference to this module until it exits, so
+// unloading the add-on while a scan runs cannot unmap its code.
+DWORD WINAPI duplicate_scan_thread(LPVOID parameter)
+{
+   HMODULE module = static_cast<HMODULE>(parameter);
+   DuplicateScan &scan = state().duplicate_scan;
+
+   try {
+      std::vector<DuplicateEffect> duplicates = duplicate_effects(find_effect_files(scan.folders));
+      std::size_t extra_count = 0;
+
+      for (const DuplicateEffect &duplicate : duplicates) {
+         extra_count += duplicate.extra.size();
+      }
+
+      std::size_t set_aside_copies = set_aside_count(scan.store);
+      scan.scanned_duplicates = std::move(duplicates);
+      scan.scanned_extra_count = extra_count;
+      scan.scanned_set_aside_count = set_aside_copies;
+   } catch (...) {
+      // A filesystem failure just ends the scan without results; never let an
+      // exception terminate the overlay process.
+   }
+   scan.finished.store(true, std::memory_order_release);
+
+   FreeLibraryAndExitThread(module, 0);
+   return 0;
+}
+
+void apply_duplicate_scan(DuplicateScan &scan)
+{
+   scan.duplicates = std::move(scan.scanned_duplicates);
+   scan.scanned_duplicates.clear();
+   scan.extra_count = scan.scanned_extra_count;
+   scan.set_aside_count = scan.scanned_set_aside_count;
+   scan.scanned_extra_count = 0;
+   scan.scanned_set_aside_count = 0;
+
+   std::string line = "Duplicate effects: " + std::to_string(scan.duplicates.size()) + " file names load more than once, " +
+                      std::to_string(scan.set_aside_count) + " copies set aside.";
+   reshade::log::message(reshade::log::level::info, line.c_str());
+}
+
+// Finishes a scan that the worker completed; called on the drawing thread.
+void poll_duplicate_scan()
 {
    DuplicateScan &scan = state().duplicate_scan;
 
-   if (!scan.stale) {
+   if (scan.worker == nullptr || !scan.finished.load(std::memory_order_acquire)) {
+      return;
+   }
+
+   WaitForSingleObject(scan.worker, INFINITE);
+   CloseHandle(scan.worker);
+   scan.worker = nullptr;
+   scan.running = false;
+   apply_duplicate_scan(scan);
+}
+
+// Finds the effect file names ReShade loads more than once, on a worker
+// thread on the first frame that needs them and again after anything that
+// moves files. While the scan runs, the UI shows the scan in progress.
+void scan_duplicates(effect_runtime *runtime)
+{
+   DuplicateScan &scan = state().duplicate_scan;
+   poll_duplicate_scan();
+
+   if (!scan.stale || scan.running) {
       return;
    }
 
@@ -2005,18 +2259,43 @@ void scan_duplicates(effect_runtime *runtime)
 
    scan.folders = search_folders(listed, scan.base);
    scan.store = scan.base / kDuplicateFolderName;
-   scan.duplicates = duplicate_effects(find_effect_files(scan.folders));
+   scan.duplicates.clear();
    scan.extra_count = 0;
+   scan.set_aside_count = 0;
+   scan.scanned_duplicates.clear();
+   scan.scanned_extra_count = 0;
+   scan.scanned_set_aside_count = 0;
+   scan.finished.store(false, std::memory_order_relaxed);
+   scan.running = true;
 
-   for (const DuplicateEffect &duplicate : scan.duplicates) {
-      scan.extra_count += duplicate.extra.size();
+   HMODULE module = nullptr;
+   bool referenced = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+      reinterpret_cast<LPCWSTR>(&duplicate_scan_thread), &module) != FALSE;
+   HANDLE thread = referenced ? CreateThread(nullptr, 0, duplicate_scan_thread, module, 0, nullptr) : nullptr;
+
+   if (thread == nullptr) {
+      if (referenced) {
+         FreeLibrary(module);
+      }
+
+      // Fallback if a worker cannot start: the scan still completes.
+      std::vector<DuplicateEffect> duplicates = duplicate_effects(find_effect_files(scan.folders));
+      std::size_t extra_count = 0;
+
+      for (const DuplicateEffect &duplicate : duplicates) {
+         extra_count += duplicate.extra.size();
+      }
+
+      std::size_t set_aside_copies = set_aside_count(scan.store);
+      scan.running = false;
+      scan.scanned_duplicates = std::move(duplicates);
+      scan.scanned_extra_count = extra_count;
+      scan.scanned_set_aside_count = set_aside_copies;
+      apply_duplicate_scan(scan);
+      return;
    }
 
-   scan.set_aside_count = set_aside_count(scan.store);
-
-   std::string line = "Duplicate effects: " + std::to_string(scan.duplicates.size()) + " file names load more than once, " +
-                      std::to_string(scan.set_aside_count) + " copies set aside.";
-   reshade::log::message(reshade::log::level::info, line.c_str());
+   scan.worker = thread;
 }
 
 void keep_one_copy(effect_runtime *runtime)
@@ -2043,6 +2322,7 @@ void keep_one_copy(effect_runtime *runtime)
                          ("Duplicate effects: " + text).c_str());
    scan.stale = true;
    runtime->reload_effect_next_frame(nullptr);
+   invalidate_frame();
 }
 
 void put_duplicates_back(effect_runtime *runtime)
@@ -2062,6 +2342,7 @@ void put_duplicates_back(effect_runtime *runtime)
                          ("Duplicate effects: " + text).c_str());
    scan.stale = true;
    runtime->reload_effect_next_frame(nullptr);
+   invalidate_frame();
 }
 
 std::string keep_one_copy_tooltip()
@@ -2079,47 +2360,52 @@ void duplicates_card(effect_runtime *runtime, const FrameData &frame)
    DuplicateScan &scan = state().duplicate_scan;
    scan_duplicates(runtime);
 
+   bool scanning = scan.running;
    bool has_duplicates = !scan.duplicates.empty();
 
-   if (!has_duplicates && !notice_showing(scan.notice)) {
+   if (!has_duplicates && !scanning && !notice_showing(scan.notice)) {
       return;
    }
 
-   {
-      if (has_duplicates) {
-         std::vector<std::string> doubled;
+   if (has_duplicates) {
+      std::vector<std::string> doubled;
 
-         for (std::uint64_t id : frame.listed) {
-            auto found = std::find_if(frame.techniques.begin(), frame.techniques.end(), [id](const TechniqueView &technique) {
-               return technique.handle.handle == id;
-            });
-            bool twin = found != frame.techniques.end() && technique_copies(frame, *found) > 1;
+      for (std::uint64_t id : frame.listed) {
+         auto found = frame.index_by_handle.find(id);
 
-            if (twin && std::find(doubled.begin(), doubled.end(), found->label) == doubled.end()) {
-               doubled.push_back(found->label);
-            }
+         if (found == frame.index_by_handle.end()) {
+            continue;
          }
 
-         std::string text = std::to_string(scan.duplicates.size()) +
-                            " effect files are in the shaders folders more than once. ReShade loads every copy, and a preset "
-                            "turns them all on";
-         text += doubled.empty() ? ", so an effect from one of them runs once per copy." : ", so " + joined_names(doubled) + " run twice.";
+         const TechniqueView &technique = frame.techniques[found->second];
+         bool twin = technique.copies > 1;
 
-         ImGui::PushTextWrapPos();
-         ImGui::TextDisabled("%s", text.c_str());
-         ImGui::PopTextWrapPos();
-
-         if (material_button("Keep one copy of each")) {
-            keep_one_copy(runtime);
+         if (twin && std::find(doubled.begin(), doubled.end(), technique.label) == doubled.end()) {
+            doubled.push_back(technique.label);
          }
-
-         ImGui::SetItemTooltip("%s", keep_one_copy_tooltip().c_str());
       }
 
-      draw_notice(scan.notice);
+      std::string detail = std::to_string(scan.duplicates.size()) +
+                           " effect files are in the shaders folders more than once. ReShade loads every copy, and a preset "
+                           "turns them all on";
+      detail += doubled.empty() ? ", so an effect from one of them runs once per copy." : ", so " + joined_names(doubled) + " run twice.";
+
+      std::string summary = std::to_string(scan.duplicates.size())
+         + (scan.duplicates.size() == 1 ? " effect file loads more than once." : " effect files load more than once.");
+
+      ShellBanner banner = shell_banner("##duplicates_banner", summary.c_str(), "Keep one copy of each", palette().warning,
+                                        scanning, detail.c_str());
+
+      if (banner.action) {
+         keep_one_copy(runtime);
+      }
+
+      ImGui::SetItemTooltip("%s", keep_one_copy_tooltip().c_str());
+   } else if (scanning) {
+      shell_scan_row("Checking for duplicate effect files...");
    }
 
-   shell_divider();
+   draw_notice(scan.notice);
 }
 
 // The overlay process sets this before ReShade starts, so it is read once at
@@ -2133,88 +2419,157 @@ std::string environment_value(const char *name)
    return read ? std::string(value, length) : std::string();
 }
 
-// The two switches under the list: every effect, and performance mode.
-void show_advanced_view(effect_runtime *runtime);
+// The compact bottom utility bar: every effect, performance mode and record.
+void master_rows(effect_runtime *runtime)
+{
+   ImGuiStyle &style = ImGui::GetStyle();
+   const float gap = style.ItemSpacing.x;
+   const float available = ImGui::GetContentRegionAvail().x;
+   const float w_effects = shell_switch_chip_width("Effects");
+   const float w_performance = shell_switch_chip_width("Performance mode");
+   const float w_record = shell_switch_chip_width("Record");
+   float used = 0.0f;
 
-void master_rows(effect_runtime *runtime){
+   auto place = [&](float width) {
+      if (used > 0.0f) {
+         if (used + gap + width <= available) {
+            ImGui::SameLine(0.0f, gap);
+            used += gap + width;
+         } else {
+            used = width;
+         }
+      } else {
+         used = width;
+      }
+   };
+
+   place(w_effects);
    bool effects_enabled = runtime->get_effects_state();
 
-   if (shell_toggle_row("##effects_on", "Effects", "", &effects_enabled)) {
+   if (shell_switch_chip("##effects_on", "Effects", &effects_enabled)) {
       runtime->set_effects_state(effects_enabled);
+      invalidate_frame();
    }
 
    ImGui::SetItemTooltip("Turn every effect on or off.");
 
+   place(w_performance);
    bool performance = performance_mode(runtime);
 
-   if (shell_toggle_row("##performance_mode", "Performance mode", "", &performance)) {
+   if (shell_switch_chip("##performance_mode", "Performance mode", &performance)) {
       set_performance_mode(runtime, performance);
    }
 
    ImGui::SetItemTooltip("Compiles every effect with its saved settings built in, so effects run faster. Settings cannot "
                          "change until it is off again. Switching saves the preset and reloads every effect.");
+
+   place(w_record);
+   MenuState &menu = state();
+   bool recording = menu.recording;
+
+   if (shell_switch_chip("##record", "Record", &recording)) {
+      menu.recording = recording;
+      Keybinds &keys = menu.keybinds;
+
+      if (keys.input_message != 0 && keys.game_window != nullptr) {
+         PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, recording ? 1 : 0);
+      }
+   }
+
+   ImGui::SetItemTooltip("Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.");
 }
 
-void draw_home(effect_runtime *runtime, const FrameData &frame)
+// How much room the utility chips need under the list, including the gap the
+// list leaves after itself. Mirrors master_rows' wrapping.
+float home_utility_height()
 {
    ImGuiStyle &style = ImGui::GetStyle();
+   const float gap = style.ItemSpacing.x;
+   const float available = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const float widths[3] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
+                            shell_switch_chip_width("Record")};
+   int rows = 1;
+   float used = 0.0f;
 
-   duplicates_card(runtime, frame);
-   preset_row(runtime);
-   poll_effect_import(runtime);
-   import_notice();
-   search_row(runtime, frame);
-   // The tools sit in a row, as they do in the macOS overlay, instead of stacking
-   // full-width buttons above the list.
-   if (material_button("Reload effects")) runtime->reload_effect_next_frame(nullptr);
-   ImGui::SetItemTooltip("Load newly installed effects and retry shaders that failed to compile.");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-   ImGui::BeginDisabled(state().effect_import_running);
-   if (material_button("Import .fx")) {
-      start_effect_import(runtime);
+   for (float width : widths) {
+      if (used > 0.0f && used + gap + width <= available) {
+         used += gap + width;
+      } else {
+         if (used > 0.0f) {
+            rows++;
+         }
+
+         used = width;
+      }
    }
-   ImGui::EndDisabled();
-   ImGui::SetItemTooltip("Copy your own .fx or .fxh files into the shaders folder and reload the chain.");
-   ImGui::SameLine(0.0f, style.ItemInnerSpacing.x);
-   if (material_button("Chain options")) show_advanced_view(runtime);
-   ImGui::SetItemTooltip("ReShade's full editor for this chain.");
+
+   return static_cast<float>(rows) * (shell_switch_chip_height() + style.ItemSpacing.y);
+}
+
+// Transient lines under the top bar; each draws only while it has something
+// to say, so the zone is usually empty.
+void draw_home_notices(effect_runtime *runtime)
+{
+   import_notice();
+   draw_notice(state().export_notice);
 
    if (!state().effect_import_notice.empty()
        && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds) {
       draw_notice_text(state().effect_import_notice.c_str(), false);
    }
-   removal_notice(runtime);
-   ImGui::Spacing();
 
-   // Record: one switch, and the overlay owns the files. It writes colour.mp4 and
-   // depth.bin under Videos\PrismShade Captures, one folder per take.
-   {
-      MenuState &menu = state();
-      bool recording = menu.recording;
-      if (shell_toggle_row("##record", "Record",
-             "Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.", &recording)) {
-         menu.recording = recording;
-         Keybinds &keys = menu.keybinds;
-         if (keys.input_message != 0 && keys.game_window != nullptr) {
-            PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord,
-               recording ? 1 : 0);
-         }
+   removal_notice(runtime);
+}
+
+void draw_home(effect_runtime *runtime, const FrameData &frame)
+{
+   float font = ImGui::GetFontSize();
+
+   poll_effect_import(runtime);
+
+   // The slim top toolbar: preset controls and the overflow menu.
+   shell_bar_begin("##home_top_bar");
+   preset_row(runtime);
+   shell_bar_end();
+
+   // Status zone: duplicates, import/export/effect notices and removal undo.
+   duplicates_card(runtime, frame);
+   draw_home_notices(runtime);
+
+   if (skip_loading_disabled_effects(runtime)) {
+      ShellBanner library = shell_banner("##library_banner", "Preset effects only", "Load installed effect library",
+                                         palette().accent, false,
+                                         "Only this preset's effects are loaded. Load the installed library to browse "
+                                         "every effect in All effects.");
+
+      if (library.action) {
+         load_installed_effect_library(runtime);
       }
+
+      ImGui::SetItemTooltip("Loads every effect installed in the shader folders, not only this preset's, and reloads the chain.");
    }
 
-   float bottom = shell_toggle_row_height(false) * 2.0f + style.ItemSpacing.y * 3.0f;
+   search_row(runtime, frame);
 
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
-   bool open = ImGui::BeginChild("##effects", ImVec2(0.0f, -bottom), ImGuiChildFlags_None);
-   ImGui::PopStyleVar();
+   float bottom = home_utility_height();
+
+   ShellSurface panel = shell_current_surface();
+   float panel_rounding = std::clamp(16.0f * (font / 16.0f) * panel.rounding, 0.0f, font * 1.4f);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(font * 0.45f, font * 0.35f));
+   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, panel_rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
+   ImGui::PushStyleColor(ImGuiCol_ChildBg, panel.card);
+   ImGui::PushStyleColor(ImGuiCol_Border, with_alpha(panel.outline, 0.35f));
+   bool open = ImGui::BeginChild("##effects", ImVec2(0.0f, -bottom),
+                                 ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
+   ImGui::PopStyleColor(2);
+   ImGui::PopStyleVar(3);
 
    if (open) {
       effect_list(runtime, frame);
    }
 
    ImGui::EndChild();
-   shell_divider();
    master_rows(runtime);
 }
 
@@ -2499,9 +2854,11 @@ void run_shortcut(effect_runtime *runtime, KeyAction action)
          keys.acting = true;
          runtime->set_effects_state(!runtime->get_effects_state());
          keys.acting = false;
+         invalidate_frame();
          break;
       case KeyAction::reload:
          runtime->reload_effect_next_frame(nullptr);
+         invalidate_frame();
          break;
       case KeyAction::previous_preset:
          step_preset(runtime, -1);
@@ -2922,6 +3279,7 @@ void draw_launcher()
 void switch_to_preset(effect_runtime *runtime, const fs::path &preset)
 {
    runtime->set_current_preset_path(preset.u8string().c_str());
+   invalidate_preset_path();
    state().preset_dirty = false;
 }
 
@@ -3012,7 +3370,7 @@ void duplicates_row(effect_runtime *runtime)
    DuplicateScan &scan = state().duplicate_scan;
    scan_duplicates(runtime);
 
-   ImGui::Spacing();
+   shell_divider();
    ImGui::TextDisabled("Duplicate effects");
 
    bool has_duplicates = !scan.duplicates.empty();
@@ -3047,7 +3405,9 @@ void duplicates_row(effect_runtime *runtime)
    }
 
    if (!has_duplicates && !has_set_aside) {
-      ImGui::TextDisabled("Every effect file loads once.");
+      ImGui::TextDisabled(scan.running ? "Checking for duplicate effect files..." : "Every effect file loads once.");
+   } else if (scan.running) {
+      ImGui::TextDisabled("Checking for duplicate effect files...");
    }
 
    draw_notice(scan.notice);
@@ -3117,15 +3477,17 @@ void draw_settings(effect_runtime *runtime)
 
    // The scopes rebuild from the preferences every frame, so `apply` needs
    // no step of its own; `save` is handled once the hand is off the control.
+   shell_card_begin("##look_card");
    shell_look_section(&prefs);
-   ImGui::Spacing();
-   ImGui::Spacing();
+   shell_card_end();
+
+   shell_card_begin("##keys_card");
    keybinds_card(runtime);
-   ImGui::Spacing();
-   ImGui::Spacing();
+   shell_card_end();
+
+   shell_card_begin("##folders_card");
    folders_card(runtime);
-   ImGui::Spacing();
-   ImGui::Spacing();
+   shell_card_end();
 
    // Keybinds are ReShade's and the overlay's, not this window's, so they
    // survive the reset.
@@ -3290,73 +3652,70 @@ void frame_rate_card()
    ImGuiStyle &style = ImGui::GetStyle();
    bool over_game = menu.keybinds.game_window != nullptr;
 
-   {
-      shell_section("Frame rate");
+   shell_section("Frame rate");
 
-      double game_rate = stats.game.rate();
-      double overlay_rate = stats.overlay.rate();
-      float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, 30.0}) * 1.1);
+   double game_rate = stats.game.rate();
+   double overlay_rate = stats.overlay.rate();
+   float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, 30.0}) * 1.1);
 
-      for (float value : stats.game.history()) {
-         scale = std::max(scale, value * 1.1f);
-      }
-
-      for (float value : stats.overlay.history()) {
-         scale = std::max(scale, value * 1.1f);
-      }
-
-      float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
-      std::string game_detail = over_game ? frame_time(game_rate) : std::string("Shown over the game");
-
-      shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
-                      stats.game.history(), scale, width);
-      ImGui::SameLine(0.0f, style.ItemSpacing.x);
-      shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
-                      scale, width);
-
-      ImGui::Spacing();
-
-      shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
-                       &prefs.fps_counter);
-
-      if (shell_toggle_row("##pass_order", "Record pass order",
-              "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
-              "session. Used to find where the game draws its interface; costs one file write per bind while on.",
-              &prefs.pass_order_log)) {
-         sync_pass_order_flag(prefs);
-      }
-
-      static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
-      int corner = static_cast<int>(prefs.fps_corner);
-
-      ImGui::BeginDisabled(!prefs.fps_counter);
-
-      if (shell_combo_row("##fps_corner", "Corner", kCorners, kScreenCornerCount, &corner)) {
-         prefs.fps_corner = static_cast<ScreenCorner>(corner);
-      }
-
-      ImGui::EndDisabled();
-      ImGui::Spacing();
-
-      std::string note = "Roblox's rate counts the frames Windows hands the overlay, so it reads at most your display's "
-         + refresh_text(stats.refresh) + ".";
-      draw_notice_text(note.c_str(), false);
-
-      // What the display actually receives. With frame generation on this sits
-      // above the captured rate, and the ratio is the honest multiplier.
-      const double shown = stats.shown.rate();
-      const double captured = stats.game.rate();
-      if (shown > 1.0) {
-         char line[160]{};
-         if (captured > 1.0 && shown > captured * 1.2) {
-            _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS (%.1fx the captured rate)",
-               shown, shown / captured);
-         } else {
-            _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS", shown);
-         }
-         draw_notice_text(line, false);
-      }
+   for (float value : stats.game.history()) {
+      scale = std::max(scale, value * 1.1f);
    }
+
+   for (float value : stats.overlay.history()) {
+      scale = std::max(scale, value * 1.1f);
+   }
+
+   float width = (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * 0.5f;
+   std::string game_detail = over_game ? frame_time(game_rate) : std::string("Shown over the game");
+
+   shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
+              stats.game.history(), scale, width);
+   ImGui::SameLine(0.0f, style.ItemSpacing.x);
+   shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
+              scale, width);
+
+   shell_card_begin("##fps_card");
+   shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
+                    &prefs.fps_counter);
+
+   if (shell_toggle_row("##pass_order", "Record pass order",
+           "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
+           "session. Used to find where the game draws its interface; costs one file write per bind while on.",
+           &prefs.pass_order_log)) {
+      sync_pass_order_flag(prefs);
+   }
+
+   static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
+   int corner = static_cast<int>(prefs.fps_corner);
+
+   ImGui::BeginDisabled(!prefs.fps_counter);
+
+   if (shell_combo_row("##fps_corner", "Corner", kCorners, kScreenCornerCount, &corner)) {
+      prefs.fps_corner = static_cast<ScreenCorner>(corner);
+   }
+
+   ImGui::EndDisabled();
+
+   std::string note = "Roblox's rate counts the frames Windows hands the overlay, so it reads at most your display's "
+      + refresh_text(stats.refresh) + ".";
+   draw_notice_text(note.c_str(), false);
+
+   // What the display actually receives. With frame generation on this sits
+   // above the captured rate, and the ratio is the honest multiplier.
+   const double shown = stats.shown.rate();
+   const double captured = stats.game.rate();
+   if (shown > 1.0) {
+      char line[160]{};
+      if (captured > 1.0 && shown > captured * 1.2) {
+         _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS (%.1fx the captured rate)",
+            shown, shown / captured);
+      } else {
+         _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS", shown);
+      }
+      draw_notice_text(line, false);
+   }
+   shell_card_end();
 }
 
 void overlay_limit_card()
@@ -3366,39 +3725,38 @@ void overlay_limit_card()
    ImGuiStyle &style = ImGui::GetStyle();
    double refresh = menu.frame_stats.refresh;
 
-   {
-      shell_section("Overlay frame rate");
+   shell_card_begin("##pacing_card");
+   shell_section("Overlay frame rate");
 
-      static const char *const kLimits[] = {"Display", "Roblox", "Custom"};
-      int limit = static_cast<int>(prefs.frame_limit);
-      std::string hint;
+   static const char *const kLimits[] = {"Display", "Roblox", "Custom"};
+   int limit = static_cast<int>(prefs.frame_limit);
+   std::string hint;
 
-      if (prefs.frame_limit == FrameLimit::display) {
-         hint = "Draws each Roblox frame the moment it arrives, and once per refresh of your display (" + refresh_text(refresh)
-                + ") while Roblox shows none.";
-      } else if (prefs.frame_limit == FrameLimit::match_game) {
-         hint = "Draws only when Roblox shows a new frame, so the overlay never works harder than the game; at least ten "
-                "times a second while the game is still.";
-      } else {
-         hint = "Draws at most this many times a second, skipping a Roblox frame rather than showing it late; a limit above "
-                "your display's refresh draws once per refresh.";
-      }
-
-      if (shell_choice_row("##frame_limit", "Limit", kLimits, kFrameLimitCount, &limit, hint.c_str())) {
-         prefs.frame_limit = static_cast<FrameLimit>(limit);
-      }
-
-      if (prefs.frame_limit == FrameLimit::custom) {
-         ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * kSettingsWidgetShare - style.ItemInnerSpacing.x);
-         ImGui::SliderInt("Frame rate limit", &prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit, "%d FPS",
-                          ImGuiSliderFlags_AlwaysClamp);
-      }
-
-      if (menu.keybinds.game_window == nullptr) {
-         ImGui::Spacing();
-         draw_notice_text("The limit applies while the overlay runs over the game.", false);
-      }
+   if (prefs.frame_limit == FrameLimit::display) {
+      hint = "Draws each Roblox frame the moment it arrives, and once per refresh of your display (" + refresh_text(refresh)
+             + ") while Roblox shows none.";
+   } else if (prefs.frame_limit == FrameLimit::match_game) {
+      hint = "Draws only when Roblox shows a new frame, so the overlay never works harder than the game; at least ten "
+             "times a second while the game is still.";
+   } else {
+      hint = "Draws at most this many times a second, skipping a Roblox frame rather than showing it late; a limit above "
+             "your display's refresh draws once per refresh.";
    }
+
+   if (shell_choice_row("##frame_limit", "Limit", kLimits, kFrameLimitCount, &limit, hint.c_str())) {
+      prefs.frame_limit = static_cast<FrameLimit>(limit);
+   }
+
+   if (prefs.frame_limit == FrameLimit::custom) {
+      ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x * kSettingsWidgetShare - style.ItemInnerSpacing.x);
+      ImGui::SliderInt("Frame rate limit", &prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit, "%d FPS",
+                       ImGuiSliderFlags_AlwaysClamp);
+   }
+
+   if (menu.keybinds.game_window == nullptr) {
+      draw_notice_text("The limit applies while the overlay runs over the game.", false);
+   }
+   shell_card_end();
 }
 
 std::string process_shares(double game, double overlay, bool over_game, std::string (*format)(double))
@@ -3410,33 +3768,30 @@ std::string process_shares(double game, double overlay, bool over_game, std::str
 
 void system_card(const SystemSnapshot &system, bool over_game)
 {
-   {
-      shell_section("System");
+   shell_card_begin("##system_card");
+   shell_section("System");
 
-      float cpu = system.cpu_percent < 0.0 ? -1.0f : static_cast<float>(system.cpu_percent / 100.0);
-      shell_meter_row("CPU", system.cpu_name, percent_text(system.cpu_percent), cpu,
-                      process_shares(system.game_cpu_percent, system.overlay_cpu_percent, over_game, percent_text));
-      ImGui::Spacing();
+   float cpu = system.cpu_percent < 0.0 ? -1.0f : static_cast<float>(system.cpu_percent / 100.0);
+   shell_meter_row("CPU", system.cpu_name, percent_text(system.cpu_percent), cpu,
+                   process_shares(system.game_cpu_percent, system.overlay_cpu_percent, over_game, percent_text));
 
-      float gpu = system.gpu_percent < 0.0 ? -1.0f : static_cast<float>(system.gpu_percent / 100.0);
-      shell_meter_row("GPU", system.gpu_name, percent_text(system.gpu_percent), gpu,
-                      process_shares(system.game_gpu_percent, system.overlay_gpu_percent, over_game, percent_text));
-      ImGui::Spacing();
+   float gpu = system.gpu_percent < 0.0 ? -1.0f : static_cast<float>(system.gpu_percent / 100.0);
+   shell_meter_row("GPU", system.gpu_name, percent_text(system.gpu_percent), gpu,
+                   process_shares(system.game_gpu_percent, system.overlay_gpu_percent, over_game, percent_text));
 
-      bool video_known = system.gpu_memory_used >= 0.0 && system.gpu_memory_total > 0.0;
-      float video = video_known ? static_cast<float>(system.gpu_memory_used / system.gpu_memory_total) : -1.0f;
-      shell_meter_row("GPU memory", "", used_of_total(system.gpu_memory_used, system.gpu_memory_total), video,
-                      "Dedicated video memory in use by every program");
-      ImGui::Spacing();
+   bool video_known = system.gpu_memory_used >= 0.0 && system.gpu_memory_total > 0.0;
+   float video = video_known ? static_cast<float>(system.gpu_memory_used / system.gpu_memory_total) : -1.0f;
+   shell_meter_row("GPU memory", "", used_of_total(system.gpu_memory_used, system.gpu_memory_total), video,
+                   "Dedicated video memory in use by every program");
 
-      bool memory_known = system.memory_used >= 0.0 && system.memory_total > 0.0;
-      float memory = memory_known ? static_cast<float>(system.memory_used / system.memory_total) : -1.0f;
-      shell_meter_row("Memory", "RAM", used_of_total(system.memory_used, system.memory_total), memory,
-                      process_shares(system.game_memory, system.overlay_memory, over_game, gigabytes));
+   bool memory_known = system.memory_used >= 0.0 && system.memory_total > 0.0;
+   float memory = memory_known ? static_cast<float>(system.memory_used / system.memory_total) : -1.0f;
+   shell_meter_row("Memory", "RAM", used_of_total(system.memory_used, system.memory_total), memory,
+                   process_shares(system.game_memory, system.overlay_memory, over_game, gigabytes));
 
-      ImGui::Spacing();
-      draw_notice_text(system.sampled ? "Updated every second while this page is open." : "Reading the system...", false);
-   }
+   ImGui::Spacing();
+   draw_notice_text(system.sampled ? "Updated every second while this page is open." : "Reading the system...", false);
+   shell_card_end();
 }
 
 void draw_performance()
@@ -3455,16 +3810,11 @@ void draw_performance()
       const SystemSnapshot &system = system_stats();
       if (!system.gpu_name.empty()) {
          ImGui::TextDisabled("%s", system.gpu_name.c_str());
-         ImGui::Spacing();
       }
    }
 
    frame_rate_card();
-   ImGui::Spacing();
-   ImGui::Spacing();
    overlay_limit_card();
-   ImGui::Spacing();
-   ImGui::Spacing();
    system_card(system_stats(), over_game);
 }
 
@@ -3491,27 +3841,57 @@ void draw_fps_badge()
 void draw_about()
 {
    MenuState &menu = state();
+   float font = ImGui::GetFontSize();
 
+   shell_card_begin("##about_hero");
    {
+      ShellSurface surface = shell_current_surface();
+      float width = ImGui::GetContentRegionAvail().x;
+      float mark = font * 2.8f;
+      ImVec2 origin = ImGui::GetCursorScreenPos();
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+      shell_logo_mark(draw, ImVec2(origin.x + mark * 0.5f, origin.y + mark * 0.5f), mark * 0.5f, surface.accent, surface.on_accent);
+
+      const float text_x = origin.x + mark + font * 0.8f;
+      const float title_size = font * 1.6f;
+      const float caption = font * 0.85f;
+      const float total = title_size + font * 0.12f + caption;
+      const float top = origin.y + (mark - total) * 0.5f;
+      draw->PushClipRect(ImVec2(text_x, origin.y), ImVec2(origin.x + width, origin.y + mark), true);
+      draw->AddText(ImGui::GetFont(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
+      draw->AddText(ImGui::GetFont(), caption, ImVec2(text_x, top + title_size + font * 0.12f),
+                    ImGui::GetColorU32(surface.text_secondary), "In-game overlay");
+      draw->PopClipRect();
+      ImGui::Dummy(ImVec2(width, mark + font * 0.45f));
+
       ImGui::PushTextWrapPos();
       ImGui::TextDisabled("Build %s. ReShade add-on API %u.", kBuild, static_cast<unsigned>(RESHADE_API_VERSION));
-      ImGui::Spacing();
-      ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects ReShade has loaded. "
-                             "Switching, editing and presets go through the ReShade that loaded this add-on; its own pages "
-                             "are the advanced view.");
-      ImGui::Spacing();
-      ImGui::TextUnformatted("Built on ReShade by Patrick Mours (BSD-3-Clause), Dear ImGui by Omar Cornut (MIT) and MinHook "
-                             "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
-      ImGui::Spacing();
-
-      if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
-         open_url(kWebsite);
-      }
-
-      ImGui::Spacing();
-      ImGui::TextDisabled("Window settings: %s", menu.prefs_file.u8string().c_str());
       ImGui::PopTextWrapPos();
    }
+   shell_card_end();
+
+   shell_card_begin("##about_body");
+   ImGui::PushTextWrapPos();
+   ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects ReShade has loaded. "
+                          "Switching, editing and presets go through the ReShade that loaded this add-on; its own pages "
+                          "are the advanced view.");
+   ImGui::Spacing();
+   ImGui::TextUnformatted("Built on ReShade by Patrick Mours (BSD-3-Clause), Dear ImGui by Omar Cornut (MIT) and MinHook "
+                          "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
+   ImGui::PopTextWrapPos();
+   shell_card_end();
+
+   shell_card_begin("##about_credits");
+   if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
+      open_url(kWebsite);
+   }
+   shell_card_end();
+
+   shell_card_begin("##about_storage");
+   ImGui::PushTextWrapPos();
+   ImGui::TextDisabled("Window settings: %s", menu.prefs_file.u8string().c_str());
+   ImGui::PopTextWrapPos();
+   shell_card_end();
 }
 
 // The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
@@ -3537,6 +3917,7 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
       || name.find("rtx") != std::string::npos || name.find("quadro") != std::string::npos;
    const bool series50 = gpu.find("RTX 50") != std::string::npos;
 
+   shell_card_begin("##dlss_card");
    shell_section("The card");
    ImGui::PushTextWrapPos();
 
@@ -3550,7 +3931,7 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
    // card, gets the sentence that stops them chasing a broken picture.
    if (!series50) {
       ImGui::Spacing();
-      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.74f, 0.36f, 1.0f));
+      ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
       if (!nvidia) {
          ImGui::TextWrapped("DLSS 5 needs an NVIDIA RTX card. %s is not one, so the feed cannot run here.",
             gpu.empty() ? "This adapter" : gpu.c_str());
@@ -3566,7 +3947,9 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
    }
 
    ImGui::PopTextWrapPos();
+   shell_card_end();
 
+   shell_card_begin("##dlss_feed");
    shell_section("Feed");
    {
       const TechniqueView *feed = nullptr;
@@ -3582,10 +3965,22 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
          ImGui::TextDisabled("The effect is not loaded in this session yet. Restart the overlay after installing.");
          ImGui::PopTextWrapPos();
       } else {
-         ImGui::TextUnformatted(feed->enabled ? "The feed is on." : "The feed is off.");
+         float font = ImGui::GetFontSize();
+         ImVec2 feed_text = ImGui::CalcTextSize(feed->enabled ? "The feed is on." : "The feed is off.");
+         ImVec2 row_origin = ImGui::GetCursorScreenPos();
+         ImGui::Dummy(ImVec2(feed_text.x + font, feed_text.y));
+         ImDrawList *row_draw = ImGui::GetWindowDrawList();
+         ImVec4 light = feed->enabled ? palette().success : palette().text_disabled;
+         row_draw->AddCircleFilled(ImVec2(row_origin.x + font * 0.3f, row_origin.y + feed_text.y * 0.5f), font * 0.34f,
+                                   ImGui::GetColorU32(with_alpha(light, 0.18f)));
+         row_draw->AddCircleFilled(ImVec2(row_origin.x + font * 0.3f, row_origin.y + feed_text.y * 0.5f), font * 0.2f,
+                                   ImGui::GetColorU32(light));
+         row_draw->AddText(ImVec2(row_origin.x + font, row_origin.y), ImGui::GetColorU32(palette().text),
+                           feed->enabled ? "The feed is on." : "The feed is off.");
          if (material_button(feed->enabled ? "Turn the DLSS 5 feed off" : "Turn the DLSS 5 feed on")) {
             runtime->set_technique_state(feed->handle, !feed->enabled);
             mark_preset_dirty();
+            invalidate_frame();
          }
       }
 
@@ -3593,26 +3988,53 @@ void draw_dlss5(effect_runtime *runtime, const FrameData &frame)
       ImGui::TextDisabled("Motion vectors are the effect's own estimator (DLSS5_MV_PROVIDER=5).");
       ImGui::TextDisabled("The feeder's panel, with neural rendering, preset and intensity: Alt+C.");
    }
+   shell_card_end();
 
+   shell_card_begin("##dlss_disk");
    shell_section("What is on disk");
    {
       std::error_code error;
       const auto present = [&](const char *file) {
          return fs::exists(menu.addon_directory / file, error);
       };
+      float font = ImGui::GetFontSize();
+      ShellSurface surface = shell_current_surface();
+      const auto disk_row = [&](const char *label, const char *value, bool ok) {
+         float width = ImGui::GetContentRegionAvail().x;
+         float row_height = font * 1.65f;
+         ImVec2 row_origin = ImGui::GetCursorScreenPos();
+         ImDrawList *row_draw = ImGui::GetWindowDrawList();
+         float value_width = ImGui::CalcTextSize(value).x;
+         float dot = std::max(2.5f, font * 0.18f);
+         ImVec4 colour = ok ? palette().success : palette().warning;
+         row_draw->AddText(ImVec2(row_origin.x, row_origin.y + (row_height - font) * 0.5f),
+                           ImGui::GetColorU32(surface.text), label);
+         row_draw->AddCircleFilled(ImVec2(row_origin.x + width - value_width - dot * 2.6f, row_origin.y + row_height * 0.5f),
+                                   dot, ImGui::GetColorU32(colour));
+         row_draw->AddText(ImVec2(row_origin.x + width - value_width, row_origin.y + (row_height - font) * 0.5f),
+                           ImGui::GetColorU32(surface.text_secondary), value);
+         ImGui::Dummy(ImVec2(width, row_height));
+      };
 
-      ImGui::Text("Feeder add-on: %s", present("dlss5-feed.addon64") ? "installed" : "missing");
-      ImGui::Text("Neural runtime: %s", present("winmm.dll") ? "installed" : "not installed");
-      ImGui::Text("nvngx_dlss.dll: %s", present("nvngx_dlss.dll") ? "present" : "missing");
-      ImGui::Text("nvngx_dlssnr.dll: %s", present("nvngx_dlssnr.dll") ? "present" : "missing");
+      const bool feeder = present("dlss5-feed.addon64");
+      const bool neural_runtime = present("winmm.dll");
+      const bool dlss = present("nvngx_dlss.dll");
+      const bool dlssnr = present("nvngx_dlssnr.dll");
 
-      if (!present("winmm.dll") || !present("nvngx_dlss.dll") || !present("nvngx_dlssnr.dll")) {
+      disk_row("Feeder add-on", feeder ? "installed" : "missing", feeder);
+      disk_row("Neural runtime", neural_runtime ? "installed" : "not installed", neural_runtime);
+      disk_row("nvngx_dlss.dll", dlss ? "present" : "missing", dlss);
+      disk_row("nvngx_dlssnr.dll", dlssnr ? "present" : "missing", dlssnr);
+
+      if (!neural_runtime || !dlss || !dlssnr) {
+         ImGui::Spacing();
          ImGui::PushTextWrapPos();
          ImGui::TextDisabled("The launcher's DLSS 5 page downloads the neural runtime and takes the two NVIDIA "
                              "DLLs you already have. Without them the feed runs plain DLAA.");
          ImGui::PopTextWrapPos();
       }
    }
+   shell_card_end();
 }
 
 EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
@@ -3677,12 +4099,25 @@ constexpr PageEntry kDlss5Page = {
 // show one.
 bool dlss5_installed()
 {
+   MenuState &menu = state();
+   const ULONGLONG now = GetTickCount64();
+
+   if (menu.dlss5_checked && menu.dlss5_folder == menu.addon_directory
+       && now - menu.dlss5_checked_at < kEffectFilesCacheMilliseconds) {
+      return menu.dlss5_present;
+   }
+
    std::error_code error;
-   const fs::path folder = state().addon_directory;
+   const fs::path folder = menu.addon_directory;
    const bool feeder = fs::exists(folder / "dlss5-feed.addon64", error);
    const bool effect = fs::exists(folder / "reshade-shaders" / "Shaders" / "DLSS5_Feed.fx", error);
 
-   return feeder && effect;
+   menu.dlss5_checked = true;
+   menu.dlss5_checked_at = now;
+   menu.dlss5_folder = folder;
+   menu.dlss5_present = feeder && effect;
+
+   return menu.dlss5_present;
 }
 
 std::vector<PageEntry> page_entries()
@@ -3746,6 +4181,7 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
       shell_status(status, depth_caption());
    }
 
+   ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.18f));
    if (shell_link_button("Editor")) {
       show_advanced_view(runtime);
    }
@@ -3757,11 +4193,15 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
 // content edge, so it never competes with the title.
 void draw_page_description(const char *text)
 {
+   // Line the description up with the title text beside its accent bar.
+   const float indent = ImGui::GetFontSize() * 0.77f;
+   ImGui::Indent(indent);
    ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
    ImGui::PushTextWrapPos();
    ImGui::TextUnformatted(text);
    ImGui::PopTextWrapPos();
    ImGui::PopStyleColor();
+   ImGui::Unindent(indent);
    ImGui::Spacing();
 }
 
@@ -3777,9 +4217,10 @@ void draw_depth_pill(ImVec2 row_origin, float row_right)
    const float font = ImGui::GetFontSize();
    const ImVec2 size = ImGui::CalcTextSize(text);
    const ImVec2 after = ImGui::GetCursorScreenPos();
-   const float height = font * 1.7f;
-   const float width = size.x + font * 2.8f;
-   const ImVec2 origin(row_right - width, row_origin.y + font * 0.1f);
+   const float height = font * 1.75f;
+   const float width = size.x + font * 2.35f;
+   const ImVec2 origin(row_right - width, row_origin.y + font * 0.18f);
+   ShellSurface surface = shell_current_surface();
 
    ImGui::SetCursorScreenPos(origin);
    ImGui::InvisibleButton("##depth-pill", ImVec2(width, height));
@@ -3788,12 +4229,17 @@ void draw_depth_pill(ImVec2 row_origin, float row_right)
    }
 
    ImDrawList *draw = ImGui::GetWindowDrawList();
-   draw->AddRectFilled(origin, ImVec2(origin.x + width, origin.y + height),
-      ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.06f)), height * 0.5f);
-   draw->AddCircleFilled(ImVec2(origin.x + font * 0.95f, origin.y + height * 0.5f), font * 0.2f,
-      ImGui::GetColorU32(ready ? palette().accent : palette().text_disabled));
-   draw->AddText(ImVec2(origin.x + font * 1.65f, origin.y + (height - size.y) * 0.5f),
-      ImGui::GetColorU32(palette().text), text);
+   const ImVec2 end(origin.x + width, origin.y + height);
+   const float rounding = std::min(height * 0.5f * std::max(0.0f, std::min(surface.rounding, 1.0f)), height * 0.5f);
+   draw->AddRectFilled(origin, end, ImGui::GetColorU32(surface.card), rounding);
+   draw->AddRect(origin, end, ImGui::GetColorU32(with_alpha(surface.outline, 0.4f)), rounding, 0, 1.0f);
+
+   const ImVec4 dot_colour = ready ? palette().accent : palette().text_disabled;
+   const ImVec2 dot(origin.x + font * 0.95f, origin.y + height * 0.5f);
+   draw->AddCircleFilled(dot, font * 0.34f, ImGui::GetColorU32(with_alpha(dot_colour, 0.18f)));
+   draw->AddCircleFilled(dot, font * 0.2f, ImGui::GetColorU32(dot_colour));
+   draw->AddText(ImVec2(origin.x + font * 1.55f, origin.y + (height - size.y) * 0.5f),
+      ImGui::GetColorU32(surface.text), text);
 
    ImGui::SetCursorScreenPos(after);
 }
@@ -3850,27 +4296,29 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
 
    shell_pane_begin();
 
-   // The mark, drawn in the accent: the same shape the launcher uses, so the two
-   // surfaces identify the app the same way.
-   {
-      const float mark = font * 1.35f;
-      ImVec2 origin = ImGui::GetCursorScreenPos();
-      ImDrawList *draw = ImGui::GetWindowDrawList();
-      const ImU32 colour = ImGui::GetColorU32(palette().accent);
-      const float inset = mark * 0.16f;
-      draw->AddRect(ImVec2(origin.x + inset, origin.y + inset),
-         ImVec2(origin.x + mark - inset, origin.y + mark - inset), colour, mark * 0.28f, 0, font * 0.12f);
-      draw->AddLine(ImVec2(origin.x + mark * 0.34f, origin.y + mark * 0.66f),
-         ImVec2(origin.x + mark * 0.66f, origin.y + mark * 0.34f), colour, font * 0.12f);
-      ImGui::Dummy(ImVec2(mark, mark));
-      ImGui::Dummy(ImVec2(0.0f, font * 0.5f));
-   }
+   // The mark, the name and the caption: the same shape the launcher and the
+   // title bar draw, so the surfaces identify the app the same way.
+   shell_brand();
+   ImGui::Dummy(ImVec2(0.0f, font * 0.6f));
 
    for (const PageEntry &entry : page_entries()) {
       if (shell_nav_item(entry.label, menu.page == entry.page)) {
          menu.page = entry.page;
       }
    }
+
+   // The status chip and the way to ReShade's editor sit at the foot of the
+   // pane. Anchor them to the pane's bottom edge so they can never slide under
+   // the rounded window corner or be clipped by the child window.
+   const float foot = shell_status_height(true) + font * 0.18f + font * 1.7f;
+   const float pane_padding_y = font * 0.55f;
+   const ImVec2 cursor = ImGui::GetCursorScreenPos();
+   const float pane_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - pane_padding_y;
+   const float foot_top = pane_bottom - foot;
+   if (foot_top > cursor.y) {
+      ImGui::SetCursorScreenPos(ImVec2(cursor.x, foot_top));
+   }
+   draw_status_foot(runtime, frame);
 
    shell_pane_end();
    ImGui::SameLine(0.0f, 0.0f);
@@ -3913,7 +4361,10 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
    bool page_scrolls_itself = menu.page == Page::home;
    ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                                                      : ImGuiWindowFlags_None;
-   float foot = font * 2.4f;
+   // The child ends a spacing short of its nominal height, so leave room for
+   // that gap and the foot stays inside the window.
+   const float foot_content = shell_status_height(true) + font * 0.35f;
+   const float foot = foot_content + ImGui::GetStyle().ItemSpacing.y;
 
    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding * 0.5f));
    bool open = ImGui::BeginChild("##content", ImVec2(0.0f, -foot), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
@@ -3931,9 +4382,14 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
    std::string notice = depth_notice(state().depth);
 
    status.tooltip = status.tooltip.empty() ? notice : status.tooltip + "\n" + notice;
-   ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + font * 0.2f));
-   shell_status(status, "");
-   ImGui::SetCursorScreenPos(ImVec2(origin.x + width - padding - ImGui::CalcTextSize("Advanced").x - font * 0.4f, origin.y + font * 0.1f));
+
+   const float link_width = ImGui::CalcTextSize("Editor").x + font * 0.6f;
+   const float chip_width = std::max(font * 4.0f, width - padding * 2.0f - link_width - font * 0.4f);
+   const float chip_height = shell_status_height(true);
+   ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + font * 0.12f));
+   shell_status(status, "", chip_width);
+   ImGui::SetCursorScreenPos(ImVec2(origin.x + width - padding - link_width,
+                                    origin.y + font * 0.12f + (chip_height - font * 1.7f) * 0.5f));
 
    if (shell_link_button("Editor")) {
       show_advanced_view(runtime);
@@ -3950,16 +4406,49 @@ FrameData read_frame(effect_runtime *runtime)
 
    std::vector<TechniqueEntry> entries;
    entries.reserve(frame.techniques.size());
+   frame.index_by_handle.reserve(frame.techniques.size());
+   std::unordered_map<std::string, std::size_t> copies_by_name;
+   copies_by_name.reserve(frame.techniques.size());
+   std::vector<std::string> keys;
+   keys.reserve(frame.techniques.size());
 
-   for (const TechniqueView &technique : frame.techniques) {
+   for (TechniqueView &technique : frame.techniques) {
+      frame.index_by_handle.emplace(technique.handle.handle, entries.size());
+
       TechniqueEntry entry;
       entry.id = technique.handle.handle;
       entry.enabled = technique.enabled;
       entry.listable = technique.listable;
       entries.push_back(entry);
+
+      std::string key = technique.effect_name;
+      key.push_back('\x1f');
+      key += technique.name;
+      copies_by_name[key]++;
+      keys.push_back(std::move(key));
    }
 
-   frame.listed = menu.list.update(current_preset_path(runtime), entries);
+   for (std::size_t index = 0; index < frame.techniques.size(); index++) {
+      frame.techniques[index].copies = copies_by_name[keys[index]];
+   }
+
+   // The frame refresh queries the path itself and refreshes the short-lived
+   // cache, so per-frame drawers never call into ReShade for it.
+   const ULONGLONG now = GetTickCount64();
+   std::string preset = query_current_preset_path(runtime);
+   menu.cached_preset_path = preset;
+   menu.cached_preset_runtime = runtime;
+   menu.cached_preset_at = now;
+   menu.preset_path_cached = true;
+
+   if (preset != menu.scanned_preset) {
+      menu.scanned_preset = preset;
+      menu.uniform_cache.clear();
+   }
+
+   frame.listed = menu.list.update(preset, entries);
+   frame.listed_handles.insert(frame.listed.begin(), frame.listed.end());
+   frame.all_order = all_effects_order(frame.listed, entries);
 
    return frame;
 }
@@ -4051,17 +4540,14 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
-// The warm wash: a four-corner fill with the same colour on each side, so it
-      // interpolates vertically only. Identical left/right corners mean no diagonal
-      // seam, and one quad means no strip banding at the bottom edge.
+// The shell paints its own rounded tonal wash and accent flare over the
+      // clear window background, then lays snow over it when the session asks.
       {
          ImDrawList *wash = ImGui::GetWindowDrawList();
          const ImVec2 at = ImGui::GetWindowPos();
-         const ImVec2 to(at.x + ImGui::GetWindowWidth(), at.y + ImGui::GetWindowHeight());
-         const ImVec4 glow = accent_color(prefs);
-         const ImU32 top = ImGui::GetColorU32(ImVec4(glow.x * 0.42f, glow.y * 0.34f, glow.z * 0.34f, 0.97f));
-         const ImU32 bottom = ImGui::GetColorU32(ImVec4(0.10f, 0.05f, 0.06f, 0.97f));
-         wash->AddRectFilledMultiColor(at, to, top, top, bottom, bottom); if (session_snow()) draw_snow(wash, at, ImVec2(to.x - at.x, to.y - at.y), 0);
+         const ImVec2 size(ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
+         shell_backdrop(at, size, ImGui::GetStyle().WindowRounding);
+         if (session_snow()) draw_snow(wash, at, size, 0);
       }
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
@@ -4086,14 +4572,18 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
 
       // The list of ~1000 techniques, with their names copied and their state
       // queried, is not something to rebuild sixty times a second. It is read at
-      // most every 150 ms; a toggle is imperceptible at that, and the menu stops
-      // asking ReShade a thousand questions per frame.
+      // most every 150 ms, and at once when the menu marks it dirty after a
+      // change, so a toggle shows on the next frame and a quick second click
+      // sees the new state. An empty list is cached like any other.
       static FrameData cached;
+      static bool cachedValid = false;
       static ULONGLONG cachedAt = 0;
       const ULONGLONG cachedNow = GetTickCount64();
-      if (cached.techniques.empty() || cachedNow - cachedAt >= 150) {
+      if (!cachedValid || menu.frame_dirty || cachedNow - cachedAt >= 150) {
          cached = read_frame(runtime);
          cachedAt = cachedNow;
+         cachedValid = true;
+         menu.frame_dirty = false;
       }
       FrameData &frame = cached;
 
@@ -4124,6 +4614,14 @@ void save_prefs_if_changed()
    }
 }
 
+}
+
+void on_effects_reloaded(effect_runtime *)
+{
+   MenuState &menu = state();
+   menu.frame_dirty = true;
+   menu.uniform_cache.clear();
+   menu.preset_path_cached = false;
 }
 
 void initialize_runtime(effect_runtime *runtime)
@@ -4158,6 +4656,11 @@ void destroy_runtime(effect_runtime *runtime)
       grain_textures.erase(found);
    }
    shell_set_grain_texture(0);
+
+   MenuState &menu = state();
+   menu.frame_dirty = true;
+   menu.uniform_cache.clear();
+   menu.preset_path_cached = false;
 }
 
 void initialize(const fs::path &addon_directory)
@@ -4204,6 +4707,15 @@ void shutdown()
       EnumThreadWindows(picker_thread, close_picker_window, 0);
    }
 
+   // The duplicate scan worker holds a module reference of its own; waiting
+   // for it before the add-on unloads keeps its code mapped until it exits.
+   if (menu.duplicate_scan.worker != nullptr) {
+      WaitForSingleObject(menu.duplicate_scan.worker, INFINITE);
+      CloseHandle(menu.duplicate_scan.worker);
+      menu.duplicate_scan.worker = nullptr;
+      menu.duplicate_scan.running = false;
+   }
+
    // The click catcher's procedure lives in this module, so neither the
    // window nor its class may outlive it. The overlay normally destroys the
    // catcher with its own window before this runs.
@@ -4230,18 +4742,6 @@ bool interface_scale(float &scale)
    return true;
 }
 
-// The base ReShade overlay and this menu are two different open paths. Both must
-// re-expose the depth attachment while NvCamera64 is armed, or Ansel keeps the
-// withheld state from an earlier preset load until the other UI happens to open.
-static void expose_driver_depth(bool expose)
-{
-   const UINT message = RegisterWindowMessageW(prismshade::windows::OverlayMessage);
-   if (message == 0) return;
-   const HWND window = FindWindowW(prismshade::windows::RendererWindowClass, nullptr);
-   if (window == nullptr) return;
-   PostMessageW(window, message, prismshade::windows::OverlayDriverDepth, expose ? 1 : 0);
-}
-
 bool ui_open()
 {
    const MenuState &menu = state();
@@ -4264,6 +4764,8 @@ void draw_overlay(effect_runtime *runtime)
    update_input_chord();
    update_frame_pacing();
    track_frames(runtime);
+   poll_duplicate_scan();
+
    if (keys.game_window != nullptr && keys.input_message != 0) {
       LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
       bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
@@ -4278,22 +4780,6 @@ void draw_overlay(effect_runtime *runtime)
    if (!shows_launcher) {
       hide_launcher();
    }
-
-   // This menu's own open path does not raise the ReShade overlay event, so it
-   // re-exposes the attachment here: NvCamera64 armed means ReShade stays off and
-   // Ansel keeps the depth it was sampling.
-   static bool ui_was_open = false;
-   const bool ui_open = menu.simple_open || shows_launcher;
-   const bool nvcamera = GetModuleHandleW(L"NvCamera64.dll") != nullptr;
-   if (ui_open && !ui_was_open && nvcamera) {
-      expose_driver_depth(true);
-   }
-   // Closing our page hands the frame back to ReShade: withhold again if its
-   // effects are on, so the NVIDIA chain does not run for the rest of the session.
-   if (!ui_open && ui_was_open && nvcamera && runtime != nullptr) {
-      expose_driver_depth(!runtime->get_effects_state());
-   }
-   ui_was_open = ui_open;
 
    if (menu.simple_open || shows_launcher || shows_badge) {
       float uiScale = 0.0f;

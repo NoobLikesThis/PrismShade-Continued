@@ -22,6 +22,10 @@ __declspec(dllexport) const char *DESCRIPTION =
 __declspec(dllexport) const char *WEBSITE = "https://github.com/prism-shader/Windows-prism-shade";
 }
 
+namespace prismshade::menu {
+void on_effects_reloaded(reshade::api::effect_runtime *runtime);
+}
+
 namespace {
 
 // The overlay's depth handoff. The add-on and the overlay are the same process,
@@ -69,19 +73,9 @@ void tell_overlay_driver_depth(bool expose);
 
 bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::api::input_source source)
 {
-   const bool result = prismshade::menu::on_open_overlay(runtime, open, source);
-   // Opening our overlay used to hand the frame back to ReShade: the preset that
-   // loads with the page turns effects on, which withholds the depth attachment
-   // Ansel's filters were sampling. While NvCamera64 is armed, an overlay open
-   // keeps ReShade off and the attachment exposed; the menu's Effects switch is
-   // still the explicit override.
-   if (open && runtime != nullptr && GetModuleHandleW(L"NvCamera64.dll") != nullptr) {
-      if (runtime->get_effects_state()) {
-         runtime->set_effects_state(false);
-      }
-      tell_overlay_driver_depth(true);
-   }
-   return result;
+   // The menu opens over the running effect chain; it never changes the effect
+   // state. Ansel's depth stays exposed independently of ReShade's state.
+   return prismshade::menu::on_open_overlay(runtime, open, source);
 }
 
 // The depth the effects sample has to be the client's own depth buffer, not a
@@ -93,6 +87,22 @@ bool on_open_overlay(reshade::api::effect_runtime *runtime, bool open, reshade::
 struct RealDepthProbe {
    reshade::api::resource_view view{};
 };
+
+// The shared client's-own depth binding persists across frames; ReShade needs
+// the update again only when the view changes or effects are reloaded.
+struct SharedDepthBinding {
+   reshade::api::effect_runtime *runtime = nullptr;
+   reshade::api::resource_view view{};
+   bool bound = false;
+};
+SharedDepthBinding shared_depth_binding;
+
+void reset_shared_depth_binding(reshade::api::effect_runtime *)
+{
+   shared_depth_binding.runtime = nullptr;
+   shared_depth_binding.view = reshade::api::resource_view{};
+   shared_depth_binding.bound = false;
+}
 
 void consider_depth_texture(reshade::api::effect_runtime *runtime,
    reshade::api::effect_texture_variable variable, void *user_data)
@@ -237,10 +247,23 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
                "PrismShade: bound the client's own shared depth to DEPTH.");
          }
          const reshade::api::resource_view handle{reinterpret_cast<std::uintptr_t>(view)};
-         runtime->update_texture_bindings("DEPTH", handle, handle);
+         bool unchanged = shared_depth_binding.bound && shared_depth_binding.runtime == runtime
+            && shared_depth_binding.view.handle == handle.handle;
+
+         if (!unchanged) {
+            runtime->update_texture_bindings("DEPTH", handle, handle);
+            shared_depth_binding.runtime = runtime;
+            shared_depth_binding.view = handle;
+            shared_depth_binding.bound = true;
+         }
          return;
       }
    }
+
+   // No shared view this frame: the next shared binding must rebind.
+   shared_depth_binding.runtime = nullptr;
+   shared_depth_binding.view = reshade::api::resource_view{};
+   shared_depth_binding.bound = false;
 
    // Otherwise real depth first. Overwriting a resolved texture produced blocky
    // depth when the overlay had only a regenerated surface to offer.
@@ -278,9 +301,9 @@ void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::com
    runtime->update_texture_bindings("DEPTH", handle, handle);
 }
 
-// Tells the overlay whether the frame's depth attachment may be left bound for
-// the driver's post-processing. ReShade's effects and the driver's filter module
-// are both full-screen chains hooked to this swapchain; running both pays twice.
+// The depth attachment stays exposed for the driver's post-processing (Ansel
+// colour + depth) whether ReShade effects are on or off: the overlay shader
+// writes its paired depth into that attachment before Present.
 void tell_overlay_driver_depth(bool expose)
 {
    const UINT message = RegisterWindowMessageW(prismshade::windows::OverlayMessage);
@@ -290,40 +313,23 @@ void tell_overlay_driver_depth(bool expose)
    PostMessageW(window, message, prismshade::windows::OverlayDriverDepth, expose ? 1 : 0);
 }
 
-bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
+void on_effects_reloaded_state(reshade::api::effect_runtime *runtime)
 {
-   const bool result = prismshade::menu::on_set_effects_state(runtime, enabled);
-   // While our page is on screen, a preset turning effects on must not withhold
-   // Ansel's depth. Event-driven: only state changes send a message, so there is
-   // no per-frame fight and no frame cost.
-   const bool nvcamera = GetModuleHandleW(L"NvCamera64.dll") != nullptr;
-   const bool our_page = prismshade::menu::ui_open();
-   tell_overlay_driver_depth((nvcamera && our_page) || !enabled);
-   return result;
+   reset_shared_depth_binding(runtime);
 }
 
-// NVIDIA's filter module and ReShade are two full-screen effect chains hooked to
-// the same swapchain. Running both costs both, but switching ReShade off by
-// itself reads as "my effects are gone" on every launch, so the two are kept
-// exclusive without deciding for the person: whichever state Effects is in wins,
-// and the overlay is told which one that is.
+bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
+{
+   return prismshade::menu::on_set_effects_state(runtime, enabled);
+}
+
 void on_init_effects_state(reshade::api::effect_runtime *runtime)
 {
-   static bool told = false;
-   if (told || runtime == nullptr) return;
-   told = true;
-   // NvCamera64 is injected into this process when the driver has Ansel armed for
-   // it. Its filters and ReShade are both full-screen chains on this swapchain, so
-   // ReShade starts off and the overlay keeps its depth attachment bound: that
-   // attachment carries our shared scene depth, which is the depth Ansel's filters
-   // sample. The menu's Effects switch turns ReShade back on and withholds it.
-   if (GetModuleHandleW(L"NvCamera64.dll") != nullptr && runtime->get_effects_state()) {
-      runtime->set_effects_state(false);
-      reshade::log::message(reshade::log::level::info,
-         "PrismShade: NvCamera64 is in this process, so ReShade effects start off and the "
-         "frame's depth attachment is exposed to the driver's filters.");
-   }
-   tell_overlay_driver_depth(!runtime->get_effects_state());
+   if (runtime == nullptr) return;
+   // ReShade effects stay on when the user's preset enables them, even with
+   // NvCamera64 in the process; depth exposure is independent of that state and
+   // stays on so Ansel always sees the paired scene depth.
+   tell_overlay_driver_depth(true);
 }
 
 std::filesystem::path module_directory(HMODULE module)
@@ -348,8 +354,6 @@ bool config_names(const char *section, const char *key)
 // ReShade prefixes the add-on's log lines with its name.
 void apply_reshade_defaults()
 {
-   // The library must include effects outside the current preset.
-   reshade::set_config_value(nullptr, "GENERAL", "SkipLoadingDisabledEffects", "0");
    // ReShade draws its English interface with ImGui's bitmap font, which
    // scales as blurred pixels. Segoe UI is the Windows face of the system
    // font the macOS overlay uses.
@@ -404,6 +408,8 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
    reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::register_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
+   reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_effects_reloaded_state);
+   reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(prismshade::menu::on_effects_reloaded);
    reshade::register_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::register_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::register_overlay(kSwitchTabTitle, draw_switch_tab);
@@ -418,6 +424,8 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
    reshade::unregister_event<reshade::addon_event::reshade_set_effects_state>(on_set_effects_state);
    reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(on_open_overlay);
    reshade::unregister_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
+   reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(prismshade::menu::on_effects_reloaded);
+   reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(on_effects_reloaded_state);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(on_init_effects_state);

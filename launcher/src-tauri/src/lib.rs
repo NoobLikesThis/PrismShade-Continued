@@ -173,11 +173,17 @@ fn set_kit_dir(app: AppHandle, path: String) -> Result<KitStatus, String> {
 }
 
 #[tauri::command]
-async fn roblox_status() -> Result<RobloxStatus, String> {
-   tauri::async_runtime::spawn_blocking(|| {
+async fn roblox_status(app: AppHandle) -> Result<RobloxStatus, String> {
+   let overlay = kit_dir(&app)
+      .ok()
+      .as_deref()
+      .and_then(kit::overlay_name)
+      .unwrap_or("overlay.exe");
+
+   tauri::async_runtime::spawn_blocking(move || {
       let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
 
-      RobloxStatus { install: roblox::detect(&local), running: processes::snapshot("overlay.exe").roblox }
+      RobloxStatus { install: roblox::detect(&local), running: processes::snapshot(overlay).roblox }
    })
    .await
    .map_err(|error| error.to_string())
@@ -185,18 +191,25 @@ async fn roblox_status() -> Result<RobloxStatus, String> {
 
 #[tauri::command]
 async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
-   let dir = load_settings(&app)?.kit_dir.map(PathBuf::from);
+   let dir = match payload::kit() {
+      Some(embedded) => Some(embedded),
+      None => load_settings(&app)?.kit_dir.map(PathBuf::from),
+   };
 
    tauri::async_runtime::spawn_blocking(move || {
       let overlay = dir.as_deref().and_then(kit::overlay_name).unwrap_or("overlay.exe");
       let running = processes::snapshot(overlay);
-      let reading = dir
-         .as_deref()
-         .map(|dir| dir.join("logs"))
-         .and_then(|logs| logs::newest(&logs, "injector-"))
-         .map(|file| logs::reading_from(&logs::tail_text(&file)))
-         .filter(|_| running.injector)
-         .unwrap_or(Reading { stage: logs::Stage::Idle, message: None });
+      // The log tail is only worth reading while the injector is running; when it
+      // is not, the answer is Idle without touching the log folder.
+      let reading = if running.injector {
+         dir.as_deref()
+            .map(|dir| dir.join("logs"))
+            .and_then(|logs| logs::newest(&logs, "injector-"))
+            .map(|file| logs::reading_from(&logs::tail_text(&file)))
+            .unwrap_or(Reading { stage: logs::Stage::Idle, message: None })
+      } else {
+         Reading { stage: logs::Stage::Idle, message: None }
+      };
 
       SessionStatus { running, reading }
    })
@@ -406,8 +419,9 @@ fn open_overlay_soon(
 }
 
 #[tauri::command]
-fn offsets_status() -> offsets::OffsetsStatus {
-   offsets::status()
+fn offsets_status(app: AppHandle) -> offsets::OffsetsStatus {
+   let dir = kit_dir(&app).ok();
+   offsets::status(dir.as_deref())
 }
 
 // Runs the kit's own dump against the running client - booting a hidden one when

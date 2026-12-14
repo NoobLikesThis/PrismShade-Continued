@@ -89,7 +89,9 @@ constexpr float kMaxScale = 2.0f;
 constexpr float kMinOpacity = 0.25f;
 constexpr float kMaxOpacity = 1.0f;
 constexpr float kMaxWidth = 8192.0f;
-constexpr float kMinRounding = 0.0f;
+// Rounded corners are the default everywhere; 0.5 is the softest setting so
+// old files saved with 0.00 still load rounded instead of square.
+constexpr float kMinRounding = 0.5f;
 constexpr float kMaxRounding = 2.0f;
 constexpr int kMinFrameRateLimit = 20;
 constexpr int kMaxFrameRateLimit = 360;

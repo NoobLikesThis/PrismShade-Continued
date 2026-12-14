@@ -99,9 +99,10 @@ fn describe(local: &Path, client: Option<u32>) -> OffsetsStatus {
    }
 }
 
-pub fn status() -> OffsetsStatus {
+pub fn status(kit_dir: Option<&Path>) -> OffsetsStatus {
    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
-   let client = crate::processes::snapshot("overlay.exe").roblox.first().copied();
+   let overlay = kit_dir.and_then(crate::kit::overlay_name).unwrap_or("overlay.exe");
+   let client = crate::processes::snapshot(overlay).roblox.first().copied();
 
    describe(&local, client)
 }
@@ -123,10 +124,11 @@ fn dump_route(host: &Path, kit_dir: &Path, pid: u32, entry: &Path) -> Result<boo
    Ok(output.status.success())
 }
 
-// A client only has a route to read once the depth host has mapped the stub and
-// written slot 33, which happens after the mapper's own scan.  The dump is cheap
-// and fails fast until then, so it is its own readiness probe, and the progress
-// reported is the wait rather than a guess at how far the host has got.
+// The mapper writes the bridge handoff for the pid, and the supervisor records the
+// pid armed only after slot 33 is written. Until both exist the host's dump has no
+// bridge record and falls back to scanning gigabytes of the client's address space,
+// so wait for readiness here instead of spawning the dump in a loop. Once ready,
+// two attempts cover the first frame that publishes the stub's OM record.
 fn collect(
    host: &Path,
    kit_dir: &Path,
@@ -134,12 +136,34 @@ fn collect(
    entry: &Path,
    progress: &dyn Fn(&str),
 ) -> Result<(), String> {
+   const WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+   let mut ready = false;
    for _ in 0..25 {
+      if crate::depth::bridge_is_live(pid) && crate::depth::is_armed(pid) {
+         ready = true;
+         break;
+      }
+      progress("waiting for the depth host");
+      std::thread::sleep(WAIT);
+   }
+
+   if !ready {
+      if !crate::depth::bridge_is_live(pid) {
+         return Err("Roblox started but the depth host never mapped its bridge, so there was no route to collect.".to_string());
+      }
+      return Err("Roblox started but the depth host never armed, so there was no route to collect.".to_string());
+   }
+
+   std::thread::sleep(std::time::Duration::from_millis(500));
+
+   for attempt in 0..2 {
       if dump_route(host, kit_dir, pid, entry)? {
          return Ok(());
       }
-      progress("waiting for the depth host");
-      std::thread::sleep(std::time::Duration::from_secs(2));
+      if attempt == 0 {
+         progress("waiting for the depth host");
+         std::thread::sleep(WAIT);
+      }
    }
 
    Err("Roblox started but the depth host never armed, so there was no route to collect.".to_string())
@@ -149,13 +173,13 @@ fn collect(
 // The spawned pid is not the client's - Roblox's bootstrap hands the launch to an
 // existing instance and exits - so the surviving pid is found by name.
 #[cfg(windows)]
-fn boot_client(exe: &Path) -> Result<u32, String> {
+fn boot_client(exe: &Path, overlay: &str) -> Result<u32, String> {
    Command::new(exe)
       .spawn()
       .map_err(|error| format!("could not start Roblox: {error}"))?;
 
    for _ in 0..40 {
-      if let Some(pid) = crate::processes::snapshot("overlay.exe").roblox.first().copied() {
+      if let Some(pid) = crate::processes::snapshot(overlay).roblox.first().copied() {
          return Ok(pid);
       }
       std::thread::sleep(std::time::Duration::from_millis(250));
@@ -183,9 +207,10 @@ pub fn update(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus, 
 
    // The stub is only mapped while the depth supervisor runs, and the launcher
    // may be opened just for this button.
+   let overlay = crate::kit::overlay_name(kit_dir).unwrap_or("overlay.exe");
    crate::depth::start(kit_dir.to_path_buf());
 
-   let existing = crate::processes::snapshot("overlay.exe").roblox.first().copied();
+   let existing = crate::processes::snapshot(overlay).roblox.first().copied();
 
    #[cfg(windows)]
    {
@@ -201,7 +226,7 @@ pub fn update(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus, 
          .ok_or("Roblox is not installed for this account, so there is nothing to boot.")?;
 
       progress("starting Roblox");
-      let pid = boot_client(&exe)?;
+      let pid = boot_client(&exe, overlay)?;
       progress("Roblox started, collecting offsets");
       collect(&host, kit_dir, pid, &entry, progress)?;
       progress("collected offsets");

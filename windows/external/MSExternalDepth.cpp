@@ -932,6 +932,27 @@ bool map_stub(std::uint32_t target)
    if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
       SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
 
+   // A visible window is not a swapchain: Roblox shows its loading window before
+   // it creates the D3D device, and mapping on that window left the stub with no
+   // chain to hook (PATCHOM swapchain not-found, colour bridge absent, depth pipe
+   // dead).  Wait for the chain to exist before the one map attempt.
+   {
+      std::uint64_t chain = 0;
+      bool haveChain = manual_map_find_swapchain(target, &chain);
+      for (int attempt = 0; attempt < 60 && !haveChain; ++attempt) {
+         Sleep(500);
+         haveChain = manual_map_find_swapchain(target, &chain);
+         if (!haveChain && attempt % 10 == 9) {
+            std::printf("EXTERNAL stub wait-swapchain attempts=%d\n", attempt + 1);
+            std::fflush(stdout);
+         }
+      }
+      if (!haveChain) {
+         std::printf("EXTERNAL stub no-swapchain pid=%u\n", target);
+         std::fflush(stdout);
+      }
+   }
+
    // One image, mapped, nothing else.  ReShade cannot be a proxy here: the
    // client validates its own folder and refuses a replaced dxgi.dll outright.
    // The stub therefore travels the only route that has ever put a module inside

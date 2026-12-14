@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <system_error>
+#include <unordered_set>
 
 namespace prismshade::menu {
 
@@ -18,9 +19,10 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
       used_.clear();
    }
 
+   std::unordered_set<std::uint64_t> used(used_.begin(), used_.end());
+
    for (const TechniqueEntry &technique : techniques) {
-      bool already_used = std::find(used_.begin(), used_.end(), technique.id) != used_.end();
-      bool newly_used = technique.listable && technique.enabled && !already_used;
+      bool newly_used = technique.listable && technique.enabled && used.insert(technique.id).second;
 
       if (newly_used) {
          used_.push_back(technique.id);
@@ -30,7 +32,7 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
    shown_.clear();
 
    for (const TechniqueEntry &technique : techniques) {
-      bool is_used = std::find(used_.begin(), used_.end(), technique.id) != used_.end();
+      bool is_used = used.find(technique.id) != used.end();
 
       if (technique.listable && is_used) {
          shown_.push_back(technique.id);
@@ -109,20 +111,23 @@ std::vector<std::uint64_t> all_effects_order(const std::vector<std::uint64_t> &l
    std::vector<std::uint64_t> result;
    result.reserve(techniques.size());
 
-   for (std::uint64_t id : listed) {
-      bool loaded = std::any_of(techniques.begin(), techniques.end(), [id](const TechniqueEntry &entry) {
-         return entry.id == id;
-      });
+   std::unordered_set<std::uint64_t> loaded;
+   loaded.reserve(techniques.size());
 
-      if (loaded) {
+   for (const TechniqueEntry &entry : techniques) {
+      loaded.insert(entry.id);
+   }
+
+   for (std::uint64_t id : listed) {
+      if (loaded.find(id) != loaded.end()) {
          result.push_back(id);
       }
    }
 
-   for (const TechniqueEntry &entry : techniques) {
-      bool already = std::find(result.begin(), result.end(), entry.id) != result.end();
+   std::unordered_set<std::uint64_t> added(result.begin(), result.end());
 
-      if (!already) {
+   for (const TechniqueEntry &entry : techniques) {
+      if (added.insert(entry.id).second) {
          result.push_back(entry.id);
       }
    }
@@ -704,11 +709,10 @@ bool same_chord(const KeyChord &left, const KeyChord &right)
 
 namespace {
 
-constexpr unsigned kHomeKey = 36;
 constexpr unsigned kPrintScreenKey = 44;
 
 constexpr KeyActionInfo kKeyActions[kKeyActionCount] = {
-   {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {kHomeKey, false, false, false}, true},
+   {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {0x77, false, true, false}, true},
    {KeyAction::effects, "KeyEffects", "Toggle effects", {}, false},
    {KeyAction::reload, "KeyReload", "Reload effects", {}, false},
    {KeyAction::previous_preset, "KeyPreviousPreset", "Previous preset", {}, false},

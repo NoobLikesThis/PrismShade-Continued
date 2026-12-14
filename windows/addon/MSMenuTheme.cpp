@@ -166,9 +166,12 @@ const Palette &palette() { return g_active_palette ? *g_active_palette : kDefaul
 ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
 {
    const auto &role = material_scheme(prefs);
+   const bool dark = prefs.tone != Tone::light;
    palette_.text = material_color(role.on_surface);
    palette_.text_disabled = material_color(role.on_surface_variant);
    palette_.accent = material_color(role.primary);
+   palette_.success = dark ? ImVec4(0.4f, 0.85f, 0.55f, 1.0f) : ImVec4(0.07f, 0.5f, 0.27f, 1.0f);
+   palette_.warning = dark ? ImVec4(1.0f, 0.78f, 0.4f, 1.0f) : ImVec4(0.62f, 0.38f, 0.0f, 1.0f);
    palette_.danger = material_color(role.error);
    previous_ = g_active_palette;
    g_active_palette = &palette_;
@@ -180,7 +183,7 @@ ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 28.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 10.0f * dp));
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * dp, 12.0f * dp));
    ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8.0f * dp, 4.0f * dp));
@@ -189,9 +192,9 @@ ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3.0f * dp);
    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 16.0f * dp);
    ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 16.0f * dp);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 12.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 12.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 16.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
    pushed_vars_ = 16;
 }

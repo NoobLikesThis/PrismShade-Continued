@@ -197,7 +197,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
 
             <div className="dlss-grid">
                {status.runtimes.map((file) => (
-                  <span key={file.name} className="dlss-file">
+                  <span key={file.name} className="dlss-file" data-present={file.present}>
                      {file.present ? <RiCheckLine size={14} aria-hidden="true" /> : <RiAlertLine size={14} aria-hidden="true" />}
                      <code>{file.name}</code>
                      <em>{file.detail}</em>

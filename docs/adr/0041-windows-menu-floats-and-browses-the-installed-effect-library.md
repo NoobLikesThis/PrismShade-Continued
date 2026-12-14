@@ -4,6 +4,8 @@ Status: accepted; portable tests and Windows cross-build verified, live Windows 
 
 Date: 2026-10-16
 
+Current after 2026-12-14 performance fix pass: the startup part of the `SkipLoadingDisabledEffects=0` decision is superseded. `SkipLoadingDisabledEffects=1` is now the shipped default (`windows/assets/ReShade.ini`, `client/ReShade.ini`, payload config, installer and `verify_distribution.py`), and the add-on no longer forces `0`. The Home page has an explicit "Load installed effect library" control, shown while skip-loading is active, that writes `SkipLoadingDisabledEffects=0` through the runtime config and calls `reload_effect_next_frame(nullptr)`. This cut live startup from compiling 653 effects (74 s) to 1-8 active effects (~1-2 s); the full-library browsing behavior remains available on demand through that control.
+
 ## Context
 
 The devs want a draggable, customizable, cozy dark menu with pastel accents, access to

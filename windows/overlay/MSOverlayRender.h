@@ -44,15 +44,27 @@ public:
       sourceWidth_ = width;
       sourceHeight_ = height;
       // Scaling in either direction: up needs a sharpen, down needs a real filter
-      // or it aliases.
-      upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
-      downscale_ = width != 0 && height != 0 && width > width_;
+      // or it aliases. The two passes are mutually exclusive.
+      const bool valid = width != 0 && height != 0;
+      downscale_ = valid && (width > width_ || height > height_);
+      upscale_ = valid && !downscale_ && (width != width_ || height != height_);
    }
    // Frame generation: present an interpolated frame before each real one, so the
    // display sees two per captured frame. Capped at 2x by design - past that the
    // ghosting costs more than the smoothness buys.
-   void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
+   void set_frame_generation(bool enabled)
+   {
+      frameGeneration_ = enabled;
+      if (!enabled) {
+         previousColor_.Reset();
+         previousColorView_.Reset();
+      }
+   }
    bool frame_generation() const { return frameGeneration_; }
+   // Whether the last draw actually issued the interpolated Present. With
+   // ReShade effects on, each Present runs the effect chain, so the extra
+   // Present is skipped while one Present alone fills the frame budget.
+   bool frame_generation_active() const { return lastInterpolated_; }
    // What the swapchain actually is. A menu laid out for one size and presented at
    // another is the shape of a resize report.
    void present_size(UINT &width, UINT &height) const
@@ -120,6 +132,10 @@ public:
       // softer only when the game renders smaller, never a frame out. The attachment
       // is a resampled copy of it and the held copy is a frame older; neither is both
       // present and aligned once the game upscales.
+      // Client colour pairs its own depth surface with the colour slot; the
+      // attachment holds that paired depth resampled to the output, never the
+      // live shared depth or a capture-era held copy.
+      if (clientColour_) return outputDepthSrv_.Get();
       if (directColour_ && sharedDepthSrv_ != nullptr) return sharedDepthSrv_.Get();
       if (!directColour_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
@@ -240,6 +256,7 @@ private:
    float motion_ = 255.0f;
    bool haveMotion_ = false;
    bool interpolation_safe();
+   bool ensure_previous_color();
    bool frameGeneration_ = false;
    bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
@@ -251,6 +268,10 @@ private:
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
    double presentCallMs_ = 0.0;
+   // Smoothed client frame interval, from successful colour imports.
+   double sourceIntervalMs_ = 0.0;
+   unsigned long long lastImportTick_ = 0;
+   bool lastInterpolated_ = false;
    std::uint64_t importCalls_ = 0;
    std::uint64_t importOk_ = 0;
    std::uint64_t importBusy_ = 0;
@@ -265,6 +286,9 @@ private:
    UINT sourceWidth_ = 0;
    UINT sourceHeight_ = 0;
    bool upscale_ = false;
+   // Output sharpening requested through outputHeight: applied at the window's
+   // own resolution instead of growing the swapchain and paying 1.78x effect cost.
+   bool sharpenOutput_ = false;
    // The capture is larger than the output: a downscale is a supersample, so it
    // must be filtered rather than point-sampled.
    bool downscale_ = false;

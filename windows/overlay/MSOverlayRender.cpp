@@ -164,7 +164,9 @@ P ps(V input) {
    }
    // Downscale: four taps averaged, which is the cheap box filter. A single
    // bilinear tap on a shrinking image is how supersampling turns into aliasing.
-   if (sharpen.y > 0.5) {
+   // Mutually exclusive with the upscale sharpen: downscale is box only,
+   // upscale is unsharp only.
+   else if (sharpen.y > 0.5) {
       float3 a = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
       float3 b = scene.Sample(linearSampler, uv + float2(inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
       float3 c = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, inverseTexel.y) * 0.5).rgb;
@@ -216,21 +218,22 @@ P ps(V input) {
 bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
-   // The window keeps the game's size; the swap chain can be larger. Present on a
-   // blt-model chain stretches the buffer to the window, so a 1440-high buffer in
-   // a 1080-high window is a supersample: the effect chain runs at 1440 and the
-   // display receives the downscaled result.
-   UINT renderWidth = width;
-   UINT renderHeightUsed = height;
-   if (renderHeight > height && renderHeight <= 16384) {
-      renderHeightUsed = renderHeight;
-      renderWidth = static_cast<UINT>((static_cast<unsigned long long>(width) * renderHeight
-         + height / 2) / height);
-      if (renderWidth == 0 || renderWidth > 16384) { renderWidth = width; renderHeightUsed = height; }
+   // The swap chain stays at the game window's own resolution. Asking for a
+   // larger output height switches on the 5-tap sharpening pass at this
+   // resolution instead of rendering every ReShade effect at 1.78x the pixels
+   // and stretching the result back down through Present. The window is never
+   // larger than the game's client area, so this keeps the final pass and
+   // ReShade at the same size as the source (and as the paired depth target).
+   const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
+   const UINT widthUsed = width;
+   const UINT heightUsed = height;
+   if (output_ && widthUsed == width_ && heightUsed == height_) {
+      if (sharpenRequested != sharpenOutput_) {
+         sharpenOutput_ = sharpenRequested;
+         set_source_size(sourceWidth_, sourceHeight_);
+      }
+      return true;
    }
-   const UINT widthUsed = renderWidth;
-   const UINT heightUsed = renderHeightUsed;
-   if (output_ && widthUsed == width_ && heightUsed == height_) return true;
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
    outputDepthSrv_.Reset();
@@ -273,6 +276,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;
+   sharpenOutput_ = sharpenRequested;
+   set_source_size(sourceWidth_, sourceHeight_);
    return true;
 }
 
@@ -293,6 +298,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};
       previousColor_.Reset();
       previousColorView_.Reset();
+      pairedDepthTexture_.Reset();
+      pairedDepthSrv_.Reset();
       generation_ = frame.generation;
       session_ = frame.session;
       copiedIndex_ = 0;
@@ -337,6 +344,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
       // Never keep sampling a surface whose key we do not hold: that is tearing.
       color_.Reset();
       colorView_.Reset();
+      pairedDepthTexture_.Reset();
+      pairedDepthSrv_.Reset();
       return false;
    }
    heldColour_ = slot->ownership;
@@ -367,43 +376,81 @@ bool OverlayRender::import_color(const ColorFrame &color)
          }
       }
    }
-   pairedDepthTexture_ = slot->depthShared;
-   pairedDepthSrv_ = slot->depthView;
+   // A frame without a paired depth handle must not reuse the slot's stale
+   // depth surface: leave the pair empty so the output keeps its previous
+   // paired depth instead.
+   if (color.pairedDepthHandle == 0) {
+      pairedDepthTexture_.Reset();
+      pairedDepthSrv_.Reset();
+   } else {
+      pairedDepthTexture_ = slot->depthShared;
+      pairedDepthSrv_ = slot->depthView;
+   }
    copiedIndex_ = frame.index;
    ++importOk_;
+   // Client frame interval: frame generation needs two Presents inside one.
+   {
+      const unsigned long long now = GetTickCount64();
+      if (lastImportTick_ != 0 && now > lastImportTick_ && now - lastImportTick_ < 500) {
+         const double delta = static_cast<double>(now - lastImportTick_);
+         sourceIntervalMs_ = sourceIntervalMs_ > 0.0 ? sourceIntervalMs_ * 0.8 + delta * 0.2 : delta;
+      }
+      lastImportTick_ = now;
+   }
    color_ = slot->shared;
    colorView_ = slot->sharedView;
    // The source is the client's colour size: when the swap chain renders larger
    // (outputHeight), upscale_ turns on and the pass sharpens the enlargement.
    set_source_size(frame.colorWidth, frame.colorHeight);
+   if (frameGeneration_) {
+      ensure_previous_color();
+   } else {
+      previousColor_.Reset();
+      previousColorView_.Reset();
+   }
+   return true;
+}
+
+// Lazily allocate and seed the previous-colour copy used by frame generation.
+// Recreated whenever the colour shape or format changes; callers hold the
+// client key when sampling a shared colour surface.
+bool OverlayRender::ensure_previous_color()
+{
+   if (!frameGeneration_ || !color_) return false;
+   D3D11_TEXTURE2D_DESC source{};
+   color_->GetDesc(&source);
    if (previousColor_) {
       D3D11_TEXTURE2D_DESC held{};
       previousColor_->GetDesc(&held);
-      if (held.Width != frame.colorWidth || held.Height != frame.colorHeight) {
-         previousColor_.Reset();
-         previousColorView_.Reset();
+      if (held.Width == source.Width && held.Height == source.Height && held.Format == source.Format) {
+         if (!previousColorView_ && (FAILED(device_->CreateShaderResourceView(previousColor_.Get(), nullptr,
+                previousColorView_.GetAddressOf())) || !previousColorView_)) {
+            previousColor_.Reset();
+            previousColorView_.Reset();
+            return false;
+         }
+         return previousColorView_ != nullptr;
       }
+      previousColor_.Reset();
+      previousColorView_.Reset();
    }
-   if (!previousColor_ && color_) {
-      D3D11_TEXTURE2D_DESC keep{};
-      color_->GetDesc(&keep);
-      keep.MiscFlags = 0;
-      keep.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-      keep.CPUAccessFlags = 0;
-      keep.Usage = D3D11_USAGE_DEFAULT;
-      keep.MipLevels = 1;
-      keep.ArraySize = 1;
-      keep.SampleDesc.Count = 1;
-      keep.SampleDesc.Quality = 0;
-      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))
-          && succeeded(device_->CreateShaderResourceView(previousColor_.Get(), nullptr,
-                previousColorView_.GetAddressOf()))) {
-         context_->CopyResource(previousColor_.Get(), color_.Get());
-      } else {
-         previousColor_.Reset();
-         previousColorView_.Reset();
-      }
+   D3D11_TEXTURE2D_DESC keep = source;
+   keep.MiscFlags = 0;
+   keep.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   keep.CPUAccessFlags = 0;
+   keep.Usage = D3D11_USAGE_DEFAULT;
+   keep.MipLevels = 1;
+   keep.ArraySize = 1;
+   keep.SampleDesc.Count = 1;
+   keep.SampleDesc.Quality = 0;
+   if (FAILED(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf())) || !previousColor_
+       || FAILED(device_->CreateShaderResourceView(previousColor_.Get(), nullptr,
+             previousColorView_.GetAddressOf())) || !previousColorView_) {
+      previousColor_.Reset();
+      previousColorView_.Reset();
+      return false;
    }
+   context_->CopyResource(previousColor_.Get(), color_.Get());
    return true;
 }
 
@@ -446,17 +493,15 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
       previousColor_.Reset();
    }
    // Keep the frame that is about to be overwritten: it is the other half of the
-   // interpolated present.
-   if (color_ && !previousColor_) {
-      D3D11_TEXTURE2D_DESC keep{};
-      color_->GetDesc(&keep);
-      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))) {
-         device_->CreateShaderResourceView(previousColor_.Get(), nullptr, previousColorView_.GetAddressOf());
-      }
-   }
+   // interpolated present. The copy only exists while frame generation is on.
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
    context_->PSSetShaderResources(0, 3, empty);
-   if (previousColor_) context_->CopyResource(previousColor_.Get(), color_.Get());
+   if (frameGeneration_ && color_) {
+      if (ensure_previous_color()) context_->CopyResource(previousColor_.Get(), color_.Get());
+   } else {
+      previousColorView_.Reset();
+      previousColor_.Reset();
+   }
    const D3D11_BOX region{left, top, 0, left + width, top + height, 1};
    context_->CopySubresourceRegion(color_.Get(), 0, 0, 0, 0, frame, 0, &region);
    set_source_size(width, height);
@@ -541,7 +586,15 @@ bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<floa
    D3D11_TEXTURE2D_DESC colour{};
    color_->GetDesc(&colour);
 
-   if (!recordColor_) {
+   bool recreateColour = !recordColor_;
+   if (recordColor_) {
+      D3D11_TEXTURE2D_DESC held{};
+      recordColor_->GetDesc(&held);
+      recreateColour = held.Width != colour.Width || held.Height != colour.Height
+         || held.Format != colour.Format;
+   }
+   if (recreateColour) {
+      recordColor_.Reset();
       D3D11_TEXTURE2D_DESC staging = colour;
       staging.BindFlags = 0;
       staging.MiscFlags = 0;
@@ -549,7 +602,16 @@ bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<floa
       staging.Usage = D3D11_USAGE_STAGING;
       if (!succeeded(device_->CreateTexture2D(&staging, nullptr, recordColor_.GetAddressOf()))) return false;
    }
-   if (!recordDepth_) {
+   D3D11_TEXTURE2D_DESC depthSource{};
+   outputDepth_->GetDesc(&depthSource);
+   bool recreateDepth = !recordDepth_;
+   if (recordDepth_) {
+      D3D11_TEXTURE2D_DESC held{};
+      recordDepth_->GetDesc(&held);
+      recreateDepth = held.Width != depthSource.Width || held.Height != depthSource.Height;
+   }
+   if (recreateDepth) {
+      recordDepth_.Reset();
       D3D11_TEXTURE2D_DESC staging{};
       outputDepth_->GetDesc(&staging);
       staging.BindFlags = 0;
@@ -1031,8 +1093,8 @@ bool OverlayRender::acquire_ring_color()
    ringLive_ = true;
    sourceWidth_ = ringWidth_;
    sourceHeight_ = ringHeight_;
-   upscale_ = ringWidth_ != width_ || ringHeight_ != height_;
-   downscale_ = ringWidth_ > width_;
+   downscale_ = ringWidth_ > width_ || ringHeight_ > height_;
+   upscale_ = !downscale_ && (ringWidth_ != width_ || ringHeight_ != height_);
    return true;
 }
 
@@ -1072,8 +1134,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    const bool haveColour = colorView_ != nullptr;
    ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
       : haveColour ? colorView_.Get() : blankView_.Get();
-   const float clear[] = {0, 0, 0, 0};
-   context_->ClearRenderTargetView(output_.Get(), clear);
+   // The full-screen triangle overwrites every output pixel and writes alpha 1,
+   // so no full-frame render-target clear is needed here.
    // The attachment is only wiped when there is no real surface to write into
    // it. With one, a frame that does not carry a fresh take keeps the previous
    // depth instead of being cleared to 1.0 and then rewritten a frame later -
@@ -1084,7 +1146,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // withheld: ReShade must sample a private surface, never the client's live
    // one, which it writes at the same time.
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
-   if (!haveShared) context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+   // Keep the previous depth when a paired client depth or frame-generation
+   // hold exists; only clear when there is no depth source and nothing to keep.
+   if (!haveShared && pairedDepthSrv_ == nullptr && !(frameGeneration_ && clientColour_)) {
+      context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
+   }
    // Validate the depth the effects are about to sample, on the GPU.  The probe
    // sets its own targets, viewport and shaders and unbinds them again, so the
    // frame's own setup below overwrites whatever it left behind.
@@ -1098,17 +1164,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // frame, which is the flicker.  Once a shared surface exists it is the only
    // source; a missed key costs one frame of the same surface, never a different
    // depth.
-   bool sharedHeld = false;
-   if (haveShared && sharedDepthOwnership_) {
-      // Bounded, and its result no longer selects a different surface: a dead
-      // producer must not stall the consumer, and a live one must not be
-      // replaced by a stand-in mid-session.
-      // Six milliseconds rather than two. Two was short enough that a producer
-      // publishing late lost the key, the attachment kept the previous depth, and a
-      // depth-hungry effect (MXAO) smeared the difference across the frame as
-      // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
-      sharedHeld = sharedDepthOwnership_->AcquireSync(0, 6) == S_OK;
-   }
    // The capture path presents colour one frame after the client drew it, so the
    // depth that belongs to the colour on screen is the previous frame's, not this
    // one's. Output scaling used to be the only path that held it back; the window
@@ -1122,15 +1177,37 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // needs the held copy, because only that path's colour is a frame behind.
    // Client colour arrives as a keyed colour slot + depth pair, so the live
    // shared depth is already this frame's; only the capture path holds it back.
+   // Client colour pairs its own depth surface with its colour slot; never pair
+   // it with the live shared depth or a held capture copy.
+   const bool clientPair = clientColour_;
    const bool delayDepth = !directColour_ && !clientColour_;
-   ID3D11ShaderResourceView *depthInput = (clientColour_ && pairedDepthSrv_)
+   ID3D11ShaderResourceView *depthInput = clientColour_
       ? pairedDepthSrv_.Get() : haveShared ? sharedDepthSrv_.Get() : depthView_.Get();
    // Copy the client's own surface straight into this frame's depth attachment
    // while the producer's key is held, then let go of the key before the draw.
    // Holding it across the whole 32-band draw is what made the depth trail: the
    // producer could not publish while this consumer was drawing.
+   // Only the non-client-colour capture fallback uses the legacy shared depth.
+   // A plain-shared ring has no keyed mutex, so with no ownership interface it is
+   // treated as held without a key wait; a keyed surface keeps the bounded wait.
+   bool sharedHeld = false;
+   const bool sharedDepthPath = !clientPair && haveShared && sharedDepth_ != nullptr;
+   if (sharedDepthPath) {
+      if (sharedDepthOwnership_) {
+         // Bounded, and its result no longer selects a different surface: a dead
+         // producer must not stall the consumer, and a live one must not be
+         // replaced by a stand-in mid-session.
+         // Six milliseconds rather than two. Two was short enough that a producer
+         // publishing late lost the key, the attachment kept the previous depth, and a
+         // depth-hungry effect (MXAO) smeared the difference across the frame as
+         // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
+         sharedHeld = sharedDepthOwnership_->AcquireSync(0, 6) == S_OK;
+      } else {
+         sharedHeld = true;
+      }
+   }
    bool depthCopied = false;
-   if (haveShared && sharedDepth_ && sharedHeld) {
+   if (sharedDepthPath && sharedHeld) {
       D3D11_TEXTURE2D_DESC source{};
       D3D11_TEXTURE2D_DESC target{};
       sharedDepth_->GetDesc(&source);
@@ -1149,14 +1226,17 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // depth, so the hold is taken from it - copying the client-sized surface can
       // never run (shapes differ) and effects were left reading the cleared target.
       ID3D11Texture2D *holdSource = sharedDepth_.Get();
-      if (clientScaled_ && outputDepth_ != nullptr) {
-         outputDepth_->GetDesc(&source);
-         holdSource = outputDepth_.Get();
-      }
+      // The driver copy below can only copy the client-sized surface when its
+      // shape matches the output attachment; compare before `source` is
+      // repointed at outputDepth_ for the held copy.
       const bool same = source.Width == target.Width && source.Height == target.Height
          && (source.Format == target.Format
             || (source.Format == DXGI_FORMAT_R32_TYPELESS && target.Format == DXGI_FORMAT_D32_FLOAT)
             || (source.Format == DXGI_FORMAT_D32_FLOAT && target.Format == DXGI_FORMAT_R32_TYPELESS));
+      if (clientScaled_ && outputDepth_ != nullptr) {
+         outputDepth_->GetDesc(&source);
+         holdSource = outputDepth_.Get();
+      }
       // The held copy is sized to the client's own surface, not the swapchain.
       // With output scaling those differ (1080p client into a 1440p output), and
       // a copy needs identical shapes - the old copy could never run, so the
@@ -1207,11 +1287,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          depthCopied = true;
       }
    }
-   if (sharedHeld) {
+   if (sharedHeld && sharedDepthOwnership_) {
       sharedDepthOwnership_->ReleaseSync(0);
-      sharedHeld = false;
    }
-   if (haveShared || depthReady) {
+   sharedHeld = false;
+   if (haveShared || depthReady || pairedDepthSrv_) {
       // Validation is diagnostic: a per-frame draw, copy and flush bought nothing
       // the effects could see. Twice a second is enough to catch a surface that
       // starts working later.
@@ -1222,6 +1302,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
       }
    }
+   // If frame generation was switched on after the last import, create and seed
+   // the previous-colour copy lazily now that the client key is held.
+   if (frameGeneration_ && clientColour_ && color_ && heldColour_) ensure_previous_color();
    ID3D11RenderTargetView *output = output_.Get();
    // The depth attachment stays bound even when no take has arrived: the driver's
    // post-processing looks for a depth surface on the pipeline when the frame is
@@ -1234,14 +1317,22 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // held when the attachment was last exposed: depth effects on a frozen frame.
    context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
    // A copied depth is already exact; the shader's SV_Depth write would replace
-   // it with a sampled copy of the same surface, so writes are masked off.
-   context_->OMSetDepthStencilState(depthCopied ? depthKeepState_.Get() : depthState_.Get(), 0);
+   // it with a sampled copy of the same surface, so writes are masked off. With
+   // no depth bound the attachment keeps its cleared far-plane (or previous
+   // paired) value instead of being overwritten with the unbound sampler's zero.
+   // Client colour carries its paired depth in the colour slot itself; legacy
+   // shared-depth readiness must not hide a valid paired view.
+   ID3D11ShaderResourceView *depthBinding = clientColour_
+      ? pairedDepthSrv_.Get()
+      : (haveShared ? depthInput : (depthReady ? depthInput : nullptr));
+   const bool keepDepth = depthCopied || depthBinding == nullptr;
+   context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    context_->IASetInputLayout(nullptr);
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
    context_->PSSetShader(pixel_.Get(), nullptr, 0);
-   ID3D11ShaderResourceView *resources[] = {colour, haveShared ? depthInput : (depthReady ? depthInput : nullptr),
-      previousColorView_.Get()};
+   ID3D11ShaderResourceView *resources[] = {colour, depthBinding,
+      (frameGeneration_ && previousColorView_) ? previousColorView_.Get() : nullptr};
    context_->PSSetShaderResources(0, 3, resources);
    ID3D11SamplerState *sampler = sampler_.Get();
    context_->PSSetSamplers(0, 1, &sampler);
@@ -1252,7 +1343,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
       const float sizes[8] = {static_cast<float>(width_), static_cast<float>(height_),
-         upscale_ ? 1.0f : 0.0f, downscale_ ? 1.0f : 0.0f,
+         ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f, downscale_ ? 1.0f : 0.0f,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
          blend, 0.0f};
@@ -1264,15 +1355,28 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
 
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
-   // the rest.
-   if (frameGeneration_ && previousColorView_ && (clientColour_ || interpolation_safe())) {
+   // the rest. ReShade's effect chain runs on every Present, so the extra
+   // Present only goes out while one Present (measured last frame) fits inside
+   // half the client frame interval; a heavy chain gets the real frame at the
+   // client's own rate instead of being halved by a second full effect pass.
+   const bool presentFits =
+      sourceIntervalMs_ <= 0.0 || presentCallMs_ <= 0.0
+      || presentCallMs_ * 1.35 <= sourceIntervalMs_ * 0.5;
+   lastInterpolated_ = frameGeneration_ && previousColorView_
+      && (clientColour_ || interpolation_safe()) && presentFits;
+   if (lastInterpolated_) {
+      // The interpolated frame matches previousColor_, not the current frame, so
+      // mask SV_Depth here and leave the previous depth in outputDepth_ until the
+      // real draw below writes the current frame's depth.
+      context_->OMSetDepthStencilState(depthKeepState_.Get(), 0);
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-      swap_->Present(0, 0);
-      ++presented_;
+      const HRESULT interpolated = swap_->Present(0, 0);
+      if (SUCCEEDED(interpolated)) ++presented_;
       context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
+      context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    }
 
    set_blend(0.0f);
@@ -1294,7 +1398,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // on a machine whose shared depth is rejected they ran every frame, which is
    // the 2 FPS report. Bands are now reserved for an exposed attachment with a
    // reconstruction and nothing better to bind.
-   if (depthCopied || haveShared || depthInput == nullptr || !exposeDriverDepth) {
+   if (depthCopied || haveShared || depthBinding == nullptr || !exposeDriverDepth) {
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       lastDepthBands_ = 1;
@@ -1317,7 +1421,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Frame generation's other half: keep this frame's colour as the previous
    // one for the next interpolated present.  A GPU copy while the key is held;
    // no readback, so the client is never waited on.
-   if (clientColour_ && previousColor_ && color_) {
+   if (frameGeneration_ && clientColour_ && previousColor_ && color_) {
       context_->CopyResource(previousColor_.Get(), color_.Get());
    }
    // MV's handoff: the key is held only for the draw.  Handing it back before

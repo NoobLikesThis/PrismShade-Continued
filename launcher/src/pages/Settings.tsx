@@ -246,7 +246,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                 people who want only one of them. */}
             <Row
                title="Quality enhancer"
-               text="Turns on the two things that make the picture better rather than different: a sharpened upscale of the captured frame, and an interpolated frame between each real one. Each has its own control below; this switch is what turns them on together."
+               text="Turns on the two things that make the picture better rather than different: a 5-tap sharpen of the output at the game window's own resolution, and an interpolated frame between each real one. Each has its own control below; this switch is what turns them on together."
             >
                <Toggle
                   label="Quality enhancer"
@@ -263,7 +263,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   }}
                />
             </Row>
-            <Row title="Output scale" text="Presents the overlay larger than the game's own window and scales the captured frame into it: 720p to 1080p, or 1080p to 1440p. Costs one sharpened upscale in the overlay's draw, nothing in the client.">
+            <Row title="Output scale" text="Sharpens the output with a 5-tap pass at the game window's own resolution, whichever size is selected; Off disables it. 1080p and 1440p are kept for saved settings and do the same sharpening now. The swapchain stays at the game window's resolution, so nothing is rendered larger and the client pays nothing.">
                <Segmented
                   label="Output scale"
                   value={settings.outputScale}
@@ -272,9 +272,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                      { value: "p1080", label: "1080p" },
                      { value: "p1440", label: "1440p" },
                   ]}
-                  onChange={(outputScale) =>
-                     update({ outputScale, frameGeneration: outputScale === "off" ? settings.frameGeneration : true })
-                  }
+                  onChange={(outputScale) => update({ outputScale })}
                />
             </Row>
             <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">

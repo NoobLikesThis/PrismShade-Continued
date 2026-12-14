@@ -280,6 +280,8 @@ static void test_prefs()
    Prefs clamped = parse_prefs("[Interface]\nscale=9\naccent=300,-4,12\nopacity=0\ntone=7\nwidth=-5\nrounding=9\nunknown=1\n[Keys]\nKeyOverlay=Home\nKeyUnknown=36,0,0,0\n");
    require(clamped.scale == kMaxScale, "an out-of-range scale is clamped");
    require(clamped.rounding == kMaxRounding, "an out-of-range roundness is clamped");
+   Prefs square = parse_prefs("[Interface]\nrounding=0\n");
+   require(square.rounding == kMinRounding && square.rounding >= 0.5f, "an old square-corner file loads rounded");
    require(!clamped.key_chosen[0], "an unreadable shortcut is ignored");
    require(clamped.accent[0] == 1.0f && clamped.accent[1] == 0.0f, "accent bytes are clamped");
    require(clamped.window_opacity == kMinOpacity, "opacity never drops below the floor");
@@ -452,7 +454,8 @@ static void test_key_chords()
 static void test_keybinds()
 {
    require(key_action_info(0).action == KeyAction::overlay && std::string(key_action_info(0).name) == "KeyOverlay", "the overlay key comes first");
-   require(key_action_info(0).fallback.key == 36 && !key_action_info(0).fallback.ctrl, "the overlay key falls back to Home");
+   require(key_action_info(0).fallback.key == 0x77 && key_action_info(0).fallback.shift
+      && !key_action_info(0).fallback.ctrl, "the overlay key falls back to Shift+F8");
    require(key_action_info(0).required && !key_action_info(1).required, "only the overlay key is required");
    require(kKeyActionCount == 6 && key_action_info(5).action == KeyAction::screenshot, "one overlay key, no separate input switch");
 

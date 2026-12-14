@@ -4,6 +4,8 @@ Status: accepted
 
 Date: 2026-11-05
 
+Historical note: this ADR describes the earlier single-EXE design that prepared a versioned kit under LocalAppData via a small .NET Framework app. The current spoofed single-exe instead carries the kit as a `.pskit` PE section: each launch reads, decrypts, extracts and deletes the plaintext kit (and does not preserve/restore `ReShade.ini`/`ReShade2.ini`/`Session.ini` beyond the chosen preset path). Treat the versioned-kit preparation, `.NET` launcher and state-preservation details below as the historical design; see `docs/re/2026-11-22-hardening-summary.md` for the `.pskit` payload path.
+
 ## Context
 
 The devs requested one EXE rather than a ZIP containing a launcher and many support files.

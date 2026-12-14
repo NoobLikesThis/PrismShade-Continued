@@ -28,7 +28,7 @@ def verify_distribution(folder, build_id=None, archive=None):
       if name.endswith((".exe", ".dll", ".addon")):
          check_x64_image(path)
    config = (folder / "ReShade.ini").read_text(encoding="utf-8")
-   for setting in ("EffectSearchPaths=.\\reshade-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=0", "PresetPath=.\\PrismShadePreset.ini"):
+   for setting in ("EffectSearchPaths=.\\reshade-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=1", "PresetPath=.\\PrismShadePreset.ini"):
       if setting not in config:
          raise ValueError(f"Distribution effect configuration is missing: {setting}")
    if not (folder / "fonts/Jua-Latin.ttf").read_bytes().startswith(b"\x00\x01\x00\x00"):

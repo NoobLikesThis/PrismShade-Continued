@@ -249,8 +249,27 @@ void OverlayFeed::receive_bridge()
    std::uint64_t previousSeenColour = 0;
    std::uint64_t lastColourStage = ~static_cast<std::uint64_t>(0);
    std::uint64_t colourLogged = 0;
-   std::uint64_t gpuLogged = 0;
+   std::uint64_t gpuLoggedHandle = 0;
+   std::uint32_t gpuLoggedWidth = 0;
+   std::uint32_t gpuLoggedHeight = 0;
+   ULONGLONG gpuLoggedAt = 0;
    std::uint64_t sequence = 0;
+   // A high-resolution waitable timer wakes in well under a millisecond instead
+   // of rounding the 1 ms/4 ms polling waits up to the 15.6 ms system tick.
+   Handle bridgeTimer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+   if (!bridgeTimer) bridgeTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
+   const auto wait_ms = [&](DWORD milliseconds) {
+      if (bridgeTimer) {
+         LARGE_INTEGER due{};
+         due.QuadPart = -static_cast<LONGLONG>(milliseconds) * 10000LL;
+         if (SetWaitableTimer(bridgeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
+            HANDLE handles[2] = {stopped_.get(), bridgeTimer.get()};
+            WaitForMultipleObjects(2, handles, FALSE, milliseconds + 50);
+            return;
+         }
+      }
+      WaitForSingleObject(stopped_.get(), milliseconds);
+   };
    // One process handle for the life of the feed: opening one every 16 ms was
    // the bridge thread's own 30 a second ceiling, and it starved colour.
    HANDLE cachedProcess = nullptr;
@@ -264,7 +283,7 @@ void OverlayFeed::receive_bridge()
          // "available" forever - the thumbnail then froze on frame 1.
          const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
          if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
-            WaitForSingleObject(stopped_.get(), 200);
+            wait_ms(200);
             continue;
          }
       }
@@ -290,14 +309,14 @@ void OverlayFeed::receive_bridge()
          }
       }
       if (cachedBase == 0) {
-         WaitForSingleObject(stopped_.get(), 500);
+         wait_ms(500);
          continue;
       }
       const std::uintptr_t base = cachedBase;
       if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
       HANDLE process = cachedProcess;
       if (process == nullptr) {
-         WaitForSingleObject(stopped_.get(), 500);
+         wait_ms(500);
          continue;
       }
       // The client's colour, beside the depth handoff.  Read twice and compare:
@@ -479,34 +498,47 @@ void OverlayFeed::receive_bridge()
             colourResult_.store(colourResultWord);
          }
       }
-      if (gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0 && gpu[3] != lastGpuFrame) {
-         lastGpuFrame = gpu[3];
-         DepthHeader frame{};
-         frame.reason = DepthReason::SharedDepth;
-         frame.process = process_;
-         frame.width = static_cast<std::uint32_t>(gpu[1]);
-         frame.height = static_cast<std::uint32_t>(gpu[2]);
-         frame.samples = 1;
-         frame.frame = ++sequence;
-         frame.capturedMilliseconds = GetTickCount64();
-         frame.drawVertices = gpu[0];
-         {
-            std::lock_guard<std::mutex> guard(depthLock_);
-            depth_ = frame;
-            pixels_.clear();
-            depthAvailable_ = true;
-            bridgeFresh_ = true;
-         }
-         if (log_ && gpuLogged != gpu[0]) {
-            gpuLogged = gpu[0];
-            std::fprintf(log_, "BRIDGE gpu handle=0x%llx %ux%u\n",
-               static_cast<unsigned long long>(gpu[0]), frame.width, frame.height);
-            std::fflush(log_);
+      const bool gpuLive = gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0;
+      if (gpuLive) {
+         if (gpu[3] != lastGpuFrame) {
+            lastGpuFrame = gpu[3];
+            DepthHeader frame{};
+            frame.reason = DepthReason::SharedDepth;
+            frame.process = process_;
+            frame.width = static_cast<std::uint32_t>(gpu[1]);
+            frame.height = static_cast<std::uint32_t>(gpu[2]);
+            frame.samples = 1;
+            frame.frame = ++sequence;
+            frame.capturedMilliseconds = GetTickCount64();
+            frame.drawVertices = gpu[0];
+            {
+               std::lock_guard<std::mutex> guard(depthLock_);
+               depth_ = frame;
+               pixels_.clear();
+               depthAvailable_ = true;
+               bridgeFresh_ = true;
+            }
+            if (log_) {
+               const ULONGLONG logNow = GetTickCount64();
+               const bool sizeChanged = frame.width != gpuLoggedWidth || frame.height != gpuLoggedHeight;
+               const bool tupleChanged = gpu[0] != gpuLoggedHandle || sizeChanged;
+               if (gpuLoggedAt == 0 || sizeChanged
+                  || (tupleChanged && logNow - gpuLoggedAt >= 1000)) {
+                  gpuLoggedHandle = gpu[0];
+                  gpuLoggedWidth = frame.width;
+                  gpuLoggedHeight = frame.height;
+                  gpuLoggedAt = logNow;
+                  std::fprintf(log_, "BRIDGE gpu handle=0x%llx %ux%u\n",
+                     static_cast<unsigned long long>(gpu[0]), frame.width, frame.height);
+                  std::fflush(log_);
+               }
+            }
          }
          // The handle is refreshed every client frame (60/s here); polling at
          // one display frame keeps the take fresh, so the menu stops flipping
          // between "External depth" and "No scene depth" on the 2 Hz grid.
-         WaitForSingleObject(stopped_.get(), 1);
+         // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
+         wait_ms(1);
          continue;
       }
       std::uint64_t header[5]{};
@@ -523,7 +555,7 @@ void OverlayFeed::receive_bridge()
          // Four milliseconds, not 250: this wait also paces the colour read at
          // the top of the pass, and 250 ms capped the overlay at four looks a
          // second no matter what the client delivered.
-         WaitForSingleObject(stopped_.get(), 4);
+         wait_ms(4);
          continue;
       }
       lastSamples = header[4];
@@ -547,7 +579,7 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      WaitForSingleObject(stopped_.get(), 4);
+      wait_ms(4);
    }
    if (cachedProcess != nullptr) CloseHandle(cachedProcess);
 }

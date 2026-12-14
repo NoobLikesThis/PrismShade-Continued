@@ -208,7 +208,7 @@ function Collection({ group, matches, query, selected, installed, choose }: {
             {matches.slice(0, limit).map((entry) => (
                <div className="prefs__row effects-row" key={effectKey(entry)}>
                   <SelectionCheckbox label={entry.name} state={selected.has(effectKey(entry)) ? "all" : "none"} onChange={(checked) => choose([entry], checked)} />
-                  {installed.has(effectPath(entry)) ? <span className="pill"><RiCheckLine size={10} aria-hidden="true" /> installed</span> : null}
+                  {installed.has(effectPath(entry)) ? <span className="pill pill--good"><RiCheckLine size={10} aria-hidden="true" /> installed</span> : null}
                   <a href={entry.github_url} target="_blank" rel="noreferrer" className="icon-button icon-button--small" aria-label={`Open ${entry.name} source on GitHub`}><RiExternalLinkLine size={13} aria-hidden="true" /></a>
                </div>
             ))}

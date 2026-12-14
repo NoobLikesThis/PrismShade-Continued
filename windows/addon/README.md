@@ -14,7 +14,7 @@ view is a window of its own rather than a tab in ReShade's.
 | `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, corner roundness, size, drag-as-slider, compact rows, the chosen view, the window's position and size, the shortcuts chosen in the Keybinds card, the average FPS readout and its corner, and the overlay's frame rate limit. Portable and unit tested. |
 | `MSReShadeWidgets.{h,cpp}` | ReShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
 | `MSMenuTheme.{h,cpp}` | ReShade's default style with the accent on every highlight, the palette roles, and the scope that pushes them over ReShade's style for the window. |
-| `MSMenuShell.{h,cpp}` | The window's shell: tone surfaces, the logo mark, the top strip with its tab pills and close bubble, effect rows and their settings bubble, chips, pill switches, the status dot, cards, the Look card, shortcut, choice, slider and folder rows, the Activity tiles and meters, the button and the FPS readout over the game, through ImGui's draw list. Every corner follows the roundness preference and every row the density. |
+| `MSMenuShell.{h,cpp}` | The window's shell: tonal backdrop and accent flare, tone surfaces, the logo mark and brand block, the top strip with its close bubble, vector navigation icons, the status chip, effect rows and their settings bubble, chips, pill switches, checklist/checkbox/chevron/slider/swatch vector controls, tonal cards, the Look card, shortcut, choice, folder and tool rows, the Activity stat tiles and graph, empty/loading states, the button and the FPS readout over the game, through ImGui's draw list. Every corner follows the roundness preference and every row the density. |
 | `MSSystemStats.{h,cpp}` | Processor, graphics and memory load for the system, the game and the overlay, sampled once a second on a thread of its own while the Performance page asks. |
 | `MSMenu.{h,cpp}` | The simple window (top strip, Effects, Activity, Customize, About, footer), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until ReShade next starts, the Folders card, the Simple view tab in ReShade's window, and the overlay key takeover, over `reshade::api::effect_runtime`. |
 | `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports ReShade reads. |
@@ -24,7 +24,9 @@ view is a window of its own rather than a tab in ReShade's.
 
 The add-on compiles against `third_party/reshade-api/` and `third_party/imgui-docking/`
 only. It needs the ReShade build with full add-on support: ReShade's regular build does not
-load `.addon` files and says so in `ReShade.log`. Edits save to the current preset a second
+load `.addon` files and says so in `ReShade.log`. Config it reads includes `ReShade.ini`
+including `Session.ini` (snow comes from `Session.ini` `snow=1`; there is no `[SNOW]`
+section). Edits save to the current preset a second
 after the last change, or at once with the Save button.
 
 The effect list follows ReShade's render order, which the preset saves as its technique
@@ -140,6 +142,7 @@ read from the overlay window's styles: input on opens the chosen view, input off
 and a view closed from inside (Escape, the close bubble, ReShade's key) asks for input off.
 The setup preview has no input switch and keeps ReShade's overlay key alone. An earlier
 build's separate `KeyOverlayInput` becomes the overlay key when that was never chosen.
+The default overlay key is Shift+F8 when no key has been chosen.
 ReShade's log carries a `Keybinds:` line for each change, and the overlay log an `INPUT
 chord` line for each chord it receives.
 
@@ -186,13 +189,40 @@ supersedes the pinned sidebar layout. Drag the top strip to place the menu anywh
 the game viewport; resize its edges to change its dimensions. Position and size persist in
 `PrismShade.ini` and stay within the viewport after resolution changes.
 
-At startup the add-on disables ReShade's disabled-effect load skipping, so the current preset
-does not restrict discovery, and the **All effects** checkbox beside the search field shows every
-technique ReShade loaded: the preset's effects first, then the rest in ReShade's render
-order, dimmed until switched on, timed techniques and depth effects included. Hidden helpers
-show dimmed and off; their effect controls them. This does not install every third-party
-shader: use Advanced view to configure shader folders and inspect compilation failures, then
-reload.
+Historical: the add-on used to disable ReShade's disabled-effect load skipping at
+startup. Current after 2026-12-14 performance fix pass: `SkipLoadingDisabledEffects=1`
+is the default, so startup compiles only the active effects (1-8 live effects in
+~1-2 s, instead of 653 in 74 s). Home shows an explicit
+**Load installed effect library** control while skip-loading is active; it writes
+`SkipLoadingDisabledEffects=0` through the runtime config and calls
+`reload_effect_next_frame(nullptr)`. Once loaded, the **All effects** checkbox beside
+the search field shows every technique ReShade loaded: the preset's effects first,
+then the rest in ReShade's render order, dimmed until switched on, timed techniques
+and depth effects included. Hidden helpers show dimmed and off; their effect controls
+them. This does not install every third-party shader: use Advanced view to configure
+shader folders and inspect compilation failures, then reload.
+
+Current config reads and handoff: the add-on reads ReShade's presented config
+including `Session.ini` snow (`snow=1`) where it mirrors
+ReShade state, and the overlay's depth handoff for the client-colour path is paired
+depth only rather than a live shared-depth fallback (`outputDepthSrv_` is written by
+the final pass from paired depth; the draw binds `pairedDepthSrv_` regardless of legacy
+shared-depth readiness). On the capture fallback, scene depth still comes from the
+external depth host before ReShade starts, as described below. ReShade's default
+screenshot key is PrintScreen, and the host fixes `[SCREENSHOT] SavePath` in
+`ReShade.ini` (the previously ignored `ScreenshotPath` key).
+
+Performance notes (2026-12-14 pass): the effect list is O(n) with precomputed
+order/index/copy/listed maps in cached `FrameData` and uses `ImGuiListClipper` for
+collapsed rows (expanded rows switch to the unclipped path). Uniform definitions cache
+for 250 ms and invalidate on reload/preset change; duplicate scans run on a worker
+thread joined at shutdown (the worker wraps its scan in try/catch so a filesystem
+failure ends the scan without terminating the overlay); `current_preset_path` caches
+500 ms and `dlss5_installed` caches 1 s; `MSEffectFiles` duplicate/scan uses hash
+sets/maps; `bind_overlay_depth` caches the last shared-depth view binding and resets
+on reload/absent view. Live check: 7 startup effects compiled in ~1 s, error123,
+missing textures and font errors 0, font is Jua from `fonts\Jua-Latin.ttf` (Segoe UI
+fallback); menu GPU overlay ~28-30% versus ~41% before.
 
 The status area reads the host's live `OverlayDepth` status. The pane shows a short depth
 caption, and the status tooltip carries the full notice; narrow windows retain that tooltip.
@@ -210,12 +240,28 @@ when space permits, drag reordering and context actions. The effect list scrolls
 of its master Effects and Performance mode switches. Status and Advanced stay in the pane
 or the narrow footer.
 
-Appearance offers Light, Charcoal, Midnight and Black, accent tiles and a custom color,
-opacity, text size and Compact rows. Light is the default; existing saved dark tone values
-retain their meanings. The pane uses translucent tint, with no scene blur or extra render
-target. All action icons use ReShade's Fork Awesome glyphs; navigation uses text labels.
-The native prototype uses the same shell with sample data and an upstream Fork Awesome font.
+Appearance offers a four-theme combo (Light, Charcoal, Midnight, Black; Charcoal default),
+accent tiles and a custom color picker, opacity, text size and Compact rows; existing
+saved dark tone values retain their meanings. The pane uses tonal tint, with no scene
+blur or extra render target. Action icons use ReShade's Fork Awesome glyphs; navigation
+and shell controls draw vector icons, so no Material Symbols font file is added. The
+native prototype uses the same shell with sample data and an upstream Fork Awesome font.
 Live appearance and persistence inside ReShade on Windows still require tester controls.
+
+### In-game menu restyle (2026-12-14)
+
+The in-game shell was restyled using a friend's standalone PrismShade menu
+(`PrismShade-GUI-X11-Windows`) as the visual reference: Material tonal backdrop and
+accent flare, logo mark and brand block, rail vector icons with the two-line status chip,
+tonal cards, vector chevrons/checks/sliders/swatches, the preset-bar layout fix, stat
+tiles with history graph, About and DLSS cards, light-theme fixes, and empty/loading
+states. All existing pages were kept (Effects, Statistics, Settings, About, plus DLSS 5
+only when the feeder is installed), along with the performance fixes above (clipper,
+caches, async duplicate scan, on-demand library load). Not ported: Material Symbols font
+files (still ReShade's font atlas with Jua from `ReShade.ini` and Segoe UI fallback, Fork
+Awesome glyphs plus shell-drawn vector icons), the reference's first-run walkthrough and
+background-image support. The custom accent remains fixed swatches plus the ImGui color
+picker rather than a seed-derived full scheme.
 
 
 ### Rounded acrylic details

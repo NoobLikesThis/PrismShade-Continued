@@ -1649,8 +1649,9 @@ static DWORD64 discover_present_from_vtable(HANDLE process, DWORD64 dxgiBase,
 
 static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    DWORD64 dxgiSpan, DWORD64 present, DWORD64 *out, DWORD64 *outSlot,
-   DWORD64 *outRef, std::size_t max)
+   DWORD64 *outRef, std::size_t max, std::size_t *scannedOut = nullptr)
 {
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr || dxgiBase == 0 || out == nullptr || max == 0) return 0;
    (void)present; // selection compares against it at the call site
    const DWORD64 dxgiEnd = dxgiBase + dxgiSpan;
@@ -1688,7 +1689,8 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
          continue;
       }
       ++regions;
-      for (DWORD64 offset = 0; offset < region.RegionSize && found < max; offset += sizeof(chunk)) {
+      for (DWORD64 offset = 0; offset < region.RegionSize && found < max
+              && scanned < kScanCap; offset += sizeof(chunk)) {
          const DWORD64 remaining = region.RegionSize - offset;
          const std::size_t want = remaining < sizeof(chunk)
             ? static_cast<std::size_t>(remaining) : sizeof(chunk);
@@ -1735,6 +1737,7 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    log("MANUALMAP swapchain-scan stats regions=%zu bytes=%llu readfail=%zu dxgi=0x%llx span=%llu\n",
       regions, static_cast<unsigned long long>(scanned), readFailures,
       static_cast<unsigned long long>(dxgiBase), static_cast<unsigned long long>(dxgiSpan));
+   if (scannedOut != nullptr) *scannedOut = scanned;
    return found;
 }
 
@@ -1810,10 +1813,13 @@ struct WrapperHit {
 };
 
 static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
-   DWORD64 gameBase, DWORD64 gameSpan, WrapperHit *out, std::size_t max)
+   DWORD64 gameBase, DWORD64 gameSpan, WrapperHit *out, std::size_t max,
+   std::size_t *scannedOut = nullptr)
 {
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr || swapchain == 0 || gameBase == 0 || out == nullptr || max == 0) return 0;
    static unsigned char chunk[1 << 20];
+   const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
    SYSTEM_INFO system{};
    GetSystemInfo(&system);
    DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
@@ -1822,7 +1828,7 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
    std::size_t references = 0;
    std::size_t scanned = 0;
    std::size_t regions = 0;
-   while (address < ceiling && found < max) {
+   while (address < ceiling && found < max && scanned < kScanCap) {
       MEMORY_BASIC_INFORMATION region{};
       if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
           != sizeof(region)) break;
@@ -1838,7 +1844,8 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
          continue;
       }
       ++regions;
-      for (DWORD64 offset = 0; offset < region.RegionSize && found < max; offset += sizeof(chunk)) {
+      for (DWORD64 offset = 0; offset < region.RegionSize && found < max
+              && scanned < kScanCap; offset += sizeof(chunk)) {
          const DWORD64 remaining = region.RegionSize - offset;
          const std::size_t want = remaining < sizeof(chunk)
             ? static_cast<std::size_t>(remaining) : sizeof(chunk);
@@ -1886,6 +1893,7 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
    log("MANUALMAP wrapper-scan stats regions=%zu bytes=%llu refs=%zu game=0x%llx span=%llu\n",
       regions, static_cast<unsigned long long>(scanned), references,
       static_cast<unsigned long long>(gameBase), static_cast<unsigned long long>(gameSpan));
+   if (scannedOut != nullptr) *scannedOut = scanned;
    return found;
 }
 
@@ -2352,9 +2360,11 @@ static std::size_t scan_context_objects(HANDLE process, DWORD64 d3d11Base, DWORD
    return found;
 }
 
-static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain)
+static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain,
+   std::size_t *scannedOut = nullptr)
 {
    if (swapchain) *swapchain = 0;
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr) return 0;
    const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
    if (dxgiBase == 0) return 0;
@@ -2363,7 +2373,7 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
    DWORD64 slots[8]{};
    DWORD64 refs[8]{};
    const std::size_t hits = scan_swapchain_candidates(process, dxgiBase, span, 0,
-      objects, slots, refs, 8);
+      objects, slots, refs, 8, scannedOut);
    std::size_t best = hits;
    DWORD64 bestRef = 0;
    for (std::size_t i = 0; i < hits; ++i) {
@@ -2779,10 +2789,14 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    // instead: the swapchain's own table names Present, and the reference graph
    // from that swapchain names the game-side wrapper the overlay hooks.  This is
    // the scan format 3 dropped.  It is only run when the record is missing - it
-   // reads gigabytes of the client, and the launcher polls this command.
+   // reads gigabytes of the client, and the launcher polls this command.  Both
+   // passes are byte-capped and report their work on the next line.
    if (dump.omClearRva == 0 || dump.omForwardRva == 0) {
       DWORD64 swapchain = 0;
-      const DWORD64 present = discover_remote_present(process.get(), pid, &swapchain);
+      std::size_t presentScanBytes = 0;
+      std::size_t referenceScanBytes = 0;
+      const DWORD64 present = discover_remote_present(process.get(), pid, &swapchain,
+         &presentScanBytes);
       if (present != 0 && dxgi != nullptr && present >= dxgi->base
           && present < dxgi->base + dxgi->size) {
          dump.presentRva = present - dxgi->base;
@@ -2791,7 +2805,7 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       if (swapchain != 0) {
          WrapperHit hits[4]{};
          const std::size_t found = scan_swapchain_references(process.get(), swapchain,
-            client->base, client->size, hits, 4);
+            client->base, client->size, hits, 4, &referenceScanBytes);
          if (found != 0) {
             dump.wrapperObject = hits[0].base;
             // The table sits in whichever module owns that COM object - on this
@@ -2804,6 +2818,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
                dump.wrapperTableRva = hits[0].table - client->base;
          }
       }
+      log("MANUALMAP dump fallback scan reason=no-bridge-record present-bytes=%llu reference-bytes=%llu\n",
+         static_cast<unsigned long long>(presentScanBytes),
+         static_cast<unsigned long long>(referenceScanBytes));
       log("MANUALMAP dump swapchain present-rva=0x%llx swapchain=0x%llx wrapper=0x%llx wrapper-table-rva=0x%llx\n",
          static_cast<unsigned long long>(dump.presentRva),
          static_cast<unsigned long long>(dump.swapchainObject),
@@ -6316,10 +6333,13 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
       HANDLE out = CreateFileW(handoff, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (out != INVALID_HANDLE_VALUE) {
-         char text[48]{};
-         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
+         char text[64]{};
+         // Bridge base and size stay the first two tokens; patchom reads the third
+         // to reuse this discovery instead of walking the address space again.
+         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx %llx\n",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
-            static_cast<unsigned long>(kBridgeBytes));
+            static_cast<unsigned long>(kBridgeBytes),
+            static_cast<unsigned long long>(swapchain));
          DWORD wrote = 0;
          if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
          CloseHandle(out);
@@ -6838,6 +6858,61 @@ static std::size_t apply_present_tables(HANDLE process,
    return applied;
 }
 
+// Bring-up records the swapchain it found as the third token of the bridge
+// handoff file.  patchom is a separate process and used to redo the whole
+// address-space scan; read the recorded object, then validate it before use.
+static bool read_handoff_swapchain(DWORD pid, std::uint64_t *swapchain)
+{
+   if (swapchain == nullptr) return false;
+   *swapchain = 0;
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   wchar_t file[MAX_PATH]{};
+   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+      static_cast<unsigned long>(pid));
+   HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (in == INVALID_HANDLE_VALUE) return false;
+   char text[128]{};
+   DWORD got = 0;
+   const BOOL read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(in);
+   if (!read || got == 0) return false;
+   text[got] = '\0';
+   char *end = nullptr;
+   (void)std::strtoull(text, &end, 16);
+   if (end == nullptr || end == text) return false;
+   (void)std::strtoul(end, &end, 16);
+   if (end == nullptr) return false;
+   while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+   if (*end == '\0') return false;
+   const unsigned long long chain = std::strtoull(end, &end, 16);
+   if (end == nullptr || chain == 0) return false;
+   *swapchain = static_cast<std::uint64_t>(chain);
+   return true;
+}
+
+static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t swapchain)
+{
+   if (process == nullptr || swapchain < 0x10000 || swapchain >= (1ULL << 47)) return false;
+   std::uint64_t vtable = 0;
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(process,
+          reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(swapchain)), &vtable,
+          sizeof(vtable), &got) || got != sizeof(vtable)
+       || vtable < 0x10000 || vtable >= (1ULL << 47)) return false;
+   std::uint64_t present = 0;
+   if (!ReadProcessMemory(process,
+          reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(vtable + 8 * 8)), &present,
+          sizeof(present), &got) || got != sizeof(present)) return false;
+   const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
+   if (dxgiBase == 0) return false;
+   const DWORD64 span = remote_image_size(process, dxgiBase, 0x200000);
+   if (span == 0 || present < static_cast<std::uint64_t>(dxgiBase)
+       || present >= static_cast<std::uint64_t>(dxgiBase) + span) return false;
+   return true;
+}
+
 bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::filesystem::path &stubPath, std::size_t slotIndex, bool restore)
 {
@@ -6956,54 +7031,76 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       return value >= imageLow && value < imageHigh;
    };
    std::uint64_t slotAddress = 0;
-   MEMORY_BASIC_INFORMATION mbi{};
-   std::uintptr_t cursor = 0;
    const std::size_t chunk = 0x100000;
-   while (slotAddress == 0 && cursor < (1ULL << 47)
-          && VirtualQueryEx(process.get(), reinterpret_cast<LPCVOID>(cursor), &mbi,
-                sizeof(mbi)) != 0) {
-      const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-      const std::size_t size = mbi.RegionSize;
-      const bool readable = mbi.State == MEM_COMMIT
-         && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
-      if (readable && size >= sizeof(std::uint64_t)) {
-         std::vector<std::uint8_t> block;
-         for (std::size_t offset = 0; offset + 8 <= size && slotAddress == 0;
-              offset += chunk) {
-            const std::size_t want = std::min<std::size_t>(chunk, size - offset);
-            block.resize(want);
-            SIZE_T readBytes = 0;
-            if (!ReadProcessMemory(process.get(),
-                   reinterpret_cast<LPCVOID>(base + offset), block.data(), want,
-                   &readBytes) || readBytes < 8) {
-               continue;
-            }
-            for (std::size_t i = 0; i + 8 <= readBytes; i += 8) {
-               std::uint64_t value = 0;
-               std::memcpy(&value, block.data() + i, sizeof(value));
-               // Anchor on the clear entry, which is never patched.  Slots 32 and
-               // 33 may already hold our body from an earlier call, so either the
-               // original or the hook is accepted there.
-               if (value != clientClear) continue;
-               const std::uint64_t candidate = base + offset + i - 0x1A8;
-               std::uint64_t om32 = 0;
-               std::uint64_t om33 = 0;
-               if (ReadProcessMemory(process.get(),
-                      reinterpret_cast<LPCVOID>(candidate + 0x100), &om32, 8, nullptr)
-                   && ReadProcessMemory(process.get(),
-                      reinterpret_cast<LPCVOID>(candidate + 0x108), &om33, 8, nullptr)
-                   // One slot may hold a zero left by an earlier bad seed, so a
-                   // match on either OM entry is enough.
-                   && (om32 == clientOm32 || ours(om32) || om33 == clientOm
-                      || ours(om33))) {
-                  slotAddress = candidate + slotIndex * 8;
-                  break;
+   const auto scan_table = [&](bool privateWritableOnly, const char *pass) {
+      std::uint64_t foundSlot = 0;
+      std::size_t scanned = 0;
+      std::size_t regions = 0;
+      MEMORY_BASIC_INFORMATION mbi{};
+      std::uintptr_t cursor = 0;
+      std::vector<std::uint8_t> block;
+      while (foundSlot == 0 && cursor < (1ULL << 47)
+             && VirtualQueryEx(process.get(), reinterpret_cast<LPCVOID>(cursor), &mbi,
+                   sizeof(mbi)) != 0) {
+         const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+         const std::size_t size = mbi.RegionSize;
+         if (size == 0) break;
+         const DWORD protect = mbi.Protect & 0xFF;
+         const bool writable = protect == PAGE_READWRITE || protect == PAGE_WRITECOPY
+            || protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+         const bool readable = mbi.State == MEM_COMMIT
+            && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+         const bool selected = privateWritableOnly
+            ? readable && mbi.Type == MEM_PRIVATE && writable
+            : readable;
+         if (selected && size >= sizeof(std::uint64_t)) {
+            ++regions;
+            for (std::size_t offset = 0; offset + 8 <= size && foundSlot == 0;
+                 offset += chunk) {
+               const std::size_t want = std::min<std::size_t>(chunk, size - offset);
+               block.resize(want);
+               SIZE_T readBytes = 0;
+               if (!ReadProcessMemory(process.get(),
+                      reinterpret_cast<LPCVOID>(base + offset), block.data(), want,
+                      &readBytes) || readBytes < 8) {
+                  continue;
+               }
+               scanned += readBytes;
+               for (std::size_t i = 0; i + 8 <= readBytes; i += 8) {
+                  std::uint64_t value = 0;
+                  std::memcpy(&value, block.data() + i, sizeof(value));
+                  // Anchor on the clear entry, which is never patched.  Slots 32 and
+                  // 33 may already hold our body from an earlier call, so either the
+                  // original or the hook is accepted there.
+                  if (value != clientClear) continue;
+                  const std::uint64_t hit = base + offset + i;
+                  if (hit < 0x1A8) continue;
+                  const std::uint64_t candidate = hit - 0x1A8;
+                  std::uint64_t om32 = 0;
+                  std::uint64_t om33 = 0;
+                  if (ReadProcessMemory(process.get(),
+                         reinterpret_cast<LPCVOID>(candidate + 0x100), &om32, 8, nullptr)
+                      && ReadProcessMemory(process.get(),
+                         reinterpret_cast<LPCVOID>(candidate + 0x108), &om33, 8, nullptr)
+                      // One slot may hold a zero left by an earlier bad seed, so a
+                      // match on either OM entry is enough.
+                      && (om32 == clientOm32 || ours(om32) || om33 == clientOm
+                         || ours(om33))) {
+                     foundSlot = candidate + slotIndex * 8;
+                     break;
+                  }
                }
             }
          }
+         const std::uintptr_t next = base + size;
+         cursor = next > base ? next : base + 0x1000;
       }
-      cursor = base + size;
-   }
+      log("PATCHOM table-scan pass=%s bytes=%llu regions=%zu found=%u\n", pass,
+         static_cast<unsigned long long>(scanned), regions, foundSlot != 0 ? 1U : 0U);
+      return foundSlot;
+   };
+   slotAddress = scan_table(true, "private");
+   if (slotAddress == 0) slotAddress = scan_table(false, "full");
    if (slotAddress == 0) {
       log("PATCHOM slot-not-found om=0x%llx\n",
          static_cast<unsigned long long>(clientOm));
@@ -7138,13 +7235,32 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(hook),
       static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
       written ? 1U : 0U);
-   // The swapchain object is found here, after the OM slot is live.  The scan walks
-   // the whole address space and may fault; depth must never wait on it, which is
-   // exactly what happened when this ran first - a failed scan cost the session its
-   // depth as well as its colour.
+   // The swapchain object is resolved here, after the OM slot is live.  Bring-up
+   // records the chain it found in the bridge handoff; reuse it when it still
+   // validates, and fall back to the whole-address-space scan otherwise.  The
+   // fallback scan may fault; depth must never wait on it, which is exactly what
+   // happened when this ran first - a failed scan cost the session its depth as
+   // well as its colour.
    if (haveBridge) {
       std::uint64_t found = 0;
-      if (manual_map_find_swapchain(pid, &found) && found != 0) {
+      std::uint64_t handoff = 0;
+      if (read_handoff_swapchain(pid, &handoff)
+          && validate_handoff_swapchain(process.get(), pid, handoff)) {
+         found = handoff;
+         log("PATCHOM swapchain reused=1 object=0x%llx\n",
+            static_cast<unsigned long long>(found));
+      } else {
+         log("PATCHOM swapchain reused=0 scan=1 candidate=0x%llx\n",
+            static_cast<unsigned long long>(handoff));
+         if (manual_map_find_swapchain(pid, &found) && found != 0) {
+            log("PATCHOM swapchain-scan object=0x%llx\n",
+               static_cast<unsigned long long>(found));
+         } else {
+            found = 0;
+            log("PATCHOM swapchain not-found\n");
+         }
+      }
+      if (found != 0) {
          std::uint64_t seed[5]{};
          if (read_remote(process.get(),
                 reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
@@ -7156,8 +7272,6 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
                   static_cast<unsigned long long>(found));
             }
          }
-      } else {
-         log("PATCHOM swapchain not-found\n");
       }
    }   // Last, and only with the seed in place: a hook that went live before
    // gHostSeed.originalPresent was written would answer E_FAIL on the first

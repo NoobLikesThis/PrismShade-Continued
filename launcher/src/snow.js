@@ -12,25 +12,22 @@
   const SURFACE_SELECTORS = [
     '.stage',
     '.panel',
-    '.address-field',
-    '.rack-pill',
-    '.link-badge',
-    '.circle-btn',
-    '.source-pill',
-    '.art',
-    '.card',
-    '.meter',
-    '.pill-btn',
-    '.ghost-pill',
-    '.btn',
-    '.now-buttons .round-big',
-    '.brand-mark',
-    '.ytm-card',
-    '.ytm-mini',
-    '.ytm-signin-card',
-    '.ytm-tab',
-    '.ytm-search-box',
-    '.ytm-pl-art',
+    '.prefs__card',
+    '.home-shortcut',
+    '.setup',
+    '.captures__row',
+    '.effects-starter',
+    '.effects-install',
+    '.log',
+    '.check',
+    '.notice',
+    '.banner',
+    '.search',
+    '.dropdown__menu',
+    '.modal',
+    '.wizard__choice',
+    '.wizard__content',
+    '.install-list',
   ].join(',');
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -158,8 +155,8 @@
         const cs = getComputedStyle(el);
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.15) continue;
 
-        // Skip elements clipped outside a scrolled container (Settings cards, Lyrics, YTM scroll area)
-        const scrollParent = el.closest('.pane-settings, .lyrics, .ytm-body');
+        // Skip elements clipped outside a scrolled container (launcher pages, rail, modal body)
+        const scrollParent = el.closest('.main, .sidebar, .modal__body, .games-step__list, .pane-settings, .lyrics, .ytm-body');
         if (scrollParent) {
           const sr = scrollParent.getBoundingClientRect();
           if (r.top < sr.top + 8 || r.top > sr.bottom - 4) continue;

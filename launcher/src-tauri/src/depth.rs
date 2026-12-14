@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -14,6 +14,12 @@ const STUB: &str = "graphics_cache.dll";
 // client already loads, so the mapping is unremarkable in the module list.
 const DISGUISE: &str = "C:\\Windows\\System32\\d3d9.dll";
 const POLL: Duration = Duration::from_millis(500);
+// While no client is running the supervisor only has to notice one appear; a full
+// process enumeration every 500 ms forever was measurable idle load.
+const IDLE_POLL: Duration = Duration::from_millis(2000);
+// After a client disappears (or a Start asked for an arm) stay on the short poll
+// briefly so the next client is still caught quickly.
+const ACTIVE_HOLD: Duration = Duration::from_secs(10);
 // The mapper's own table scan runs while the client is still settling, and one
 // run faulted inside the injector when the two overlapped; two seconds of quiet
 // between the map and the slot write is what the scripted route uses.
@@ -27,7 +33,7 @@ const RETRY_SETTLE: Duration = Duration::from_millis(3000);
 // happened to be handed the same pid is not: without the age check the guard
 // skipped the map for a live client, the stub was never loaded, and the patch
 // reported `bridge=0` with nothing to publish to.
-fn bridge_is_live(pid: u32) -> bool {
+pub(crate) fn bridge_is_live(pid: u32) -> bool {
    let path = std::env::temp_dir().join(format!("prismshade-bridge-{pid}.txt"));
    let Ok(modified) = std::fs::metadata(&path).and_then(|meta| meta.modified()) else {
       return false;
@@ -48,6 +54,8 @@ fn bridge_is_live(pid: u32) -> bool {
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static SUPERVISOR: AtomicBool = AtomicBool::new(false);
+// A Start asks the supervisor to switch from the idle beat to the short one.
+static START_REQUESTED: AtomicBool = AtomicBool::new(false);
 // The client this supervisor has already armed.  The route is two one-shot
 // commands, not a long-running host, so without this the loop would re-map the
 // image on every poll while the same client stays open.
@@ -65,6 +73,7 @@ pub fn start(kit_dir: PathBuf) {
    // blocked for the map, the settle and the patch while the window went
    // unresponsive.  Clearing the recorded arm hands the work to the supervisor
    // thread instead: same order of operations, no frozen window.
+   START_REQUESTED.store(true, Ordering::SeqCst);
    set_armed(None);
    if SUPERVISOR.swap(true, Ordering::SeqCst) {
       return;
@@ -95,6 +104,12 @@ fn set_armed(pid: Option<u32>) {
    *ARMED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = pid;
 }
 
+// Readiness signal for the offsets dump: the pid has been mapped and its slot
+// written, so the bridge record should be present.
+pub(crate) fn is_armed(pid: u32) -> bool {
+   armed() == Some(pid)
+}
+
 // The slot is written once per client.  A repeat scan of the client's memory was
 // tried every five seconds so a graphics-level change would recover by itself,
 // but it found already-patched tables and faulted the injector (0xC0000005), so
@@ -103,9 +118,9 @@ fn set_armed(pid: Option<u32>) {
 // snapshot with a background refresher for this, and on a machine where that
 // refresher had not produced anything the list stayed empty - the supervisor
 // armed nothing and wrote no log, which is exactly the "installed, no depth"
-// report.  Nothing here is shared: one refresh, one name match.
-fn roblox_pid() -> Option<u32> {
-   let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+// report.  Nothing here is shared: the supervisor reuses one System and does one
+// refresh per poll, on a slower beat while no client is running.
+fn roblox_pid(system: &mut sysinfo::System) -> Option<u32> {
    system.refresh_processes_specifics(
       sysinfo::ProcessesToUpdate::All,
       true,
@@ -121,6 +136,10 @@ fn roblox_pid() -> Option<u32> {
             || name.eq_ignore_ascii_case("RobloxPlayerBeta")
       })
       .map(|process| process.pid().as_u32())
+}
+
+fn poll_delay(client_running: bool, recently_active: bool) -> Duration {
+   if client_running || recently_active { POLL } else { IDLE_POLL }
 }
 
 // One line per change: what the supervisor saw and what it did with it.  A depth
@@ -142,9 +161,16 @@ fn note(kit_dir: &Path, line: &str) {
 fn supervise(kit_dir: &Path) {
    note(kit_dir, "supervisor: started");
    let mut seen = String::new();
+   let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+   let mut hold_until: Option<Instant> = None;
 
    while !STOPPING.load(Ordering::SeqCst) {
-      let live = roblox_pid();
+      let now = Instant::now();
+      let live = roblox_pid(&mut system);
+      let requested = START_REQUESTED.swap(false, Ordering::SeqCst);
+      if live.is_some() || requested {
+         hold_until = Some(now + ACTIVE_HOLD);
+      }
       let state = match live {
          Some(pid) => format!("client pid {pid}"),
          None => "no client".to_string(),
@@ -170,7 +196,8 @@ fn supervise(kit_dir: &Path) {
          }
          None => set_armed(None),
       }
-      std::thread::sleep(POLL);
+      let recently_active = hold_until.is_some_and(|deadline| now < deadline);
+      std::thread::sleep(poll_delay(live.is_some(), recently_active));
    }
    release();
 }
@@ -195,16 +222,28 @@ fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<s
       command.creation_flags(CREATE_NO_WINDOW);
    }
 
-   command
-      .status()
-      .map_err(|error| {
+   let name = arguments.first().copied().unwrap_or("");
+   let started = Instant::now();
+   let result = command.status();
+   let elapsed = started.elapsed();
+   let mut handle = log;
+   match result {
+      Ok(status) => {
+         use std::io::Write;
+         let _ = writeln!(handle, "host {name} elapsed={}ms status={status}", elapsed.as_millis());
+         Ok(status)
+      }
+      Err(error) => {
+         use std::io::Write;
+         let _ = writeln!(handle, "host {name} elapsed={}ms error={error}", elapsed.as_millis());
          let hint = if error.raw_os_error() == Some(740) {
             " (the depth host needs administrator; the launcher must run elevated)"
          } else {
             ""
          };
-         format!("could not start {HOST}: {error}{hint}")
-      })
+         Err(format!("could not start {HOST}: {error}{hint}"))
+      }
+   }
 }
 
 // The route that works on this client build: map the stub as a disguised image
@@ -275,4 +314,18 @@ fn record(kit_dir: &Path, error: &str) {
    let logs = kit_dir.join("logs");
    let _ = std::fs::create_dir_all(&logs);
    let _ = std::fs::write(logs.join("depth.txt"), format!("{error}\n"));
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn idle_poll_is_slower_until_a_client_or_start_is_active() {
+      assert_eq!(poll_delay(false, false), IDLE_POLL);
+      assert_eq!(poll_delay(true, false), POLL);
+      assert_eq!(poll_delay(false, true), POLL);
+      assert_eq!(poll_delay(true, true), POLL);
+      assert!(IDLE_POLL > POLL);
+   }
 }

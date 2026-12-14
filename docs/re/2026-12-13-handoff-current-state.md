@@ -1,5 +1,18 @@
 # PrismShade — state of play, 2026-12-13
 
+> **Historical snapshot.** This describes the 2026-12-13 build (`main` @
+> `d54c4a2`). For current behaviour see the "Current state (2026-12-14 audit
+> fix pass)" section at the end (updated with the later 2026-12-14
+> scaling/capture/UI/review changes) and
+> `docs/re/2026-12-14-colour-depth-alignment.md` §9. The main hash below is
+> historical; the audit pass was live-tested on build sha256
+> `50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.
+> Corrections to this snapshot: supervisor polls 500 ms while active and 2 s
+> while idle; launcher logs seal incrementally (plaintext logs remain readable;
+> the earlier "deleted every 500 ms" claim was false and is removed);
+> `delayDepth`, `depth_shader_view()` and `depth_accessor()` behaviour is
+> updated in the current-state section.
+
 For whoever picks this up. Everything here is what was **measured or observed**, not
 what was intended. Where a claim is untested it says so.
 
@@ -83,12 +96,16 @@ gate it behind an env var and re-test.
   encrypted and needs a viewer built with the same key
   (`out/spoofed/PrismShade-LogView.exe`, **not shipped in the installer**).
   Look for `DEPTH status`, `COLOUR source`, `CAPTURE released`, `ALIGN …`.
+  Logs seal incrementally; plaintext logs remain readable. The earlier claim
+  that logs were "deleted every 500 ms" was false and is removed.
 - `%TEMP%\ps-depth-diag.txt` and the supervisor log are the two files to ask a
-  tester for.
+  tester for. Limitation: the `PRISMSHADE_DEPTH_DIAG` env gate is not active on
+  the `patchom` route, so `depth_diag` is unavailable there.
 
 ## Where the code is
 
-- `main` @ `d54c4a2` (latest). Kit build: `out/spoofed/…`, setup in
+- `main` @ `d54c4a2` (historical 2026-12-13 snapshot; superseded by the
+  2026-12-14 audit fix pass). Kit build: `out/spoofed/…`, setup in
   `C:\Users\Kai\Downloads\PrismShade-ship\`.
 - stub: `windows/stub/MSDepthStub.cpp` — `DxCacheOmRecord` (the export the host
   patches into the context's OM slot), `gpu_copy_depth`, `copy_presented_colour`,
@@ -131,3 +148,97 @@ gate it behind an env var and re-test.
 3. Only then choose the depth surface for effects. The three candidates and their
    measured failure modes are in the table above.
 4. After depth is settled: re-check `ALIGN … delta=0` with upscaling on.
+   (Note: `ALIGN delta=0` is bookkeeping only, not proof of pixel pairing; see
+   2026-12-14 doc §1 and §7.)
+
+---
+
+## Current state (2026-12-14 audit fix pass)
+
+Live-tested on build sha256
+`50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`; later
+2026-12-14 scaling, capture/screenshot, UI and review changes are folded in and not
+all live-measured (output scaling/frame generation remain `outputHeight=0`,
+`frameGeneration=0`).
+
+- **Overlay depth selection.** `delayDepth` is `!directColour_ && !clientColour_`
+  (capture path only). For client colour, `depth_shader_view()` returns
+  `outputDepthSrv_` (written by the final pass, which samples colour and the
+  paired depth `pairedDepthSrv_` together at output UVs). `depth_accessor()`
+  decides which surface effects receive. Client colour never falls back to the
+  live `sharedDepthSrv_`; `pairedDepthHandle == 0` clears the paired pointers,
+  `draw` binds `pairedDepthSrv_` regardless of legacy shared-depth readiness, and
+  stale paired pointers are reset on generation/session change or key-busy
+  import.
+- **Stub pairing.** Pair attempt once per presented frame (`attemptedPresents`
+  marker); `copy_presented_colour` locks a free colour slot, copies depth into
+  that same slot via `gpu_copy_depth`, copies colour only if depth succeeded
+  (stage 13 success / stage 14 failure; fail-closed: key released, slot not
+  advanced, nothing published). `DxCacheOmRecord` runs on every OM call and
+  keeps the original frame-depth predicate order (pair attempt once per present;
+  the published-view short-circuit was reverted for resize/alternating-view
+  correctness). `gpu_copy_colour` returns early on the live fast path unless
+  `kColourWant` is pending. Present forwards only; no GPU work in Present; no
+  cross-process key wait.
+- **Bridge/layout.** Colour block `0x1DC0`, paired depth handle `0x1E40`;
+  separate RPM reads per block (double-read per block, not one combined read).
+  `adopt_shared_depth` first-seen handle pinning is unchanged legacy; client
+  colour depth no longer samples that surface. `draw` uses `pairedDepthSrv_` for
+  client colour regardless of legacy shared-depth readiness; stale paired
+  pointers are reset on generation/session change and on a key-busy import.
+- **Launcher.** Supervisor polls 500 ms while active, 2 s while idle. Log
+  sealing is incremental: `LogSealer` tracks per-file creation identity and
+  offset, startup append-seals, and only closed plaintext logs are deleted (an
+  open writer's log is left sealed in place); `ReShade.plog` stayed ~10 KB, not
+  hundreds of MB. Payload prefers the stored user preset and validates
+  `PresetPath` exists; controller defaults template writes
+  `SkipLoadingDisabledEffects=1` and inserts missing search paths under
+  `[GENERAL]`; processes refresher rechecks the overlay name each cycle. Loader:
+  `PATCHOM swapchain reused=1`, private table scan 473 MB vs multi-GB full scan,
+  `patchom` 1328 ms.
+- **Overlay perf/logging.** BRIDGE/DEPTH status logs rate-limited (state changes
+  immediate, steady repeats <= 1 Hz); bridge wait uses a high-resolution
+  waitable timer on `{stopped event, timer}`; thumbnail RPM reads skipped while
+  GPU shared depth is live; Win32/env churn cached; unconditional
+  `ClearRenderTargetView` removed; MSAA resolve caches SRV/RTV; frame-gen
+  `previousColor_` only when `frameGeneration_` true (`ensure_previous_color`
+  does not clobber `lastResult_`); sharpen/box and downscale/upscale flags
+  exclusive; `presented_` increments only on successful Present; `drawRegardless`
+  includes `editing`/`menuOpen`; display refresh interval set for all colour
+  paths. Output scaling is sharpen-only at the game window's resolution: `resize`
+  keeps swapchain/window at client size and enables the 5-tap sharpen pass when
+  requested `outputHeight` is non-zero (p1080 or p1440 both enable the sharpen at native
+  resolution; 0/off disables it), removing the 1.78×
+  ReShade effect pixel cost, oversize overlay composition, Present stretch and
+  menu UI rescale. `set_source_size` is recomputed at the end of `resize`;
+  colour/depth resample together into `outputDepth_` (same size as colour /
+  ReShade DEPTH); `read_frame` depth dimensions match colour; `PRISMSHADE_UI_SCALE`
+  comes from actual `present_size` and is normally cleared (add-on falls back to
+  1.0).
+- **Capture/screenshot.** Overlay startup no longer sets
+  `WDA_EXCLUDEFROMCAPTURE`; exclusion is applied only while our own capture
+  (window/desktop fallback) is active (`CAPTURE overlay-excluded=0/1`), and
+  `DesktopCapture` saves/restores the previous affinity instead of forcing
+  `WDA_NONE`. Normal sessions stay capturable so Snipping Tool/PrintScreen/
+  display capture/screenshare show the shader output and menu; window/game
+  capture of Roblox still sees raw game because the overlay is a separate
+  top-level window (full-screen/display capture and direct overlay-window
+  capture, if listed, show shaders). ReShade's screenshot path is fixed to
+  `[SCREENSHOT] SavePath` (ignored `ScreenshotPath` fixed); default key is
+  PrintScreen.
+- **UI.** Launcher web UI rewritten with BLOWOUT Material 3 HCT dark schemes for
+  five accent seeds, local Jua + Roboto fonts, unified tokens and M3 controls
+  (npm tests 25 passed, typecheck and vite build pass); in-game shell restyled
+  from the friend's standalone menu reference, keeping pages and performance
+  fixes (see `docs/ui-parity.md`).
+- **ReShade.** Startup compiles only preset/active effects (1-8 vs 653) with
+  `SkipLoadingDisabledEffects=1`; no error 123/texture-not-found/font errors.
+  Duplicate scan runs on a worker wrapped in try/catch; `bind_overlay_depth`
+  caches the shared-depth view binding and resets on reload/absent view.
+- **Evidence.** `SYNC depth-rate=120/s colour-rate=120/s seen=120/s lag-binds=0
+  src=present`; `FRAME present=119-120fps draw=0.40-0.48ms present=0.33-0.39ms`.
+  Frame generation and output scaling code was fixed but not live-measured in
+  this run (`Session.ini outputHeight=0 frameGeneration=0`).
+- **Limitations.** `depth_diag` env gate not active on the `patchom` route;
+  overlay swapchain remains bitblt `DISCARD`/2; `ALIGN delta=0` is not proof of
+  pairing.

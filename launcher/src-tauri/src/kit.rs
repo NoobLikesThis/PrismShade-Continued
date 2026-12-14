@@ -1,5 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -62,6 +64,35 @@ pub fn addon_state(log: &str) -> AddonState {
    state
 }
 
+struct LogCache {
+   path: PathBuf,
+   len: u64,
+   modified: SystemTime,
+   addon: AddonState,
+}
+
+// The inspect timer runs every four seconds; ReShade.log's add-on lines are written
+// at start-up, so an unchanged (size, mtime) reuses the last answer instead of
+// re-reading the tail.
+fn addon_for_log(cache: &mut Option<LogCache>, log: &Path) -> AddonState {
+   let Ok(meta) = fs::metadata(log) else { return AddonState::Unknown };
+   if !meta.is_file() {
+      return AddonState::Unknown;
+   }
+   let len = meta.len();
+   let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+   if let Some(entry) = cache.as_ref() {
+      if entry.path == log && entry.len == len && entry.modified == modified {
+         return entry.addon;
+      }
+   }
+   let addon = addon_state(&crate::logs::tail_text(log));
+   *cache = Some(LogCache { path: log.to_path_buf(), len, modified, addon });
+   addon
+}
+
+static LOG_CACHE: Mutex<Option<LogCache>> = Mutex::new(None);
+
 pub fn inspect(dir: Option<&Path>) -> KitStatus {
    let Some(dir) = dir.filter(|dir| dir.is_dir()) else {
       return KitStatus {
@@ -82,7 +113,10 @@ pub fn inspect(dir: Option<&Path>) -> KitStatus {
    // The tail, not the file: ReShade.log grows for the life of an install and this
    // runs on a four-second timer. The lines this reads are written at start-up.
    let log = dir.join("ReShade.log");
-   let addon = if log.is_file() { addon_state(&crate::logs::tail_text(&log)) } else { AddonState::Unknown };
+   let addon = {
+      let mut cache = LOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+      addon_for_log(&mut cache, &log)
+   };
    let logs = dir.join("logs");
 
    KitStatus {
@@ -191,5 +225,31 @@ mod tests {
 
       assert_eq!(find_beside(&folder.join("app").join("launcher.exe")), Some(folder.clone()));
       assert_eq!(find_beside(&scratch("empty").join("app").join("launcher.exe")), None);
+   }
+
+   #[test]
+   fn an_unchanged_reshade_log_uses_the_cached_addon_state() {
+      let folder = scratch("log-cache");
+      let log = folder.join("ReShade.log");
+      fs::write(&log, "PrismShade menu registered\n").unwrap();
+
+      let mut cache = None;
+      assert_eq!(addon_for_log(&mut cache, &log), AddonState::Loaded);
+
+      // Same path, size and mtime: the cached state is returned without a read.
+      let meta = fs::metadata(&log).unwrap();
+      cache = Some(LogCache {
+         path: log.clone(),
+         len: meta.len(),
+         modified: meta.modified().unwrap(),
+         addon: AddonState::LimitedBuild,
+      });
+      assert_eq!(addon_for_log(&mut cache, &log), AddonState::LimitedBuild);
+
+      // A changed log is re-read and replaces the cache.
+      fs::write(&log, "Loading add-on from 'C:\\kit\\PrismShade.addon' ...\n").unwrap();
+      assert_eq!(addon_for_log(&mut cache, &log), AddonState::NotLoaded);
+      assert_eq!(addon_for_log(&mut cache, &folder.join("missing.log")), AddonState::Unknown);
+      let _ = fs::remove_dir_all(&folder);
    }
 }
