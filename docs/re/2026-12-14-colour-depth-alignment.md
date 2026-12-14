@@ -24,10 +24,15 @@ at the first bind after Present):
 - `hook_present_colour` records `GetCurrentBackBufferIndex()` **before**
   forwarding to the real Present (`gPresentedColourIndex`).
 - `copy_presented_colour` copies `GetBuffer(gPresentedColourIndex)` — the
-  presented frame — and publishes the slot it just filled
-  (`publish_colour_handoff(page, slot)`). No delayed publish.
+  presented frame — and publishes the slot filled at the **previous** boundary
+  (`pendingPublish`). Measured live 2026-12-14: with the just-filled slot
+  published, depth was one frame behind colour — the depth copied at the first
+  OM bind after Present is the previous frame's (the frame just presented has
+  finished rendering; the bound depth belongs to the frame before it). Holding
+  the publish back one boundary pairs C(n-1) with D(n-1): one frame behind,
+  together.
 - `publish_gpu_handoff` sets `gGpuFrames = handle[3]`, and `gColourFrames`
-  increments on each colour copy, so `SYNC depth/colour` rates are real again
+  increments on each colour publish, so `SYNC depth/colour` rates are real again
   and `colour[7]` carries the depth's frame id.
 
 ## Rules

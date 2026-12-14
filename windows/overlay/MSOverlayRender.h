@@ -281,6 +281,8 @@ private:
    int ringHeld_ = -1;
    bool ringLive_ = false;
    bool directColour_ = false;
+   // True while the colour source is the client's shared surface (import_color).
+   bool clientColour_ = false;
    bool exposeDepth_ = true;
    long ringError_ = 0;
    std::uint64_t ringRequests_ = 0;

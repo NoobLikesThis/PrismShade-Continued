@@ -4309,12 +4309,19 @@ static void copy_presented_colour(IDXGISwapChain *swap)
       gColourOwnership[slot]->ReleaseSync(0);
       gColourSlot = (slot + 1) % kColourSlots;
       gColourLastTick = GetTickCount64();
-      // Same boundary as the depth copy in this OM call, same frame id: publish
-      // the slot just filled. Holding the publish back a boundary (the old
-      // pendingPublish) paired the current depth with a frame-old colour.
-      publish_colour_handoff(page, slot);
-      publish_colour_source(page, 2);
-      ++gColourFrames;
+      // The depth copied at this boundary is the previous frame's: measured
+      // visually on 2026-12-14, live colour copied from the presented buffer was
+      // one frame ahead of the depth bound here, so publishing the slot just
+      // filled left depth one frame behind colour. Publish the slot filled at the
+      // previous boundary instead: C(n-1) here pairs with D(n-1) from this same
+      // bind - everything one frame behind, together.
+      static unsigned pendingPublish = ~0u;
+      if (pendingPublish != ~0u) {
+         publish_colour_handoff(page, pendingPublish);
+         publish_colour_source(page, 2);
+         ++gColourFrames;
+      }
+      pendingPublish = slot;
       InterlockedExchange(&gPresentColourLive, 1);
       note_colour_stage(13, seen);
       texture->Release();

@@ -280,12 +280,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
 {
    const Frame &frame = color.frame;
    ++importCalls_;
-   // Frame generation reads the colour back to the CPU every frame to decide
-   // whether interpolation is safe.  On the client's shared surface that
-   // readback waits on the GPU while the key is held, which stalls the client's
-   // next copy: measured 19-27 fps displayed against a 60 fps client.  It is off
-   // for as long as client colour is the source.
-   frameGeneration_ = false;
+   // Client colour is the source: the frame is 1:1 with its depth, and frame
+   // generation blends against a private copy of the last frame (no CPU
+   // readback, so the client's key is never waited on).
+   clientColour_ = true;
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
    release_held_colour();
@@ -293,6 +291,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
    if (generation_ != frame.generation || session_ != frame.session) {
       release_held_colour();
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};
+      previousColor_.Reset();
+      previousColorView_.Reset();
       generation_ = frame.generation;
       session_ = frame.session;
       copiedIndex_ = 0;
@@ -345,6 +345,37 @@ bool OverlayRender::import_color(const ColorFrame &color)
    ++importOk_;
    color_ = slot->shared;
    colorView_ = slot->sharedView;
+   // The source is the client's colour size: when the swap chain renders larger
+   // (outputHeight), upscale_ turns on and the pass sharpens the enlargement.
+   set_source_size(frame.colorWidth, frame.colorHeight);
+   if (previousColor_) {
+      D3D11_TEXTURE2D_DESC held{};
+      previousColor_->GetDesc(&held);
+      if (held.Width != frame.colorWidth || held.Height != frame.colorHeight) {
+         previousColor_.Reset();
+         previousColorView_.Reset();
+      }
+   }
+   if (!previousColor_ && color_) {
+      D3D11_TEXTURE2D_DESC keep{};
+      color_->GetDesc(&keep);
+      keep.MiscFlags = 0;
+      keep.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      keep.CPUAccessFlags = 0;
+      keep.Usage = D3D11_USAGE_DEFAULT;
+      keep.MipLevels = 1;
+      keep.ArraySize = 1;
+      keep.SampleDesc.Count = 1;
+      keep.SampleDesc.Quality = 0;
+      if (succeeded(device_->CreateTexture2D(&keep, nullptr, previousColor_.GetAddressOf()))
+          && succeeded(device_->CreateShaderResourceView(previousColor_.Get(), nullptr,
+                previousColorView_.GetAddressOf()))) {
+         context_->CopyResource(previousColor_.Get(), color_.Get());
+      } else {
+         previousColor_.Reset();
+         previousColorView_.Reset();
+      }
+   }
    return true;
 }
 
@@ -359,6 +390,7 @@ void OverlayRender::release_held_colour()
 bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
 {
    if (!frame || width == 0 || height == 0) return false;
+   clientColour_ = false;
    D3D11_TEXTURE2D_DESC source{};
    frame->GetDesc(&source);
    const bool inside = left < source.Width && top < source.Height && width <= source.Width - left && height <= source.Height - top;
@@ -1202,7 +1234,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two presents per captured frame, which is the whole 2x - the display does
    // the rest.
-   if (frameGeneration_ && previousColorView_ && interpolation_safe()) {
+   if (frameGeneration_ && previousColorView_ && (clientColour_ || interpolation_safe())) {
       set_blend(0.5f);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
@@ -1251,6 +1283,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The driver only reads a depth attachment at Present; with ReShade's effects
    // on it is withheld here, after the shader has filled it.
    if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+   // Frame generation's other half: keep this frame's colour as the previous
+   // one for the next interpolated present.  A GPU copy while the key is held;
+   // no readback, so the client is never waited on.
+   if (clientColour_ && previousColor_ && color_) {
+      context_->CopyResource(previousColor_.Get(), color_.Get());
+   }
    // MV's handoff: the key is held only for the draw.  Handing it back before
    // Present keeps the client's copy from ever finding this slot busy, which is
    // what dropped its publishes to a third of its frame rate.
