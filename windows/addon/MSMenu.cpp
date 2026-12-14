@@ -3997,17 +3997,28 @@ void draw_simple_window(effect_runtime *runtime)
 
    if (open) {
       float drawn_width = ImGui::GetWindowWidth();
-      // The warm diagonal wash: image-3's surface, painted under everything else in
-      // this window. Two corner colours on one rectangle, drawn first so every panel
-      // and pill sits on top of it.
+      // The warm wash: vertical strips, not a four-corner fill. A four-corner fill is
+      // two triangles and its diagonal is a visible seam down the window; strips
+      // interpolate in one direction only, so there is nothing to see.
       {
          ImDrawList *wash = ImGui::GetWindowDrawList();
          const ImVec2 at = ImGui::GetWindowPos();
-         const ImVec2 to(at.x + ImGui::GetWindowWidth(), at.y + ImGui::GetWindowHeight());
-         const ImU32 warm = ImGui::GetColorU32(ImVec4(0.36f, 0.16f, 0.17f, 0.96f));
-         const ImU32 deep = ImGui::GetColorU32(ImVec4(0.12f, 0.06f, 0.07f, 0.96f));
-         const ImU32 glow = ImGui::GetColorU32(ImVec4(0.52f, 0.24f, 0.24f, 0.96f));
-         wash->AddRectFilledMultiColor(at, to, glow, warm, deep, deep);
+         const float washWidth = ImGui::GetWindowWidth();
+         const float washHeight = ImGui::GetWindowHeight();
+         const ImVec4 glow = accent_color(prefs);
+         const ImVec4 top(glow.x * 0.42f, glow.y * 0.34f, glow.z * 0.34f, 0.97f);
+         const ImVec4 bottom(0.10f, 0.05f, 0.06f, 0.97f);
+         const int steps = 64;
+         for (int i = 0; i < steps; ++i) {
+            const float t0 = static_cast<float>(i) / steps;
+            const float t1 = static_cast<float>(i + 1) / steps;
+            auto mix = [&](float t) {
+               return ImVec4(top.x + (bottom.x - top.x) * t, top.y + (bottom.y - top.y) * t,
+                  top.z + (bottom.z - top.z) * t, top.w + (bottom.w - top.w) * t);
+            };
+            wash->AddRectFilled(ImVec2(at.x, at.y + washHeight * t0), ImVec2(at.x + washWidth, at.y + washHeight * t1),
+               ImGui::GetColorU32(mix(t0 + (t1 - t0) * 0.5f)));
+         }
       }
       menu.window_width = drawn_width;
       prefs.width = drawn_width;

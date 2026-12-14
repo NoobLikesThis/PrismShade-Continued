@@ -6,6 +6,57 @@ namespace prismshade::menu {
 
 namespace {
 const Palette *g_active_palette = nullptr;
+
+// The colour the launcher was set to, read from Session.ini beside this module.
+// The menu and the launcher must agree; the menu's own accent switch still wins
+// when it is on. Cached for a second so a file read never lands in a draw.
+std::uint32_t launcher_accent()
+{
+   static std::uint32_t cached = 0;
+   static ULONGLONG read_at = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (now - read_at < 1000) return cached;
+   read_at = now;
+   cached = 0;
+
+   wchar_t path[MAX_PATH]{};
+   HMODULE self = nullptr;
+   if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+          | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+          reinterpret_cast<LPCWSTR>(&launcher_accent), &self) == FALSE) return 0;
+   if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return 0;
+   if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
+   wcscat_s(path, L"\\Session.ini");
+
+   HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return 0;
+   char text[512]{};
+   DWORD got = 0;
+   const BOOL read = ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(file);
+   if (read == FALSE) return 0;
+
+   const char *key = strstr(text, "accent=");
+   if (key == nullptr) return 0;
+   key += 7;
+   std::uint32_t value = 0;
+   int digits = 0;
+   while (digits < 6 && key[digits] != 0) {
+      const char ch = key[digits];
+      std::uint32_t nibble = 0;
+      if (ch >= '0' && ch <= '9') nibble = static_cast<std::uint32_t>(ch - '0');
+      else if (ch >= 'a' && ch <= 'f') nibble = static_cast<std::uint32_t>(ch - 'a' + 10);
+      else if (ch >= 'A' && ch <= 'F') nibble = static_cast<std::uint32_t>(ch - 'A' + 10);
+      else break;
+      value = (value << 4) | nibble;
+      ++digits;
+   }
+   if (digits != 6) return 0;
+   cached = 0xFF000000u | value;
+   return cached;
+}
+
 const Palette kDefaultPalette = {
    ImVec4(0.90f, 0.89f, 0.92f, 1.0f), ImVec4(0.77f, 0.76f, 0.80f, 1.0f),
    ImVec4(0.69f, 0.78f, 1.0f, 1.0f), ImVec4(0.4f, 0.85f, 0.55f, 1.0f),
@@ -23,7 +74,8 @@ const MSMaterialScheme &material_scheme(const Prefs &prefs)
 {
    auto channel = [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
    const std::uint32_t seed = prefs.accent_enabled ? 0xFF000000u | (channel(prefs.accent[0]) << 16)
-      | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2]) : 0xFFE9A0A0u;
+      | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2])
+      : (launcher_accent() != 0 ? launcher_accent() : 0xFFE9A0A0u);
    const bool dark = prefs.tone != Tone::light;
    static std::uint32_t previous_seed = 0;
    static bool previous_dark = false;

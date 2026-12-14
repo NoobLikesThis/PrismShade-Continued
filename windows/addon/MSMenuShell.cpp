@@ -1110,10 +1110,8 @@ ImVec2 shell_launcher_size()
    float padding = font * 0.7f;
    float title = ImGui::CalcTextSize("PrismShade").x;
    float subtitle = sized_width("In-game overlay", kCaptionScale);
-   float mark = font * 1.55f;
 
-   return ImVec2(padding * 2.0f + std::max(title, subtitle) + mark + padding * 0.6f,
-      padding * 2.0f + font + font * kCaptionScale + font * 0.15f);
+   return ImVec2(padding * 2.0f + std::max(title, subtitle), padding * 2.0f + font + font * kCaptionScale + font * 0.15f);
 }
 
 void shell_launcher(ImDrawList *draw, ImVec2 origin, bool hovered, bool pressed)
@@ -1132,27 +1130,13 @@ void shell_launcher(ImDrawList *draw, ImVec2 origin, bool hovered, bool pressed)
    }
 
    // A soft shadow keeps the plate readable over a bright scene.
-   draw->AddRectFilled(ImVec2(origin.x + 1.0f, origin.y + 2.0f), ImVec2(end.x + 1.0f, end.y + 3.0f),
-                       ImGui::GetColorU32(black(0.25f)), font * 0.9f);
-   draw->AddRectFilled(origin, end, ImGui::GetColorU32(plate), font * 0.9f);
-   draw->AddRect(origin, end, ImGui::GetColorU32(hovered ? surface.accent : black(0.2f)), font * 0.9f);
+   draw->AddRectFilled(ImVec2(origin.x + 1.0f, origin.y + 2.0f), ImVec2(end.x + 1.0f, end.y + 3.0f), ImGui::GetColorU32(black(0.25f)));
+   draw->AddRectFilled(origin, end, ImGui::GetColorU32(plate));
+   draw->AddRect(origin, end, ImGui::GetColorU32(hovered ? surface.accent : black(0.2f)));
    draw->AddRectFilled(ImVec2(origin.x, origin.y + padding * 0.6f), ImVec2(origin.x + std::max(2.0f, font * kAccentBarFonts), end.y - padding * 0.6f),
                        ImGui::GetColorU32(surface.accent));
-   // The mark: a rounded plate with an inset square and a lit dot, drawn rather
-   // than loaded so the header carries the shape without shipping an atlas.
-   const float mark = font * 1.55f;
-   const ImVec2 mark_at(origin.x + padding * 0.75f, origin.y + (size.y - mark) * 0.5f);
-   const ImVec2 mark_to(mark_at.x + mark, mark_at.y + mark);
-   const ImU32 accent = ImGui::GetColorU32(surface.accent);
-   draw->AddRectFilled(mark_at, mark_to, accent, mark * 0.30f);
-   const float inset = mark * 0.24f;
-   const ImVec2 inner(mark_at.x + inset, mark_at.y + inset);
-   const ImVec2 inner_to(mark_to.x - inset, mark_to.y - inset);
-   draw->AddRectFilled(inner, inner_to, ImGui::GetColorU32(ImVec4(0.16f, 0.07f, 0.08f, 1.0f)), mark * 0.22f);
-   draw->AddCircleFilled(ImVec2(mark_at.x + mark * 0.5f, mark_at.y + mark * 0.5f), mark * 0.11f, accent);
-   const float text_x = mark_to.x + padding * 0.45f;
-   draw->AddText(ImVec2(text_x, origin.y + padding), ImGui::GetColorU32(surface.text), "PrismShade");
-   sized_text(draw, ImVec2(text_x, origin.y + padding + font + font * 0.15f), kCaptionScale,
+   draw->AddText(ImVec2(origin.x + padding, origin.y + padding), ImGui::GetColorU32(surface.text), "PrismShade");
+   sized_text(draw, ImVec2(origin.x + padding, origin.y + padding + font + font * 0.15f), kCaptionScale,
               ImGui::GetColorU32(surface.text_secondary), "In-game overlay");
 }
 

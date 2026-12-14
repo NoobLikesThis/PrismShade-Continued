@@ -341,11 +341,21 @@ const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // numbers into the kit is how both routes see the same session - the controller reads
 // this file immediately before it creates the overlay process.
 fn write_session_file(dir: &std::path::Path, settings: &Settings) {
+   // The accent travels with the session so the in-game menu and the launcher are
+   // the same colour. The menu reads this only while its own accent switch is off.
+   let accent = match settings.accent {
+      Accent::Blue => "6496F0",
+      Accent::Violet => "9B7BF0",
+      Accent::Teal => "3FB9A8",
+      Accent::Rose => "E9A0A0",
+      Accent::Amber => "E8B063",
+   };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\n",
+      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
       settings.capture_fps.value(),
+      accent,
    );
 
    if let Err(error) = std::fs::write(dir.join("Session.ini"), contents) {
