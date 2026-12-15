@@ -136,7 +136,7 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    // DXGI otherwise lets three frames queue ahead of the display, and each
    // queued frame is one more frame between the game and the screen.
    Pointer<IDXGIDevice1> queue;
-   frameLatencyLimited_ = SUCCEEDED(device_.As(&queue)) && SUCCEEDED(queue->SetMaximumFrameLatency(1));
+   frameLatencyLimited_ = SUCCEEDED(device_.As(&queue)) && SUCCEEDED(queue->SetMaximumFrameLatency(2));
    Pointer<IDXGIFactory2> factory2;
    if (!succeeded(factory.As(&factory2))) return false;
    DXGI_SWAP_CHAIN_DESC1 description{};

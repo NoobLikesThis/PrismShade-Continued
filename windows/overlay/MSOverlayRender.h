@@ -175,7 +175,8 @@ public:
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
-   // Whether DXGI accepted a frame queue of one.
+   // Whether DXGI accepted the two-frame queue (both frame-generation
+   // Presents fit without serialising; one made Present block).
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
    // Presents issued since start-up: with frame generation on this is twice the

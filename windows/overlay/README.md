@@ -83,8 +83,9 @@ Resize hides the overlay until a new frame has been drawn, preventing a blank re
 frame arrives, a message comes in or the next draw is due (on a high-resolution waitable
 timer), draws a new frame at once and presents it without waiting for the refresh, so DWM
 shows it at its next composition: one composed frame after Roblox's own, the floor for a
-capture overlay. DXGI's frame queue is held to one (`frame-queue=1` on the `START` line);
-its default of three let frames wait between the overlay and the screen. Display pacing (the
+capture overlay. DXGI's frame queue is held to two (`frame-queue=2` on the `START` line);
+one serialised the frame-generation pair and made Present block, while the default of three
+let more frames wait between the overlay and the screen. Display pacing (the
 default) draws every arriving frame and, while none arrives, once per refresh of the display
 showing Roblox (the `PACING refresh` line); a draw without a frame waits half a refresh past
 its interval after one with a frame, so it does not land just before the next. Match pacing

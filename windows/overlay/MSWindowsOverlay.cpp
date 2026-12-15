@@ -1130,7 +1130,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          renderingAdapter = adapter;
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
-               renderer->frame_latency_limited() ? "1" : "default");
+               renderer->frame_latency_limited() ? "2" : "default");
             // One line to say which presentation shape this session uses: the
             // output height when upscaling, and whether an interpolated frame goes
             // out before each real one.

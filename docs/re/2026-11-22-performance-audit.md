@@ -265,7 +265,11 @@ Low-end GPU and steady-state CPU work on the overlay/client path:
   idle waits with a single bridge-colour event/timer wait (the non-draw branch's
   duplicate wait is gone, queued frames skip the wait, and the duplicate-skip
   spin is guarded); duplicate passes no longer re-import the same colour frame
-  or bump the frame sequence. Add-on per-frame work skips frame stats and depth status messages
+  or bump the frame sequence. DXGI's maximum frame latency is two instead of
+  one: with one, the back-to-back interpolated + real Presents serialised and
+  Present blocked ~2.5 ms, limiting the loop to ~212 captured fps at a 240 fps
+  client; with two the homescreen run logs `PRESENT ms=0.20`, `draw=1.4-1.6 ms`,
+  `capture=240`, `present=480`. Add-on per-frame work skips frame stats and depth status messages
   while its UI is hidden, caches QPC frequency and `PRISMSHADE_UI_SCALE`, and
   skips the discard flush on suppression calls. Launcher WebGL shaders pause on
   window blur, polling pauses while hidden, snow scroll/resize rescans coalesce
