@@ -82,7 +82,7 @@ extern "C" __declspec(dllexport) void *PrismShadeOverlayDepthView()
 // copy from before the overlay withheld the attachment, which reads as no depth.
 extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
 {
-   return gLive != nullptr && gLive->shared_depth_live() ? 1 : 0;
+   return gLive != nullptr && gLive->depth_shader_ready() ? 1 : 0;
 }
 
 bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
@@ -179,7 +179,11 @@ V vs(uint index : SV_VertexID) {
    output.position = float4(output.uv * float2(2, -2) + float2(-1, 1), 0, 1);
    return output;
 }
+#ifdef FINAL_PASS
+struct P { float4 color : SV_Target; };
+#else
 struct P { float4 color : SV_Target; float depth : SV_Depth; };
+#endif
 #ifdef SCENE_POINT
 float3 sceneAt(float2 uv, int2 pixel, int2 limit) {
    return scene.Load(int3(clamp(pixel, int2(0, 0), limit), 0)).rgb;
@@ -228,11 +232,13 @@ P ps(V input) {
    // binding, a copied depth, or the interpolated present whose SV_Depth is
    // masked).  Full-size 1:1 depth uses a direct texel load; scaling and
    // sub-rect depth keep the linear sampler.
+#ifndef FINAL_PASS
 #ifdef DEPTH_POINT
    output.depth = blend.y > 0.5 ? rawDepth.Load(int3(clamp(pixel, int2(0, 0), limit), 0)) : 0.0;
 #else
    float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
    output.depth = blend.y > 0.5 ? rawDepth.Sample(linearSampler, depthUv) : 0.0;
+#endif
 #endif
    // Interpolated present: the previous captured frame blended under this one.
    // A cross-fade, not motion compensation - it smooths panning and shows a
@@ -247,10 +253,13 @@ P ps(V input) {
    Pointer<ID3DBlob> pixelCode;
    Pointer<ID3DBlob> pixelPointCode;
    Pointer<ID3DBlob> pixelPointDepthCode;
+   Pointer<ID3DBlob> pixelFinalCode;
    Pointer<ID3DBlob> errors;
    const D3D_SHADER_MACRO pointMacros[] = {{"SCENE_POINT", "1"}, {nullptr, nullptr}};
    const D3D_SHADER_MACRO pointDepthMacros[] = {
       {"SCENE_POINT", "1"}, {"DEPTH_POINT", "1"}, {nullptr, nullptr}};
+   const D3D_SHADER_MACRO finalMacros[] = {
+      {"SCENE_POINT", "1"}, {"FINAL_PASS", "1"}, {nullptr, nullptr}};
    if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
       D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
@@ -258,11 +267,14 @@ P ps(V input) {
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointMacros, nullptr, "ps", "ps_5_0",
          D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", finalMacros, nullptr, "ps", "ps_5_0",
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
    if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelPointCode->GetBufferPointer(), pixelPointCode->GetBufferSize(), nullptr, pixelPoint_.GetAddressOf()))
-      || !succeeded(device_->CreatePixelShader(pixelPointDepthCode->GetBufferPointer(), pixelPointDepthCode->GetBufferSize(), nullptr, pixelPointDepth_.GetAddressOf()))) return false;
+      || !succeeded(device_->CreatePixelShader(pixelPointDepthCode->GetBufferPointer(), pixelPointDepthCode->GetBufferSize(), nullptr, pixelPointDepth_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(pixelFinalCode->GetBufferPointer(), pixelFinalCode->GetBufferSize(), nullptr, pixelFinal_.GetAddressOf()))) return false;
    D3D11_SAMPLER_DESC sampler{};
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -283,6 +295,8 @@ P ps(V input) {
    if (!succeeded(device_->CreateDepthStencilState(&depth, depthState_.GetAddressOf()))) return false;
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
    if (!succeeded(device_->CreateDepthStencilState(&depth, depthKeepState_.GetAddressOf()))) return false;
+   depth.DepthEnable = FALSE;
+   if (!succeeded(device_->CreateDepthStencilState(&depth, depthOffState_.GetAddressOf()))) return false;
    gLive = this;
    return resize(width_, height_);
 }
@@ -1582,9 +1596,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
 
    // Manual post-effect pipeline: run ReShade's chain once into postFx[current],
    // then let the frame-generation blend and output sharpening read the
-   // effected frames.  ReShade's automatic Present chain is suppressed for the
-   // one or two Presents this frame emits, so the chain cost is paid once.
-   const bool manualMode = addonEffectsOn && ensure_postfx_targets();
+   // effected frames.  With frame generation off the automatic Present path
+   // already runs the chain once per Present, with one less full-frame pass.
+   const bool manualMode = addonEffectsOn && frameGeneration_ && ensure_postfx_targets();
    if (manualMode) {
       const int current = postFxCurrent_;
       const int previous = 1 - current;
@@ -1602,6 +1616,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->RSSetViewports(1, &full);
          set_blend(0.0f, sampleDepth, 0);
          context_->Draw(3, 0);
+         // The raw pass has queued its sample of the client colour slot; the
+         // ReShade chain only reads our post-FX target, so hand the producer's
+         // key back before running it instead of holding the slot across the
+         // whole preset.
+         release_held_colour();
+      } else {
+         release_held_colour();
       }
       lastDepthCopied_ = depthCopied;
       lastDepthBands_ = 1;
@@ -1612,10 +1633,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (rendered) {
          const bool havePrevious = postFxPreviousValid_ && !reuseLatest;
          lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
-         release_held_colour();
          auto prepare_final = [&](float blend, bool usePrevious) {
             context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
-            context_->OMSetDepthStencilState(depthKeepState_.Get(), 0);
+            context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
             context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
             context_->RSSetState(nullptr);
             context_->IASetInputLayout(nullptr);
@@ -1625,7 +1645,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             context_->DSSetShader(nullptr, nullptr, 0);
             context_->CSSetShader(nullptr, nullptr, 0);
             context_->VSSetShader(vertex_.Get(), nullptr, 0);
-            context_->PSSetShader(pixelPoint_.Get(), nullptr, 0);
+            context_->PSSetShader(pixelFinal_.Get(), nullptr, 0);
             ID3D11ShaderResourceView *finalResources[] = {postFxView_[latest].Get(), nullptr,
                usePrevious ? postFxView_[previous].Get() : nullptr};
             context_->PSSetShaderResources(0, 3, finalResources);
@@ -1638,7 +1658,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             prepare_final(0.5f, true);
             context_->Draw(3, 0);
             if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-            gAddonRenderEffects(nullptr, nullptr, 1);
+            // The real render_effects call above already marked the chain as
+            // rendered for this frame; ReShade skips its automatic pass on this
+            // first Present without another suppression call.
             const HRESULT interpolated = swap_->Present(0, 0);
             if (SUCCEEDED(interpolated)) ++presented_;
          }
@@ -1725,7 +1747,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // on a machine whose shared depth is rejected they ran every frame, which is
    // the 2 FPS report. Bands are now reserved for an exposed attachment with a
    // reconstruction and nothing better to bind.
-   if (depthCopied || haveShared || depthBinding == nullptr || !exposeDriverDepth) {
+   if (depthCopied || haveShared || clientColour_ || depthBinding == nullptr || !exposeDriverDepth) {
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       lastDepthBands_ = 1;

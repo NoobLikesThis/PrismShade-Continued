@@ -285,6 +285,7 @@ void OverlayFeed::receive_bridge()
    bool gpuReadable = false;
    ULONGLONG lastGpuPollAt = 0;
    bool gpuPolled = false;
+   std::vector<float> pixels(kWidth * kHeight, 0.0f);
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
       {
          // Stand down only while the pipe itself is producing.  Checking the
@@ -563,15 +564,13 @@ void OverlayFeed::receive_bridge()
                }
             }
          }
-         // The handle is refreshed every client frame (60/s here); polling at
-         // one display frame keeps the take fresh, so the menu stops flipping
-         // between "External depth" and "No scene depth" on the 2 Hz grid.
+         // Two milliseconds keeps 240 fps captures responsive while halving
+         // the bridge thread's remote-read/timer wakeups against a 1 ms beat.
          // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
-         wait_ms(1);
+         wait_ms(2);
          continue;
       }
       std::uint64_t header[5]{};
-      std::vector<float> pixels(kWidth * kHeight, 0.0f);
       SIZE_T readBytes = 0;
       bool ok = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kHeader),
          header, sizeof(header), &readBytes) && readBytes == sizeof(header);

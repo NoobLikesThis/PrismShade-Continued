@@ -353,7 +353,7 @@ extern "C" __declspec(dllexport) int PrismShadeAddonRenderEffects(void *rtv, voi
       target_srgb.handle = reinterpret_cast<std::uintptr_t>(rtv_srgb != nullptr ? rtv_srgb : rtv);
    }
    g_effects_runtime->render_effects(commands, target, target_srgb);
-   queue->flush_immediate_command_list();
+   if (!suppress && rtv != nullptr) queue->flush_immediate_command_list();
    return 1;
 }
 

@@ -57,6 +57,26 @@ fn remember_overlay_name(overlay_name: &str) -> bool {
    true
 }
 
+// Consumers poll the snapshot from the launcher window.  While nobody has
+// asked recently (window hidden or minimised), the refresher backs off instead
+// of enumerating every process on the machine every 900 ms.
+static LAST_REQUEST: std::sync::Mutex<Option<std::time::Instant>> =
+   std::sync::Mutex::new(None);
+
+fn note_request() {
+   if let Ok(mut last) = LAST_REQUEST.lock() {
+      *last = Some(std::time::Instant::now());
+   }
+}
+
+fn idle_for_long() -> bool {
+   LAST_REQUEST
+      .lock()
+      .ok()
+      .and_then(|last| *last)
+      .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(4))
+}
+
 fn refresher() {
    std::thread::spawn(move || loop {
       let name = current_overlay_name();
@@ -66,11 +86,16 @@ fn refresher() {
             *latest = Some(fresh);
          }
       }
-      std::thread::sleep(REFRESH_EVERY);
+      std::thread::sleep(if idle_for_long() {
+         std::time::Duration::from_secs(4)
+      } else {
+         REFRESH_EVERY
+      });
    });
 }
 
 pub fn snapshot(overlay_name: &str) -> Running {
+   note_request();
    if remember_overlay_name(overlay_name) {
       // The stored snapshot was taken against another name; drop it so this call
       // answers against the name it was given.
@@ -171,6 +196,7 @@ pub struct Watching {
 }
 
 pub fn watching() -> Watching {
+   note_request();
    // The refresher already knows both answers, so the boot wait reads them instead
    // of walking the process list once a second of its own.
    if let Ok(latest) = LATEST.lock() {

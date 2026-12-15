@@ -3501,12 +3501,15 @@ void draw_settings(effect_runtime *runtime)
 
 double steady_seconds()
 {
-   LARGE_INTEGER frequency{};
+   static const double frequency = [] {
+      LARGE_INTEGER value{};
+      QueryPerformanceFrequency(&value);
+      return static_cast<double>(value.QuadPart != 0 ? value.QuadPart : 1);
+   }();
    LARGE_INTEGER counter{};
-   QueryPerformanceFrequency(&frequency);
    QueryPerformanceCounter(&counter);
 
-   return static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart);
+   return static_cast<double>(counter.QuadPart) / frequency;
 }
 
 // The refresh rate of the monitor the overlay is on; zero when Windows does
@@ -4734,10 +4737,27 @@ void shutdown()
 // size the person expects.
 bool interface_scale(float &scale)
 {
+   static ULONGLONG checkedAt = 0;
+   static bool found = false;
+   static float cached = 1.0f;
+   const ULONGLONG now = GetTickCount64();
+   if (checkedAt != 0 && now - checkedAt < 1000) {
+      if (found) scale = cached;
+      return found;
+   }
+   checkedAt = now;
    char text[32]{};
-   if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) return false;
+   if (GetEnvironmentVariableA("PRISMSHADE_UI_SCALE", text, sizeof(text)) == 0) {
+      found = false;
+      return false;
+   }
    const float parsed = static_cast<float>(std::atof(text));
-   if (!(parsed > 1.0f && parsed < 4.0f)) return false;
+   if (!(parsed > 1.0f && parsed < 4.0f)) {
+      found = false;
+      return false;
+   }
+   found = true;
+   cached = parsed;
    scale = parsed;
    return true;
 }
@@ -4763,25 +4783,30 @@ void draw_overlay(effect_runtime *runtime)
    sync_keybinds(runtime);
    update_input_chord();
    update_frame_pacing();
-   track_frames(runtime);
    poll_duplicate_scan();
-
-   if (keys.game_window != nullptr && keys.input_message != 0) {
-      LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
-      bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
-      if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
-   }
-   run_changed_shortcuts(runtime);
-   couple_view_and_input(runtime);
 
    bool shows_launcher = launcher_wanted();
    bool shows_badge = menu.prefs.fps_counter;
+   const bool ui_visible = menu.simple_open || shows_launcher || shows_badge;
+
+   // Frame-rate history and the depth status message only feed a visible
+   // PrismShade window or the FPS badge; skip them while everything is closed.
+   if (ui_visible) {
+      track_frames(runtime);
+      if (keys.game_window != nullptr && keys.input_message != 0) {
+         LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
+         bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
+         if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
+      }
+   }
+   run_changed_shortcuts(runtime);
+   couple_view_and_input(runtime);
 
    if (!shows_launcher) {
       hide_launcher();
    }
 
-   if (menu.simple_open || shows_launcher || shows_badge) {
+   if (ui_visible) {
       float uiScale = 0.0f;
       const bool supersampled = interface_scale(uiScale);
       const float scale = menu.prefs.scale * (supersampled ? uiScale : 1.0f);

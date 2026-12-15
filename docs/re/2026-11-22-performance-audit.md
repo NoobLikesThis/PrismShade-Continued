@@ -247,3 +247,26 @@ Low-end GPU and steady-state CPU work on the overlay/client path:
   captured), and the menu-open state (Home hotkey) logged the same once-per-frame
   delta. This is the iGPU fix for frame-gen doubling MXAO cost and for the menu-open
   FPS shift; iGPU verification of that build is pending.
+- **Overhead pass, same output quality.** The manual post-FX path is used only
+  while frame generation is on; with it off the automatic Present path runs the
+  chain once with one less full-frame pass. The raw pass releases the client
+  colour key before the ReShade chain (the chain only reads the post-FX target),
+  the redundant suppression call before the interpolated Present was removed, and
+  the client-colour paired-depth check no longer falls into the 32-band Generic
+  Depth loop. The two final Present passes use a colour-only pixel shader variant
+  (no `SV_Depth` export, depth disabled) instead of the depth-writing shader.
+  Stub hot-path work was trimmed: OM diagnostic page writes publish on change /
+  every 64th entry, already-recorded DSVs and unchanged viewports return early,
+  the best-view check is a cached pointer compare, `gpu_copy_colour` exits before
+  COM work once Present owns colour and the ring exists, and the MSAA resolve
+  uses the cropped scene dimensions. The bridge reader polls at 2 ms instead of
+  1 ms, hoists its thumbnail buffer, and the overlay replaces `DwmFlush()` idle
+  waits with the bridge-colour event/timer wait (with the duplicate-skip spin
+  guarded). Add-on per-frame work skips frame stats and depth status messages
+  while its UI is hidden, caches QPC frequency and `PRISMSHADE_UI_SCALE`, and
+  skips the discard flush on suppression calls. Launcher WebGL shaders pause on
+  window blur, polling pauses while hidden, snow scroll/resize rescans coalesce
+  per animation frame, and the process refresher backs off to 4 s when nothing
+  has requested a snapshot. No output resolution, effect-chain resolution, or
+  shader quality setting is reduced. Local in-game check: 200 fps without frame
+  generation and 400 fps with it, chain once per client frame.

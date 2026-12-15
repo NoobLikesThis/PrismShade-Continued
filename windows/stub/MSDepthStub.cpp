@@ -2966,7 +2966,17 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheRsSetViewports(
          const std::uint64_t right = left + static_cast<std::uint64_t>(v.Width + 0.5f);
          const std::uint64_t bottom = top + static_cast<std::uint64_t>(v.Height + 0.5f);
          void *bound = *reinterpret_cast<void *volatile *>(&gOmRecordDsv);
-         if (bound != nullptr) remember_viewport(bound, left, top, right, bottom);
+         static void *lastDsv = nullptr;
+         static std::uint64_t lastLeft = 0, lastTop = 0, lastRight = 0, lastBottom = 0;
+         if (bound != nullptr && (bound != lastDsv || left != lastLeft || top != lastTop
+             || right != lastRight || bottom != lastBottom)) {
+            lastDsv = bound;
+            lastLeft = left;
+            lastTop = top;
+            lastRight = right;
+            lastBottom = bottom;
+            remember_viewport(bound, left, top, right, bottom);
+         }
       }
    }
    const auto original = reinterpret_cast<RsSetViewportsFn>(
@@ -2976,6 +2986,22 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheRsSetViewports(
 
 static void publish_om_record()
 {
+   // The host only watches these words to confirm slot 33 is alive; writing
+   // five qwords into the shared page on every OM bind was pure render-thread
+   // cost.  Publish on pointer changes and every 64th entry for the counter.
+   const std::uint64_t count = static_cast<std::uint64_t>(gOmRecordCount);
+   const std::uint64_t dsv = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(gOmRecordDsv));
+   const std::uint64_t forward = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(gOmForward));
+   const std::uint64_t table = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(gOmTable));
+   const std::uint64_t clear = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(gOmClear));
+   static std::uint64_t lastCount = 0, lastDsv = 0, lastForward = 0,
+      lastTable = 0, lastClear = 0;
+   if ((count & 63u) != 0 && dsv == lastDsv && forward == lastForward
+       && table == lastTable && clear == lastClear) return;
    const std::uint64_t base = gHostSeed.bridgeBase != 0
       ? gHostSeed.bridgeBase : gBridge.base;
    const std::uint64_t size = gHostSeed.bridgeBase != 0
@@ -2983,20 +3009,17 @@ static void publish_om_record()
    if (base == 0 || size <= ::psbridge::kOmClear + 8) return;
    auto *page = reinterpret_cast<unsigned char *>(
       static_cast<std::uintptr_t>(base));
-   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordCount) =
-      static_cast<std::uint64_t>(gOmRecordCount);
-   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordDsv) =
-      static_cast<std::uint64_t>(
-         reinterpret_cast<std::uintptr_t>(gOmRecordDsv));
-   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmOriginal) =
-      static_cast<std::uint64_t>(
-         reinterpret_cast<std::uintptr_t>(gOmForward));
-   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmTable) =
-      static_cast<std::uint64_t>(
-         reinterpret_cast<std::uintptr_t>(gOmTable));
-   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmClear) =
-      static_cast<std::uint64_t>(
-         reinterpret_cast<std::uintptr_t>(gOmClear));
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordCount) = count;
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmRecordDsv) = dsv;
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmOriginal) = forward;
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmTable) = table;
+   *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kOmClear) = clear;
+   lastCount = count;
+   lastDsv = dsv;
+   lastForward = forward;
+   lastTable = table;
+   lastClear = clear;
+   (void)lastCount;
 }
 
 // â”€â”€ depth thumbnail â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -3110,10 +3133,19 @@ static void release_view_shape_caches()
    }
 }
 
+static void *gBestDsv = nullptr;
+static std::uint64_t gBestDsvScore = 0;
+
 static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth,
    UINT count, ID3D11RenderTargetView *const *targets)
 {
    (void)context;   // the shape comes off the views, not the context
+   if (depth == nullptr) return;
+   // The client alternates between a few depth views, but the same view is
+   // bound for most of a frame; remember the last one already in the table so
+   // the steady bind does not scan the shared table.
+   static void *lastKnownDsv = nullptr;
+   if (depth == lastKnownDsv) return;
    std::uint64_t base = 0;
    std::uint64_t size = 0;
    if (dsv_base_size(&base, &size) == 0) return;
@@ -3129,7 +3161,10 @@ static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dep
       // Once a view is in the table it stays; the count write on every bind was
       // a shared-page store per render-target call for a diagnostic no reader
       // consumes.  The first sighting records the shape and score.
-      if (slot == view) return;
+      if (slot == view) {
+         lastKnownDsv = depth;
+         return;
+      }
       if (slot == 0 && freeSlot == 8) freeSlot = i;
    }
    if (freeSlot == 8) return;
@@ -3149,6 +3184,11 @@ static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dep
    table[freeSlot * 6 + 4] = 1;
    table[freeSlot * 6 + 5] = score;
    *used = *used + 1;
+   lastKnownDsv = depth;
+   if (score > gBestDsvScore) {
+      gBestDsvScore = score;
+      gBestDsv = depth;
+   }
 }
 
 // The table above is filled at first sighting and holds eight views, so a place
@@ -3177,24 +3217,10 @@ static bool is_frame_depth(ID3D11DepthStencilView *depth, UINT count,
 
 static bool is_best_view(ID3D11DepthStencilView *depth)
 {
-   std::uint64_t base = 0;
-   std::uint64_t size = 0;
-   if (dsv_base_size(&base, &size) == 0) return false;
-   if (size < ::psbridge::kDsvTableCount + 8) return false;
-   const std::uintptr_t page = static_cast<std::uintptr_t>(base);
-   auto *table = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kDsvTable);
-   const std::uint64_t view = reinterpret_cast<std::uint64_t>(depth);
-   std::uint64_t best = 0;
-   std::uint64_t bestScore = 0;
-   std::uint64_t self = 0;
-   for (std::uint64_t i = 0; i < 8; ++i) {
-      const std::uint64_t slot = table[i * 6];
-      if (slot == 0) continue;
-      const std::uint64_t score = table[i * 6 + 5];
-      if (score > bestScore) { bestScore = score; best = slot; }
-      if (slot == view) self = score;
-   }
-   return best == view && self == bestScore && best != 0;
+   // record_dsv maintains the highest-scoring view as slots are first seen and
+   // never rewrites a slot, so the per-bind check is a pointer compare instead
+   // of eight remote shared-page reads on the client render thread.
+   return depth != nullptr && depth == gBestDsv && gBestDsvScore != 0;
 }
 
 static float thumb_read(const std::uint8_t *row, UINT x, DXGI_FORMAT format)
@@ -3326,8 +3352,8 @@ static void note_msaa(DXGI_FORMAT format, UINT samples, UINT width, UINT height,
 
 // The multisampled resolve, as a shader pass (see MSMsaaResolve.hlsl): D3D11 has
 // no depth resolve, so ResolveSubresource did nothing and the surface stayed
-// constant.  This runs on the client's render thread in the middle of its frame,
-// so every piece of state it touches is saved and put back.
+// constant.  Runs on the client's immediate context; the state it touches is
+// saved and restored directly instead of through ExecuteCommandList(TRUE).
 static ID3D11VertexShader *gMsaaVs = nullptr;
 static ID3D11PixelShader *gMsaaPs = nullptr;
 static ID3D11RasterizerState *gMsaaRaster = nullptr;
@@ -3591,7 +3617,7 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       }
       // Resolve directly into the shared slot: one full-frame pass instead of a
       // resolve pass plus an 8 MB CopyResource to the shared ring every frame.
-      if (!resolve_msaa_depth(context, texture, gGpuSharedRtv[slot], desc.Width, desc.Height)) {
+      if (!resolve_msaa_depth(context, texture, gGpuSharedRtv[slot], outWidth, outHeight)) {
          note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 5);
          texture->Release();
          return false;
@@ -3850,6 +3876,10 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // must never write the same ring again, and the steady bind path should not
    // pay a COM GetType per bind: only a pending ring-shape request from Present
    // (resize, F11) still needs work here.
+   // Steady state once Present owns colour and the ring is already built: no
+   // COM/desc work on the render thread for a fallback that must not run.
+   if (gPresentColourArmed != 0 && gColourWantPending == 0
+       && gColourShared[0] != nullptr && gColourOwnership[0] != nullptr) return;
    if (gPresentColourLive != 0) {
       if (gColourWantPending == 0) return;
       const std::uint64_t liveBase = gHostSeed.bridgeBase != 0
@@ -4250,7 +4280,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // stores replace a lock prefix on every render-target bind.  The count stays
    // atomic because it is a progress signal the host polls.
    gOmRecordDsv = static_cast<void *>(depth);
-   InterlockedIncrement(&gOmRecordCount);
+   ++gOmRecordCount;
    // The live table and its clear entry, read off the context the client handed
    // us.  Slot 33 is this body once the host has patched, so the forward target
    // comes from the saved original, never from the table.
@@ -4289,8 +4319,8 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       // when the bound view also matches the frame target, which matters when
       // the client alternates the old published view with a resized one.
       const bool frame = is_frame_depth(depth, count, targets);
-      publishNow = frame || is_best_view(depth)
-         || (depth != nullptr && depth == gPublishedView);
+      publishNow = frame || (depth != nullptr
+         && (depth == gPublishedView || is_best_view(depth)));
       if (frame) {
          std::uint64_t width = 0, height = 0, format = 0;
          if (cached_texture_shape(depth, gDepthShapeCache, &width, &height, &format)) {

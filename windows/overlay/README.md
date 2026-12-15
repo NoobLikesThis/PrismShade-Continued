@@ -151,8 +151,12 @@ presentation, input, scene ownership and Windows execution still require
   client scene into a post-FX texture, runs ReShade's chain once in place there, then
   the frame-generation cross-fade and final output pass read the processed frame; both
   Presents suppress ReShade's automatic Present chain, and duplicate menu/idle draws
-  reuse the last processed frame. `FX runs=/delta=` logs the chain invocations once a
-  second. The 2026-12-14 pass live-measured sharpen-only output scaling
+  reuse the last processed frame. The manual path is used only while frame generation
+  is on; with it off the automatic Present path runs the chain once with one fewer
+  full-frame pass. The raw pass releases the client colour key before the chain, the
+  two final Present passes use a colour-only shader (no depth export, depth disabled),
+  and `FX runs=/delta=` logs the chain invocations once a second. The 2026-12-14 pass
+  live-measured sharpen-only output scaling
   (`outputHeight=1440`, swapchain 1920x1080) and frame generation in both modes.
 - **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
   rate-limited to at most 1 Hz in steady state; state changes log immediately and every

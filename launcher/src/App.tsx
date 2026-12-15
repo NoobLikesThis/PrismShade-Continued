@@ -80,9 +80,19 @@ function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T,
    useEffect(() => {
       refresh();
 
-      const timer = window.setInterval(refresh, intervalMs);
+      // Hidden windows keep their last answer; refresh as soon as they come back.
+      const tick = () => {
+         if (!document.hidden) {
+            refresh();
+         }
+      };
+      const timer = window.setInterval(tick, intervalMs);
+      document.addEventListener("visibilitychange", tick);
 
-      return () => window.clearInterval(timer);
+      return () => {
+         window.clearInterval(timer);
+         document.removeEventListener("visibilitychange", tick);
+      };
    }, [refresh, intervalMs]);
 
    return [value, refresh];

@@ -717,8 +717,28 @@
     window.addEventListener('blur', onPointerLeave, { passive: true });
     window.addEventListener('blur', () => { focused = false; }, { passive: true });
     window.addEventListener('focus', () => { focused = true; syncLoop(); }, { passive: true });
-    window.addEventListener('resize', () => { if (enabled) resize(); }, { passive: true });
-    window.addEventListener('scroll', () => { if (enabled && !paused) scanSurfaces(true); }, { passive: true, capture: true });
+    // Coalesce scroll/resize rescans to one per animation frame: capture-phase
+    // scroll fires for every scrolled ancestor and each scan forces layout.
+    let scanQueued = 0;
+    let resizeQueued = 0;
+    function scheduleScan() {
+      if (scanQueued) return;
+      scanQueued = requestAnimationFrame(() => {
+        scanQueued = 0;
+        if (enabled && !paused) scanSurfaces(true);
+      });
+    }
+    function scheduleResize() {
+      if (!enabled || resizeQueued) return;
+      resizeQueued = requestAnimationFrame(() => {
+        resizeQueued = 0;
+        if (!enabled) return;
+        resize();
+        if (!paused) scanSurfaces(true);
+      });
+    }
+    window.addEventListener('resize', scheduleResize, { passive: true });
+    window.addEventListener('scroll', scheduleScan, { passive: true, capture: true });
     document.addEventListener('visibilitychange', syncLoop);
 
     return {

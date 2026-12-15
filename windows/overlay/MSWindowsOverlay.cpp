@@ -395,6 +395,8 @@ static UINT requested_output_height()
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
+
+
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -1795,10 +1797,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // waking every composition to run the draw path for nothing.
          Sleep(10);
       } else if (currentColor && (!windowCapture || clientColourFresh)) {
-         // A pass that does not draw still waits for the next composition,
-         // so the loop keeps picking the game's frames up once per refresh
-         // without spinning.
-         DwmFlush();
+         // A pass that does not draw waits for the next client frame event or
+         // pacing deadline instead of forcing a DWM composition round-trip.
+         const double passEnd = steady_seconds();
+         double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         if (untilDue < 0.0) untilDue = 0.0;
+         if (untilDue < 0.001) untilDue = 0.016;
+         if (untilDue > 0.016) untilDue = 0.016;
+         wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       }
       if (showGame) {
          const bool windowVisible = IsWindowVisible(window) != FALSE;
@@ -1905,6 +1911,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          if (untilDue < 0.0) untilDue = 0.0;
+         if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
          wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {

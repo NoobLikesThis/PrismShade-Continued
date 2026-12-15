@@ -170,6 +170,8 @@ public:
       }
       return outputDepthSrv_.Get();
    }
+   // True when depth_shader_view() is a real surface the add-on can bind.
+   bool depth_shader_ready() const { return depth_shader_view() != nullptr; }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
@@ -209,6 +211,7 @@ private:
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;
    Pointer<ID3D11PixelShader> pixelPointDepth_;
+   Pointer<ID3D11PixelShader> pixelFinal_;
    Pointer<ID3D11SamplerState> sampler_;
    Pointer<ID3D11SamplerState> pointSampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
@@ -216,6 +219,8 @@ private:
    // Depth already written by copying the client's surface in, so the shader's
    // own SV_Depth write must not overwrite it.
    Pointer<ID3D11DepthStencilState> depthKeepState_;
+   // Depth disabled entirely for the colour-only final passes.
+   Pointer<ID3D11DepthStencilState> depthOffState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
