@@ -338,18 +338,32 @@ void OverlayFeed::receive_bridge()
       // rate when the client presented at 240.
       const ULONGLONG pollNow = GetTickCount64();
       std::uint64_t colour[8]{};
-      std::uint64_t colourAgain[8]{};
+      std::uint64_t colourAgain[5]{};
       SIZE_T colourRead = 0;
-      // The depth handoff is read in the same breath as the colour, and the pair
-      // must be stable across two reads: the client writes both in one call, so
-      // reading them apart is what let the two records describe different frames.
+      // Only the five identity words (handle, width, height, frame, format)
+      // are compared for stability. The seen/stage words beside them are
+      // rewritten by the producer after publish; including them made a poll
+      // that bracketed that write look torn and drop a frame.
       const bool colourStable =
          ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
-            colour, sizeof(colour), &colourRead) && colourRead == sizeof(colour)
+            colour, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
          && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
             colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
-         && std::memcmp(colour, colourAgain, sizeof(colour)) == 0;
+         && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
       if (colourStable) {
+         static ULONGLONG lastExtraPoll = 0;
+         if (pollNow - lastExtraPoll >= 8) {
+            lastExtraPoll = pollNow;
+            std::uint64_t extra[3]{};
+            SIZE_T extraRead = 0;
+            if (ReadProcessMemory(process,
+                   reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSeen),
+                   extra, sizeof(extra), &extraRead) && extraRead == sizeof(extra)) {
+               colour[5] = extra[0];
+               colour[6] = extra[1];
+               colour[7] = extra[2];
+            }
+         }
          // At 1 kHz the colour block is the only word that can change between
          // polls: the depth handoff only advances with a published pair (or the
          // composite fallback's 8 ms beat), so reading it on every poll spent

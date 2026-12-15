@@ -459,7 +459,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
    const bool manualEffects = frameGeneration_ && gAddonRenderEffects != nullptr
       && gAddonEffectsEnabled != nullptr && gAddonEffectsEnabled() != 0;
    if (manualEffects && frame.index == copiedIndex_ && color_ && colorView_
-       && generation_ == frame.generation && session_ == frame.session) return true;
+       && generation_ == frame.generation && session_ == frame.session) {
+      ++importOk_;
+      return true;
+   }
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
    release_held_colour();
