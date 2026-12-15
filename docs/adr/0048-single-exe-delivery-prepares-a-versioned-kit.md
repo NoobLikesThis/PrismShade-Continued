@@ -24,6 +24,10 @@ The launcher validates that kit, uses it for the session, and skips folder selec
 onboarding. This changes delivery only; it does not change capture, the runtime loader,
 watcher startup policy or the ordinary game's launch behavior.
 
+The spoofed single-file build also carries the app-local VC++ runtime DLLs
+(`vcruntime140`, `vcruntime140_1`, `msvcp140`, `msvcp140_1`, `msvcp140_2`) beside
+the kit images inside the encrypted payload, so testers need no separate redist.
+
 The supplied effects JSON remains the catalog authority. Present repository collections
 with independent and global multi-selection. Download chosen FX files with their upstream
 archive's headers, textures and notices; preserve source identity for repeated filenames.

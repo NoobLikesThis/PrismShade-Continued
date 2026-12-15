@@ -339,6 +339,29 @@ Live evidence from the pass: `SYNC depth=colour=120/s seen=120/s lag-binds=0 src
 errors 0; `ReShade.plog` ~10 KB; overlay log a few KB/min. Measurements cover only what
 was run; no output-scale/frame-gen numbers are claimed.
 
+### 10. Cold-start depth arming waits for the client swapchain
+
+The launcher arms depth from `prismshade-injector.exe mapdisguised` followed by
+`patchom`. Roblox creates its loading window before its D3D swapchain, so a launch
+started immediately by the app found no swapchain in bring-up (`MANUALMAP section
+bring-up no-chain`, `PATCHOM swapchain not-found`), left the stub Present hook
+unarmed with a zero chain, and the overlay fell back to window capture with no
+client depth (`depth pipe failed`, `COLOUR bridge=absent`). Restarting the app
+against an already-warm client is why toggling output scale appeared to fix it;
+the swapchain size itself was unchanged (1920x1080 in both modes).
+
+`MSManualMap.cpp` now retries `manual_map_find_swapchain` in both
+`manual_map_bringup_section` and `manual_map_patch_om` (60 attempts, 500 ms apart,
+logged as `swapchain-wait`), and `patchom` only applies the Present tables once a
+chain is resolved and returns non-zero otherwise. Verified on a cold launch from
+the installer: the bridge came up live, `COLOUR stage=13`, `CAPTURE released:
+client colour live`, `DEPTH source=shared`, `COLOUR source=client`.
+
+The installer built by `tools/build-spoofed.ps1` also embeds the app-local VC++
+runtime DLLs (`vcruntime140`, `vcruntime140_1`, `msvcp140`, `msvcp140_1`,
+`msvcp140_2`) beside the kit binaries so a fresh tester machine needs no separate
+redist.
+
 ## DLSS 5
 
 The launcher has a DLSS 5 page that downloads the feeder (pinned SHA-256), the

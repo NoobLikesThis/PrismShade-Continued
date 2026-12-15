@@ -6264,7 +6264,13 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    // depth dead for the session; the record body does not need the chain, it reads
    // the context off the call, so this continues without it instead.
    std::uint64_t swapchain = 0;
-   const bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+   bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+   for (int attempt = 0; attempt < 60 && !haveChain; ++attempt) {
+      Sleep(500);
+      haveChain = manual_map_find_swapchain(pid, &swapchain);
+      if (!haveChain && attempt % 10 == 9)
+         log("MANUALMAP section bring-up swapchain-wait attempts=%d\n", attempt + 1);
+   }
    if (!haveChain)
       log("MANUALMAP section bring-up no-chain (continuing without it)\n");
    auto *bridge = static_cast<std::uint8_t *>(VirtualAllocEx(process.get(), nullptr,
@@ -7196,6 +7202,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
       && bridge != 0;
    bool seedWritten = false;
+   bool previousChain = false;
    if (haveBridge) {
       // A re-arm can run while the hook is already live.  If a scan found no table
       // (slot 8 is now our body), the forward address has to be carried over:
@@ -7203,6 +7210,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t previousSeed[5]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
+      previousChain = haveSeed && previousSeed[3] != 0;
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
       const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
@@ -7241,18 +7249,28 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // fallback scan may fault; depth must never wait on it, which is exactly what
    // happened when this ran first - a failed scan cost the session its depth as
    // well as its colour.
+   bool chainResolved = previousChain;
    if (haveBridge) {
       std::uint64_t found = 0;
       std::uint64_t handoff = 0;
       if (read_handoff_swapchain(pid, &handoff)
           && validate_handoff_swapchain(process.get(), pid, handoff)) {
          found = handoff;
+         chainResolved = true;
          log("PATCHOM swapchain reused=1 object=0x%llx\n",
             static_cast<unsigned long long>(found));
       } else {
          log("PATCHOM swapchain reused=0 scan=1 candidate=0x%llx\n",
             static_cast<unsigned long long>(handoff));
-         if (manual_map_find_swapchain(pid, &found) && found != 0) {
+         bool scanned = manual_map_find_swapchain(pid, &found) && found != 0;
+         for (int attempt = 0; attempt < 60 && !scanned; ++attempt) {
+            Sleep(500);
+            scanned = manual_map_find_swapchain(pid, &found) && found != 0;
+            if (!scanned && attempt % 10 == 9)
+               log("PATCHOM swapchain-wait attempts=%d\n", attempt + 1);
+         }
+         if (scanned) {
+            chainResolved = true;
             log("PATCHOM swapchain-scan object=0x%llx\n",
                static_cast<unsigned long long>(found));
          } else {
@@ -7275,12 +7293,13 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       }
    }   // Last, and only with the seed in place: a hook that went live before
    // gHostSeed.originalPresent was written would answer E_FAIL on the first
-   // Present and take the client with it.
-   if (written && havePresentHook && seedWritten && !presentSlots.empty()) {
+   // Present and take the client with it.  Without a swapchain the stub's
+   // Present body has nothing to publish, so the hook stays unarmed.
+   if (written && havePresentHook && seedWritten && chainResolved && !presentSlots.empty()) {
       apply_present_tables(process.get(), presentSlots,
          static_cast<std::uint64_t>(imageBase) + presentHookRva);
    }
-   return written;
+   return written && chainResolved;
 }
 
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
