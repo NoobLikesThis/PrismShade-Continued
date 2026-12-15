@@ -195,3 +195,44 @@ Not verified live this pass: sharpen-only output scaling (`outputHeight=0`) and 
 generation (`frameGeneration=0`) had no live measurements. Still open: game-upscaler-owned
 depth, RTGI shader X3020, frame-gen live re-check, output-scale live check, cache pruning
 (not implemented), and the absence of an automated overlay frame-path test.
+
+## After 2026-12-15 performance pass
+
+Low-end GPU and steady-state CPU work on the overlay/client path:
+
+- **Frame generation.** Restored to 2× per newly imported client frame (240 fps on a
+  120 fps client, higher-refresh displays take the full stream). The per-Present timing
+  gate was removed (Present() included the back-to-back pair's own DXGI queue wait and
+  switched off under load); idle draws of an already presented frame no longer issue a
+  duplicate interpolated Present. Live: 240 fps present for 120 fps capture, and the
+  overlay frame rate matches 2× the game rate in the menu.
+- **Final pass shader.** Skips the depth fetch when SV_Depth is masked (no binding,
+  copied depth, interpolated Present); when source and depth are 1:1 it uses direct
+  `Texture2D.Load` texel fetches for scene, previous and depth instead of bilinear/point
+  sampling. The depth sample maps the client scene viewport sub-rect (`depthRect`) into
+  the full-screen output.
+- **Dynamic-resolution depth.** The host also patches the live `RSSetViewports` slot
+  (44) to the stub's `DxCacheRsSetViewports` forwarder. It records the viewport against
+  the depth view bound when the call arrives and publishes it with each pair in
+  `kSceneViewport`; depthless post/UI viewports are ignored, so a quality-change
+  half-resolution viewport no longer leaves depth in the corner. Live observed viewport
+  values changed during DRS (1920x1080, 1830x1029, 1809x1017, 1871x1053) while depth
+  stayed normal; normal sessions publish 1920x1080+0+0 and pair frames evenly.
+- **Overlay loop / feed.** The client-colour loop waits on a new bridge-colour auto-reset
+  event plus a high-resolution timer instead of spinning `Sleep(0)` (~250 passes/s to
+  ~126); hidden windows skip drawing; duplicate idle Presents are skipped unless the
+  menu, reveal, preview or recorder needs them. The bridge thread checks the pass-order
+  flag file once a second (was 125/s while no file existed), reduces per-poll RPM reads to
+  the colour block with paired depth/gpu reads only on new frames, and reads the colour
+  result at 1 Hz.
+- **Client stub.** Caches the last depth/target view shape with retained references;
+  stops rewriting the DSV table entry count for an already recorded view; skips the OM
+  publish block when this Present's pair was already published for the same depth view;
+  writes the sync pair only when changed; handles ring-shape requests with a local pending
+  flag instead of a shared read per OM call; and the MSAA depth resolve now renders
+  directly into the shared depth slot instead of a resolve target plus full-frame copy.
+- **Launcher / controller.** Snow no longer repaints when the launcher loses focus (the
+  canvas freezes on its last frame); the depth supervisor checks only the armed pid
+  once a client is running instead of enumerating every process twice a second.
+- **Diagnostics.** All temporary probes were removed; `frame-gen-now` reports whether
+  that draw issued an interpolated Present, while idle duplicate draws report 0.

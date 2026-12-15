@@ -2869,8 +2869,110 @@ struct HostSeed {
    std::uint64_t originalOm;     // slot 33, OMSetRenderTargetsAndUnorderedAccessViews
    std::uint64_t swapchain;      // the client's live IDXGISwapChain object
    std::uint64_t originalPresent;// its real Present, for the colour detour to forward to
+   std::uint64_t originalRsSetViewports; // slot 44, RSSetViewports
 };
 extern "C" __declspec(dllexport) HostSeed gHostSeed{};
+
+// The scene viewport the client rendered into, recorded from RSSetViewports
+// calls (the immediate context cannot be queried from inside the OM hook: that
+// crashed the client).  Keyed by the depth view bound at the time, since shadow
+// atlases and other passes set their own viewports on their own depth views.
+struct ViewportRecord {
+   void *dsv = nullptr;
+   std::uint64_t left = 0;
+   std::uint64_t top = 0;
+   std::uint64_t right = 0;
+   std::uint64_t bottom = 0;
+};
+constexpr unsigned kViewportRecordSlots = 8;
+static ViewportRecord gViewportRecords[kViewportRecordSlots];
+static unsigned gViewportNextSlot = 0;
+// Only a viewport set while a depth view is bound belongs to that depth view.
+// A depthless render pass (post-processing, UI) sets its own viewport while no
+// depth is bound; associating that with the next depth bind overwrote the scene
+// viewport with a half-size/thumbnail rect.
+static void remember_viewport(void *dsv, std::uint64_t left, std::uint64_t top,
+   std::uint64_t right, std::uint64_t bottom)
+{
+   if (dsv == nullptr || right <= left || bottom <= top) return;
+   for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
+      if (gViewportRecords[i].dsv == dsv) {
+         gViewportRecords[i].left = left;
+         gViewportRecords[i].top = top;
+         gViewportRecords[i].right = right;
+         gViewportRecords[i].bottom = bottom;
+         return;
+      }
+   }
+   for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
+      if (gViewportRecords[i].dsv == nullptr) {
+         gViewportRecords[i].dsv = dsv;
+         gViewportRecords[i].left = left;
+         gViewportRecords[i].top = top;
+         gViewportRecords[i].right = right;
+         gViewportRecords[i].bottom = bottom;
+         return;
+      }
+   }
+   ViewportRecord &slot = gViewportRecords[gViewportNextSlot++ % kViewportRecordSlots];
+   slot.dsv = dsv;
+   slot.left = left;
+   slot.top = top;
+   slot.right = right;
+   slot.bottom = bottom;
+}
+
+static void publish_scene_viewport(std::uintptr_t page, void *depth,
+   std::uint64_t width, std::uint64_t height)
+{
+   std::uint64_t rect[4] = {0, 0, width, height};
+   if (depth != nullptr && width != 0 && height != 0) {
+      for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
+         const ViewportRecord &slot = gViewportRecords[i];
+         if (slot.dsv != depth) continue;
+         std::uint64_t left = slot.left > width ? width : slot.left;
+         std::uint64_t top = slot.top > height ? height : slot.top;
+         std::uint64_t right = slot.right > width ? width : slot.right;
+         std::uint64_t bottom = slot.bottom > height ? height : slot.bottom;
+         if (right > left && bottom > top) {
+            rect[0] = left;
+            rect[1] = top;
+            rect[2] = right;
+            rect[3] = bottom;
+         }
+         break;
+      }
+   }
+   auto *out = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kSceneViewport);
+   out[0] = rect[0];
+   out[1] = rect[1];
+   out[2] = rect[2];
+   out[3] = rect[3];
+}
+
+using RsSetViewportsFn = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+   const D3D11_VIEWPORT *);
+
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheRsSetViewports(
+   ID3D11DeviceContext *context, UINT count, const D3D11_VIEWPORT *viewports)
+{
+   if (count >= 1 && viewports != nullptr) {
+      const D3D11_VIEWPORT &v = viewports[0];
+      if (v.Width > 0.0f && v.Height > 0.0f) {
+         const float leftF = v.TopLeftX > 0.0f ? v.TopLeftX + 0.5f : 0.0f;
+         const float topF = v.TopLeftY > 0.0f ? v.TopLeftY + 0.5f : 0.0f;
+         const std::uint64_t left = static_cast<std::uint64_t>(leftF);
+         const std::uint64_t top = static_cast<std::uint64_t>(topF);
+         const std::uint64_t right = left + static_cast<std::uint64_t>(v.Width + 0.5f);
+         const std::uint64_t bottom = top + static_cast<std::uint64_t>(v.Height + 0.5f);
+         void *bound = *reinterpret_cast<void *volatile *>(&gOmRecordDsv);
+         if (bound != nullptr) remember_viewport(bound, left, top, right, bottom);
+      }
+   }
+   const auto original = reinterpret_cast<RsSetViewportsFn>(
+      static_cast<std::uintptr_t>(gHostSeed.originalRsSetViewports));
+   if (original != nullptr) original(context, count, viewports);
+}
 
 static void publish_om_record()
 {
@@ -2955,6 +3057,59 @@ static bool texture_shape(ID3D11View *view, std::uint64_t *width, std::uint64_t 
    return true;
 }
 
+// The immediate context calls the OM body for every render-target bind, and the
+// frame-depth predicate asks the same depth view and colour target for their
+// shape every time.  Each lookup was GetResource + QueryInterface + GetDesc +
+// GetDesc on the client's render thread.  Cache the last depth view and target
+// view shape; holding a reference pins the view identity so a released address
+// cannot be reused behind the cache.
+struct ViewShapeCache {
+   ID3D11View *view = nullptr;
+   std::uint64_t width = 0;
+   std::uint64_t height = 0;
+   std::uint64_t format = 0;
+};
+static ViewShapeCache gDepthShapeCache;
+static ViewShapeCache gTargetShapeCache;
+
+static bool cached_texture_shape(ID3D11View *view, ViewShapeCache &cache,
+   std::uint64_t *width, std::uint64_t *height, std::uint64_t *format)
+{
+   if (view == nullptr) return false;
+   if (cache.view == view) {
+      *width = cache.width;
+      *height = cache.height;
+      *format = cache.format;
+      return true;
+   }
+   std::uint64_t measuredWidth = 0;
+   std::uint64_t measuredHeight = 0;
+   std::uint64_t measuredFormat = 0;
+   if (!texture_shape(view, &measuredWidth, &measuredHeight, &measuredFormat)) return false;
+   view->AddRef();
+   if (cache.view != nullptr) cache.view->Release();
+   cache.view = view;
+   cache.width = measuredWidth;
+   cache.height = measuredHeight;
+   cache.format = measuredFormat;
+   *width = measuredWidth;
+   *height = measuredHeight;
+   *format = measuredFormat;
+   return true;
+}
+
+static void release_view_shape_caches()
+{
+   if (gDepthShapeCache.view != nullptr) {
+      gDepthShapeCache.view->Release();
+      gDepthShapeCache.view = nullptr;
+   }
+   if (gTargetShapeCache.view != nullptr) {
+      gTargetShapeCache.view->Release();
+      gTargetShapeCache.view = nullptr;
+   }
+}
+
 static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *depth,
    UINT count, ID3D11RenderTargetView *const *targets)
 {
@@ -2971,10 +3126,10 @@ static void record_dsv(ID3D11DeviceContext *context, ID3D11DepthStencilView *dep
    std::uint64_t freeSlot = 8;
    for (std::uint64_t i = 0; i < 8; ++i) {
       const std::uint64_t slot = table[i * 6];
-      if (slot == view) {
-         table[i * 6 + 4] = table[i * 6 + 4] + 1;
-         return;
-      }
+      // Once a view is in the table it stays; the count write on every bind was
+      // a shared-page store per render-target call for a diagnostic no reader
+      // consumes.  The first sighting records the shape and score.
+      if (slot == view) return;
       if (slot == 0 && freeSlot == 8) freeSlot = i;
    }
    if (freeSlot == 8) return;
@@ -3007,7 +3162,7 @@ static bool is_frame_depth(ID3D11DepthStencilView *depth, UINT count,
 {
    if (depth == nullptr || count == 0 || targets == nullptr) return false;
    std::uint64_t width = 0, height = 0, format = 0;
-   if (!texture_shape(depth, &width, &height, &format)) return false;
+   if (!cached_texture_shape(depth, gDepthShapeCache, &width, &height, &format)) return false;
    // A shadow pass binds its own colour target at its own size, so matching the
    // colour target alone accepts a 128x128 cascade - and that is what reached the
    // overlay, which then had no frame depth to show.  The frame's depth is large
@@ -3015,7 +3170,8 @@ static bool is_frame_depth(ID3D11DepthStencilView *depth, UINT count,
    if (width < 640 || height < 360) return false;
    if (width == height) return false;
    std::uint64_t targetWidth = 0, targetHeight = 0, targetFormat = 0;
-   if (!texture_shape(targets[0], &targetWidth, &targetHeight, &targetFormat)) return false;
+   if (!cached_texture_shape(targets[0], gTargetShapeCache, &targetWidth, &targetHeight, &targetFormat))
+      return false;
    return targetWidth == width && targetHeight == height;
 }
 
@@ -3089,8 +3245,9 @@ static ID3D11Texture2D *gGpuShared[kGpuDepthSlots] = {};
 static HANDLE gGpuToken[kGpuDepthSlots] = {};
 // Which slot the last publish carried; publish_gpu_handoff reads it.
 static unsigned gGpuPublishedSlot = 0;
-// Single-sample destination for the multisampled (graphics 9 and 10) case.
-static ID3D11Texture2D *gGpuResolved = nullptr;
+// The multisampled resolve renders straight into the shared depth slot, so one
+// full-frame GPU copy per frame is gone; the RTVs live with the depth ring.
+static ID3D11RenderTargetView *gGpuSharedRtv[kGpuDepthSlots] = {};
 static bool gGpuMultisampled = false;
 // A graphics-level change rebuilds the depth at a new shape, but the client also
 // binds two views of the same frame in alternating order.  Counting only
@@ -3176,14 +3333,10 @@ static ID3D11PixelShader *gMsaaPs = nullptr;
 static ID3D11RasterizerState *gMsaaRaster = nullptr;
 static ID3D11Device *gMsaaDevice = nullptr;
 static ID3D11DeviceContext *gMsaaDeferred = nullptr;
-// The resolve's SRV and RTV used to be created and released every frame.  Cache
-// them by source/target identity and release on device change or when the
-// resolved target is rebuilt; the source/target references pin the identity so
-// a freed address cannot be reused behind the cache.
+// The resolve's source SRV is cached by source identity and released on device
+// change; the output RTV belongs to the shared depth slot being filled.
 static ID3D11ShaderResourceView *gMsaaSrv = nullptr;
 static ID3D11Texture2D *gMsaaSrvSource = nullptr;
-static ID3D11RenderTargetView *gMsaaRtv = nullptr;
-static ID3D11Texture2D *gMsaaRtvTarget = nullptr;
 
 static void release_msaa_srv()
 {
@@ -3191,21 +3344,15 @@ static void release_msaa_srv()
    if (gMsaaSrvSource != nullptr) { gMsaaSrvSource->Release(); gMsaaSrvSource = nullptr; }
 }
 
-static void release_msaa_rtv()
-{
-   if (gMsaaRtv != nullptr) { gMsaaRtv->Release(); gMsaaRtv = nullptr; }
-   if (gMsaaRtvTarget != nullptr) { gMsaaRtvTarget->Release(); gMsaaRtvTarget = nullptr; }
-}
-
 static void release_msaa_views()
 {
    release_msaa_srv();
-   release_msaa_rtv();
 }
 
 static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *source,
-   ID3D11Texture2D *target, UINT width, UINT height)
+   ID3D11RenderTargetView *output, UINT width, UINT height)
 {
+   if (output == nullptr) return false;
    ID3D11Device *device = nullptr;
    source->GetDevice(&device);
    if (device == nullptr) return false;
@@ -3245,22 +3392,7 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
          return false;
       }
    }
-   if (gMsaaRtvTarget != target) {
-      release_msaa_rtv();
-      target->AddRef();
-      gMsaaRtvTarget = target;
-      D3D11_RENDER_TARGET_VIEW_DESC targetView{};
-      targetView.Format = DXGI_FORMAT_R32_FLOAT;
-      targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-      targetView.Texture2D.MipSlice = 0;
-      if (FAILED(gMsaaDevice->CreateRenderTargetView(target, &targetView, &gMsaaRtv))
-          || gMsaaRtv == nullptr) {
-         release_msaa_rtv();
-         return false;
-      }
-   }
    ID3D11ShaderResourceView *input = gMsaaSrv;
-   ID3D11RenderTargetView *output = gMsaaRtv;
 
    const D3D11_VIEWPORT viewport{0.0f, 0.0f, static_cast<FLOAT>(width),
       static_cast<FLOAT>(height), 0.0f, 1.0f};
@@ -3394,22 +3526,22 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    }
    if (!sameShape) {
       for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
+         if (gGpuSharedRtv[i] != nullptr) {
+            gGpuSharedRtv[i]->Release();
+            gGpuSharedRtv[i] = nullptr;
+         }
          if (gGpuShared[i] != nullptr) {
             gGpuShared[i]->Release();
             gGpuShared[i] = nullptr;
          }
          gGpuToken[i] = nullptr;
       }
-      if (gGpuResolved != nullptr) {
-         release_msaa_rtv();
-         gGpuResolved->Release();
-         gGpuResolved = nullptr;
-      }
       D3D11_TEXTURE2D_DESC shared = desc;
       shared.Width = outWidth;
       shared.Height = outHeight;
       shared.Usage = D3D11_USAGE_DEFAULT;
-      shared.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      shared.BindFlags = D3D11_BIND_SHADER_RESOURCE
+         | (multisampled ? D3D11_BIND_RENDER_TARGET : 0u);
       shared.CPUAccessFlags = 0;
       shared.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
       shared.ArraySize = 1;
@@ -3428,15 +3560,14 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
                   dxgi->GetSharedHandle(&gGpuToken[i]);
                   dxgi->Release();
                }
+               if (multisampled) {
+                  D3D11_RENDER_TARGET_VIEW_DESC targetView{};
+                  targetView.Format = DXGI_FORMAT_R32_FLOAT;
+                  targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                  targetView.Texture2D.MipSlice = 0;
+                  device->CreateRenderTargetView(gGpuShared[i], &targetView, &gGpuSharedRtv[i]);
+               }
             }
-         }
-         if (multisampled) {
-            D3D11_TEXTURE2D_DESC resolved = shared;
-            resolved.Width = desc.Width;
-            resolved.Height = desc.Height;
-            resolved.MiscFlags = 0;
-            resolved.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-            device->CreateTexture2D(&resolved, nullptr, &gGpuResolved);
          }
          device->Release();
       }
@@ -3453,24 +3584,19 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
       return false;
    }
    if (multisampled) {
-      if (gGpuResolved == nullptr) {
+      if (gGpuSharedRtv[slot] == nullptr) {
          note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 2);
          texture->Release();
          return false;
       }
-      if (!resolve_msaa_depth(context, texture, gGpuResolved, desc.Width, desc.Height)) {
+      // Resolve directly into the shared slot: one full-frame pass instead of a
+      // resolve pass plus an 8 MB CopyResource to the shared ring every frame.
+      if (!resolve_msaa_depth(context, texture, gGpuSharedRtv[slot], desc.Width, desc.Height)) {
          note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 5);
          texture->Release();
          return false;
       }
       note_msaa(desc.Format, desc.SampleDesc.Count, desc.Width, desc.Height, 4);
-      if (outWidth != desc.Width || outHeight != desc.Height) {
-         const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
-            static_cast<UINT>(rectRight), static_cast<UINT>(rectBottom), 1 };
-         context->CopySubresourceRegion(dest, 0, 0, 0, 0, gGpuResolved, 0, &box);
-      } else {
-         context->CopyResource(dest, gGpuResolved);
-      }
    } else {
       if (outWidth != desc.Width || outHeight != desc.Height) {
          const D3D11_BOX box{ static_cast<UINT>(rectLeft), static_cast<UINT>(rectTop), 0,
@@ -3511,6 +3637,14 @@ static std::uint64_t gColourFrames = 0;
 // Set once a Present copy has actually published: only then may the composited
 // fallback stand down.  A patched-but-never-entered table must not kill colour.
 static volatile LONG gPresentColourLive = 0;
+// Set by the Present body when the outgoing ring shape does not match the
+// presented buffer; gpu_copy_colour only needs to read the shared request word
+// while this local flag says a rebuild is pending.  Without it every OM bind
+// paid a cross-process read of kColourWant.
+static volatile LONG gColourWantPending = 0;
+// The Present count whose colour/depth pair was last published, so later OM
+// binds of the same present with the same depth view skip the publish block.
+static volatile LONG gPairedPresents = -1;
 // Set on the first entry to the Present body, whether or not it could copy:
 // from then on the OM path stops publishing so the ring holds one source only.
 static volatile LONG gPresentColourArmed = 0;
@@ -3572,6 +3706,11 @@ static void publish_colour_source(std::uintptr_t page, std::uint64_t source)
 // client's own frame count, colour counts the copies that actually landed.
 static void publish_colour_sync(std::uintptr_t page)
 {
+   static std::uint64_t lastDepth = ~static_cast<std::uint64_t>(0);
+   static std::uint64_t lastColour = ~static_cast<std::uint64_t>(0);
+   if (lastDepth == gGpuFrames && lastColour == gColourFrames) return;
+   lastDepth = gGpuFrames;
+   lastColour = gColourFrames;
    auto *sync = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourSync);
    sync[0] = gGpuFrames;
    sync[1] = gColourFrames;
@@ -3671,7 +3810,10 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *t
 {
    const std::uint64_t want = *reinterpret_cast<volatile std::uint64_t *>(
       base + ::psbridge::kColourWant);
-   if (want == 0) return;
+   if (want == 0) {
+      gColourWantPending = 0;
+      return;
+   }
    static std::uint64_t lastWant = 0;
    static std::uint64_t lastWantTick = 0;
    if (want == lastWant && now - lastWantTick <= 500) return;
@@ -3699,6 +3841,7 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *t
       note_colour_stage(created ? 18 : 5, want);
    }
    *reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kColourWant) = 0;
+   gColourWantPending = 0;
 }
 
 static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView *target)
@@ -3708,14 +3851,21 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // pay a COM GetType per bind: only a pending ring-shape request from Present
    // (resize, F11) still needs work here.
    if (gPresentColourLive != 0) {
+      if (gColourWantPending == 0) return;
       const std::uint64_t liveBase = gHostSeed.bridgeBase != 0
          ? gHostSeed.bridgeBase : gBridge.base;
       const std::uint64_t liveSize = gHostSeed.bridgeBase != 0
          ? gHostSeed.bridgeSize : gBridge.size;
-      if (liveBase == 0 || liveSize < ::psbridge::kColourWant + sizeof(std::uint64_t)) return;
+      if (liveBase == 0 || liveSize < ::psbridge::kColourWant + sizeof(std::uint64_t)) {
+         gColourWantPending = 0;
+         return;
+      }
       const std::uint64_t want = *reinterpret_cast<volatile std::uint64_t *>(
          static_cast<std::uintptr_t>(liveBase) + ::psbridge::kColourWant);
-      if (want == 0) return;
+      if (want == 0) {
+         gColourWantPending = 0;
+         return;
+      }
       if (target != nullptr) {
          maintain_present_ring(static_cast<std::uintptr_t>(liveBase), target, GetTickCount64());
       }
@@ -3733,7 +3883,7 @@ static void gpu_copy_colour(ID3D11DeviceContext *context, ID3D11RenderTargetView
    // where creating a surface is safe and legal - and before the early return
    // below, because once Present is live this path returns at once and the
    // request would otherwise never be seen.
-   if (target != nullptr) maintain_present_ring(base, target, GetTickCount64());
+   if (gColourWantPending != 0 && target != nullptr) maintain_present_ring(base, target, GetTickCount64());
    // Present is authoritative once it has published even once.  The fallback
    // must never write the same ring again: two producers alternating into the
    // same three surfaces is what made the picture look like the composited
@@ -4096,7 +4246,10 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       context->AddRef();
       InterlockedExchangePointer(reinterpret_cast<void **>(&gPresentContext), context);
    }
-   InterlockedExchangePointer(&gOmRecordDsv, static_cast<void *>(depth));
+   // These words are read by the host only for diagnostics/offset dumps; plain
+   // stores replace a lock prefix on every render-target bind.  The count stays
+   // atomic because it is a progress signal the host polls.
+   gOmRecordDsv = static_cast<void *>(depth);
    InterlockedIncrement(&gOmRecordCount);
    // The live table and its clear entry, read off the context the client handed
    // us.  Slot 33 is this body once the host has patched, so the forward target
@@ -4104,15 +4257,18 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    if (context != nullptr) {
       void **liveTable = *reinterpret_cast<void ***>(context);
       if (liveTable != nullptr) {
-         InterlockedExchangePointer(&gOmTable, static_cast<void *>(liveTable));
-         InterlockedExchangePointer(&gOmClear, liveTable[kOmClearSlot]);
+         void *clear = liveTable[kOmClearSlot];
+         if (gOmTable != static_cast<void *>(liveTable) || gOmClear != clear) {
+            gOmTable = static_cast<void *>(liveTable);
+            gOmClear = clear;
+         }
       }
    }
    auto original = gOriginalOmRecord;
    if (original == nullptr && gHostSeed.originalOm != 0)
       original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
-   if (original != nullptr)
-      InterlockedExchangePointer(&gOmForward, reinterpret_cast<void *>(original));
+   if (original != nullptr && gOmForward != reinterpret_cast<void *>(original))
+      gOmForward = reinterpret_cast<void *>(original);
    publish_om_record();
    record_dsv(context, depth, count, targets);
    // Once a view has been published it stays the published one, so a frame that
@@ -4137,7 +4293,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          || (depth != nullptr && depth == gPublishedView);
       if (frame) {
          std::uint64_t width = 0, height = 0, format = 0;
-         if (texture_shape(depth, &width, &height, &format)) {
+         if (cached_texture_shape(depth, gDepthShapeCache, &width, &height, &format)) {
             frameArea = width * height;
             // A smaller target must never replace the frame's own depth, so the
             // largest one seen wins and stays until a larger one appears (a
@@ -4158,7 +4314,13 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       publishNow = false;
    }
-   if (publishNow) {
+   const bool alreadyPaired = publishNow && gPresentColourLive != 0 && depth == gPublishedView
+      && present_colour_count() == InterlockedCompareExchange(&gPairedPresents, 0, 0);
+   if (alreadyPaired) {
+      // This present's pair was published on an earlier OM bind with this same
+      // depth view; the rest of the frame's binds have nothing left to do.
+      gColourAfterFrameBind = true;
+   } else if (publishNow) {
       gPublishedView = depth;
       if (frameArea > gBestArea) gBestArea = frameArea;
       const std::uintptr_t page = static_cast<std::uintptr_t>(
@@ -4228,11 +4390,13 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
                if (paired) {
                   gGpuPublishedSlot = slot;
                   publish_gpu_handoff(page);
+                  publish_scene_viewport(page, depth, gGpuWidth, gGpuHeight);
                   publish_colour_handoff(page, slot);
                   publish_colour_source(page, 2);
                   ++gColourFrames;
                   copiedPresents = presents;
                   InterlockedExchange(&gPresentColourLive, 1);
+                  InterlockedExchange(&gPairedPresents, presents);
                   note_colour_stage(13, seen);
                }
             }         }         gColourAfterFrameBind = true;
@@ -4382,6 +4546,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
        && (desc.Width != gColourWidth || desc.Height != gColourHeight
            || desc.Format != gColourFormat)) {
       *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourWant) = seen;
+      gColourWantPending = 1;
    }
    if (!eligible
        || desc.Width != gColourWidth || desc.Height != gColourHeight
@@ -5316,10 +5481,13 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       gPresentContext = nullptr;
    }
    release_colour_ring();
+   release_view_shape_caches();
    release_msaa_views();
-   if (gGpuResolved != nullptr) {
-      gGpuResolved->Release();
-      gGpuResolved = nullptr;
+   for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
+      if (gGpuSharedRtv[i] != nullptr) {
+         gGpuSharedRtv[i]->Release();
+         gGpuSharedRtv[i] = nullptr;
+      }
    }
    if (gDevice != nullptr) {
       gDevice->Release();

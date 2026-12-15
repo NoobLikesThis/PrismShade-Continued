@@ -143,13 +143,12 @@ presentation, input, scene ownership and Windows execution still require
   `PRISMSHADE_UI_SCALE` is derived from the renderer's actual `present_size` and normally
   cleared (the add-on falls back to 1.0). Upscale (5-tap unsharp) and downscale (4-tap box)
   branches are mutually exclusive. Frame generation remains an independent feature:
-  each Present runs ReShade's effect chain, so the extra interpolated Present is only
-  issued while the last measured Present fits inside half the measured client frame
-  interval. With ReShade effects active and a heavy chain the real frame is presented
-  once at the client rate (log `frame-gen-now=0`); with effects off or a light chain
-  both Presents run (measured present 236 fps for a 118 fps client). The 2026-12-14
-  pass live-measured sharpen-only output scaling (`outputHeight=1440`, swapchain
-  1920x1080) and frame generation in both modes.
+  each newly imported client frame gets an interpolated Present before its real one
+  (2× client rate: 240 fps on a 120 fps client, with higher-refresh displays taking the
+  full stream). An idle draw of a frame already presented is not duplicated
+  (`frame-gen-now=0` only for a draw that did not interpolate), and each Present runs
+  ReShade's effect chain. The 2026-12-14 pass live-measured sharpen-only output scaling
+  (`outputHeight=1440`, swapchain 1920x1080) and frame generation in both modes.
 - **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
   rate-limited to at most 1 Hz in steady state; state changes log immediately and every
   field/transition is kept. The live capture check showed
@@ -162,6 +161,13 @@ presentation, input, scene ownership and Windows execution still require
   (the previously ignored `ScreenshotPath` key is fixed); ReShade's default screenshot key
   is PrintScreen. With the overlay capturable outside our own capture, external screenshots
   and display capture include the shader output and menu.
+
+Depth under dynamic resolution: the stub hooks the live `ID3D11DeviceContext`
+`RSSetViewports` slot (44) from the host, records the viewport against the depth view bound
+at the time, and publishes it beside each colour/depth pair in `kSceneViewport`. The
+overlay resamples the shared depth through that sub-rect (`depthRect` in the final-pass
+shader), so a temporarily reduced scene viewport after a graphics-quality change does not
+leave depth in the top-left corner of a full-size target.
 
 `prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host ReShade
 and is not launched by the manual workflow.

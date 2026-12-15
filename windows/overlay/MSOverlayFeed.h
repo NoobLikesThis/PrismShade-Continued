@@ -64,6 +64,9 @@ public:
    // The client's own colour, published into the bridge page.  Fresh or false;
    // a dead producer never counts as a frame.
    bool bridge_color(ColorFrame &frame);
+   // Auto-reset event pulsed when a new bridge colour frame lands; the render
+   // loop waits on it instead of spinning on Sleep(0) between client frames.
+   HANDLE bridge_color_event() const { return bridgeColorEvent_.get(); }
    bool depth(DepthHeader &header, std::vector<float> &pixels);
    // The client's scene viewport, for Dynamic Resolution Scaling.  Full-size
    // means the scene covers the target and no remap is needed.
@@ -90,6 +93,7 @@ private:
    void receive_bridge();
    DWORD process_;
    Handle stopped_;
+   Handle bridgeColorEvent_;
    std::thread colorWorker_;
    std::thread depthWorker_;
    std::thread bridgeWorker_;

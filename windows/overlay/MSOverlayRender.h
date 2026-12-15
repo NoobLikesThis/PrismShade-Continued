@@ -60,6 +60,34 @@ public:
          previousColorView_.Reset();
       }
    }
+   // The scene viewport the client rendered the 3D depth into, in depth-target
+   // pixels (dynamic resolution: top-left sub-rect of a full-size target).
+   void set_scene_depth_rect(std::uint64_t left, std::uint64_t top,
+      std::uint64_t right, std::uint64_t bottom)
+   {
+      if (right <= left || bottom <= top || pairedDepthWidth_ == 0 || pairedDepthHeight_ == 0) {
+         depthRectUV_[0] = 0.0f;
+         depthRectUV_[1] = 0.0f;
+         depthRectUV_[2] = 1.0f;
+         depthRectUV_[3] = 1.0f;
+         return;
+      }
+      if (right > pairedDepthWidth_) right = pairedDepthWidth_;
+      if (bottom > pairedDepthHeight_) bottom = pairedDepthHeight_;
+      if (right <= left || bottom <= top) {
+         depthRectUV_[0] = 0.0f;
+         depthRectUV_[1] = 0.0f;
+         depthRectUV_[2] = 1.0f;
+         depthRectUV_[3] = 1.0f;
+         return;
+      }
+      const float width = static_cast<float>(pairedDepthWidth_);
+      const float height = static_cast<float>(pairedDepthHeight_);
+      depthRectUV_[0] = static_cast<float>(left) / width;
+      depthRectUV_[1] = static_cast<float>(top) / height;
+      depthRectUV_[2] = static_cast<float>(right - left) / width;
+      depthRectUV_[3] = static_cast<float>(bottom - top) / height;
+   }
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw actually issued the interpolated Present. With
    // ReShade effects on, each Present runs the effect chain, so the extra
@@ -176,7 +204,10 @@ private:
    Pointer<IDXGISwapChain1> swap_;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
+   Pointer<ID3D11PixelShader> pixelPoint_;
+   Pointer<ID3D11PixelShader> pixelPointDepth_;
    Pointer<ID3D11SamplerState> sampler_;
+   Pointer<ID3D11SamplerState> pointSampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
    Pointer<ID3D11DepthStencilState> depthState_;
    // Depth already written by copying the client's surface in, so the shader's
@@ -226,6 +257,8 @@ private:
       // The depth surface from the same stub ring slot, published with this
       // colour handle: both describe one client frame.
       std::uint64_t depthHandle = 0;
+      UINT depthWidth = 0;
+      UINT depthHeight = 0;
       Pointer<ID3D11Texture2D> depthShared;
       Pointer<ID3D11ShaderResourceView> depthView;
    };
@@ -236,6 +269,9 @@ private:
    // The paired depth surface of the client frame currently imported.
    Pointer<ID3D11Texture2D> pairedDepthTexture_;
    Pointer<ID3D11ShaderResourceView> pairedDepthSrv_;
+   UINT pairedDepthWidth_ = 0;
+   UINT pairedDepthHeight_ = 0;
+   float depthRectUV_[4] = {0.0f, 0.0f, 1.0f, 1.0f};
    void release_held_colour();
    // One black pixel, sampled when no frame has arrived. ReShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
@@ -257,7 +293,18 @@ private:
    bool haveMotion_ = false;
    bool interpolation_safe();
    bool ensure_previous_color();
+   // Shape of color_, updated where the source texture is set, so the per-frame
+   // lazy copy check does not issue two COM GetDesc calls every frame.
+   UINT colorWidth_ = 0;
+   UINT colorHeight_ = 0;
+   DXGI_FORMAT colorFormat_ = DXGI_FORMAT_UNKNOWN;
+   bool previousColorPresent_ = false;
+   UINT previousColorWidth_ = 0;
+   UINT previousColorHeight_ = 0;
+   DXGI_FORMAT previousColorFormat_ = DXGI_FORMAT_UNKNOWN;
    bool frameGeneration_ = false;
+   std::uint64_t colorSequence_ = 0;
+   std::uint64_t lastDrawnSequence_ = 0;
    bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;

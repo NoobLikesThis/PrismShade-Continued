@@ -1,6 +1,7 @@
 #include "MSOverlayRender.h"
 
 #include <d3dcompiler.h>
+#include <algorithm>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -133,11 +134,17 @@ Texture2D<float4> scene : register(t0);
 Texture2D<float> rawDepth : register(t1);
 Texture2D<float4> previous : register(t2);
 SamplerState linearSampler : register(s0);
+SamplerState pointSampler : register(s1);
 cbuffer Screen : register(b0) {
    float2 screenSize;
    float2 sharpen;
    float2 inverseTexel;
+   // blend.x is the cross-fade amount; blend.y samples the depth attachment.
    float2 blend;
+   // Sub-rect of the depth texture the 3D scene was rendered into, normalised:
+   // under dynamic resolution the scene sits in the top-left corner of a
+   // full-size target and is upscaled when compositing.
+   float4 depthRect;
 };
 struct V { float4 position : SV_Position; float2 uv : TEXCOORD0; };
 V vs(uint index : SV_VertexID) {
@@ -147,18 +154,35 @@ V vs(uint index : SV_VertexID) {
    return output;
 }
 struct P { float4 color : SV_Target; float depth : SV_Depth; };
+#ifdef SCENE_POINT
+float3 sceneAt(float2 uv, int2 pixel, int2 limit) {
+   return scene.Load(int3(clamp(pixel, int2(0, 0), limit), 0)).rgb;
+}
+float3 previousAt(float2 uv, int2 pixel, int2 limit) {
+   return previous.Load(int3(clamp(pixel, int2(0, 0), limit), 0)).rgb;
+}
+#else
+float3 sceneAt(float2 uv, int2 pixel, int2 limit) {
+   return scene.Sample(linearSampler, uv).rgb;
+}
+float3 previousAt(float2 uv, int2 pixel, int2 limit) {
+   return previous.Sample(linearSampler, uv).rgb;
+}
+#endif
 P ps(V input) {
    P output;
    float2 uv = input.position.xy / screenSize;
-   float3 base = scene.Sample(linearSampler, uv).rgb;
+   const int2 pixel = int2(input.position.xy);
+   const int2 limit = int2(screenSize) - int2(1, 1);
+   float3 base = sceneAt(uv, pixel, limit);
    // sharpen.x is 1 when the output is larger than the capture: a light unsharp
    // mask over the bilinear upscale. Four extra taps, no extra target, and it puts
    // back the edge definition bilinear alone loses at 1.5x and 2x.
    if (sharpen.x > 0.5) {
-      float3 left = scene.Sample(linearSampler, uv - float2(inverseTexel.x, 0)).rgb;
-      float3 right = scene.Sample(linearSampler, uv + float2(inverseTexel.x, 0)).rgb;
-      float3 up = scene.Sample(linearSampler, uv - float2(0, inverseTexel.y)).rgb;
-      float3 down = scene.Sample(linearSampler, uv + float2(0, inverseTexel.y)).rgb;
+      float3 left = sceneAt(uv - float2(inverseTexel.x, 0), pixel + int2(-1, 0), limit);
+      float3 right = sceneAt(uv + float2(inverseTexel.x, 0), pixel + int2(1, 0), limit);
+      float3 up = sceneAt(uv - float2(0, inverseTexel.y), pixel + int2(0, -1), limit);
+      float3 down = sceneAt(uv + float2(0, inverseTexel.y), pixel + int2(0, 1), limit);
       float3 blurred = (left + right + up + down) * 0.25;
       base = saturate(base + (base - blurred) * 0.6);
    }
@@ -167,39 +191,61 @@ P ps(V input) {
    // Mutually exclusive with the upscale sharpen: downscale is box only,
    // upscale is unsharp only.
    else if (sharpen.y > 0.5) {
-      float3 a = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
-      float3 b = scene.Sample(linearSampler, uv + float2(inverseTexel.x, -inverseTexel.y) * 0.5).rgb;
-      float3 c = scene.Sample(linearSampler, uv + float2(-inverseTexel.x, inverseTexel.y) * 0.5).rgb;
-      float3 d = scene.Sample(linearSampler, uv + float2(inverseTexel.x, inverseTexel.y) * 0.5).rgb;
+      float3 a = sceneAt(uv + float2(-inverseTexel.x, -inverseTexel.y) * 0.5, pixel, limit);
+      float3 b = sceneAt(uv + float2(inverseTexel.x, -inverseTexel.y) * 0.5, pixel, limit);
+      float3 c = sceneAt(uv + float2(-inverseTexel.x, inverseTexel.y) * 0.5, pixel, limit);
+      float3 d = sceneAt(uv + float2(inverseTexel.x, inverseTexel.y) * 0.5, pixel, limit);
       base = (a + b + c + d) * 0.25;
    }
    output.color = float4(base, 1);
-   output.depth = rawDepth.Sample(linearSampler, uv);
+   // Skip the depth fetch when the attachment keeps its existing depth (no
+   // binding, a copied depth, or the interpolated present whose SV_Depth is
+   // masked).  Full-size 1:1 depth uses a direct texel load; scaling and
+   // sub-rect depth keep the linear sampler.
+#ifdef DEPTH_POINT
+   output.depth = blend.y > 0.5 ? rawDepth.Load(int3(clamp(pixel, int2(0, 0), limit), 0)) : 0.0;
+#else
+   float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
+   output.depth = blend.y > 0.5 ? rawDepth.Sample(linearSampler, depthUv) : 0.0;
+#endif
    // Interpolated present: the previous captured frame blended under this one.
    // A cross-fade, not motion compensation - it smooths panning and shows a
    // double image on anything fast, which is the quality gate this has to pass.
    if (blend.x > 0.001) {
-      float3 earlier = previous.Sample(linearSampler, uv).rgb;
+      float3 earlier = previousAt(uv, pixel, limit);
       output.color.rgb = lerp(base, earlier, blend.x);
    }
    return output;
 })";
    Pointer<ID3DBlob> vertexCode;
    Pointer<ID3DBlob> pixelCode;
+   Pointer<ID3DBlob> pixelPointCode;
+   Pointer<ID3DBlob> pixelPointDepthCode;
    Pointer<ID3DBlob> errors;
+   const D3D_SHADER_MACRO pointMacros[] = {{"SCENE_POINT", "1"}, {nullptr, nullptr}};
+   const D3D_SHADER_MACRO pointDepthMacros[] = {
+      {"SCENE_POINT", "1"}, {"DEPTH_POINT", "1"}, {nullptr, nullptr}};
    if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
       D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointMacros, nullptr, "ps", "ps_5_0",
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
    if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
-      || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))) return false;
+      || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(pixelPointCode->GetBufferPointer(), pixelPointCode->GetBufferSize(), nullptr, pixelPoint_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(pixelPointDepthCode->GetBufferPointer(), pixelPointDepthCode->GetBufferSize(), nullptr, pixelPointDepth_.GetAddressOf()))) return false;
    D3D11_SAMPLER_DESC sampler{};
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
    sampler.MaxLOD = D3D11_FLOAT32_MAX;
    if (!succeeded(device_->CreateSamplerState(&sampler, sampler_.GetAddressOf()))) return false;
+   sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+   if (!succeeded(device_->CreateSamplerState(&sampler, pointSampler_.GetAddressOf()))) return false;
    D3D11_BUFFER_DESC screen{};
-   screen.ByteWidth = sizeof(float) * 8;
+   screen.ByteWidth = sizeof(float) * 12;
    screen.Usage = D3D11_USAGE_DYNAMIC;
    screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -300,6 +346,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
       previousColorView_.Reset();
       pairedDepthTexture_.Reset();
       pairedDepthSrv_.Reset();
+      pairedDepthWidth_ = 0;
+      pairedDepthHeight_ = 0;
+      depthRectUV_[0] = depthRectUV_[1] = 0.0f;
+      depthRectUV_[2] = depthRectUV_[3] = 1.0f;
       generation_ = frame.generation;
       session_ = frame.session;
       copiedIndex_ = 0;
@@ -346,6 +396,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
       colorView_.Reset();
       pairedDepthTexture_.Reset();
       pairedDepthSrv_.Reset();
+      pairedDepthWidth_ = 0;
+      pairedDepthHeight_ = 0;
       return false;
    }
    heldColour_ = slot->ownership;
@@ -357,6 +409,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
       slot->depthShared.Reset();
       slot->depthView.Reset();
       slot->depthHandle = 0;
+      slot->depthWidth = 0;
+      slot->depthHeight = 0;
       Pointer<ID3D11Texture2D> depth;
       const HANDLE depthToken = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(color.pairedDepthHandle));
       if (succeeded(device_->OpenSharedResource(depthToken, IID_PPV_ARGS(depth.GetAddressOf()))) && depth) {
@@ -373,6 +427,8 @@ bool OverlayRender::import_color(const ColorFrame &color)
             slot->depthShared = depth;
             slot->depthView = depthView;
             slot->depthHandle = color.pairedDepthHandle;
+            slot->depthWidth = depthDesc.Width;
+            slot->depthHeight = depthDesc.Height;
          }
       }
    }
@@ -382,11 +438,18 @@ bool OverlayRender::import_color(const ColorFrame &color)
    if (color.pairedDepthHandle == 0) {
       pairedDepthTexture_.Reset();
       pairedDepthSrv_.Reset();
+      pairedDepthWidth_ = 0;
+      pairedDepthHeight_ = 0;
    } else {
       pairedDepthTexture_ = slot->depthShared;
       pairedDepthSrv_ = slot->depthView;
+      pairedDepthWidth_ = slot->depthWidth;
+      pairedDepthHeight_ = slot->depthHeight;
    }
+   depthRectUV_[0] = depthRectUV_[1] = 0.0f;
+   depthRectUV_[2] = depthRectUV_[3] = 1.0f;
    copiedIndex_ = frame.index;
+   ++colorSequence_;
    ++importOk_;
    // Client frame interval: frame generation needs two Presents inside one.
    {
@@ -399,6 +462,9 @@ bool OverlayRender::import_color(const ColorFrame &color)
    }
    color_ = slot->shared;
    colorView_ = slot->sharedView;
+   colorWidth_ = frame.colorWidth;
+   colorHeight_ = frame.colorHeight;
+   colorFormat_ = color_format(frame.colorFormat);
    // The source is the client's colour size: when the swap chain renders larger
    // (outputHeight), upscale_ turns on and the pass sharpens the enlargement.
    set_source_size(frame.colorWidth, frame.colorHeight);
@@ -418,11 +484,19 @@ bool OverlayRender::ensure_previous_color()
 {
    if (!frameGeneration_ || !color_) return false;
    D3D11_TEXTURE2D_DESC source{};
-   color_->GetDesc(&source);
+   if (colorWidth_ == 0 || colorHeight_ == 0 || colorFormat_ == DXGI_FORMAT_UNKNOWN) {
+      color_->GetDesc(&source);
+      colorWidth_ = source.Width;
+      colorHeight_ = source.Height;
+      colorFormat_ = source.Format;
+   } else {
+      source.Width = colorWidth_;
+      source.Height = colorHeight_;
+      source.Format = colorFormat_;
+   }
    if (previousColor_) {
-      D3D11_TEXTURE2D_DESC held{};
-      previousColor_->GetDesc(&held);
-      if (held.Width == source.Width && held.Height == source.Height && held.Format == source.Format) {
+      if (previousColorPresent_ && previousColorWidth_ == colorWidth_
+         && previousColorHeight_ == colorHeight_ && previousColorFormat_ == colorFormat_) {
          if (!previousColorView_ && (FAILED(device_->CreateShaderResourceView(previousColor_.Get(), nullptr,
                 previousColorView_.GetAddressOf())) || !previousColorView_)) {
             previousColor_.Reset();
@@ -433,6 +507,7 @@ bool OverlayRender::ensure_previous_color()
       }
       previousColor_.Reset();
       previousColorView_.Reset();
+      previousColorPresent_ = false;
    }
    D3D11_TEXTURE2D_DESC keep = source;
    keep.MiscFlags = 0;
@@ -450,6 +525,10 @@ bool OverlayRender::ensure_previous_color()
       previousColorView_.Reset();
       return false;
    }
+   previousColorPresent_ = true;
+   previousColorWidth_ = colorWidth_;
+   previousColorHeight_ = colorHeight_;
+   previousColorFormat_ = colorFormat_;
    context_->CopyResource(previousColor_.Get(), color_.Get());
    return true;
 }
@@ -491,7 +570,11 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
       controlReadback_.Reset();
       previousColorView_.Reset();
       previousColor_.Reset();
+      previousColorPresent_ = false;
    }
+   colorWidth_ = width;
+   colorHeight_ = height;
+   colorFormat_ = source.Format;
    // Keep the frame that is about to be overwritten: it is the other half of the
    // interpolated present. The copy only exists while frame generation is on.
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
@@ -506,6 +589,7 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    context_->CopySubresourceRegion(color_.Get(), 0, 0, 0, 0, frame, 0, &region);
    set_source_size(width, height);
    ++copiedIndex_;
+   ++colorSequence_;
    lastResult_ = S_OK;
    return true;
 }
@@ -866,6 +950,9 @@ bool OverlayRender::preview()
    D3D11_SUBRESOURCE_DATA data{colors.data(), 640U * 4U, 0};
    if (!succeeded(device_->CreateTexture2D(&descriptor, &data, color_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(color_.Get(), nullptr, colorView_.GetAddressOf()))) return false;
+   colorWidth_ = descriptor.Width;
+   colorHeight_ = descriptor.Height;
+   colorFormat_ = descriptor.Format;
    DepthHeader header{};
    header.reason = DepthReason::Candidate;
    header.width = 640;
@@ -1326,27 +1413,39 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       ? pairedDepthSrv_.Get()
       : (haveShared ? depthInput : (depthReady ? depthInput : nullptr));
    const bool keepDepth = depthCopied || depthBinding == nullptr;
+   const bool sampleDepth = depthBinding != nullptr && !keepDepth;
    context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    context_->IASetInputLayout(nullptr);
    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
-   context_->PSSetShader(pixel_.Get(), nullptr, 0);
+   // At 1:1 the pixel centres fall on texel centres exactly, so point filtering
+   // returns the same texels as bilinear without fetching the neighbouring taps.
+   // Scaling paths keep the linear shader.
+   const bool pointScene = sourceWidth_ > 0 && sourceHeight_ > 0
+      && sourceWidth_ == width_ && sourceHeight_ == height_ && !upscale_ && !downscale_;
+   const bool fullDepthPoint = pointScene && clientColour_ && pairedDepthSrv_
+      && pairedDepthWidth_ == width_ && pairedDepthHeight_ == height_
+      && depthRectUV_[0] == 0.0f && depthRectUV_[1] == 0.0f
+      && depthRectUV_[2] == 1.0f && depthRectUV_[3] == 1.0f;
+   context_->PSSetShader(pointScene ? (fullDepthPoint ? pixelPointDepth_.Get() : pixelPoint_.Get())
+                                    : pixel_.Get(), nullptr, 0);
    ID3D11ShaderResourceView *resources[] = {colour, depthBinding,
       (frameGeneration_ && previousColorView_) ? previousColorView_.Get() : nullptr};
    context_->PSSetShaderResources(0, 3, resources);
-   ID3D11SamplerState *sampler = sampler_.Get();
-   context_->PSSetSamplers(0, 1, &sampler);
+   ID3D11SamplerState *samplers[] = {sampler_.Get(), pointSampler_.Get()};
+   context_->PSSetSamplers(0, 2, samplers);
    ID3D11Buffer *screenBuffer = screenBuffer_.Get();
    context_->PSSetConstantBuffers(0, 1, &screenBuffer);
 
-   auto set_blend = [&](float blend) {
+   auto set_blend = [&](float blend, bool writeDepthSample) {
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-      const float sizes[8] = {static_cast<float>(width_), static_cast<float>(height_),
+      const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
          ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f, downscale_ ? 1.0f : 0.0f,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
-         blend, 0.0f};
+         blend, writeDepthSample ? 1.0f : 0.0f,
+         depthRectUV_[0], depthRectUV_[1], depthRectUV_[2], depthRectUV_[3]};
       std::memcpy(mapped.pData, sizes, sizeof(sizes));
       context_->Unmap(screenBuffer, 0);
    };
@@ -1354,22 +1453,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
 
    // Frame generation: the interpolated frame goes out first, then the real one.
-   // Two presents per captured frame, which is the whole 2x - the display does
-   // the rest. ReShade's effect chain runs on every Present, so the extra
-   // Present only goes out while one Present (measured last frame) fits inside
-   // half the client frame interval; a heavy chain gets the real frame at the
-   // client's own rate instead of being halved by a second full effect pass.
-   const bool presentFits =
-      sourceIntervalMs_ <= 0.0 || presentCallMs_ <= 0.0
-      || presentCallMs_ * 1.35 <= sourceIntervalMs_ * 0.5;
-   lastInterpolated_ = frameGeneration_ && previousColorView_
-      && (clientColour_ || interpolation_safe()) && presentFits;
+   // Two Presents per newly imported client frame (capped at 2x), whatever the
+   // display refresh: the request is 240 fps on a 120 fps client and higher
+   // refresh displays take the full stream.  An idle/menu draw of a frame that
+   // was already presented is not duplicated.
+   const bool newColour = colorSequence_ != lastDrawnSequence_;
+   lastInterpolated_ = frameGeneration_ && newColour && previousColorView_
+      && (clientColour_ || interpolation_safe());
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
       // real draw below writes the current frame's depth.
       context_->OMSetDepthStencilState(depthKeepState_.Get(), 0);
-      set_blend(0.5f);
+      set_blend(0.5f, false);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
@@ -1379,7 +1475,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    }
 
-   set_blend(0.0f);
+   set_blend(0.0f, sampleDepth);
    // ReShade's Generic Depth add-on builds its candidate list from the draws
    // that touch a depth-stencil, and copies a candidate before clear operations
    // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible
@@ -1443,6 +1539,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          : 0.0;
    }
    if (SUCCEEDED(lastResult_)) ++presented_;
+   lastDrawnSequence_ = colorSequence_;
    release_ring_color();
    return SUCCEEDED(lastResult_);
 }

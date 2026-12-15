@@ -13,6 +13,8 @@ bool OverlayFeed::start(FILE *log)
    log_ = log;
    stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    if (!stopped_) return false;
+   bridgeColorEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+   if (!bridgeColorEvent_) return false;
    try {
       colorWorker_ = std::thread([this] {
          try { receive_color(); }
@@ -44,6 +46,7 @@ void OverlayFeed::stop()
    if (depthWorker_.joinable()) depthWorker_.join();
    if (bridgeWorker_.joinable()) bridgeWorker_.join();
    stopped_.reset();
+   bridgeColorEvent_.reset();
 }
 
 void OverlayFeed::receive_color()
@@ -153,7 +156,10 @@ void drain_pass_ring(HANDLE process, std::uintptr_t base, DWORD pid)
    static std::vector<ring::PassRingEntry> entries(ring::kPassRingCapacity);
 
    const DWORD now = GetTickCount();
-   if (file == nullptr || now - lastCheck > 1000) {
+   // Check the flag file once a second even while no file is open: with
+   // `file == nullptr` short-circuiting the age test this ran GetTempPathW and
+   // GetFileAttributesW on every ring drain (125 times a second).
+   if (lastCheck == 0 || now - lastCheck > 1000) {
       lastCheck = now;
       wchar_t folder[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) == 0) return;
@@ -275,6 +281,10 @@ void OverlayFeed::receive_bridge()
    HANDLE cachedProcess = nullptr;
    std::uintptr_t cachedBase = 0;
    ULONGLONG baseReadAt = 0;
+   std::uint64_t gpu[4]{};
+   bool gpuReadable = false;
+   ULONGLONG lastGpuPollAt = 0;
+   bool gpuPolled = false;
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
       {
          // Stand down only while the pipe itself is producing.  Checking the
@@ -325,28 +335,37 @@ void OverlayFeed::receive_bridge()
       // This runs before the pass ring is drained: the drain walks a whole ring
       // of packets and is what held the colour read at about half the client's
       // rate when the client presented at 240.
+      const ULONGLONG pollNow = GetTickCount64();
       std::uint64_t colour[8]{};
       std::uint64_t colourAgain[8]{};
       SIZE_T colourRead = 0;
       // The depth handoff is read in the same breath as the colour, and the pair
       // must be stable across two reads: the client writes both in one call, so
       // reading them apart is what let the two records describe different frames.
-      std::uint64_t gpu[4]{};
-      bool gpuReadable = false;
-      if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
-             colour, sizeof(colour), &colourRead) && colourRead == sizeof(colour)
-          && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
-             colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
-          && std::memcmp(colour, colourAgain, sizeof(colour)) == 0) {
-         std::uint64_t gpuAgain[4]{};
-         SIZE_T gpuRead = 0;
-         gpuReadable = ReadProcessMemory(process,
-               reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu), &gpuRead)
-            && gpuRead == sizeof(gpu)
-            && ReadProcessMemory(process,
-               reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpuAgain, sizeof(gpuAgain), &gpuRead)
-            && gpuRead == sizeof(gpuAgain)
-            && std::memcmp(gpu, gpuAgain, sizeof(gpu)) == 0;
+      const bool colourStable =
+         ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+            colour, sizeof(colour), &colourRead) && colourRead == sizeof(colour)
+         && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+            colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
+         && std::memcmp(colour, colourAgain, sizeof(colour)) == 0;
+      if (colourStable) {
+         // At 1 kHz the colour block is the only word that can change between
+         // polls: the depth handoff only advances with a published pair (or the
+         // composite fallback's 8 ms beat), so reading it on every poll spent
+         // four RPM calls a millisecond to see the same four words.
+         if (!gpuPolled || colour[3] != lastColourFrame || pollNow - lastGpuPollAt >= 8) {
+            std::uint64_t gpuAgain[4]{};
+            SIZE_T gpuRead = 0;
+            gpuReadable = ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu), &gpuRead)
+               && gpuRead == sizeof(gpu)
+               && ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpuAgain, sizeof(gpuAgain), &gpuRead)
+               && gpuRead == sizeof(gpuAgain)
+               && std::memcmp(gpu, gpuAgain, sizeof(gpu)) == 0;
+            lastGpuPollAt = pollNow;
+            gpuPolled = true;
+         }
          if (colour[6] != lastColourStage && log_) {
             lastColourStage = colour[6];
             const std::uint64_t seen = colour[5];
@@ -375,12 +394,30 @@ void OverlayFeed::receive_bridge()
                   &pairedDepthAgain, sizeof(pairedDepthAgain), &pairedRead)
                   && pairedRead == sizeof(pairedDepthAgain)
                && pairedDepth == pairedDepthAgain;
+            // The scene viewport travels with the pair: under dynamic resolution
+            // the 3D depth occupies a top-left sub-rect of the full-size target.
+            std::uint64_t viewport[4]{};
+            std::uint64_t viewportAgain[4]{};
+            SIZE_T viewportRead = 0;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                   viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
+                && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                   viewportAgain, sizeof(viewportAgain), &viewportRead) && viewportRead == sizeof(viewportAgain)
+                && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0) {
+               sceneLeft_.store(viewport[0]);
+               sceneTop_.store(viewport[1]);
+               sceneRight_.store(viewport[2]);
+               sceneBottom_.store(viewport[3]);
+            }
             if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                fresh.pairedDepthHandle = pairedStable ? pairedDepth : 0;
                lastColourFrame = colour[3];
-               std::lock_guard<std::mutex> guard(bridgeColorLock_);
-               bridgeColor_ = fresh;
-               bridgeColorLive_ = true;
+               {
+                  std::lock_guard<std::mutex> guard(bridgeColorLock_);
+                  bridgeColor_ = fresh;
+                  bridgeColorLive_ = true;
+               }
+               SetEvent(bridgeColorEvent_.get());
                if (log_ && colourLogged == 0) {
                   colourLogged = colour[0];
                   std::fprintf(log_, "COLOUR bridge handle=0x%llx %ux%u format=%llu\n",
@@ -398,6 +435,17 @@ void OverlayFeed::receive_bridge()
          static std::uint64_t previousColourFrames = 0;
          const ULONGLONG syncNow = GetTickCount64();
          if (log_ && syncLoggedAt != 0 && syncNow - syncLoggedAt >= 1000) {
+            // The colour copy's own outcome word: no other writer touches it, so
+            // what the host logs is the last thing the copy actually did.  Read
+            // here rather than every poll - the log uses it once a second.
+            std::uint64_t colourResultWord = 0;
+            SIZE_T colourResultRead = 0;
+            if (ReadProcessMemory(process,
+                   reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthFrame),
+                   &colourResultWord, sizeof(colourResultWord), &colourResultRead)
+                && colourResultRead == sizeof(colourResultWord)) {
+               colourResult_.store(colourResultWord);
+            }
             std::uint64_t sync[2]{};
             SIZE_T syncRead = 0;
             if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSync),
@@ -429,15 +477,8 @@ void OverlayFeed::receive_bridge()
                   - static_cast<long long>(colour[7]);
                const std::uint64_t seenDelta = seenColourFrames - previousSeenColour;
                previousSeenColour = seenColourFrames;
-               std::uint64_t viewport[4]{};
-               SIZE_T viewportRead = 0;
-               if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                      viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)) {
-                  sceneLeft_.store(viewport[0]);
-                  sceneTop_.store(viewport[1]);
-                  sceneRight_.store(viewport[2]);
-                  sceneBottom_.store(viewport[3]);
-               }
+               const std::uint64_t viewport[4] = {sceneLeft_.load(), sceneTop_.load(),
+                  sceneRight_.load(), sceneBottom_.load()};
                // Which producer the colour block belongs to, so a soft composite
                // session is visible in the log rather than inferred from looks.
                std::uint64_t colourSource = 0;
@@ -486,18 +527,6 @@ void OverlayFeed::receive_bridge()
       // redundant anyway.
       static unsigned drainPass = 0;
       if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
-      // The colour copy's own outcome word: no other writer touches it, so what
-      // the host logs is the last thing the copy actually did.
-      {
-         std::uint64_t colourResultWord = 0;
-         SIZE_T colourResultRead = 0;
-         if (ReadProcessMemory(process,
-                reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthFrame),
-                &colourResultWord, sizeof(colourResultWord), &colourResultRead)
-             && colourResultRead == sizeof(colourResultWord)) {
-            colourResult_.store(colourResultWord);
-         }
-      }
       const bool gpuLive = gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0;
       if (gpuLive) {
          if (gpu[3] != lastGpuFrame) {

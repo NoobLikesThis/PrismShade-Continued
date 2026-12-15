@@ -7005,6 +7005,10 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
    const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
    const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
+   // RSSetViewports (vtable slot 44, D3D11 SDK order): the scene viewport is
+   // recorded from its arguments so dynamic-resolution depth is not left in a
+   // corner of a full-size target.
+   const std::uint64_t localRs44 = reinterpret_cast<std::uint64_t>(table[44]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -7019,6 +7023,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
    const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
+   const std::uint64_t moduleRs = localRs44 > localBase
+      ? clientD3d11 + (localRs44 - localBase) : 0;
 
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
       | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION));
@@ -7157,6 +7163,25 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          static_cast<unsigned long long>(slotIndex),
          static_cast<unsigned long long>(slotAddress),
          static_cast<unsigned long long>(back));
+      // Restore the RSSetViewports slot too when this build patched it there.
+      if (moduleRs != 0 && slotAddress >= slotIndex * 8) {
+         const std::uint64_t rsSlot = slotAddress - slotIndex * 8 + 44 * 8;
+         std::uint64_t currentRs = 0;
+         if (read_remote(process.get(), reinterpret_cast<void *>(rsSlot), &currentRs, sizeof(currentRs))
+             && currentRs != moduleRs) {
+            DWORD rsOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                   sizeof(moduleRs), PAGE_READWRITE, &rsOld)) {
+               write_remote(process.get(), reinterpret_cast<void *>(rsSlot), &moduleRs, sizeof(moduleRs));
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                  sizeof(moduleRs), rsOld, &rsOld);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(rsSlot), sizeof(moduleRs));
+               log("PATCHOM restore rs-slot=0x%llx value=0x%llx\n",
+                  static_cast<unsigned long long>(rsSlot),
+                  static_cast<unsigned long long>(moduleRs));
+            }
+         }
+      }
       // The Present slots are this image's too: leaving them behind would point
       // the client at a stub that a later re-arm replaces, and colour would come
       // from a dead bridge.
@@ -7165,7 +7190,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t unusedOriginal = 0;
       std::vector<std::uint64_t> presentSlots;
       if (find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCachePresentHook", presentRva)) {
-         std::uint64_t previousSeed[5]{};
+         std::uint64_t previousSeed[6]{};
          if (read_remote(process.get(), reinterpret_cast<void *>(imageBase + seedRva),
                 previousSeed, sizeof(previousSeed))) {
             previousPresent = previousSeed[4];
@@ -7197,6 +7222,10 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    } else {
       log("PATCHOM present export-missing\n");
    }
+   DWORD rsHookRva = 0;
+   const bool skipRsView = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_RSVIEW", isolate, 8) != 0;
+   const bool haveRsHook = !skipRsView && find_export_rva(
+      laidOut.data(), laidOut.size(), nt, "DxCacheRsSetViewports", rsHookRva);
    std::uintptr_t bridge = 0;
    DWORD bridgeBytes = 0;
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
@@ -7207,18 +7236,51 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       // A re-arm can run while the hook is already live.  If a scan found no table
       // (slot 8 is now our body), the forward address has to be carried over:
       // zeroing it under a live hook answers E_FAIL on the next Present.
-      std::uint64_t previousSeed[5]{};
+      std::uint64_t previousSeed[6]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       previousChain = haveSeed && previousSeed[3] != 0;
       const std::uint64_t forward = originalPresent != 0 ? originalPresent
          : haveSeed ? previousSeed[4] : 0;
-      const std::uint64_t seed[5] = { static_cast<std::uint64_t>(bridge),
+      const std::uint64_t rsForward = moduleRs != 0 ? moduleRs
+         : haveSeed ? previousSeed[5] : 0;
+      const std::uint64_t seed[6] = { static_cast<std::uint64_t>(bridge),
          static_cast<std::uint64_t>(bridgeBytes), original,
-         haveSeed ? previousSeed[3] : 0, forward };
+         haveSeed ? previousSeed[3] : 0, forward, rsForward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
+   }
+   // Slot 44 (RSSetViewports): record the scene viewport for dynamic-resolution
+   // depth.  Only live after the seed carries its forward address.
+   if (haveBridge && seedWritten && haveRsHook && moduleRs != 0
+       && slotAddress >= slotIndex * 8) {
+      const std::uint64_t rsSlot = slotAddress - slotIndex * 8 + 44 * 8;
+      const std::uint64_t rsHook = static_cast<std::uint64_t>(imageBase) + rsHookRva;
+      std::uint64_t currentRs = 0;
+      if (read_remote(process.get(), reinterpret_cast<void *>(rsSlot), &currentRs, sizeof(currentRs))) {
+         if (currentRs == rsHook) {
+            log("PATCHOM rs-slot already-patched slot=0x%llx\n",
+               static_cast<unsigned long long>(rsSlot));
+         } else {
+            DWORD rsOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                   sizeof(rsHook), PAGE_READWRITE, &rsOld)) {
+               const bool rsWritten = write_remote(process.get(),
+                  reinterpret_cast<void *>(rsSlot), &rsHook, sizeof(rsHook));
+               DWORD rsRestored = 0;
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                  sizeof(rsHook), rsOld, &rsRestored);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(rsSlot), sizeof(rsHook));
+               log("PATCHOM rs-slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
+                  static_cast<unsigned long long>(rsSlot),
+                  static_cast<unsigned long long>(rsHook),
+                  static_cast<unsigned long long>(moduleRs), rsWritten ? 1U : 0U);
+            } else {
+               log("PATCHOM rs-slot protect-failed err=%lu\n", GetLastError());
+            }
+         }
+      }
    }
    wchar_t skipOmText[8]{};
    const bool skipOm = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM", skipOmText, 8) != 0;
@@ -7279,7 +7341,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          }
       }
       if (found != 0) {
-         std::uint64_t seed[5]{};
+         std::uint64_t seed[6]{};
          if (read_remote(process.get(),
                 reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
             seed[3] = found;

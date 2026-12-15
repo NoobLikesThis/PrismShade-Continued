@@ -91,13 +91,14 @@ This is sharpening at game-window resolution, not supersampling.
 ### 6. Frame generation is a cross-fade
 
 It blends the previous frame at 0.5, capped at 2×. Not motion compensation; fast
-motion shows a double image. Documented in the plan, stated in the UI. ReShade renders
-its effect chain on every Present, so the overlay measures one Present against half
-the client frame interval and only issues the interpolated Present while two Presents
-fit; with a heavy ReShade chain the real frame is presented once at the client's rate
-instead of being halved by a second full effect pass (`frame-gen-now=0` in the FRAME
-log). `previousColor_` exists only while frame generation is enabled and is copied per
-frame, and the interpolated present keeps the previous depth (`depthKeepState_`).
+motion shows a double image. Documented in the plan, stated in the UI. The interpolated
+Present is issued before every newly imported client frame (2× client rate: 240 fps on
+a 120 fps client, with higher-refresh displays taking the full stream); an idle draw of
+a frame already presented is not duplicated (`frame-gen-now=0` only when that draw did
+not interpolate). ReShade runs its effect chain on each Present, so the extra pass is
+the cost of the stream. `previousColor_` exists only while frame generation is enabled
+and is copied per frame, and the interpolated present keeps the previous depth
+(`depthKeepState_`).
 Output scale and frame generation are independent controls: selecting output scale in
 the launcher no longer forces frame generation on; only the combined Quality enhancer
 switch sets both. The 2026-12-14 pass live-verified sharpen-only output scaling

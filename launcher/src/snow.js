@@ -39,6 +39,9 @@
 
     let enabled = false;
     let paused = false;
+    // Unfocused windows keep the last drawn frame; the 33 fps canvas repaint
+    // only runs while someone is actually looking at the launcher.
+    let focused = true;
     let raf = 0;
     let lastTs = 0;
     let lastScan = 0;
@@ -525,6 +528,7 @@
     function step(now) {
       raf = 0;
       if (!enabled || paused || document.hidden) return;
+      if (!focused) return;
       raf = requestAnimationFrame(step);
       if (lastTs && now - lastTs < 30) return;
 
@@ -697,7 +701,7 @@
     function syncLoop() {
       const shouldRun = enabled && !paused && !document.hidden;
       canvas.hidden = !shouldRun;
-      if (shouldRun && !raf) {
+      if (shouldRun && focused && !raf) {
         resize();
         lastTs = 0;
         raf = requestAnimationFrame(step);
@@ -711,6 +715,8 @@
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
     window.addEventListener('blur', onPointerLeave, { passive: true });
+    window.addEventListener('blur', () => { focused = false; }, { passive: true });
+    window.addEventListener('focus', () => { focused = true; syncLoop(); }, { passive: true });
     window.addEventListener('resize', () => { if (enabled) resize(); }, { passive: true });
     window.addEventListener('scroll', () => { if (enabled && !paused) scanSurfaces(true); }, { passive: true, capture: true });
     document.addEventListener('visibilitychange', syncLoop);

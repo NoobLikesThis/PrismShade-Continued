@@ -1658,6 +1658,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // no new game frame the menu refreshes at most at 30 Hz.
       const bool menuIdleDue = menuActive && passTime - menuDrawAt >= (1.0 / 30.0);
       const bool drawRegardless = preview || check || revealing || menuIdleDue;
+      const bool renderWanted = preview || check || showGame;
       bool drawsThisPass = false;
       if (currentColor && drawRegardless) {
          pacer.record_draw(passTime);
@@ -1665,9 +1666,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       } else if (currentColor) {
          drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
       }
+      // A hidden overlay has no surface the display reads; rendering it would
+      // run the whole ReShade chain for frames nobody sees.
+      if (!renderWanted) drawsThisPass = false;
+      // And a duplicate idle Present on the client-colour path re-runs ReShade's
+      // full effect chain on a frame that did not change.  When the game runs
+      // below the display refresh (a slower GPU) display pacing would fill the
+      // spare refreshes with copies, taking GPU time from the game itself.
+      // Menu interaction, a reveal and recording still redraw on their cadence.
+      if (!preview && !check && clientColour && !freshFrame && !menuActive && !revealing
+          && !recorder.active()) {
+         drawsThisPass = false;
+      }
       if (drawsThisPass && menuActive) menuDrawAt = passTime;
       if (drawsThisPass) {
          gameFramePending = false;
+         {
+            int scene[4]{};
+            if (feed.scene_rect(scene)) {
+               renderer->set_scene_depth_rect(scene[0], scene[1], scene[2], scene[3]);
+            } else {
+               renderer->set_scene_depth_rect(0, 0, 0, 0);
+            }
+         }
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
          // Cost of the draw, and the four numbers a resize can disagree about:
@@ -1769,6 +1790,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             }
             recordSelfTried = false;
          }
+      } else if (!renderWanted) {
+         // The overlay is hidden (game minimised or target gone): idle instead of
+         // waking every composition to run the draw path for nothing.
+         Sleep(10);
       } else if (currentColor && (!windowCapture || clientColourFresh)) {
          // A pass that does not draw still waits for the next composition,
          // so the loop keeps picking the game's frames up once per refresh
@@ -1865,10 +1890,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!currentColor) {
          Sleep(10);
       } else if (clientColourFresh || clientColour) {
-         // Zero: Sleep(1) is 15.6 ms without a 1 ms timer period, which caps the
-         // loop - and the overlay - at ~64 presents a second.  Present already
-         // paces this path, so the yield costs nothing.
-         Sleep(0);
+         // Wait for the next client frame, a window message, or the next pacing
+         // due time instead of spinning a Sleep(0) pass loop between arrivals.
+         // The old yield ran ~250 full passes a second, each doing the Win32
+         // foreground/bounds checks, for 120 frames of work.
+         const double passEnd = steady_seconds();
+         double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         if (untilDue < 0.0) untilDue = 0.0;
+         if (untilDue > 0.016) untilDue = 0.016;
+         wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
          const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;

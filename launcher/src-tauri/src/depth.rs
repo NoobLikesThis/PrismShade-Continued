@@ -138,6 +138,20 @@ fn roblox_pid(system: &mut sysinfo::System) -> Option<u32> {
       .map(|process| process.pid().as_u32())
 }
 
+// Once a client is armed the supervisor only needs to notice that it is still
+// running; a full process enumeration twice a second was the idle cost while
+// the game was open.  Refreshing the one armed pid is constant time and drops
+// it from the map when it exits.
+fn process_alive(system: &mut sysinfo::System, pid: u32) -> bool {
+   let target = sysinfo::Pid::from_u32(pid);
+   system.refresh_processes_specifics(
+      sysinfo::ProcessesToUpdate::Some(&[target]),
+      true,
+      sysinfo::ProcessRefreshKind::nothing(),
+   );
+   system.process(target).is_some()
+}
+
 fn poll_delay(client_running: bool, recently_active: bool) -> Duration {
    if client_running || recently_active { POLL } else { IDLE_POLL }
 }
@@ -166,7 +180,14 @@ fn supervise(kit_dir: &Path) {
 
    while !STOPPING.load(Ordering::SeqCst) {
       let now = Instant::now();
-      let live = roblox_pid(&mut system);
+      let live = match armed() {
+         Some(pid) if process_alive(&mut system, pid) => Some(pid),
+         Some(_) => {
+            set_armed(None);
+            roblox_pid(&mut system)
+         }
+         None => roblox_pid(&mut system),
+      };
       let requested = START_REQUESTED.swap(false, Ordering::SeqCst);
       if live.is_some() || requested {
          hold_until = Some(now + ACTIVE_HOLD);
@@ -327,5 +348,11 @@ mod tests {
       assert_eq!(poll_delay(false, true), POLL);
       assert_eq!(poll_delay(true, true), POLL);
       assert!(IDLE_POLL > POLL);
+   }
+
+   #[test]
+   fn process_alive_tracks_the_current_process() {
+      let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+      assert!(process_alive(&mut system, std::process::id()));
    }
 }
