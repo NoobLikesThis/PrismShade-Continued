@@ -190,11 +190,14 @@ public:
    std::uint64_t import_calls() const { return importCalls_; }
    std::uint64_t import_ok() const { return importOk_; }
    std::uint64_t import_busy() const { return importBusy_; }
+   std::uint64_t effects_runs() const;
 
 private:
    bool service_color_ring();
    bool acquire_ring_color();
    void release_ring_color();
+   bool ensure_postfx_targets();
+   void reset_postfx_targets();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -280,6 +283,16 @@ private:
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
+   // Post-effect targets for manual ReShade rendering: the effect chain runs
+   // once into one of these, then the upscaler and frame-generation blend read
+   // the effected frames instead of re-running ReShade on every Present.
+   Pointer<ID3D11Texture2D> postFxTexture_[2];
+   Pointer<ID3D11ShaderResourceView> postFxView_[2];
+   Pointer<ID3D11RenderTargetView> postFxTarget_[2];
+   Pointer<ID3D11RenderTargetView> postFxTargetSrgb_[2];
+   int postFxCurrent_ = 0;
+   bool postFxPreviousValid_ = false;
+   bool postFxReady_ = false;
    // The interpolated present is a cross-fade of two frames, so anything that
    // moved ghosts. A 32x32 crop of the centre is read back once per frame and
    // the extra present is only made while that crop barely changed.

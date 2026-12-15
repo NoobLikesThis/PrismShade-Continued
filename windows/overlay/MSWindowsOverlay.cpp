@@ -1818,6 +1818,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          static ULONGLONG frameLoggedAt = 0;
          static std::uint64_t previousPresented = 0;
          static std::uint64_t previousCaptured = 0;
+         static std::uint64_t previousEffectsRuns = 0;
 
          // Steady-state frames matter most during a menu-close regression.  Do
          // not gate this report on geometry changing, or the slowdown leaves no
@@ -1851,6 +1852,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
             std::fprintf(log, "PRESENT ms=%.2f\n",
                renderer ? renderer->present_call_ms() : 0.0);
+            if (renderer) {
+               const std::uint64_t runs = renderer->effects_runs();
+               std::fprintf(log, "FX runs=%llu delta=%llu\n",
+                  static_cast<unsigned long long>(runs),
+                  static_cast<unsigned long long>(runs - previousEffectsRuns));
+               previousEffectsRuns = runs;
+            }
             std::fprintf(log, "IMPORT calls=%llu ok=%llu busy=%llu\n",
                static_cast<unsigned long long>(renderer->import_calls()),
                static_cast<unsigned long long>(renderer->import_ok()),

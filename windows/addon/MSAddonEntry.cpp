@@ -28,6 +28,9 @@ void on_effects_reloaded(reshade::api::effect_runtime *runtime);
 
 namespace {
 
+reshade::api::effect_runtime *g_effects_runtime = nullptr;
+volatile LONG g_effects_runs = 0;
+
 // The overlay's depth handoff. The add-on and the overlay are the same process,
 // so this name is what the host module is found by, whatever the file is called.
 constexpr char kOverlayDepthExport[] = "PrismShadeOverlayDepthView";
@@ -195,6 +198,7 @@ void publish_real_depth(reshade::api::effect_runtime *runtime, reshade::api::res
 void bind_overlay_depth(reshade::api::effect_runtime *runtime, reshade::api::command_list *,
    reshade::api::resource_view, reshade::api::resource_view)
 {
+   InterlockedIncrement(&g_effects_runs);
    static bool logged_real = false;
    static bool logged_bound = false;
    static bool logged_missing = false;
@@ -318,6 +322,51 @@ void on_effects_reloaded_state(reshade::api::effect_runtime *runtime)
    reset_shared_depth_binding(runtime);
 }
 
+void track_runtime_init(reshade::api::effect_runtime *runtime)
+{
+   g_effects_runtime = runtime;
+   prismshade::menu::initialize_runtime(runtime);
+}
+
+void track_runtime_destroy(reshade::api::effect_runtime *runtime)
+{
+   if (g_effects_runtime == runtime) g_effects_runtime = nullptr;
+   prismshade::menu::destroy_runtime(runtime);
+}
+
+// Called by overlay: render ReShade's effect chain once into the given
+// native D3D11 render target views (null views with suppress != 0 suppress
+// ReShade's automatic effect pass before the next Present while rendering
+// nothing). Returns non-zero when the runtime handled the request.
+extern "C" __declspec(dllexport) int PrismShadeAddonRenderEffects(void *rtv, void *rtv_srgb, int suppress)
+{
+   if (g_effects_runtime == nullptr) return 0;
+   if (!suppress && !g_effects_runtime->get_effects_state()) return 0;
+   reshade::api::command_queue *queue = g_effects_runtime->get_command_queue();
+   if (queue == nullptr) return 0;
+   reshade::api::command_list *commands = queue->get_immediate_command_list();
+   if (commands == nullptr) return 0;
+   reshade::api::resource_view target{};
+   reshade::api::resource_view target_srgb{};
+   if (!suppress) {
+      target.handle = reinterpret_cast<std::uintptr_t>(rtv);
+      target_srgb.handle = reinterpret_cast<std::uintptr_t>(rtv_srgb != nullptr ? rtv_srgb : rtv);
+   }
+   g_effects_runtime->render_effects(commands, target, target_srgb);
+   queue->flush_immediate_command_list();
+   return 1;
+}
+
+extern "C" __declspec(dllexport) int PrismShadeAddonEffectsEnabled()
+{
+   return g_effects_runtime != nullptr && g_effects_runtime->get_effects_state() ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) unsigned long long PrismShadeAddonEffectsRuns()
+{
+   return static_cast<unsigned long long>(InterlockedCompareExchange(&g_effects_runs, 0, 0));
+}
+
 bool on_set_effects_state(reshade::api::effect_runtime *runtime, bool enabled)
 {
    return prismshade::menu::on_set_effects_state(runtime, enabled);
@@ -403,9 +452,9 @@ extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE re
    trace("menu initialized");
    apply_reshade_defaults();
    trace("defaults applied");
-   reshade::register_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
+   reshade::register_event<reshade::addon_event::init_effect_runtime>(track_runtime_init);
    reshade::register_event<reshade::addon_event::init_effect_runtime>(on_init_effects_state);
-   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
+   reshade::register_event<reshade::addon_event::destroy_effect_runtime>(track_runtime_destroy);
    reshade::register_event<reshade::addon_event::reshade_overlay>(draw_overlay);
    reshade::register_event<reshade::addon_event::reshade_begin_effects>(bind_overlay_depth);
    reshade::register_event<reshade::addon_event::reshade_reloaded_effects>(on_effects_reloaded_state);
@@ -427,9 +476,9 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE addon_module, HMODULE 
    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(prismshade::menu::on_effects_reloaded);
    reshade::unregister_event<reshade::addon_event::reshade_reloaded_effects>(on_effects_reloaded_state);
    reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_overlay);
-   reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(prismshade::menu::destroy_runtime);
+   reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(track_runtime_destroy);
    reshade::unregister_event<reshade::addon_event::init_effect_runtime>(on_init_effects_state);
-   reshade::unregister_event<reshade::addon_event::init_effect_runtime>(prismshade::menu::initialize_runtime);
+   reshade::unregister_event<reshade::addon_event::init_effect_runtime>(track_runtime_init);
    prismshade::menu::shutdown();
    reshade::unregister_addon(addon_module, reshade_module);
 }

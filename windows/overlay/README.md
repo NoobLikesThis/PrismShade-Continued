@@ -146,8 +146,13 @@ presentation, input, scene ownership and Windows execution still require
   each newly imported client frame gets an interpolated Present before its real one
   (2× client rate: 240 fps on a 120 fps client, with higher-refresh displays taking the
   full stream). An idle draw of a frame already presented is not duplicated
-  (`frame-gen-now=0` only for a draw that did not interpolate), and each Present runs
-  ReShade's effect chain. The 2026-12-14 pass live-measured sharpen-only output scaling
+  (`frame-gen-now=0` only for a draw that did not interpolate). When ReShade's effects
+  are on, the add-on exposes a manual `render_effects` entry: the overlay draws the raw
+  client scene into a post-FX texture, runs ReShade's chain once in place there, then
+  the frame-generation cross-fade and final output pass read the processed frame; both
+  Presents suppress ReShade's automatic Present chain, and duplicate menu/idle draws
+  reuse the last processed frame. `FX runs=/delta=` logs the chain invocations once a
+  second. The 2026-12-14 pass live-measured sharpen-only output scaling
   (`outputHeight=1440`, swapchain 1920x1080) and frame generation in both modes.
 - **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
   rate-limited to at most 1 Hz in steady state; state changes log immediately and every

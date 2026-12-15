@@ -236,3 +236,14 @@ Low-end GPU and steady-state CPU work on the overlay/client path:
   once a client is running instead of enumerating every process twice a second.
 - **Diagnostics.** All temporary probes were removed; `frame-gen-now` reports whether
   that draw issued an interpolated Present, while idle duplicate draws report 0.
+- **ReShade chain once per client frame (separate follow-up).** The add-on exports
+  `PrismShadeAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` over ReShade's
+  `effect_runtime::render_effects`. The overlay draws the raw scene into a ping-pong
+  post-FX target, runs the chain once in place there, and lets the frame-gen cross-fade
+  and final copy read the processed frames; ReShade's automatic Present chain is
+  suppressed for both Presents. A duplicate menu/idle draw reuses the last processed
+  target without running the chain. Live on the RTX machine: `FX runs` delta equals the
+  capture rate while `present` stays 2x capture (about 420-450 presented for 210-225
+  captured), and the menu-open state (Home hotkey) logged the same once-per-frame
+  delta. This is the iGPU fix for frame-gen doubling MXAO cost and for the menu-open
+  FPS shift; iGPU verification of that build is pending.

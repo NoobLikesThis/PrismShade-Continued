@@ -22,6 +22,27 @@ static DXGI_FORMAT color_format(TextureFormat format)
 
 namespace {
 OverlayRender *gLive = nullptr;
+using AddonRenderEffectsFn = int (__cdecl *)(void *, void *, int);
+using AddonEffectsEnabledFn = int (__cdecl *)(void);
+using AddonEffectsRunsFn = unsigned long long (__cdecl *)(void);
+AddonRenderEffectsFn gAddonRenderEffects = nullptr;
+AddonEffectsEnabledFn gAddonEffectsEnabled = nullptr;
+AddonEffectsRunsFn gAddonEffectsRuns = nullptr;
+
+void resolve_addon_api()
+{
+   if (gAddonRenderEffects != nullptr) return;
+   HMODULE module = GetModuleHandleW(L"PrismShade.addon");
+   if (module == nullptr) module = GetModuleHandleW(L"PrismShade.addon64");
+   if (module == nullptr) return;
+   gAddonEffectsEnabled = reinterpret_cast<AddonEffectsEnabledFn>(
+      GetProcAddress(module, "PrismShadeAddonEffectsEnabled"));
+   gAddonEffectsRuns = reinterpret_cast<AddonEffectsRunsFn>(
+      GetProcAddress(module, "PrismShadeAddonEffectsRuns"));
+   const auto render = reinterpret_cast<AddonRenderEffectsFn>(
+      GetProcAddress(module, "PrismShadeAddonRenderEffects"));
+   if (render != nullptr && gAddonEffectsEnabled != nullptr) gAddonRenderEffects = render;
+}
 }
 
 OverlayRender::~OverlayRender()
@@ -42,6 +63,11 @@ ID3D11ShaderResourceView *overlay_depth_shader_view()
 {
    if (gLive == nullptr) return nullptr;
    return gLive->depth_shader_view();
+}
+
+std::uint64_t OverlayRender::effects_runs() const
+{
+   return gAddonEffectsRuns != nullptr ? gAddonEffectsRuns() : 0;
 }
 
 // ReShade is loaded into this process, so its add-on can resolve this export and
@@ -261,6 +287,82 @@ P ps(V input) {
    return resize(width_, height_);
 }
 
+void OverlayRender::reset_postfx_targets()
+{
+   for (int index = 0; index < 2; ++index) {
+      postFxTargetSrgb_[index].Reset();
+      postFxTarget_[index].Reset();
+      postFxView_[index].Reset();
+      postFxTexture_[index].Reset();
+   }
+   postFxCurrent_ = 0;
+   postFxPreviousValid_ = false;
+   postFxReady_ = false;
+}
+
+bool OverlayRender::ensure_postfx_targets()
+{
+   if (postFxReady_ && postFxTexture_[0] && postFxTexture_[1]) return true;
+   if (!swap_) return false;
+   Pointer<ID3D11Texture2D> backbuffer;
+   if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))) return false;
+   D3D11_TEXTURE2D_DESC source{};
+   backbuffer->GetDesc(&source);
+   DXGI_FORMAT unorm = DXGI_FORMAT_UNKNOWN;
+   DXGI_FORMAT srgb = DXGI_FORMAT_UNKNOWN;
+   if (source.Format == DXGI_FORMAT_B8G8R8A8_UNORM || source.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+       || source.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+      unorm = DXGI_FORMAT_B8G8R8A8_UNORM;
+      srgb = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+   } else if (source.Format == DXGI_FORMAT_R8G8B8A8_UNORM || source.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+       || source.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+      unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
+      srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+   } else {
+      return false;
+   }
+   D3D11_TEXTURE2D_DESC descriptor{};
+   descriptor.Width = source.Width;
+   descriptor.Height = source.Height;
+   descriptor.MipLevels = 1;
+   descriptor.ArraySize = 1;
+   descriptor.Format = (unorm == DXGI_FORMAT_B8G8R8A8_UNORM)
+      ? DXGI_FORMAT_B8G8R8A8_TYPELESS : DXGI_FORMAT_R8G8B8A8_TYPELESS;
+   descriptor.SampleDesc.Count = 1;
+   descriptor.Usage = D3D11_USAGE_DEFAULT;
+   descriptor.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+   descriptor.CPUAccessFlags = 0;
+   descriptor.MiscFlags = 0;
+   D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+   view.Format = unorm;
+   view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+   view.Texture2D.MipLevels = 1;
+   D3D11_RENDER_TARGET_VIEW_DESC targetFormat{};
+   targetFormat.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+   targetFormat.Texture2D.MipSlice = 0;
+   for (int index = 0; index < 2; ++index) {
+      targetFormat.Format = unorm;
+      if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, postFxTexture_[index].GetAddressOf()))
+          || !succeeded(device_->CreateShaderResourceView(postFxTexture_[index].Get(), &view,
+                postFxView_[index].GetAddressOf()))
+          || !succeeded(device_->CreateRenderTargetView(postFxTexture_[index].Get(), &targetFormat,
+                postFxTarget_[index].GetAddressOf()))) {
+         reset_postfx_targets();
+         return false;
+      }
+      targetFormat.Format = srgb;
+      if (!succeeded(device_->CreateRenderTargetView(postFxTexture_[index].Get(), &targetFormat,
+             postFxTargetSrgb_[index].GetAddressOf()))) {
+         reset_postfx_targets();
+         return false;
+      }
+   }
+   postFxCurrent_ = 0;
+   postFxPreviousValid_ = false;
+   postFxReady_ = true;
+   return true;
+}
+
 bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
 {
    if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
@@ -280,6 +382,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
       }
       return true;
    }
+   reset_postfx_targets();
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
    outputDepthSrv_.Reset();
@@ -348,6 +451,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
       pairedDepthSrv_.Reset();
       pairedDepthWidth_ = 0;
       pairedDepthHeight_ = 0;
+      postFxPreviousValid_ = false;
       depthRectUV_[0] = depthRectUV_[1] = 0.0f;
       depthRectUV_[2] = depthRectUV_[3] = 1.0f;
       generation_ = frame.generation;
@@ -468,7 +572,12 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // The source is the client's colour size: when the swap chain renders larger
    // (outputHeight), upscale_ turns on and the pass sharpens the enlargement.
    set_source_size(frame.colorWidth, frame.colorHeight);
-   if (frameGeneration_) {
+   resolve_addon_api();
+   // The manual post-effect path keeps the previous ReShade-processed frame;
+   // the raw shared colour copy is only needed by the automatic-Present fallback.
+   const bool manualPath = gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
+      && gAddonEffectsEnabled() != 0;
+   if (frameGeneration_ && !manualPath) {
       ensure_previous_color();
    } else {
       previousColor_.Reset();
@@ -576,12 +685,16 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    colorHeight_ = height;
    colorFormat_ = source.Format;
    // Keep the frame that is about to be overwritten: it is the other half of the
-   // interpolated present. The copy only exists while frame generation is on.
+   // interpolated present. The copy only exists while frame generation is on
+   // and the manual post-effect path is not keeping the processed history.
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
    context_->PSSetShaderResources(0, 3, empty);
-   if (frameGeneration_ && color_) {
+   resolve_addon_api();
+   const bool manualPostFx = gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
+      && gAddonEffectsEnabled() != 0;
+   if (frameGeneration_ && color_ && !manualPostFx) {
       if (ensure_previous_color()) context_->CopyResource(previousColor_.Get(), color_.Get());
-   } else {
+   } else if (!manualPostFx) {
       previousColorView_.Reset();
       previousColor_.Reset();
    }
@@ -1389,9 +1502,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
       }
    }
+   resolve_addon_api();
+   const bool addonEffectsOn = gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
+      && gAddonEffectsEnabled() != 0;
    // If frame generation was switched on after the last import, create and seed
    // the previous-colour copy lazily now that the client key is held.
-   if (frameGeneration_ && clientColour_ && color_ && heldColour_) ensure_previous_color();
+   if (frameGeneration_ && clientColour_ && color_ && heldColour_ && !addonEffectsOn) ensure_previous_color();
    ID3D11RenderTargetView *output = output_.Get();
    // The depth attachment stays bound even when no take has arrived: the driver's
    // post-processing looks for a depth surface on the pipeline when the frame is
@@ -1437,11 +1553,23 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    ID3D11Buffer *screenBuffer = screenBuffer_.Get();
    context_->PSSetConstantBuffers(0, 1, &screenBuffer);
 
-   auto set_blend = [&](float blend, bool writeDepthSample) {
+   auto set_blend = [&](float blend, bool writeDepthSample, int mode) {
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+      float sharpenX = 0.0f;
+      float sharpenY = 0.0f;
+      if (mode == 0) {
+         // Raw ReShade input: resample to output size, no upscale sharpening.
+         sharpenY = downscale_ ? 1.0f : 0.0f;
+      } else if (mode == 1) {
+         sharpenX = ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f;
+         sharpenY = downscale_ ? 1.0f : 0.0f;
+      } else {
+         // Post-effect output pass: 1:1 postFx texture; only output sharpening.
+         sharpenX = ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f;
+      }
       const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
-         ((upscale_ || sharpenOutput_) && !downscale_) ? 1.0f : 0.0f, downscale_ ? 1.0f : 0.0f,
+         sharpenX, sharpenY,
          sourceWidth_ > 0 ? 1.0f / static_cast<float>(sourceWidth_) : 0.0f,
          sourceHeight_ > 0 ? 1.0f / static_cast<float>(sourceHeight_) : 0.0f,
          blend, writeDepthSample ? 1.0f : 0.0f,
@@ -1451,6 +1579,109 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    };
 
    const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+
+   // Manual post-effect pipeline: run ReShade's chain once into postFx[current],
+   // then let the frame-generation blend and output sharpening read the
+   // effected frames.  ReShade's automatic Present chain is suppressed for the
+   // one or two Presents this frame emits, so the chain cost is paid once.
+   const bool manualMode = addonEffectsOn && ensure_postfx_targets();
+   if (manualMode) {
+      const int current = postFxCurrent_;
+      const int previous = 1 - current;
+      const bool newColour = colorSequence_ != lastDrawnSequence_;
+      const bool reuseLatest = !newColour && postFxPreviousValid_;
+      // ReShade's manual render_effects treats the passed render target as its
+      // input back buffer (it copies that resource into its effect colour
+      // target first), so the raw scene has to be drawn into the post-FX target
+      // itself and the chain renders in place there.  A duplicate idle draw
+      // (menu refresh) reuses the already processed frame and skips the chain.
+      if (!reuseLatest) {
+         ID3D11RenderTargetView *rawTargets[] = {postFxTarget_[current].Get()};
+         context_->OMSetRenderTargets(1, rawTargets, outputDepthView_.Get());
+         context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
+         context_->RSSetViewports(1, &full);
+         set_blend(0.0f, sampleDepth, 0);
+         context_->Draw(3, 0);
+      }
+      lastDepthCopied_ = depthCopied;
+      lastDepthBands_ = 1;
+      const int latest = reuseLatest ? previous : current;
+      const bool rendered = reuseLatest
+         || gAddonRenderEffects(postFxTarget_[current].Get(),
+               postFxTargetSrgb_[current].Get(), 0) != 0;
+      if (rendered) {
+         const bool havePrevious = postFxPreviousValid_ && !reuseLatest;
+         lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
+         release_held_colour();
+         auto prepare_final = [&](float blend, bool usePrevious) {
+            context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
+            context_->OMSetDepthStencilState(depthKeepState_.Get(), 0);
+            context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+            context_->RSSetState(nullptr);
+            context_->IASetInputLayout(nullptr);
+            context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context_->GSSetShader(nullptr, nullptr, 0);
+            context_->HSSetShader(nullptr, nullptr, 0);
+            context_->DSSetShader(nullptr, nullptr, 0);
+            context_->CSSetShader(nullptr, nullptr, 0);
+            context_->VSSetShader(vertex_.Get(), nullptr, 0);
+            context_->PSSetShader(pixelPoint_.Get(), nullptr, 0);
+            ID3D11ShaderResourceView *finalResources[] = {postFxView_[latest].Get(), nullptr,
+               usePrevious ? postFxView_[previous].Get() : nullptr};
+            context_->PSSetShaderResources(0, 3, finalResources);
+            context_->PSSetSamplers(0, 2, samplers);
+            context_->PSSetConstantBuffers(0, 1, &screenBuffer);
+            set_blend(blend, false, 2);
+            context_->RSSetViewports(1, &full);
+         };
+         if (lastInterpolated_) {
+            prepare_final(0.5f, true);
+            context_->Draw(3, 0);
+            if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+            gAddonRenderEffects(nullptr, nullptr, 1);
+            const HRESULT interpolated = swap_->Present(0, 0);
+            if (SUCCEEDED(interpolated)) ++presented_;
+         }
+         prepare_final(0.0f, false);
+         context_->Draw(3, 0);
+         if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+         gAddonRenderEffects(nullptr, nullptr, 1);
+         {
+            LARGE_INTEGER presentStart{};
+            LARGE_INTEGER presentEnd{};
+            LARGE_INTEGER frequency{};
+            QueryPerformanceCounter(&presentStart);
+            lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
+            QueryPerformanceCounter(&presentEnd);
+            QueryPerformanceFrequency(&frequency);
+            presentCallMs_ = frequency.QuadPart != 0
+               ? static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+                  / static_cast<double>(frequency.QuadPart)
+               : 0.0;
+         }
+         if (SUCCEEDED(lastResult_)) ++presented_;
+         if (!reuseLatest) {
+            postFxCurrent_ = previous;
+            postFxPreviousValid_ = true;
+            lastDrawnSequence_ = colorSequence_;
+         }
+         release_ring_color();
+         return SUCCEEDED(lastResult_);
+      }
+      // The runtime refused the manual render: fall back to the automatic
+      // Present path for this frame.
+      context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
+      context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
+      context_->VSSetShader(vertex_.Get(), nullptr, 0);
+      context_->PSSetShader(pointScene ? (fullDepthPoint ? pixelPointDepth_.Get() : pixelPoint_.Get())
+                                       : pixel_.Get(), nullptr, 0);
+      context_->PSSetShaderResources(0, 3, resources);
+      context_->PSSetSamplers(0, 2, samplers);
+      context_->PSSetConstantBuffers(0, 1, &screenBuffer);
+      postFxPreviousValid_ = false;
+   } else {
+      postFxPreviousValid_ = false;
+   }
 
    // Frame generation: the interpolated frame goes out first, then the real one.
    // Two Presents per newly imported client frame (capped at 2x), whatever the
@@ -1465,7 +1696,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
       // real draw below writes the current frame's depth.
       context_->OMSetDepthStencilState(depthKeepState_.Get(), 0);
-      set_blend(0.5f, false);
+      set_blend(0.5f, false, 1);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
@@ -1475,7 +1706,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    }
 
-   set_blend(0.0f, sampleDepth);
+   set_blend(0.0f, sampleDepth, 1);
    // ReShade's Generic Depth add-on builds its candidate list from the draws
    // that touch a depth-stencil, and copies a candidate before clear operations
    // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible

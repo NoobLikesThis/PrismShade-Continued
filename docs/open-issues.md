@@ -95,10 +95,13 @@ motion shows a double image. Documented in the plan, stated in the UI. The inter
 Present is issued before every newly imported client frame (2× client rate: 240 fps on
 a 120 fps client, with higher-refresh displays taking the full stream); an idle draw of
 a frame already presented is not duplicated (`frame-gen-now=0` only when that draw did
-not interpolate). ReShade runs its effect chain on each Present, so the extra pass is
-the cost of the stream. `previousColor_` exists only while frame generation is enabled
-and is copied per frame, and the interpolated present keeps the previous depth
-(`depthKeepState_`).
+not interpolate). With ReShade effects on, the overlay now renders the chain once per
+client frame into a post-FX target via the add-on's manual `render_effects` export and
+suppresses ReShade's automatic Present chain for both Presents; duplicate idle/menu
+draws reuse the last processed frame. `previousColor_` exists only on the
+automatic-Present fallback while frame generation is enabled and is copied per frame;
+the manual path ping-pongs the processed post-FX targets instead, and the interpolated
+present keeps the previous depth (`depthKeepState_`).
 Output scale and frame generation are independent controls: selecting output scale in
 the launcher no longer forces frame generation on; only the combined Quality enhancer
 switch sets both. The 2026-12-14 pass live-verified sharpen-only output scaling
