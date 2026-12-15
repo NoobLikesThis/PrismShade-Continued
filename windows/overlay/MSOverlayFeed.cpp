@@ -417,6 +417,13 @@ void OverlayFeed::receive_bridge()
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);
                   bridgeColor_ = fresh;
                   bridgeColorLive_ = true;
+                  if (bridgeQueueCount_ == kBridgeColorQueue) {
+                     bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
+                     --bridgeQueueCount_;
+                  }
+                  bridgeQueued_[(bridgeQueueHead_ + bridgeQueueCount_) % kBridgeColorQueue] = fresh;
+                  ++bridgeQueueCount_;
+                  bridgeColorPending_.store(bridgeQueueCount_);
                }
                SetEvent(bridgeColorEvent_.get());
                if (log_ && colourLogged == 0) {
@@ -564,10 +571,10 @@ void OverlayFeed::receive_bridge()
                }
             }
          }
-         // Two milliseconds keeps 240 fps captures responsive while halving
-         // the bridge thread's remote-read/timer wakeups against a 1 ms beat.
+         // One millisecond so a 240 fps client is sampled every 4.17 ms window
+         // with margin for timer jitter; the bridge thread must not miss a frame.
          // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
-         wait_ms(2);
+         wait_ms(1);
          continue;
       }
       std::uint64_t header[5]{};
@@ -626,6 +633,23 @@ bool OverlayFeed::bridge_color(ColorFrame &frame)
    if (!bridgeColorLive_ || !color_fresh(bridgeColor_, GetTickCount64(), 1000)) return false;
    frame = bridgeColor_;
    return true;
+}
+
+bool OverlayFeed::take_bridge_color(ColorFrame &frame)
+{
+   std::lock_guard<std::mutex> guard(bridgeColorLock_);
+   const ULONGLONG now = GetTickCount64();
+   while (bridgeQueueCount_ != 0) {
+      ColorFrame candidate = bridgeQueued_[bridgeQueueHead_];
+      bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
+      --bridgeQueueCount_;
+      if (!color_fresh(candidate, now, 1000)) continue;
+      bridgeColorPending_.store(bridgeQueueCount_);
+      frame = candidate;
+      return true;
+   }
+   bridgeColorPending_.store(0);
+   return false;
 }
 
 bool OverlayFeed::depth(DepthHeader &header, std::vector<float> &pixels)

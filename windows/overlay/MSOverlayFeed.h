@@ -7,6 +7,7 @@
 
 #include <dxgi.h>
 
+#include <array>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -64,6 +65,10 @@ public:
    // The client's own colour, published into the bridge page.  Fresh or false;
    // a dead producer never counts as a frame.
    bool bridge_color(ColorFrame &frame);
+   // Pops the oldest unread published frame, so a frame arriving while the
+   // overlay is drawing is not overwritten by the next one.
+   bool take_bridge_color(ColorFrame &frame);
+   bool bridge_color_pending() const { return bridgeColorPending_.load() != 0; }
    // Auto-reset event pulsed when a new bridge colour frame lands; the render
    // loop waits on it instead of spinning on Sleep(0) between client frames.
    HANDLE bridge_color_event() const { return bridgeColorEvent_.get(); }
@@ -102,6 +107,11 @@ private:
    std::mutex bridgeColorLock_;
    ColorFrame color_{};
    ColorFrame bridgeColor_{};
+   static constexpr std::size_t kBridgeColorQueue = 4;
+   std::array<ColorFrame, kBridgeColorQueue> bridgeQueued_{};
+   std::size_t bridgeQueueHead_ = 0;
+   std::size_t bridgeQueueCount_ = 0;
+   std::atomic<std::size_t> bridgeColorPending_{0};
    DepthHeader depth_{};
    std::vector<float> pixels_;
    bool colorConnected_ = false;

@@ -452,6 +452,14 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // generation blends against a private copy of the last frame (no CPU
    // readback, so the client's key is never waited on).
    clientColour_ = true;
+   // With frame generation on, the manual post-FX path reuses its processed
+   // frame for duplicate passes (menu refresh): no need to take the keyed mutex
+   // again for a frame that is already loaded.
+   resolve_addon_api();
+   const bool manualEffects = frameGeneration_ && gAddonRenderEffects != nullptr
+      && gAddonEffectsEnabled != nullptr && gAddonEffectsEnabled() != 0;
+   if (manualEffects && frame.index == copiedIndex_ && color_ && colorView_
+       && generation_ == frame.generation && session_ == frame.session) return true;
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
    release_held_colour();
@@ -566,11 +574,12 @@ bool OverlayRender::import_color(const ColorFrame &color)
    }
    depthRectUV_[0] = depthRectUV_[1] = 0.0f;
    depthRectUV_[2] = depthRectUV_[3] = 1.0f;
+   const bool newFrame = frame.index != copiedIndex_;
    copiedIndex_ = frame.index;
-   ++colorSequence_;
+   if (newFrame) ++colorSequence_;
    ++importOk_;
    // Client frame interval: frame generation needs two Presents inside one.
-   {
+   if (newFrame) {
       const unsigned long long now = GetTickCount64();
       if (lastImportTick_ != 0 && now > lastImportTick_ && now - lastImportTick_ < 500) {
          const double delta = static_cast<double>(now - lastImportTick_);

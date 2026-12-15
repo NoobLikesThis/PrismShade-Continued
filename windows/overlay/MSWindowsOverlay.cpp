@@ -1035,7 +1035,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // It costs no window capture, pairs with the client's own frame instead of
       // arriving one composition late, and falls back on its own: while it stops
       // arriving, the capture below is what the session sees again.
-      const bool clientColour = !preview && feed.bridge_color(color);
+      ColorFrame bridgeLatest{};
+      const bool clientColour = !preview && feed.bridge_color(bridgeLatest);
+      if (clientColour) {
+         if (!feed.take_bridge_color(color)) color = bridgeLatest;
+      }
       // Once client colour has arrived, a transient gap must not re-arm the
       // capture: the release below then fights this block and the capture starts
       // and stops every pass - measured 6000 attempts in 90 seconds, and 27 fps
@@ -1796,15 +1800,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // The overlay is hidden (game minimised or target gone): idle instead of
          // waking every composition to run the draw path for nothing.
          Sleep(10);
-      } else if (currentColor && (!windowCapture || clientColourFresh)) {
-         // A pass that does not draw waits for the next client frame event or
-         // pacing deadline instead of forcing a DWM composition round-trip.
-         const double passEnd = steady_seconds();
-         double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
-         if (untilDue < 0.0) untilDue = 0.0;
-         if (untilDue < 0.001) untilDue = 0.016;
-         if (untilDue > 0.016) untilDue = 0.016;
-         wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       }
       if (showGame) {
          const bool windowVisible = IsWindowVisible(window) != FALSE;
@@ -1910,8 +1905,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // foreground/bounds checks, for 120 frames of work.
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         if (feed.bridge_color_pending()) untilDue = 0.0;
          if (untilDue < 0.0) untilDue = 0.0;
-         if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
+         if (!drawsThisPass && !feed.bridge_color_pending() && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
          wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {

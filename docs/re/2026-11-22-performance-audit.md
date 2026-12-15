@@ -259,10 +259,13 @@ Low-end GPU and steady-state CPU work on the overlay/client path:
   every 64th entry, already-recorded DSVs and unchanged viewports return early,
   the best-view check is a cached pointer compare, `gpu_copy_colour` exits before
   COM work once Present owns colour and the ring exists, and the MSAA resolve
-  uses the cropped scene dimensions. The bridge reader polls at 2 ms instead of
-  1 ms, hoists its thumbnail buffer, and the overlay replaces `DwmFlush()` idle
-  waits with the bridge-colour event/timer wait (with the duplicate-skip spin
-  guarded). Add-on per-frame work skips frame stats and depth status messages
+  uses the cropped scene dimensions. The bridge reader polls at 1 ms, queues up
+  to four unread colour frames so a frame arriving during a draw is not
+  overwritten, and hoists its thumbnail buffer. The overlay replaces `DwmFlush()`
+  idle waits with a single bridge-colour event/timer wait (the non-draw branch's
+  duplicate wait is gone, queued frames skip the wait, and the duplicate-skip
+  spin is guarded); duplicate passes no longer re-import the same colour frame
+  or bump the frame sequence. Add-on per-frame work skips frame stats and depth status messages
   while its UI is hidden, caches QPC frequency and `PRISMSHADE_UI_SCALE`, and
   skips the discard flush on suppression calls. Launcher WebGL shaders pause on
   window blur, polling pauses while hidden, snow scroll/resize rescans coalesce
