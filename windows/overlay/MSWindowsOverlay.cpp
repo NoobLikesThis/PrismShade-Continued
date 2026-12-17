@@ -833,7 +833,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // runtime publishes colour over its pipe, and capturing as well would
    // duplicate it; a manual session whose pipe stays silent switches to
    // capture in the loop below, because depth needs a colour frame to sit on.
-   bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   // Client colour is the only aligned colour path (paired 1:1 with scene depth
+   // and free of the WGC yellow capture border). Window capture (WGC) is off by
+   // default and only enabled when PRISMSHADE_ALLOW_WGC=1 is explicitly set.
+   const bool allowWindowCapture = [] {
+      wchar_t value[8]{};
+      const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_ALLOW_WGC", value, 8);
+      return length == 1 && value[0] == L'1';
+   }();
+   bool windowCapture = allowWindowCapture && manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
    // ReShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
@@ -1047,7 +1055,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       static ULONGLONG colourSeenTick = 0;
       if (clientColour) colourSeenTick = GetTickCount64();
       const bool colourLost = GetTickCount64() - colourSeenTick > 3000;
-      if (!windowCapture && colorFeedWanted && feed.color_error() != 0
+      if (allowWindowCapture && !windowCapture && colorFeedWanted && feed.color_error() != 0
          && GetTickCount64() - started > 6000 && colourLost) {
          std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
             static_cast<unsigned long long>(GetTickCount64() - started));
@@ -1222,8 +1230,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
+         // Give the client-colour bridge a brief head start (1.5s) on startup so
+         // WGC never flashes a yellow capture border when client colour is ready.
+         const bool captureGraceOver = GetTickCount64() - started >= 1500;
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget)
-            && !clientColour;
+            && !clientColour && captureGraceOver;
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
                std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
@@ -1320,9 +1331,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fputs("CAPTURE paused: client colour is live\n", log);
          std::fflush(log);
       }
-      // Exclude the overlay only while our own capture is using the screen;
-      // otherwise external screenshot/screenshare tools must see the shaders.
-      set_capture_exclusion(capture.active());
+      // Exclude the overlay only while desktop duplication is reading the whole
+      // screen. Window capture (WGC CreateForWindow) captures only the target
+      // HWND, so excluding the overlay there is unnecessary and hides shaders
+      // and the menu from remote desktops (Sunshine/Moonlight, DCV) and OBS.
+      set_capture_exclusion(capture.needs_overlay_exclusion());
       if ((colorFeedWanted || clientColour) && hasColor) {
          LARGE_INTEGER importStart{};
          LARGE_INTEGER importEnd{};

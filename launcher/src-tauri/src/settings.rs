@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
 pub enum Accent {
+   Christmas,
    Blue,
    Violet,
    Teal,
@@ -109,9 +110,9 @@ impl Default for Settings {
    fn default() -> Self {
       Settings {
          onboarded: false,
-         accent: Accent::Blue,
+         accent: Accent::Christmas,
          animated_background: true,
-      snow: false,
+         snow: true,
          animations: Animations::Full,
          quality: Quality::High,
          output_scale: OutputScale::Off,

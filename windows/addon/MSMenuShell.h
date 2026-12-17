@@ -163,12 +163,19 @@ ImVec2 shell_toggle_size();
 bool shell_toggle(const char *id, bool *value, bool enabled = true);
 
 // One effect as a list row: the expander, its name, its file in the
-// secondary color when the row is wide enough, and the toggle at the right.
-// Returns true while its settings are open. The name button is left as the
-// last item, so drag and drop and context menus attach to the row and not to
-// its toggle. A row that is not `listed` draws in the secondary color.
+// secondary color when the row is wide enough, an optional quick-remove button
+// on hover, and the toggle at the right. Returns true while its settings are
+// open. The name button is left as the last item, so drag and drop and context
+// menus attach to the row and not to its toggle. A row that is not `listed`
+// draws in the secondary color.
 float shell_list_row_height();
-bool shell_list_row(const char *label, const char *source, bool *enabled, bool listed);
+bool shell_list_row(const char *label, const char *source, bool *enabled, bool listed,
+                    bool *removed = nullptr, bool force_collapse = false);
+
+// Compact segmented filter pills (e.g. Active / Preset / All). Returns the
+// chosen index.
+float shell_filter_pills_width(const char *const *labels, int count);
+int shell_filter_pills(const char *id, const char *const *labels, int count, int selected);
 
 // Indents the settings under an open row; call the end once they are drawn.
 void shell_settings_begin();

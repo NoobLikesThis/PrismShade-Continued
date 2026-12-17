@@ -78,9 +78,9 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
       <div className="prefs dlss-page">
          <div className="page-head">
             <div>
-               <h1 className="page-title">DLSS 5</h1>
+               <h1 className="page-title">AI Upscaling &amp; DLSS</h1>
                <p className="page-meta">
-                  Neural rendering for the frame PrismShade already presents, fed the depth the overlay already has.
+                  Sharper image and smoother anti-aliasing using your graphics card — no manual setup required.
                </p>
             </div>
             <span className={status.installed ? "pill pill--good" : "pill"}>{status.installed ? "Installed" : "Not installed"}</span>
@@ -91,22 +91,40 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                <RiAlertLine size={16} aria-hidden="true" />
                <span>{status.warning}</span>
             </div>
+         ) : status.supportLevel === "dlss5" ? (
+            <div className="banner banner--good dlss-warning">
+               <RiCheckLine size={16} aria-hidden="true" />
+               <span>{status.gpuName || "RTX 50 series"} — full DLSS 5 neural rendering &amp; DLAA supported.</span>
+            </div>
+         ) : status.supportLevel === "amd" ? (
+            <div className="banner banner--good dlss-warning">
+               <RiCheckLine size={16} aria-hidden="true" />
+               <span>{status.gpuName} — supported via OptiScaler (FSR / XeSS upscaling).</span>
+            </div>
          ) : (
             <div className="banner banner--good dlss-warning">
                <RiCheckLine size={16} aria-hidden="true" />
-               <span>{status.gpuName || "RTX 50 series"} — the card DLSS 5 was built for.</span>
+               <span>{status.gpuName} — NVIDIA DLSS &amp; DLAA supported (RTX 50 unlocks the newest neural pass).</span>
             </div>
          )}
 
          <section className="prefs__section">
-            <h2>Graphics card</h2>
+            <h2>Your graphics card</h2>
             <div className="dlss-grid">
-               <span>Adapter</span>
-               <strong>{status.gpuName || "Not reported"}</strong>
-               <span>Vendor</span>
+               <span>GPU</span>
+               <strong>{status.gpuName || "Not detected"}</strong>
+               <span>Brand</span>
                <strong>{status.gpuVendor}</strong>
-               <span>Neural model</span>
-               <strong>{status.series50 ? "RTX 50 — supported" : "Not RTX 50 — warning shown"}</strong>
+               <span>Compatibility</span>
+               <strong>
+                  {status.supportLevel === "dlss5"
+                     ? "RTX 50 — Full DLSS 5 + DLAA"
+                     : status.supportLevel === "dlss"
+                        ? "NVIDIA RTX — DLSS & DLAA supported"
+                        : status.supportLevel === "amd"
+                           ? "AMD Radeon — OptiScaler FSR / XeSS"
+                           : "Not supported"}
+               </strong>
             </div>
          </section>
 

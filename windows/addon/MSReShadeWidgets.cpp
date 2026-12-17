@@ -316,7 +316,7 @@ bool search_input_box(char *filter, int filter_size, float width)
 
    ImGui::SetNextItemWidth(width - clear_width);
 
-   if (ImGui::InputTextWithHint("##filter", "Search " MS_ICON_SEARCH, filter, static_cast<std::size_t>(filter_size),
+   if (ImGui::InputTextWithHint("##filter", "Search effects...", filter, static_cast<std::size_t>(filter_size),
                                 ImGuiInputTextFlags_AutoSelectAll)) {
       changed = true;
    }

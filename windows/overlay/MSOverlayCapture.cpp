@@ -50,6 +50,11 @@ bool OverlayCapture::active() const
    return current_ && current_->active();
 }
 
+bool OverlayCapture::needs_overlay_exclusion() const
+{
+   return current_ == &desktop_ && desktop_.active();
+}
+
 HWND OverlayCapture::window() const
 {
    return current_ ? current_->window() : nullptr;

@@ -63,8 +63,10 @@ pub struct DlssStatus {
    pub gpu_name: String,
    pub gpu_vendor: String,
    pub series50: bool,
-   /// Set when the card is not the one DLSS 5 was built for. The page shows it; a
-   /// 50-series card never sees it.
+   pub compatible: bool,
+   /// "dlss5" (RTX 50), "dlss" (RTX 20/30/40/Tensor), "amd" (compatible Radeon), or "unsupported".
+   pub support_level: String,
+   /// Set only when the GPU is unsupported or missing.
    pub warning: Option<String>,
    pub feeder_downloaded: bool,
    pub feeder_version: String,
@@ -121,54 +123,211 @@ fn journal_path(root: &Path) -> PathBuf {
 
 // ---------------------------------------------------------------------- machine
 
-// The adapter Windows reports for the display. The class key holds one subkey per
-// display adapter; the NVIDIA entry is preferred when a laptop also has an iGPU.
-fn adapter_name() -> String {
-   #[cfg(windows)]
-   {
-      use winreg::enums::HKEY_LOCAL_MACHINE;
-      use winreg::RegKey;
+#[derive(Clone, Debug)]
+struct DetectedGpu {
+   name: String,
+   vendor_id: u32,
+   vram_bytes: u64,
+}
 
-      let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
-         r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
-      ) else {
-         return String::new();
-      };
+fn is_virtual_or_software_name(name: &str) -> bool {
+   let lower = name.to_ascii_lowercase();
+   lower.contains("microsoft basic")
+      || lower.contains("microsoft remote")
+      || lower.contains("parsec virtual")
+      || lower.contains("virtual display")
+      || lower.contains("iddcx")
+      || lower.contains("indirect display")
+      || lower.contains("citrix")
+      || lower.contains("vmware")
+      || lower.contains("qxl")
+}
 
-      let mut names = Vec::new();
-      for key in class.enum_keys().flatten() {
-         if key.len() != 4 || !key.bytes().all(|byte| byte.is_ascii_digit()) {
-            continue;
+#[cfg(windows)]
+fn dxgi_adapters() -> Vec<DetectedGpu> {
+   use std::ffi::c_void;
+
+   #[repr(C)]
+   struct Guid {
+      data1: u32,
+      data2: u16,
+      data3: u16,
+      data4: [u8; 8],
+   }
+
+   #[repr(C)]
+   struct Luid {
+      low_part: u32,
+      high_part: i32,
+   }
+
+   #[repr(C)]
+   struct DxgiAdapterDesc1 {
+      description: [u16; 128],
+      vendor_id: u32,
+      device_id: u32,
+      sub_sys_id: u32,
+      revision: u32,
+      dedicated_video_memory: usize,
+      dedicated_system_memory: usize,
+      shared_system_memory: usize,
+      adapter_luid: Luid,
+      flags: u32,
+   }
+
+   #[link(name = "dxgi")]
+   extern "system" {
+      fn CreateDXGIFactory1(riid: *const Guid, pp_factory: *mut *mut c_void) -> i32;
+   }
+
+   // IID_IDXGIFactory1 = {770aae78-f26f-4dba-a829-253c83d1b387}
+   const IID_IDXGIFACTORY1: Guid = Guid {
+      data1: 0x770a_ae78,
+      data2: 0xf26f,
+      data3: 0x4dba,
+      data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+   };
+   const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
+
+   let mut results = Vec::new();
+   unsafe {
+      let mut factory: *mut c_void = std::ptr::null_mut();
+      if CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
+         return results;
+      }
+
+      let factory_vtbl = *(factory as *const *const *const c_void);
+      let release_factory: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*factory_vtbl.add(2));
+      // IDXGIFactory1::EnumAdapters1 is vtable slot 12
+      let enum_adapters1: extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+         std::mem::transmute(*factory_vtbl.add(12));
+
+      for index in 0..16u32 {
+         let mut adapter: *mut c_void = std::ptr::null_mut();
+         if enum_adapters1(factory, index, &mut adapter) < 0 || adapter.is_null() {
+            break;
          }
-         if let Ok(adapter) = class.open_subkey(&key) {
-            if let Ok(name) = adapter.get_value::<String, _>("DriverDesc") {
-               if !name.trim().is_empty() {
-                  names.push(name);
-               }
+         let adapter_vtbl = *(adapter as *const *const *const c_void);
+         let release_adapter: extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*adapter_vtbl.add(2));
+         // IDXGIAdapter1::GetDesc1 is vtable slot 10
+         let get_desc1: extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 =
+            std::mem::transmute(*adapter_vtbl.add(10));
+
+         let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+         if get_desc1(adapter, &mut desc) >= 0 && (desc.flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0 {
+            let len = desc.description.iter().position(|&c| c == 0).unwrap_or(desc.description.len());
+            let name = String::from_utf16_lossy(&desc.description[..len]).trim().to_string();
+            if !name.is_empty() && !is_virtual_or_software_name(&name) {
+               results.push(DetectedGpu {
+                  name,
+                  vendor_id: desc.vendor_id,
+                  vram_bytes: desc.dedicated_video_memory as u64,
+               });
+            }
+         }
+         release_adapter(adapter);
+      }
+      release_factory(factory);
+   }
+   results
+}
+
+#[cfg(windows)]
+fn registry_adapters() -> Vec<DetectedGpu> {
+   use winreg::enums::HKEY_LOCAL_MACHINE;
+   use winreg::RegKey;
+
+   let Ok(class) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(
+      r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}",
+   ) else {
+      return Vec::new();
+   };
+
+   let mut results = Vec::new();
+   for key in class.enum_keys().flatten() {
+      if key.len() != 4 || !key.bytes().all(|byte| byte.is_ascii_digit()) {
+         continue;
+      }
+      if let Ok(adapter) = class.open_subkey(&key) {
+         let name = adapter
+            .get_value::<String, _>("DriverDesc")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+         if let Some(name) = name {
+            if !is_virtual_or_software_name(&name) {
+               let vram = adapter.get_value::<u64, _>("HardwareInformation.qwMemorySize").unwrap_or(0);
+               results.push(DetectedGpu {
+                  name: name.trim().to_string(),
+                  vendor_id: 0,
+                  vram_bytes: vram,
+               });
             }
          }
       }
-
-      for wanted in ["NVIDIA", "GeForce", "Radeon", "AMD", "Intel", "Arc"] {
-         if let Some(name) = names.iter().find(|name| name.contains(wanted)) {
-            return name.clone();
-         }
-      }
-
-      names.into_iter().next().unwrap_or_default()
    }
+   results
+}
 
-   #[cfg(not(windows))]
+fn pick_best_gpu(mut candidates: Vec<DetectedGpu>) -> Option<DetectedGpu> {
+   if candidates.is_empty() {
+      return None;
+   }
+   // Prefer discrete NVIDIA (0x10DE) > discrete AMD (0x1002) > Intel Arc > others,
+   // breaking ties by dedicated VRAM so Optimus/hybrid laptops always pick the dGPU.
+   candidates.sort_by_key(|gpu| {
+      let vendor = vendor_of_gpu(gpu.vendor_id, &gpu.name);
+      let vendor_rank: u8 = match vendor {
+         "NVIDIA" => 3,
+         "AMD" => 2,
+         "Intel" => 1,
+         _ => 0,
+      };
+      let discrete_rank: u8 = if gpu.vram_bytes >= 1024 * 1024 * 1024 { 1 } else { 0 };
+      std::cmp::Reverse((discrete_rank, vendor_rank, gpu.vram_bytes))
+   });
+   candidates.into_iter().next()
+}
+
+fn detect_gpu() -> DetectedGpu {
+   #[cfg(windows)]
    {
-      String::new()
+      let dxgi = dxgi_adapters();
+      if let Some(best) = pick_best_gpu(dxgi) {
+         return best;
+      }
+      if let Some(best) = pick_best_gpu(registry_adapters()) {
+         return best;
+      }
    }
+   DetectedGpu {
+      name: String::new(),
+      vendor_id: 0,
+      vram_bytes: 0,
+   }
+}
+
+fn vendor_of_gpu(vendor_id: u32, name: &str) -> &'static str {
+   match vendor_id {
+      0x10DE => return "NVIDIA",
+      0x1002 | 0x1022 => return "AMD",
+      0x8086 => return "Intel",
+      _ => {}
+   }
+   vendor_of(name)
 }
 
 fn vendor_of(name: &str) -> &'static str {
    let lower = name.to_ascii_lowercase();
-   if lower.contains("nvidia") || lower.contains("geforce") || lower.contains("rtx") || lower.contains("quadro") {
+   if lower.contains("nvidia")
+      || lower.contains("geforce")
+      || lower.contains("rtx")
+      || lower.contains("gtx")
+      || lower.contains("quadro")
+      || lower.contains("tesla")
+      || lower.contains("titan")
+   {
       "NVIDIA"
-   } else if lower.contains("radeon") || lower.contains("amd") {
+   } else if lower.contains("radeon") || lower.contains("amd") || lower.contains("firepro") {
       "AMD"
    } else if lower.contains("intel") || lower.contains("arc") {
       "Intel"
@@ -177,11 +336,39 @@ fn vendor_of(name: &str) -> &'static str {
    }
 }
 
-// "RTX 50" is the hardware the neural model was built for. Everything else gets the
-// warning, including a 40-series card, which is the part people get wrong.
 fn is_series50(name: &str) -> bool {
    let upper = name.to_ascii_uppercase();
-   upper.contains("RTX 50")
+   upper.contains("RTX 50") || upper.contains("RTX PRO 50") || upper.contains("BLACKWELL")
+}
+
+fn is_nvidia_dlss_capable(vendor: &str, name: &str) -> bool {
+   if vendor != "NVIDIA" {
+      return false;
+   }
+   let upper = name.to_ascii_uppercase();
+   upper.contains("RTX")
+      || upper.contains("TESLA T4")
+      || upper.contains(" L4")
+      || upper.contains("L40")
+      || upper.contains("A10")
+      || upper.contains("A40")
+      || upper.contains("A100")
+      || upper.contains("H100")
+}
+
+fn is_amd_compatible(vendor: &str, name: &str, vram_bytes: u64) -> bool {
+   if vendor != "AMD" {
+      return false;
+   }
+   let upper = name.to_ascii_uppercase();
+   upper.contains("RX 9")
+      || upper.contains("RX 8")
+      || upper.contains("RX 7")
+      || upper.contains("RX 6")
+      || upper.contains("RX 5")
+      || upper.contains("RADEON RX")
+      || upper.contains("RADEON PRO")
+      || vram_bytes >= 2 * 1024 * 1024 * 1024
 }
 
 // -------------------------------------------------------------------- download
@@ -630,31 +817,37 @@ pub fn set_enabled(kit: &Path, enabled: bool) -> Result<DlssStatus, String> {
 
 // ----------------------------------------------------------------------- status
 
-fn detect() -> String {
-   adapter_name()
-}
-
 pub fn status(kit: Option<&Path>) -> DlssStatus {
    let root = root().unwrap_or_default();
-   let gpu_name = detect();
-   let gpu_vendor = vendor_of(&gpu_name).to_string();
+   let gpu = detect_gpu();
+   let gpu_name = gpu.name;
+   let gpu_vendor = vendor_of_gpu(gpu.vendor_id, &gpu_name).to_string();
    let series50 = gpu_vendor == "NVIDIA" && is_series50(&gpu_name);
+   let nvidia_dlss = is_nvidia_dlss_capable(&gpu_vendor, &gpu_name);
+   let amd_ok = is_amd_compatible(&gpu_vendor, &gpu_name, gpu.vram_bytes);
+   let compatible = series50 || nvidia_dlss || amd_ok;
+
+   let support_level = if series50 {
+      "dlss5"
+   } else if nvidia_dlss {
+      "dlss"
+   } else if amd_ok {
+      "amd"
+   } else {
+      "unsupported"
+   }
+   .to_string();
 
    let warning = if gpu_name.is_empty() {
-      Some("No display adapter was found. DLSS 5 needs an NVIDIA RTX card.".to_string())
-   } else if gpu_vendor != "NVIDIA" {
-      Some(format!(
-         "DLSS 5 needs an NVIDIA RTX card. {} is {}, so the feed cannot run.",
-         gpu_name,
-         if gpu_vendor == "Unknown" { "not an NVIDIA card" } else { gpu_vendor.as_str() }
-      ))
-   } else if !series50 {
-      Some(format!(
-         "DLSS 5's neural model was made for RTX 50 series. {} is not one: the plain DLAA pass may run, but the neural pass can fail to create.",
-         gpu_name
-      ))
-   } else {
+      Some("No discrete graphics card was detected. Make sure your NVIDIA or AMD drivers are installed.".to_string())
+   } else if series50 || nvidia_dlss || amd_ok {
       None
+   } else {
+      Some(format!(
+         "{} ({}) does not support hardware DLSS/FSR upscaling. An NVIDIA RTX or AMD Radeon RX card is recommended.",
+         gpu_name,
+         if gpu_vendor == "Unknown" { "unknown vendor" } else { gpu_vendor.as_str() }
+      ))
    };
 
    let feeder = feeder_dir(&root);
@@ -710,6 +903,8 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
       gpu_name,
       gpu_vendor,
       series50,
+      compatible,
+      support_level,
       warning,
       feeder_downloaded,
       feeder_version: FEEDER_VERSION.to_string(),
