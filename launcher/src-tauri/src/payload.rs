@@ -1,7 +1,7 @@
 ﻿use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 
 // A single-file build: the kit's files are zipped inside the launcher's own image
 // in a read-only `.pskit` PE section (with the older appended-trailer form still
@@ -285,41 +285,85 @@ fn safe_relative(name: &Path) -> Option<PathBuf> {
    (!out.as_os_str().is_empty()).then_some(out)
 }
 
+fn kit_files_intact(folder: &Path) -> bool {
+   let has_overlay = folder.join("eurotrucks2.exe").is_file() || folder.join("overlay.exe").is_file();
+   folder.join("injector.exe").is_file()
+      && has_overlay
+      && folder.join("PrismShade.addon").is_file()
+      && folder.join("prismshade-reshade.dll").is_file()
+}
+
+fn log_extract_error(message: &str) {
+   if let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+      let dir = base.join("PrismShade");
+      let _ = fs::create_dir_all(&dir);
+      let _ = fs::write(dir.join("extract-error.log"), format!("{message}\n"));
+   }
+}
+
 // Unpacks the payload. Returns the folder holding the kit, or None when this image
 // has no payload at all (a normal folder install, which is the development shape).
+// Unlike a OnceLock, a transient extraction failure is never cached permanently,
+// and if any required kit file goes missing later, the next call heals it.
 pub fn kit() -> Option<PathBuf> {
-   static EXTRACTED: OnceLock<Option<PathBuf>> = OnceLock::new();
+   static EXTRACTED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-   EXTRACTED
-      .get_or_init(|| {
-         let bytes = Wiped(payload_bytes()?);
-         let folder = target_folder()?;
-         let stamp = folder.join(MARKER);
+   let mut guard = EXTRACTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+   if let Some(existing) = guard.as_ref() {
+      if kit_files_intact(existing) {
+         return Some(existing.clone());
+      }
+      *guard = None;
+   }
 
-         // Identity of the payload: its length plus a hash of the first and last
-         // 64 KB. Size alone was enough until two builds came out the same length,
-         // and a stale kit is exactly the failure this marker exists to prevent.
-         let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
-         if folder.join("injector.exe").is_file()
-            && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
-         {
+   let bytes = Wiped(payload_bytes()?);
+   let folder = target_folder()?;
+   let stamp = folder.join(MARKER);
+
+   // Identity of the payload: its length plus a hash of the first and last
+   // 64 KB. Size alone was enough until two builds came out the same length,
+   // and a stale kit is exactly the failure this marker exists to prevent.
+   let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
+   if kit_files_intact(&folder)
+      && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
+   {
+      *guard = Some(folder.clone());
+      return Some(folder);
+   }
+
+   let mut last_error = String::new();
+   for attempt in 0..4u8 {
+      if attempt > 0 {
+         std::thread::sleep(std::time::Duration::from_millis(250 * u64::from(attempt)));
+      }
+      let _ = fs::remove_dir_all(&folder);
+      if let Err(error) = fs::create_dir_all(&folder) {
+         last_error = format!("create_dir_all failed: {error}");
+         continue;
+      }
+
+      // Unpacked, and the plaintext buffer is wiped by `Wiped` however this
+      // returns. The extracted files are the only copy that outlives the call,
+      // because ReShade loads them from disk.
+      match extract(&bytes, &folder) {
+         Ok(()) if kit_files_intact(&folder) => {
+            let _ = fs::write(&stamp, &wanted);
+            adopt_user_effects(&bytes, &folder);
+            configure_reshade_cache(&folder);
+            *guard = Some(folder.clone());
             return Some(folder);
          }
+         Ok(()) => {
+            last_error = "extraction completed but required kit files are missing".to_string();
+         }
+         Err(error) => {
+            last_error = error;
+         }
+      }
+   }
 
-         let _ = fs::remove_dir_all(&folder);
-         fs::create_dir_all(&folder).ok()?;
-
-         // Unpacked, and the plaintext buffer is wiped by `Wiped` however this
-         // returns. The extracted files are the only copy that outlives the call,
-         // because ReShade loads them from disk.
-         extract(&bytes, &folder).ok()?;
-
-         let _ = fs::write(&stamp, &wanted);
-         adopt_user_effects(&bytes, &folder);
-         configure_reshade_cache(&folder);
-         Some(folder)
-      })
-      .clone()
+   log_extract_error(&last_error);
+   None
 }
 
 // ReShade keeps its preprocessed shader cache and its log inside the kit, and the

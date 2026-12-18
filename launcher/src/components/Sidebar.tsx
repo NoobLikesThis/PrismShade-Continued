@@ -1,4 +1,4 @@
-import { RiBrushFill, RiBrushLine, RiFlashlightFill, RiFlashlightLine, RiHome5Fill, RiHome5Line, RiMovie2Fill, RiMovie2Line, RiSettings3Fill, RiSettings3Line, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
+import { RiBrushFill, RiBrushLine, RiFlashlightFill, RiFlashlightLine, RiHome5Fill, RiHome5Line, RiMovie2Fill, RiMovie2Line, RiSettings3Fill, RiSettings3Line, RiSnowflakeLine, RiTerminalBoxFill, RiTerminalBoxLine } from "@remixicon/react";
 
 import { Logo } from "./Logo";
 
@@ -42,13 +42,13 @@ const GROUPS: readonly { title: string; items: readonly Item[] }[] = [
          },
          {
             page: "dlss",
-            label: "DLSS 5",
+            label: "AI Upscaling",
             icon: <RiFlashlightLine size={18} aria-hidden="true" />,
             active: <RiFlashlightFill size={18} aria-hidden="true" />,
          },
          {
             page: "captures",
-            label: "Post processing",
+            label: "Recordings",
             icon: <RiMovie2Line size={18} aria-hidden="true" />,
             active: <RiMovie2Fill size={18} aria-hidden="true" />,
          },
@@ -78,7 +78,10 @@ export function Sidebar({ page, onPage }: SidebarProps) {
       <aside className="sidebar">
          <div className="brand">
             <Logo size={30} />
-            <span className="brand__name">PrismShade</span>
+            <div className="brand__stack">
+               <span className="brand__name">PrismShade</span>
+               <span className="holiday-badge"><RiSnowflakeLine size={11} aria-hidden="true" /> Holiday Edition</span>
+            </div>
          </div>
 
          <nav className="sidebar__nav" aria-label="Pages">

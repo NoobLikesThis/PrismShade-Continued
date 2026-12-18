@@ -172,11 +172,65 @@ fn note(kit_dir: &Path, line: &str) {
    }
 }
 
+// Inspects Roblox's standard log folder (%LOCALAPPDATA%\Roblox\logs) to tell
+// whether the running RobloxPlayerBeta process has joined a 3D experience yet.
+// Arming while Roblox is still on its 2D home/login window binds the 2D splash
+// surface instead of the 3D swapchain, leaving the session stuck on WGC with
+// no scene depth.
+// Returns:
+//   Some(true)  - a Player log from this process contains a 3D game join marker
+//   Some(false) - a Player log exists for this process, still in 2D menu/home
+//   None        - no Player log found for this process (fallback after timeout)
+fn roblox_in_3d_game(start_secs: u64) -> Option<bool> {
+   let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+   let logs_dir = PathBuf::from(local_app_data).join("Roblox").join("logs");
+   let entries = std::fs::read_dir(&logs_dir).ok()?;
+
+   let min_time = std::time::UNIX_EPOCH + Duration::from_secs(start_secs.saturating_sub(10));
+   let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
+
+   for entry in entries.filter_map(Result::ok) {
+      let path = entry.path();
+      let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+      if !name.ends_with(".log") || !name.contains("_Player_") {
+         continue;
+      }
+      let Ok(meta) = entry.metadata() else { continue };
+      let Ok(modified) = meta.modified() else { continue };
+      if modified < min_time {
+         continue;
+      }
+      if newest.as_ref().is_none_or(|(best, _)| modified > *best) {
+         newest = Some((modified, path));
+      }
+   }
+
+   let (_, log_path) = newest?;
+   let bytes = std::fs::read(&log_path).ok()?;
+   let text = String::from_utf8_lossy(&bytes);
+   let joined = text.contains("Connection accepted from")
+      || text.contains("Report game_join_loadtime")
+      || text.contains("! Joining game ");
+   Some(joined)
+}
+
+fn process_start_secs(system: &mut sysinfo::System, pid: u32) -> u64 {
+   let target = sysinfo::Pid::from_u32(pid);
+   system.refresh_processes_specifics(
+      sysinfo::ProcessesToUpdate::Some(&[target]),
+      true,
+      sysinfo::ProcessRefreshKind::nothing(),
+   );
+   system.process(target).map(|p| p.start_time()).unwrap_or(0)
+}
+
 fn supervise(kit_dir: &Path) {
    note(kit_dir, "supervisor: started");
    let mut seen = String::new();
    let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
    let mut hold_until: Option<Instant> = None;
+   let mut waiting_3d_since: Option<(u32, Instant)> = None;
+   let mut logged_waiting_pid: Option<u32> = None;
 
    while !STOPPING.load(Ordering::SeqCst) {
       let now = Instant::now();
@@ -205,17 +259,56 @@ fn supervise(kit_dir: &Path) {
       match live {
          Some(pid) => {
             if armed() != Some(pid) {
-               note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
-               if let Err(error) = spawn(kit_dir, pid) {
-                  record(kit_dir, &error);
-                  note(kit_dir, &format!("supervisor: arm failed: {error}"));
-                  release();
-                  return;
+               let start_secs = process_start_secs(&mut system, pid);
+               let ready = match roblox_in_3d_game(start_secs) {
+                  Some(true) => {
+                     // Give the 3D swapchain a brief moment to finish creating
+                     // if the game just started joining.
+                     if logged_waiting_pid == Some(pid) {
+                        std::thread::sleep(Duration::from_millis(1500));
+                     }
+                     true
+                  }
+                  Some(false) => {
+                     if logged_waiting_pid != Some(pid) {
+                        logged_waiting_pid = Some(pid);
+                        note(kit_dir, &format!("supervisor: pid {pid} in 2D menu, waiting for 3D game join"));
+                     }
+                     false
+                  }
+                  None => {
+                     // No Roblox Player log found (e.g. non-standard bootstrapper
+                     // log path): wait up to 12s, then fall back to arming.
+                     let first = match waiting_3d_since {
+                        Some((p, t)) if p == pid => t,
+                        _ => {
+                           waiting_3d_since = Some((pid, now));
+                           now
+                        }
+                     };
+                     now.duration_since(first) >= Duration::from_secs(12)
+                  }
+               };
+
+               if ready {
+                  waiting_3d_since = None;
+                  logged_waiting_pid = None;
+                  note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
+                  if let Err(error) = spawn(kit_dir, pid) {
+                     record(kit_dir, &error);
+                     note(kit_dir, &format!("supervisor: arm failed: {error}"));
+                     release();
+                     return;
+                  }
+                  note(kit_dir, &format!("supervisor: armed pid {pid}"));
                }
-               note(kit_dir, &format!("supervisor: armed pid {pid}"));
             }
          }
-         None => set_armed(None),
+         None => {
+            set_armed(None);
+            waiting_3d_since = None;
+            logged_waiting_pid = None;
+         }
       }
       let recently_active = hold_until.is_some_and(|deadline| now < deadline);
       std::thread::sleep(poll_delay(live.is_some(), recently_active));

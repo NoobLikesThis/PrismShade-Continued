@@ -352,6 +352,7 @@ void OverlayFeed::receive_bridge()
          && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
       if (colourStable) {
          static ULONGLONG lastExtraPoll = 0;
+         bool extraUpdated = false;
          if (pollNow - lastExtraPoll >= 8) {
             lastExtraPoll = pollNow;
             std::uint64_t extra[3]{};
@@ -362,6 +363,7 @@ void OverlayFeed::receive_bridge()
                colour[5] = extra[0];
                colour[6] = extra[1];
                colour[7] = extra[2];
+               extraUpdated = true;
             }
          }
          // At 1 kHz the colour block is the only word that can change between
@@ -381,7 +383,7 @@ void OverlayFeed::receive_bridge()
             lastGpuPollAt = pollNow;
             gpuPolled = true;
          }
-         if (colour[6] != lastColourStage && log_) {
+         if (extraUpdated && colour[6] != lastColourStage && log_) {
             lastColourStage = colour[6];
             const std::uint64_t seen = colour[5];
             std::fprintf(log_,
