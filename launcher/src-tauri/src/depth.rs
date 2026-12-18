@@ -1,4 +1,4 @@
-﻿use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -205,6 +205,9 @@ fn supervise(kit_dir: &Path) {
       match live {
          Some(pid) => {
             if armed() != Some(pid) {
+               // The stub rebinds its shared depth ring when the client changes
+               // shape, so arm as soon as the client exists; waiting for a 3D
+               // join only left the overlay colourless through the menu.
                note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
                if let Err(error) = spawn(kit_dir, pid) {
                   record(kit_dir, &error);
@@ -215,7 +218,9 @@ fn supervise(kit_dir: &Path) {
                note(kit_dir, &format!("supervisor: armed pid {pid}"));
             }
          }
-         None => set_armed(None),
+         None => {
+            set_armed(None);
+         }
       }
       let recently_active = hold_until.is_some_and(|deadline| now < deadline);
       std::thread::sleep(poll_delay(live.is_some(), recently_active));

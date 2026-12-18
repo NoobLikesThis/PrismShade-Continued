@@ -2,6 +2,7 @@
 
 #include "MSEffectIni.h"
 #include "MSEffectRuntime.h"
+#include "MSWindowsHost.h"
 
 #include <wrl/client.h>
 
@@ -39,6 +40,18 @@ CompatHost &host() {
 }
 
 std::mutex g_log_lock;
+
+// The driver's filter module and PrismShade's own engine are two full-screen
+// chains on the same swapchain; running both pays twice. Withhold the depth
+// attachment while PrismShade effects are on so only one chain does work.
+void tell_overlay_driver_depth(bool expose) {
+   using namespace prismshade::windows;
+   const UINT message = RegisterWindowMessageW(OverlayMessage);
+   if (message == 0) return;
+   const HWND window = FindWindowW(RendererWindowClass, nullptr);
+   if (window == nullptr) return;
+   PostMessageW(window, message, OverlayDriverDepth, expose ? 1 : 0);
+}
 
 bool copy_string(const std::string &text, char *buffer, std::size_t *size) {
    if (size == nullptr) {
@@ -806,6 +819,7 @@ void effect_runtime::set_effects_state(bool enabled) {
    if (host().runtime != nullptr) {
       host().runtime->set_effects_enabled(enabled);
    }
+   tell_overlay_driver_depth(!enabled);
 }
 
 bool effect_runtime::open_overlay(bool, input_source) {
@@ -855,6 +869,7 @@ void attach(HWND window, ID3D11Device *device, ID3D11DeviceContext *context, MSE
 
    std::string errors;
    host().config.load(config_path, &errors);
+   tell_overlay_driver_depth(!(runtime != nullptr && runtime->effects_enabled()));
 }
 
 void detach() {

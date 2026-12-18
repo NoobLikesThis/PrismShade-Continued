@@ -307,8 +307,10 @@ struct MenuState {
    fs::path prefs_file;
    EffectList list;
    std::vector<fs::path> preset_files;
-   // The All view: every loaded effect, not only the ones the preset uses.
+   // Effect list filter: 0 = Active (enabled only), 1 = Preset, 2 = All loaded.
+   int effect_filter = 2;
    bool show_all = true;
+   bool collapse_requested = false;
    char search[64] = "";
    bool preset_dirty = false;
    double preset_dirty_since = 0.0;
@@ -1866,12 +1868,17 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
 
    ImVec2 row_start = ImGui::GetCursorScreenPos();
    bool enabled = technique.enabled;
+   bool removed = false;
 
-   bool open = shell_list_row(technique.label.c_str(), technique.effect_name.c_str(), &enabled, listed);
+   bool open = shell_list_row(technique.label.c_str(), technique.effect_name.c_str(), &enabled, listed,
+                              listed ? &removed : nullptr, menu.collapse_requested);
    if (enabled != technique.enabled) {
       runtime->set_technique_state(technique.handle, enabled);
       mark_preset_dirty();
       invalidate_frame();
+   }
+   if (removed) {
+      remove_effects(runtime, {&technique});
    }
 
    ImVec2 row_end = ImGui::GetItemRectMax();
@@ -1974,23 +1981,41 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    return open;
 }
 
+bool skip_loading_disabled_effects(effect_runtime *runtime);
+
 void effect_list(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
-   bool all_empty = menu.show_all && frame.techniques.empty();
+   const bool active_only = menu.effect_filter == 0;
+   const bool show_all = menu.effect_filter == 2;
+   menu.show_all = show_all;
+   bool all_empty = show_all && frame.techniques.empty();
 
-   if (frame.listed.empty() && (!menu.show_all || all_empty)) {
-      EmptyState empty;
-      empty.technique_count = frame.techniques.size();
-      empty.listed_count = 0;
+   if (frame.listed.empty() && (!show_all || all_empty)) {
       float font = ImGui::GetFontSize();
 
-      ImGui::Dummy(ImVec2(0.0f, font * 1.1f));
-      ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
-      ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(font * 8.0f, ImGui::GetContentRegionAvail().x - font * 1.5f));
-      ImGui::TextUnformatted(empty_notice(empty).c_str());
-      ImGui::PopTextWrapPos();
-      ImGui::PopStyleColor();
+      ImGui::Dummy(ImVec2(0.0f, font * 0.9f));
+      if (frame.techniques.empty()) {
+         shell_scan_row(skip_loading_disabled_effects(runtime) ? "Waiting for preset effects..." : "Compiling shader effects...");
+         ImGui::Dummy(ImVec2(0.0f, font * 0.5f));
+         ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
+         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(font * 8.0f, ImGui::GetContentRegionAvail().x - font * 1.5f));
+         ImGui::TextUnformatted(skip_loading_disabled_effects(runtime)
+            ? "Effects appear here as soon as PrismShade finishes compiling. If this preset has no active effects yet, click 'Browse all installed' above."
+            : "PrismShade is compiling your shader library in the background. Effects will appear here automatically.");
+         ImGui::PopTextWrapPos();
+         ImGui::PopStyleColor();
+      } else {
+         EmptyState empty;
+         empty.technique_count = frame.techniques.size();
+         empty.listed_count = 0;
+
+         ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
+         ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + std::max(font * 8.0f, ImGui::GetContentRegionAvail().x - font * 1.5f));
+         ImGui::TextUnformatted(empty_notice(empty).c_str());
+         ImGui::PopTextWrapPos();
+         ImGui::PopStyleColor();
+      }
       ImGui::Dummy(ImVec2(0.0f, font * 1.1f));
 
       return;
@@ -2005,7 +2030,7 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       menu.dragging = 0;
    }
 
-   const std::vector<std::uint64_t> &order = menu.show_all ? frame.all_order : frame.listed;
+   const std::vector<std::uint64_t> &order = show_all ? frame.all_order : frame.listed;
    std::vector<const TechniqueView *> &rows = menu.effect_rows;
    rows.clear();
 
@@ -2017,6 +2042,10 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       }
 
       const TechniqueView &technique = frame.techniques[found->second];
+
+      if (active_only && !technique.enabled) {
+         continue;
+      }
 
       if (searching && !matches_filter(technique.label, technique.effect_name, menu.search)) {
          continue;
@@ -2031,7 +2060,10 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       return effect_row(runtime, frame, technique, technique.copies > 1, listed, show_settings, effects_drawn);
    };
 
-   if (menu.effects_expanded) {
+   // Draw directly for normal-sized lists so clicking to expand/collapse a row
+   // responds immediately on the first click without a clipper mode jump.
+   const bool use_clipper = !menu.effects_expanded && rows.size() > 120;
+   if (!use_clipper) {
       bool any_open = false;
 
       for (std::size_t index = 0; index < rows.size(); index++) {
@@ -2046,18 +2078,21 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
 
       while (clipper.Step()) {
          for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; index++) {
-            // An expanded row is drawn from next frame in the unclipped
-            // branch, so its variable height never shifts a clipped list.
-            any_open = draw_row(static_cast<std::size_t>(index), false) || any_open;
+            any_open = draw_row(static_cast<std::size_t>(index), true) || any_open;
          }
       }
 
       menu.effects_expanded = any_open;
    }
+   menu.collapse_requested = false;
 
-   if (searching && rows.empty()) {
+   if (rows.empty()) {
       ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.6f));
-      ImGui::TextDisabled("%s", menu.show_all ? "No loaded effect matches." : "No effect in this preset matches.");
+      if (searching) {
+         ImGui::TextDisabled("%s", show_all ? "No loaded effect matches." : "No effect in this view matches.");
+      } else if (active_only) {
+         ImGui::TextDisabled("No effects are turned on yet. Switch to Preset or All to enable effects.");
+      }
    }
 
    // So an effect can travel past the rows that fit in the card.
@@ -2078,20 +2113,32 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
    }
 }
 
-// The search box over the effects and the chip that shows every loaded
-// effect rather than the preset's.
+// The search box over the effects and the segmented filter pills (Active /
+// Preset / All), plus a quick Collapse button whenever a drawer is open.
 void search_row(effect_runtime *, const FrameData &)
 {
    MenuState &menu = state();
    ImGuiStyle &style = ImGui::GetStyle();
    float font = ImGui::GetFontSize();
    float row_width = ImGui::GetContentRegionAvail().x;
-   float check_width = ImGui::CalcTextSize("All effects").x + font * 2.0f;
+   static const char *const kFilterLabels[] = {"Active", "Preset", "All"};
+   float pills_width = shell_filter_pills_width(kFilterLabels, 3);
+   float collapse_width = menu.effects_expanded ? (ImGui::CalcTextSize("Collapse").x + font * 0.9f + style.ItemSpacing.x) : 0.0f;
+   float search_width = std::max(font * 5.0f, row_width - pills_width - collapse_width - style.ItemSpacing.x);
 
-   search_input_box(menu.search, static_cast<int>(sizeof(menu.search)), row_width - check_width - style.ItemSpacing.x);
+   search_input_box(menu.search, static_cast<int>(sizeof(menu.search)), search_width);
    ImGui::SameLine();
-   shell_check("##show_all", "All effects", &menu.show_all);
-   ImGui::SetItemTooltip("Every effect PrismShade has loaded, not only this preset's. Missing one? Add its folder in Advanced and reload.");
+   menu.effect_filter = shell_filter_pills("##effect_filter", kFilterLabels, 3, menu.effect_filter);
+   menu.show_all = menu.effect_filter == 2;
+   ImGui::SetItemTooltip("Active: turned-on effects only. Preset: effects in this preset. All: every loaded effect.");
+
+   if (menu.effects_expanded) {
+      ImGui::SameLine();
+      if (shell_link_button("Collapse")) {
+         menu.collapse_requested = true;
+      }
+      ImGui::SetItemTooltip("Collapse every open effect settings drawer.");
+   }
 }
 
 bool performance_mode(effect_runtime *runtime)
@@ -2138,6 +2185,16 @@ void load_installed_effect_library(effect_runtime *runtime)
    invalidate_frame();
    prism::log::message(prism::log::level::info,
       "Loading every installed effect: SkipLoadingDisabledEffects=0; reloading effects.");
+}
+
+void restore_fast_startup(effect_runtime *runtime)
+{
+   save_before_reload(runtime);
+   prism::set_config_value(runtime, "GENERAL", "SkipLoadingDisabledEffects", "1");
+   runtime->reload_effect_next_frame(nullptr);
+   invalidate_frame();
+   prism::log::message(prism::log::level::info,
+      "Restoring fast startup: SkipLoadingDisabledEffects=1; reloading preset effects only.");
 }
 
 // PrismShade reads its whole configuration again when an add-on writes to it
@@ -2538,16 +2595,25 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
    draw_home_notices(runtime);
 
    if (skip_loading_disabled_effects(runtime)) {
-      ShellBanner library = shell_banner("##library_banner", "Preset effects only", "Load installed effect library",
+      ShellBanner library = shell_banner("##library_banner", "Fast startup active (preset effects only)", "Browse all installed",
                                          palette().accent, false,
-                                         "Only this preset's effects are loaded. Load the installed library to browse "
-                                         "every effect in All effects.");
+                                         "Only this preset's effects are loaded so startup stays fast. Click to load every installed effect.");
 
       if (library.action) {
          load_installed_effect_library(runtime);
       }
 
       ImGui::SetItemTooltip("Loads every effect installed in the shader folders, not only this preset's, and reloads the chain.");
+   } else if (frame.techniques.size() > 40) {
+      ShellBanner fast = shell_banner("##fast_startup_banner", "Full library loaded (slower startup)", "Enable fast startup",
+                                      palette().accent, false,
+                                      "Done picking effects? Enable fast startup so future launches compile only your preset's effects in ~1-2s.");
+
+      if (fast.action) {
+         restore_fast_startup(runtime);
+      }
+
+      ImGui::SetItemTooltip("Sets SkipLoadingDisabledEffects=1 so only active preset effects compile on startup.");
    }
 
    search_row(runtime, frame);
@@ -4123,12 +4189,12 @@ struct PageEntry {
 
 constexpr PageEntry kBasePages[] = {
    {Page::home, "Effects", "Effects",
-    "Your effect chain: switch effects on, reorder them and edit their settings."},
-   {Page::performance, "Statistics", "Statistics",
-    "What the game, the overlay and the display are doing."},
+    "Flip a switch to turn an effect on, or click its name to adjust sliders."},
+   {Page::performance, "Performance", "Performance",
+    "Live frame rate and how much GPU time each active effect uses."},
    {Page::settings, "Settings", "Settings",
-    "Where the overlay sits, how it opens and what it does at start-up."},
-   {Page::about, "About", "About", "Version, credits and the folders this build reads."},
+    "Choose your theme, shortcut key and startup options."},
+   {Page::about, "About", "About", "Version, credits and the folders PrismShade uses."},
 };
 
 constexpr PageEntry kDlss5Page = {
@@ -4350,10 +4416,11 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
    }
 
    // The status chip and the way to PrismShade's editor sit at the foot of the
-   // pane. Anchor them to the pane's bottom edge so they can never slide under
-   // the rounded window corner or be clipped by the child window.
-   const float foot = shell_status_height(true) + font * 0.18f + font * 1.7f;
-   const float pane_padding_y = font * 0.55f;
+   // pane. Account for ItemSpacing between status, spacer and Editor button so
+   // Editor never clips against the rounded bottom edge.
+   const float spacing_y = ImGui::GetStyle().ItemSpacing.y;
+   const float foot = shell_status_height(true) + spacing_y + font * 0.18f + spacing_y + ImGui::GetFrameHeight() + font * 0.5f;
+   const float pane_padding_y = font * 0.65f;
    const ImVec2 cursor = ImGui::GetCursorScreenPos();
    const float pane_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - pane_padding_y;
    const float foot_top = pane_bottom - foot;

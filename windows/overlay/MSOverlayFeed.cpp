@@ -352,6 +352,7 @@ void OverlayFeed::receive_bridge()
          && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
       if (colourStable) {
          static ULONGLONG lastExtraPoll = 0;
+         bool extraUpdated = false;
          if (pollNow - lastExtraPoll >= 8) {
             lastExtraPoll = pollNow;
             std::uint64_t extra[3]{};
@@ -362,6 +363,7 @@ void OverlayFeed::receive_bridge()
                colour[5] = extra[0];
                colour[6] = extra[1];
                colour[7] = extra[2];
+               extraUpdated = true;
             }
          }
          // At 1 kHz the colour block is the only word that can change between
@@ -381,7 +383,7 @@ void OverlayFeed::receive_bridge()
             lastGpuPollAt = pollNow;
             gpuPolled = true;
          }
-         if (colour[6] != lastColourStage && log_) {
+         if (extraUpdated && colour[6] != lastColourStage && log_) {
             lastColourStage = colour[6];
             const std::uint64_t seen = colour[5];
             std::fprintf(log_,
@@ -414,11 +416,13 @@ void OverlayFeed::receive_bridge()
             std::uint64_t viewport[4]{};
             std::uint64_t viewportAgain[4]{};
             SIZE_T viewportRead = 0;
-            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+            const bool viewportStable =
+                ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
                    viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
                 && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
                    viewportAgain, sizeof(viewportAgain), &viewportRead) && viewportRead == sizeof(viewportAgain)
-                && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0) {
+                && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
+            if (viewportStable) {
                sceneLeft_.store(viewport[0]);
                sceneTop_.store(viewport[1]);
                sceneRight_.store(viewport[2]);
@@ -426,6 +430,9 @@ void OverlayFeed::receive_bridge()
             }
             if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                fresh.pairedDepthHandle = pairedStable ? pairedDepth : 0;
+               if (viewportStable) {
+                  for (int i = 0; i < 4; ++i) fresh.sceneRect[i] = viewport[i];
+               }
                lastColourFrame = colour[3];
                {
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);

@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
-export type Accent = "blue" | "violet" | "teal" | "rose" | "amber";
+export type Accent = "christmas" | "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
 export type OutputScale = "off" | "p1080" | "p1440";
@@ -258,6 +258,8 @@ export interface DlssStatus {
    gpuName: string;
    gpuVendor: string;
    series50: boolean;
+   compatible: boolean;
+   supportLevel: "dlss5" | "dlss" | "amd" | "unsupported";
    warning: string | null;
    feederDownloaded: boolean;
    feederVersion: string;

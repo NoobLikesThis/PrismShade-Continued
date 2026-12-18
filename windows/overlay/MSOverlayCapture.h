@@ -20,6 +20,7 @@ public:
    bool start(HWND window, ID3D11Device *device) override;
    void stop() override;
    bool active() const override;
+   bool needs_overlay_exclusion() const;
    HWND window() const override;
    bool next_frame(Microsoft::WRL::ComPtr<ID3D11Texture2D> &texture, UINT &width, UINT &height) override;
    bool frame_is_client_area() const override;

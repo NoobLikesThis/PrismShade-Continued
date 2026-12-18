@@ -78,6 +78,8 @@ Cross-compiling the native targets with MinGW-w64 is documented in
 
 ## License
 
-GPL-3.0. Vendored dependencies keep their own licenses under `third_party/`; the packaged
-kit ships those license texts beside the project `LICENSE`. Community shader packs are
-installed separately and are not redistributed here.
+PrismShade is proprietary software; see [LICENSE](LICENSE). Bundled third-party components
+keep their own licenses under `third_party/`. The packaged kit and installer ship the
+project license and third-party notices under `licenses/` (source:
+`windows/assets/licenses/`). Community shader packs are installed separately and are not
+redistributed with the installer.

@@ -57,6 +57,7 @@ export function Segmented<T extends string>({ value, label, options, onChange }:
 }
 
 export const ACCENTS: readonly { value: Accent; label: string }[] = [
+   { value: "christmas", label: "Christmas" },
    { value: "blue", label: "Blue" },
    { value: "violet", label: "Violet" },
    { value: "teal", label: "Teal" },

@@ -238,12 +238,12 @@ export function Home({ kit, roblox, session, offsets, accent, onAccent, onRefres
          <section className="home-shortcuts" aria-label="Make your look">
             <button className="home-shortcut" type="button" onClick={() => onNavigate("shaders")}>
                <span className="home-shortcut__icon" aria-hidden="true"><RiBrushLine size={24} /></span>
-               <span><strong>Find your look</strong><span>Color grading, sharpen and vignette are included. Add more whenever you like.</span></span>
+               <span><strong>Find your look</strong><span>Install fast Quick Packs (SSR, MXAO, Bloom) or browse 2,000+ community effects.</span></span>
                <RiArrowRightLine size={22} aria-hidden="true" />
             </button>
             <div className="home-shortcut home-shortcut--key">
                <kbd>Home</kbd>
-               <span><strong>Your controls, in game</strong><span>Press Home to open PrismShade. Pick an effect, then make it your own.</span></span>
+               <span><strong>Your controls, in game</strong><span>Join a 3D game, then press Home (Fn+Left on Mac) to open PrismShade.</span></span>
             </div>
          </section>
 

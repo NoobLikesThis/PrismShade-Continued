@@ -12,6 +12,9 @@ struct ColorFrame {
    // Bridge client colour only: the depth ring handle published beside the
    // colour slot, same slot index = same client frame.
    std::uint64_t pairedDepthHandle = 0;
+   // Scene viewport that belongs to this colour frame (left, top, right,
+   // bottom in depth-target pixels); zero means full target.
+   std::uint64_t sceneRect[4] = {0, 0, 0, 0};
 };
 
 using ColorPacket = std::array<std::uint8_t, PacketSize + 8>;

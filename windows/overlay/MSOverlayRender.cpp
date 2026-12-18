@@ -595,8 +595,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
       pairedDepthWidth_ = slot->depthWidth;
       pairedDepthHeight_ = slot->depthHeight;
    }
-   depthRectUV_[0] = depthRectUV_[1] = 0.0f;
-   depthRectUV_[2] = depthRectUV_[3] = 1.0f;
+   // Use the scene viewport that travelled with this colour frame so the depth
+   // remap never runs a frame ahead of the paired depth during dynamic resolution.
+   set_scene_depth_rect(color.sceneRect[0], color.sceneRect[1],
+      color.sceneRect[2], color.sceneRect[3]);
    const bool newFrame = frame.index != copiedIndex_;
    copiedIndex_ = frame.index;
    if (newFrame) ++colorSequence_;

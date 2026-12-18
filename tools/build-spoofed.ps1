@@ -372,6 +372,15 @@ if (Test-Path $fonts) {
     Copy-Item $fonts (Join-Path $staging "fonts") -Recurse -Force
 }
 
+# License texts and third-party notices must travel with both the launcher payload
+# and the installer. The bundled FX compiler notice is required; this build carries
+# no external runtime.
+$licenses = Join-Path $root "windows/assets/licenses"
+if (-not (Test-Path (Join-Path $licenses "FX-Compiler-LICENSE.md"))) {
+    throw "missing license assets: $licenses"
+}
+Copy-Item $licenses (Join-Path $staging "licenses") -Recurse -Force
+
 # Zeal's Rim Light is not ours to redistribute. It stays in the author's own
 # user-effects library (which is outside the kit and never shipped); the packaged
 # kit, and therefore the installer, must not carry a copy of it.
@@ -522,7 +531,7 @@ $scratchSetup = Join-Path $env:TEMP "PrismShade-Setup.exe"
 # an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
 # shaders they did not ask for.
 $ansel = "C:\Program Files\NVIDIA Corporation\Ansel"
-$defines = @("/DOUTFILE=$scratchSetup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art")
+$defines = @("/DOUTFILE=$scratchSetup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art", "/DLICENSES_DIR=$licenses")
 if (Test-Path $ansel) {
     $defines += "/DANSEL_DIR=$ansel"
 } else {
@@ -568,8 +577,17 @@ Hardening in this build:
 That raises the cost of reading this build. It does not make it impossible, and
 nothing does: code that runs on someone else's machine can be observed on that
 machine. What is here removes the cheap routes and the free map.
+
+Licenses and third-party notices:
+  - bundled inside the launcher payload as kit\licenses;
+  - installed by the setup to Program Files\PrismShade\licenses;
+  - copied beside this file in licenses\.
 "@
 $readme | Set-Content (Join-Path $destination "README.txt") -Encoding UTF8
+
+$destLicenses = Join-Path $destination "licenses"
+if (Test-Path $destLicenses) { Remove-Item $destLicenses -Recurse -Force }
+Copy-Item $licenses $destLicenses -Recurse -Force
 
 $size = "{0:N1} MB" -f ((Get-Item $exe).Length / 1MB)
 $sha = (Get-FileHash $exe -Algorithm SHA256).Hash

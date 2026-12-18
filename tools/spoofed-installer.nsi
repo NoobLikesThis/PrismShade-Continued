@@ -21,6 +21,9 @@ Unicode true
 !ifndef ICON_FILE
    !define ICON_FILE "icon.ico"
 !endif
+!ifndef LICENSES_DIR
+   !define LICENSES_DIR "licenses"
+!endif
 ; The Ansel shader library, when the build had one to bundle. Without it the
 ; section is not offered at all rather than offered and empty.
 !ifndef ANSEL_DIR
@@ -205,9 +208,9 @@ FunctionEnd
 ; the launcher adopts it on the next start: a move, not a copy, so the payload does not
 ; have to write the whole library out again.
 !macro stage_effects
-   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\kit\reshade-shaders\*.*"
+   ${If} ${FileExists} "$LOCALAPPDATA\PrismShade\kit\prismshade-shaders\*.*"
       RMDir /r "$LOCALAPPDATA\PrismShade\pending-effects"
-      nsExec::Exec 'cmd /c move /Y "$LOCALAPPDATA\PrismShade\kit\reshade-shaders" "$LOCALAPPDATA\PrismShade\pending-effects"'
+      nsExec::Exec 'cmd /c move /Y "$LOCALAPPDATA\PrismShade\kit\prismshade-shaders" "$LOCALAPPDATA\PrismShade\pending-effects"'
       Pop $1
    ${EndIf}
 !macroend
@@ -256,6 +259,9 @@ Section "PrismShade" MainSection
       SetErrorLevel 3
       Abort
    ${EndIf}
+   SetOutPath "$INSTDIR\licenses"
+   File /r "${LICENSES_DIR}\*.*"
+   SetOutPath "$INSTDIR"
    WriteUninstaller "$INSTDIR\Uninstall.exe"
 
    CreateDirectory "$SMPROGRAMS\${APPNAME}"
@@ -301,6 +307,7 @@ SectionEnd
 Section "Uninstall"
    Delete "$INSTDIR\PrismShade.exe"
    Delete "$INSTDIR\Uninstall.exe"
+   RMDir /r "$INSTDIR\licenses"
    RMDir "$INSTDIR"
 
    Delete "$SMPROGRAMS\${APPNAME}\${APPNAME}.lnk"

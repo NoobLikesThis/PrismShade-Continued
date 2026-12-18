@@ -63,14 +63,8 @@ bool menu_open() {
    return prismshade::menu::ui_open();
 }
 
-void toggle_menu(bool debounce = false) {
+void toggle_menu() {
    if (prism::compat::runtime() != nullptr) {
-      static ULONGLONG lastToggle = 0;
-      const ULONGLONG now = GetTickCount64();
-      if (debounce && lastToggle != 0 && now - lastToggle < 250) {
-         return;
-      }
-      lastToggle = now;
       prismshade::menu::on_open_overlay(prism::compat::runtime(), true, prism::api::input_source::keyboard);
       prism::log::message(prism::log::level::info,
          menu_open() ? "PrismShade menu: hotkey opened the menu." : "PrismShade menu: hotkey closed the menu.");
@@ -85,7 +79,7 @@ LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
       // never arrives. A registered hotkey does, whatever has the focus.
       if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
          g_overlay_key_down = true;
-         toggle_menu(true);
+         toggle_menu();
          return 0;
       }
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;

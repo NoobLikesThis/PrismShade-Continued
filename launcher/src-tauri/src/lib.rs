@@ -394,6 +394,7 @@ fn write_session_file(dir: &std::path::Path, settings: &Settings) {
    // The accent travels with the session so the in-game menu and the launcher are
    // the same colour. The menu reads this only while its own accent switch is off.
    let accent = match settings.accent {
+      Accent::Christmas => "E04F5F",
       Accent::Blue => "6496F0",
       Accent::Violet => "9B7BF0",
       Accent::Teal => "3FB9A8",

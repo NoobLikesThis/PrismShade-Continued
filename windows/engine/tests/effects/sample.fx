@@ -1,4 +1,4 @@
-// Positive control for the Direct3D 11 effect compiler: a real ReShade FX file
+// Positive control for the Direct3D 11 effect compiler: a real FX-format file
 // with an include, uniforms, a back buffer sampler, a render-target texture and
 // a two-pass technique.
 

@@ -1,10 +1,9 @@
 // PrismShade depth feed.
 //
-// This effect exists for one reason: ReShade only resolves and binds the
+// This effect exists for one reason: the engine only resolves and binds the
 // client's depth buffer for effects that declare a texture with the DEPTH
-// semantic.  The add-on then reads that binding and publishes the surface to
-// the external host.  The pass itself is a copy of the back buffer, so with
-// this technique enabled the screen looks exactly the same.
+// semantic. The pass itself is a copy of the back buffer, so with this
+// technique enabled the screen looks exactly the same.
 
 #include "ReShade.fxh"
 

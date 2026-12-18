@@ -1,9 +1,10 @@
-import { RiCheckLine, RiDownloadLine, RiExternalLinkLine, RiSearchLine } from "@remixicon/react";
+import { RiCheckLine, RiDownloadLine, RiExternalLinkLine, RiSearchLine, RiSparklingLine } from "@remixicon/react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { installShaders, shaderState, type InstallResult } from "../api";
 import { effectKey, effectPath, groupEffects, selectEffects, selectionState, uniqueEffects, type EffectGroup, type FxEntry } from "../effects";
+import { CURATED_PACKS, packInstallStats, type CuratedPack } from "../packs";
 
 export { effectKey, uniqueEffects } from "../effects";
 
@@ -67,13 +68,12 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
       setSelected((previous) => selectEffects(previous, entries, checked));
    }
 
-   async function install() {
-      if (!kitDir || selected.size === 0 || installActive.current) return;
+   async function installEntries(picked: FxEntry[], label: string) {
+      if (!kitDir || picked.length === 0 || installActive.current) return;
       installActive.current = true;
       setInstalling(true);
       setResult(null);
-      setProgress({ message: "Preparing collections…", value: 0.02 });
-      const picked = catalog.filter((entry) => selected.has(effectKey(entry)));
+      setProgress({ message: `Preparing ${label}…`, value: 0.02 });
       let unlisten: UnlistenFn | undefined;
       try {
          unlisten = await listen<{ collection: string; index: number; total: number }>("shader-install-progress", ({ payload }) => {
@@ -88,13 +88,23 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
          const succeeded = picked.filter((entry) => response.installed.includes(effectPath(entry)));
          setSelected((previous) => selectEffects(previous, succeeded, false));
       } catch (error) {
-         setResult({ installed: [], failed: [{ name: "Selection", reason: String(error) }] });
+         setResult({ installed: [], failed: [{ name: label, reason: String(error) }] });
       } finally {
          unlisten?.();
          setProgress(null);
          setInstalling(false);
          installActive.current = false;
       }
+   }
+
+   async function install() {
+      const picked = catalog.filter((entry) => selected.has(effectKey(entry)));
+      await installEntries(picked, "collections");
+   }
+
+   async function installPack(pack: CuratedPack) {
+      const stats = packInstallStats(catalog, installed, pack);
+      await installEntries(stats.missing, pack.title);
    }
 
    if (!kitDir) return (
@@ -117,6 +127,56 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
             <div className="starter-effects"><span>Color grading</span><span>Sharpen</span><span>Vignette</span></div>
          </section>
 
+         <section className="prefs__section" aria-label="Quick shader packs">
+            <div className="effects-heading">
+               <h2>Quick packs</h2>
+               <span className="muted">Curated for fast shader compilation</span>
+            </div>
+            <p className="muted">Install just the essentials in one click instead of hundreds of unused shaders.</p>
+            <div className="pack-grid pack-grid--compact">
+               {CURATED_PACKS.filter((pack) => pack.collections.length > 0).map((pack) => {
+                  const stats = packInstallStats(catalog, installed, pack);
+                  const allInstalled = stats.total > 0 && stats.missing.length === 0;
+                  return (
+                     <div key={pack.id} className={`pack-card pack-card--static${allInstalled ? " pack-card--done" : ""}`}>
+                        <div className="pack-card__head">
+                           <span className="pack-card__title">
+                              {pack.id === "essentials" ? <RiSparklingLine size={15} aria-hidden="true" /> : null}
+                              {pack.title}
+                           </span>
+                           {allInstalled ? (
+                              <span className="pack-card__badge pack-card__badge--ok">
+                                 <RiCheckLine size={12} aria-hidden="true" /> Installed
+                              </span>
+                           ) : pack.badge ? (
+                              <span className="pack-card__badge">{pack.badge}</span>
+                           ) : null}
+                        </div>
+                        <p className="pack-card__summary">{pack.summary}</p>
+                        <div className="pack-card__tags">
+                           {pack.highlights.map((tag) => <span key={tag}>{tag}</span>)}
+                        </div>
+                        <div className="pack-card__foot">
+                           <span className="muted">{pack.compileHint}</span>
+                           <button
+                              type="button"
+                              className={`button button--small${allInstalled ? "" : " button--primary"}`}
+                              disabled={installing || allInstalled || stats.missing.length === 0}
+                              onClick={() => void installPack(pack)}
+                           >
+                              {allInstalled ? (
+                                 <><RiCheckLine size={13} aria-hidden="true" /> Ready</>
+                              ) : (
+                                 <><RiDownloadLine size={13} aria-hidden="true" /> Install {stats.missing.length} files</>
+                              )}
+                           </button>
+                        </div>
+                     </div>
+                  );
+               })}
+            </div>
+         </section>
+
          <section className="prefs__section" aria-label="Community effect collections">
             <div className="effects-heading">
                <h2>Explore collections</h2>
@@ -134,7 +194,7 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                {q && matches.length > 0 ? <button className="button button--small" type="button" onClick={() => choose(matches, true)}>Select {matches.length.toLocaleString()} matches</button> : null}
                <button className="button button--small" type="button" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>Clear selection</button>
             </fieldset>
-            <p className="effects-selection-count" role="status">{selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}</p>
+            <p className="effects-selection-count" role="status">{selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}{selected.size > 200 ? " · Large selections compile much slower — Quick packs above are faster." : ""}</p>
             {catalogError ? <div className="banner banner--bad" role="alert">{catalogError}</div> : null}
             {stateError ? <div className="banner banner--bad" role="alert">Could not read installed effects: {stateError}</div> : null}
             {catalog.length === 0 && !catalogError ? <p className="muted" role="status">Loading collections…</p> : null}

@@ -183,19 +183,22 @@ static double refresh_interval_seconds(HWND window)
 static void wait_for_next_pass(HANDLE frameEvent, HANDLE timer, double seconds)
 {
    const double bounded = std::min(seconds, kLongestPaceWaitSeconds);
-   if (bounded < kShortestPaceWaitSeconds) return;
+   if (bounded <= 0.0) return;
+   // A sub-half-millisecond remainder used to return immediately and turn the
+   // loop into a busy spin; wait at least one timer tick instead.
+   const double wait = bounded < kShortestPaceWaitSeconds ? 0.001 : bounded;
 
    HANDLE handles[2]{};
    DWORD count = 0;
    if (frameEvent) handles[count++] = frameEvent;
 
    LARGE_INTEGER due{};
-   due.QuadPart = -static_cast<LONGLONG>(bounded * 10000000.0);
+   due.QuadPart = -static_cast<LONGLONG>(wait * 10000000.0);
    const bool timed = timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
    if (timed) handles[count++] = timer;
 
    // The millisecond timeout only decides when the timer could not be set.
-   const auto milliseconds = static_cast<DWORD>(std::ceil(bounded * 1000.0));
+   const auto milliseconds = static_cast<DWORD>(std::ceil(wait * 1000.0));
    MsgWaitForMultipleObjectsEx(count, count > 0 ? handles : nullptr, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
 }
 
@@ -847,7 +850,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // runtime publishes colour over its pipe, and capturing as well would
    // duplicate it; a manual session whose pipe stays silent switches to
    // capture in the loop below, because depth needs a colour frame to sit on.
-   bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
+   // Client colour is preferred (paired 1:1 with scene depth, no WGC border),
+   // but window capture stays available as the fallback colour source when the
+   // client bridge is late or absent. The loop pauses capture as soon as client
+   // colour is live. PRISMSHADE_ALLOW_WGC=0 opts out explicitly.
+   const bool allowWindowCapture = [] {
+      wchar_t value[8]{};
+      const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_ALLOW_WGC", value, 8);
+      return !(length == 1 && value[0] == L'0');
+   }();
+   bool windowCapture = allowWindowCapture && manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
    // PrismShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
@@ -1061,7 +1073,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       static ULONGLONG colourSeenTick = 0;
       if (clientColour) colourSeenTick = GetTickCount64();
       const bool colourLost = GetTickCount64() - colourSeenTick > 3000;
-      if (!windowCapture && colorFeedWanted && feed.color_error() != 0
+      if (allowWindowCapture && !windowCapture && colorFeedWanted && feed.color_error() != 0
          && GetTickCount64() - started > 6000 && colourLost) {
          std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
             static_cast<unsigned long long>(GetTickCount64() - started));
@@ -1264,8 +1276,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
+         // Give the depth host + colour ring time to arm on startup so WGC does
+         // not run (and flash its capture border) when client colour is coming.
+         const bool captureGraceOver = GetTickCount64() - started >= 8000;
          const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget)
-            && !clientColour;
+            && !clientColour && captureGraceOver;
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
                std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
@@ -1362,9 +1377,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          std::fputs("CAPTURE paused: client colour is live\n", log);
          std::fflush(log);
       }
-      // Exclude the overlay only while our own capture is using the screen;
-      // otherwise external screenshot/screenshare tools must see the shaders.
-      set_capture_exclusion(capture.active());
+      // Exclude the overlay only while desktop duplication is reading the whole
+      // screen. Window capture (WGC CreateForWindow) captures only the target
+      // HWND, so excluding the overlay there is unnecessary and hides shaders
+      // and the menu from remote desktops (Sunshine/Moonlight, DCV) and OBS.
+      set_capture_exclusion(capture.needs_overlay_exclusion());
       if ((colorFeedWanted || clientColour) && hasColor) {
          LARGE_INTEGER importStart{};
          LARGE_INTEGER importEnd{};
@@ -1506,9 +1523,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          && now >= copiedTime && now - copiedTime <= 1000;
       const bool currentColor = preview || capturedColor || clientColourFresh
          || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
-      // Window capture carries no depth by design, so the frame is complete without it.
-      const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
-         && now - depth.capturedMilliseconds <= 250);
+      // Client colour carries its paired depth and uses the same 1s freshness
+      // window, so a loading hitch does not flip depth to unavailable for 250ms.
+      const bool depthFresh = depthReady && now >= depth.capturedMilliseconds
+         && now - depth.capturedMilliseconds <= 250;
+      const bool currentDepth = preview || (clientColour ? clientColourFresh : depthFresh);
       // The client's own shared surface is scene depth by definition: it is the
       // buffer the game rendered with. The GPU probe only ever confirmed a
       // reconstructed take, so it must not be the only thing that can promote the
@@ -1711,25 +1730,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (currentColor && drawRegardless) {
          pacer.record_draw(passTime);
          drawsThisPass = true;
-      } else if (currentColor) {
+      } else if (currentColor && (freshFrame || gameFramePending || recorder.active())) {
+         // Only real game frames feed the pacer. Calling should_draw on idle
+         // passes spent its limited-pacing allowance on frames we were about to
+         // veto anyway, so fresh arrivals then got starved to half rate.
          drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
       }
       // A hidden overlay has no surface the display reads; rendering it would
-      // run the whole PrismShade chain for frames nobody sees.
+      // run the whole PrismShade chain for frames nobody sees. Idle redraws now
+      // happen only through drawRegardless (menu, reveal, preview, check), so
+      // stale frames never re-run PrismShade on either colour path.
       if (!renderWanted) drawsThisPass = false;
-      // And a duplicate idle Present on the client-colour path re-runs PrismShade's
-      // full effect chain on a frame that did not change.  When the game runs
-      // below the display refresh (a slower GPU) display pacing would fill the
-      // spare refreshes with copies, taking GPU time from the game itself.
-      // Menu interaction, a reveal and recording still redraw on their cadence.
-      if (!preview && !check && clientColour && !freshFrame && !menuActive && !revealing
-          && !recorder.active()) {
-         drawsThisPass = false;
-      }
       if (drawsThisPass && menuActive) menuDrawAt = passTime;
       if (drawsThisPass) {
          gameFramePending = false;
-         {
+         if (!clientColour) {
             int scene[4]{};
             if (feed.scene_rect(scene)) {
                renderer->set_scene_depth_rect(scene[0], scene[1], scene[2], scene[3]);
@@ -1954,14 +1969,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // foreground/bounds checks, for 120 frames of work.
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
-         if (feed.bridge_color_pending()) untilDue = 0.0;
          if (untilDue < 0.0) untilDue = 0.0;
-         if (!drawsThisPass && !feed.bridge_color_pending() && untilDue < 0.001) untilDue = 0.016;
+         if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
          wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
-         const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         if (untilDue < 0.0) untilDue = 0.0;
+         if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
+         if (untilDue > 0.016) untilDue = 0.016;
          wait_for_next_pass(capture.frame_event(), paceTimer.get(), untilDue);
       }
    }
