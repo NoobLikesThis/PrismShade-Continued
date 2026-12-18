@@ -3,13 +3,57 @@
 #include "../transport/MSWindowsPipe.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
+#include "../bridge/MSBridgeLayout.h"
 
+#include <dxgi.h>
+
+#include <array>
 #include <mutex>
 #include <thread>
 #include <vector>
 #include <atomic>
 
 namespace prismshade::windows {
+
+// The client publishes five words beside the depth handoff: handle, width,
+// height, frame, format.  Turning them into a frame is the one piece of the
+// colour path with no GPU in it, so it lives here and is tested directly.
+inline bool bridge_color_frame(const std::uint64_t words[5], std::uint32_t process,
+   std::uint64_t received, ColorFrame &frame)
+{
+   // The client publishes the surface's own DXGI format, and only the two
+   // 8-bit ones the importer can open are accepted.
+   const std::uint64_t dxgi = words[4];
+   TextureFormat format = TextureFormat::Unknown;
+   if (dxgi == DXGI_FORMAT_B8G8R8A8_UNORM) format = TextureFormat::Bgra8;
+   else if (dxgi == DXGI_FORMAT_R8G8B8A8_UNORM) format = TextureFormat::Rgba8;
+   // This client binds a 10-bit frame target; the enum already carried the slot.
+   else if (dxgi == DXGI_FORMAT_R10G10B10A2_UNORM) format = TextureFormat::Rgb10a2;
+   else return false;
+   const std::uint32_t width = static_cast<std::uint32_t>(words[1]);
+   const std::uint32_t height = static_cast<std::uint32_t>(words[2]);
+   if (words[0] == 0 || words[3] == 0 || width == 0 || height == 0) return false;
+   ColorFrame candidate{};
+   candidate.frame.flags = ColorValid | ViewportValid | KeyedMutex;
+   candidate.frame.session = process;
+   candidate.frame.generation = 1;
+   candidate.frame.index = words[3];
+   candidate.frame.colorHandle = words[0];
+   candidate.frame.colorWidth = width;
+   candidate.frame.colorHeight = height;
+   candidate.frame.viewportWidth = width;
+   candidate.frame.viewportHeight = height;
+   candidate.frame.colorFormat = format;
+   // Both sides use key 0: a plain lock, not a handoff.  The producer returns
+   // the key to itself, so it can publish every client frame instead of waiting
+   // for the overlay to consume the previous one.
+   candidate.frame.acquireKey = 0;
+   candidate.frame.releaseKey = 0;
+   candidate.capturedMilliseconds = received;
+   if (validate(candidate.frame) != Error::None) return false;
+   frame = candidate;
+   return true;
+}
 
 class OverlayFeed {
 public:
@@ -18,7 +62,29 @@ public:
    bool start(FILE *log = nullptr);
    void stop();
    bool color(ColorFrame &frame);
+   // The client's own colour, published into the bridge page.  Fresh or false;
+   // a dead producer never counts as a frame.
+   bool bridge_color(ColorFrame &frame);
+   // Pops the oldest unread published frame, so a frame arriving while the
+   // overlay is drawing is not overwritten by the next one.
+   bool take_bridge_color(ColorFrame &frame);
+   bool bridge_color_pending() const { return bridgeColorPending_.load() != 0; }
+   // Auto-reset event pulsed when a new bridge colour frame lands; the render
+   // loop waits on it instead of spinning on Sleep(0) between client frames.
+   HANDLE bridge_color_event() const { return bridgeColorEvent_.get(); }
    bool depth(DepthHeader &header, std::vector<float> &pixels);
+   // The client's scene viewport, for Dynamic Resolution Scaling.  Full-size
+   // means the scene covers the target and no remap is needed.
+   bool scene_rect(int out[4]) const
+   {
+      out[0] = static_cast<int>(sceneLeft_.load());
+      out[1] = static_cast<int>(sceneTop_.load());
+      out[2] = static_cast<int>(sceneRight_.load());
+      out[3] = static_cast<int>(sceneBottom_.load());
+      return out[2] > out[0] && out[3] > out[1];
+   }
+   // Outcome code of the swapchain colour copy, from its own bridge word.
+   std::uint64_t colour_result() const { return colourResult_.load(); }
    DWORD failure() const { return failure_.load(); }
    DWORD color_error() const { return colorError_.load(); }
    DWORD depth_error() const { return depthError_.load(); }
@@ -32,16 +98,30 @@ private:
    void receive_bridge();
    DWORD process_;
    Handle stopped_;
+   Handle bridgeColorEvent_;
    std::thread colorWorker_;
    std::thread depthWorker_;
    std::thread bridgeWorker_;
    std::mutex colorLock_;
    std::mutex depthLock_;
+   std::mutex bridgeColorLock_;
    ColorFrame color_{};
+   ColorFrame bridgeColor_{};
+   static constexpr std::size_t kBridgeColorQueue = 4;
+   std::array<ColorFrame, kBridgeColorQueue> bridgeQueued_{};
+   std::size_t bridgeQueueHead_ = 0;
+   std::size_t bridgeQueueCount_ = 0;
+   std::atomic<std::size_t> bridgeColorPending_{0};
    DepthHeader depth_{};
    std::vector<float> pixels_;
    bool colorConnected_ = false;
+   bool bridgeColorLive_ = false;
    bool depthAvailable_ = false;
+   std::atomic<std::uint64_t> sceneLeft_{0};
+   std::atomic<std::uint64_t> sceneTop_{0};
+   std::atomic<std::uint64_t> sceneRight_{0};
+   std::atomic<std::uint64_t> sceneBottom_{0};
+   std::atomic<std::uint64_t> colourResult_{0};
    std::atomic<DWORD> failure_{0};
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};

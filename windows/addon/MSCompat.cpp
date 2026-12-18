@@ -1,4 +1,4 @@
-﻿#include "MSReShadeCompat.h"
+#include "MSCompat.h"
 
 #include "MSEffectIni.h"
 #include "MSEffectRuntime.h"
@@ -26,8 +26,8 @@ struct CompatHost {
    ComPtr<ID3D11Device> device;
    ComPtr<ID3D11DeviceContext> context;
    MSEffectRuntime *runtime = nullptr;
-   std::unique_ptr<reshade::api::device> api_device;
-   reshade::api::effect_runtime *api_runtime = nullptr;
+   std::unique_ptr<prism::api::device> api_device;
+   prism::api::effect_runtime *api_runtime = nullptr;
    std::filesystem::path config_path;
    MSEffectIni config;
    bool initialized = false;
@@ -63,15 +63,15 @@ bool copy_string(const std::string &text, char *buffer, std::size_t *size) {
    return true;
 }
 
-DXGI_FORMAT dxgi_format(reshade::api::format value) {
+DXGI_FORMAT dxgi_format(prism::api::format value) {
    switch (value) {
-      case reshade::api::format::r8g8b8a8_unorm:
+      case prism::api::format::r8g8b8a8_unorm:
          return DXGI_FORMAT_R8G8B8A8_UNORM;
-      case reshade::api::format::r32_typeless:
+      case prism::api::format::r32_typeless:
          return DXGI_FORMAT_R32_TYPELESS;
-      case reshade::api::format::r32_sint:
+      case prism::api::format::r32_sint:
          return DXGI_FORMAT_R32_SINT;
-      case reshade::api::format::r32_uint:
+      case prism::api::format::r32_uint:
          return DXGI_FORMAT_R32_UINT;
       default:
          return DXGI_FORMAT_UNKNOWN;
@@ -149,7 +149,7 @@ std::vector<MSEffectAnnotationView> technique_annotations(std::uint64_t handle) 
 
 }  // namespace
 
-namespace reshade {
+namespace prism {
 
 bool register_addon(HMODULE, HMODULE) {
    return true;
@@ -241,7 +241,7 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
    return set_config_value(nullptr, section, key, value ? "1" : "0");
 }
 
-bool get_reshade_base_path(char *path, std::size_t *size) {
+bool get_host_base_path(char *path, std::size_t *size) {
    wchar_t executable[32768] = {};
 
    if (GetModuleFileNameW(nullptr, executable, 32768) == 0) {
@@ -868,6 +868,10 @@ api::effect_runtime *runtime() {
    return host().api_runtime;
 }
 
+MSEffectRuntime *engine_runtime() {
+   return host().runtime;
+}
+
 HWND window() {
    return host().window;
 }
@@ -888,5 +892,5 @@ std::uint32_t overlay_key() {
 
 }  // namespace compat
 
-}  // namespace reshade
+}  // namespace prism
 

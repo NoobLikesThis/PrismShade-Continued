@@ -1,6 +1,6 @@
 // Offscreen smoke test for the ported menu: loads PrismShade.addon, hosts it
 // against a real D3D11 device, opens the simple view and reads back pixels from
-// an offscreen target. It proves the add-on no longer needs ReShade to draw.
+// an offscreen target. It proves the add-on draws through the own engine host.
 
 #include "MSMenuHost.h"
 #include "MSEffectRuntime.h"
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
    std::filesystem::create_directories(temporary);
 
    {
-      std::ofstream config(temporary / "ReShade.ini", std::ios::trunc);
+      std::ofstream config(temporary / "PrismShadeEngine.ini", std::ios::trunc);
       config << "[INPUT]\nKeyOverlay=36,0,0,0\n";
    }
 
@@ -149,7 +149,7 @@ int main(int argc, char **argv) {
 
    PrismShadeMenuHost host;
    std::wstring addon_directory = temporary.wstring();
-   std::wstring config_path = (temporary / "ReShade.ini").wstring();
+   std::wstring config_path = (temporary / "PrismShadeEngine.ini").wstring();
    host.window = window;
    host.device = device.Get();
    host.context = context.Get();
@@ -164,6 +164,19 @@ int main(int argc, char **argv) {
 
    if (menu_open()) {
       std::printf("FAIL menu started open\n");
+      return 1;
+   }
+
+   // The overlay key arrives as WM_HOTKEY on the host window; the host's
+   // subclassed window procedure must toggle the menu on that message.
+   SendMessageW(window, WM_HOTKEY, 0x5053, 0);
+   if (!menu_open()) {
+      std::printf("FAIL hotkey message did not open the menu\n");
+      return 1;
+   }
+   SendMessageW(window, WM_HOTKEY, 0x5053, 0);
+   if (menu_open()) {
+      std::printf("FAIL hotkey message did not close the menu\n");
       return 1;
    }
 

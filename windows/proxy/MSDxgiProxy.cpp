@@ -398,6 +398,17 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    (void)gCluster.observe(site);
 }
 
+namespace {
+bool overlay_process()
+{
+   static const bool overlay = [] {
+      const HMODULE self = GetModuleHandleW(nullptr);
+      return self != nullptr && GetProcAddress(self, "PrismShadeOverlayDepthView") != nullptr;
+   }();
+   return overlay;
+}
+}
+
 HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
    // Present is the frame boundary, so the published frame number always lands
@@ -430,17 +441,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       }
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
-   // Effects, menu and presentation run in the overlay process and nowhere else.
-   // The client is allowed to carry depth collection only: anything more that
-   // loads there - our engine, a producer, a menu - has ended the client. The
-   // overlay is the one process that exports the depth view this host binds.
-   static const bool overlayProcess = [] {
-      const HMODULE self = GetModuleHandleW(nullptr);
-      return self != nullptr && GetProcAddress(self, "PrismShadeOverlayDepthView") != nullptr;
-   }();
-   if (overlayProcess && gDevice && gContext) {
-      prismshade::windows::proxy_effects_present(swap, gDevice.Get(), gContext.Get(), gCandidate.Get(), frame);
-   }
+   // Effects, menu and presentation run in the overlay process through its
+   // explicit engine entry, never inside Present. The client carries depth
+   // collection only; this hook must not run GPU work on the render thread.
    if (original != nullptr) return original(swap, interval, flags);
    return DXGI_ERROR_INVALID_CALL;
 }
@@ -477,7 +480,7 @@ HRESULT STDMETHODCALLTYPE hook_create_swap_chain_for_hwnd(IDXGIFactory *factory,
 
 bool attach_swapchain(IDXGISwapChain *swap)
 {
-   if (swap == nullptr) return false;
+   if (swap == nullptr || overlay_process()) return false;
    if (gAttached.exchange(true)) return true;
 
    // Present first: a frame counter has to exist before the first sample.
@@ -535,7 +538,7 @@ bool attach_swapchain(IDXGISwapChain *swap)
 // Hooks one factory object.  The client's first factory is the one it uses.
 bool attach_factory(IDXGIFactory *factory)
 {
-   if (factory == nullptr || gFactoryTable != nullptr) return false;
+   if (factory == nullptr || gFactoryTable != nullptr || overlay_process()) return false;
    void **table = copy_table(factory);
    if (table == nullptr) return false;
    void **object = object_table(factory);
@@ -566,7 +569,7 @@ namespace prismshade::windows {
 // module directly; the hooks install themselves from the DXGI calls below.
 bool proxy_attach_swapchain(void *swapchain)
 {
-   if (swapchain == nullptr) return false;
+   if (swapchain == nullptr || overlay_process()) return false;
    return attach_swapchain(static_cast<IDXGISwapChain *>(swapchain));
 }
 
@@ -705,7 +708,7 @@ HRESULT WINAPI proxy_declare_adapter_removal_support()
    return real();
 }
 
-// Roblox resolves D3D11 through the dxgi proxy, as ReShade's proxy does; a
+// Roblox resolves D3D11 through the dxgi proxy, as PrismShade's proxy does; a
 // dxgi.dll that omits these names leaves the client with no device at all.
 HMODULE ensure_d3d11()
 {
@@ -788,7 +791,12 @@ extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void 
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context)) ? 1 : 0;
 }
 
-extern "C" __declspec(dllexport) int PrismShadeDrawFrame(void *swapchain, void *device, void *context,
+extern "C" extern "C" __declspec(dllexport) void PrismShadeShutdownEngine()
+{
+   prismshade::windows::proxy_effects_shutdown();
+}
+
+__declspec(dllexport) int PrismShadeDrawFrame(void *swapchain, void *device, void *context,
    void *depth, unsigned long long frame)
 {
    // Called by the overlay from its own frame loop. No hook, no vtable write, and

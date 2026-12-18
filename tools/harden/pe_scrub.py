@@ -32,9 +32,9 @@ RICH_MARKER = b"Rich"
 DANS_MARKER = b"DanS"
 
 # Product and tooling names are deliberately NOT blanked.  These images resolve
-# ReShade's exports with GetProcAddress(reshade_module, "ReShade..."), open
+# external host exports with GetProcAddress(host_module, ...), open
 # their own pipes and window classes by name, and parse their own log stages,
-# so zeroing those literals stops the add-on from registering at all: ReShade
+# so zeroing those literals stops the add-on from registering at all
 # logs "initialization was not successful" and the menu never appears.
 DEBUG_DIRECTORY_INDEX = 6
 

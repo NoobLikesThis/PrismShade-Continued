@@ -41,12 +41,12 @@ class DistributionTests(unittest.TestCase):
       verify_distribution(self.folder, archive=self.archive())
 
    def test_missing_offline_effect_is_rejected(self):
-      (self.folder / "reshade-shaders/Shaders/PrismShadeColor.fx").unlink()
+      (self.folder / "prismshade-shaders/Shaders/PrismShadeColor.fx").unlink()
       with self.assertRaisesRegex(ValueError, "PrismShadeColor.fx is missing"):
          verify_distribution(self.folder, "test")
 
    def test_missing_search_paths_are_rejected(self):
-      (self.folder / "ReShade.ini").write_text("[INSTALL]\nBasePath=.\n")
+      (self.folder / "PrismShadeEngine.ini").write_text("[INSTALL]\nBasePath=.\n")
       with self.assertRaisesRegex(ValueError, "effect configuration is missing"):
          verify_distribution(self.folder, "test")
 

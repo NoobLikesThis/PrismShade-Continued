@@ -7,6 +7,7 @@
 #include <iterator>
 #include <limits>
 #include <system_error>
+#include <unordered_set>
 
 namespace prismshade::menu {
 
@@ -18,9 +19,10 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
       used_.clear();
    }
 
+   std::unordered_set<std::uint64_t> used(used_.begin(), used_.end());
+
    for (const TechniqueEntry &technique : techniques) {
-      bool already_used = std::find(used_.begin(), used_.end(), technique.id) != used_.end();
-      bool newly_used = technique.listable && technique.enabled && !already_used;
+      bool newly_used = technique.listable && technique.enabled && used.insert(technique.id).second;
 
       if (newly_used) {
          used_.push_back(technique.id);
@@ -30,7 +32,7 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
    shown_.clear();
 
    for (const TechniqueEntry &technique : techniques) {
-      bool is_used = std::find(used_.begin(), used_.end(), technique.id) != used_.end();
+      bool is_used = used.find(technique.id) != used.end();
 
       if (technique.listable && is_used) {
          shown_.push_back(technique.id);
@@ -109,20 +111,23 @@ std::vector<std::uint64_t> all_effects_order(const std::vector<std::uint64_t> &l
    std::vector<std::uint64_t> result;
    result.reserve(techniques.size());
 
-   for (std::uint64_t id : listed) {
-      bool loaded = std::any_of(techniques.begin(), techniques.end(), [id](const TechniqueEntry &entry) {
-         return entry.id == id;
-      });
+   std::unordered_set<std::uint64_t> loaded;
+   loaded.reserve(techniques.size());
 
-      if (loaded) {
+   for (const TechniqueEntry &entry : techniques) {
+      loaded.insert(entry.id);
+   }
+
+   for (std::uint64_t id : listed) {
+      if (loaded.find(id) != loaded.end()) {
          result.push_back(id);
       }
    }
 
-   for (const TechniqueEntry &entry : techniques) {
-      bool already = std::find(result.begin(), result.end(), entry.id) != result.end();
+   std::unordered_set<std::uint64_t> added(result.begin(), result.end());
 
-      if (!already) {
+   for (const TechniqueEntry &entry : techniques) {
+      if (added.insert(entry.id).second) {
          result.push_back(entry.id);
       }
    }
@@ -137,12 +142,12 @@ std::string empty_notice(const EmptyState &state)
    }
 
    if (state.technique_count == 0) {
-      return "No effects were found. Put .fx files in the shaders folder (Settings > Folders), then reload "
-             "effects there.";
+      return "PrismShade found no effects. Put .fx files in its effect search paths (Settings in PrismShade's own "
+             "menu), then reload effects there.";
    }
 
    return "This preset turns no effects on. Add one below, from the " + std::to_string(state.technique_count)
-      + " effects ReShade loaded.";
+      + " effects PrismShade loaded.";
 }
 
 std::string escaped_units(std::string_view units)
@@ -174,9 +179,9 @@ std::string float_format(float step, std::string_view units)
 
 namespace {
 
-// Effects such as qUINT mark ranged values "drag", which ReShade draws as a
+// Effects such as qUINT mark ranged values "drag", which PrismShade draws as a
 // number box without a slider bar. With the preference on, a drag with both
-// limits is drawn as ReShade's slider with step buttons instead.
+// limits is drawn as PrismShade's slider with step buttons instead.
 bool drag_shows_as_slider(const UniformAnnotations &annotations, bool drag_as_slider)
 {
    bool is_drag = annotations.ui_type == "drag";
@@ -704,11 +709,10 @@ bool same_chord(const KeyChord &left, const KeyChord &right)
 
 namespace {
 
-constexpr unsigned kHomeKey = 36;
 constexpr unsigned kPrintScreenKey = 44;
 
 constexpr KeyActionInfo kKeyActions[kKeyActionCount] = {
-   {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {kHomeKey, false, false, false}, true},
+   {KeyAction::overlay, "KeyOverlay", "Open and close the overlay", {0x77, false, true, false}, true},
    {KeyAction::effects, "KeyEffects", "Toggle effects", {}, false},
    {KeyAction::reload, "KeyReload", "Reload effects", {}, false},
    {KeyAction::previous_preset, "KeyPreviousPreset", "Previous preset", {}, false},
@@ -996,8 +1000,8 @@ EngineStatus engine_status(const EngineSummary &summary)
    if (summary.technique_count == 0) {
       status.light = EngineLight::loading;
       status.label = "Loading effects";
-      status.detail = "Waiting for the engine";
-      status.tooltip = "The engine is compiling its effect library, or found no effects in its search paths.";
+      status.detail = "Waiting for PrismShade";
+      status.tooltip = "PrismShade is compiling its effect library, or found no effects in its search paths.";
    } else if (!summary.effects_enabled) {
       status.light = EngineLight::off;
       status.label = "Effects off";
@@ -1034,8 +1038,9 @@ std::string depth_notice(DepthSource source)
          return "Depth unavailable. Color effects work; effects that need scene depth remain available in the library, "
             "but need a validated depth source to render correctly.";
       case DepthSource::candidate:
-         return "Depth reconstructed from the game's scene each frame, refreshed with every color frame. "
-            "It is not the client's own depth buffer, so thin objects and transparent surfaces are approximate.";
+         return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
+            "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "
+            "surfaces are approximate.";
       case DepthSource::preview:
          return "Depth preview: synthetic test pattern, not game geometry.";
       case DepthSource::validated:

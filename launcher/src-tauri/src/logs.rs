@@ -137,7 +137,7 @@ mod tests {
          ("STATUS Rendering target=1 renderer=2 code=0", Stage::Rendering),
          ("STATUS Hidden: game inactive or minimized target=1", Stage::Hidden),
          ("STATUS Bypass: depth unavailable or stale target=1", Stage::Hidden),
-         ("STATUS Failed: ReShade DLL missing.", Stage::Failed),
+         ("STATUS Failed: PrismShade engine DLL missing.", Stage::Failed),
          ("STATUS Focus the intended Roblox window, then open the overlay.", Stage::NeedsFocus),
          ("STATUS Stopping capture and overlays", Stage::Stopping),
       ];

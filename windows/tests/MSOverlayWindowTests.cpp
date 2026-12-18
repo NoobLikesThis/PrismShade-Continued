@@ -54,7 +54,7 @@ int main()
       "Overlay intercepts input by default");
    require((GetWindowLongPtrW(overlay, GWL_STYLE) & (WS_CAPTION | WS_THICKFRAME)) == 0,
       "Overlay has opaque window chrome");
-   require(set_overlay_editing(overlay, true), "ReShade editing input unavailable");
+   require(set_overlay_editing(overlay, true), "PrismShade editing input unavailable");
    require((GetWindowLongPtrW(overlay, GWL_EXSTYLE) & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) == 0,
       "Editing mode remains click-through");
    require(set_overlay_editing(overlay, false), "Click-through restoration failed");

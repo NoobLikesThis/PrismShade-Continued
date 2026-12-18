@@ -1,20 +1,20 @@
 # PrismShade for Windows
 
-PrismShade puts ReShade-style color effects and the PrismShade menu over Roblox on
-Windows without modifying the game. Roblox frames are captured from the client window,
-processed by an installed ReShade inside PrismShade's own overlay process, and presented
-in a click-through overlay window. Nothing is loaded into Roblox on the supported path.
+PrismShade puts FX color effects and the PrismShade menu over Roblox on Windows without
+modifying the game. Roblox frames are captured from the client window, processed by
+PrismShade's own Direct3D 11 effect engine inside the overlay process, and presented in a
+click-through overlay window. Nothing is loaded into Roblox on the supported path.
 
 This repository is the Windows port. The macOS renderer, shared parameter ABI and launcher
 live in their own repositories; this tree carries the platform host, runtime, overlay,
-ReShade add-on and their tests.
+menu and their tests.
 
 ## Status
 
-- Window capture of a live Roblox session, ReShade effect output and the click-through
+- Window capture of a live Roblox session, own-engine effect output and the click-through
   overlay are working; switching effects off and on changes the visible image.
-- The PrismShade menu is a ReShade add-on (`PrismShade.addon`) that draws the macOS simple
-  view as its own window, with settings, presets and the effect list.
+- The PrismShade menu (`PrismShade.addon`) draws the macOS simple view as its own window,
+  with settings, presets and the effect list, hosted by the own engine.
 - Depth works on the window-capture path: an external host reads the scene from
   outside Roblox and streams synthesised depth on `\\.\pipe\PrismShadeDepth-<pid>`.
 - The in-process hook path and its standard loader exist for clients that accept loading.
@@ -30,7 +30,7 @@ See [windows/README.md](windows/README.md) for the full record and
 | Path | Contents |
 | --- | --- |
 | `windows/overlay/` | Overlay host, window capture, frame pacing and the setup preview |
-| `windows/addon/` | `PrismShade.addon`, the ReShade add-on that draws the menu |
+| `windows/addon/` | `PrismShade.addon`, the menu and host compatibility layer |
 | `windows/runtime/` | `PrismShadeRuntime.dll`, the in-process D3D11 observer |
 | `windows/bridge/` | Color and depth capture inside the runtime |
 | `windows/transport/` | Frame metadata, pipes and the shared color contract |
@@ -40,7 +40,8 @@ See [windows/README.md](windows/README.md) for the full record and
 | `windows/platform/` | Win32, logging, console and host support |
 | `tools/` | `msdev.ps1` entrypoint, packager and repository checks |
 | `docs/adr/` | Architecture decision records for the Windows port |
-| `third_party/` | Vendored MinHook, ReShade add-on API and ImGui headers |
+| `windows/engine/` | Own Direct3D 11 effect compiler and runtime |
+| `third_party/` | Vendored MinHook, FX parser and ImGui headers |
 
 ## Build and verify
 
@@ -54,7 +55,7 @@ On Windows 10/11 x64 with Git, Python 3.9+, CMake 3.28+ and Visual Studio 2022 C
 Verification builds with `/W4 /WX`, runs the CTest suite (including the synthetic GPU
 controls) and then checks repository consistency. Binaries land in
 `out/windows-x64/artifacts/`; the packaged kit is
-`out/PrismShade-Windows-ReShade-Test-x64.zip`.
+`out/PrismShade-Windows-Test-x64.zip`.
 
 The portable checks also run on macOS or Linux:
 
@@ -78,5 +79,5 @@ Cross-compiling the native targets with MinGW-w64 is documented in
 ## License
 
 GPL-3.0. Vendored dependencies keep their own licenses under `third_party/`; the packaged
-kit ships those license texts beside the project `LICENSE`. ReShade itself and shader packs
-are installed separately and are not redistributed here.
+kit ships those license texts beside the project `LICENSE`. Community shader packs are
+installed separately and are not redistributed here.

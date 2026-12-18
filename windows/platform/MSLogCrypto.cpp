@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -20,6 +21,9 @@ namespace {
 constexpr unsigned char kMagic[4] = {'P', 'S', 'L', '2'};
 constexpr std::size_t kIvBytes = 16;
 constexpr std::size_t kKeyBytes = 32;
+// Sealing reads the new plaintext in bounded chunks so one huge log cannot make
+// the controller thread allocate the whole file at once.
+constexpr std::size_t kSealChunkBytes = 8 * 1024 * 1024;
 
 // The key compiled into both the controller and the viewer of one build. A build
 // without it leaves logs readable.
@@ -28,6 +32,15 @@ constexpr char kKeyHex[] = PRISMSHADE_LOG_KEY_HEX;
 #else
 constexpr char kKeyHex[] = "";
 #endif
+
+// Serialises appends from encrypt_file/encrypt_previous and every LogSealer.
+// Leaked on purpose: the controller's detached sealing thread can still be in
+// here while static destructors run at process exit.
+std::mutex &seal_mutex()
+{
+   static std::mutex *guard = new std::mutex();
+   return *guard;
+}
 
 bool key_bytes(unsigned char key[kKeyBytes])
 {
@@ -121,35 +134,49 @@ bool read_all(const std::filesystem::path &path, std::vector<unsigned char> &byt
    return file.good() || file.eof();
 }
 
-} // namespace
-
-bool available()
+bool read_range(const std::filesystem::path &path, std::uint64_t offset,
+   std::size_t bytes, std::vector<unsigned char> &out)
 {
-   unsigned char key[kKeyBytes]{};
-   return key_bytes(key);
+   std::ifstream file(path, std::ios::binary);
+   if (!file) return false;
+   file.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+   if (!file) return false;
+   out.resize(bytes);
+   file.read(reinterpret_cast<char *>(out.data()), static_cast<std::streamsize>(bytes));
+   return file.gcount() == static_cast<std::streamsize>(bytes);
 }
 
-// Appends the file's current contents as one sealed record. The writer's file is
-// truncated after this, so each pass carries only what was written since the last
-// one; records are joined on read, which keeps the history without ever holding
-// the whole log in memory twice.
-bool encrypt_file(const std::filesystem::path &source, const std::filesystem::path &target)
+// Appends one AES-CBC record (length, IV, ciphertext) to `target`, writing the
+// PSL2 magic first when the file is new or empty. When `cap` is non-zero and
+// the record would push the file past it, the existing file rotates to `.1`
+// (replacing the old `.1`) so growth is bounded. Rotation failure falls back
+// to appending rather than dropping the record.
+bool append_record(const unsigned char *plain, std::size_t size,
+   const std::filesystem::path &target, std::uintmax_t cap)
 {
-   if (!available()) return false;
-   std::vector<unsigned char> plain;
-   if (!read_all(source, plain)) return false;
-   if (plain.empty()) return true;
-
+   if (size == 0) return true;
    unsigned char key[kKeyBytes]{};
-   key_bytes(key);
+   if (!key_bytes(key)) return false;
    unsigned char iv[kIvBytes]{};
    if (BCryptGenRandom(nullptr, iv, static_cast<ULONG>(kIvBytes), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
 
    std::vector<unsigned char> sealed;
-   if (!aes_crypt(true, key, iv, plain.data(), plain.size(), sealed)) return false;
+   if (!aes_crypt(true, key, iv, plain, size, sealed)) return false;
 
    std::error_code sizeError;
-   const bool fresh = std::filesystem::file_size(target, sizeError) == 0 || sizeError;
+   std::uintmax_t existing = std::filesystem::file_size(target, sizeError);
+   if (sizeError) existing = 0;
+   const std::uintmax_t recordBytes = 4 + kIvBytes + sealed.size();
+   if (cap != 0 && existing != 0 && existing + recordBytes > cap) {
+      std::filesystem::path rotated = target;
+      rotated += L".1";
+      std::error_code ignored;
+      std::filesystem::remove(rotated, ignored);
+      ignored.clear();
+      std::filesystem::rename(target, rotated, ignored);
+      if (!ignored) existing = 0;
+   }
+   const bool fresh = existing == 0;
    std::ofstream file(target, std::ios::binary | std::ios::app);
    if (!file) return false;
    if (fresh) file.write(reinterpret_cast<const char *>(kMagic), sizeof(kMagic));
@@ -158,6 +185,42 @@ bool encrypt_file(const std::filesystem::path &source, const std::filesystem::pa
    file.write(reinterpret_cast<const char *>(iv), static_cast<std::streamsize>(kIvBytes));
    file.write(reinterpret_cast<const char *>(sealed.data()), static_cast<std::streamsize>(sealed.size()));
    return file.good();
+}
+
+// Removes the plaintext only when no writer holds it open. Truncating a live
+// writer's file leaves its file pointer past EOF, so later appends get lost;
+// an open log is left in place (already sealed) instead.
+bool clear_plaintext(const std::filesystem::path &path)
+{
+   return DeleteFileW(path.c_str()) != FALSE;
+}
+
+std::wstring normalize_key(const std::filesystem::path &path)
+{
+   std::wstring key = path.lexically_normal().wstring();
+   for (wchar_t &ch : key) ch = static_cast<wchar_t>(towlower(ch));
+   return key;
+}
+
+} // namespace
+
+bool available()
+{
+   unsigned char key[kKeyBytes]{};
+   return key_bytes(key);
+}
+
+// Appends the file's current contents as one sealed record. Callers that need
+// repeated passes over a writer-held file must use LogSealer instead: this
+// always reads from byte 0.
+bool encrypt_file(const std::filesystem::path &source, const std::filesystem::path &target)
+{
+   if (!available()) return false;
+   std::vector<unsigned char> plain;
+   if (!read_all(source, plain)) return false;
+   if (plain.empty()) return true;
+   const std::lock_guard<std::mutex> lock(seal_mutex());
+   return append_record(plain.data(), plain.size(), target, LogSealer::kDefaultMaxSealedBytes);
 }
 
 bool decrypt_file(const std::filesystem::path &source, std::string &text)
@@ -196,8 +259,7 @@ bool decrypt_file(const std::filesystem::path &source, std::string &text)
 unsigned encrypt_previous(const std::filesystem::path &folder)
 {
    if (!available()) return 0;
-   static std::mutex guard;
-   const std::lock_guard<std::mutex> lock(guard);
+   const std::lock_guard<std::mutex> lock(seal_mutex());
    std::error_code walk;
    unsigned sealed = 0;
    for (std::filesystem::directory_iterator it(folder, walk), last; !walk && it != last; it.increment(walk)) {
@@ -205,25 +267,88 @@ unsigned encrypt_previous(const std::filesystem::path &folder)
       if (_wcsicmp(it->path().extension().c_str(), L".log") != 0) continue;
       std::error_code sizeError;
       if (std::filesystem::file_size(it->path(), sizeError) < 1 || sizeError) continue;
-      std::filesystem::path target = it->path();
+      const std::filesystem::path source = it->path();
+      std::filesystem::path target = source;
       target.replace_extension(L".plog");
-      if (encrypt_file(it->path(), target)) {
-         // The writer holds this file open, so a delete usually fails. Truncating
-         // it to zero is what removes the plaintext: the next append continues
-         // past the new end and the following pass seals that too.
-         if (!DeleteFileW(it->path().c_str())) {
-            HANDLE handle = CreateFileW(it->path().c_str(), GENERIC_WRITE,
-               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (handle != INVALID_HANDLE_VALUE) {
-               SetEndOfFile(handle);
-               CloseHandle(handle);
-            }
-         }
+      std::vector<unsigned char> plain;
+      if (!read_all(source, plain) || plain.empty()) continue;
+      if (append_record(plain.data(), plain.size(), target, LogSealer::kDefaultMaxSealedBytes)) {
+         // Safe at start-up/tests where the writer is closed; while a writer
+         // holds the log open, truncating leaves its offset past EOF and the
+         // next write re-reads the same bytes. The controller thread never uses
+         // this path.
+         clear_plaintext(source);
          ++sealed;
       }
    }
    return sealed;
+}
+
+LogSealer::LogSealer(std::uintmax_t maxSealedBytes)
+   : maxSealedBytes_(maxSealedBytes)
+{
+}
+
+unsigned LogSealer::seal(const std::filesystem::path &folder, bool truncate)
+{
+   if (!available()) return 0;
+   const std::lock_guard<std::mutex> guard(guard_);
+   const std::lock_guard<std::mutex> shared(seal_mutex());
+   std::error_code walk;
+   unsigned sealedFiles = 0;
+   for (std::filesystem::directory_iterator it(folder, walk), last; !walk && it != last; it.increment(walk)) {
+      std::error_code entryError;
+      if (!it->is_regular_file(entryError) || entryError) continue;
+      const std::filesystem::path source = it->path();
+      if (_wcsicmp(source.extension().c_str(), L".log") != 0) continue;
+      const std::wstring key = normalize_key(source);
+      WIN32_FILE_ATTRIBUTE_DATA attributes{};
+      if (!GetFileAttributesExW(source.c_str(), GetFileExInfoStandard, &attributes)) continue;
+      const std::uint64_t size = (static_cast<std::uint64_t>(attributes.nFileSizeHigh) << 32)
+         | static_cast<std::uint64_t>(attributes.nFileSizeLow);
+      const std::uint64_t identity = (static_cast<std::uint64_t>(attributes.ftCreationTime.dwHighDateTime) << 32)
+         | static_cast<std::uint64_t>(attributes.ftCreationTime.dwLowDateTime);
+      Tracked state;
+      if (const auto tracked = offsets_.find(key); tracked != offsets_.end()) state = tracked->second;
+      std::uint64_t offset = state.offset;
+      // A recreated file can reach or pass the old offset before this pass; its
+      // creation time differs, so restart from zero rather than skipping the new
+      // prefix. A shrink also means the writer restarted at zero.
+      if (state.identity != identity || size < offset) {
+         offset = 0;
+         state = Tracked{};
+         state.identity = identity;
+      }
+      state.offset = offset;
+      offsets_[key] = state;
+      std::filesystem::path target = source;
+      target.replace_extension(L".plog");
+      bool appended = false;
+      bool complete = true;
+      while (offset < size) {
+         const std::uint64_t remaining = size - offset;
+         const std::size_t chunk = remaining > kSealChunkBytes
+            ? kSealChunkBytes : static_cast<std::size_t>(remaining);
+         std::vector<unsigned char> plain;
+         if (!read_range(source, offset, chunk, plain)) {
+            complete = false;
+            break;
+         }
+         if (!append_record(plain.data(), plain.size(), target, maxSealedBytes_)) {
+            complete = false;
+            break;
+         }
+         offset += chunk;
+         state.offset = offset;
+         offsets_[key] = state;
+         appended = true;
+      }
+      if (appended) ++sealedFiles;
+      if (truncate && complete && size > 0) {
+         if (clear_plaintext(source)) offsets_.erase(key);
+      }
+   }
+   return sealedFiles;
 }
 
 } // namespace prismshade::logging

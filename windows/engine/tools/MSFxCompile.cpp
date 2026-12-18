@@ -1,4 +1,4 @@
-// prismfx-compile: compiles a ReShade FX file the way the Direct3D 11 engine
+// prismfx-compile: compiles a PrismShade FX file the way the Direct3D 11 engine
 // will, then reports what the effect declares. It exists so the compiler can
 // be exercised without a game, a device or the overlay.
 

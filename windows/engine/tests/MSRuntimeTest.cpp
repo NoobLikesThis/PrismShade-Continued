@@ -1,7 +1,9 @@
-﻿// Offscreen positive control for the Direct3D 11 render half. It builds a
-// small device, clears a colour and a depth texture, and checks what three
+// Offscreen positive control for the Direct3D 11 render half. It builds a
+// small device, clears a colour and a depth texture, and checks what the test
 // effects write back:
-//   runtime.fx    presented colour -> back buffer copy -> render target -> present
+//   runtime.fx       presented colour -> back buffer copy -> render target -> present
+//   chain_test.fx    a second technique reads the first technique's back buffer output
+//   sampler_test.fx  a sampler state bound at s1 while its texture binds at t0
 //   texture_test.fx  a PPM from the texture search path
 //   depth_test.fx    the supplied depth buffer as the DEPTH semantic
 
@@ -168,6 +170,24 @@ int main(int argc, char **argv) {
       std::printf("--- engine messages ---\n%s", errors.c_str());
    }
 
+   check(!runtime.compiling(), "compile progress clears when effects are ready");
+   {
+      bool any_enabled = false;
+      for (const MSEffectTechniqueInfo &technique : runtime.techniques()) {
+         any_enabled = any_enabled || technique.enabled;
+      }
+      check(!any_enabled, "effects start off until a preset enables them");
+
+      MSEffectTechniqueView first;
+      check(runtime.technique_at(0, &first), "first technique exists");
+      if (runtime.technique_at(0, &first)) {
+         check(runtime.set_technique_enabled_handle(first.handle, true), "technique toggled on");
+         MSEffectTechniqueView toggled;
+         check(runtime.technique_at(0, &toggled) && toggled.enabled, "technique reports on after toggle");
+         check(runtime.set_technique_enabled_handle(first.handle, false), "technique toggled off");
+      }
+   }
+
    {
       std::ofstream preset("runtime-test.ini", std::ios::trunc);
       preset << "Techniques=RuntimeTest@runtime.fx\n";
@@ -246,8 +266,62 @@ int main(int argc, char **argv) {
    check(runtime.techniques_rendered_last_frame() == 0, "disabled engine draws nothing");
    runtime.set_effects_enabled(true);
 
-   check(runtime.frames_rendered() == 4, "frame counter advanced");
+   {
+      std::ofstream preset("chain-test.ini", std::ios::trunc);
+      preset << "Techniques=RuntimeTest@runtime.fx,ChainTest@chain_test.fx\n";
+      preset << "TechniqueSorting=RuntimeTest@runtime.fx,ChainTest@chain_test.fx\n";
+      preset << "[runtime.fx]\n";
+      preset << "Scale=0.5\n";
+      preset << "Tint=1.0,0.5\n";
+   }
+
+   context->ClearRenderTargetView(color_view.Get(), clear_color);
+   check(runtime.load_preset("chain-test.ini", &errors), "chain preset loaded");
+   runtime.render(color.Get(), depth.Get(), 5.0, 1.0 / 60.0, 5);
+   check(runtime.techniques_rendered_last_frame() == 2, "two techniques chained");
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "chain pixel read back");
+   std::printf("chain_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], 0.1f) && close_to(pixel[1], 0.075f) && close_to(pixel[2], 0.2f),
+         "second technique read the first technique's back buffer write");
+
+   {
+      std::ofstream preset("sampler-test.ini", std::ios::trunc);
+      preset << "Techniques=SamplerTest@sampler_test.fx\n";
+      preset << "TechniqueSorting=SamplerTest@sampler_test.fx\n";
+      preset << "[sampler_test.fx]\n";
+   }
+
+   context->ClearRenderTargetView(color_view.Get(), clear_color);
+   check(runtime.load_preset("sampler-test.ini", &errors), "sampler preset loaded");
+   runtime.render(color.Get(), depth.Get(), 6.0, 1.0 / 60.0, 6);
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "sampler pixel read back");
+   std::printf("sampler_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], 1.0f) && close_to(pixel[1], 0.0f) && close_to(pixel[2], 0.0f),
+         "sampler state bound at its own slot");
+
+   {
+      std::ofstream preset("frametime-test.ini", std::ios::trunc);
+      preset << "Techniques=FrameTimeTest@frametime_test.fx\n";
+      preset << "TechniqueSorting=FrameTimeTest@frametime_test.fx\n";
+      preset << "[frametime_test.fx]\n";
+   }
+
+   context->ClearRenderTargetView(color_view.Get(), clear_color);
+   check(runtime.load_preset("frametime-test.ini", &errors), "frametime preset loaded");
+   runtime.render(color.Get(), depth.Get(), 7.0, 1.0 / 60.0, 7);
+   check(read_center(device.Get(), context.Get(), color.Get(), pixel), "frametime pixel read back");
+   std::printf("frametime_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+   check(close_to(pixel[0], (1000.0f / 60.0f) / 32.0f), "frametime special is milliseconds");
+
+   check(runtime.frames_rendered() == 7, "frame counter advanced");
    check(runtime.last_errors().empty(), "no engine errors were reported");
+
+   runtime.reload();
+   check(!runtime.effects_ready(), "reload drops ready effects");
+   check(runtime.take_reload_request(), "reload request recorded");
+   check(!runtime.take_reload_request(), "reload request consumed once");
+   check(runtime.load_effects(kWidth, kHeight, &errors), "effects reload at the current frame size");
+   check(runtime.effects_ready(), "effects ready after reload");
 
    runtime.shutdown();
 
@@ -259,8 +333,8 @@ int main(int argc, char **argv) {
 
       std::filesystem::path shaders = argv[2];
       std::filesystem::path client = shaders.parent_path().parent_path();
-      bool settings_loaded = shipped.load_settings_ini(client / "ReShade.ini", &shipped_errors);
-      check(settings_loaded, "client ReShade.ini loaded");
+      bool settings_loaded = shipped.load_settings_ini(client / "PrismShadeEngine.ini", &shipped_errors);
+      check(settings_loaded, "client PrismShadeEngine.ini loaded");
 
       bool shipped_loaded = shipped.load_effects(kWidth, kHeight, &shipped_errors);
       check(shipped_loaded, "shipped PrismDepthFeed compiled and built");
@@ -269,7 +343,7 @@ int main(int argc, char **argv) {
          std::printf("--- shipped engine messages ---\n%s", shipped_errors.c_str());
       }
 
-      check(shipped.preset_loaded(), "client preset loaded through ReShade.ini");
+      check(shipped.preset_loaded(), "client preset loaded through PrismShadeEngine.ini");
 
       context->ClearRenderTargetView(color_view.Get(), clear_color);
       shipped.render(color.Get(), depth.Get(), 5.0, 1.0 / 60.0, 1);

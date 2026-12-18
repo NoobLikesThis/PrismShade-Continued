@@ -32,11 +32,10 @@ function kitReady(kit: KitStatus): boolean {
    return kit.dir !== null && kit.injector && kit.overlay;
 }
 
-// The kit's own effect engine, shipped as dxgi.dll. `reshade` is the field the
-// kit reader fills for "an effect runtime image is beside the overlay"; it is our
-// engine now, not ReShade.
+// The kit's own effect engine, shipped as dxgi.dll. `engine` is the field the
+// kit reader fills when an effect runtime image is beside the overlay.
 function engineMissing(kit: KitStatus): boolean {
-   return !kit.nvidia && !kit.reshade;
+   return !kit.nvidia && !kit.engine;
 }
 
 // What the big card on Home says and offers, from what the launcher can see right now.
@@ -204,10 +203,10 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
    steps.push({
       id: "engine",
       title: "PrismShade engine",
-      detail: kit.reshade
+      detail: kit.engine
          ? "Bundled with this kit."
          : "The engine is missing from the kit folder. Re-extract the whole zip into one folder.",
-      state: kit.reshade ? "ok" : kit.nvidia ? "wait" : "todo",
+      state: kit.engine ? "ok" : kit.nvidia ? "wait" : "todo",
       action: null,
    });
 

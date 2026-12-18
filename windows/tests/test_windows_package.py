@@ -32,7 +32,7 @@ class WindowsKitNames(unittest.TestCase):
       struct.pack_into("<H", data, 88, 0x20B)
       for name in ("injector.exe", overlay, "PrismShadeRuntime.dll", "prismshade-injector.exe",
          "prismshade-depth.exe", "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll",
-         "PrismShadeLoaderReject.dll", "PrismShade.addon", "dxgi.dll"):
+         "PrismShadeLoaderReject.dll", "PrismShade.addon", "PrismShadeEngine.dll"):
          (build / name).write_bytes(data)
       (build / "windows-kit.json").write_text(json.dumps({"overlay_executable": overlay}))
       (root / "windows").mkdir()
@@ -44,8 +44,8 @@ class WindowsKitNames(unittest.TestCase):
       (root / "LICENSE").write_text("Test license\n")
       (root / "third_party/minhook").mkdir(parents=True)
       (root / "third_party/minhook/LICENSE.txt").write_text("Test dependency license\n")
-      (root / "third_party/reshade-api").mkdir(parents=True)
-      (root / "third_party/reshade-api/LICENSE.md").write_text("Test API license\n")
+      (root / "third_party/reshadefx").mkdir(parents=True)
+      (root / "third_party/reshadefx/LICENSE.md").write_text("Test FX compiler license\n")
       (root / "third_party/imgui-docking").mkdir(parents=True)
       (root / "third_party/imgui-docking/LICENSE.txt").write_text("Test header license\n")
       return build
@@ -66,7 +66,7 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("PrismShadeLoaderControl.dll", names)
             self.assertIn("PrismShadeLoaderReject.dll", names)
             self.assertIn("PrismShade.addon", names)
-            self.assertIn("ReShade-API-LICENSE.md", names)
+            self.assertIn("FX-Compiler-LICENSE.md", names)
             self.assertIn("ImGui-LICENSE.txt", names)
             prefix = "PrismShade-Windows-NVIDIA-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
@@ -80,15 +80,16 @@ class WindowsKitNames(unittest.TestCase):
             self.assertIn("%~dp0", package.read(prefix + "test-manual.cmd").decode())
             self.assertIn("test-manual.cmd", readme)
             self.assertIn("renderer opens automatically", readme)
-            self.assertIn("This NVIDIA kit can run without ReShade.", readme)
+            self.assertNotIn("ReShade", readme)
             self.assertNotIn("name automatically", readme)
             manifest = json.loads(package.read(prefix + "manifest.json"))
             self.assertEqual(manifest["overlay_executable"], "eurotrucks2.exe")
-            self.assertFalse(manifest["requires_reshade"])
+            self.assertNotIn("requires_reshade", manifest)
+            self.assertEqual(manifest["engine"], "PrismShadeEngine.dll")
             self.assertIn("renderer opens automatically", manifest["startup"])
             self.assertEqual(manifest["build"], "2026-10-09-bootstrap-clients")
             self.assertIn("PrismShade.addon", manifest["sha256"])
-            self.assertIn("full add-on support", manifest["menu_addon"])
+            self.assertIn("PrismShade engine", manifest["menu_addon"])
             for name, digest in manifest["sha256"].items():
                self.assertEqual(hashlib.sha256(package.read(prefix + name)).hexdigest(), digest)
 
@@ -96,15 +97,15 @@ class WindowsKitNames(unittest.TestCase):
       with tempfile.TemporaryDirectory(dir=ROOT / "out") as directory:
          root = Path(directory)
          archive = packaging.package_windows(root, self.fixture(root, "overlay.exe"))
-         self.assertEqual(archive.name, "PrismShade-Windows-ReShade-Test-x64.zip")
+         self.assertEqual(archive.name, "PrismShade-Windows-Test-x64.zip")
          with zipfile.ZipFile(archive) as package:
-            self.assertIn("PrismShade-Windows-ReShade-Test-x64/overlay.exe", package.namelist())
-            prefix = "PrismShade-Windows-ReShade-Test-x64/"
+            self.assertIn("PrismShade-Windows-Test-x64/overlay.exe", package.namelist())
+            prefix = "PrismShade-Windows-Test-x64/"
             readme = package.read(prefix + "README.md").decode()
             self.assertIn("renderer opens automatically", readme)
-            self.assertIn("The standard kit requires", readme)
+            self.assertNotIn("ReShade", readme)
             manifest = json.loads(package.read(prefix + "manifest.json"))
-            self.assertTrue(manifest["requires_reshade"])
+            self.assertNotIn("requires_reshade", manifest)
             self.assertIn("renderer opens automatically", manifest["startup"])
 
    def test_unrecognized_build_name_is_rejected(self):

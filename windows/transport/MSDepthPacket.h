@@ -76,7 +76,7 @@ constexpr std::size_t BridgeKeyOffset = 0x3F0;
 
 // Shared-depth handoff written by the runtime's Present detour and read by the
 // injector: the NT handle of the game's own depth surface plus its shape.  The
-// overlay opens it on its own device, so depth reaches ReShade through the GPU
+// overlay opens it on its own device, so depth reaches PrismShade through the GPU
 // with no readback and no reconstruction.
 struct BridgeSharedDepth {
    volatile std::uint64_t sequence;   // odd while a record is being written

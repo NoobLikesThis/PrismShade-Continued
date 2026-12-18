@@ -13,8 +13,7 @@
         PrismShadeDepthStub.dll (built as graphics_cache.dll)
         PrismShadeProducer.dll   PrismShade.addon   windows-kit.json
 
-    dxgi.dll is ReShade, installed into the kit by its own installer, and is
-    never overwritten here.
+    dxgi.dll is the kit's own proxy, copied from the build output.
 
     Usage:
         powershell -NoProfile -ExecutionPolicy Bypass -File tools/stage-test-kit.ps1
@@ -63,6 +62,7 @@ $direct = @(
     "PrismShadeLoaderControl.dll",
     "PrismShadeLoaderReject.dll",
     "PrismShade.addon",
+    "PrismShadeEngine.dll",
     "dxgi.dll",
     "windows-kit.json"
 )

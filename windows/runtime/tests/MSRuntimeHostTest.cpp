@@ -76,7 +76,7 @@ int main(int argc, char **argv) {
    }
 
    {
-      std::ofstream config(directory / "ReShade.ini", std::ios::trunc);
+      std::ofstream config(directory / "PrismShadeEngine.ini", std::ios::trunc);
       config << "[GENERAL]\nEffectSearchPaths=.\\test-shaders\\Shaders\\**\n";
       config << "TextureSearchPaths=.\\test-shaders\\Textures\\**\n";
       config << "PresetPath=.\\runtime-preset.ini\n[INPUT]\nKeyOverlay=36,0,0,0\n";

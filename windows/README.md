@@ -5,13 +5,13 @@ See [single-EXE delivery](bootstrap/README.md) for packaging and native verifica
 The detailed notes below also cover raw dev kits.
 
 Status: working over Roblox since 2026-10-13. `overlay.exe` captures the Roblox window from
-outside its process, the installed ReShade runs effects on those frames, `PrismShade.addon`
+outside its process, the installed PrismShade runs effects on those frames, `PrismShade.addon`
 draws the menu over the game, and switching Effects off and on visibly changed the image in
 a live session. Nothing is loaded into Roblox. Depth effects cannot work on this path and
 the menu says so. NVIDIA filter recognition is still untested.
 
 The kit is x64 cross-compiled and, since 2026-10-12, built and verified with MSVC on
-Windows 11 against its own synthetic host. ReShade 6.8.0 loaded `PrismShade.addon` into the
+Windows 11 against its own synthetic host. PrismShade 6.8.0 loaded `PrismShade.addon` into the
 kit's `overlay.exe` on 2026-10-13. On 2026-10-13 a capture attempt against the stock client (the official
 `RobloxPlayerBeta.exe`, PID 98596, started without a bootstrapper) ended as the 2026-10-08
 tester run did: the remote
@@ -34,13 +34,13 @@ the PrismShade menu over a live Roblox session, with the preset, its effects and
 settings, and held `ready` for 103 s before the first real application switch. Effects that
 read depth were switched on in that session and draw nothing, so the overlay now tells the
 add-on there is no depth and Home says so. A later session confirmed both: Home carried the
-notice, ReShade's Add-ons page read `PrismShade 0.2.0.0`, and the image was the same with
+notice, PrismShade's Add-ons page read `PrismShade 0.2.0.0`, and the image was the same with
 ambient occlusion, reflections and depth of field switched on and off. That session also
 lost its open menu five times, when another window took the foreground while the overlay
 was taking input; the overlay now remembers that choice and restores it when it shows
 again, which the tester confirmed. The last gap closed the same evening: with one color
 effect on, switching Effects off and on changed the live Roblox image between its raw,
-cool, desaturated look and a warm, saturated one, so the captured frames do reach ReShade
+cool, desaturated look and a warm, saturated one, so the captured frames do reach PrismShade
 and its output does reach the screen.
 
 Start `injector.exe` and keep its live console open. Open Roblox and wait for capture
@@ -50,12 +50,12 @@ through. Reopening activates an existing renderer; closing it preserves capture 
 Closing Roblox returns the console to waiting. Full human-readable setup and failure
 instructions are in [TESTING.md](TESTING.md).
 
-The controller preserves its tray's Configure ReShade, active logs, quit and disable
+The controller preserves its tray's Configure PrismShade, active logs, quit and disable
 startup actions. Initial ordinary launch registers current-account login startup for the
 console/capture watcher; it does not launch the overlay. `injector.exe --uninstall` removes
 startup and stops the watcher. No-argument overlay launch is the actual renderer; the
 colored setup preview is explicitly `overlay.exe --setup`.
-Move the kit before initial setup; its registered path and ReShade install are folder-based.
+Move the kit before initial setup; its registered path and PrismShade install are folder-based.
 Runtime delivery uses the same standard LoadLibrary path, with no alternative on failure.
 
 ## NVIDIA filename experiment
@@ -64,7 +64,7 @@ The devs confirmed that the tester renamed the earlier preview, explaining NVIDI
 Euro Truck Simulator 2 label. `./tools/msdev.ps1 windows package -Nvidia` builds a separate
 `out/PrismShade-Windows-NVIDIA-Test-x64.zip` with `eurotrucks2.exe`. Its injector, tray
 setup action, prerequisite check and packaged instructions use the same configured name.
-This variant can run without ReShade installed; ReShade remains an optional FX path.
+This variant can run without PrismShade installed; PrismShade remains an optional FX path.
 No filename change is made to Roblox, and there is one shared overlay/render implementation.
 
 On Windows, `./tools/msdev.ps1 windows package -Nvidia` builds and verifies the same variant.
@@ -76,7 +76,7 @@ remain live tester gates. A recognized game label does not establish these behav
 ## Architecture
 
 For Roblox, `overlay.exe` takes the client's frame through Windows.Graphics.Capture of the
-Roblox window, from outside its process, into the D3D11 texture ReShade observes, and
+Roblox window, from outside its process, into the D3D11 texture PrismShade observes, and
 presents it in its own window ([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)).
 Window capture delivers the window's composed surface, so the overlay covering it is not in
 the frames and nothing is loaded into Roblox. There is no depth on this path. The controller
@@ -92,23 +92,23 @@ remains the terminal call.
 
 Raw single-sample depth still arrives through the bounded diagnostic pixel pipe at at
 most 10 Hz. The overlay uploads current candidate samples and writes an independent D32
-attachment while drawing the received color. ReShade installs into the overlay process
+attachment while drawing the received color. PrismShade installs into the overlay process
 and can observe that attachment through its Generic Depth support. Depth direction,
-projection, scene ownership and ReShade depth selection still require visual controls.
+projection, scene ownership and PrismShade depth selection still require visual controls.
 No projection or camera values are synthesized.
 
-The PrismShade menu is a ReShade add-on, `PrismShade.addon`, loaded by the installed ReShade
-beside `overlay.exe` ([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)).
+The PrismShade menu is a PrismShade add-on, `PrismShade.addon`, loaded by the installed PrismShade
+beside `overlay.exe` ([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-prism-add-on.md)).
 It draws the macOS simple view as its own window on the overlay key: a sidebar with Home,
 Settings, About and the engine's status, and beside it the preset picker, one switch per
 effect, each effect's settings, a search and a list to add more, in the macOS theme with its
-accent swatches, tones and opacity. ReShade's own window is the advanced view, reached from
+accent swatches, tones and opacity. PrismShade's own window is the advanced view, reached from
 the sidebar and left through its Simple view tab
 ([ADR 0037](../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md)). Techniques,
-uniforms, presets and ReShade's configuration go through ReShade's add-on API. It needs the
-ReShade build with full add-on support.
+uniforms, presets and PrismShade's configuration go through PrismShade's add-on API. It needs the
+PrismShade build with full add-on support.
 
-The overlay uses an HWND-backed D3D11 swapchain so ReShade can register its settings-menu
+The overlay uses an HWND-backed D3D11 swapchain so PrismShade can register its settings-menu
 input handler. Layered/transparent/no-activate window styles preserve game input. It follows
 the game client bounds, hides on focus loss/minimize and hides when color or depth is
 unavailable or stale. Its input switch, Ctrl+Home without the add-on and the overlay key or
@@ -117,7 +117,7 @@ the overlay is shown.
 Its output is after the game's UI; macOS before-UI parity is not claimed.
 
 [ADR 0035](../docs/adr/0035-windows-capture-and-manual-overlay-have-separate-lifecycles.md)
-records the persistent console and manual renderer workflow. This is a platform host for installed ReShade, not an
+records the persistent console and manual renderer workflow. This is a platform host for installed PrismShade, not an
 independent FX translator or a new React launcher. The existing React/Tauri architecture,
 macOS renderer, shared parameter ABI and quality-profile model remain intact.
 
@@ -152,7 +152,7 @@ of the same binaries: the module snapshot of the synthetic host returned `ERROR_
 (24) while the graphics driver was still loading after device creation. The loader now
 retries that snapshot as Windows documents, and the `LOAD` lines count the retries. The
 first Windows package followed on the same day: 20 of 20 CTest entries, repository
-consistency, then `PrismShade-Windows-ReShade-Test-x64.zip` with its checksum; every lookup
+consistency, then `PrismShade-Windows-PrismShade-Test-x64.zip` with its checksum; every lookup
 in that run reported zero retries, so the retry itself has not yet been observed absorbing
 the race. The first package step on Windows had failed before that on a root `LICENSE` the
 packager copies and the repository did not carry; the file is now tracked and the
@@ -180,13 +180,13 @@ python3 tools/package_windows.py --build out/windows-x64-cross/artifacts
 
 CMake resolves a relative toolchain file against the source directory, `windows/`, so the
 path is `cmake/mingw-x64.cmake` from the repository root. On a case-sensitive host the
-add-on's vendored `reshade.hpp` includes `Windows.h`; `windows/cmake/case-sensitive-host/`
+add-on's vendored `prism.hpp` includes `Windows.h`; `windows/cmake/case-sensitive-host/`
 supplies that spelling over MinGW's `windows.h` for the cross build only.
 Cross-builds compile the native controls but do not execute Windows binaries on macOS.
-The package is `out/PrismShade-Windows-ReShade-Test-x64.zip`, with a checksum beside it.
-The expanded kit is `out/windows-reshade-test/`. Packaging validates AMD64 PE32+ headers,
+The package is `out/PrismShade-Windows-PrismShade-Test-x64.zip`, with a checksum beside it.
+The expanded kit is `out/windows-prism-test/`. Packaging validates AMD64 PE32+ headers,
 per-file hashes and archive integrity, and ships the project `LICENSE` (GPL-3.0, the same
-text as the macOS repository) beside the MinHook, ReShade API and ImGui licenses. ReShade
+text as the macOS repository) beside the MinHook, PrismShade API and ImGui licenses. PrismShade
 itself and shader packs are installed separately; none are downloaded silently or included
 in the kit.
 
@@ -198,8 +198,8 @@ in the kit.
 | [loaders/](loaders/README.md) | PID/creation-time-specific standard runtime delivery | Cross-compiled; real-client loading pending |
 | [bridge/](bridge/README.md) | D3D11 observation, shared color and raw depth | Cross-compiled; GPU controls pending |
 | [transport/](transport/README.md) | GPU color metadata and independent depth pixels | Portable codec checks pass |
-| [overlay/](overlay/README.md) | ReShade host, window capture, click-through window and setup preview | ReShade loaded in the preview; window capture of Roblox pending |
-| [addon/](addon/README.md) | `PrismShade.addon`: the simple view window and ReShade's window as the advanced view | Loaded by ReShade 6.8.0 on Windows 11; the first tab drove effects; the simple window pending |
+| [overlay/](overlay/README.md) | PrismShade host, window capture, click-through window and setup preview | PrismShade loaded in the preview; window capture of Roblox pending |
+| [addon/](addon/README.md) | `PrismShade.addon`: the simple view window and PrismShade's window as the advanced view | Loaded by PrismShade 6.8.0 on Windows 11; the first tab drove effects; the simple window pending |
 | `tests/` | Codec, coverage, raw-depth and manual/diagnostic-host controls | Portable checks pass; Windows GPU controls pending |
 
 ## Shared-code audit
@@ -209,7 +209,7 @@ in the kit.
 | `engine/params/MSParams.h` and parameter name/index tables | Preserve the append-only ABI and stable names. Do not claim store portability without a Windows build. |
 | Pure `.cpp` INI, preset, LUT parsing and color math | Candidates for shared libraries; no extraction or refactor in this increment. |
 | `engine/config/MSConfig.mm`, `engine/lut/MSLut.mm` | Foundation, dispatch, locking and Metal dependencies need platform adapters. Not reusable as-is. |
-| `engine/reshade/MSFXCompiler.cpp` and `third_party/reshadefx/` | The vendored code generator is SPIR-V. HLSL code generation is not currently vendored or validated. Preserve upstream semantics when adding a backend. |
+| `engine/prism/MSFXCompiler.cpp` and `third_party/prismfx/` | The vendored code generator is SPIR-V. HLSL code generation is not currently vendored or validated. Preserve upstream semantics when adding a backend. |
 | `launcher/src/` | React/TypeScript UI can remain shared. |
 | `launcher/src-tauri/` | Cargo currently includes AppKit, WebKit and Core Audio unconditionally; loader scripts and paths are macOS-specific. A Windows launcher needs platform separation. |
 

@@ -1,9 +1,8 @@
-// Translated from ReShade source/imgui_widgets.cpp and source/runtime_gui.cpp
-// by way of the macOS overlay's ui/widgets/MSReShadeWidgets.cpp.
+// Widget helpers adapted from the macOS overlay's ui/widgets code.
 // Copyright (C) 2014 Patrick Mours. SPDX-License-Identifier: BSD-3-Clause.
-// See third_party/reshade-api/LICENSE.md.
+// See third_party/reshadefx/LICENSE.md.
 
-#include "MSReShadeWidgets.h"
+#include "MSWidgets.h"
 #include "MSMenuTheme.h"
 
 #include <algorithm>
@@ -43,7 +42,7 @@ void label_after_widget(const char *label)
    }
 }
 
-// ReShade's ui_items annotation lists entries separated by '\0'. A last entry
+// The ui_items annotation lists entries separated by '\0'. A last entry
 // without its terminator still counts, so a list written without the final
 // "\0" loses nothing.
 std::vector<std::string> split_items(std::string_view items)
@@ -113,7 +112,7 @@ bool select_from_items(const std::vector<std::string> &entries, int *value)
    return changed;
 }
 
-// One press of a ReShade step button: the value moved by the step and stopped
+// One press of a step button: the value moved by the step and stopped
 // at the limit it moves toward, unless Ctrl lets the step pass the limits.
 // The step is taken in a wider type, so an unsigned value never wraps below
 // zero and a signed one never overflows.
@@ -139,7 +138,7 @@ T step_value(T value, T step, bool up, T minimum, T maximum, bool ignore_limits)
    return static_cast<T>(moved);
 }
 
-// ReShade's slider_with_buttons and drag_with_buttons: one widget per
+// The slider_with_buttons and drag_with_buttons widgets: one widget per
 // component, each with step buttons when the row is wide enough, otherwise a
 // single pair of buttons stepping every component. Holding Ctrl lets the
 // buttons step past the limits; holding Shift hides the per-component buttons.
@@ -470,7 +469,7 @@ bool list_with_buttons(const char *label, std::string_view items, int *value)
    label_after_widget(label);
    ImGui::EndGroup();
 
-   // ReShade shows the whole list under the widget while it is hovered.
+   // Shows the whole list under the widget while it is hovered.
    if (is_hovered) {
       const ImGuiStyle &style = ImGui::GetStyle();
       float list_height = (ImGui::GetFontSize() + style.ItemSpacing.y) * 8.0f - style.ItemSpacing.y
@@ -600,7 +599,7 @@ bool slider_for_alpha_value(const char *label, float *value)
    return changed;
 }
 
-// ReShade centres a category label by padding it with spaces to the item width
+// Centres a category label by padding it with spaces to the item width
 // and keeps the widget id stable with "###" so the padding can change freely.
 bool category_header(const char *label, const char *id, bool default_open)
 {

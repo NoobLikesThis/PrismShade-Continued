@@ -16,7 +16,7 @@ namespace prismshade::windows::spoof {
 // Called first thing in a process that ships spoofed. `where` is only used for the
 // crash log line, so a field report says which image refused to run.
 //
-// `eraseHeaders` is off for the overlay: ReShade is loaded into that same process
+// `eraseHeaders` is off for the overlay: PrismShade is loaded into that same process
 // and reads the host module's headers, and a rewritten header is E_INVALIDARG by
 // the time D3D11 comes up. The controller hosts nothing else and keeps it.
 void apply(const char *where, bool eraseHeaders);

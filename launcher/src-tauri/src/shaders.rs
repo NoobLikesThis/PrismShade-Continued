@@ -126,9 +126,9 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
 
    let total = pending.len();
    if total > 0 {
-      if let Some(report) = progress { report(InstallProgress { collection: "Shared ReShade headers".into(), index: 0, total }); }
+      if let Some(report) = progress { report(InstallProgress { collection: "Shared FX headers".into(), index: 0, total }); }
       if let Err(reason) = ensure_shared_headers(kit_dir) {
-         result.failed.extend(pending.into_iter().flat_map(|(_, effects)| effects).map(|(name, _)| FailedShader { name, reason: format!("Shared ReShade headers: {reason}") }));
+         result.failed.extend(pending.into_iter().flat_map(|(_, effects)| effects).map(|(name, _)| FailedShader { name, reason: format!("Shared FX headers: {reason}") }));
          return Ok(result);
       }
    }
@@ -172,11 +172,11 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
 
 // Where every installed effect lives: the person's own folder, not the kit. The kit
 // is replaced on every update; this folder is not, and the controller puts it on
-// ReShade's search path beside the kit's library.
+// The engine's search path beside the kit's library.
 fn effects_root(kit_dir: &Path) -> PathBuf {
    match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
       Some(profile) => profile.join("PrismShade").join("user-effects"),
-      None => kit_dir.join("reshade-shaders/Shaders"),
+      None => kit_dir.join("prismshade-shaders/Shaders"),
    }
 }
 
@@ -189,9 +189,9 @@ fn installed_file(kit_dir: &Path, source: &Source) -> PathBuf {
 fn ensure_shared_headers(kit_dir: &Path) -> Result<(), String> {
    let revision = "fd0022170615ce0d8162d219bff07232fa6dd84f";
    let source = Source {
-      namespace: Path::new("crosire/reshade-shaders").join(revision),
+      namespace: Path::new("crosire/prismshade-shaders").join(revision),
       path: PathBuf::new(),
-      archive_url: format!("https://codeload.github.com/crosire/reshade-shaders/zip/{revision}"),
+      archive_url: format!("https://codeload.github.com/crosire/prismshade-shaders/zip/{revision}"),
    };
    let header_root = effects_root(kit_dir).join("Shaders/Community").join(&source.namespace).join("Shaders");
    if header_root.join("ReShade.fxh").is_file() && header_root.join("ReShadeUI.fxh").is_file() { return Ok(()); }
@@ -284,7 +284,7 @@ pub fn list_installed(kit_dir: &Path) -> Vec<String> {
    }
    // Both roots: the kit's own library, and everything installed since.
    let mut names = Vec::new();
-   for root in [effects_root(kit_dir), kit_dir.join("reshade-shaders/Shaders")] {
+   for root in [effects_root(kit_dir), kit_dir.join("prismshade-shaders/Shaders")] {
       if !root.is_dir() {
          continue;
       }
@@ -302,7 +302,7 @@ mod tests {
    #[test]
    fn discovers_bundled_and_nested_effects_without_replacing_the_preset() {
       let dir = std::env::temp_dir().join(format!("prismshade-effects-{}", std::process::id()));
-      let nested = dir.join("reshade-shaders/Shaders/Community");
+      let nested = dir.join("prismshade-shaders/Shaders/Community");
       fs::create_dir_all(&nested).unwrap();
       fs::write(nested.join("Community.fx"), "technique Community {}").unwrap();
       fs::write(nested.parent().unwrap().join("PrismShadeColor.fx"), "technique Color {}").unwrap();

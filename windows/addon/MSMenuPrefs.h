@@ -53,7 +53,7 @@ struct Prefs {
    bool compact_rows = false;
    float grain_strength = 0.15f;
    bool animations_enabled = true;
-   // The simple view is the floating window; false opens ReShade's own window
+   // The simple view is the floating window; false opens PrismShade's own window
    // on the overlay key instead.
    bool simple_view = true;
    // The simple window's width in pixels; zero takes the default for the
@@ -65,7 +65,7 @@ struct Prefs {
    // Scales the rounded window and control corners. Zero keeps square corners.
    float rounding = 1.0f;
    // Shortcuts chosen in the Keybinds card, by KeyAction. A shortcut whose
-   // `key_chosen` is false is left as ReShade sets it.
+   // `key_chosen` is false is left as PrismShade sets it.
    KeyChord keys[kKeyActionCount] = {};
    bool key_chosen[kKeyActionCount] = {};
    OpenMode open_mode = OpenMode::keybind;
@@ -89,7 +89,9 @@ constexpr float kMaxScale = 2.0f;
 constexpr float kMinOpacity = 0.25f;
 constexpr float kMaxOpacity = 1.0f;
 constexpr float kMaxWidth = 8192.0f;
-constexpr float kMinRounding = 0.0f;
+// Rounded corners are the default everywhere; 0.5 is the softest setting so
+// old files saved with 0.00 still load rounded instead of square.
+constexpr float kMinRounding = 0.5f;
 constexpr float kMaxRounding = 2.0f;
 constexpr int kMinFrameRateLimit = 20;
 constexpr int kMaxFrameRateLimit = 360;

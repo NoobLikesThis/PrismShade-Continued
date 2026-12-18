@@ -624,13 +624,36 @@ void enable_debug_privilege()
 int wmain(int count, wchar_t **arguments)
 {
    enable_debug_privilege();
-   // The kit ships ReShade's dxgi.dll beside this executable, and the app folder
+   // The kit ships PrismShade's dxgi.dll beside this executable, and the app folder
    // is searched before System32 for a dependency.  Loading d3d11.dll then pulls
    // that proxy in, and the device context it hands back lives outside d3d11, so
    // the slot translation reads a pointer below the module and refuses it
    // (`PATCHOM slot-translate-failed`).  Every DLL this host loads is a system
    // one, so resolve them from System32 and leave the kit's proxy to the game.
    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+
+   // Present RVA probe, run from a copy of this exe in a folder without the
+   // kit's dxgi: it measures System32's swapchain slot 8 and writes the RVA to
+   // a file the parent reads.
+   if (count >= 2 && wcscmp(arguments[1], L"present-probe") == 0) {
+      const DWORD64 rva = prismshade::windows::manual_map_probe_present_rva();
+      wchar_t temp[MAX_PATH]{};
+      if (GetTempPathW(MAX_PATH, temp) != 0) {
+         wchar_t file[MAX_PATH]{};
+         _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsps-present-rva.txt", temp);
+         HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+         if (out != INVALID_HANDLE_VALUE) {
+            char text[32]{};
+            const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx",
+               static_cast<unsigned long long>(rva));
+            DWORD wrote = 0;
+            if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
+            CloseHandle(out);
+         }
+      }
+      return rva != 0 ? 0 : 1;
+   }
 
    // Offsets harvested from a live client: `dump <pid> [outdir]`.  Read-only,
    // and the folder it writes is self-contained (kit binaries + offsets).

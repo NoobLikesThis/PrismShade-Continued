@@ -102,61 +102,54 @@ Capture logs start before the probe device, publishers and hook enablement, so t
 stage can narrow the failure. An exit code or last stage alone does not establish its cause.
 
 `injector.exe --observe` is the command behind the baseline shortcut. It does not provide
-color/depth to the overlay. Use `overlay.exe --setup` to test the ReShade preview separately.
+color/depth to the overlay. Use `overlay.exe --setup` to test the setup preview separately.
 Observation leaves an existing login startup entry unchanged; remove it with `--uninstall`
 if the baseline needs to continue after signing out or restarting Windows.
 
-## One-time ReShade setup
+## First start
 
-Extract the **entire kit** into a permanent writable folder before setup.
+Extract the **entire kit** into a permanent writable folder before starting.
 
-Install ReShade for `overlay.exe` using the official [ReShade installer](https://reshade.me/),
-the download named **with full add-on support**: the regular build does not load add-ons, and
-the PrismShade menu is one. Choose **DirectX 10/11/12**, then select the shader packs you
-want. The standard kit requires
-this installation. Shader packs and ReShade itself are not bundled.
-
-`PrismShade.addon` from this kit already sits beside the ReShade DLL the installer places next
-to `overlay.exe`, so ReShade loads it on the next start. Press **Home** (ReShade's overlay key;
-change it on ReShade's Settings page) in the colored preview and PrismShade's **simple view**
-opens: a sidebar with Home, Performance, Settings and About and the engine's status, and beside it the
-preset, every effect with its switch and settings, a search, and **Add effect**. Drag an
-effect's name to move it in the chain; right-click it to turn it on or off, reset its
-settings, move it, or remove it (Undo appears under the search box). When effect files load
-twice, Home says so and **Keep one copy of each** moves the extra copies into
-`Duplicate effects` in the kit; Settings > Folders puts them back. **Performance mode** at the
-foot of Home reloads every effect with its settings built in. Escape or the key closes it. The square **+** beside the preset picker is **Import custom presets**: it opens
-a file picker, copies the chosen preset into the presets folder beside the current one, and
-loads it. **Advanced view** at the foot of the sidebar opens ReShade's own window instead,
-and from then on the key opens that; its **Simple view** tab comes back. `ReShade.log` beside
-`overlay.exe` is the control: `Loading add-on from '...PrismShade.addon'` and `PrismShade menu
-registered` mean it loaded; `Skipped loading add-on ... limited add-on functionality` means
-the regular ReShade build is installed. On its first run the add-on also logs that it set
-ReShade's font to Segoe UI and marked ReShade's tutorial done, when `ReShade.ini` named
-neither. The window's own settings (accent, tone, opacity, corner roundness, size, width,
-chosen view, keybinds, how the overlay opens, the FPS readout, the overlay's frame rate
-limit) are in `PrismShade.ini` beside it. Settings > **Keybinds** changes ReShade's keys; a
-changed key works at once. **Performance** shows Roblox's and the overlay's frame rates,
-processor, graphics and memory use, a switch that shows both average rates in a corner over
-the game, and the overlay's frame rate limit. Roblox's rate counts the frames Windows hands
-the overlay, so it reads at most the display's refresh rate; Roblox's own rate is not changed.
-The overlay shows each Roblox frame one composed frame after Roblox's own window would: with
-an effect on, turn the camera quickly and nothing that moves may show a second, fainter copy.
+The kit carries its own Direct3D 11 effect engine (`PrismShadeEngine.dll`) and menu
+(`PrismShade.addon`); no separate effect runtime install is needed. On a cold start the
+engine compiles its effect library on a worker while the overlay presents, and a
+**Compiling** pill at the top of the game shows how many effects remain. Effects start
+off until a preset turns them on. Press **Home** (set in Settings > **Keybinds**) in the
+colored preview and PrismShade's **simple view** opens: a sidebar with Home, Performance,
+Settings and About and the engine's status, and beside it the preset, every effect with
+its switch and settings, a search, and **Add effect**. Drag an effect's name to move it
+in the chain; right-click it to turn it on or off, reset its settings, move it, or remove
+it (Undo appears under the search box). When effect files load twice, Home says so and
+**Keep one copy of each** moves the extra copies into `Duplicate effects` in the kit;
+Settings > Folders puts them back. **Performance mode** at the foot of Home reloads every
+effect with its settings built in. Escape or the key closes it. The square **+** beside
+the preset picker is **Import custom presets**: it opens a file picker, copies the chosen
+preset into the presets folder beside the current one, and loads it. **Advanced view** at
+the foot of the sidebar opens the advanced pages. The window's own settings (accent, tone,
+opacity, corner roundness, size, width, chosen view, keybinds, how the overlay opens, the
+FPS readout, the overlay's frame rate limit) are in `PrismShade.ini` beside it. Settings >
+**Keybinds** changes the keys; a changed key works at once. **Performance** shows Roblox's
+and the overlay's frame rates, processor, graphics and memory use, a switch that shows both
+average rates in a corner over the game, and the overlay's frame rate limit. Roblox's rate
+counts the frames Windows hands the overlay, so it reads at most the display's refresh
+rate; Roblox's own rate is not changed. The overlay shows each Roblox frame one composed
+frame after Roblox's own window would: with an effect on, turn the camera quickly and
+nothing that moves may show a second, fainter copy.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
-**Configure ReShade**. Press **Home** in the colored preview, choose effects and save your
-preset, then close the preview. This preview is only for choosing settings. It is not the
-Roblox overlay. The explicit preview command is `overlay.exe --setup`.
+**Configure PrismShade**. Press **Home** in the colored preview, choose effects and save
+your preset, then close the preview. This preview is only for choosing settings. It is not
+the Roblox overlay. The explicit preview command is `overlay.exe --setup`.
 
-The injector preserves existing INI files, presets, shader folders and ReShade DLLs.
+The injector preserves existing INI files, presets and shader folders.
 During play, the overlay key (set in Settings > **Keybinds**) opens the overlay ready for
 clicks, and pressing it again closes it and returns clicks to Roblox. With **Open the overlay
 with: Button**, click the PrismShade button over the game instead; drag it to move it, and
-click the logo at the top of the window to close it. Without the add-on, as in the NVIDIA
-kit, **Ctrl+Home** switches overlay input. Switching apps hides the overlay and restores
-click-through; the menu you left open returns with the overlay when Roblox is in front again.
-To close only the visible overlay, open it with its key or button and press Alt+F4, then
-reopen its executable when needed. Input behavior requires Windows confirmation.
+click the logo at the top of the window to close it. In the NVIDIA kit, **Ctrl+Home**
+switches overlay input. Switching apps hides the overlay and restores click-through; the
+menu you left open returns with the overlay when Roblox is in front again. To close only the
+visible overlay, open it with its key or button and press Alt+F4, then reopen its executable
+when needed. Input behavior requires Windows confirmation.
 
 ## Read the console
 
@@ -174,7 +167,7 @@ reopen its executable when needed. Input behavior requires Windows confirmation.
 | Rendering | Fresh color and depth were presented and the overlay was shown. |
 | Failed | Read the specific failure and code above it; send the logs. |
 
-Rendering does not certify ReShade/NVIDIA effects or scene-depth correctness. Those need
+Rendering does not certify effect or scene-depth correctness. Those need
 visible controls below. The controller never intentionally terminates Roblox, and a loading
 failure on the hook path has no alternate loader.
 If the overlay was opened before Roblox, it can wait for a prepared game. If no matching
@@ -188,16 +181,16 @@ The console prints **LOGS** followed by the active directory. Normally this is t
 log with the actual process PID. Runtime setup and raw capture write a timestamped
 `capture-*` log directly there before probe device creation and hook setup. The DLL's pipe
 workers also write `capture-color-*` and `capture-depth-*` logs, including exceptions and
-early exits. Capture restart receives a new log. Keep `ReShade.log` from the kit folder too
-when it exists. A short ReShade initialization log alone does not identify renderer failure.
+early exits. Capture restart receives a new log. Keep `PrismShade.log` from the kit folder too
+when it exists. A short PrismShade initialization log alone does not identify renderer failure.
 
-Send the devs the current injector, overlay and capture logs, ReShade log, synthetic exit
-codes, Windows/Roblox/ReShade versions, GPU/driver, resolution, preset and screenshots.
+Send the devs the current injector, overlay and capture logs, PrismShade log, synthetic exit
+codes, Windows/Roblox/PrismShade versions, GPU/driver, resolution, preset and screenshots.
 If the console says capture is ready but the overlay is missing, the overlay log identifies
 its target, pipe state, graphics initialization and visibility/presentation stage.
 
 To update, quit the old injector from its tray menu, close Roblox and the setup preview,
-then replace the included kit files. Preserve your ReShade DLL, shader folder, INI files and
+then replace the included kit files. Preserve your PrismShade DLL, shader folder, INI files and
 presets. Use the three steps above. Keep each filename variant in its own folder and run
 only one injector at a time.
 
@@ -289,7 +282,7 @@ explicit denial), clicks reaching Roblox, move/resize, minimize/restore, switchi
 full-screen/windowed transitions, DPI/monitor changes, duplicate launch and renderer restart.
 Closing the injector must close the overlay while Roblox continues normally.
 
-For ReShade, toggle a clear color effect and confirm it changes the **live Roblox image**.
+In the engine, toggle a clear color effect and confirm it changes the **live Roblox image**.
 Use DisplayDepth in a 3D scene: the silhouette must match visible geometry, move with the
 camera and survive resizing. Configure depth direction and linearization from this control.
 The colored preview's synthetic depth does not establish Roblox geometry or camera truth.
@@ -357,7 +350,7 @@ visible effect output still require the native checks below.
   its settings and save/reload the preset; it must then appear with the All chip off. Include
   two techniques with the same name from different files; selecting one must not select the
   other.
-- Include a timed technique: it must be available and still time out as ReShade specifies.
+- Include a timed technique: it must be available and still time out as the engine specifies.
   Hidden helpers show dimmed and off. A deliberately broken `.fx` must have a compilation
   diagnostic in Advanced view rather than being counted as a working effect.
 - Color capture should report unavailable depth, setup a synthetic test pattern, and the
@@ -376,6 +369,6 @@ on the navigation pane, never the content page or the scene backdrop. At grain s
 its texture draws should disappear; raising it must not cause flicker. Switch Animations off
 and verify toggles, list hover and navigation selection update immediately. Restore it and
 check smooth transitions while effects and uniform edits remain responsive. Save and reload
-the preferences. Recreate/destroy the ReShade runtime and unload the add-on to check for
+the preferences. Recreate/destroy the engine runtime and unload the add-on to check for
 resource leaks or stale grain views. Simulated texture-creation failure must leave the menu
 usable with a diagnostic. Measure before/after UI GPU cost on the Windows host.

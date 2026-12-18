@@ -4,6 +4,11 @@ Written 2026-11-22. Plan only. The short version: screen-space ray tracing is
 already reachable and partly shipped; hardware ray tracing is not reachable from
 this architecture at all.
 
+> **Historical plan (2026-11-22).** Statements about shipped effects below are
+> superseded: the shipped kit contains 2 `.fx` files plus the default preset
+> config, and catalog effects (including `qUINT_ssr.fx`) are user-installed.
+> Current state is at the end of this file.
+
 ## The three things people mean by "ray tracing"
 
 | meaning | needs | ours |
@@ -39,8 +44,9 @@ camera cannot see cannot light the scene.
 ## What is achievable, in order of value
 
 1. **Reflections (SSR).** March the depth buffer from each pixel, reflect, and
-   sample the colour at the hit. This is what `qUINT_ssr.fx` already does, and it
-   is in the shipped effect list — it works because the depth we bind is real.
+   sample the colour at the hit. This is what `qUINT_ssr.fx` already does; it is
+   a catalog effect the user installs, not part of the shipped kit — it works
+   because the depth we bind is real.
    What is worth building is not another SSR shader but a **better depth feed**:
    normals derived at full resolution, a roughness estimate cheap enough for a
    single pass, and a fallback for the pixels whose ray leaves the screen.
@@ -91,3 +97,17 @@ Screen-space "ray tracing" — reflections, contact shadows, occlusion — is
 achievable now and already half-working through the depth we publish. Hardware
 ray tracing is not achievable on this path and no amount of work changes that:
 the acceleration structure lives in a renderer we do not own.
+
+---
+
+## Current state (2026-12-14 audit fix pass)
+
+- The shipped kit contains **2 `.fx` files plus the default preset config**.
+  Catalog effects are user-installed, not bundled.
+- `dh_uber_rt.fx` and `RadiantGI.fx` fail pass compile on ReShade
+  `6.8.0.2155` (`X3020`); they are logged as warnings.
+- There are **no PrismShade RTGI passes**.
+- ReShade startup now compiles only preset/active effects (1-8 vs 653) with
+  `SkipLoadingDisabledEffects=1`; no error 123, texture-not-found, or font
+  errors were logged on build sha256
+  `50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.

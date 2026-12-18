@@ -1,7 +1,7 @@
 #include <winver.h>
 
-// ReShade reads this resource and shows the version beside the add-on's name
-// on its Add-ons page. CMake fills the numbers from one place.
+// Version resource shown in Explorer's file properties. CMake fills the
+// numbers from one place.
 VS_VERSION_INFO VERSIONINFO
 FILEVERSION @PRISMSHADE_ADDON_VERSION_MAJOR@,@PRISMSHADE_ADDON_VERSION_MINOR@,@PRISMSHADE_ADDON_VERSION_PATCH@,0
 PRODUCTVERSION @PRISMSHADE_ADDON_VERSION_MAJOR@,@PRISMSHADE_ADDON_VERSION_MINOR@,@PRISMSHADE_ADDON_VERSION_PATCH@,0
@@ -15,7 +15,7 @@ BEGIN
    BEGIN
       BLOCK "040904b0"
       BEGIN
-         VALUE "FileDescription", "PrismShade menu for ReShade"
+         VALUE "FileDescription", "PrismShade engine menu"
          VALUE "FileVersion", "@PRISMSHADE_ADDON_VERSION_MAJOR@.@PRISMSHADE_ADDON_VERSION_MINOR@.@PRISMSHADE_ADDON_VERSION_PATCH@.0"
          VALUE "InternalName", "PrismShade.addon"
          VALUE "OriginalFilename", "PrismShade.addon"

@@ -76,16 +76,23 @@ export function hasWebGl(): boolean {
    return webGlAvailable;
 }
 
-// False while the window is hidden, so a shader stops moving when nobody can see it.
+// False while the window is hidden or unfocused, so a shader stops moving when
+// nobody can see it (the game is in front, or the window is minimised).
 export function useWindowVisible(): boolean {
-   const [visible, setVisible] = useState(() => !document.hidden);
+   const [visible, setVisible] = useState(() => !document.hidden && document.hasFocus());
 
    useEffect(() => {
-      const update = () => setVisible(!document.hidden);
+      const update = () => setVisible(!document.hidden && document.hasFocus());
 
       document.addEventListener("visibilitychange", update);
+      window.addEventListener("focus", update);
+      window.addEventListener("blur", update);
 
-      return () => document.removeEventListener("visibilitychange", update);
+      return () => {
+         document.removeEventListener("visibilitychange", update);
+         window.removeEventListener("focus", update);
+         window.removeEventListener("blur", update);
+      };
    }, []);
 
    return visible;

@@ -20,7 +20,7 @@ $active = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -an
 if ($active) { throw "Close the running PrismShade build before testing repair." }
 $preset = Join-Path $kit "PrismShadePreset.ini"
 $originalPreset = [IO.File]::ReadAllBytes($preset)
-$probe = Join-Path $kit "reshade-shaders\Shaders\Community\PrismShadeBootstrapControl.fx"
+$probe = Join-Path $kit "prismshade-shaders\Shaders\Community\PrismShadeBootstrapControl.fx"
 New-Item -ItemType Directory -Force -Path (Split-Path -Parent $probe) | Out-Null
 $runtime = Join-Path $kit "dxgi.dll"
 try {

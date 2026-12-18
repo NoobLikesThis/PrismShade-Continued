@@ -11,6 +11,7 @@ export interface Settings {
    onboarded: boolean;
    accent: Accent;
    animatedBackground: boolean;
+   snow: boolean;
    animations: Animations;
    quality: Quality;
    outputScale: OutputScale;
@@ -33,7 +34,7 @@ export interface KitStatus {
    injector: boolean;
    overlay: boolean;
    addonFile: boolean;
-   reshade: boolean;
+   engine: boolean;
    addon: AddonState;
    logsDir: string | null;
 }
@@ -91,7 +92,7 @@ export interface AppInfo {
    bundledKit?: boolean;
 }
 
-export type Place = "kit" | "logs" | "shaders" | "presets" | "reshade";
+export type Place = "kit" | "logs" | "shaders" | "presets";
 
 export const SETTINGS_CHANGED = "prismshade:settings-changed";
 

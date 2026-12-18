@@ -20,8 +20,11 @@ constexpr DWORD kExcludeFromCapture = 0x00000011;
 constexpr DWORD kNoDisplayAffinity = 0x00000000;
 
 // The desktop has no frame event, so the loop is woken on this period and asks
-// for a frame without waiting.
-constexpr LONG kPollMilliseconds = 2;
+// for a frame without waiting.  8 ms (~125 wakeups/s) cuts the old 2 ms timer's
+// 500 wakeups/s; worst-case added latency rises from 2 ms to 8 ms (still under
+// a 60 Hz frame) and AcquireNextFrame(0) returns any ready frame immediately.
+// The 250 ms rebuild cadence is unchanged.
+constexpr LONG kPollMilliseconds = 8;
 
 // A lost duplication, as when the secure desktop is shown, is opened again no
 // more often than this.
@@ -43,6 +46,7 @@ unsigned long windows_build()
 struct DesktopCaptureState {
    HWND excluded = nullptr;
    HWND window = nullptr;
+   DWORD previousAffinity = 0;
    bool affinityApplied = false;
    HMONITOR monitor = nullptr;
    RECT monitorBounds{};
@@ -193,7 +197,11 @@ bool DesktopCapture::start(HWND window, ID3D11Device *device)
    device->GetImmediateContext(state.context.GetAddressOf());
 
    // The monitor's frame would otherwise hold the overlay drawn over the game,
-   // and the overlay would shade its own output.
+   // and the overlay would shade its own output. Remember the previous affinity
+   // so stop() restores the normal capturable state instead of forcing one.
+   DWORD previousAffinity = kNoDisplayAffinity;
+   if (!GetWindowDisplayAffinity(state.excluded, &previousAffinity)) previousAffinity = kNoDisplayAffinity;
+   state.previousAffinity = previousAffinity;
    if (!SetWindowDisplayAffinity(state.excluded, kExcludeFromCapture)) return fail(HRESULT_FROM_WIN32(GetLastError()));
    state.affinityApplied = true;
    DWORD affinity = kNoDisplayAffinity;
@@ -226,8 +234,9 @@ void DesktopCapture::stop()
    state.context.Reset();
    state.device.Reset();
    const bool restorable = state.affinityApplied && state.excluded && IsWindow(state.excluded);
-   if (restorable) SetWindowDisplayAffinity(state.excluded, kNoDisplayAffinity);
+   if (restorable) SetWindowDisplayAffinity(state.excluded, state.previousAffinity);
    state.affinityApplied = false;
+   state.previousAffinity = kNoDisplayAffinity;
    state.window = nullptr;
    state.monitor = nullptr;
    state.monitorBounds = {};

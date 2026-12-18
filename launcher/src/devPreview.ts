@@ -11,12 +11,12 @@ const KIT: KitStatus = {
    injector: true,
    overlay: true,
    addonFile: true,
-   reshade: true,
+   engine: true,
    addon: "loaded",
    logsDir: "C:\\Users\\player\\PrismShade\\logs",
 };
 
-const NO_KIT: KitStatus = { ...KIT, dir: null, injector: false, overlay: false, addonFile: false, reshade: false, addon: "unknown", logsDir: null };
+const NO_KIT: KitStatus = { ...KIT, dir: null, injector: false, overlay: false, addonFile: false, engine: false, addon: "unknown", logsDir: null };
 
 let offsets: OffsetsStatus = {
    installed: "4f25c703-9368000",
@@ -47,6 +47,7 @@ const DEFAULTS: Settings = {
    outputScale: "off",
    captureFps: "thirty",
    frameGeneration: false,
+   snow: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    autoLaunchRoblox: false,
@@ -101,8 +102,8 @@ export function installPreview(scene: string): void {
       settings = { ...settings, kitDir: null, onboarded: false };
    } else if (scene === "limited") {
       kit = { ...KIT, addon: "limitedBuild" };
-   } else if (scene === "noreshade") {
-      kit = { ...KIT, reshade: false, addon: "unknown" };
+   } else if (scene === "noengine") {
+      kit = { ...KIT, engine: false, addon: "unknown" };
    } else if (scene === "waiting") {
       injector = true;
       stage = "waitingForRoblox";

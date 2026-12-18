@@ -1,15 +1,15 @@
-# Windows ReShade overlay host
+# Windows PrismShade overlay host
 
 `overlay.exe` without arguments discovers a prepared game through the persistent injector
 and remains the rendering process. Open `injector.exe`, open Roblox, then open the overlay
 from the same kit. Duplicate opening activates the existing renderer; closing it permits
 reopening while capture remains ready. `--pid <PID>` and `--check <PID>` retain diagnostic
-attachment/checker modes. The tray's Configure ReShade action opens `overlay.exe --setup`
-for the explicit preview. Install ReShade for this executable, choose DirectX 10/11/12,
+attachment/checker modes. The tray's Configure PrismShade action opens `overlay.exe --setup`
+for the explicit preview. Install PrismShade for this executable, choose DirectX 10/11/12,
 and configure effects/presets with Home in that preview.
 
 The experimental NVIDIA build uses `eurotrucks2.exe` for this same target and manual
-workflow. It does not require ReShade installation. Filename recognition and actual NVIDIA
+workflow. It does not require PrismShade installation. Filename recognition and actual NVIDIA
 filter/color/depth output are separate Windows tester controls; no alternate renderer or
 NVIDIA runtime code is introduced.
 
@@ -31,10 +31,18 @@ Both sources implement `CaptureSource`. Automatic mode starts window capture onl
 can run without the capture border, which is checked before capture begins; otherwise it
 starts `MSDesktopCapture`, which duplicates the monitor that shows the game and copies the
 client area out of it, then window capture with its border as the last resort.
-Desktop duplication has no border but captures whatever is on the monitor, so the overlay
-window is excluded from capture while it runs (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version
-2004 and later, which is also its floor). The desktop path has no frame event and wakes the
-loop on a 2 ms timer instead; its latency against window capture is unmeasured.
+Desktop duplication has no border but captures whatever is on the monitor. The overlay is
+excluded from capture only while our own capture (window or desktop fallback) is active
+(`WDA_EXCLUDEFROMCAPTURE`, Windows 10 version 2004 and later, which is also its floor): the
+host calls `set_capture_exclusion(capture.active())` each pass and logs
+`CAPTURE overlay-excluded=0/1`, and `DesktopCapture` saves the window's previous affinity
+and restores it on stop instead of forcing `WDA_NONE`. Normal sessions start capturable, so
+Snipping Tool, PrintScreen, display capture and screenshare show the shader output and the
+menu. Known limitation: window/game capture of the Roblox window still sees the raw game
+because the overlay is a separate top-level window; full-screen/display capture and direct
+overlay-window capture (if listed) show the shaders. The desktop path has no frame event and
+woke the loop on a 2 ms timer historically; current `kPollMilliseconds` is 8 (~125
+wakeups/s). Its latency against window capture is unmeasured.
 `PRISMSHADE_CAPTURE=window` or `desktop` forces one source. `MSCapturePolicy.h` holds the
 mode parsing, attempt order and crop rule as pure functions with native tests.
 
@@ -42,14 +50,14 @@ mode parsing, attempt order and crop rule as pure functions with native tests.
 `MSOverlayRender` opens the color resource on the advertised adapter, compares actual
 metadata and uses bounded keyed-mutex ownership to copy it into a private texture. It
 uploads current raw depth candidates into R32 and writes an independent D32 attachment
-while drawing color. ReShade's installed runtime processes this HWND-backed swapchain.
-A windowless composition swapchain is not used because ReShade registers input against
+while drawing color. PrismShade's installed runtime processes this HWND-backed swapchain.
+A windowless composition swapchain is not used because PrismShade registers input against
 its native HWND. The official implementation references are in
 [REFERENCES.md](../../docs/REFERENCES.md).
 
 The game mode uses layered, transparent, no-activate styles to pass mouse input through.
 The window is opaque, with no frame extended into its client area: each draw covers the whole
-game frame, and ReShade's effects do not keep the alpha channel at one (a pass that returns
+game frame, and PrismShade's effects do not keep the alpha channel at one (a pass that returns
 three components leaves it undefined, as FakeHDR's does). With DWM honoring per-pixel alpha,
 as it did while the window extended its frame, the live game showed through under the
 shaded frame, a frame ahead of it, as a ghost of everything that moved.
@@ -60,7 +68,7 @@ Both current color and depth are required before showing the overlay on the hook
 capture needs current color only. The input switch, registered as hotkey `OverlayInputHotkey`
 only while the window is shown (Ctrl+Home until the add-on posts `OverlayMessage` with
 its overlay key, or with no chord for its on-screen button), temporarily
-permits editing input, and toggles back to game input. Home opens ReShade while editing.
+permits editing input, and toggles back to game input. Home opens PrismShade while editing.
 Hiding restores click-through, so a hidden window never takes input it cannot show, but the
 person's choice outlives it: a menu left open comes back when the overlay does, without
 taking focus. The editing shortcut is ignored while the game is inactive.
@@ -75,8 +83,9 @@ Resize hides the overlay until a new frame has been drawn, preventing a blank re
 frame arrives, a message comes in or the next draw is due (on a high-resolution waitable
 timer), draws a new frame at once and presents it without waiting for the refresh, so DWM
 shows it at its next composition: one composed frame after Roblox's own, the floor for a
-capture overlay. DXGI's frame queue is held to one (`frame-queue=1` on the `START` line);
-its default of three let frames wait between the overlay and the screen. Display pacing (the
+capture overlay. DXGI's frame queue is held to two (`frame-queue=2` on the `START` line);
+one serialised the frame-generation pair and made Present block, while the default of three
+let more frames wait between the overlay and the screen. Display pacing (the
 default) draws every arriving frame and, while none arrives, once per refresh of the display
 showing Roblox (the `PACING refresh` line); a draw without a frame waits half a refresh past
 its interval after one with a frame, so it does not land just before the next. Match pacing
@@ -92,9 +101,83 @@ a `PACING` line for each change.
 The native preview is a graphics control, not a replacement React launcher UI.
 
 Color is the already-composited backbuffer, including game UI. Before-UI effect parity is
-not claimed. Depth is an unverified candidate at at most 10 Hz, without camera matrices or
-per-color-frame pairing. ReShade depth selection, presentation, input, scene ownership and
-Windows execution still require [the tester controls](../TESTING.md).
+not claimed. On the client-colour path, depth is paired with the colour frame; client
+colour never falls back to live shared depth, and a zero paired-depth handle clears the
+binding. The fallback capture/shared-depth path is historical for the old candidate flow;
+when no depth is available the draw keeps a cleared far plane. PrismShade depth selection,
+presentation, input, scene ownership and Windows execution still require
+[the tester controls](../TESTING.md).
 
-`prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host ReShade
+## Current after 2026-12-14 performance fix pass
+
+- **Pacing.** The bridge reader waits on stopped+timer with a high-resolution waitable
+  timer. The refresh interval is set on all colour paths so display pacing no longer
+  draws or calls `Present(0,0)` on skipped passes; `drawRegardless` includes editing and
+  `menuOpen`. `presented_` is set only after a successful `Present`. A target-window
+  poll runs about every 200 ms and the hotkey poll about 60 Hz.
+- **Cached Win32 state.** `PRISMSHADE_UI_SCALE` is read only when changed. Alignment is
+  recomputed only when needed and invalidated by `WM_*` display/DPI/move/size/DWM
+  messages. `GetClientRect`/DPI logging runs only inside the 1 Hz block. The
+  unconditional full-frame render-target clear is removed.
+- **Client colour and depth.** Client colour uses paired depth only (never the live
+  shared depth surface); `pairedDepthHandle` 0 clears it, and stale paired pointers are
+  reset on generation/session change and on a key-busy import. The draw's depth binding is
+  `pairedDepthSrv_` for client colour regardless of legacy shared-depth readiness
+  (`keepDepth` masks the SV_Depth write when no binding is present). `depth_shader_view`
+  returns `outputDepthSrv_` on the client-colour path. The capture-fallback shared-depth
+  held/driver block runs only when not on client colour and treats plain shared depth as
+  held without a key wait. Thumbnail fallback reads are skipped while GPU shared depth is
+  live.
+- **Frame generation and output scaling.** `previousColor_` is created, copied and bound
+  only when frame generation is enabled, with format/size checks and lazy ensure
+  (`ensure_previous_color` does not clobber `lastResult_`); interpolated present uses
+  `depthKeepState_` (keeps previous depth). Output scaling is sharpen-only at the game
+  window's resolution: `MSOverlayRender::resize` keeps the swapchain and window at the
+  client size and turns on the existing 5-tap sharpening pass when requested
+  `outputHeight` is non-zero (`p1080` or `p1440` both enable the 5-tap sharpen at the
+  window's native resolution; off/0 disables it). This
+  removes the 1.78× PrismShade effect pixel cost, oversize overlay composition, 2560×1440 →
+  1080p Present stretch and menu UI rescale. `set_source_size` is recomputed at the end of
+  `resize`, clearing stale scale flags. Colour and depth remain resampled together at the
+  same UVs into `outputDepth_` (same size as colour / PrismShade `DEPTH`), and
+  `read_frame` records depth with colour's dimensions under output height.
+  `PRISMSHADE_UI_SCALE` is derived from the renderer's actual `present_size` and normally
+  cleared (the add-on falls back to 1.0). Upscale (5-tap unsharp) and downscale (4-tap box)
+  branches are mutually exclusive. Frame generation remains an independent feature:
+  each newly imported client frame gets an interpolated Present before its real one
+  (2× client rate: 240 fps on a 120 fps client, with higher-refresh displays taking the
+  full stream). An idle draw of a frame already presented is not duplicated
+  (`frame-gen-now=0` only for a draw that did not interpolate). When PrismShade's effects
+  are on, the add-on exposes a manual `render_effects` entry: the overlay draws the raw
+  client scene into a post-FX texture, runs PrismShade's chain once in place there, then
+  the frame-generation cross-fade and final output pass read the processed frame; both
+  Presents suppress PrismShade's automatic Present chain, and duplicate menu/idle draws
+  reuse the last processed frame. The manual path is used only while frame generation
+  is on; with it off the automatic Present path runs the chain once with one fewer
+  full-frame pass. The raw pass releases the client colour key before the chain, the
+  two final Present passes use a colour-only shader (no depth export, depth disabled),
+  and `FX runs=/delta=` logs the chain invocations once a second. The 2026-12-14 pass
+  live-measured sharpen-only output scaling
+  (`outputHeight=1440`, swapchain 1920x1080) and frame generation in both modes.
+- **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
+  rate-limited to at most 1 Hz in steady state; state changes log immediately and every
+  field/transition is kept. The live capture check showed
+  `SYNC depth=colour=120/s seen=120/s lag-binds=0 src=present`, `present=119-120fps`,
+  draw 0.4-0.5 ms, GPU overlay ~28-30% versus ~41% before, and overlay log a few KB/min.
+  `PrismShade.plog` stayed ~10 KB in a 20 s session; logs are append-only sealed and
+  rotate at 64 MiB (see the hardening summary). `PRISMSHADE_DEPTH_DIAG` is not effective
+  on the patchom route.
+- **Screenshots.** The host ensures `PrismShadeEngine.ini` carries `[SCREENSHOT] SavePath=%USERPROFILE%\Pictures\PrismShade`
+  (the previously ignored `ScreenshotPath` key is fixed); PrismShade's default screenshot key
+  is PrintScreen. With the overlay capturable outside our own capture, external screenshots
+  and display capture include the shader output and menu.
+
+Depth under dynamic resolution: the stub hooks the live `ID3D11DeviceContext`
+`RSSetViewports` slot (44) from the host, records the viewport against the depth view bound
+at the time, and publishes it beside each colour/depth pair in `kSceneViewport`. The
+overlay resamples the shared depth through that sub-rect (`depthRect` in the final-pass
+shader), so a temporarily reduced scene viewport after a graphics-quality change does not
+leave depth in the top-left corner of a full-size target.
+
+`prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host PrismShade
 and is not launched by the manual workflow.

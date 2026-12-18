@@ -6,7 +6,6 @@ import {
    chooseKitFolder,
    onOffsetsProgress,
    openOverlay,
-   openPlace,
    setKitDir,
    startSession,
    stopSession,

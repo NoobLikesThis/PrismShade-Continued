@@ -1649,8 +1649,9 @@ static DWORD64 discover_present_from_vtable(HANDLE process, DWORD64 dxgiBase,
 
 static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    DWORD64 dxgiSpan, DWORD64 present, DWORD64 *out, DWORD64 *outSlot,
-   DWORD64 *outRef, std::size_t max)
+   DWORD64 *outRef, std::size_t max, std::size_t *scannedOut = nullptr)
 {
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr || dxgiBase == 0 || out == nullptr || max == 0) return 0;
    (void)present; // selection compares against it at the call site
    const DWORD64 dxgiEnd = dxgiBase + dxgiSpan;
@@ -1688,7 +1689,8 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
          continue;
       }
       ++regions;
-      for (DWORD64 offset = 0; offset < region.RegionSize && found < max; offset += sizeof(chunk)) {
+      for (DWORD64 offset = 0; offset < region.RegionSize && found < max
+              && scanned < kScanCap; offset += sizeof(chunk)) {
          const DWORD64 remaining = region.RegionSize - offset;
          const std::size_t want = remaining < sizeof(chunk)
             ? static_cast<std::size_t>(remaining) : sizeof(chunk);
@@ -1735,7 +1737,144 @@ static std::size_t scan_swapchain_candidates(HANDLE process, DWORD64 dxgiBase,
    log("MANUALMAP swapchain-scan stats regions=%zu bytes=%llu readfail=%zu dxgi=0x%llx span=%llu\n",
       regions, static_cast<unsigned long long>(scanned), readFailures,
       static_cast<unsigned long long>(dxgiBase), static_cast<unsigned long long>(dxgiSpan));
+   if (scannedOut != nullptr) *scannedOut = scanned;
    return found;
+}
+
+// A game-side Present hook copies the swapchain vtable into a private page and
+// redirects slot 8 to its own code.  The live object then points at that copy,
+// so the prologue scan above (which requires the table inside dxgi) sees
+// nothing.  Recognise the copy by its shape: slots 9..12 still point into dxgi
+// and the whole table is executable, then find the object whose first qword
+// is that table address.
+static DWORD64 discover_copied_swapchain(HANDLE process, DWORD64 dxgiBase, DWORD64 dxgiSpan,
+   DWORD64 *swapchain)
+{
+   if (swapchain) *swapchain = 0;
+   if (process == nullptr || dxgiBase == 0 || dxgiSpan == 0) return 0;
+   const DWORD64 dxgiEnd = dxgiBase + dxgiSpan;
+   static unsigned char chunk[1 << 20];
+   const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
+   std::size_t scanned = 0;
+   DWORD64 table = 0;
+   DWORD64 presentSlot = 0;
+   SYSTEM_INFO system{};
+   GetSystemInfo(&system);
+   DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
+   const DWORD64 ceiling = reinterpret_cast<DWORD64>(system.lpMaximumApplicationAddress);
+   while (address < ceiling && scanned < kScanCap && table == 0) {
+      MEMORY_BASIC_INFORMATION region{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
+          != sizeof(region)) break;
+      const DWORD64 base = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 end = base + region.RegionSize;
+      const bool readable = region.State == MEM_COMMIT
+         && (region.Type == MEM_PRIVATE || region.Type == MEM_MAPPED)
+         && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+         && (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!readable || region.RegionSize == 0) {
+         address = end > address ? end : address + 0x1000;
+         continue;
+      }
+      for (DWORD64 offset = 0; offset < region.RegionSize && table == 0;
+           offset += sizeof(chunk)) {
+         const DWORD64 remaining = region.RegionSize - offset;
+         const std::size_t want = remaining < sizeof(chunk)
+            ? static_cast<std::size_t>(remaining) : sizeof(chunk);
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset), chunk, want, &got)
+             || got < 8) continue;
+         scanned += got;
+         for (SIZE_T i = 0; i + 32 <= got; i += 8) {
+            DWORD64 value = 0;
+            std::memcpy(&value, chunk + i, 8);
+            if (value < dxgiBase || value >= dxgiEnd) continue;
+            DWORD64 next[3]{};
+            std::memcpy(next, chunk + i + 8, sizeof(next));
+            if (next[0] < dxgiBase || next[0] >= dxgiEnd
+                || next[1] < dxgiBase || next[1] >= dxgiEnd
+                || next[2] < dxgiBase || next[2] >= dxgiEnd) continue;
+            const DWORD64 addressOfSlot = base + offset + i;
+            if (addressOfSlot < 9 * 8) continue;
+            const DWORD64 candidate = addressOfSlot - 9 * 8;
+            MEMORY_BASIC_INFORMATION tableRegion{};
+            if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(candidate), &tableRegion,
+                   sizeof(tableRegion)) != sizeof(tableRegion)
+                || tableRegion.State != MEM_COMMIT || tableRegion.Type != MEM_PRIVATE) continue;
+            DWORD64 slots[13]{};
+            SIZE_T slotsGot = 0;
+            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(candidate), slots,
+                   sizeof(slots), &slotsGot) || slotsGot != sizeof(slots)) continue;
+            bool ok = true;
+            for (int s = 0; s <= 8 && ok; ++s) {
+               if (slots[s] < 0x10000) { ok = false; break; }
+               MEMORY_BASIC_INFORMATION codeRegion{};
+               ok = VirtualQueryEx(process, reinterpret_cast<LPCVOID>(slots[s]), &codeRegion,
+                       sizeof(codeRegion)) == sizeof(codeRegion)
+                  && codeRegion.State == MEM_COMMIT
+                  && (codeRegion.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
+                  && (codeRegion.Protect & 0xF0) != 0;
+            }
+            if (!ok) continue;
+            table = candidate;
+            presentSlot = slots[8];
+            break;
+         }
+      }
+      address = end > address ? end : address + 0x1000;
+   }
+   if (table == 0) return 0;
+   scanned = 0;
+   address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
+   DWORD64 object = 0;
+   while (address < ceiling && scanned < kScanCap && object == 0) {
+      MEMORY_BASIC_INFORMATION region{};
+      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
+          != sizeof(region)) break;
+      const DWORD64 base = reinterpret_cast<DWORD64>(region.BaseAddress);
+      const DWORD64 end = base + region.RegionSize;
+      const bool readable = region.State == MEM_COMMIT && region.Type == MEM_PRIVATE
+         && (region.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+             | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0
+         && (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
+      if (!readable || region.RegionSize == 0) {
+         address = end > address ? end : address + 0x1000;
+         continue;
+      }
+      for (DWORD64 offset = 0; offset < region.RegionSize && object == 0;
+           offset += sizeof(chunk)) {
+         const DWORD64 remaining = region.RegionSize - offset;
+         const std::size_t want = remaining < sizeof(chunk)
+            ? static_cast<std::size_t>(remaining) : sizeof(chunk);
+         SIZE_T got = 0;
+         if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + offset), chunk, want, &got)
+             || got < 8) continue;
+         scanned += got;
+         for (SIZE_T i = 0; i + 8 <= got; i += 8) {
+            DWORD64 value = 0;
+            std::memcpy(&value, chunk + i, 8);
+            if (value != table) continue;
+            DWORD64 second = 0;
+            SIZE_T secondGot = 0;
+            const DWORD64 candidate = base + offset + i;
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(candidate + 8), &second,
+                   sizeof(second), &secondGot) && secondGot == sizeof(second)
+                && second >= dxgiBase && second < dxgiEnd) {
+               object = candidate;
+               break;
+            }
+         }
+      }
+      address = end > address ? end : address + 0x1000;
+   }
+   if (object == 0) return 0;
+   if (swapchain) *swapchain = object;
+   log("MANUALMAP copied-swapchain table=0x%llx object=0x%llx present=0x%llx\n",
+      static_cast<unsigned long long>(table),
+      static_cast<unsigned long long>(object),
+      static_cast<unsigned long long>(presentSlot));
+   return presentSlot;
 }
 
 // ── object fingerprinting ────────────────────────────────────────────────
@@ -1810,10 +1949,13 @@ struct WrapperHit {
 };
 
 static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
-   DWORD64 gameBase, DWORD64 gameSpan, WrapperHit *out, std::size_t max)
+   DWORD64 gameBase, DWORD64 gameSpan, WrapperHit *out, std::size_t max,
+   std::size_t *scannedOut = nullptr)
 {
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr || swapchain == 0 || gameBase == 0 || out == nullptr || max == 0) return 0;
    static unsigned char chunk[1 << 20];
+   const std::size_t kScanCap = 6ull * 1024ull * 1024ull * 1024ull;
    SYSTEM_INFO system{};
    GetSystemInfo(&system);
    DWORD64 address = reinterpret_cast<DWORD64>(system.lpMinimumApplicationAddress);
@@ -1822,7 +1964,7 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
    std::size_t references = 0;
    std::size_t scanned = 0;
    std::size_t regions = 0;
-   while (address < ceiling && found < max) {
+   while (address < ceiling && found < max && scanned < kScanCap) {
       MEMORY_BASIC_INFORMATION region{};
       if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(address), &region, sizeof(region))
           != sizeof(region)) break;
@@ -1838,7 +1980,8 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
          continue;
       }
       ++regions;
-      for (DWORD64 offset = 0; offset < region.RegionSize && found < max; offset += sizeof(chunk)) {
+      for (DWORD64 offset = 0; offset < region.RegionSize && found < max
+              && scanned < kScanCap; offset += sizeof(chunk)) {
          const DWORD64 remaining = region.RegionSize - offset;
          const std::size_t want = remaining < sizeof(chunk)
             ? static_cast<std::size_t>(remaining) : sizeof(chunk);
@@ -1886,6 +2029,7 @@ static std::size_t scan_swapchain_references(HANDLE process, DWORD64 swapchain,
    log("MANUALMAP wrapper-scan stats regions=%zu bytes=%llu refs=%zu game=0x%llx span=%llu\n",
       regions, static_cast<unsigned long long>(scanned), references,
       static_cast<unsigned long long>(gameBase), static_cast<unsigned long long>(gameSpan));
+   if (scannedOut != nullptr) *scannedOut = scanned;
    return found;
 }
 
@@ -2281,9 +2425,9 @@ static int context_spy_all(HANDLE process, const DWORD64 *objects, std::size_t c
    return 0;
 }
 
-// The kit ships ReShade's dxgi.dll beside injector.exe, so this process's own
+// The kit ships PrismShade's dxgi.dll beside injector.exe, so this process's own
 // dxgi is the proxy, not the system module.  A Present offset measured here
-// therefore lands inside ReShade and past the end of the client's image, where
+// therefore lands inside PrismShade and past the end of the client's image, where
 // MinHook correctly refuses it as not executable.  A live swapchain object in
 // the target points at the real table, and its slot 8 begins with dxgi's
 // Present prologue, which is exactly what the scanner matches, so the address
@@ -2352,9 +2496,11 @@ static std::size_t scan_context_objects(HANDLE process, DWORD64 d3d11Base, DWORD
    return found;
 }
 
-static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain)
+static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapchain,
+   std::size_t *scannedOut = nullptr)
 {
    if (swapchain) *swapchain = 0;
+   if (scannedOut != nullptr) *scannedOut = 0;
    if (process == nullptr) return 0;
    const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
    if (dxgiBase == 0) return 0;
@@ -2363,7 +2509,18 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
    DWORD64 slots[8]{};
    DWORD64 refs[8]{};
    const std::size_t hits = scan_swapchain_candidates(process, dxgiBase, span, 0,
-      objects, slots, refs, 8);
+      objects, slots, refs, 8, scannedOut);
+   if (hits == 0) {
+      DWORD64 object = 0;
+      const DWORD64 present = discover_copied_swapchain(process, dxgiBase, span, &object);
+      if (present != 0 && object != 0) {
+         if (swapchain) *swapchain = object;
+         log("MANUALMAP present-discovered slot=0x%llx offset=0x0 swapchain=0x%llx ref=0\n",
+            static_cast<unsigned long long>(present),
+            static_cast<unsigned long long>(object));
+         return present;
+      }
+   }
    std::size_t best = hits;
    DWORD64 bestRef = 0;
    for (std::size_t i = 0; i < hits; ++i) {
@@ -2384,10 +2541,10 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
 bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
 
 {
-   // The kit ships ReShade's dxgi.dll next to injector.exe, and the loader
+   // The kit ships PrismShade's dxgi.dll next to injector.exe, and the loader
    // searches the application directory before System32.  A probe built without
-   // this step takes its swapchain vtable from ReShade, so every translated RVA
-   // is a ReShade offset and the build-stamp check rejects all five targets.
+   // this step takes its swapchain vtable from PrismShade, so every translated RVA
+   // is a PrismShade offset and the build-stamp check rejects all five targets.
    // Loading System32's dxgi by absolute path first makes it the module d3d11
    // binds to, so the probe measures the build the client actually runs.
    wchar_t systemDirectory[MAX_PATH]{};
@@ -2484,8 +2641,8 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
       }
    }
    // Present is taken from the target, never from the local probe: the probe's
-   // swapchain belongs to ReShade when the kit's dxgi shadows System32, and a
-   // rebased ReShade offset is not a valid system-dxgi address.
+   // swapchain belongs to PrismShade when the kit's dxgi shadows System32, and a
+   // rebased PrismShade offset is not a valid system-dxgi address.
    // Present's address is already derived above by rebasing the probe's slot 8
    // onto the target's own dxgi.  That derivation is only trusted when the
    // target serves the same sixteen bytes - the same module build, same
@@ -2578,7 +2735,7 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
             remoteStamp = remoteNt->FileHeader.TimeDateStamp;
             remoteSize = remoteNt->OptionalHeader.SizeOfImage;
          }
-         // The injector runs from the kit folder, which ships the ReShade
+         // The injector runs from the kit folder, which ships the PrismShade
          // proxy under the name dxgi.dll; GetModuleHandleW would describe that
          // proxy rather than the module the client maps.  The target loads
          // System32\dxgi.dll, so that file is the build to compare against.
@@ -2779,10 +2936,14 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    // instead: the swapchain's own table names Present, and the reference graph
    // from that swapchain names the game-side wrapper the overlay hooks.  This is
    // the scan format 3 dropped.  It is only run when the record is missing - it
-   // reads gigabytes of the client, and the launcher polls this command.
+   // reads gigabytes of the client, and the launcher polls this command.  Both
+   // passes are byte-capped and report their work on the next line.
    if (dump.omClearRva == 0 || dump.omForwardRva == 0) {
       DWORD64 swapchain = 0;
-      const DWORD64 present = discover_remote_present(process.get(), pid, &swapchain);
+      std::size_t presentScanBytes = 0;
+      std::size_t referenceScanBytes = 0;
+      const DWORD64 present = discover_remote_present(process.get(), pid, &swapchain,
+         &presentScanBytes);
       if (present != 0 && dxgi != nullptr && present >= dxgi->base
           && present < dxgi->base + dxgi->size) {
          dump.presentRva = present - dxgi->base;
@@ -2791,7 +2952,7 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       if (swapchain != 0) {
          WrapperHit hits[4]{};
          const std::size_t found = scan_swapchain_references(process.get(), swapchain,
-            client->base, client->size, hits, 4);
+            client->base, client->size, hits, 4, &referenceScanBytes);
          if (found != 0) {
             dump.wrapperObject = hits[0].base;
             // The table sits in whichever module owns that COM object - on this
@@ -2804,6 +2965,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
                dump.wrapperTableRva = hits[0].table - client->base;
          }
       }
+      log("MANUALMAP dump fallback scan reason=no-bridge-record present-bytes=%llu reference-bytes=%llu\n",
+         static_cast<unsigned long long>(presentScanBytes),
+         static_cast<unsigned long long>(referenceScanBytes));
       log("MANUALMAP dump swapchain present-rva=0x%llx swapchain=0x%llx wrapper=0x%llx wrapper-table-rva=0x%llx\n",
          static_cast<unsigned long long>(dump.presentRva),
          static_cast<unsigned long long>(dump.swapchainObject),
@@ -3487,10 +3651,10 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // arg page, and a host built before the field existed left the stub reading
    // whatever occupied those bytes - which is exactly how the 21:12 run reached
    // stage 4 with the gate nominally off and died on the vtable write.
-   // The client's chain is owned by the kit's ReShade dxgi proxy, and swapping
-   // a table ReShade already swapped is the one thing that has crashed the
+   // The client's chain is owned by the kit's PrismShade dxgi proxy, and swapping
+   // a table PrismShade already swapped is the one thing that has crashed the
    // client.  Delivery (map + no touch) stays the default; the sampling route
-   // is opt-in until it is proven against a live ReShade chain.
+   // is opt-in until it is proven against a live PrismShade chain.
    argument.patchSwapchain = 0;
    // The reference scores depth candidates on every frame boundary.  The sky
    // cluster is an optimisation, not the policy, so this is on unless an
@@ -3519,8 +3683,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.bringUp = g_bringUp ? 1U : 0U;
    // Bisect switch, read here because the target cannot walk its environment.
    // Present only.  The context's Draw slots cannot be translated from this
-   // process: the kit's ReShade dxgi is what this process loads, so the probe's
-   // context vtable entries all belong to ReShade and MinHook rejects them as
+   // process: the kit's PrismShade dxgi is what this process loads, so the probe's
+   // context vtable entries all belong to PrismShade and MinHook rejects them as
    // not executable (observed: entry result 107 = 100 + MH_ERROR_NOT_EXECUTABLE).
    // Depth is sampled from the render targets bound at Present instead, which
    // needs no Draw hook at all.
@@ -3782,9 +3946,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          log("MANUALMAP swapchain-from-chain object=0x%llx\n",
             static_cast<unsigned long long>(g_chainObject));
       }
-      log("MANUALMAP swapchain-chosen index=%zu object=0x%llx reshade=%u\n", chosen,
-         static_cast<unsigned long long>(argument.swapchainObject),
-         remote_module_base(targetPid, L"ReShade64.dll") != 0 ? 1U : 0U);
+      log("MANUALMAP swapchain-chosen index=%zu object=0x%llx\n", chosen,
+         static_cast<unsigned long long>(argument.swapchainObject));
       // The chain calls whatever its slot 8 holds, and that is the entry the stub
       // patches - not necessarily the export resolved above.  Leaving that page
       // read-only is what the stub refused at stage 63 with protection 0x80.
@@ -6247,7 +6410,13 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    // depth dead for the session; the record body does not need the chain, it reads
    // the context off the call, so this continues without it instead.
    std::uint64_t swapchain = 0;
-   const bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+   bool haveChain = manual_map_find_swapchain(pid, &swapchain);
+   for (int attempt = 0; attempt < 60 && !haveChain; ++attempt) {
+      Sleep(500);
+      haveChain = manual_map_find_swapchain(pid, &swapchain);
+      if (!haveChain && attempt % 10 == 9)
+         log("MANUALMAP section bring-up swapchain-wait attempts=%d\n", attempt + 1);
+   }
    if (!haveChain)
       log("MANUALMAP section bring-up no-chain (continuing without it)\n");
    auto *bridge = static_cast<std::uint8_t *>(VirtualAllocEx(process.get(), nullptr,
@@ -6316,10 +6485,13 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
       HANDLE out = CreateFileW(handoff, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (out != INVALID_HANDLE_VALUE) {
-         char text[48]{};
-         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
+         char text[64]{};
+         // Bridge base and size stay the first two tokens; patchom reads the third
+         // to reuse this discovery instead of walking the address space again.
+         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx %llx\n",
             static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
-            static_cast<unsigned long>(kBridgeBytes));
+            static_cast<unsigned long>(kBridgeBytes),
+            static_cast<unsigned long long>(swapchain));
          DWORD wrote = 0;
          if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
          CloseHandle(out);
@@ -6544,6 +6716,355 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
 // exact module build; the module offset translates it into the client.  The
 // original pointer and the bridge go into the image's exported seed struct first,
 // because on this route the body never ran its own install.
+// The exact Present address this machine's dxgi exports, measured in this
+// process once: build a throwaway chain and read slot 8 of its table.  The RVA
+// is the same file the client maps, so base + rva is the client's Present.
+//
+// The measurement is only valid when Present is inside the dxgi just loaded.  A
+// PrismShade proxy sitting beside the injector can own the probe chain's vtable
+// instead, and its offset means nothing in the client's dxgi: the scan below
+// would then match nothing.  Refuse the probe rather than write a hook at an
+// address that happens to hold some other code.
+static DWORD64 probe_local_present_rva()
+{
+   // One measurement per process: the module cannot change under it, and a
+   // repeated re-arm must not stand up another device and window for nothing.
+   static DWORD64 measured = 0;
+   if (measured != 0) return measured;
+   wchar_t folder[MAX_PATH]{};
+   if (GetSystemDirectoryW(folder, MAX_PATH) == 0) return 0;
+   const std::wstring path = std::wstring(folder) + L"\\dxgi.dll";
+   HMODULE dxgi = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+   if (dxgi == nullptr) return 0;
+   HMODULE d3d11 = LoadLibraryW(L"d3d11.dll");
+   if (d3d11 == nullptr) return 0;
+   using Create_t = HRESULT(WINAPI *)(IDXGIAdapter *, D3D_DRIVER_TYPE, HMODULE, UINT,
+      const D3D_FEATURE_LEVEL *, UINT, UINT, const DXGI_SWAP_CHAIN_DESC *, IDXGISwapChain **,
+      ID3D11Device **, D3D_FEATURE_LEVEL *, ID3D11DeviceContext **);
+   const auto create = reinterpret_cast<Create_t>(
+      GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain"));
+   if (create == nullptr) return 0;
+   WNDCLASSW windowClass{};
+   windowClass.lpfnWndProc = DefWindowProcW;
+   windowClass.hInstance = GetModuleHandleW(nullptr);
+   windowClass.lpszClassName = L"PrismShadePresentProbe";
+   RegisterClassW(&windowClass);
+   HWND window = CreateWindowW(windowClass.lpszClassName, L"", WS_OVERLAPPED, 0, 0, 32, 32,
+      nullptr, nullptr, windowClass.hInstance, nullptr);
+   if (window == nullptr) return 0;
+   DXGI_SWAP_CHAIN_DESC description{};
+   description.BufferCount = 1;
+   description.BufferDesc.Width = 32;
+   description.BufferDesc.Height = 32;
+   description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   description.OutputWindow = window;
+   description.SampleDesc.Count = 1;
+   description.Windowed = TRUE;
+   IDXGISwapChain *swap = nullptr;
+   ID3D11Device *device = nullptr;
+   ID3D11DeviceContext *context = nullptr;
+   D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+   HRESULT created = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0,
+      D3D11_SDK_VERSION, &description, &swap, &device, &level, &context);
+   if (FAILED(created)) {
+      created = create(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+         D3D11_SDK_VERSION, &description, &swap, &device, &level, &context);
+   }
+   DWORD64 rva = 0;
+   if (SUCCEEDED(created) && swap != nullptr) {
+      void **table = *reinterpret_cast<void ***>(swap);
+      void *present = table[8];
+      // The chain must report a Present that belongs to the dxgi forced in
+      // above.  Any other owner means d3d11 bound to a different dxgi.dll (the
+      // proxy beside the injector) and the offset would be read against the
+      // wrong file in the client.
+      if (present != nullptr && owning_module(present) == dxgi) {
+         std::uint8_t headers[0x200]{};
+         SIZE_T loaded = 0;
+         if (ReadProcessMemory(GetCurrentProcess(), dxgi, headers, sizeof(headers), &loaded)
+             && loaded == sizeof(headers)) {
+            const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(headers);
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0
+                && static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64)
+                   <= sizeof(headers)) {
+               const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
+                  headers + dos->e_lfanew);
+               const std::uint64_t offset = reinterpret_cast<std::uintptr_t>(present)
+                  - reinterpret_cast<std::uintptr_t>(dxgi);
+               if (nt->Signature == IMAGE_NT_SIGNATURE
+                   && offset < nt->OptionalHeader.SizeOfImage) rva = offset;
+            }
+         }
+      }
+      if (rva == 0) {
+         // The kit's dxgi is already loaded in this process (it sits beside the
+         // injector), so d3d11 binds to it and the probe cannot see System32's
+         // Present.  Measure it in a copy of this exe placed where no dxgi lies
+         // beside it, and read the RVA back from a file.
+         wchar_t child[4]{};
+         if (GetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", child, 4) == 0) {
+            wchar_t exe[MAX_PATH]{};
+            wchar_t temp[MAX_PATH]{};
+            if (GetModuleFileNameW(nullptr, exe, MAX_PATH) != 0
+                && GetTempPathW(MAX_PATH, temp) != 0) {
+               const std::wstring copy = std::wstring(temp) + L"ps-present-probe.exe";
+               const std::wstring result = std::wstring(temp) + L"ps-present-rva.txt";
+               CopyFileW(exe, copy.c_str(), FALSE);
+               DeleteFileW(result.c_str());
+               SetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", L"1");
+               STARTUPINFOW startup{};
+               startup.cb = sizeof(startup);
+               PROCESS_INFORMATION process{};
+               std::wstring command = L"\"" + copy + L"\" present-probe";
+               if (CreateProcessW(copy.c_str(), command.data(), nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW, nullptr, temp, &startup, &process)) {
+                  WaitForSingleObject(process.hProcess, 10000);
+                  CloseHandle(process.hThread);
+                  CloseHandle(process.hProcess);
+               }
+               SetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", nullptr);
+               HANDLE file = CreateFileW(result.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+               if (file != INVALID_HANDLE_VALUE) {
+                  char text[64]{};
+                  DWORD got = 0;
+                  ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
+                  CloseHandle(file);
+                  if (got != 0) rva = _strtoui64(text, nullptr, 16);
+               }
+               DeleteFileW(result.c_str());
+               DeleteFileW(copy.c_str());
+            }
+         }
+      }
+      if (rva == 0) log("PATCHOM present probe-foreign-module\n");
+   }
+   if (swap != nullptr) swap->Release();
+   if (context != nullptr) context->Release();
+   if (device != nullptr) device->Release();
+   DestroyWindow(window);
+   measured = rva;
+   return rva;
+}
+
+// The client's dxgi holds the swapchain's method table in its read-only data.
+// Present's address is measured here, once, from this machine's own dxgi and
+// rebased onto the client module - the client maps the same file, so the RVA
+// holds.  A table is accepted only when slot 8 is that exact address and slots
+// 0..7 all land in an executable section.  The previous attempt matched any
+// Present-shaped prologue, patched a guessed table, and never saw a Present.
+DWORD64 manual_map_probe_present_rva()
+{
+   return probe_local_present_rva();
+}
+
+static std::size_t find_present_tables(HANDLE process, DWORD pid,
+   std::vector<std::uint64_t> &slotAddresses, std::uint64_t *originalOut,
+   std::uint64_t exactMatch = 0)
+{
+   slotAddresses.clear();
+   if (originalOut != nullptr) *originalOut = 0;
+   if (process == nullptr || pid == 0) return 0;
+   const std::uintptr_t base = remote_module_base(pid, L"dxgi.dll");
+   if (base == 0) {
+      log("PATCHOM present rva=0 tables=0 no-client-dxgi\n");
+      return 0;
+   }
+   // The probe can be blinded by the kit's PrismShade dxgi loaded beside the
+   // injector.  The scan itself is exact, so trying the RVAs measured on this
+   // machine's dxgi builds is safe: a wrong value matches no table and writes
+   // nothing.
+   std::vector<DWORD64> probeCandidates;
+   const DWORD64 measuredPresent = exactMatch != 0 ? 0 : probe_local_present_rva();
+   if (measuredPresent != 0) {
+      probeCandidates.push_back(measuredPresent);
+   } else if (exactMatch == 0) {
+      probeCandidates.push_back(0x84c0);
+      probeCandidates.push_back(0x2a20);
+   }
+   DWORD64 matchedPresent = 0;
+   const DWORD64 span = remote_image_size(process, base, 0);
+   if (span < 0x1000 || span > 0x4000000) {
+      log("PATCHOM present rva=0x%llx image-size=%llu\n",
+         static_cast<unsigned long long>(measuredPresent),
+         static_cast<unsigned long long>(span));
+      return 0;
+   }
+   std::vector<std::uint8_t> image(static_cast<std::size_t>(span));
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), image.data(),
+          image.size(), &got) || got != image.size()) {
+      // Never silent: a module that cannot be read is a fact the log has to
+      // carry, or a session with no colour looks like a client that ignored us.
+      log("PATCHOM present read-failed error=%lu got=%llu want=%llu\n", GetLastError(),
+         static_cast<unsigned long long>(got),
+         static_cast<unsigned long long>(image.size()));
+      return 0;
+   }
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+       || static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64)
+          > image.size()) return 0;
+   const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(image.data() + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+   const auto *section = IMAGE_FIRST_SECTION(nt);
+   struct Range { std::uint64_t begin, end; };
+   Range code[16]{};
+   Range readOnly[16]{};
+   unsigned codeCount = 0;
+   unsigned readOnlyCount = 0;
+   for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+      if (i >= 16) break;
+      const std::uint64_t begin = base + section[i].VirtualAddress;
+      const std::uint64_t size = section[i].Misc.VirtualSize != 0
+         ? section[i].Misc.VirtualSize : section[i].SizeOfRawData;
+      if (size == 0) continue;
+      if ((section[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0 && codeCount < 16) {
+         code[codeCount++] = {begin, begin + size};
+      } else if ((section[i].Characteristics & IMAGE_SCN_MEM_READ) != 0
+          && (section[i].Characteristics & IMAGE_SCN_MEM_WRITE) == 0
+          && readOnlyCount < 16) {
+         readOnly[readOnlyCount++] = {begin, begin + size};
+      }
+   }
+   const auto inside = [](const Range *ranges, unsigned count, std::uint64_t value) {
+      for (unsigned i = 0; i < count; ++i) {
+         if (value >= ranges[i].begin && value < ranges[i].end) return true;
+      }
+      return false;
+   };
+   constexpr std::size_t kMaxTables = 8;
+   for (unsigned s = 0; s < readOnlyCount && slotAddresses.size() < kMaxTables; ++s) {
+      const std::uint64_t offset = readOnly[s].begin - base;
+      if (offset >= image.size()) continue;
+      const std::uint64_t bytes = std::min<std::uint64_t>(
+         readOnly[s].end - readOnly[s].begin, image.size() - offset);
+      for (std::uint64_t at = 0;
+           at + 0x48 <= bytes && slotAddresses.size() < kMaxTables; at += 8) {
+         const auto *slot = reinterpret_cast<const std::uint64_t *>(image.data() + offset + at);
+         // Slot 8 is Present of this dxgi build - or our own body from an
+         // earlier arm.  A restart leaves the module table pointing at the
+         // previous stub image; matching only the untouched Present made that
+         // restart find no table at all, which is why colour came back on the
+         // composite path after every relaunch.
+         bool presentMatch = false;
+         if (exactMatch != 0) {
+            presentMatch = slot[8] == exactMatch;
+         } else {
+            for (DWORD64 candidate : probeCandidates) {
+               if (slot[8] == base + candidate) {
+                  matchedPresent = candidate;
+                  presentMatch = true;
+                  break;
+               }
+            }
+         }
+         bool previouslyHooked = false;
+         if (!presentMatch && exactMatch == 0 && slot[8] != 0
+             && (slot[8] < base || slot[8] >= base + span)) {
+            previouslyHooked = !probeCandidates.empty();
+            if (previouslyHooked) matchedPresent = probeCandidates.front();
+         }
+         if (!presentMatch && !previouslyHooked) continue;
+         bool table = true;
+         for (unsigned k = 0; k < 8 && table; ++k)
+            table = inside(code, codeCount, slot[k]);
+         if (!table) continue;
+         slotAddresses.push_back(base + offset + at + 0x40);
+      }
+   }
+   log("PATCHOM present rva=0x%llx tables=%zu\n",
+      static_cast<unsigned long long>(matchedPresent), slotAddresses.size());
+   if (!slotAddresses.empty() && originalOut != nullptr) *originalOut = base + matchedPresent;
+   return slotAddresses.size();
+}
+
+// One 8-byte slot per table, written as data.  Protection is restored whatever
+// the write returned, so a failed write cannot leave a table writable.
+static std::size_t apply_present_tables(HANDLE process,
+   const std::vector<std::uint64_t> &slotAddresses, std::uint64_t hookAddress)
+{
+   std::size_t applied = 0;
+   if (process == nullptr || hookAddress == 0) return 0;
+   for (std::uint64_t slot : slotAddresses) {
+      DWORD previous = 0;
+      if (!VirtualProtectEx(process, reinterpret_cast<void *>(slot),
+             sizeof(hookAddress), PAGE_READWRITE, &previous)) {
+         log("PATCHOM present protect-failed slot=0x%llx error=%lu\n",
+            static_cast<unsigned long long>(slot), GetLastError());
+         continue;
+      }
+      const bool wrote = write_remote(process, reinterpret_cast<void *>(slot),
+         &hookAddress, sizeof(hookAddress));
+      DWORD restored = 0;
+      if (!VirtualProtectEx(process, reinterpret_cast<void *>(slot),
+             sizeof(hookAddress), previous, &restored)) {
+         log("PATCHOM present restore-failed slot=0x%llx error=%lu\n",
+            static_cast<unsigned long long>(slot), GetLastError());
+      }
+      if (wrote) ++applied;
+   }
+   log("PATCHOM present applied=%zu hook=0x%llx\n", applied,
+      static_cast<unsigned long long>(hookAddress));
+   return applied;
+}
+
+// Bring-up records the swapchain it found as the third token of the bridge
+// handoff file.  patchom is a separate process and used to redo the whole
+// address-space scan; read the recorded object, then validate it before use.
+static bool read_handoff_swapchain(DWORD pid, std::uint64_t *swapchain)
+{
+   if (swapchain == nullptr) return false;
+   *swapchain = 0;
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
+   wchar_t file[MAX_PATH]{};
+   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
+      static_cast<unsigned long>(pid));
+   HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (in == INVALID_HANDLE_VALUE) return false;
+   char text[128]{};
+   DWORD got = 0;
+   const BOOL read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr);
+   CloseHandle(in);
+   if (!read || got == 0) return false;
+   text[got] = '\0';
+   char *end = nullptr;
+   (void)std::strtoull(text, &end, 16);
+   if (end == nullptr || end == text) return false;
+   (void)std::strtoul(end, &end, 16);
+   if (end == nullptr) return false;
+   while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+   if (*end == '\0') return false;
+   const unsigned long long chain = std::strtoull(end, &end, 16);
+   if (end == nullptr || chain == 0) return false;
+   *swapchain = static_cast<std::uint64_t>(chain);
+   return true;
+}
+
+static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t swapchain)
+{
+   if (process == nullptr || swapchain < 0x10000 || swapchain >= (1ULL << 47)) return false;
+   std::uint64_t vtable = 0;
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(process,
+          reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(swapchain)), &vtable,
+          sizeof(vtable), &got) || got != sizeof(vtable)
+       || vtable < 0x10000 || vtable >= (1ULL << 47)) return false;
+   std::uint64_t present = 0;
+   if (!ReadProcessMemory(process,
+          reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(vtable + 8 * 8)), &present,
+          sizeof(present), &got) || got != sizeof(present)) return false;
+   const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
+   if (dxgiBase == 0) return false;
+   const DWORD64 span = remote_image_size(process, dxgiBase, 0x200000);
+   if (span == 0 || present < static_cast<std::uint64_t>(dxgiBase)
+       || present >= static_cast<std::uint64_t>(dxgiBase) + span) return false;
+   return true;
+}
+
 bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::filesystem::path &stubPath, std::size_t slotIndex, bool restore)
 {
@@ -6621,9 +7142,19 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // produced an address below the module base (a wrapped, unreadable one).  The
    // entry is what the host already translates successfully when it seeds the
    // relay, so use it and then find the live slot that holds it.
+   // Read every slot before the context is released.  The table is not d3d11's
+   // .rdata on this build: the context carries a heap copy of it, and Release
+   // frees that page (or unmaps it).  Reading table[33] after Release was a
+   // use-after-free - the fault was at RVA 0x1bf0e, `mov r12,[rbx+108h]`, and
+   // it's why patchom randomly exited 0xC0000005.
    const std::uint64_t localSlot = reinterpret_cast<std::uint64_t>(table[slotIndex]);
    const std::uint64_t localOm32 = reinterpret_cast<std::uint64_t>(table[32]);
    const std::uint64_t localClear = reinterpret_cast<std::uint64_t>(table[53]);
+   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
+   // RSSetViewports (vtable slot 44, D3D11 SDK order): the scene viewport is
+   // recorded from its arguments so dynamic-resolution depth is not left in a
+   // corner of a full-size target.
+   const std::uint64_t localRs44 = reinterpret_cast<std::uint64_t>(table[44]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -6635,10 +7166,11 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    }
    // Locate the table by slot 33 whatever slot is being patched: the hit is then
    // always at table+0x108, and the requested slot is an offset from that base.
-   const std::uint64_t localOm33 = reinterpret_cast<std::uint64_t>(table[33]);
    const std::uint64_t clientOm = clientD3d11 + (localOm33 - localBase);
    const std::uint64_t clientOm32 = clientD3d11 + (localOm32 - localBase);
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
+   const std::uint64_t moduleRs = localRs44 > localBase
+      ? clientD3d11 + (localRs44 - localBase) : 0;
 
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
       | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION));
@@ -6657,54 +7189,76 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       return value >= imageLow && value < imageHigh;
    };
    std::uint64_t slotAddress = 0;
-   MEMORY_BASIC_INFORMATION mbi{};
-   std::uintptr_t cursor = 0;
    const std::size_t chunk = 0x100000;
-   while (slotAddress == 0 && cursor < (1ULL << 47)
-          && VirtualQueryEx(process.get(), reinterpret_cast<LPCVOID>(cursor), &mbi,
-                sizeof(mbi)) != 0) {
-      const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
-      const std::size_t size = mbi.RegionSize;
-      const bool readable = mbi.State == MEM_COMMIT
-         && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
-      if (readable && size >= sizeof(std::uint64_t)) {
-         std::vector<std::uint8_t> block;
-         for (std::size_t offset = 0; offset + 8 <= size && slotAddress == 0;
-              offset += chunk) {
-            const std::size_t want = std::min<std::size_t>(chunk, size - offset);
-            block.resize(want);
-            SIZE_T readBytes = 0;
-            if (!ReadProcessMemory(process.get(),
-                   reinterpret_cast<LPCVOID>(base + offset), block.data(), want,
-                   &readBytes) || readBytes < 8) {
-               continue;
-            }
-            for (std::size_t i = 0; i + 8 <= readBytes; i += 8) {
-               std::uint64_t value = 0;
-               std::memcpy(&value, block.data() + i, sizeof(value));
-               // Anchor on the clear entry, which is never patched.  Slots 32 and
-               // 33 may already hold our body from an earlier call, so either the
-               // original or the hook is accepted there.
-               if (value != clientClear) continue;
-               const std::uint64_t candidate = base + offset + i - 0x1A8;
-               std::uint64_t om32 = 0;
-               std::uint64_t om33 = 0;
-               if (ReadProcessMemory(process.get(),
-                      reinterpret_cast<LPCVOID>(candidate + 0x100), &om32, 8, nullptr)
-                   && ReadProcessMemory(process.get(),
-                      reinterpret_cast<LPCVOID>(candidate + 0x108), &om33, 8, nullptr)
-                   // One slot may hold a zero left by an earlier bad seed, so a
-                   // match on either OM entry is enough.
-                   && (om32 == clientOm32 || ours(om32) || om33 == clientOm
-                      || ours(om33))) {
-                  slotAddress = candidate + slotIndex * 8;
-                  break;
+   const auto scan_table = [&](bool privateWritableOnly, const char *pass) {
+      std::uint64_t foundSlot = 0;
+      std::size_t scanned = 0;
+      std::size_t regions = 0;
+      MEMORY_BASIC_INFORMATION mbi{};
+      std::uintptr_t cursor = 0;
+      std::vector<std::uint8_t> block;
+      while (foundSlot == 0 && cursor < (1ULL << 47)
+             && VirtualQueryEx(process.get(), reinterpret_cast<LPCVOID>(cursor), &mbi,
+                   sizeof(mbi)) != 0) {
+         const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+         const std::size_t size = mbi.RegionSize;
+         if (size == 0) break;
+         const DWORD protect = mbi.Protect & 0xFF;
+         const bool writable = protect == PAGE_READWRITE || protect == PAGE_WRITECOPY
+            || protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+         const bool readable = mbi.State == MEM_COMMIT
+            && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0;
+         const bool selected = privateWritableOnly
+            ? readable && mbi.Type == MEM_PRIVATE && writable
+            : readable;
+         if (selected && size >= sizeof(std::uint64_t)) {
+            ++regions;
+            for (std::size_t offset = 0; offset + 8 <= size && foundSlot == 0;
+                 offset += chunk) {
+               const std::size_t want = std::min<std::size_t>(chunk, size - offset);
+               block.resize(want);
+               SIZE_T readBytes = 0;
+               if (!ReadProcessMemory(process.get(),
+                      reinterpret_cast<LPCVOID>(base + offset), block.data(), want,
+                      &readBytes) || readBytes < 8) {
+                  continue;
+               }
+               scanned += readBytes;
+               for (std::size_t i = 0; i + 8 <= readBytes; i += 8) {
+                  std::uint64_t value = 0;
+                  std::memcpy(&value, block.data() + i, sizeof(value));
+                  // Anchor on the clear entry, which is never patched.  Slots 32 and
+                  // 33 may already hold our body from an earlier call, so either the
+                  // original or the hook is accepted there.
+                  if (value != clientClear) continue;
+                  const std::uint64_t hit = base + offset + i;
+                  if (hit < 0x1A8) continue;
+                  const std::uint64_t candidate = hit - 0x1A8;
+                  std::uint64_t om32 = 0;
+                  std::uint64_t om33 = 0;
+                  if (ReadProcessMemory(process.get(),
+                         reinterpret_cast<LPCVOID>(candidate + 0x100), &om32, 8, nullptr)
+                      && ReadProcessMemory(process.get(),
+                         reinterpret_cast<LPCVOID>(candidate + 0x108), &om33, 8, nullptr)
+                      // One slot may hold a zero left by an earlier bad seed, so a
+                      // match on either OM entry is enough.
+                      && (om32 == clientOm32 || ours(om32) || om33 == clientOm
+                         || ours(om33))) {
+                     foundSlot = candidate + slotIndex * 8;
+                     break;
+                  }
                }
             }
          }
+         const std::uintptr_t next = base + size;
+         cursor = next > base ? next : base + 0x1000;
       }
-      cursor = base + size;
-   }
+      log("PATCHOM table-scan pass=%s bytes=%llu regions=%zu found=%u\n", pass,
+         static_cast<unsigned long long>(scanned), regions, foundSlot != 0 ? 1U : 0U);
+      return foundSlot;
+   };
+   slotAddress = scan_table(true, "private");
+   if (slotAddress == 0) slotAddress = scan_table(false, "full");
    if (slotAddress == 0) {
       log("PATCHOM slot-not-found om=0x%llx\n",
          static_cast<unsigned long long>(clientOm));
@@ -6722,23 +7276,24 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // written, and re-applying the hook there is pointless.  It also used to write
    // the seed again, which is what a re-arm did every five seconds - and one of
    // those runs faulted inside the injector (0xC0000005).
-   if (original == hook) {
+   const std::uint64_t moduleOriginal = clientD3d11 + (localSlot - localBase);
+   const bool alreadyPatched = original == hook;
+   if (alreadyPatched) {
       log("PATCHOM index=%llu already-patched slot=0x%llx\n",
          static_cast<unsigned long long>(slotIndex),
          static_cast<unsigned long long>(slotAddress));
-      return true;
+   } else {
+      // The forward path must be the client's real entry.  The slot itself cannot
+      // supply it: a second patch reads back our own body, and one run read a zero
+      // the client had written.  d3d11's module table is never patched, so its entry
+      // is the original.
+      // localSlot was read before the local context was released: the vtable it
+      // points at goes away with the object, and reading it afterwards returns zero.
+      log("PATCHOM index=%llu slot-value=0x%llx module=0x%llx\n",
+         static_cast<unsigned long long>(slotIndex),
+         static_cast<unsigned long long>(original),
+         static_cast<unsigned long long>(moduleOriginal));
    }
-   // The forward path must be the client's real entry.  The slot itself cannot
-   // supply it: a second patch reads back our own body, and one run read a zero
-   // the client had written.  d3d11's module table is never patched, so its entry
-   // is the original.
-   // localSlot was read before the local context was released: the vtable it
-   // points at goes away with the object, and reading it afterwards returns zero.
-   const std::uint64_t moduleOriginal = clientD3d11 + (localSlot - localBase);
-   log("PATCHOM index=%llu slot-value=0x%llx module=0x%llx\n",
-      static_cast<unsigned long long>(slotIndex),
-      static_cast<unsigned long long>(original),
-      static_cast<unsigned long long>(moduleOriginal));
    original = moduleOriginal;
    if (restore) {
       const std::uint64_t back = moduleOriginal;
@@ -6755,38 +7310,205 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          static_cast<unsigned long long>(slotIndex),
          static_cast<unsigned long long>(slotAddress),
          static_cast<unsigned long long>(back));
+      // Restore the RSSetViewports slot too when this build patched it there.
+      if (moduleRs != 0 && slotAddress >= slotIndex * 8) {
+         const std::uint64_t rsSlot = slotAddress - slotIndex * 8 + 44 * 8;
+         std::uint64_t currentRs = 0;
+         if (read_remote(process.get(), reinterpret_cast<void *>(rsSlot), &currentRs, sizeof(currentRs))
+             && currentRs != moduleRs) {
+            DWORD rsOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                   sizeof(moduleRs), PAGE_READWRITE, &rsOld)) {
+               write_remote(process.get(), reinterpret_cast<void *>(rsSlot), &moduleRs, sizeof(moduleRs));
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                  sizeof(moduleRs), rsOld, &rsOld);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(rsSlot), sizeof(moduleRs));
+               log("PATCHOM restore rs-slot=0x%llx value=0x%llx\n",
+                  static_cast<unsigned long long>(rsSlot),
+                  static_cast<unsigned long long>(moduleRs));
+            }
+         }
+      }
+      // The Present slots are this image's too: leaving them behind would point
+      // the client at a stub that a later re-arm replaces, and colour would come
+      // from a dead bridge.
+      DWORD presentRva = 0;
+      std::uint64_t previousPresent = 0;
+      std::uint64_t unusedOriginal = 0;
+      std::vector<std::uint64_t> presentSlots;
+      if (find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCachePresentHook", presentRva)) {
+         std::uint64_t previousSeed[6]{};
+         if (read_remote(process.get(), reinterpret_cast<void *>(imageBase + seedRva),
+                previousSeed, sizeof(previousSeed))) {
+            previousPresent = previousSeed[4];
+         }
+         if (previousPresent != 0
+             && find_present_tables(process.get(), pid, presentSlots, &unusedOriginal,
+                   static_cast<std::uint64_t>(imageBase) + presentRva) != 0) {
+            apply_present_tables(process.get(), presentSlots, previousPresent);
+         }
+      }
       return true;
    }
+   // Colour at Present, MV's shape: the stub's Present body copies the presented
+   // back buffer.  The tables are identified exactly - slot 8 equals the Present
+   // the client's own dxgi exports - before anything is written.  The seed has
+   // to carry the forward address first: the hook must never be live with a zero
+   // original behind it, or the next Present answers E_FAIL and the client dies.
+   DWORD presentHookRva = 0;
+   std::vector<std::uint64_t> presentSlots;
+   std::uint64_t originalPresent = 0;
+   // Bring-up isolation: a run can arm one hook at a time so a fault is named.
+   wchar_t isolate[8]{};
+   const bool skipPresent =
+      GetEnvironmentVariableW(L"PRISMSHADE_SKIP_PRESENT", isolate, 8) != 0;
+   const bool havePresentHook = !skipPresent && find_export_rva(
+      laidOut.data(), laidOut.size(), nt, "DxCachePresentHook", presentHookRva);
+   if (havePresentHook) {
+      find_present_tables(process.get(), pid, presentSlots, &originalPresent);
+   } else {
+      log("PATCHOM present export-missing\n");
+   }
+   DWORD rsHookRva = 0;
+   const bool skipRsView = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_RSVIEW", isolate, 8) != 0;
+   const bool haveRsHook = !skipRsView && find_export_rva(
+      laidOut.data(), laidOut.size(), nt, "DxCacheRsSetViewports", rsHookRva);
    std::uintptr_t bridge = 0;
    DWORD bridgeBytes = 0;
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
       && bridge != 0;
+   bool seedWritten = false;
+   bool previousChain = false;
    if (haveBridge) {
-      const std::uint64_t seed[3] = { static_cast<std::uint64_t>(bridge),
-         static_cast<std::uint64_t>(bridgeBytes), original };
-      write_remote(process.get(),
+      // A re-arm can run while the hook is already live.  If a scan found no table
+      // (slot 8 is now our body), the forward address has to be carried over:
+      // zeroing it under a live hook answers E_FAIL on the next Present.
+      std::uint64_t previousSeed[6]{};
+      const bool haveSeed = read_remote(process.get(),
+         reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
+      previousChain = haveSeed && previousSeed[3] != 0;
+      const std::uint64_t forward = originalPresent != 0 ? originalPresent
+         : haveSeed ? previousSeed[4] : 0;
+      const std::uint64_t rsForward = moduleRs != 0 ? moduleRs
+         : haveSeed ? previousSeed[5] : 0;
+      const std::uint64_t seed[6] = { static_cast<std::uint64_t>(bridge),
+         static_cast<std::uint64_t>(bridgeBytes), original,
+         haveSeed ? previousSeed[3] : 0, forward, rsForward };
+      seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
+      if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
    }
+   // Slot 44 (RSSetViewports): record the scene viewport for dynamic-resolution
+   // depth.  Only live after the seed carries its forward address.
+   if (haveBridge && seedWritten && haveRsHook && moduleRs != 0
+       && slotAddress >= slotIndex * 8) {
+      const std::uint64_t rsSlot = slotAddress - slotIndex * 8 + 44 * 8;
+      const std::uint64_t rsHook = static_cast<std::uint64_t>(imageBase) + rsHookRva;
+      std::uint64_t currentRs = 0;
+      if (read_remote(process.get(), reinterpret_cast<void *>(rsSlot), &currentRs, sizeof(currentRs))) {
+         if (currentRs == rsHook) {
+            log("PATCHOM rs-slot already-patched slot=0x%llx\n",
+               static_cast<unsigned long long>(rsSlot));
+         } else {
+            DWORD rsOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                   sizeof(rsHook), PAGE_READWRITE, &rsOld)) {
+               const bool rsWritten = write_remote(process.get(),
+                  reinterpret_cast<void *>(rsSlot), &rsHook, sizeof(rsHook));
+               DWORD rsRestored = 0;
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
+                  sizeof(rsHook), rsOld, &rsRestored);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(rsSlot), sizeof(rsHook));
+               log("PATCHOM rs-slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
+                  static_cast<unsigned long long>(rsSlot),
+                  static_cast<unsigned long long>(rsHook),
+                  static_cast<unsigned long long>(moduleRs), rsWritten ? 1U : 0U);
+            } else {
+               log("PATCHOM rs-slot protect-failed err=%lu\n", GetLastError());
+            }
+         }
+      }
+   }
+   wchar_t skipOmText[8]{};
+   const bool skipOm = alreadyPatched || GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM", skipOmText, 8) != 0;
    DWORD old = 0;
-   if (!VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+   if (!skipOm && !VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
           sizeof(std::uint64_t), PAGE_READWRITE, &old)) {
       log("PATCHOM protect-failed err=%lu\n", GetLastError());
       return false;
    }
-   const bool written = write_remote(process.get(),
+   const bool written = skipOm ? true : write_remote(process.get(),
       reinterpret_cast<void *>(slotAddress), &hook, sizeof(hook));
    DWORD restored = 0;
-   VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
-      sizeof(std::uint64_t), old, &restored);
-   FlushInstructionCache(process.get(), reinterpret_cast<void *>(slotAddress),
-      sizeof(std::uint64_t));
+   if (!skipOm) {
+      VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
+         sizeof(std::uint64_t), old, &restored);
+      FlushInstructionCache(process.get(), reinterpret_cast<void *>(slotAddress),
+         sizeof(std::uint64_t));
+   }
    log("PATCHOM index=%llu slot=0x%llx hook=0x%llx original=0x%llx bridge=%u ok=%u\n",
       static_cast<unsigned long long>(slotIndex),
       static_cast<unsigned long long>(slotAddress),
       static_cast<unsigned long long>(hook),
       static_cast<unsigned long long>(original), haveBridge ? 1U : 0U,
       written ? 1U : 0U);
-   return written;
+   // The swapchain object is resolved here, after the OM slot is live.  Bring-up
+   // records the chain it found in the bridge handoff; reuse it when it still
+   // validates, and fall back to the whole-address-space scan otherwise.  The
+   // fallback scan may fault; depth must never wait on it, which is exactly what
+   // happened when this ran first - a failed scan cost the session its depth as
+   // well as its colour.
+   bool chainResolved = previousChain;
+   if (haveBridge) {
+      std::uint64_t found = 0;
+      std::uint64_t handoff = 0;
+      if (read_handoff_swapchain(pid, &handoff)
+          && validate_handoff_swapchain(process.get(), pid, handoff)) {
+         found = handoff;
+         chainResolved = true;
+         log("PATCHOM swapchain reused=1 object=0x%llx\n",
+            static_cast<unsigned long long>(found));
+      } else {
+         log("PATCHOM swapchain reused=0 scan=1 candidate=0x%llx\n",
+            static_cast<unsigned long long>(handoff));
+         bool scanned = manual_map_find_swapchain(pid, &found) && found != 0;
+         for (int attempt = 0; attempt < 60 && !scanned; ++attempt) {
+            Sleep(500);
+            scanned = manual_map_find_swapchain(pid, &found) && found != 0;
+            if (!scanned && attempt % 10 == 9)
+               log("PATCHOM swapchain-wait attempts=%d\n", attempt + 1);
+         }
+         if (scanned) {
+            chainResolved = true;
+            log("PATCHOM swapchain-scan object=0x%llx\n",
+               static_cast<unsigned long long>(found));
+         } else {
+            found = 0;
+            log("PATCHOM swapchain not-found\n");
+         }
+      }
+      if (found != 0) {
+         std::uint64_t seed[6]{};
+         if (read_remote(process.get(),
+                reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
+            seed[3] = found;
+            if (write_remote(process.get(),
+                   reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed))) {
+               seedWritten = true;
+               log("PATCHOM swapchain object=0x%llx\n",
+                  static_cast<unsigned long long>(found));
+            }
+         }
+      }
+   }   // Last, and only with the seed in place: a hook that went live before
+   // gHostSeed.originalPresent was written would answer E_FAIL on the first
+   // Present and take the client with it.  Without a swapchain the stub's
+   // Present body has nothing to publish, so the hook stays unarmed.
+   if (written && havePresentHook && seedWritten && chainResolved && !presentSlots.empty()) {
+      apply_present_tables(process.get(), presentSlots,
+         static_cast<std::uint64_t>(imageBase) + presentHookRva);
+   }
+   return written && chainResolved;
 }
 
 bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start)
@@ -6911,7 +7633,18 @@ bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain)
       return false;
    }
    DWORD64 object = 0;
-   const DWORD64 present = discover_remote_present(process, pid, &object);
+   DWORD64 present = 0;
+   // The scan walks the target's address space, and a region that changes between
+   // the query and the read faults.  It must not take the injector with it: a
+   // failed discovery means "seed nothing and carry on", not "no depth at all".
+   __try {
+      present = discover_remote_present(process, pid, &object);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      log("MANUALMAP find-swapchain faulted code=%08lx\x0a",
+         static_cast<unsigned long>(GetExceptionCode()));
+      present = 0;
+      object = 0;
+   }
    CloseHandle(process);
    if (present == 0 || object == 0) return false;
    if (swapchain != nullptr) *swapchain = object;

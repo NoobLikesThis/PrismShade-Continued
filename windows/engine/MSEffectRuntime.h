@@ -12,7 +12,7 @@
 
 // The Direct3D 11 render half: builds compiled effects into device resources,
 // keeps their textures, samplers, constant buffers and pass state, applies
-// ReShade presets, and runs enabled techniques on the frame the host supplies.
+// PrismShade presets, and runs enabled techniques on the frame the host supplies.
 //
 // The host owns the device, the swap chain and the present call. It hands this
 // runtime the colour texture that was just presented and, when it has one, the
@@ -77,7 +77,7 @@ struct MSEffectRuntimeSettings {
    std::vector<std::filesystem::path> texture_search_paths;
    std::filesystem::path preset_path;
    std::vector<std::pair<std::string, std::string>> definitions;
-   // ReShade's Performance Mode: initialised uniforms become constants.
+   // PrismShade's Performance Mode: initialised uniforms become constants.
    bool performance_mode = false;
 };
 
@@ -94,11 +94,11 @@ public:
 
    void set_settings(MSEffectRuntimeSettings settings);
    const MSEffectRuntimeSettings &settings() const;
-   // ReShade's Performance Mode switch: the next effect load folds initialised
+   // PrismShade's Performance Mode switch: the next effect load folds initialised
    // uniforms into constants.
    void set_performance_mode(bool enabled);
    // Reads [GENERAL] EffectSearchPaths, TextureSearchPaths, PresetPath,
-   // PreprocessorDefinitions and PerformanceMode from a ReShade.ini, resolving
+   // PreprocessorDefinitions and PerformanceMode from a PrismShadeEngine.ini, resolving
    // relative paths against the file's folder.
    bool load_settings_ini(const std::filesystem::path &path, std::string *errors = nullptr);
 
@@ -111,8 +111,15 @@ public:
    void release_frame_targets();
 
    bool effects_ready() const;
-   // Drops built resources and compiles again on the next render.
+   // True while the background compile is running. Safe from the render thread:
+   // the values are atomics and do not touch the effect vectors.
+   bool compiling() const;
+   uint32_t compile_remaining() const;
+   uint32_t compile_total() const;
+   // Requests a fresh load at the current frame size; existing effects stay
+   // until the new load commits.
    void reload();
+   bool take_reload_request();
 
    bool effects_enabled() const;
    void set_effects_enabled(bool enabled);

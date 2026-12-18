@@ -2,7 +2,6 @@
 #include "MSDepthPublisher.h"
 #include "MSSharedDepth.h"
 #include "MSColorPublisher.h"
-#include "../runtime/MSRuntimeEffects.h"
 #include "../platform/MSProcessLog.h"
 #include "../platform/MSCaptureCompatibility.h"
 
@@ -592,8 +591,8 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
             capture_progress_stage(4104);
             // Depth is read from the render targets bound at Present time, so
             // the scene pass is sampled without a single Draw hook.  The Draw
-            // slots cannot be resolved from this process: ReShade's dxgi is
-            // loaded here, so every context vtable entry belongs to ReShade and
+            // slots cannot be resolved from this process: PrismShade's dxgi is
+            // loaded here, so every context vtable entry belongs to PrismShade and
             // MinHook refuses those addresses as not executable.
             sample_depth(context.Get(), 8);
             if (bodyStageOverride == 2) {
@@ -615,8 +614,6 @@ static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UI
             }
             ++presentIndex;
             const ULONGLONG now = GetTickCount64();
-            prismshade::windows::runtime_effects_present(swap, device.Get(), context.Get(), color.Get(),
-               best != nullptr ? best->depth.Get() : nullptr, presentIndex);
             export_color(device.Get(), context.Get(), color.Get(), presentIndex, now);
             capture_progress_stage(4106);
             if (logFile && now - lastColorLog >= 2000) {
@@ -1514,10 +1511,13 @@ DWORD capture_start()
    diag_step("step=cs-hooks-created\n");
    if (logFile) std::fprintf(logFile, "STAGE publisher-start hooks-created=%u\n", hooks ? 1U : 0U);
    const bool publishersOff = bringUpPublishersOff != 0;
-   const bool pub  = publishersOff ? hooks : (hooks && publisher_start());
+   // With a bridge page set, the page store is the publisher and the pipe
+   // workers are deliberately absent; that is success, not a failed start.
+   const bool bridgeStore = publisher_bridge_active();
+   const bool pub  = publishersOff ? hooks : (hooks && (publisher_start() || bridgeStore));
    PS_CAPTURE_STAGE(810);
    diag_step(pub ? "step=cs-pub-ok\n" : "step=cs-pub-fail\n");
-   const bool cpub = publishersOff ? pub : (pub && color_publisher_start());
+   const bool cpub = publishersOff ? pub : (pub && (color_publisher_start() || bridgeStore));
    PS_CAPTURE_STAGE(820);
    diag_step(cpub ? "step=cs-cpub-ok\n" : "step=cs-cpub-fail\n");
    if (!cpub) {
@@ -1594,7 +1594,6 @@ DWORD capture_start()
 DWORD capture_stop()
 {
    std::lock_guard<prismshade::windows::SrwMutex> lifecycleGuard(lifecycle);
-   prismshade::windows::runtime_effects_stop();
    enabled = false;
    stopping.store(true, std::memory_order_release);
    // Bounded, and skipped entirely when no detour is running: the injector

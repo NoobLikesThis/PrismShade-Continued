@@ -6,7 +6,7 @@ const SCENES = [
    { name: "rendering", label: "Rendering" },
    { name: "failed", label: "Failed" },
    { name: "setup", label: "No kit" },
-   { name: "noreshade", label: "No engine" },
+   { name: "noengine", label: "No engine" },
    { name: "limited", label: "Limited engine" },
 ] as const;
 

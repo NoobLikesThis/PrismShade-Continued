@@ -1,6 +1,6 @@
 // Direct integration test for the proxy's present path: calls the same
 // proxy_effects_present entry the DXGI hook uses, against a real swap chain,
-// then reads the frame back before it is presented. No ReShade is involved.
+// then reads the frame back before it is presented. No PrismShade is involved.
 
 #include "MSProxyEffects.h"
 
@@ -88,7 +88,7 @@ int main(int argc, char **argv) {
    }
 
    {
-      std::ofstream config(directory / "ReShade.ini", std::ios::trunc);
+      std::ofstream config(directory / "PrismShadeEngine.ini", std::ios::trunc);
       config << "[GENERAL]\n";
       config << "EffectSearchPaths=.\\test-shaders\\Shaders\\**\n";
       config << "TextureSearchPaths=.\\test-shaders\\Textures\\**\n";
@@ -156,7 +156,16 @@ int main(int argc, char **argv) {
    const float clear[4] = {0.4f, 0.6f, 0.8f, 1.0f};
    context->ClearRenderTargetView(view.Get(), clear);
 
-   prismshade::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, 1);
+   // Isolate the engine from the installed profile's effect library: this test
+   // only wants the one shader it just wrote beside the executable.
+   const std::filesystem::path isolated_profile = std::filesystem::temp_directory_path() / "prismshade-proxy-effects-profile";
+   std::error_code isolatedError;
+   std::filesystem::create_directories(isolated_profile, isolatedError);
+   SetEnvironmentVariableW(L"LOCALAPPDATA", isolated_profile.c_str());
+   if (!prismshade::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get())) {
+      std::printf("FAIL proxy effects init\n");
+      return 1;
+   }
 
    ComPtr<ID3D11Texture2D> result;
    swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(result.GetAddressOf()));
@@ -174,22 +183,28 @@ int main(int argc, char **argv) {
       return 1;
    }
 
-   context->CopyResource(staging.Get(), result.Get());
-
-   D3D11_MAPPED_SUBRESOURCE mapped = {};
-
-   if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-      std::printf("FAIL readback\n");
-      return 1;
+   float red = 0.0f;
+   float green = 0.0f;
+   float blue = 0.0f;
+   for (int attempt = 0; attempt < 100; ++attempt) {
+      context->ClearRenderTargetView(view.Get(), clear);
+      prismshade::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, 1);
+      context->CopyResource(staging.Get(), result.Get());
+      D3D11_MAPPED_SUBRESOURCE mapped = {};
+      if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+         std::printf("FAIL readback\n");
+         return 1;
+      }
+      const auto *row = static_cast<const uint8_t *>(mapped.pData)
+         + static_cast<std::size_t>(staging_desc.Height / 2) * mapped.RowPitch;
+      const auto *pixel = row + static_cast<std::size_t>(staging_desc.Width / 2) * 4;
+      red = pixel[0] / 255.0f;
+      green = pixel[1] / 255.0f;
+      blue = pixel[2] / 255.0f;
+      context->Unmap(staging.Get(), 0);
+      if (std::fabs(red - 0.2f) <= 0.01f && std::fabs(green - 0.3f) <= 0.01f && std::fabs(blue - 0.4f) <= 0.01f) break;
+      Sleep(50);
    }
-
-   const auto *row = static_cast<const uint8_t *>(mapped.pData)
-      + static_cast<std::size_t>(staging_desc.Height / 2) * mapped.RowPitch;
-   const auto *pixel = row + static_cast<std::size_t>(staging_desc.Width / 2) * 4;
-   const float red = pixel[0] / 255.0f;
-   const float green = pixel[1] / 255.0f;
-   const float blue = pixel[2] / 255.0f;
-   context->Unmap(staging.Get(), 0);
 
    std::printf("proxy effect pixel: %.3f %.3f %.3f\n", red, green, blue);
 

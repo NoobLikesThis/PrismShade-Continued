@@ -8,7 +8,7 @@
 // carried across frame for frame, so the result is as re-processable as the take
 // it came from.
 //
-// The preset recorded on a take is a ReShade `.ini`, and ReShade has no offline
+// The preset recorded on a take is a PrismShade `.ini`, and PrismShade has no offline
 // entry point - it is a Present hook in a live process. So a render runs
 // PrismShade's own chain (the resample above) and carries the preset name into
 // render.json rather than pretending to have run it.
@@ -124,7 +124,7 @@ std::string read_take_file(const std::filesystem::path &take)
 }
 
 // One quoted field. Used for the preset, which is kept so the render says what look
-// it was asked to carry even though running it needs the live ReShade runtime.
+// it was asked to carry even though running it needs the live PrismShade runtime.
 std::string read_take_text(const std::string &text, const char *key)
 {
    const std::size_t at = text.find(key);

@@ -10,8 +10,8 @@
         headers from memory once the loader is done with them;
       * every image in the kit has its debug directory, Rich header, build
         timestamp and PDB path scrubbed (tools/pe_scrub.py);
-      * the kit travels zipped inside the launcher's own image, past the end of the
-        PE, and is unpacked into %LOCALAPPDATA%\PrismShade\kit on first run - one
+      * the kit travels zipped inside the launcher's own image in a .pskit section
+        and is unpacked into %LOCALAPPDATA%\PrismShade\kit on first run - one
         file on disk until it runs, and nothing to point a disassembler at before
         then.
 
@@ -239,7 +239,7 @@ if (-not $NoGuard) {
     # prismshade-injector is the depth host the launcher runs (depth.rs HOST); it
     # is a plain-tree target, not the spoofed controller, and a pack that skipped
     # it shipped every depth fix into the wrong binary.
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon PrismShadeDxgiProxy prismshade-injector --parallel
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon prismshade-injector --parallel
     if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
 }
 
@@ -254,11 +254,11 @@ $wanted = @(
     "PrismShadeLoaderReject.dll",
     "graphics_cache.dll",
     "PrismShade.addon",
+    "PrismShadeEngine.dll",
     "dxgi.dll",
-    # The overlay used to load this ReShade build explicitly. The client engine
-    # now draws effects in-process; the overlay window shows their result.
+    "PrismShade.ini",
     "PrismShadePreset.ini",
-    "ReShade.ini",
+    "PrismShadeEngine.ini",
     "PrismShadeProducer.dll",
     "windows-kit.json"
 )
@@ -270,18 +270,21 @@ foreach ($name in $wanted) {
     # staging folder used to win over the build that had just produced the right one,
     # and the distribution shipped a depth stub with two exports missing.
     #
-    # ReShade and the presets are the other way round: dxgi.dll in the artifacts
-    # folder is the kit's own proxy, not ReShade, and copying that over the real
-    # ReShade install is how the overlay lost its effect compiler.
-    # dxgi.dll is deliberately NOT from the kit here. The overlay imports dxgi for
-    # its swapchain, so whatever that name is in its folder loads first; pointing it
-    # at ReShade meant ReShade initialised twice - once as dxgi.dll and once as
-    # prismshade-reshade.dll - and the second DllMain failed with 1114, leaving the
-    # overlay with no effects and no menu. The proxy in the artifacts folder forwards
-    # to the system dxgi and lets the explicit ReShade load be the only one.
-    $fromKit = @("PrismShadePreset.ini",
-        "ReShade.ini")
-    $candidates = if ($fromKit -contains $name) {
+    # The presets come from the developer kit; dxgi.dll is the kit's own proxy
+    # and is copied from the build output.
+    $fromKit = @("PrismShade.ini", "PrismShadePreset.ini")
+    # PrismShadeEngine.ini comes from the repository asset, not the developer kit: the dev
+    # kit's ini pointed at an unshipped preset and carried SkipLoadingDisabledEffects=0,
+    # which compiled every installed effect at launch.
+    $fromAssets = @("PrismShadeEngine.ini")
+    $candidates = if ($fromAssets -contains $name) {
+        @(
+            (Join-Path $root "windows/assets/$name"),
+            (Join-Path $kitSource $name),
+            (Join-Path $normalArtifacts $name),
+            (Join-Path $normalRelease $name)
+        )
+    } elseif ($fromKit -contains $name) {
         @(
             (Join-Path $kitSource $name),
             (Join-Path $normalArtifacts $name),
@@ -311,17 +314,20 @@ foreach ($name in $wanted) {
     Copy-Item $source (Join-Path $staging $name) -Force
 }
 
-# The kit's configuration, fonts and starter effects are checked in as assets;
-# copy them even when the launcher kit predates a new file (the icon font and
-# the engine's starter shaders were both missed this way).
-$assets = Join-Path $root "windows/assets"
-if (Test-Path $assets) {
-    Copy-Item (Join-Path $assets "*") $staging -Recurse -Force
-}
-
 # The spoofed pair replaces the plain ones in the kit.
 Copy-Item (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $staging "eurotrucks2.exe") -Force
 Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "injector.exe") -Force
+# The kit's MSVC binaries need the VC++ runtime. Carrying the app-local DLLs
+# inside the payload means a fresh tester machine needs no separate redist.
+foreach ($runtime in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
+        "msvcp140_1.dll", "msvcp140_2.dll")) {
+    $runtimePath = Join-Path $env:WINDIR "System32/$runtime"
+    if (Test-Path $runtimePath) {
+        Copy-Item $runtimePath (Join-Path $staging $runtime) -Force
+    } else {
+        Write-Warning "missing VC runtime DLL: $runtime"
+    }
+}
 # The viewer carries this build's log key; it ships in the kit beside the
 # installer so a sealed log can still be read back.
 # The viewer is a private support tool, not part of a distribution: it is built
@@ -331,7 +337,7 @@ Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "inject
 # a thousand effects there grows this folder by hundreds of megabytes - a payload that
 # size is not a distribution, it is a copy of someone's drive. Anything past the
 # limit is left out and the launcher's Effects page installs what is wanted.
-$shaders = Join-Path $kitSource "reshade-shaders"
+$shaders = Join-Path $kitSource "prismshade-shaders"
 if (Test-Path $shaders) {
     $shaderBytes = (Get-ChildItem $shaders -Recurse -File | Measure-Object Length -Sum).Sum
     $shaderMb = [math]::Round($shaderBytes / 1MB)
@@ -339,24 +345,40 @@ if (Test-Path $shaders) {
         # Too big to ship whole: take the root of the library - the headers and the
         # starter effects that every kit has - and leave the community collections to
         # the Effects page, which installs exactly what someone picks.
-        Write-Warning "reshade-shaders is $shaderMb MB; shipping the root effects only"
-        $rootShaders = Join-Path $staging "reshade-shaders/Shaders"
+        Write-Warning "prismshade-shaders is $shaderMb MB; shipping the root effects only"
+        $rootShaders = Join-Path $staging "prismshade-shaders/Shaders"
         New-Item -ItemType Directory -Force -Path $rootShaders | Out-Null
         Get-ChildItem (Join-Path $shaders "Shaders") -File | Copy-Item -Destination $rootShaders -Force
         $textures = Join-Path $shaders "Textures"
         if (Test-Path $textures) {
-            $rootTextures = Join-Path $staging "reshade-shaders/Textures"
+            $rootTextures = Join-Path $staging "prismshade-shaders/Textures"
             New-Item -ItemType Directory -Force -Path $rootTextures | Out-Null
             Get-ChildItem $textures -File | Copy-Item -Destination $rootTextures -Force
         }
-        $rootBytes = (Get-ChildItem (Join-Path $staging "reshade-shaders") -Recurse -File | Measure-Object Length -Sum).Sum
+        $rootBytes = (Get-ChildItem (Join-Path $staging "prismshade-shaders") -Recurse -File | Measure-Object Length -Sum).Sum
         Write-Host "  shader library: $([math]::Round($rootBytes / 1MB)) MB (root only)"
     } else {
-        Copy-Item (Join-Path $shaders "*") (Join-Path $staging "reshade-shaders") -Recurse -Force
+        Copy-Item $shaders (Join-Path $staging "prismshade-shaders") -Recurse -Force
         Write-Host "  shader library: $shaderMb MB"
     }
 } else {
-    Write-Warning "no reshade-shaders beside the kit; the distribution will have no effect library"
+    Write-Warning "no prismshade-shaders beside the kit; the distribution will have no effect library"
+}
+
+# The shipped PrismShadeEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
+# with the kit so the menu keeps its font.
+$fonts = Join-Path $root "windows/assets/fonts"
+if (Test-Path $fonts) {
+    Copy-Item $fonts (Join-Path $staging "fonts") -Recurse -Force
+}
+
+# Zeal's Rim Light is not ours to redistribute. It stays in the author's own
+# user-effects library (which is outside the kit and never shipped); the packaged
+# kit, and therefore the installer, must not carry a copy of it.
+$zeal = Get-ChildItem $staging -Recurse -File -Filter "Zeal_RimLight.fx" -ErrorAction SilentlyContinue
+foreach ($file in $zeal) {
+    Remove-Item $file.FullName -Force
+    Write-Host "  removed from the package (copyright): $($file.FullName.Substring($staging.Length + 1))"
 }
 
 # Nothing key-shaped is allowed into the kit.
@@ -368,9 +390,8 @@ if ($strays.Count -gt 0) {
 # --- scrub every image ----------------------------------------------------------
 
 Step "Scrubbing PE metadata"
-# ReShade is BSD-3-Clause. Its copyright notice and version resource are part of
-# the licence, so that image is never scrubbed, obfuscated or re-signed here:
-# someone else's binary keeps its own metadata.
+# Every image in the kit is built from this repository; third-party licence texts
+# travel as files, not as exempt binaries.
 $thirdParty = @()
 $images = Get-ChildItem $staging -Recurse -File | Where-Object {
     $_.Extension -in @(".exe", ".dll", ".addon") -and $thirdParty -notcontains $_.Name
@@ -530,7 +551,7 @@ if ($signingRequested) {
 $readme = @"
 PrismShade - single-file build
 
-One executable. The kit travels inside it, zipped past the end of the PE, and is
+One executable. The kit travels inside it, zipped in a .pskit PE section, and is
 unpacked to %LOCALAPPDATA%\PrismShade\kit the first time it runs. Extracting it by
 hand, for the record:
 

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-# The Direct3D 11 ReShade FX engine. This project is deliberately standalone:
+# The Direct3D 11 PrismShade FX engine. This project is deliberately standalone:
 # it builds and tests without the injector, the overlay or the launcher, so the
 # engine can be exercised on its own while the host work continues.
 project(PrismEngine LANGUAGES CXX)
@@ -32,8 +32,8 @@ target_include_directories(prismfx PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../th
 target_compile_definitions(prismfx PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 
 if(MSVC)
-   # ReShade's front end is warning-clean upstream, not under this project's
-   # policy; only first-party code carries the strict flags.
+   # The third-party FX front end is warning-clean upstream, not under this
+   # project's policy; only first-party code carries the strict flags.
    set_source_files_properties(
       "${PRISMFX_THIRD_PARTY}/effect_lexer.cpp"
       "${PRISMFX_THIRD_PARTY}/effect_expression.cpp"
@@ -82,6 +82,6 @@ add_test(
 add_test(
    NAME fx_runtime_offscreen
    COMMAND prismfx-runtime-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/effects"
-           "${CMAKE_CURRENT_SOURCE_DIR}/../../client/reshade-shaders/Shaders"
+           "${CMAKE_CURRENT_SOURCE_DIR}/../../client/prismshade-shaders/Shaders"
    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime"
 )

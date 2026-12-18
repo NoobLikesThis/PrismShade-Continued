@@ -17,8 +17,8 @@ internal static class PrismShadeBootstrap
       "PrismShadeRuntime.dll", "prismshade-injector.exe", "prismshade-depth.exe",
       "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll",
       "dxgi.dll", "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-      "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "ReShade.ini",
-      "PrismShadePreset.ini", "reshade-shaders/Shaders/PrismShadeColor.fx",
+      "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "PrismShadeEngine.ini",
+      "PrismShadePreset.ini", "prismshade-shaders/Shaders/PrismShadeColor.fx",
       "fonts/Jua-Latin.ttf", "fonts/Jua-OFL.txt"
    };
    private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -168,7 +168,7 @@ internal static class PrismShadeBootstrap
       foreach (string file in Directory.GetFiles(previous, "*.ini")) {
          if ((File.GetAttributes(file) & FileAttributes.ReparsePoint) == 0) File.Copy(file, Path.Combine(staging, Path.GetFileName(file)), true);
       }
-      foreach (string folder in new[] { "reshade-presets", "reshade-shaders/Shaders/Community", "reshade-shaders/Textures/Community", "reshade-shaders/Licenses/Community" }) {
+      foreach (string folder in new[] { "prismshade-presets", "prismshade-shaders/Shaders/Community", "prismshade-shaders/Textures/Community", "prismshade-shaders/Licenses/Community" }) {
          string source = Path.Combine(previous, folder.Replace('/', Path.DirectorySeparatorChar));
          if (Directory.Exists(source)) CopyDirectory(source, Path.Combine(staging, folder.Replace('/', Path.DirectorySeparatorChar)));
       }

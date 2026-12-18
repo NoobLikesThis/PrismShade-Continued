@@ -135,8 +135,7 @@ private:
    // by the slack when that draw brought one.
    double idle_draw(double interval) const
    {
-      double slack = std::max(interval * kIdleSlackShare, kIdleSlackMinimumSeconds);
-
+      const double slack = std::max(interval * kIdleSlackShare, kIdleSlackMinimumSeconds);
       return last_draw_ + interval + (last_draw_brought_frame_ ? slack : 0.0);
    }
 

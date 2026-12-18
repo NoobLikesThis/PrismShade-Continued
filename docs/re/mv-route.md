@@ -1,5 +1,10 @@
 # What MV does, read out of its two databases
 
+> **Historical research log.** The dated sections below record the
+> reverse-engineering sessions and intermediate routes; earlier route details
+> (including the `0x16D0` handle and `0xC00` thumbnail) are superseded. See
+> "Current state (2026-12-14 audit fix pass)" at the end for the live route.
+
 Two IDA inputs under `C:\Users\Kai\Downloads\`:
 
 | input | what it is |
@@ -151,7 +156,8 @@ business reading.
 The handoff is a file now, and the producer is gated:
 
 - the host writes `%TEMP%\prismshade-attach-<pid>.txt` with the chain pointer in
-  hex; neither a remote call (which came back `STATUS_DLL_NOT_FOUND`) nor a named
+  hex (later extended with a third token for the swapchain); neither a remote
+  call (which came back `STATUS_DLL_NOT_FOUND`) nor a named
   section (invisible to the client) survives here, and a temp file does;
 - the module polls that file for its own pid, validates the chain's area and refuses
   anything under 720p;
@@ -638,9 +644,13 @@ the candidates, `refs/mv_scan_all.py <pid> MVFrame` finds the payload's strings 
 no size cap, `refs/mv_grab_image.py <pid> <base> <outdir>` reassembles the image, and
 `refs/mv_payload_analyze.py` / the disassembly in `refs/mvpayload/` read it.
 
-## 2026-11-21 - host route, GPU handoff, GUI build
+## 2026-11-21 - host route, GPU handoff, GUI build (historical)
 
-The live route is now: disguised image (`manual_map_disguised`) -> host slot-33
+> **Superseded.** The live route now publishes colour at `0x1DC0` and paired
+> depth at `0x1E40`; thumbnail RPM reads are skipped while the shared ring is
+> live.
+
+The live route was: disguised image (`manual_map_disguised`) -> host slot-33
 write (`patchom`) -> per-frame GPU copy into a shared texture with the handle at
 `0x16D0`, plus a 2 Hz staging thumbnail at `0xC00` as pixel proof.  The rated view
 is the 1920x1080 R32_TYPELESS one; the 2080x2080 R16 and the 402/786 R16 views are
@@ -662,3 +672,27 @@ layout, the Home-chord fix and the four bugs cleared on the way are in
 `2026-11-20-mv-shared-depth.md` 12h.11.  The `0x16D0` consumer landed in
 12h.12: the overlay opens the published surface and samples it at full
 resolution, once per client frame.
+
+---
+
+## Current state (2026-12-14 audit fix pass)
+
+Live-tested on build sha256
+`50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.
+
+- Attach handoff file `%TEMP%\prismshade-attach-<pid>.txt` now carries a third
+  token: the swapchain.
+- Live bridge layout: colour block at `0x1DC0`, paired depth handle at `0x1E40`.
+  Colour and depth are copied in the same OM call into the same ring slot; pair
+  attempt once per presented frame; failure (stage 14) releases the key, does
+  not advance the slot, and publishes nothing.
+- Overlay samples the paired depth surface for client colour (no live shared
+  fallback). Thumbnail RPM reads are skipped while the GPU shared ring is live.
+- Loader: `PATCHOM swapchain reused=1`, private table scan 473 MB vs multi-GB
+  full scan, `patchom` 1328 ms.
+- Evidence: `SYNC depth-rate=120/s colour-rate=120/s seen=120/s lag-binds=0
+  src=present`; `FRAME present=119-120fps draw=0.40-0.48ms
+  present=0.33-0.39ms`. Frame generation and output upscaling code fixed but
+  not live-measured in this run (`Session.ini outputHeight=0
+  frameGeneration=0`); `depth_diag` env gate is not active on the `patchom`
+  route. Full detail: `docs/re/2026-12-14-colour-depth-alignment.md` §9.

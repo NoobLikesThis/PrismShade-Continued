@@ -932,11 +932,32 @@ bool map_stub(std::uint32_t target)
    if (std::filesystem::exists(beside.parent_path() / L"no-crt.txt"))
       SetEnvironmentVariableW(L"PRISMSHADE_NO_CRT", L"1");
 
-   // One image, mapped, nothing else.  ReShade cannot be a proxy here: the
+   // A visible window is not a swapchain: Roblox shows its loading window before
+   // it creates the D3D device, and mapping on that window left the stub with no
+   // chain to hook (PATCHOM swapchain not-found, colour bridge absent, depth pipe
+   // dead).  Wait for the chain to exist before the one map attempt.
+   {
+      std::uint64_t chain = 0;
+      bool haveChain = manual_map_find_swapchain(target, &chain);
+      for (int attempt = 0; attempt < 60 && !haveChain; ++attempt) {
+         Sleep(500);
+         haveChain = manual_map_find_swapchain(target, &chain);
+         if (!haveChain && attempt % 10 == 9) {
+            std::printf("EXTERNAL stub wait-swapchain attempts=%d\n", attempt + 1);
+            std::fflush(stdout);
+         }
+      }
+      if (!haveChain) {
+         std::printf("EXTERNAL stub no-swapchain pid=%u\n", target);
+         std::fflush(stdout);
+      }
+   }
+
+   // One image, mapped, nothing else.  PrismShade cannot be a proxy here: the
    // client validates its own folder and refuses a replaced dxgi.dll outright.
    // The stub therefore travels the only route that has ever put a module inside
    // this process - the mapper - and it samples the client's own OM calls in its
-   // own copy of the tables.  The tail was cut when the ReShade route landed; it
+   // own copy of the tables.  The tail was cut when the PrismShade route landed; it
    // is restored because the stub is the only producer that ever published real
    // depth here (session 34060: om33=12798 samples=109 ok=109 sent=3481).
    const bool mapped = manual_map_pid(target, beside, true, 0, true);
@@ -1011,7 +1032,7 @@ int external_command(int count, wchar_t **arguments)
    // menu-screen scene is told apart from a real place.
    const bool dumpPoints = count >= 5 && wcscmp(arguments[4], L"--points") == 0;
    // `--image <path>` writes the last frame as a BMP so the geometry can be
-   // looked at without going through ReShade and the game first.
+   // looked at without going through PrismShade and the game first.
    const wchar_t *imagePath = count >= 6 && wcscmp(arguments[4], L"--image") == 0 ? arguments[5] : nullptr;
 
    ExternalReader reader;
@@ -1034,82 +1055,6 @@ int external_command(int count, wchar_t **arguments)
    // A map attempted before the client has a swapchain leaves an inert image
    // behind with nothing hooked, so it waits for the window and then retries a
    // bounded number of times instead of deciding on one early look.
-   // ReShade is the depth source, and it is loaded from the kit as an ordinary
-   // loader-registered module.  It has to be in the process before the client
-   // builds its device, which is why this runs before anything else the host
-   // does.  Nothing is written into the client's own folder: a foreign dxgi.dll
-   // there makes the client fail to load d3d11.dll and exit.
-   std::wstring reshadeStage = L"file-missing";
-   bool reshadeLoaded = false;
-   std::filesystem::path reshadePath;
-   {
-      wchar_t module[MAX_PATH]{};
-      const DWORD length = GetModuleFileNameW(nullptr, module, MAX_PATH);
-      if (length != 0 && length < MAX_PATH) {
-         // ReShade under a name that is not dxgi.dll.  Under its proxy name the
-         // loader resolved C:\Windows\SYSTEM32\dxgi.dll - already loaded, so
-         // LoadLibrary handed back that module and never ran ours (577,
-         // "wrong-module") - and Roblox's own image check names any client-side
-         // dxgi.dll ("Blocked DLL: ...client\dxgi.dll").  A neutral filename is
-         // both loadable and unremarkable; ReShade initialises from DllMain.
-         const auto base = std::filesystem::path(module).parent_path() / L"client";
-         const auto renamed = base / L"prismshade-reshade.dll";
-         reshadePath = std::filesystem::exists(renamed) ? renamed : base / L"dxgi.dll";
-      }
-   }
-   // Every attempt that touches the client has ended with the client gone, so
-   // leave a way to run the overlay without loading anything into it.
-   const auto clientDir = reshadePath.empty() ? std::filesystem::path() : reshadePath.parent_path();
-   const bool injectOff = !clientDir.empty()
-      && std::filesystem::exists(clientDir / "inject-off.txt");
-   // The stub route publishes the client's own depth as a shared surface and the
-   // overlay opens that handle, so ReShade is not its depth source.  Loading it
-   // there costs three spaced attempts that end in an image-hash refusal (577)
-   // before the map this route actually needs even starts, and a session closed
-   // inside that window sees no depth at all.
-   wchar_t stageText[16]{};
-   const DWORD stageGot = GetEnvironmentVariableW(L"PRISMSHADE_BODY_STAGE", stageText, 16);
-   const bool captureRoute = stageGot != 0 && wcstoul(stageText, nullptr, 10) >= 18;
-   // ReShade is not the depth source on the capture route, but it is the only
-   // thing that draws the add-on, so skipping it there left the overlay running
-   // with no ReShade UI at all.  It now loads on every route; a refusal is
-   // reported and the stub map carries on, so the session still gets depth.
-   const bool reshadeOff = !clientDir.empty()
-      && std::filesystem::exists(clientDir / "reshade-off.txt");
-   // Loading ReShade into the client is opt-in now, not the default.  The client
-   // refuses an unsigned module at image load with 577 ("Windows cannot verify
-   // the digital signature"), retries cost nine seconds before the map starts,
-   // and the picture stays the same either way.  ReShade runs in the overlay's
-   // own process instead - see the overlay's RESHADE line.
-   const bool attemptInClient = !clientDir.empty()
-      && std::filesystem::exists(clientDir / "reshade-in-client.flag");
-   (void)captureRoute;
-   if (reshadeOff) {
-      reshadeStage = L"skipped reshade-off";
-      reshadeLoaded = false;
-   } else if (!attemptInClient) {
-      reshadeStage = L"skipped overlay-process";
-      reshadeLoaded = false;
-   } else if (injectOff) {
-      reshadeStage = L"skipped inject-off";
-      reshadeLoaded = false;
-   } else if (!reshadePath.empty() && std::filesystem::exists(reshadePath)) {
-      // The load has been refused on a freshly started client and accepted on
-      // one that had been up for a while, so give it a few spaced attempts
-      // instead of one shot at the worst possible moment.
-      for (int attempt = 0; attempt < 3 && !reshadeLoaded; ++attempt) {
-         reshadeStage.clear();
-         reshadeLoaded = loader_inject(target, reshadePath, &reshadeStage);
-         // The loader only names a stage when it fails, so an empty tag on
-         // success used to print as "missing" and read like a failure.
-         if (reshadeLoaded) reshadeStage = L"ok";
-         else if (attempt < 2) Sleep(3000);
-      }
-   }
-   std::printf("EXTERNAL reshade loaded=%u stage=%ls path=%ls\n", reshadeLoaded ? 1U : 0U,
-      reshadeStage.c_str(), reshadePath.c_str());
-   std::fflush(stdout);
-
    // On a cold boot the client's window may not exist yet when this host starts.
    // The map is then skipped outright and the single attempt is spent before
    // Roblox ever shows anything - that is the 51420 run: armed=1, mapped=0, no
@@ -1133,15 +1078,6 @@ int external_command(int count, wchar_t **arguments)
       if (!buildOffsets.empty())
          SetEnvironmentVariableW(L"PRISMSHADE_OFFSETS", buildOffsets.c_str());
    }
-   // In-process patching is opt-in now.  Every run that patched the client's
-   // OMSetRenderTargets entry ended the same way: the client's own guard brings
-   // the process down about nine seconds later (crashpad logs "Crash is
-   // simulated"), and the overlay then sits at bounds 0,0,0,0.  Depth from the
-   // external raster needs no byte of the client's code, so that is the default
-   // again: a session that survives is worth more than a copy of its depth.
-   const bool allowClientPatch = !clientDir.empty()
-      && std::filesystem::exists(clientDir / "prismshade-client-patch.flag");
-   (void)allowClientPatch;
    // Armed by environment, not compiled off: the OM-sample route is the one that
    // reads the client's depth without writing a single client page, and a
    // measurement needs it switchable per run rather than per build.
@@ -1725,9 +1661,9 @@ int external_command(int count, wchar_t **arguments)
          for (float &value : pixels) value = flatDepth;
       }
       // The overlay writes these straight into a D32 target as SV_Depth and
-      // ReShade hands that buffer to effects as normalised device depth. Metres
+      // PrismShade hands that buffer to effects as normalised device depth. Metres
       // would clamp to 1 across the whole frame, which is why depth readers saw
-      // a flat surface. Emit reversed-Z, the D3D11 assumption ReShade uses by
+      // a flat surface. Emit reversed-Z, the D3D11 assumption PrismShade uses by
       // default: near maps to 1, far to 0.
       constexpr float kDepthNearMetres = 0.1f;
       for (float &value : pixels) {

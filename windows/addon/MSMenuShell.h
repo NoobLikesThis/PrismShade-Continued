@@ -9,14 +9,21 @@
 #include "MSMenuPrefs.h"
 
 // Material 3 rail, tonal surfaces and rounded controls, matching the shared
-// PrismShade overlay. All rendering uses the public ReShade ImGui table.
+// PrismShade overlay. All rendering uses the public PrismShade ImGui table.
 namespace prismshade::menu {
 
 // The colors of the shell, worked out from the preferences.
 struct ShellSurface {
-   // The pane's acrylic and the content's white, both at the window opacity.
+   // The pane's acrylic and the content's top wash, both at the window opacity.
    ImVec4 pane;
    ImVec4 content;
+   // The bottom of the window's tonal wash and the alpha of one flare ring.
+   ImVec4 wash_bottom;
+   ImVec4 glow;
+   // Tonal steps above the window: cards, raised cards and hairlines.
+   ImVec4 card;
+   ImVec4 card_high;
+   ImVec4 outline;
    ImVec4 text;
    ImVec4 text_secondary;
    ImVec4 divider;
@@ -24,9 +31,14 @@ struct ShellSurface {
    ImVec4 pressed;
    ImVec4 field;
    ImVec4 button;
+   ImVec4 on_button;
    ImVec4 accent;
    ImVec4 on_accent;
+   ImVec4 primary_container;
+   ImVec4 on_primary_container;
+   ImVec4 error;
    bool compact = false;
+   bool dark = true;
    float rounding = 1.0f;
    float grain_strength = 0.45f;
    bool animations_enabled = true;
@@ -40,9 +52,10 @@ ShellSurface shell_surface(const Prefs &prefs);
 // The surface of the scope alive now; defaults when there is none.
 ShellSurface shell_current_surface();
 
-// Pushes the shell's colors over ReShade's style for the span it lives in.
+// Pushes the shell's colors over PrismShade's style for the span it lives in.
 // Create it before the window begins, since the window's own background is
-// read there.
+// read there. The window background stays clear: the shell paints its own
+// rounded tonal wash in shell_backdrop.
 class ShellStyleScope {
 public:
    explicit ShellStyleScope(const Prefs &prefs);
@@ -63,20 +76,32 @@ bool shell_wide(float window_width);
 float shell_pane_width();
 float shell_title_bar_height();
 
+// The rounded tonal wash behind the whole window: a vertical step from the
+// content colour to the surface colour, with one soft accent flare in the
+// upper right corner.
+void shell_backdrop(ImVec2 origin, ImVec2 size, float rounding);
+
 // A soft shadow under the window, on the background draw list.
 void shell_window_shadow(ImVec2 origin, ImVec2 size);
+
+// The PrismShade mark: the accent tile, the glass tile turned on it, and the
+// core. `half` is half the tile's side.
+void shell_logo_mark(ImDrawList *draw, ImVec2 centre, float half, const ImVec4 &tile, const ImVec4 &ink);
+
+// The brand block at the top of the pane: the mark, the name and a caption.
+void shell_brand();
 
 struct ShellBarAction {
    bool close = false;
    bool dragging = false;
 };
 
-// The title bar across the top: the name at the left, the close button at
-// the right. Dragging the rest of it moves the window.
+// The title bar across the top: the mark and name at the left, the close
+// button at the right. Dragging the rest of it moves the window.
 ShellBarAction shell_title_bar(const char *title);
 
 // The navigation pane: begin it, add its items, its foot, and end it. An item
-// returns true when pressed; the chosen one carries the accent bar.
+// returns true when pressed; the chosen one carries a tonal pill.
 void shell_pane_begin();
 bool shell_nav_item(const char *label, bool selected);
 void shell_pane_end();
@@ -85,19 +110,53 @@ void shell_pane_end();
 // frame, or -1.
 int shell_pivot(const char *const *labels, int count, int selected);
 
-// The status light with its short text, and a caption under it.
-void shell_status(const EngineStatus &status, const std::string &caption);
+// The status chip with its light and two lines, and the height it takes.
+float shell_status_height(bool has_caption);
+void shell_status(const EngineStatus &status, const std::string &caption, float width = 0.0f);
 
-// A text button in the accent, as Fluent's hyperlink buttons. Returns true
-// when pressed.
+// A row with a softly pulsing accent dot and a line of text, for work in
+// progress such as the duplicate scan.
+void shell_scan_row(const char *text);
+
+// A text button in the accent, as Material's text button. Returns true when
+// pressed.
 bool shell_link_button(const char *label);
 
-// The page's title, large and light.
+// The page's title, large with an accent bar beside it.
 void shell_page_title(const char *title);
 
-// A subtitle above a group of rows, and a one-pixel divider.
+// A heading above a group of rows, with a small accent tick, and a one-pixel
+// divider.
 void shell_section(const char *title);
 void shell_divider();
+
+// A tonal card: a rounded surface step with padding, auto-sized to its content
+// when `size.y` is zero. Always call shell_card_end whatever Begin returns.
+bool shell_card_begin(const char *id, ImVec2 size = ImVec2(0.0f, 0.0f));
+void shell_card_end();
+float shell_card_padding_y();
+
+// A slim tonal bar: a card with tighter padding for a single toolbar row.
+bool shell_bar_begin(const char *id, ImVec2 size = ImVec2(0.0f, 0.0f));
+void shell_bar_end();
+
+// A slim inline banner: a tonal strip with a tone-coloured dot (pulsing when
+// asked), one line of text clipped before the optional action button, and the
+// full explanation in a tooltip. The action button, when present, is the last
+// ImGui item, so callers can attach a tooltip to it right after. Returns
+// whether the action was pressed.
+struct ShellBanner {
+   bool action = false;
+};
+float shell_banner_height();
+ShellBanner shell_banner(const char *id, const char *text, const char *action_label, const ImVec4 &tone, bool pulsing,
+                         const char *tooltip);
+
+// A compact label + mini switch chip for the Home utility bar. A click
+// anywhere on the chip flips the value. Returns true when it flips.
+float shell_switch_chip_width(const char *label);
+float shell_switch_chip_height();
+bool shell_switch_chip(const char *id, const char *label, bool *value);
 
 // A pill toggle on its own. Returns true when it flips.
 ImVec2 shell_toggle_size();
@@ -121,7 +180,7 @@ void shell_settings_end();
 float shell_toggle_row_height(bool has_hint);
 bool shell_toggle_row(const char *id, const char *label, const char *hint, bool *value, bool enabled = true);
 
-// A Fluent check box with its label. Returns true when it flips.
+// A Material check box with its label. Returns true when it flips.
 bool shell_check(const char *id, const char *label, bool *value);
 
 // A label at the left and a slider at the right. Returns true while the
@@ -155,14 +214,18 @@ bool shell_choice_row(const char *id, const char *label, const char *const *opti
 // Returns true when `value` changed.
 bool shell_combo_row(const char *id, const char *label, const char *const *items, int count, int *value);
 
-// The PrismShade button drawn over the game: the name and the line below it
-// on a small plate. The size is what `shell_launcher` draws at the current
-// font.
+// A round tonal button with a vector chevron, for stepping a value or preset.
+bool shell_arrow_button(const char *id, ImGuiDir direction, const ImVec2 &size);
+
+// The PrismShade button drawn over the game: the mark, the name and the line
+// below it on a tonal plate. The size is what `shell_launcher` draws at the
+// current font.
 ImVec2 shell_launcher_size();
 void shell_launcher(ImDrawList *draw, ImVec2 origin, bool hovered, bool pressed);
 
 // A frame-rate reading: its title, the value large with its unit, a line of
-// detail, and the recent history as a small graph scaled to `scale`.
+// detail, and the recent history as a small graph scaled to `scale`, on a
+// tonal card.
 void shell_stat(const char *id, const char *title, const std::string &value, const char *unit, const std::string &detail,
                 const std::vector<float> &history, float scale, float width);
 

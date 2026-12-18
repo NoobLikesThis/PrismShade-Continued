@@ -48,7 +48,7 @@ std::filesystem::path game_directory() {
 
 std::filesystem::path pick_config(const std::filesystem::path &directory) {
    std::error_code code;
-   std::filesystem::path beside = directory / "ReShade.ini";
+   std::filesystem::path beside = directory / "PrismShadeEngine.ini";
 
    if (std::filesystem::exists(beside, code)) {
       return beside;
@@ -57,7 +57,7 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {
    wchar_t local[MAX_PATH] = {};
 
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
-      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "ReShade.ini";
+      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "PrismShadeEngine.ini";
 
       if (std::filesystem::exists(fallback, code)) {
          return fallback;
@@ -107,8 +107,8 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
    if (!host().runtime->load_settings_ini(config, &errors)
        || host().runtime->settings().effect_search_paths.empty()) {
       MSEffectRuntimeSettings settings;
-      settings.effect_search_paths.push_back(directory / "reshade-shaders" / "Shaders");
-      settings.texture_search_paths.push_back(directory / "reshade-shaders" / "Textures");
+      settings.effect_search_paths.push_back(directory / "prismshade-shaders" / "Shaders");
+      settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
       settings.preset_path = directory / "PrismClientPreset.ini";
       host().runtime->set_settings(settings);
    }

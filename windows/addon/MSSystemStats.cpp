@@ -413,7 +413,7 @@ private:
 };
 
 // The thread holds a reference to this module and drops it as it exits, so
-// ReShade unloading the add-on cannot unmap the code the thread is running.
+// PrismShade unloading the add-on cannot unmap the code the thread is running.
 DWORD WINAPI sampling_thread(LPVOID parameter)
 {
    HMODULE module = static_cast<HMODULE>(parameter);

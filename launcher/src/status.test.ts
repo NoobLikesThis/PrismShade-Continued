@@ -10,7 +10,7 @@ const FULL_KIT: KitStatus = {
    injector: true,
    overlay: true,
    addonFile: true,
-   reshade: true,
+   engine: true,
    addon: "loaded",
    logsDir: "C:\\PrismShade\\logs",
 };
@@ -40,8 +40,8 @@ describe("heroFor", () => {
    });
 
    it("asks for the kit folder when the engine is missing, but not for the NVIDIA kit", () => {
-      expect(heroFor({ ...FULL_KIT, reshade: false }, session(false, "idle")).action.kind).toBe("chooseKit");
-      expect(heroFor({ ...FULL_KIT, reshade: false, nvidia: true }, session(false, "idle")).action.kind).toBe("start");
+      expect(heroFor({ ...FULL_KIT, engine: false }, session(false, "idle")).action.kind).toBe("chooseKit");
+      expect(heroFor({ ...FULL_KIT, engine: false, nvidia: true }, session(false, "idle")).action.kind).toBe("start");
    });
 
    it("offers Start when the watcher is not running", () => {
@@ -82,7 +82,7 @@ describe("stepsFor", () => {
    });
 
    it("waits on the engine for the NVIDIA kit instead of calling it missing", () => {
-      const steps = stepsFor({ ...FULL_KIT, nvidia: true, reshade: false }, null, session(false, "idle"));
+      const steps = stepsFor({ ...FULL_KIT, nvidia: true, engine: false }, null, session(false, "idle"));
 
       expect(steps.find((step) => step.id === "engine")?.state).toBe("wait");
    });

@@ -70,6 +70,9 @@ bool manual_map(HANDLE process, const std::filesystem::path &dllPath, bool start
 // Present slot is the build's own dxgi code.  The load route needs the object but
 // not a mapping, so this is the scanner without the image work around it.
 bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain);
+// Exact Present RVA of this machine's System32 dxgi, measured by a probe chain.
+// Returns 0 when this process has a foreign dxgi loaded (the kit's proxy).
+DWORD64 manual_map_probe_present_rva();
 
 // Re-arm the clear entry that already carries this module.  The producer publishes
 // only while that entry is patched, so a host that sees the section go quiet asks

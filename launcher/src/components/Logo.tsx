@@ -39,7 +39,8 @@ export function Logo({ size = 28 }: LogoProps) {
          <rect width="64" height="64" rx="15" fill={`url(#${gloss})`} />
 
          {/* The aperture: an outline with a small square inside it, as the app icon
-             draws it, held off the plate's edge by the same margin. */}
+             draws it, held off the plate's edge by the same margin. Drawn in the
+             on-primary ink so it stays legible on the light Material 3 primary plate. */}
          <rect
             x="13.6"
             y="13.6"
@@ -47,11 +48,11 @@ export function Logo({ size = 28 }: LogoProps) {
             height="36.8"
             rx="9.4"
             fill="none"
-            stroke="#ffffff"
+            stroke="var(--accent-ink, #ffffff)"
             strokeOpacity="0.93"
             strokeWidth="2.6"
          />
-         <rect x="26" y="26" width="12" height="12" rx="4" fill="#ffffff" fillOpacity="0.95" />
+         <rect x="26" y="26" width="12" height="12" rx="4" fill="var(--accent-ink, #ffffff)" fillOpacity="0.95" />
       </svg>
    );
 }

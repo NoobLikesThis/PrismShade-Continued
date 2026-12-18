@@ -13,9 +13,9 @@ REQUIRED = (
    "PrismShade.exe", "overlay.exe", "injector.exe", "PrismShade.addon",
    "PrismShadeRuntime.dll", "prismshade-injector.exe", "prismshade-depth.exe",
    "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll",
-   "dxgi.dll", "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",
-   "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "ReShade.ini",
-   "PrismShadePreset.ini", "reshade-shaders/Shaders/PrismShadeColor.fx",
+   "dxgi.dll", "PrismShadeEngine.dll", "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+   "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "PrismShadeEngine.ini",
+   "PrismShadePreset.ini", "prismshade-shaders/Shaders/PrismShadeColor.fx",
    "fonts/Jua-Latin.ttf", "fonts/Jua-OFL.txt",
 )
 
@@ -27,8 +27,8 @@ def verify_distribution(folder, build_id=None, archive=None):
          raise ValueError(f"Incomplete distribution: {name} is missing")
       if name.endswith((".exe", ".dll", ".addon")):
          check_x64_image(path)
-   config = (folder / "ReShade.ini").read_text(encoding="utf-8")
-   for setting in ("EffectSearchPaths=.\\reshade-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=0", "PresetPath=.\\PrismShadePreset.ini"):
+   config = (folder / "PrismShadeEngine.ini").read_text(encoding="utf-8")
+   for setting in ("EffectSearchPaths=.\\prismshade-shaders\\Shaders\\**", "SkipLoadingDisabledEffects=1", "PresetPath=.\\PrismShadePreset.ini"):
       if setting not in config:
          raise ValueError(f"Distribution effect configuration is missing: {setting}")
    if not (folder / "fonts/Jua-Latin.ttf").read_bytes().startswith(b"\x00\x01\x00\x00"):

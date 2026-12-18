@@ -7,6 +7,9 @@
 #include <fstream>
 #include <iterator>
 #include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 
 namespace prismshade::menu {
 
@@ -16,7 +19,7 @@ namespace {
 
 constexpr const char *kRecordName = "moved.txt";
 constexpr const char *kRecordHeader =
-   "# PrismShade moved these effect files here so ReShade loads each file name once. Settings > Folders > Put them back "
+   "# PrismShade moved these effect files here so PrismShade loads each file name once. Settings > Folders > Put them back "
    "returns them.";
 constexpr const char *kElsewhere = "elsewhere";
 
@@ -42,7 +45,7 @@ std::string trimmed(const std::string &text)
    return text.substr(first, last - first + 1);
 }
 
-// Backslashes separate folders in ReShade's configuration on every system
+// Backslashes separate folders in PrismShade's configuration on every system
 // the tests run on, not only on Windows.
 fs::path config_path(std::string text)
 {
@@ -256,7 +259,7 @@ std::vector<SearchFolder> search_folders(const std::string &listed, const fs::pa
 std::vector<EffectFile> find_effect_files(const std::vector<SearchFolder> &folders)
 {
    std::vector<EffectFile> files;
-   std::vector<fs::path> seen;
+   std::unordered_set<fs::path> seen;
 
    auto consider = [&](const fs::directory_entry &entry) {
       std::error_code error;
@@ -267,10 +270,9 @@ std::vector<EffectFile> find_effect_files(const std::vector<SearchFolder> &folde
       }
 
       fs::path path = entry.path().lexically_normal();
-      bool already_found = std::find(seen.begin(), seen.end(), path) != seen.end();
+      bool already_found = !seen.insert(path).second;
 
       if (!already_found) {
-         seen.push_back(path);
          files.push_back({path, modified_seconds(path)});
       }
    };
@@ -296,18 +298,19 @@ std::vector<EffectFile> find_effect_files(const std::vector<SearchFolder> &folde
 
 std::vector<DuplicateEffect> duplicate_effects(const std::vector<EffectFile> &files)
 {
-   std::vector<std::string> keys;
+   std::unordered_map<std::string, std::size_t> group_index;
    std::vector<std::vector<const EffectFile *>> groups;
 
    for (const EffectFile &file : files) {
       std::string key = file.path.filename().u8string();
-      auto known = std::find(keys.begin(), keys.end(), key);
+      auto known = group_index.find(key);
 
-      if (known == keys.end()) {
-         keys.push_back(key);
+      if (known == group_index.end()) {
+         std::size_t index = groups.size();
+         group_index.emplace(std::move(key), index);
          groups.push_back({&file});
       } else {
-         groups[static_cast<std::size_t>(known - keys.begin())].push_back(&file);
+         groups[known->second].push_back(&file);
       }
    }
 
@@ -344,7 +347,14 @@ std::vector<DuplicateEffect> duplicate_effects(const std::vector<EffectFile> &fi
    }
 
    std::sort(duplicates.begin(), duplicates.end(), [](const DuplicateEffect &left, const DuplicateEffect &right) {
-      return lowercase(left.name) < lowercase(right.name);
+      std::string left_name = lowercase(left.name);
+      std::string right_name = lowercase(right.name);
+
+      if (left_name != right_name) {
+         return left_name < right_name;
+      }
+
+      return left.name < right.name;
    });
 
    return duplicates;

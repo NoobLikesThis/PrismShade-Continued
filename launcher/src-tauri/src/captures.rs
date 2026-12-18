@@ -129,7 +129,7 @@ fn take_document(folder: &Path) -> serde_json::Value {
 }
 
 // The presets a take can be set to render with: the `.ini` files beside the
-// overlay, which is where ReShade keeps them.
+// overlay, which is where the engine keeps them.
 pub fn presets(kit_dir: &Path) -> Vec<String> {
    let Ok(entries) = fs::read_dir(kit_dir) else {
       return Vec::new();

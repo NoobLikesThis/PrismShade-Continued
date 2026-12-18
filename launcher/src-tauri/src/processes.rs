@@ -36,24 +36,74 @@ const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(900)
 /// The last snapshot, and who is refreshing it.
 static LATEST: std::sync::Mutex<Option<Running>> = std::sync::Mutex::new(None);
 static REFRESHER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+// Read by the refresher on every cycle. The first caller can pass the fallback
+// "overlay.exe" before the kit reports its spoofed name (eurotrucks2.exe);
+// leaking that first string pinned the thread to the wrong process forever.
+static OVERLAY_NAME: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
-fn refresher(overlay_name: &'static str) {
+fn current_overlay_name() -> String {
+   OVERLAY_NAME
+      .lock()
+      .unwrap_or_else(|poisoned| poisoned.into_inner())
+      .clone()
+}
+
+fn remember_overlay_name(overlay_name: &str) -> bool {
+   let mut name = OVERLAY_NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+   if *name == overlay_name {
+      return false;
+   }
+   *name = overlay_name.to_string();
+   true
+}
+
+// Consumers poll the snapshot from the launcher window.  While nobody has
+// asked recently (window hidden or minimised), the refresher backs off instead
+// of enumerating every process on the machine every 900 ms.
+static LAST_REQUEST: std::sync::Mutex<Option<std::time::Instant>> =
+   std::sync::Mutex::new(None);
+
+fn note_request() {
+   if let Ok(mut last) = LAST_REQUEST.lock() {
+      *last = Some(std::time::Instant::now());
+   }
+}
+
+fn idle_for_long() -> bool {
+   LAST_REQUEST
+      .lock()
+      .ok()
+      .and_then(|last| *last)
+      .map_or(true, |at| at.elapsed() >= std::time::Duration::from_secs(4))
+}
+
+fn refresher() {
    std::thread::spawn(move || loop {
-      let fresh = snapshot_fresh(overlay_name);
-      if let Ok(mut latest) = LATEST.lock() {
-         *latest = Some(fresh);
+      let name = current_overlay_name();
+      let fresh = snapshot_fresh(&name);
+      if current_overlay_name() == name {
+         if let Ok(mut latest) = LATEST.lock() {
+            *latest = Some(fresh);
+         }
       }
-      std::thread::sleep(REFRESH_EVERY);
+      std::thread::sleep(if idle_for_long() {
+         std::time::Duration::from_secs(4)
+      } else {
+         REFRESH_EVERY
+      });
    });
 }
 
 pub fn snapshot(overlay_name: &str) -> Running {
-   // The thread keeps the name it was started with: a kit's overlay name does not
-   // change while the window is open, and a rebuild restarts the app anyway.
-   REFRESHER.get_or_init(|| {
-      let name: &'static str = Box::leak(overlay_name.to_string().into_boxed_str());
-      refresher(name);
-   });
+   note_request();
+   if remember_overlay_name(overlay_name) {
+      // The stored snapshot was taken against another name; drop it so this call
+      // answers against the name it was given.
+      if let Ok(mut latest) = LATEST.lock() {
+         *latest = None;
+      }
+   }
+   REFRESHER.get_or_init(refresher);
 
    if let Ok(latest) = LATEST.lock() {
       if let Some(running) = latest.as_ref() {
@@ -146,6 +196,7 @@ pub struct Watching {
 }
 
 pub fn watching() -> Watching {
+   note_request();
    // The refresher already knows both answers, so the boot wait reads them instead
    // of walking the process list once a second of its own.
    if let Ok(latest) = LATEST.lock() {
@@ -224,5 +275,14 @@ mod tests {
    fn other_names_are_never_roblox() {
       assert!(!is_roblox_client("overlay.exe", || true));
       assert!(!is_roblox_client("RobloxPlayerBeta.exe.bak", || true));
+   }
+
+   #[test]
+   fn the_refresher_name_is_replaced_not_pinned() {
+      assert!(remember_overlay_name("overlay.exe"));
+      assert_eq!(current_overlay_name(), "overlay.exe");
+      assert!(!remember_overlay_name("overlay.exe"));
+      assert!(remember_overlay_name("eurotrucks2.exe"));
+      assert_eq!(current_overlay_name(), "eurotrucks2.exe");
    }
 }

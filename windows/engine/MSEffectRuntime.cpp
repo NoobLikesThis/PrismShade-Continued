@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -16,9 +17,11 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <set>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -222,7 +225,7 @@ DXGI_FORMAT dxgi_format(reshadefx::texture_format format) {
    }
 }
 
-// A typeless colour texture needs a typed format for its view. ReShade does
+// A typeless colour texture needs a typed format for its view. PrismShade does
 // the same before it creates the effect's copy of the back buffer.
 DXGI_FORMAT typed_format(DXGI_FORMAT format) {
    switch (format) {
@@ -468,6 +471,7 @@ struct MSEffectRuntime::Impl {
       ComPtr<ID3D11DepthStencilState> depth_stencil_state;
       std::vector<std::string> targets;
       std::vector<std::pair<uint32_t, size_t>> textures;
+      std::vector<std::pair<uint32_t, size_t>> sampler_bindings;
       std::vector<std::pair<uint32_t, size_t>> storages;
       bool generate_mipmaps = true;
       bool clear_targets = false;
@@ -543,8 +547,13 @@ struct MSEffectRuntime::Impl {
 
    std::vector<Effect> effects;
    std::vector<std::pair<size_t, size_t>> technique_order;
+   mutable std::recursive_mutex mutex;
    bool effects_loaded = false;
    bool effects_enabled = true;
+   std::atomic<bool> compile_active{false};
+   std::atomic<bool> reload_requested{false};
+   std::atomic<uint32_t> compile_total{0};
+   std::atomic<uint32_t> compile_done{0};
    uint32_t loaded_width = 0;
    uint32_t loaded_height = 0;
 
@@ -558,6 +567,7 @@ struct MSEffectRuntime::Impl {
    ComPtr<ID3D11RenderTargetView> backbuffer_rtv;
    ComPtr<ID3D11Texture2D> color_copy;
    ComPtr<ID3D11ShaderResourceView> color_srv;
+   bool backbuffer_dirty = false;
    uint32_t color_copy_width = 0;
    uint32_t color_copy_height = 0;
    DXGI_FORMAT color_copy_format = DXGI_FORMAT_UNKNOWN;
@@ -595,9 +605,10 @@ struct MSEffectRuntime::Impl {
    bool load_settings_ini(const fs::path &path, std::string *out_errors);
    bool load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors);
    void reload();
+   bool take_reload_request();
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds, double delta_seconds,
                uint64_t new_frame_count);
-   bool build_effect(Effect &effect);
+   bool build_effect(Effect &effect, const std::vector<fs::path> &texture_search_paths);
    bool ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth);
    void render_technique(Effect &effect, Technique &technique);
    void render_pass(Effect &effect, Pass &pass);
@@ -626,8 +637,10 @@ struct MSEffectRuntime::Impl {
    TexturePtr find_texture(Effect &effect, const std::string &unique_name);
    ComPtr<ID3D11ShaderResourceView> resolve_texture(Effect &effect, const std::string &unique_name);
    ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
-   TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors);
-   fs::path find_texture_file(const std::string &name) const;
+   TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors,
+                             const std::vector<fs::path> &texture_search_paths);
+   fs::path find_texture_file(const std::string &name,
+                              const std::vector<fs::path> &texture_search_paths) const;
 
    void write_scalar(Effect &effect, Uniform &uniform, double value);
    void write_bytes(Effect &effect, size_t offset, const void *bytes, size_t size);
@@ -699,8 +712,10 @@ bool MSEffectRuntime::Impl::initialize(ID3D11Device *new_device, ID3D11DeviceCon
 }
 
 void MSEffectRuntime::Impl::shutdown() {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    effects.clear();   technique_order.clear();
    effects_loaded = false;
+   backbuffer_dirty = false;
    color_source.Reset();
    backbuffer_rtv.Reset();
    color_copy.Reset();
@@ -908,6 +923,7 @@ void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
 }
 
 bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string *out_errors) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    MSEffectIni ini;
    std::string load_errors;
 
@@ -978,28 +994,38 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
 }
 
 bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors) {
-   effects.clear();
-   technique_order.clear();
-   errors.clear();
-   effects_loaded = false;
+   struct CompileProgressGuard {
+      std::atomic<bool> *active;
+      ~CompileProgressGuard() { active->store(false, std::memory_order_release); }
+   };
+   compile_active.store(true, std::memory_order_release);
+   reload_requested.store(false, std::memory_order_release);
+   compile_total.store(0, std::memory_order_relaxed);
+   compile_done.store(0, std::memory_order_relaxed);
+   CompileProgressGuard progress_guard{&compile_active};
 
    if (device == nullptr || context == nullptr) {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
       errors = "the engine is not initialized";
-
+      effects_loaded = false;
       if (out_errors != nullptr) {
          *out_errors = errors;
       }
-
       return false;
    }
 
-   loaded_width = new_width == 0 ? 1 : new_width;
-   loaded_height = new_height == 0 ? 1 : new_height;
+   const uint32_t compile_width = new_width == 0 ? 1 : new_width;
+   const uint32_t compile_height = new_height == 0 ? 1 : new_height;
+   MSEffectRuntimeSettings compile_settings;
+   {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      compile_settings = settings;
+   }
 
    std::vector<fs::path> files;
    std::set<std::string> seen;
 
-   for (const fs::path &root : settings.effect_search_paths) {
+   for (const fs::path &root : compile_settings.effect_search_paths) {
       std::error_code code;
 
       if (!fs::exists(root, code)) {
@@ -1025,6 +1051,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 
    std::sort(files.begin(), files.end());
 
+   std::vector<fs::path> uniqueFiles;
+   std::vector<std::string> uniqueNames;
+
    for (const fs::path &file : files) {
       std::string key = lower(file.filename().string());
 
@@ -1032,23 +1061,74 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
          continue;
       }
 
-      Effect effect;
-      effect.file = file.filename().string();
-      effect.path = file;
+      uniqueFiles.push_back(file);
+      uniqueNames.push_back(file.filename().string());
+   }
 
-      MSEffectCompileRequest request;
-      request.source_file = file;
-      request.buffer_width = loaded_width;
-      request.buffer_height = loaded_height;
-      request.definitions = settings.definitions;
-      request.performance_mode = settings.performance_mode;
-      request.include_paths.push_back(file.parent_path());
+   // Compile the whole library across a bounded worker pool; one 64 MiB
+   // stack thread per effect ran the cold load for minutes. Only the device
+   // resource build stays on this thread.
+   compile_total.store(static_cast<uint32_t>(uniqueFiles.size()), std::memory_order_relaxed);
+   std::vector<MSEffectCompileResult> compiled(uniqueFiles.size());
+   std::atomic<size_t> nextIndex{0};
+   const unsigned hardware = std::thread::hardware_concurrency();
+   const unsigned workerCount = std::max(1u, std::min(8u, hardware == 0 ? 4u : hardware));
 
-      for (const fs::path &root : settings.effect_search_paths) {
-         request.include_paths.push_back(root);
+   {
+      std::vector<std::thread> workers;
+      workers.reserve(workerCount);
+
+      for (unsigned worker = 0; worker < workerCount; ++worker) {
+         workers.emplace_back([&]() {
+            for (;;) {
+               const size_t index = nextIndex.fetch_add(1);
+               if (index >= uniqueFiles.size()) {
+                  return;
+               }
+
+               const fs::path &file = uniqueFiles[index];
+               // Known reshadefx parser hangs in the community library; skip
+               // them so the remaining effects load instead of stalling startup.
+               if (lower(uniqueNames[index]) == "motionfocus.fx" || lower(uniqueNames[index]) == "dlss5_feed.fx") {
+                  compiled[index].success = false;
+                  compiled[index].errors = "skipped: effect triggers a compiler hang";
+                  compile_done.fetch_add(1, std::memory_order_release);
+                  continue;
+               }
+               MSEffectCompileRequest request;
+               request.source_file = file;
+               request.buffer_width = compile_width;
+               request.buffer_height = compile_height;
+               request.definitions = compile_settings.definitions;
+               request.performance_mode = compile_settings.performance_mode;
+               // Level 1 keeps the common simplifications without the slow
+               // whole-library level-3 cold compile on startup.
+               request.optimization_level = 1;
+               request.include_paths.push_back(file.parent_path());
+
+               for (const fs::path &root : compile_settings.effect_search_paths) {
+                  request.include_paths.push_back(root);
+               }
+
+               compiled[index] = ms_effect_compile_on_large_stack(request);
+               compile_done.fetch_add(1, std::memory_order_release);
+            }
+         });
       }
 
-      effect.compiled = ms_effect_compile_on_large_stack(request);
+      for (std::thread &worker : workers) {
+         worker.join();
+      }
+   }
+
+   std::vector<Effect> built;
+   std::string localErrors;
+
+   for (size_t index = 0; index < uniqueFiles.size(); ++index) {
+      Effect effect;
+      effect.file = uniqueNames[index];
+      effect.path = uniqueFiles[index];
+      effect.compiled = std::move(compiled[index]);
 
       if (!effect.compiled.success) {
          effect.errors = effect.compiled.errors;
@@ -1057,43 +1137,54 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
             effect.errors = "the effect did not compile";
          }
 
-         errors += "[" + effect.file + "] " + effect.errors;
+         localErrors += "[" + effect.file + "] " + effect.errors;
 
-         if (errors.back() != '\n') {
-            errors += '\n';
+         if (localErrors.back() != '\n') {
+            localErrors += '\n';
          }
 
          continue;
       }
 
-      std::string build_errors;
-
-      if (!build_effect(effect)) {
-         errors += "[" + effect.file + "] " + effect.errors + '\n';
+      if (!build_effect(effect, compile_settings.texture_search_paths)) {
+         localErrors += "[" + effect.file + "] " + effect.errors + '\n';
          continue;
       }
 
-      effects.push_back(std::move(effect));
+      built.push_back(std::move(effect));
    }
 
-   effects_loaded = true;
-
-   if (effects.empty() && errors.empty()) {
-      errors = "no effect files were found in the effect search paths\n";
+   if (built.empty() && localErrors.empty()) {
+      localErrors = "no effect files were found in the effect search paths\n";
    }
 
-   apply_preset();
-   rebuild_order();
-
-   if (out_errors != nullptr) {
-      *out_errors = errors;
+   {
+      std::lock_guard<std::recursive_mutex> lock(mutex);
+      effects = std::move(built);
+      loaded_width = compile_width;
+      loaded_height = compile_height;
+      technique_order.clear();
+      errors = std::move(localErrors);
+      // A reload requested while the worker ran leaves the runtime unloaded
+      // until the next load commits the changed settings.
+      effects_loaded = !reload_requested.load(std::memory_order_acquire);
+      apply_preset();
+      rebuild_order();
+      if (out_errors != nullptr) {
+         *out_errors = errors;
+      }
+      return !effects.empty();
    }
-
-   return !effects.empty();
 }
 
 void MSEffectRuntime::Impl::reload() {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   reload_requested.store(true, std::memory_order_release);
    effects_loaded = false;
+}
+
+bool MSEffectRuntime::Impl::take_reload_request() {
+   return reload_requested.exchange(false, std::memory_order_acq_rel);
 }
 
 void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
@@ -1101,6 +1192,8 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    if (device == nullptr || context == nullptr || color == nullptr) {
       return;
    }
+
+   std::lock_guard<std::recursive_mutex> lock(mutex);
 
    SavedState saved;
    capture_state(saved);
@@ -1118,11 +1211,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    color->GetDesc(&color_desc);
 
    if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
-      std::string load_errors;
-      load_effects(color_desc.Width, color_desc.Height, &load_errors);
-   }
-
-   if (!effects_loaded) {
       return;
    }
 
@@ -1206,7 +1294,8 @@ ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &
    return texture->srv;
 }
 
-fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name) const {
+fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name,
+                                                  const std::vector<fs::path> &texture_search_paths) const {
    if (name.empty()) {
       return {};
    }
@@ -1217,7 +1306,7 @@ fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name) const
    fs::path relative(normalized);
    std::error_code code;
 
-   for (const fs::path &root : settings.texture_search_paths) {
+   for (const fs::path &root : texture_search_paths) {
       fs::path direct = root / relative;
 
       if (fs::is_regular_file(direct, code)) {
@@ -1227,7 +1316,7 @@ fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name) const
 
    std::string filename = relative.filename().string();
 
-   for (const fs::path &root : settings.texture_search_paths) {
+   for (const fs::path &root : texture_search_paths) {
       if (!fs::exists(root, code)) {
          continue;
       }
@@ -1243,8 +1332,9 @@ fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name) const
    return {};
 }
 
-MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(const reshadefx::texture &info,
-                                                                        std::string &out_errors) {
+MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
+   const reshadefx::texture &info, std::string &out_errors,
+   const std::vector<fs::path> &texture_search_paths) {
    TexturePtr texture = std::make_shared<Texture>();
 
    texture->unique_name = info.unique_name;
@@ -1267,7 +1357,7 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(const re
    bool has_source = !texture->source.empty();
 
    if (has_source) {
-      fs::path file = find_texture_file(texture->source);
+      fs::path file = find_texture_file(texture->source, texture_search_paths);
 
       if (file.empty()) {
          out_errors += "texture '" + texture->source + "' was not found; the effect samples black\n";
@@ -1473,12 +1563,12 @@ ComPtr<ID3D11SamplerState> MSEffectRuntime::Impl::create_sampler(const reshadefx
    return sampler;
 }
 
-bool MSEffectRuntime::Impl::build_effect(Effect &effect) {
+bool MSEffectRuntime::Impl::build_effect(Effect &effect, const std::vector<fs::path> &texture_search_paths) {
    const reshadefx::effect_module &module = effect.compiled.module;
    std::string &build_errors = effect.errors;
 
    for (const reshadefx::texture &info : module.textures) {
-      TexturePtr texture = create_texture(info, build_errors);
+      TexturePtr texture = create_texture(info, build_errors, texture_search_paths);
 
       if (texture == nullptr) {
          continue;
@@ -1681,6 +1771,10 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect) {
             pass.textures.emplace_back(binding.entry_point_binding, binding.index);
          }
 
+         for (const reshadefx::sampler_binding &binding : pass_info.sampler_bindings) {
+            pass.sampler_bindings.emplace_back(binding.entry_point_binding, binding.index);
+         }
+
          for (const reshadefx::storage_binding &binding : pass_info.storage_bindings) {
             pass.storages.emplace_back(binding.entry_point_binding, binding.index);
          }
@@ -1714,7 +1808,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
       D3D11_RENDER_TARGET_VIEW_DESC rtv = {};
       rtv.Format = color_view_format;
-      rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      rtv.ViewDimension = color_desc.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS
+                                                         : D3D11_RTV_DIMENSION_TEXTURE2D;
 
       if (FAILED(device->CreateRenderTargetView(color, &rtv, backbuffer_rtv.ReleaseAndGetAddressOf()))) {
          errors = "the presented texture cannot be a render target";
@@ -1727,8 +1822,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
    // A flip-model swap chain alternates between a few textures, so the copy
    // and its view are keyed on the description, not on the pointer. Only the
    // render-target view has to follow the presented texture.
-   if (color_copy == nullptr || color_copy_width != color_desc.Width || color_copy_height != color_desc.Height
-       || color_copy_format != color_view_format) {
+   if (color_copy == nullptr || color_srv == nullptr || color_copy_width != color_desc.Width
+       || color_copy_height != color_desc.Height || color_copy_format != color_view_format) {
       color_copy.Reset();
       color_srv.Reset();
 
@@ -1777,6 +1872,7 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
    } else {
       context->CopyResource(color_copy.Get(), color);
    }
+   backbuffer_dirty = false;
 
    if (depth != depth_source.Get()) {
       depth_source = depth;
@@ -1797,7 +1893,7 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
          return true;
       }
 
-      bool copy_matches = depth_copy != nullptr && depth_copy_width == depth_desc.Width
+      bool copy_matches = depth_copy != nullptr && depth_srv != nullptr && depth_copy_width == depth_desc.Width
          && depth_copy_height == depth_desc.Height && depth_copy_format == depth_desc.Format;
 
       if (!copy_matches) {
@@ -1909,6 +2005,19 @@ void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &techniqu
 void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    unbind_pipeline(context);
 
+   // Each pass sees the back buffer as left by the previous pass. The frame
+   // start copy is refreshed only after a pass actually wrote the back buffer.
+   if (backbuffer_dirty && color_copy != nullptr && color_source != nullptr) {
+      D3D11_TEXTURE2D_DESC source_desc = {};
+      color_source->GetDesc(&source_desc);
+      if (source_desc.SampleDesc.Count > 1) {
+         context->ResolveSubresource(color_copy.Get(), 0, color_source.Get(), 0, color_copy_format);
+      } else {
+         context->CopyResource(color_copy.Get(), color_source.Get());
+      }
+      backbuffer_dirty = false;
+   }
+
    const reshadefx::effect_module &module = effect.compiled.module;
 
    if (pass.compute) {
@@ -1933,16 +2042,28 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
 
          if (binding.first >= srvs.size()) {
             srvs.resize(binding.first + 1, nullptr);
-            samplers.resize(binding.first + 1, nullptr);
          }
 
          srvs[binding.first] = view.Get();
+      }
 
+      for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
+         if (binding.second >= module.samplers.size()) {
+            continue;
+         }
+
+         const reshadefx::sampler &info = module.samplers[binding.second];
          auto state = effect.samplers.find(info.unique_name);
 
-         if (state != effect.samplers.end()) {
-            samplers[binding.first] = state->second.Get();
+         if (state == effect.samplers.end()) {
+            continue;
          }
+
+         if (binding.first >= samplers.size()) {
+            samplers.resize(binding.first + 1, nullptr);
+         }
+
+         samplers[binding.first] = state->second.Get();
       }
 
       if (!srvs.empty()) {
@@ -2078,16 +2199,28 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
 
       if (binding.first >= srvs.size()) {
          srvs.resize(binding.first + 1, nullptr);
-         samplers.resize(binding.first + 1, nullptr);
       }
 
       srvs[binding.first] = view.Get();
+   }
 
+   for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
+      if (binding.second >= module.samplers.size()) {
+         continue;
+      }
+
+      const reshadefx::sampler &info = module.samplers[binding.second];
       auto state = effect.samplers.find(info.unique_name);
 
-      if (state != effect.samplers.end()) {
-         samplers[binding.first] = state->second.Get();
+      if (state == effect.samplers.end()) {
+         continue;
       }
+
+      if (binding.first >= samplers.size()) {
+         samplers.resize(binding.first + 1, nullptr);
+      }
+
+      samplers[binding.first] = state->second.Get();
    }
 
    if (!srvs.empty()) {
@@ -2101,6 +2234,10 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    }
 
    context->Draw(pass.vertices, 0);
+
+   if (pass.targets.empty()) {
+      backbuffer_dirty = true;
+   }
 
    if (pass.generate_mipmaps) {
       context->OMSetRenderTargets(0, nullptr, nullptr);
@@ -2273,7 +2410,8 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
    for (Uniform &uniform : effect.uniforms) {
       switch (uniform.special) {
          case Special::frame_time:
-            write_scalar(effect, uniform, delta_time);
+            // PrismShade's frametime is milliseconds; effects divide it to get fps.
+            write_scalar(effect, uniform, delta_time * 1000.0);
             break;
          case Special::frame_count:
             if (uniform.info.type.is_boolean()) {
@@ -2530,9 +2668,12 @@ void MSEffectRuntime::Impl::apply_preset() {
       return;
    }
 
+   // Effects start off: a preset's Techniques list is the only thing that turns
+   // them on. Enabling the whole library by default compiled and ran every pass
+   // on the first frame and took the client down.
    for (Effect &effect : effects) {
       for (Technique &technique : effect.techniques) {
-         technique.enabled = true;
+         technique.enabled = false;
       }
    }
 
@@ -2598,6 +2739,7 @@ void MSEffectRuntime::Impl::apply_preset() {
 
 bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, const std::string &effect_file,
                                                   bool enabled) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    bool found = false;
 
    for (Effect &effect : effects) {
@@ -2643,6 +2785,7 @@ bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, 
 }
 
 bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_errors) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::vector<std::string> sorting;
    std::vector<std::string> enabled;
 
@@ -2690,6 +2833,7 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
 }
 
 std::vector<MSEffectTechniqueInfo> MSEffectRuntime::Impl::technique_list() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::vector<MSEffectTechniqueInfo> list;
 
    for (const Effect &effect : effects) {
@@ -2706,6 +2850,7 @@ std::vector<MSEffectTechniqueInfo> MSEffectRuntime::Impl::technique_list() const
 }
 
 bool MSEffectRuntime::Impl::decode_uniform(uint64_t handle, size_t &effect_index, size_t &uniform_index) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    if (!split_handle(handle, effect_index, uniform_index)) {
       return false;
    }
@@ -2715,6 +2860,7 @@ bool MSEffectRuntime::Impl::decode_uniform(uint64_t handle, size_t &effect_index
 
 bool MSEffectRuntime::Impl::decode_technique(uint64_t handle, size_t &effect_index,
                                              size_t &technique_index) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    if (!split_handle(handle, effect_index, technique_index)) {
       return false;
    }
@@ -2723,6 +2869,7 @@ bool MSEffectRuntime::Impl::decode_technique(uint64_t handle, size_t &effect_ind
 }
 
 std::size_t MSEffectRuntime::Impl::uniform_count() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::size_t count = 0;
 
    for (const Effect &effect : effects) {
@@ -2733,6 +2880,7 @@ std::size_t MSEffectRuntime::Impl::uniform_count() const {
 }
 
 bool MSEffectRuntime::Impl::uniform_handle(std::size_t index, uint64_t *handle) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::size_t seen = 0;
 
    for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
@@ -2754,6 +2902,7 @@ bool MSEffectRuntime::Impl::uniform_handle(std::size_t index, uint64_t *handle) 
 
 bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *view,
                                        std::vector<MSEffectAnnotationView> *annotations) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::size_t seen = 0;
 
    for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
@@ -2792,11 +2941,13 @@ bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *v
 }
 
 std::size_t MSEffectRuntime::Impl::technique_count() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    return technique_order.size();
 }
 
 bool MSEffectRuntime::Impl::technique_at(std::size_t index, MSEffectTechniqueView *view,
                                          std::vector<MSEffectAnnotationView> *annotations) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    if (index >= technique_order.size()) {
       return false;
    }
@@ -2856,6 +3007,7 @@ bool MSEffectRuntime::Impl::technique_at(std::size_t index, MSEffectTechniqueVie
 }
 
 bool MSEffectRuntime::Impl::move_technique(uint64_t handle, uint64_t target_handle) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    size_t source_effect = 0;
    size_t source_technique = 0;
    size_t target_effect = 0;
@@ -2883,6 +3035,7 @@ bool MSEffectRuntime::Impl::move_technique(uint64_t handle, uint64_t target_hand
 }
 
 bool MSEffectRuntime::Impl::set_technique_enabled_handle(uint64_t handle, bool enabled) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    size_t effect_index = 0;
    size_t technique_index = 0;
 
@@ -2899,6 +3052,7 @@ bool MSEffectRuntime::Impl::set_technique_order(const uint64_t *handles, std::si
       return false;
    }
 
+   std::lock_guard<std::recursive_mutex> lock(mutex);
    std::vector<std::pair<size_t, size_t>> order;
 
    for (std::size_t index = 0; index < count; index++) {
@@ -2939,6 +3093,7 @@ void MSEffectRuntime::shutdown() {
 }
 
 void MSEffectRuntime::set_settings(MSEffectRuntimeSettings settings) {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    impl_->settings = std::move(settings);
    impl_->preset_path = impl_->settings.preset_path;
    impl_->has_preset = !impl_->preset_path.empty() && fs::exists(impl_->preset_path);
@@ -2953,6 +3108,7 @@ const MSEffectRuntimeSettings &MSEffectRuntime::settings() const {
 }
 
 void MSEffectRuntime::set_performance_mode(bool enabled) {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    if (impl_->settings.performance_mode == enabled) {
       return;
    }
@@ -2970,19 +3126,40 @@ bool MSEffectRuntime::load_effects(uint32_t width, uint32_t height, std::string 
 }
 
 void MSEffectRuntime::release_frame_targets() {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    impl_->color_source.Reset();
    impl_->backbuffer_rtv.Reset();
    impl_->color_srv.Reset();
    impl_->depth_source.Reset();
    impl_->depth_srv.Reset();
+   impl_->backbuffer_dirty = false;
 }
 
 bool MSEffectRuntime::effects_ready() const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    return impl_->effects_loaded;
+}
+
+bool MSEffectRuntime::compiling() const {
+   return impl_->compile_active.load(std::memory_order_acquire);
+}
+
+uint32_t MSEffectRuntime::compile_remaining() const {
+   const uint32_t total = impl_->compile_total.load(std::memory_order_acquire);
+   const uint32_t done = impl_->compile_done.load(std::memory_order_acquire);
+   return total > done ? total - done : 0;
+}
+
+uint32_t MSEffectRuntime::compile_total() const {
+   return impl_->compile_total.load(std::memory_order_acquire);
 }
 
 void MSEffectRuntime::reload() {
    impl_->reload();
+}
+
+bool MSEffectRuntime::take_reload_request() {
+   return impl_->take_reload_request();
 }
 
 bool MSEffectRuntime::effects_enabled() const {
@@ -3032,6 +3209,7 @@ bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const 
 
 bool MSEffectRuntime::uniform_annotations(uint64_t handle,
                                           std::vector<MSEffectAnnotationView> *annotations) const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    size_t effect_index = 0;
    size_t uniform_index = 0;
 
@@ -3051,6 +3229,7 @@ bool MSEffectRuntime::uniform_annotations(uint64_t handle,
 }
 
 bool MSEffectRuntime::get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    size_t effect_index = 0;
    size_t uniform_index = 0;
 
@@ -3073,6 +3252,7 @@ bool MSEffectRuntime::get_uniform_bytes(uint64_t handle, void *data, std::size_t
 }
 
 bool MSEffectRuntime::set_uniform_bytes(uint64_t handle, const void *data, std::size_t bytes) {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    size_t effect_index = 0;
    size_t uniform_index = 0;
 
@@ -3094,6 +3274,7 @@ bool MSEffectRuntime::set_uniform_bytes(uint64_t handle, const void *data, std::
 }
 
 bool MSEffectRuntime::reset_uniform(uint64_t handle) {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    size_t effect_index = 0;
    size_t uniform_index = 0;
 
@@ -3117,6 +3298,7 @@ bool MSEffectRuntime::technique_at(std::size_t index, MSEffectTechniqueView *vie
 
 bool MSEffectRuntime::technique_annotations(uint64_t handle,
                                             std::vector<MSEffectAnnotationView> *annotations) const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    size_t effect_index = 0;
    size_t technique_index = 0;
 
@@ -3176,6 +3358,7 @@ bool MSEffectRuntime::load_preset(const fs::path &path, std::string *errors) {
       return false;
    }
 
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    impl_->preset = std::move(loaded);
    impl_->preset_path = path;
    impl_->has_preset = true;
@@ -3189,6 +3372,7 @@ bool MSEffectRuntime::save_preset(const fs::path &path, std::string *errors) con
 }
 
 bool MSEffectRuntime::preset_loaded() const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    return impl_->has_preset;
 }
 

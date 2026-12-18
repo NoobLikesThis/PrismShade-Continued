@@ -14,7 +14,7 @@ targets = [
     "attached to Roblox", "MVFrameMap-", "RobloxPlayerBeta",
     "No DLL shared block", "OpenProcess", "NtCreateThreadEx",
     "LoadLibrary", "GetProcAddress", "VirtualAlloc", "CreateRemoteThread",
-    "QueueUserAPC", "SetThreadContext", "WriteProcessMemory", "ReShade",
+    "QueueUserAPC", "SetThreadContext", "WriteProcessMemory",
 ]
 
 wanted = {}

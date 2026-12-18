@@ -44,15 +44,55 @@ public:
       sourceWidth_ = width;
       sourceHeight_ = height;
       // Scaling in either direction: up needs a sharpen, down needs a real filter
-      // or it aliases.
-      upscale_ = width != 0 && height != 0 && (width != width_ || height != height_);
-      downscale_ = width != 0 && height != 0 && width > width_;
+      // or it aliases. The two passes are mutually exclusive.
+      const bool valid = width != 0 && height != 0;
+      downscale_ = valid && (width > width_ || height > height_);
+      upscale_ = valid && !downscale_ && (width != width_ || height != height_);
    }
    // Frame generation: present an interpolated frame before each real one, so the
    // display sees two per captured frame. Capped at 2x by design - past that the
    // ghosting costs more than the smoothness buys.
-   void set_frame_generation(bool enabled) { frameGeneration_ = enabled; }
+   void set_frame_generation(bool enabled)
+   {
+      frameGeneration_ = enabled;
+      if (!enabled) {
+         previousColor_.Reset();
+         previousColorView_.Reset();
+      }
+   }
+   // The scene viewport the client rendered the 3D depth into, in depth-target
+   // pixels (dynamic resolution: top-left sub-rect of a full-size target).
+   void set_scene_depth_rect(std::uint64_t left, std::uint64_t top,
+      std::uint64_t right, std::uint64_t bottom)
+   {
+      if (right <= left || bottom <= top || pairedDepthWidth_ == 0 || pairedDepthHeight_ == 0) {
+         depthRectUV_[0] = 0.0f;
+         depthRectUV_[1] = 0.0f;
+         depthRectUV_[2] = 1.0f;
+         depthRectUV_[3] = 1.0f;
+         return;
+      }
+      if (right > pairedDepthWidth_) right = pairedDepthWidth_;
+      if (bottom > pairedDepthHeight_) bottom = pairedDepthHeight_;
+      if (right <= left || bottom <= top) {
+         depthRectUV_[0] = 0.0f;
+         depthRectUV_[1] = 0.0f;
+         depthRectUV_[2] = 1.0f;
+         depthRectUV_[3] = 1.0f;
+         return;
+      }
+      const float width = static_cast<float>(pairedDepthWidth_);
+      const float height = static_cast<float>(pairedDepthHeight_);
+      depthRectUV_[0] = static_cast<float>(left) / width;
+      depthRectUV_[1] = static_cast<float>(top) / height;
+      depthRectUV_[2] = static_cast<float>(right - left) / width;
+      depthRectUV_[3] = static_cast<float>(bottom - top) / height;
+   }
    bool frame_generation() const { return frameGeneration_; }
+   // Whether the last draw actually issued the interpolated Present. With
+   // PrismShade effects on, each Present runs the effect chain, so the extra
+   // Present is skipped while one Present alone fills the frame budget.
+   bool frame_generation_active() const { return lastInterpolated_; }
    // What the swapchain actually is. A menu laid out for one size and presented at
    // another is the shape of a resize report.
    void present_size(UINT &width, UINT &height) const
@@ -64,6 +104,19 @@ public:
    UINT window_height() const { return windowHeight_; }
    // The chain the engine attaches to, after initialize() has created it.
    IDXGISwapChain *swapchain() const { return swap_.Get(); }
+   // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
+   using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
+   void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
+   // The menu draws on the back buffer the overlay just composed.
+   using DrawMenuFn = void (*)(ID3D11Texture2D *);
+   void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
+   // Called by the overlay after draw(): draws the menu on the back buffer.
+   void draw_menu();
+   // Presents the menu on its own when no captured frame was drawn this pass.
+   void present();
+   // The device and context the engine is initialised on.
+   ID3D11Device *engine_device() const { return device_.Get(); }
+   ID3D11DeviceContext *engine_context() const { return context_.Get(); }
    bool upload_depth(const DepthHeader &header, const std::vector<float> &pixels);
    // Takes the game's own depth surface as a shared GPU texture: opened on this
    // device, sampled directly, and bound to the DEPTH semantic in place of a
@@ -79,24 +132,11 @@ public:
    // to the window at once and DWM shows the newest at its next composition,
    // which is how the window capture path, paced by the frames it receives,
    // keeps a frame from waiting a refresh before it is presented.
-   // `exposeDriverDepth` is false while ReShade's own effects are on: the depth
+   // `exposeDriverDepth` is false while PrismShade's own effects are on: the depth
    // attachment is left unbound then, so the driver's filter module has nothing
-   // to spend its depth passes on. ReShade's effects still get the client's
+   // to spend its depth passes on. PrismShade's effects still get the client's
    // surface through the add-on's own binding.
    bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
-   // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
-   using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
-   void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
-   // The menu draws on the back buffer the overlay just composed.
-   using DrawMenuFn = void (*)(ID3D11Texture2D *);
-   void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
-   // Called by the overlay after draw(); draws the menu on the back buffer.
-   void draw_menu();
-   // Presents the menu on its own when no captured frame was drawn this pass.
-   void present();
-   // The device and context the engine is initialised on.
-   ID3D11Device *engine_device() const { return device_.Get(); }
-   ID3D11DeviceContext *engine_context() const { return context_.Get(); }
    bool check_color();
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.
@@ -106,11 +146,11 @@ public:
    bool read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
    // BGRA rows, top down, from any texture on this device - the recorder uses it
    // to read the overlay's own presented window, which is the only surface that
-   // carries ReShade's effects.
+   // carries PrismShade's effects.
    bool read_texture(ID3D11Texture2D *texture, std::vector<std::uint8_t> &bgra, UINT &width, UINT &height);
    ID3D11Device *device() const { return device_.Get(); }
    // The depth-stencil the overlay writes this frame, as a shader resource so
-   // the ReShade add-on can bind it to the DEPTH semantic and effects sample it
+   // the PrismShade add-on can bind it to the DEPTH semantic and effects sample it
    // directly instead of guessing which draw carried the game's own depth.
    ID3D11ShaderResourceView *depth_shader_view() const
    {
@@ -122,7 +162,7 @@ public:
       // depth the client just published. An effect that reads depth (a rim light,
       // an AO pass) would draw against the next frame and sit one edge off. The
       // mirror below keeps the pair on the same frame.
-      // While ReShade's effects are on the driver attachment is withheld, so the
+      // While PrismShade's effects are on the driver attachment is withheld, so the
       // held copy is no longer refreshed: handing it to an effect would blur
       // against the frame that was up when effects were switched on.  Effects
       // get the live surface; the held copy is the driver's timing, kept for
@@ -130,18 +170,28 @@ public:
       // With the colour one capture behind, the matching depth is the held
       // copy - and it is refreshed every frame now, whether the attachment is
       // exposed or not, so it is no longer the frozen frame that broke DOF.
-      if (directColour_) return outputDepthSrv_.Get();
-      // The ring presents the client's current frame, so its depth is the
-      // current one too; only the capture path needs the held pair.
-      if (!directColour_ && upscale_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
+      // Client colour: the shared surface is the client's own depth for the frame
+      // being drawn, sampled with the output's UVs, so it is aligned at any scale -
+      // softer only when the game renders smaller, never a frame out. The attachment
+      // is a resampled copy of it and the held copy is a frame older; neither is both
+      // present and aligned once the game upscales.
+      // Client colour pairs its own depth surface with the colour slot; the
+      // attachment holds that paired depth resampled to the output, never the
+      // live shared depth or a capture-era held copy.
+      if (clientColour_) return outputDepthSrv_.Get();
+      if (directColour_ && sharedDepthSrv_ != nullptr) return sharedDepthSrv_.Get();
+      if (!directColour_ && previousDepthValid_ && previousDepthSrv_ != nullptr) {
          return previousDepthSrv_.Get();
       }
       return outputDepthSrv_.Get();
    }
+   // True when depth_shader_view() is a real surface the add-on can bind.
+   bool depth_shader_ready() const { return depth_shader_view() != nullptr; }
    // Whether a GPU-sampled frame of that depth passed validation, so the menu
    // can say the depth is real instead of guessing from a header.
    bool depth_validated() const { return probe_.validated(); }
-   // Whether DXGI accepted a frame queue of one.
+   // Whether DXGI accepted the two-frame queue (both frame-generation
+   // Presents fit without serialising; one made Present block).
    bool frame_latency_limited() const { return frameLatencyLimited_; }
    HRESULT last_result() const { return lastResult_; }
    // Presents issued since start-up: with frame generation on this is twice the
@@ -150,11 +200,22 @@ public:
    UINT last_depth_bands() const { return lastDepthBands_; }
    bool last_depth_copied() const { return lastDepthCopied_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
+   // Milliseconds the last Present call itself blocked.  Timing only: the draw
+   // average already contains it, and the split names which side is the ceiling.
+   double present_call_ms() const { return presentCallMs_; }
+   // Import accounting: how often the overlay called, how often it got a key,
+   // and how often the keyed mutex refused.  A gap here is the fps ceiling.
+   std::uint64_t import_calls() const { return importCalls_; }
+   std::uint64_t import_ok() const { return importOk_; }
+   std::uint64_t import_busy() const { return importBusy_; }
+   std::uint64_t effects_runs() const;
 
 private:
    bool service_color_ring();
    bool acquire_ring_color();
    void release_ring_color();
+   bool ensure_postfx_targets();
+   void reset_postfx_targets();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -164,21 +225,23 @@ private:
    Pointer<IDXGISwapChain1> swap_;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
+   Pointer<ID3D11PixelShader> pixelPoint_;
+   Pointer<ID3D11PixelShader> pixelPointDepth_;
+   Pointer<ID3D11PixelShader> pixelFinal_;
    Pointer<ID3D11SamplerState> sampler_;
+   Pointer<ID3D11SamplerState> pointSampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
    Pointer<ID3D11DepthStencilState> depthState_;
    // Depth already written by copying the client's surface in, so the shader's
    // own SV_Depth write must not overwrite it.
    Pointer<ID3D11DepthStencilState> depthKeepState_;
+   // Depth disabled entirely for the colour-only final passes.
+   Pointer<ID3D11DepthStencilState> depthOffState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
    Pointer<ID3D11Texture2D> outputDepth_;
-   // The menu renders here, never into the swap-chain buffer: a menu holding a
-   // back-buffer view made ResizeBuffers fail with DXGI_ERROR_INVALID_CALL.
-   Pointer<ID3D11Texture2D> menuTexture_;
    // Static: a renderer is recreated when the adapter or the mode changes, and
-   // the bindings must survive that - a per-instance pointer left the loop
-   // drawing with no menu and no engine.
+   // the bindings must survive that.
    static inline DrawFrameFn drawFrame_ = nullptr;
    static inline DrawMenuFn drawMenu_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
@@ -205,14 +268,56 @@ private:
    Pointer<ID3D11Texture2D> shared_;
    Pointer<IDXGIKeyedMutex> ownership_;
    Pointer<ID3D11Texture2D> color_;
+   // True when the client renders at one resolution and presents at another: the
+   // game's own upscaler, not the overlay's supersampling. The depth surface then
+   // has the render size while the colour on screen has the output size, and the
+   // held copy is the one that matches the client's own frame.
+   bool clientScaled_ = false;
    Pointer<ID3D11ShaderResourceView> colorView_;
-   // One black pixel, sampled when no frame has arrived. ReShade draws its menu
+   // The client publishes colour into two alternating shared surfaces so its
+   // copy never waits on this side.  Each one is opened once and kept.
+   struct ColourSlot {
+      std::uint64_t handle = 0;
+      std::uint64_t lastIndex = 0;
+      Pointer<ID3D11Texture2D> shared;
+      Pointer<IDXGIKeyedMutex> ownership;
+      Pointer<ID3D11ShaderResourceView> sharedView;
+      // The depth surface from the same stub ring slot, published with this
+      // colour handle: both describe one client frame.
+      std::uint64_t depthHandle = 0;
+      UINT depthWidth = 0;
+      UINT depthHeight = 0;
+      Pointer<ID3D11Texture2D> depthShared;
+      Pointer<ID3D11ShaderResourceView> depthView;
+   };
+   ColourSlot colourSlots_[5];
+   // MV's shape: the key is taken before sampling and released after the draw,
+   // so the surface is sampled in place instead of copied into our own texture.
+   Pointer<IDXGIKeyedMutex> heldColour_;
+   // The paired depth surface of the client frame currently imported.
+   Pointer<ID3D11Texture2D> pairedDepthTexture_;
+   Pointer<ID3D11ShaderResourceView> pairedDepthSrv_;
+   UINT pairedDepthWidth_ = 0;
+   UINT pairedDepthHeight_ = 0;
+   float depthRectUV_[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+   void release_held_colour();
+   // One black pixel, sampled when no frame has arrived. PrismShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;
    Pointer<ID3D11ShaderResourceView> blankView_;
    // The previous captured frame, for the interpolated present.
    Pointer<ID3D11Texture2D> previousColor_;
    Pointer<ID3D11ShaderResourceView> previousColorView_;
+   // Post-effect targets for manual PrismShade rendering: the effect chain runs
+   // once into one of these, then the upscaler and frame-generation blend read
+   // the effected frames instead of re-running PrismShade on every Present.
+   Pointer<ID3D11Texture2D> postFxTexture_[2];
+   Pointer<ID3D11ShaderResourceView> postFxView_[2];
+   Pointer<ID3D11RenderTargetView> postFxTarget_[2];
+   Pointer<ID3D11RenderTargetView> postFxTargetSrgb_[2];
+   int postFxCurrent_ = 0;
+   bool postFxPreviousValid_ = false;
+   bool postFxReady_ = false;
    // The interpolated present is a cross-fade of two frames, so anything that
    // moved ghosts. A 32x32 crop of the centre is read back once per frame and
    // the extra present is only made while that crop barely changed.
@@ -225,7 +330,19 @@ private:
    float motion_ = 255.0f;
    bool haveMotion_ = false;
    bool interpolation_safe();
+   bool ensure_previous_color();
+   // Shape of color_, updated where the source texture is set, so the per-frame
+   // lazy copy check does not issue two COM GetDesc calls every frame.
+   UINT colorWidth_ = 0;
+   UINT colorHeight_ = 0;
+   DXGI_FORMAT colorFormat_ = DXGI_FORMAT_UNKNOWN;
+   bool previousColorPresent_ = false;
+   UINT previousColorWidth_ = 0;
+   UINT previousColorHeight_ = 0;
+   DXGI_FORMAT previousColorFormat_ = DXGI_FORMAT_UNKNOWN;
    bool frameGeneration_ = false;
+   std::uint64_t colorSequence_ = 0;
+   std::uint64_t lastDrawnSequence_ = 0;
    bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;
@@ -235,6 +352,14 @@ private:
    Pointer<ID3D11Texture2D> controlDepthReadback_;
    std::uint64_t sharedHandle_ = 0;
    std::uint64_t copiedIndex_ = 0;
+   double presentCallMs_ = 0.0;
+   // Smoothed client frame interval, from successful colour imports.
+   double sourceIntervalMs_ = 0.0;
+   unsigned long long lastImportTick_ = 0;
+   bool lastInterpolated_ = false;
+   std::uint64_t importCalls_ = 0;
+   std::uint64_t importOk_ = 0;
+   std::uint64_t importBusy_ = 0;
    std::uint64_t presented_ = 0;
    UINT lastDepthBands_ = 0;
    bool lastDepthCopied_ = false;
@@ -246,6 +371,9 @@ private:
    UINT sourceWidth_ = 0;
    UINT sourceHeight_ = 0;
    bool upscale_ = false;
+   // Output sharpening requested through outputHeight: applied at the window's
+   // own resolution instead of growing the swapchain and paying 1.78x effect cost.
+   bool sharpenOutput_ = false;
    // The capture is larger than the output: a downscale is a supersample, so it
    // must be filtered rather than point-sampled.
    bool downscale_ = false;
@@ -270,6 +398,8 @@ private:
    int ringHeld_ = -1;
    bool ringLive_ = false;
    bool directColour_ = false;
+   // True while the colour source is the client's shared surface (import_color).
+   bool clientColour_ = false;
    bool exposeDepth_ = true;
    long ringError_ = 0;
    std::uint64_t ringRequests_ = 0;
@@ -277,7 +407,7 @@ private:
    std::uint64_t ringClientEntries_ = 0;
 };
 
-// Cross-module handoff for the ReShade add-on, which runs in this same process
+// Cross-module handoff for the PrismShade add-on, which runs in this same process
 // but cannot see this object.  Returns the live depth view, or null once the
 // overlay is gone, so a stale add-on frame binds nothing rather than a dead
 // resource.

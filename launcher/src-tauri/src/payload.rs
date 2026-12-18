@@ -1,18 +1,19 @@
-﻿use std::fs;
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-// A single-file build: the kit's files are zipped and appended to the launcher's
-// own image, past the end of the PE. Explorer shows one executable, the file still
-// runs as itself, and the kit never sits on disk until this code puts it there.
+// A single-file build: the kit's files are zipped inside the launcher's own image
+// in a read-only `.pskit` PE section (with the older appended-trailer form still
+// read as a fallback). Explorer shows one executable, the file still runs as
+// itself, and the kit never sits on disk until this code puts it there.
 //
-// Trailer at the very end of the image:
+// Legacy trailer fallback at the end of the image:
 //
 //     [zip payload][size as u64 little endian][b"PRISMSHADEKIT001"]
 //
-// Reading it needs the path of the running executable, so it survives being copied,
-// renamed, or installed by an installer that rewrites the outer file.
+// Reading either form needs the path of the running executable, so it survives
+// being copied, renamed, or installed by an installer that rewrites the outer file.
 
 const MAGIC: &[u8; 16] = b"PRISMSHADEKIT001";
 
@@ -148,7 +149,7 @@ pub(crate) fn target_folder() -> Option<PathBuf> {
    Some(base.join("PrismShade").join("kit"))
 }
 
-// Presets and ReShade's ini live in the kit, and the kit is deleted on exit. The
+// Presets and the engine ini live in the kit, and the kit is deleted on exit. The
 // look is the one thing in there a person made, so it is copied out first and put
 // back after the next extraction.
 fn preset_store() -> Option<PathBuf> {
@@ -156,30 +157,95 @@ fn preset_store() -> Option<PathBuf> {
    Some(base.join("PrismShade").join("presets"))
 }
 
-fn keep_presets(folder: &Path) {
-   let Some(store) = preset_store() else { return };
-   let _ = fs::create_dir_all(&store);
+// These are written by the payload and the launcher for each build and session.
+// Keeping or restoring an old copy would override the new build's settings (for
+// example, an old SkipLoadingDisabledEffects=0 coming back).
+fn is_generated_config(name: &str) -> bool {
+   ["prismshadeengine.ini", "prismshadeengine2.ini", "session.ini"]
+      .iter()
+      .any(|generated| name.eq_ignore_ascii_case(generated))
+}
+
+fn key_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+   let bytes = line.as_bytes();
+   let key = key.as_bytes();
+   if bytes.len() >= key.len() && bytes[..key.len()].eq_ignore_ascii_case(key) {
+      Some(&line[key.len()..])
+   } else {
+      None
+   }
+}
+
+fn preset_path_value(text: &str) -> Option<String> {
+   for line in text.lines() {
+      let trimmed = line.trim();
+      if let Some(rest) = key_value(trimmed, "presetpath=") {
+         let value = rest.trim().trim_matches('"').replace('/', "\\");
+         let name = value.rsplit('\\').next().unwrap_or("").trim();
+         if !name.is_empty() && name.to_ascii_lowercase().ends_with(".ini") {
+            return Some(name.to_string());
+         }
+      }
+   }
+   None
+}
+
+fn preferred_preset(store: &Path) -> Option<String> {
+   if let Ok(text) = fs::read_to_string(store.join("preset-path.txt")) {
+      let value = text.trim().replace('/', "\\");
+      let name = value.rsplit('\\').next().unwrap_or("").trim();
+      if !name.is_empty() && name.to_ascii_lowercase().ends_with(".ini") {
+         return Some(name.to_string());
+      }
+   }
+   // Stores written before preset-path.txt still carry the last PrismShadeEngine.ini;
+   // read only its PresetPath value, never the rest of the file.
+   fs::read_to_string(store.join("PrismShadeEngine.ini")).ok().and_then(|text| preset_path_value(&text))
+}
+
+fn keep_presets_in(folder: &Path, store: &Path) {
    let Ok(entries) = fs::read_dir(folder) else { return };
    for entry in entries.flatten() {
       let path = entry.path();
       if path.extension().and_then(|value| value.to_str()) != Some("ini") {
          continue;
       }
-      if let Some(name) = path.file_name() {
-         let _ = fs::copy(&path, store.join(name));
+      let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
+      if let Ok(text) = fs::read_to_string(&path) {
+         if name.eq_ignore_ascii_case("PrismShadeEngine.ini") {
+            if let Some(preset) = preset_path_value(&text) {
+               let _ = fs::write(store.join("preset-path.txt"), format!("{preset}\n"));
+            }
+         }
       }
+      if is_generated_config(name) {
+         continue;
+      }
+      let _ = fs::copy(&path, store.join(name));
    }
+}
+
+fn restore_presets_in(store: &Path, folder: &Path) {
+   let Ok(entries) = fs::read_dir(store) else { return };
+   for entry in entries.flatten() {
+      let path = entry.path();
+      let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
+      if is_generated_config(name) {
+         continue;
+      }
+      let _ = fs::copy(&path, folder.join(name));
+   }
+}
+
+fn keep_presets(folder: &Path) {
+   let Some(store) = preset_store() else { return };
+   let _ = fs::create_dir_all(&store);
+   keep_presets_in(folder, &store);
 }
 
 fn restore_presets(folder: &Path) {
    let Some(store) = preset_store() else { return };
-   let Ok(entries) = fs::read_dir(&store) else { return };
-   for entry in entries.flatten() {
-      let path = entry.path();
-      if let Some(name) = path.file_name() {
-         let _ = fs::copy(&path, folder.join(name));
-      }
-   }
+   restore_presets_in(&store, folder);
 }
 
 // The kit only exists while the app runs. Called on the way out, after the
@@ -245,41 +311,28 @@ pub fn kit() -> Option<PathBuf> {
 
          // Unpacked, and the plaintext buffer is wiped by `Wiped` however this
          // returns. The extracted files are the only copy that outlives the call,
-         // because ReShade loads them from disk.
+         // because the engine loads them from disk.
          extract(&bytes, &folder).ok()?;
 
          let _ = fs::write(&stamp, &wanted);
          adopt_user_effects(&bytes, &folder);
-         configure_reshade_cache(&folder);
+         configure_engine_config(&folder);
          Some(folder)
       })
       .clone()
 }
 
-// ReShade keeps its preprocessed shader cache and its log inside the kit, and the
+// The engine keeps its preprocessed shader cache and its log inside the kit, and the
 // kit is temporary now. The cache is pointed at the profile so a launch does not
 // redo it, and effects the preset does not use are not compiled at all - the
 // library is hundreds of files, the look is a handful.
-fn configure_reshade_cache(folder: &Path) {
-   let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
-   let cache = base.join("PrismShade").join("reshade-cache");
-   let _ = fs::create_dir_all(&cache);
-   let ini = folder.join("ReShade.ini");
-   let Ok(text) = fs::read_to_string(&ini) else { return };
+//
+// The search paths stay inside the kit: user effects are visible through the
+// controller's hard-link mirror at `prismshade-shaders\Shaders\User` and
+// `prismshade-shaders\Textures\User`. One unquoted path per key - the engine
+// rejects a quoted semicolon-separated two-entry value with error 123.
+fn configure_engine_ini(text: &str, cache: &Path) -> String {
    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
-
-   for line in &mut lines {
-      let trimmed = line.trim_start().to_ascii_lowercase();
-      if trimmed.starts_with("intermediatecachepath=") {
-         *line = format!("IntermediateCachePath={}", cache.display());
-      } else if trimmed.starts_with("skiploadingdisabledeffects=") {
-         *line = "SkipLoadingDisabledEffects=1".to_string();
-      }
-   }
-
-   let has = |lines: &[String], key: &str| {
-      lines.iter().any(|line| line.trim_start().to_ascii_lowercase().starts_with(key))
-   };
    let insert_after_general = |lines: &mut Vec<String>, value: String| {
       if let Some(at) = lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[GENERAL]")) {
          lines.insert(at + 1, value);
@@ -289,14 +342,66 @@ fn configure_reshade_cache(folder: &Path) {
       }
    };
 
-   if !has(&lines, "intermediatecachepath=") {
-      insert_after_general(&mut lines, format!("IntermediateCachePath={}", cache.display()));
-   }
-   if !has(&lines, "skiploadingdisabledeffects=") {
-      insert_after_general(&mut lines, "SkipLoadingDisabledEffects=1".to_string());
+   for (key, replacement) in [
+      ("intermediatecachepath=", format!("IntermediateCachePath={}", cache.display())),
+      ("skiploadingdisabledeffects=", "SkipLoadingDisabledEffects=1".to_string()),
+      ("effectsearchpaths=", "EffectSearchPaths=.\\prismshade-shaders\\Shaders\\**".to_string()),
+      ("texturesearchpaths=", "TextureSearchPaths=.\\prismshade-shaders\\Textures\\**".to_string()),
+   ] {
+      let mut found = false;
+      for line in &mut lines {
+         if line.trim_start().to_ascii_lowercase().starts_with(key) {
+            *line = replacement.clone();
+            found = true;
+         }
+      }
+      if !found {
+         insert_after_general(&mut lines, replacement);
+      }
    }
 
-   let _ = fs::write(&ini, lines.join("\r\n"));
+   lines.join("\r\n")
+}
+
+fn configure_preset_path(text: &str, folder: &Path, store: &Path) -> String {
+   let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+   let current = preset_path_value(text);
+   let exists = |name: &str| folder.join(name).is_file();
+   let chosen = preferred_preset(store)
+      .filter(|name| exists(name))
+      .or_else(|| current.filter(|name| exists(name)))
+      .unwrap_or_else(|| "PrismShadePreset.ini".to_string());
+   let replacement = format!("PresetPath=.\\{chosen}");
+   let mut found = false;
+   for line in &mut lines {
+      let trimmed = line.trim();
+      if key_value(trimmed, "presetpath=").is_some() {
+         *line = replacement.clone();
+         found = true;
+      }
+   }
+   if !found {
+      if let Some(at) = lines.iter().position(|line| line.trim().eq_ignore_ascii_case("[GENERAL]")) {
+         lines.insert(at + 1, replacement);
+      } else {
+         lines.insert(0, "[GENERAL]".to_string());
+         lines.insert(1, replacement);
+      }
+   }
+   lines.join("\r\n")
+}
+
+fn configure_engine_config(folder: &Path) {
+   let Some(base) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+   let cache = base.join("PrismShade").join("prismshade-cache");
+   let _ = fs::create_dir_all(&cache);
+   let ini = folder.join("PrismShadeEngine.ini");
+   let Ok(text) = fs::read_to_string(&ini) else { return };
+   let store = base.join("PrismShade").join("presets");
+   let updated = configure_preset_path(&configure_engine_ini(&text, &cache), folder, &store);
+   if updated != text {
+      let _ = fs::write(&ini, updated);
+   }
 }
 
 // Writes the payload's files into a folder of the caller's choosing. The window
@@ -379,7 +484,7 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
    let keep = profile.join("PrismShade").join("user-effects");
    let pending = profile.join("PrismShade").join("pending-effects");
 
-   for root in [kit.join("reshade-shaders"), pending.clone()] {
+   for root in [kit.join("prismshade-shaders"), pending.clone()] {
       harvest(&shipped, &root, &keep);
    }
 
@@ -624,5 +729,79 @@ mod tests {
    fn an_image_without_a_payload_says_so() {
       // The test binary itself is a normal PE: no trailer, so no kit.
       assert!(payload_bytes().is_none());
+   }
+
+   #[test]
+   fn engine_ini_gets_single_unquoted_search_paths() {
+      let cache = Path::new(r"C:\Users\test\AppData\Local\PrismShade\prismshade-cache");
+      let text = "[GENERAL]\nEffectSearchPaths=\".\\prismshade-shaders\\Shaders\\**\";\"C:\\old\\user-effects\\Shaders\\**\"\nTextureSearchPaths=\".\\prismshade-shaders\\Textures\\**\";\"C:\\old\\user-effects\\Textures\\**\"\nIntermediateCachePath=C:\\old\\cache\nSkipLoadingDisabledEffects=0\n";
+      let updated = configure_engine_ini(text, cache);
+      let lines: Vec<&str> = updated.lines().collect();
+
+      assert!(lines.contains(&r"EffectSearchPaths=.\prismshade-shaders\Shaders\**"));
+      assert!(lines.contains(&r"TextureSearchPaths=.\prismshade-shaders\Textures\**"));
+      assert!(lines.contains(&r"IntermediateCachePath=C:\Users\test\AppData\Local\PrismShade\prismshade-cache"));
+      assert!(lines.contains(&"SkipLoadingDisabledEffects=1"));
+      for line in lines.iter().filter(|line| line.starts_with("EffectSearchPaths=") || line.starts_with("TextureSearchPaths=")) {
+         assert!(!line.contains('"'), "{line}");
+         assert!(!line.contains(';'), "{line}");
+      }
+      assert_eq!(configure_engine_ini(&updated, cache), updated);
+   }
+
+   #[test]
+   fn engine_ini_adds_missing_keys_after_general() {
+      let cache = Path::new(r"C:\cache");
+      let updated = configure_engine_ini("[GENERAL]\nOther=1\n", cache);
+      let lines: Vec<&str> = updated.lines().collect();
+
+      assert!(lines.contains(&r"EffectSearchPaths=.\prismshade-shaders\Shaders\**"));
+      assert!(lines.contains(&r"TextureSearchPaths=.\prismshade-shaders\Textures\**"));
+      assert!(lines.contains(&"IntermediateCachePath=C:\\cache"));
+      assert!(lines.contains(&"SkipLoadingDisabledEffects=1"));
+      assert_eq!(lines.iter().filter(|line| line.starts_with("EffectSearchPaths=")).count(), 1);
+      assert_eq!(configure_engine_ini(&updated, cache), updated);
+   }
+
+   #[test]
+   fn generated_configs_are_never_kept_or_restored() {
+      let base = std::env::temp_dir().join(format!("prismshade-presets-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let kit = base.join("kit");
+      let store = base.join("store");
+      fs::create_dir_all(&kit).unwrap();
+      fs::create_dir_all(&store).unwrap();
+
+      for name in ["PrismShadeEngine.ini", "PrismShadeEngine2.ini", "Session.ini", "PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini"] {
+         fs::write(kit.join(name), format!("kit {name}")).unwrap();
+      }
+      fs::write(kit.join("Shaders.fx"), "not a preset").unwrap();
+      keep_presets_in(&kit, &store);
+
+      assert!(!store.join("PrismShadeEngine.ini").exists());
+      assert!(!store.join("PrismShadeEngine2.ini").exists());
+      assert!(!store.join("Session.ini").exists());
+      assert!(!store.join("Shaders.fx").exists());
+      for name in ["PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini"] {
+         assert!(store.join(name).is_file(), "{name}");
+      }
+
+      // A store left by an older build can still hold the generated configs;
+      // restore ignores them and leaves the fresh payload files alone.
+      fs::write(store.join("PrismShadeEngine.ini"), "old config").unwrap();
+      fs::write(store.join("session.ini"), "old session").unwrap();
+      fs::write(store.join("PRISMSHADEENGINE2.INI"), "old config 2").unwrap();
+      let fresh = base.join("fresh");
+      fs::create_dir_all(&fresh).unwrap();
+      fs::write(fresh.join("PrismShadeEngine.ini"), "new config").unwrap();
+      fs::write(fresh.join("Session.ini"), "new session").unwrap();
+      restore_presets_in(&store, &fresh);
+
+      assert_eq!(fs::read_to_string(fresh.join("PrismShadeEngine.ini")).unwrap(), "new config");
+      assert_eq!(fs::read_to_string(fresh.join("Session.ini")).unwrap(), "new session");
+      assert!(!fresh.join("PrismShadeEngine2.ini").exists());
+      assert!(!fresh.join("PRISMSHADEENGINE2.INI").exists());
+      assert_eq!(fs::read_to_string(fresh.join("PrismShadePreset.ini")).unwrap(), "kit PrismShadePreset.ini");
+      let _ = fs::remove_dir_all(&base);
    }
 }

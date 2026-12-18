@@ -17,6 +17,7 @@
 
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <mmsystem.h>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -46,6 +47,10 @@ static HWND targetWindow = nullptr;
 static UINT inputKey = VK_HOME;
 static UINT inputModifiers = MOD_CONTROL;
 static bool inputChordChanged = false;
+// The add-on owns the overlay key whenever it posts the chord: it registers
+// the key itself and drives OverlayInputOn/Off from the visible menu. The
+// overlay's own hotkey and poll are the no-addon fallback only.
+static bool addonControlsInput = false;
 static bool inputHotkeyRegistered = false;
 static bool inputFailureLogged = false;
 static UINT overlayMessage = 0;
@@ -66,13 +71,42 @@ static bool pacingChanged = false;
 // Set once at start-up from PRISMSHADE_OUTPUT.
 static UINT outputHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
-// post-processing. ReShade's effects and the driver's filters are both
+// post-processing. PrismShade's effects and the driver's filters are both
 // full-screen chains on this swapchain, so only one of them runs at a time.
 static bool driverDepthExposed = true;
 // One notice per process, not one per frame.
 static bool depthNoticeLogged = false;
 static OverlayFrameCounters counters;
 static OverlayDepthStatus sceneDepthStatus = OverlayDepthStatus::unknown;
+// Set by window messages that can move, resize or rescale the overlay; the
+// render loop aligns on the next pass and clears it after its own SetWindowPos.
+static bool overlayAlignmentDirty = true;
+
+// process_window() enumerates every top-level window; polling it on every pass
+// was a large slice of the overlay loop. Cache the result and refresh it on a
+// short cadence, immediately when the window dies or the foreground changes.
+struct TargetWindowPoll {
+   DWORD pid = 0;
+   HWND window = nullptr;
+   HWND foreground = nullptr;
+   ULONGLONG checkedAt = 0;
+   bool refreshed = false;
+
+   HWND poll(DWORD wantedPid, ULONGLONG now)
+   {
+      const HWND currentForeground = GetForegroundWindow();
+      refreshed = false;
+      if (pid != wantedPid || now - checkedAt >= 200
+         || (window != nullptr && !IsWindow(window)) || foreground != currentForeground) {
+         window = process_window(wantedPid);
+         pid = wantedPid;
+         foreground = currentForeground;
+         checkedAt = now;
+         refreshed = true;
+      }
+      return window;
+   }
+};
 
 // Written by the VEH so it survives re-entry and async calls.
 static FILE *g_crashLog = nullptr;
@@ -125,7 +159,7 @@ static double steady_seconds()
 constexpr double kLongestPaceWaitSeconds = 0.01;
 // A due time nearer than this is not worth a timer.
 constexpr double kShortestPaceWaitSeconds = 0.0005;
-constexpr ULONGLONG kRefreshCheckMilliseconds = 2000;
+constexpr ULONGLONG kRefreshCheckMilliseconds = 1000;
 
 // The refresh interval of the display showing `window`; 60 Hz when Windows
 // does not say.
@@ -365,6 +399,8 @@ static UINT requested_output_height()
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
+
+
 static bool near_byte(unsigned char observed, unsigned char expected)
 {
    return observed >= expected ? observed - expected <= 8 : expected - observed <= 8;
@@ -466,6 +502,13 @@ static void switch_input(HWND window, bool wanted)
 // This handles physical keyboard input even when WM_HOTKEY is not delivered.
 static void poll_input_shortcut(HWND window)
 {
+   if (addonControlsInput) return;
+   // The registered WM_HOTKEY path handles real presses; this poll is the
+   // fallback, so 60 Hz is plenty and saves five GetAsyncKeyState calls a pass.
+   static ULONGLONG lastPoll = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (lastPoll != 0 && now - lastPoll < 16) return;
+   lastPoll = now;
    const auto down = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
    const bool modifiers = down(VK_CONTROL) == ((inputModifiers & MOD_CONTROL) != 0)
       && down(VK_SHIFT) == ((inputModifiers & MOD_SHIFT) != 0)
@@ -482,6 +525,14 @@ static void poll_input_shortcut(HWND window)
 // hidden; a new chord from the add-on replaces the old one at once.
 static void sync_input_hotkey(HWND window, bool shown, FILE *log)
 {
+   if (addonControlsInput) {
+      if (inputHotkeyRegistered) {
+         UnregisterHotKey(window, OverlayInputHotkey);
+         inputHotkeyRegistered = false;
+      }
+      inputChordChanged = false;
+      return;
+   }
    if (inputChordChanged) {
       if (inputHotkeyRegistered) UnregisterHotKey(window, OverlayInputHotkey);
       inputHotkeyRegistered = false;
@@ -511,6 +562,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
 {
    if (message == WM_CLOSE) { DestroyWindow(window); return 0; }
    if (message == WM_DESTROY) { PostQuitMessage(0); return 0; }
+   if (message == WM_DISPLAYCHANGE || message == WM_DPICHANGED || message == WM_WINDOWPOSCHANGED
+      || message == WM_SIZE || message == WM_DWMCOMPOSITIONCHANGED) {
+      overlayAlignmentDirty = true;
+   }
    if (message == WM_HOTKEY && key == static_cast<WPARAM>(OverlayInputHotkey)) {
       if (inputShortcut.message(true)) switch_input(window, !editing);
       return 0;
@@ -520,6 +575,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          inputKey = static_cast<UINT>(data & 0xFFFF);
          inputModifiers = static_cast<UINT>((data >> 16) & 0xFFFF);
          inputChordChanged = true;
+         addonControlsInput = true;
       } else if (key == OverlayInputOn || key == OverlayInputOff) {
          switch_input(window, key == OverlayInputOn);
       } else if (key == OverlayFramePacing) {
@@ -531,7 +587,7 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          pacer.configure(pacing, pacingRate);
          pacingChanged = true;
       } else if (key == OverlayDriverDepth) {
-         // The add-on re-states this whenever ReShade's effect state is set. Writing
+         // The add-on re-states this whenever PrismShade's effect state is set. Writing
          // the same line every time buried the one line a failed depth session needs,
          // so the log only moves when the answer does.
          const bool expose = data != 0;
@@ -613,10 +669,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-// ReShade saves a screenshot beside the game executable by default, which is this
+// PrismShade saves a screenshot beside the game executable by default, which is this
 // ephemeral kit, so the file vanished with the session. The pack writes the path
-// into the staged ReShade.ini, but a saved preset restored over the kit can bring
-// an older ini without it - so it is ensured here, before ReShade reads the file.
+// into the staged PrismShadeEngine.ini, but a saved preset restored over the kit can bring
+// an older ini without it - so it is ensured here, before PrismShade reads the file.
 static void ensure_screenshot_path(const std::filesystem::path &ini)
 {
    std::error_code error;
@@ -625,16 +681,75 @@ static void ensure_screenshot_path(const std::filesystem::path &ini)
    if (!in) return;
    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
    in.close();
-   if (text.find("ScreenshotPath") != std::string::npos) return;
-   const std::string line = "ScreenshotPath=%USERPROFILE%\\Pictures\\PrismShade\r\n";
-   const std::size_t section = text.find("[SCREENSHOT]");
-   if (section != std::string::npos) {
-      text.insert(section + std::strlen("[SCREENSHOT]"), "\r\n" + line);
-   } else {
-      text += "\r\n[SCREENSHOT]\r\n" + line;
+   const std::string wanted = "SavePath=%USERPROFILE%\\Pictures\\PrismShade";
+   const std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
+   std::vector<std::string> lines;
+   std::size_t at = 0;
+   while (at <= text.size()) {
+      const std::size_t end = text.find('\n', at);
+      std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      lines.push_back(line);
+      if (end == std::string::npos) break;
+      at = end + 1;
+   }
+   bool inScreenshot = false;
+   bool foundSection = false;
+   bool hasSavePath = false;
+   bool changed = false;
+   const auto starts_with_ci = [](const std::string &value, const char *prefix) {
+      const std::size_t length = std::strlen(prefix);
+      return value.size() >= length && _strnicmp(value.c_str(), prefix, length) == 0;
+   };
+   for (auto &line : lines) {
+      std::string trimmed = line;
+      const std::size_t begin = trimmed.find_first_not_of(" \t");
+      const std::size_t finish = trimmed.find_last_not_of(" \t");
+      trimmed = begin == std::string::npos ? std::string() : trimmed.substr(begin, finish - begin + 1);
+      if (!trimmed.empty() && trimmed.front() == '[') {
+         inScreenshot = starts_with_ci(trimmed, "[SCREENSHOT]");
+         if (inScreenshot) foundSection = true;
+         continue;
+      }
+      if (inScreenshot && starts_with_ci(trimmed, "savepath=")) {
+         hasSavePath = true;
+         std::string value = trimmed.substr(9);
+         const std::size_t valueBegin = value.find_first_not_of(" \t");
+         const std::size_t valueEnd = value.find_last_not_of(" \t");
+         value = valueBegin == std::string::npos ? std::string() : value.substr(valueBegin, valueEnd - valueBegin + 1);
+         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
+         if (value.empty() || value == ".\\" || value == "./") {
+            line = wanted;
+            changed = true;
+         }
+      }
+   }
+   if (!foundSection) {
+      if (!lines.empty() && !lines.back().empty()) lines.push_back("");
+      lines.push_back("[SCREENSHOT]");
+      lines.push_back(wanted);
+      changed = true;
+   } else if (!hasSavePath) {
+      for (std::size_t index = 0; index < lines.size(); ++index) {
+         std::string trimmed = lines[index];
+         const std::size_t begin = trimmed.find_first_not_of(" \t");
+         if (begin == std::string::npos) continue;
+         trimmed.erase(0, begin);
+         if (starts_with_ci(trimmed, "[SCREENSHOT]")) {
+            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(index + 1), wanted);
+            changed = true;
+            break;
+         }
+      }
+   }
+   if (!changed) return;
+   std::string output;
+   for (const auto &line : lines) {
+      output += line;
+      output += newline;
    }
    std::ofstream out(ini, std::ios::binary | std::ios::trunc);
-   if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+   if (out) out.write(output.data(), static_cast<std::streamsize>(output.size()));
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
@@ -643,9 +758,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    GetModuleFileNameW(nullptr, executable, 32768);
    const auto directory = std::filesystem::path(executable).parent_path();
    SetCurrentDirectoryW(directory.c_str());
+   // The feed thread waits on an event every few milliseconds.  Without a 1 ms
+   // timer period that wait rounds up to the 15.6 ms system tick, which capped
+   // the whole overlay at ~64 imports a second against a 240 fps client.
+   timeBeginPeriod(1);
    ProcessLog processLog(directory, L"overlay");
-   // The overlay hosts ReShade and the frame generation; it gets the same refusal
-   // checks as the controller, without the header wipe (ReShade reads them).
+   // The overlay hosts PrismShade and the frame generation; it gets the same refusal
+   // checks as the controller, without the header wipe (PrismShade reads them).
    prismshade::windows::spoof::attach_log(processLog.file());
    prismshade::windows::spoof::apply("overlay", false);
    FILE *log = processLog.file();
@@ -685,16 +804,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    const DWORD extended = preview ? 0 : OverlayExtendedStyle;
    const DWORD style = preview ? WS_OVERLAPPEDWINDOW : OverlayWindowStyle;
    HWND window = CreateWindowExW(extended, windowClass.lpszClassName,
-      captureCheck ? L"PrismShade window capture control" : preview ? L"PrismShade ReShade setup preview - Home opens ReShade" : L"PrismShade overlay",
+      captureCheck ? L"PrismShade window capture control" : preview ? L"PrismShade PrismShade setup preview - Home opens PrismShade" : L"PrismShade overlay",
       style, 100, 100, 960, 600, nullptr, nullptr, instance, nullptr);
    if (!window) { std::fprintf(log, "ERROR CreateWindowEx error=%lu\n", GetLastError()); return 1; }
 
-   // Keep our own window out of the capture. Windows.Graphics.Capture throttles a
-   // window it believes is occluded, and an overlay on top of the game is exactly
-   // that.
+   // Normal sessions stay capturable so Snipping Tool, PrintScreen and display
+   // capture/screenshare include the shader output. Our own capture (window or
+   // desktop fallback) excludes the overlay only while it is running, below.
    if (!preview) {
-      const BOOL excluded = SetWindowDisplayAffinity(window, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */);
-      std::fprintf(log, "CAPTURE overlay-excluded=%u\n", excluded ? 1U : 0U);
+      DWORD affinity = 0x00000011u;
+      if (!GetWindowDisplayAffinity(window, &affinity)) affinity = 0;
+      std::fprintf(log, "CAPTURE overlay-excluded=%u\n", affinity == 0x00000011u ? 1U : 0U);
    }
    ControlMessage session{};
    OverlayControl control;
@@ -729,7 +849,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // capture in the loop below, because depth needs a colour frame to sit on.
    bool windowCapture = manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
-   // ReShade loads its add-ons when the graphics device is created, below, so
+   // PrismShade loads its add-ons when the graphics device is created, below, so
    // the PrismShade menu reads this at its initialization and can say that
    // effects which read depth have none.
    // Depth is supplied externally on both paths, so no "none" notice is published.
@@ -740,6 +860,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // Shared by the startup decision and the loop's fallback so the support
    // probe and its log line happen exactly once per attempt.
    bool captureDeclined = false;
+   bool overlayExcluded = false;
+   const auto set_capture_exclusion = [&](bool excluded) {
+      if (preview || excluded == overlayExcluded) return;
+      const DWORD wanted = excluded ? 0x00000011u /* WDA_EXCLUDEFROMCAPTURE */ : 0u /* WDA_NONE */;
+      if (!SetWindowDisplayAffinity(window, wanted)) return;
+      overlayExcluded = excluded;
+      if (log) {
+         std::fprintf(log, "CAPTURE overlay-excluded=%u\n", excluded ? 1U : 0U);
+         std::fflush(log);
+      }
+   };
    const auto begin_window_capture = [&]() -> bool {
       if (captureDeclined) return false;
       HRESULT support = S_OK;
@@ -785,7 +916,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::unique_ptr<OverlayRender> renderer;
    ColorFrame color{};
    // The recorder reads the overlay's own window while a take runs: it is the
-   // only surface ReShade's effects are already on. Falls back to the captured
+   // only surface PrismShade's effects are already on. Falls back to the captured
    // game frame when the capture cannot start.
    std::unique_ptr<WindowCapture> recordWindow;
    bool recordSelfTried = false;
@@ -821,14 +952,53 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    DWORD loggedCloakedPid = 0;
    ULONGLONG refreshCheckedAt = 0;
    double loggedRefreshInterval = 0.0;
+   RECT lastAlignedBounds{};
+   bool haveAlignedBounds = false;
+   bool lastAlignedShown = false;
+   char uiScaleValue[32]{};
+   bool uiScaleInitialized = false;
+   TargetWindowPoll targetPoll;
+   bool depthStatusLogged = false;
+   ULONGLONG depthStatusLoggedAt = 0;
+   unsigned loggedDepthReason = 0;
+   UINT loggedDepthWidth = 0;
+   UINT loggedDepthHeight = 0;
+   bool loggedDepthReady = false;
+   bool loggedDepthValidated = false;
+   bool loggedDepthShared = false;
+   bool depthSourceLogged = false;
+   ULONGLONG depthSourceLoggedAt = 0;
+   bool loggedDepthSourceShared = false;
+   long loggedDepthSourceError = 0;
+   UINT loggedDepthSourceWidth = 0;
+   UINT loggedDepthSourceHeight = 0;
    // The capture path's pacing timer: the high-resolution kind wakes within
    // a fraction of a millisecond rather than on the 15.6 ms system tick.
    Handle paceTimer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
    if (!paceTimer) paceTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
-   // Presenting without waiting for the refresh, the capture path needs an
-   // idle interval from its first pass, until the display's own is read.
-   if (windowCapture) pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
+   // Display pacing needs the refresh interval on every colour path, not only
+   // window capture, so the hook path stops drawing and presenting every pass.
+   pacer.set_refresh_interval(refresh_interval_seconds(window));
+   if (log) {
+      std::fprintf(log, "PACING refresh=%.2fHz\n", 1.0 / refresh_interval_seconds(window));
+      std::fflush(log);
+   }
    while (!done) {
+      const double passStarted = steady_seconds();
+      {
+         static double lastPassLog = 0.0;
+         static int passCount = 0;
+         ++passCount;
+         if (lastPassLog != 0.0 && passStarted - lastPassLog >= 1.0) {
+            std::fprintf(log, "PASSES %d/s\n", passCount);
+            std::fflush(log);
+            lastPassLog = passStarted;
+            passCount = 0;
+         } else if (lastPassLog == 0.0) {
+            lastPassLog = passStarted;
+            passCount = 0;
+         }
+      }
       // Ansel's page sets its own pace; re-point its waits at the display period
       // once a second, so it is patched as soon as the module appears.
       {
@@ -870,17 +1040,68 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // No colour producer: capture the window instead, so the depth take has
       // something to composite onto.  A session with a working colour pipe
       // never gets here and never pays for capture.
+      //
+      // The stub arms its colour ring two seconds after the first bind, so a 1.5 s
+      // deadline guaranteed this fallback fired first and locked the session onto
+      // window capture - a compositor grab that is one to two frames behind the
+      // live depth it is composited with.  Wait past the producer's own arming.
+      // The client's own colour, copied into a shared surface by the depth stub.
+      // It costs no window capture, pairs with the client's own frame instead of
+      // arriving one composition late, and falls back on its own: while it stops
+      // arriving, the capture below is what the session sees again.
+      ColorFrame bridgeLatest{};
+      const bool clientColour = !preview && feed.bridge_color(bridgeLatest);
+      if (clientColour) {
+         if (!feed.take_bridge_color(color)) color = bridgeLatest;
+      }
+      // Once client colour has arrived, a transient gap must not re-arm the
+      // capture: the release below then fights this block and the capture starts
+      // and stops every pass - measured 6000 attempts in 90 seconds, and 27 fps
+      // against a 120 Hz client.  A gap longer than three seconds is a real loss.
+      static ULONGLONG colourSeenTick = 0;
+      if (clientColour) colourSeenTick = GetTickCount64();
+      const bool colourLost = GetTickCount64() - colourSeenTick > 3000;
       if (!windowCapture && colorFeedWanted && feed.color_error() != 0
-         && GetTickCount64() - started > 1500) {
+         && GetTickCount64() - started > 6000 && colourLost) {
          std::fprintf(log, "CAPTURE colour feed silent after %llu ms, capturing the window\n",
             static_cast<unsigned long long>(GetTickCount64() - started));
          if (begin_window_capture()) {
             windowCapture = true;
             colorFeedWanted = false;
-            pacer.set_refresh_interval(refresh_interval_seconds(nullptr));
+            pacer.set_refresh_interval(refresh_interval_seconds(window));
          }
       }
-      const bool hasColor = preview || (colorFeedWanted && feed.color(color));
+      // The client's own colour, copied into a shared surface by the depth stub.
+      // It costs no window capture, pairs with the client's own frame instead of
+      // arriving one composition late, and falls back on its own: while it stops
+      // arriving, the capture below is what the session sees again.
+      // Client colour beats a window grab: the grab is a compositor frame late,
+      // which is invisible at 60 and two client frames at 120.  Abandon capture
+      // the moment the client's own surface arrives.
+      if (windowCapture && clientColour) {
+         std::fprintf(log, "CAPTURE released: client colour live\
+");
+         std::fflush(log);
+         windowCapture = false;
+         colorFeedWanted = true;
+      }
+      // MV: colour and depth ride one control block.  When this fails the colour
+      // is coming from the pass ring instead, and the two records have no shared
+      // sequence to pair on - which is the drift.
+      if (!preview) {
+         static bool bridgeColourLogged = true;   // log the first state, even if absent
+         if (clientColour != bridgeColourLogged) {
+            bridgeColourLogged = clientColour;
+            if (log) std::fprintf(log, "COLOUR bridge=%s\n", clientColour ? "live" : "absent");
+         }
+      }
+      static bool clientColourLogged = false;
+      if (clientColour != clientColourLogged) {
+         clientColourLogged = clientColour;
+         std::fprintf(log, "COLOUR source=%s\n", clientColour ? "client" : "window capture");
+         std::fflush(log);
+      }
+      const bool hasColor = preview || clientColour || (colorFeedWanted && feed.color(color));
       if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
          renderer.reset();
@@ -890,29 +1111,34 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
-         // Our engine takes the slot ReShade used to hold: it is loaded into this
-         // process and hooks this window's swapchain, so nothing of ours is ever
-         // written into the client. The add-on binds the depth the renderer
-         // publishes through PrismShadeOverlayDepthView.
+         // Own engine in the overlay process: the add-on binds the depth the
+         // renderer publishes through PrismShadeOverlayDepthView.
          static HMODULE engineModule = nullptr;
          static bool engineLoadTried = false;
-         if (!engineLoadTried) {
+         const bool hostEngine = launch.mode == OverlayMode::Setup || (!preview && !check);
+         if (hostEngine && !engineLoadTried) {
             engineLoadTried = true;
-            wchar_t exePath[MAX_PATH]{};
-            const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-            if (exeLength > 0 && exeLength < MAX_PATH) {
-               std::filesystem::path beside(exePath);
-               beside.replace_filename(L"PrismShadeEngine.dll");
-               if (std::filesystem::exists(beside)) {
-                  engineModule = LoadLibraryW(beside.c_str());
-                  std::fprintf(log, "ENGINE overlay-process load=%u path=%ls err=%lu\n",
-                     engineModule != nullptr ? 1U : 0U, beside.c_str(),
-                     engineModule != nullptr ? 0UL : GetLastError());
-               } else {
-                  std::fputs("ENGINE overlay-process: PrismShadeEngine.dll is not beside overlay.exe\n", log);
+            HMODULE loaded = GetModuleHandleW(L"dxgi.dll");
+            if (loaded != nullptr && GetProcAddress(loaded, "PrismShadeInitEngine") != nullptr) {
+               engineModule = loaded;
+               std::fputs("ENGINE overlay-process module=dxgi.dll\n", log);
+            } else {
+               wchar_t exePath[MAX_PATH]{};
+               const DWORD exeLength = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+               if (exeLength > 0 && exeLength < MAX_PATH) {
+                  std::filesystem::path beside(exePath);
+                  beside.replace_filename(L"PrismShadeEngine.dll");
+                  if (std::filesystem::exists(beside)) {
+                     engineModule = LoadLibraryW(beside.c_str());
+                     std::fprintf(log, "ENGINE overlay-process load=%u path=%ls err=%lu\n",
+                        engineModule != nullptr ? 1U : 0U, beside.c_str(),
+                        engineModule != nullptr ? 0UL : GetLastError());
+                  } else {
+                     std::fputs("ENGINE overlay-process: PrismShadeEngine.dll is not beside overlay.exe\n", log);
+                  }
                }
-               std::fflush(log);
             }
+            std::fflush(log);
          }
          if (!renderer->initialize(window, adapter) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
@@ -920,10 +1146,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             fatal = true;
             break;
          }
-         // ReShade's slot, exactly: initialise here, between the swapchain being
-         // created and the first frame, when no frame is in flight. Then the draw
-         // entry only draws.
-         if (engineModule != nullptr) {
+         if (hostEngine && engineModule != nullptr) {
             using InitFn = int (*)(void *, void *, void *);
             using DrawFn = int (*)(void *, void *, void *, void *, unsigned long long);
             const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(
@@ -949,7 +1172,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          renderingAdapter = adapter;
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
-               renderer->frame_latency_limited() ? "1" : "default");
+               renderer->frame_latency_limited() ? "2" : "default");
             // One line to say which presentation shape this session uses: the
             // output height when upscaling, and whether an interpolated frame goes
             // out before each real one.
@@ -978,63 +1201,71 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
       if (windowCapture) {
-         HWND liveTarget = process_window(targetPid);
-         // Joining a place starts a fresh client process on this build, so the tracked pid
-         // dies and process_window answers null for ever.  Adopt the new client
-         // instead of collapsing to bounds 0,0,0,0 and staying black.
-         if (liveTarget == nullptr) {
-            // Same client, new window: a mode switch or device reset rebuilds it,
-            // and the rebuilt window can be missed by both the visible-window rule
-            // and the image name.  The pid is still the best evidence, so try it
-            // before assuming the process is gone.  The 16:16 run answered null
-            // here for the whole session and left the panel at 0,0,0,0.
-            liveTarget = window_for_pid_any(targetPid);
-            if (liveTarget != nullptr) {
-               std::fprintf(log, "TARGET rewound pid=%lu window=%p\n", targetPid,
-                  static_cast<void *>(liveTarget));
-               std::fflush(log);
-               targetWindow = liveTarget;
+         targetPoll.poll(targetPid, GetTickCount64());
+         HWND liveTarget = targetPoll.window;
+         // The fallbacks enumerate too, so they run only on the same slow cadence
+         // as process_window itself.
+         if (targetPoll.refreshed) {
+            // Joining a place starts a fresh client process on this build, so the tracked pid
+            // dies and process_window answers null for ever.  Adopt the new client
+            // instead of collapsing to bounds 0,0,0,0 and staying black.
+            if (liveTarget == nullptr) {
+               // Same client, new window: a mode switch or device reset rebuilds it,
+               // and the rebuilt window can be missed by both the visible-window rule
+               // and the image name.  The pid is still the best evidence, so try it
+               // before assuming the process is gone.  The 16:16 run answered null
+               // here for the whole session and left the panel at 0,0,0,0.
+               liveTarget = window_for_pid_any(targetPid);
+               if (liveTarget != nullptr) {
+                  std::fprintf(log, "TARGET rewound pid=%lu window=%p\n", targetPid,
+                     static_cast<void *>(liveTarget));
+                  std::fflush(log);
+                  targetWindow = liveTarget;
+               }
             }
-         }
-         if (liveTarget == nullptr) {
-            DWORD adopted = 0;
-            const HWND other = any_client_window(&adopted);
-            if (other != nullptr && adopted != 0) {
-               std::fprintf(log, "TARGET retarget old=%lu new=%lu window=%p\n",
-                  targetPid, adopted, static_cast<void *>(other));
-               std::fflush(log);
-               targetPid = adopted;
-               targetWindow = other;
-               liveTarget = other;
+            if (liveTarget == nullptr) {
+               DWORD adopted = 0;
+               const HWND other = any_client_window(&adopted);
+               if (other != nullptr && adopted != 0) {
+                  std::fprintf(log, "TARGET retarget old=%lu new=%lu window=%p\n",
+                     targetPid, adopted, static_cast<void *>(other));
+                  std::fflush(log);
+                  targetPid = adopted;
+                  targetWindow = other;
+                  liveTarget = other;
+               }
             }
-         }
-         // The window the session was started on can stop being reported by
-         // process_window during a fullscreen or device transition while the pid is
-         // untouched.  Keep using it if Windows still says it belongs to this client:
-         // the 18:15 run lost its window at 5.2 s, went to bounds 0,0,0,0, and never
-         // came back even though the client lived another 50 s.
-         if (liveTarget == nullptr && targetWindow != nullptr && IsWindow(targetWindow)) {
-            DWORD owner = 0;
-            GetWindowThreadProcessId(targetWindow, &owner);
-            if (owner == targetPid) {
-               liveTarget = targetWindow;
-               std::fprintf(log, "TARGET kept last window pid=%lu window=%p\n", targetPid,
-                  static_cast<void *>(liveTarget));
-               std::fflush(log);
+            // The window the session was started on can stop being reported by
+            // process_window during a fullscreen or device transition while the pid is
+            // untouched.  Keep using it if Windows still says it belongs to this client:
+            // the 18:15 run lost its window at 5.2 s, went to bounds 0,0,0,0, and never
+            // came back even though the client lived another 50 s.
+            if (liveTarget == nullptr && targetWindow != nullptr && IsWindow(targetWindow)) {
+               DWORD owner = 0;
+               GetWindowThreadProcessId(targetWindow, &owner);
+               if (owner == targetPid) {
+                  liveTarget = targetWindow;
+                  std::fprintf(log, "TARGET kept last window pid=%lu window=%p\n", targetPid,
+                     static_cast<void *>(liveTarget));
+                  std::fflush(log);
+               }
             }
-         }
-         if (liveTarget == nullptr) {
-            static ULONGLONG noWindowLoggedAt = 0;
-            const ULONGLONG nowTick = GetTickCount64();
-            if (nowTick - noWindowLoggedAt > 2000) {
-               noWindowLoggedAt = nowTick;
-               std::fprintf(log, "TARGET no-window pid=%lu capture-idle\n", targetPid);
-               std::fflush(log);
+            if (liveTarget == nullptr) {
+               static ULONGLONG noWindowLoggedAt = 0;
+               const ULONGLONG nowTick = GetTickCount64();
+               if (nowTick - noWindowLoggedAt > 2000) {
+                  noWindowLoggedAt = nowTick;
+                  std::fprintf(log, "TARGET no-window pid=%lu capture-idle\n", targetPid);
+                  std::fflush(log);
+               }
             }
+            targetPoll.window = liveTarget;
+            targetPoll.pid = targetPid;
          }
          const bool targetChanged = capture.active() && capture.window() != liveTarget;
          if (targetChanged) { capture.stop(); std::fputs("CAPTURE stopped: target window changed\n", log); }
-         const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget);
+         const bool startable = !capture.active() && liveTarget != nullptr && !IsIconic(liveTarget)
+            && !clientColour;
          if (startable) {
             if (capture.start(liveTarget, renderer->device())) {
                std::fprintf(log, "CAPTURE started backend=%s window=%p cursor-excluded=%u border-removed=%u interval-lowered=%u frame-event=%u\n",
@@ -1123,8 +1354,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log, "CAPTURE frame failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedCaptureResult));
          }
       }
-      if (colorFeedWanted && hasColor) {
+      // A live client colour makes the capture redundant: stop it so the session
+      // stops paying for WGC, the import and the extra copy.  `startable` above
+      // refuses to bring it back while the client's frame keeps arriving.
+      if (clientColour && capture.active()) {
+         capture.stop();
+         std::fputs("CAPTURE paused: client colour is live\n", log);
+         std::fflush(log);
+      }
+      // Exclude the overlay only while our own capture is using the screen;
+      // otherwise external screenshot/screenshare tools must see the shaders.
+      set_capture_exclusion(capture.active());
+      if ((colorFeedWanted || clientColour) && hasColor) {
+         LARGE_INTEGER importStart{};
+         LARGE_INTEGER importEnd{};
+         QueryPerformanceCounter(&importStart);
          const bool imported = renderer->import_color(color);
+         QueryPerformanceCounter(&importEnd);
+         {
+            static double importMsTotal = 0.0;
+            static unsigned importCount = 0;
+            LARGE_INTEGER frequency{};
+            QueryPerformanceFrequency(&frequency);
+            if (frequency.QuadPart != 0) {
+               importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
+                  * 1000.0 / static_cast<double>(frequency.QuadPart);
+               ++importCount;
+            }
+            static ULONGLONG importLoggedAt = 0;
+            const ULONGLONG importNow = GetTickCount64();
+            if (importLoggedAt == 0) importLoggedAt = importNow;
+            if (importNow - importLoggedAt >= 1000 && importCount != 0) {
+               std::fprintf(log, "IMPORTMS ms=%.2f n=%u\n", importMsTotal / importCount, importCount);
+               std::fflush(log);
+               importLoggedAt = importNow;
+               importMsTotal = 0.0;
+               importCount = 0;
+            }
+         }
          if (!imported && renderer->last_result() != loggedImportResult) {
             loggedImportResult = renderer->last_result();
             std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
@@ -1146,12 +1413,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // Real depth: the game's own surface, opened here and sampled
             // straight off the GPU.  Nothing reconstructed, nothing uploaded.
             depthReady = renderer->adopt_shared_depth(depth);
-            const char *shared = renderer->shared_depth_live() ? "shared" : "rejected";
-            if (log && sharedDepthLogged != depth.drawVertices) {
-               sharedDepthLogged = depth.drawVertices;
-               std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u error=0x%08lx\n", shared,
-                  static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height,
-                  static_cast<unsigned long>(renderer->shared_error()));
+            const bool sharedLive = renderer->shared_depth_live();
+            const char *shared = sharedLive ? "shared" : "rejected";
+            const long sharedError = renderer->shared_error();
+            if (log) {
+               const ULONGLONG sourceNow = GetTickCount64();
+               const bool sourceChanged = !depthSourceLogged
+                  || sharedLive != loggedDepthSourceShared
+                  || sharedError != loggedDepthSourceError
+                  || depth.width != loggedDepthSourceWidth
+                  || depth.height != loggedDepthSourceHeight;
+               const bool handleChanged = sharedDepthLogged != depth.drawVertices;
+               if (sourceChanged || (handleChanged && sourceNow - depthSourceLoggedAt >= 1000)) {
+                  sharedDepthLogged = depth.drawVertices;
+                  loggedDepthSourceShared = sharedLive;
+                  loggedDepthSourceError = sharedError;
+                  loggedDepthSourceWidth = depth.width;
+                  loggedDepthSourceHeight = depth.height;
+                  depthSourceLogged = true;
+                  depthSourceLoggedAt = sourceNow;
+                  std::fprintf(log, "DEPTH source=%s handle=%llu size=%ux%u error=0x%08lx\n", shared,
+                     static_cast<unsigned long long>(depth.drawVertices), depth.width, depth.height,
+                     static_cast<unsigned long>(sharedError));
+                  std::fflush(log);
+               }
             }
          } else if (depth.reason == DepthReason::DepthBytes) {
             depthReady = renderer->upload_depth(depth, pixels);
@@ -1170,22 +1455,57 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const ULONGLONG nowTick = GetTickCount64();
             const unsigned long long depthAge = nowTick >= depth.capturedMilliseconds
                ? static_cast<unsigned long long>(nowTick - depth.capturedMilliseconds) : 0ULL;
-            const char *depthStatusFormat = MS_STR(0x0304,
-               "DEPTH status=%u reason=%s frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n");
-            std::fprintf(log, depthStatusFormat,
-               static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
-               static_cast<unsigned long long>(depth.frame),
-               depth.width, depth.height, depthReady ? 1U : 0U,
-               depthReady && renderer->depth_validated() ? 1U : 0U,
-               renderer->shared_depth_live() ? 1U : 0U, depthAge);
-            std::fflush(log);
+            const bool validated = depthReady && renderer->depth_validated();
+            const bool sharedLive = renderer->shared_depth_live();
+            const unsigned depthReasonValue = static_cast<unsigned>(depth.reason);
+            const bool depthStateChanged = !depthStatusLogged
+               || depthReasonValue != loggedDepthReason
+               || depth.width != loggedDepthWidth
+               || depth.height != loggedDepthHeight
+               || depthReady != loggedDepthReady
+               || validated != loggedDepthValidated
+               || sharedLive != loggedDepthShared;
+            if (depthStateChanged || nowTick - depthStatusLoggedAt >= 1000) {
+               loggedDepthReason = depthReasonValue;
+               loggedDepthWidth = depth.width;
+               loggedDepthHeight = depth.height;
+               loggedDepthReady = depthReady;
+               loggedDepthValidated = validated;
+               loggedDepthShared = sharedLive;
+               depthStatusLogged = true;
+               depthStatusLoggedAt = nowTick;
+               const char *depthStatusFormat = MS_STR(0x0304,
+                  "DEPTH status=%u reason=%s frame=%llu colour-frame=%llu size=%ux%u uploaded=%u validated=%u shared=%u age=%llums\n");
+               std::fprintf(log, depthStatusFormat,
+                  static_cast<unsigned int>(depth.reason), depth_reason(depth.reason),
+                  static_cast<unsigned long long>(depth.frame),
+                  static_cast<unsigned long long>(color.frame.index),
+                  depth.width, depth.height, depthReady ? 1U : 0U,
+                  validated ? 1U : 0U, sharedLive ? 1U : 0U, depthAge);
+               std::fflush(log);
+            }
+            // The colour copy's own outcome word, once a second: 1 no swapchain,
+            // 2 no context, 3 GetBuffer, 4 format, 5 ring, 6 key, 9 copied, 7 published.
+            static ULONGLONG colourResultLoggedAt = 0;
+            if (nowTick - colourResultLoggedAt >= 1000) {
+               colourResultLoggedAt = nowTick;
+               std::fprintf(log, "COLOUR result=%llu\n",
+                  static_cast<unsigned long long>(feed.colour_result()));
+               std::fflush(log);
+            }
          }
          if (check && colorControl && depthControl && depthRenderControl
             && depth.reason == DepthReason::NoCandidate) { passed = true; break; }
       }
       const ULONGLONG now = GetTickCount64();
       const bool capturedColor = windowCapture && copiedTime != 0 && now >= copiedTime && now - copiedTime <= 1000;
-      const bool currentColor = preview || capturedColor || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
+      // The client's own frame is fresh only once it has been imported here:
+      // `copiedTime` is that proof, so a handle that opens but never copies does
+      // not hold the window up.
+      const bool clientColourFresh = clientColour && copiedTime != 0
+         && now >= copiedTime && now - copiedTime <= 1000;
+      const bool currentColor = preview || capturedColor || clientColourFresh
+         || (colorFeedWanted && hasColor && now >= copiedTime && now - copiedTime <= 1000);
       // Window capture carries no depth by design, so the frame is complete without it.
       const bool currentDepth = preview || (depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250);
@@ -1198,13 +1518,27 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          renderer->depth_validated() || renderer->shared_depth_live());
       RECT targetBounds{};
       bool showGame = false;
+      bool menuOpen = false;
       if (preview) {
          RECT rect{};
          GetClientRect(window, &rect);
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
       } else {
-         targetWindow = process_window(targetPid);
-         const bool refreshDue = windowCapture && targetWindow && now - refreshCheckedAt >= kRefreshCheckMilliseconds;
+         const HWND previousTarget = targetWindow;
+         targetWindow = targetPoll.poll(targetPid, now);
+         menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1500;
+         // While the menu is being edited keep a still-valid target window even
+         // if one enumeration comes back empty during a display transition.
+         if (targetPoll.refreshed && targetWindow == nullptr && (editing || menuOpen)
+            && previousTarget != nullptr && IsWindow(previousTarget)) {
+            DWORD owner = 0;
+            GetWindowThreadProcessId(previousTarget, &owner);
+            if (owner == targetPid) {
+               targetWindow = previousTarget;
+               targetPoll.window = targetWindow;
+            }
+         }
+         const bool refreshDue = targetWindow && now - refreshCheckedAt >= kRefreshCheckMilliseconds;
          if (refreshDue) {
             refreshCheckedAt = now;
             const double interval = refresh_interval_seconds(targetWindow);
@@ -1237,8 +1571,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // when something else takes the foreground - a screenshot tool, Explorer,
          // a browser. Before this, opening anything to capture or report the menu
          // made the menu disappear, which is why it could never be photographed.
-         const bool menuOpen = menuSeenAt != 0 && now - menuSeenAt < 1500;
-         const bool frameReady = currentColor && (windowCapture || currentDepth);
+         const bool frameReady = currentColor && (windowCapture || clientColourFresh || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
          // A screenshot tool, the Game Bar or OBS takes the foreground; hiding on
          // that made the overlay impossible to photograph.  The overlay is owned
@@ -1297,6 +1630,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fflush(log);
             }
             ShowWindow(window, SW_HIDE);
+            lastAlignedShown = false;
             // The person's choice outlives the hide; only the window styles change.
             if (editing && set_overlay_editing(window, false)) editing = false;
          } else {
@@ -1304,27 +1638,44 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             hideLogged = false;
             const auto width = static_cast<UINT>(targetBounds.right - targetBounds.left);
             const auto height = static_cast<UINT>(targetBounds.bottom - targetBounds.top);
-            // ReShade draws in swap-chain pixels; tell the add-on how much larger
-            // the chain is than the window so its pages keep their size.
-            if (outputHeight > height && height != 0) {
-               char ratio[32]{};
-               _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
-                  static_cast<double>(outputHeight) / static_cast<double>(height));
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio);
-            } else {
-               SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", nullptr);
-            }
             RECT previous{};
             const bool previousBoundsValid = GetWindowRect(window, &previous) != FALSE;
             const bool sizeChanged = !previousBoundsValid || previous.right - previous.left != static_cast<LONG>(width)
                || previous.bottom - previous.top != static_cast<LONG>(height);
             if (sizeChanged) ShowWindow(window, SW_HIDE);
-            if (!align_overlay_window(window, targetBounds, false)) {
-               std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
+            const bool windowVisible = IsWindowVisible(window) != FALSE;
+            const bool alignmentNeeded = !haveAlignedBounds || !lastAlignedShown || !windowVisible
+               || !EqualRect(&lastAlignedBounds, &targetBounds) || overlayAlignmentDirty;
+            if (alignmentNeeded) {
+               if (!align_overlay_window(window, targetBounds, false)) {
+                  std::fprintf(log, "ERROR window alignment error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
+               }
+               lastAlignedBounds = targetBounds;
+               haveAlignedBounds = true;
+               lastAlignedShown = IsWindowVisible(window) != FALSE;
+               overlayAlignmentDirty = false;
             }
             if (!renderer->resize(width, height, outputHeight)) {
                std::fprintf(log, "ERROR swapchain resize HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result())); fatal = true; break;
+            }
+            // PrismShade draws in swap-chain pixels. The swap chain now stays at the
+            // window's own size, so this is normally 1 and the env var is cleared;
+            // derive it from the actual chain size in case that ever changes.
+            {
+               UINT presentWidth = 0;
+               UINT presentHeight = 0;
+               renderer->present_size(presentWidth, presentHeight);
+               char ratio[32]{};
+               if (presentHeight > height && height != 0) {
+                  _snprintf_s(ratio, sizeof(ratio), _TRUNCATE, "%.6f",
+                     static_cast<double>(presentHeight) / static_cast<double>(height));
+               }
+               if (!uiScaleInitialized || std::strcmp(ratio, uiScaleValue) != 0) {
+                  SetEnvironmentVariableA("PRISMSHADE_UI_SCALE", ratio[0] != '\0' ? ratio : nullptr);
+                  std::memcpy(uiScaleValue, ratio, sizeof(uiScaleValue));
+                  uiScaleInitialized = true;
+               }
             }
             // The menu the person left open comes back with the overlay. The
             // styles change only; focus stays where Windows put it.
@@ -1348,7 +1699,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // the contents of an earlier size.
       const double passTime = steady_seconds();
       const bool revealing = showGame && !IsWindowVisible(window);
-      const bool drawRegardless = preview || check || revealing;
+      const bool menuActive = editing || menuOpen;
+      static double menuDrawAt = 0.0;
+      // An open menu stays responsive without forcing every pass to run the
+      // whole PrismShade chain: arrivals still draw every client frame, and with
+      // no new game frame the menu refreshes at most at 30 Hz.
+      const bool menuIdleDue = menuActive && passTime - menuDrawAt >= (1.0 / 30.0);
+      const bool drawRegardless = preview || check || revealing || menuIdleDue;
+      const bool renderWanted = preview || check || showGame;
       bool drawsThisPass = false;
       if (currentColor && drawRegardless) {
          pacer.record_draw(passTime);
@@ -1356,24 +1714,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       } else if (currentColor) {
          drawsThisPass = pacer.should_draw(passTime, freshFrame, gameFramePending);
       }
+      // A hidden overlay has no surface the display reads; rendering it would
+      // run the whole PrismShade chain for frames nobody sees.
+      if (!renderWanted) drawsThisPass = false;
+      // And a duplicate idle Present on the client-colour path re-runs PrismShade's
+      // full effect chain on a frame that did not change.  When the game runs
+      // below the display refresh (a slower GPU) display pacing would fill the
+      // spare refreshes with copies, taking GPU time from the game itself.
+      // Menu interaction, a reveal and recording still redraw on their cadence.
+      if (!preview && !check && clientColour && !freshFrame && !menuActive && !revealing
+          && !recorder.active()) {
+         drawsThisPass = false;
+      }
+      if (drawsThisPass && menuActive) menuDrawAt = passTime;
       if (drawsThisPass) {
          gameFramePending = false;
+         {
+            int scene[4]{};
+            if (feed.scene_rect(scene)) {
+               renderer->set_scene_depth_rect(scene[0], scene[1], scene[2], scene[3]);
+            } else {
+               renderer->set_scene_depth_rect(0, 0, 0, 0);
+            }
+         }
          // The capture path presents at once; the hook path keeps presenting
          // on the refresh, which also paces its loop.
          // Cost of the draw, and the four numbers a resize can disagree about:
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture, driverDepthExposed);
-         // The menu is drawn here, by the overlay, immediately after the frame: this
-         // call is reached in every mode, including the captured path with frame
-         // generation off.
-         renderer->draw_menu();
-         // With no captured frame nothing was presented, so the menu never reached
-         // the screen. Present it here.
-         if (!drew) {
-            renderer->present();
-         }
+         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {
@@ -1414,8 +1784,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
 
          if (!drew) {
-            // No captured frame yet is not a failure: keep the window and the menu
-            // alive and try again next pass. This used to end the session.
             if (FAILED(renderer->last_result())) {
                std::fprintf(log, "ERROR draw/presentation HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
                control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
@@ -1433,11 +1801,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (recorder.active() && GetTickCount64() - lastRecordedAt >= 33) {
             if (!recordSelfTried) {
                recordSelfTried = true;
-               recordWindow = std::make_unique<WindowCapture>();
-               recordWindow->set_borderless_required(false);
-               if (!recordWindow->start(window, renderer->device())) {
-                  std::fprintf(log, "RECORD self-capture unavailable, using the captured game frame\n");
-                  recordWindow.reset();
+               // While our own capture runs the overlay is excluded from
+               // capture so desktop duplication cannot see itself; WGC of the
+               // overlay would return nothing, so use the renderer frame.
+               if (!overlayExcluded) {
+                  recordWindow = std::make_unique<WindowCapture>();
+                  recordWindow->set_borderless_required(false);
+                  if (!recordWindow->start(window, renderer->device())) {
+                     std::fprintf(log, "RECORD self-capture unavailable, using the captured game frame\n");
+                     recordWindow.reset();
+                  }
+               } else {
+                  std::fprintf(log, "RECORD self-capture skipped while own capture excludes the overlay\n");
                }
             }
             std::vector<std::uint8_t> colourBytes;
@@ -1470,36 +1845,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             }
             recordSelfTried = false;
          }
-      } else if (currentColor && !windowCapture) {
-         // A pass that does not draw still waits for the next composition,
-         // so the loop keeps picking the game's frames up once per refresh
-         // without spinning.
-         DwmFlush();
+      } else if (!renderWanted) {
+         // The overlay is hidden (game minimised or target gone): idle instead of
+         // waking every composition to run the draw path for nothing.
+         Sleep(10);
       }
-      if (showGame && !align_overlay_window(window, targetBounds, true)) {
-         std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
+      if (showGame) {
+         const bool windowVisible = IsWindowVisible(window) != FALSE;
+         const bool showAlignmentNeeded = !haveAlignedBounds || !lastAlignedShown || !windowVisible
+            || !EqualRect(&lastAlignedBounds, &targetBounds) || overlayAlignmentDirty;
+         if (showAlignmentNeeded) {
+            if (!align_overlay_window(window, targetBounds, true)) {
+               std::fprintf(log, "ERROR window show error=%lu\n", GetLastError()); control.report(ControlStage::Failed, GetLastError()); fatal = true; break;
+            }
+            lastAlignedBounds = targetBounds;
+            haveAlignedBounds = true;
+            lastAlignedShown = true;
+            overlayAlignmentDirty = false;
+         }
       }
       {
          static ULONGLONG frameLoggedAt = 0;
          static std::uint64_t previousPresented = 0;
          static std::uint64_t previousCaptured = 0;
-
-         // The menu is drawn here, once per loop iteration, whether or not a frame
-         // was captured: the UI belongs to the overlay and must not depend on the
-         // game handing us colour.
-         renderer->draw_menu();
-
-         RECT client{};
-         GetClientRect(window, &client);
-         UINT swapWidth = 0;
-         UINT swapHeight = 0;
-         renderer->present_size(swapWidth, swapHeight);
-         const UINT dpi = GetDpiForWindow(window);
+         static std::uint64_t previousEffectsRuns = 0;
 
          // Steady-state frames matter most during a menu-close regression.  Do
          // not gate this report on geometry changing, or the slowdown leaves no
          // trace at all.  Separate capture and present rates say which side lost.
          if (now - frameLoggedAt >= 1000) {
+            RECT client{};
+            GetClientRect(window, &client);
+            UINT swapWidth = 0;
+            UINT swapHeight = 0;
+            renderer->present_size(swapWidth, swapHeight);
+            const UINT dpi = GetDpiForWindow(window);
             const double seconds = frameLoggedAt == 0
                ? 0.0 : static_cast<double>(now - frameLoggedAt) / 1000.0;
             const auto presented = counters.presented_frames;
@@ -1517,10 +1897,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             const double drawAverage = drawCount != 0 ? drawMsSum / drawCount : 0.0;
             drawMsSum = 0.0;
             drawCount = 0;
+            std::fprintf(log, "LOOP pass=%.2fms colour=%u fresh=%u current=%u\n",
+               (steady_seconds() - passStarted) * 1000.0, clientColour ? 1U : 0U,
+               clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
+            std::fprintf(log, "PRESENT ms=%.2f\n",
+               renderer ? renderer->present_call_ms() : 0.0);
+            if (renderer) {
+               const std::uint64_t runs = renderer->effects_runs();
+               std::fprintf(log, "FX runs=%llu delta=%llu\n",
+                  static_cast<unsigned long long>(runs),
+                  static_cast<unsigned long long>(runs - previousEffectsRuns));
+               previousEffectsRuns = runs;
+            }
+            std::fprintf(log, "IMPORT calls=%llu ok=%llu busy=%llu\n",
+               static_cast<unsigned long long>(renderer->import_calls()),
+               static_cast<unsigned long long>(renderer->import_ok()),
+               static_cast<unsigned long long>(renderer->import_busy()));
             std::fprintf(log,
                "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
                "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
-               "depth-bands=%u depth-copy=%u ring-entries=%llu\n",
+               "depth-bands=%u depth-copy=%u ring-entries=%llu frame-gen-now=%u\n",
                static_cast<unsigned long long>(now - started),
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
@@ -1528,13 +1924,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                (menuSeenAt != 0 && now - menuSeenAt < 1500) ? 1U : 0U, driverDepthExposed ? 1U : 0U,
                renderer->color_ring_live() ? 1U : 0U, renderer->frame_generation() ? 1U : 0U,
                renderer->last_depth_bands(), renderer->last_depth_copied() ? 1U : 0U,
-               static_cast<unsigned long long>(renderer->ring_client_entries()));
+               static_cast<unsigned long long>(renderer->ring_client_entries()),
+               renderer->frame_generation_active() ? 1U : 0U);
             std::fflush(log);
          }
       }
       sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
       if (!preview && !check) poll_input_shortcut(window);
-      const bool rendering = showGame && currentColor && (windowCapture || currentDepth) && renderer->last_result() == S_OK && IsWindowVisible(window);
+      const bool rendering = showGame && currentColor
+         && (windowCapture || clientColourFresh || currentDepth)
+         && renderer->last_result() == S_OK && IsWindowVisible(window);
       control.report(rendering ? ControlStage::Rendering : !currentColor ? ControlStage::WaitingColor
          : !currentDepth ? ControlStage::WaitingDepth : ControlStage::Inactive);
       if (check && currentDepth && depthControl && !depthRenderControl) depthRenderControl = renderer->check_depth();
@@ -1548,6 +1947,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (!currentColor) {
          Sleep(10);
+      } else if (clientColourFresh || clientColour) {
+         // Wait for the next client frame, a window message, or the next pacing
+         // due time instead of spinning a Sleep(0) pass loop between arrivals.
+         // The old yield ran ~250 full passes a second, each doing the Win32
+         // foreground/bounds checks, for 120 frames of work.
+         const double passEnd = steady_seconds();
+         double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
+         if (feed.bridge_color_pending()) untilDue = 0.0;
+         if (untilDue < 0.0) untilDue = 0.0;
+         if (!drawsThisPass && !feed.bridge_color_pending() && untilDue < 0.001) untilDue = 0.016;
+         if (untilDue > 0.016) untilDue = 0.016;
+         wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
          const double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
@@ -1561,6 +1972,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    if (IsWindow(window)) DestroyWindow(window);
    if (veh) RemoveVectoredExceptionHandler(veh);
    g_crashLog = nullptr;
+   timeEndPeriod(1);
    return check || captureCheck ? (passed ? 0 : 1) : fatal ? 1 : 0;
    } catch (const std::exception &error) { std::fprintf(log, "ERROR overlay exception: %s\n", error.what()); }
    catch (...) { std::fputs("ERROR overlay unknown exception\n", log); }

@@ -1,7 +1,7 @@
 # Single-EXE Windows delivery
 
 `PrismShade.exe` is one downloadable program. Its embedded, checksum-verified ZIP contains
-the launcher, the ordinary window-capture kit, ReShade, starter effects, font and notices.
+the launcher, the ordinary window-capture kit, PrismShade, starter effects, font and notices.
 On first launch it prepares those support files under `%LOCALAPPDATA%\PrismShade\Versions`,
 then opens the launcher. No manual extraction or kit-folder selection is required.
 

@@ -15,7 +15,7 @@ for t in (b"VMP", b"Themida", b"vmprotect", b"enigma", b"UPX", b".vmp", b"MPRESS
     c = d.count(t)
     if c: print("  packer marker %-10s %d" % (t.decode(), c))
 terms = ["Roblox","RobloxPlayerBeta","eurotrucks2","Local\\","Global\\","shared","Shared","Depth","depth",
-         "addon","ReShade","ImGui","d3d11","dxgi","OpenProcess","VirtualAllocEx","WriteProcessMemory",
+         "addon","ImGui","d3d11","dxgi","OpenProcess","VirtualAllocEx","WriteProcessMemory",
          "CreateRemoteThread","NtCreateThreadEx","ManualMap","inject","Inject","overlay","Overlay","ESP","esp"]
 for t in terms:
     for enc in ("ascii","utf-16-le"):

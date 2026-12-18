@@ -36,8 +36,8 @@ inline constexpr unsigned OverlayDepth = 5;
 // instead of waiting for a chord nobody was told about.
 inline constexpr unsigned OverlayMenu = 6;
 // LPARAM 1: the overlay keeps its depth attachment so the driver's
-// post-processing can sample scene depth. LPARAM 0: it withholds it, which is
-// what happens while ReShade's own effects are on - one effect chain at a time.
+// post-processing can sample scene depth. It stays exposed with PrismShade effects
+// on or off; the add-on sends 1 at runtime init.
 // 8, not 6: 6 is OverlayMenu, and the overlay checks this one first, so a menu
 // frame was read as "withhold depth" - opening the menu broke Ansel every time.
 inline constexpr unsigned OverlayDriverDepth = 8;

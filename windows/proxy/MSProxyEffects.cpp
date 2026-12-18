@@ -23,6 +23,7 @@ using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
 using MenuToggleFn = void (*)();
+using MenuReleaseFn = void (*)();
 
 struct Host {
    std::unique_ptr<MSEffectRuntime> runtime;
@@ -32,6 +33,7 @@ struct Host {
    MenuRenderFn menu_render = nullptr;
    MenuShutdownFn menu_shutdown = nullptr;
    MenuToggleFn menu_toggle = nullptr;
+   MenuReleaseFn menu_release = nullptr;
    std::wstring addon_directory;
    std::wstring config_path;
    bool initialized = false;
@@ -40,6 +42,8 @@ struct Host {
    // overlay's frame loop long enough to read as a hang.
    std::thread loader;
    std::atomic<bool> effects_ready{false};
+   std::atomic<bool> loader_running{false};
+   bool loader_started = false;
    uint32_t width = 0;
    uint32_t height = 0;
    LARGE_INTEGER frequency = {};
@@ -90,7 +94,7 @@ void log_line(const char *text) {
 
 std::filesystem::path pick_config(const std::filesystem::path &directory) {
    std::error_code code;
-   std::filesystem::path beside = directory / "ReShade.ini";
+   std::filesystem::path beside = directory / "PrismShadeEngine.ini";
 
    if (std::filesystem::exists(beside, code)) {
       return beside;
@@ -99,7 +103,7 @@ std::filesystem::path pick_config(const std::filesystem::path &directory) {
    wchar_t local[MAX_PATH] = {};
 
    if (GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) != 0) {
-      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "ReShade.ini";
+      std::filesystem::path fallback = std::filesystem::path(local) / "PrismShade" / "PrismShadeEngine.ini";
 
       if (std::filesystem::exists(fallback, code)) {
          return fallback;
@@ -129,6 +133,7 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
    host().menu_toggle = reinterpret_cast<MenuToggleFn>(GetProcAddress(host().addon, "PrismShadeMenuToggle"));
+   host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "PrismShadeMenuReleaseTargets"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -161,15 +166,15 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
    if (!host().runtime->load_settings_ini(config, &errors) || host().runtime->settings().effect_search_paths.empty()) {
       MSEffectRuntimeSettings settings;
-      settings.effect_search_paths.push_back(directory / "reshade-shaders" / "Shaders");
-      settings.texture_search_paths.push_back(directory / "reshade-shaders" / "Textures");
+      settings.effect_search_paths.push_back(directory / "prismshade-shaders" / "Shaders");
+      settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
       settings.preset_path = directory / "PrismClientPreset.ini";
       host().runtime->set_settings(settings);
    } else {
       MSEffectRuntimeSettings settings = host().runtime->settings();
 
       if (settings.texture_search_paths.empty()) {
-         settings.texture_search_paths.push_back(directory / "reshade-shaders" / "Textures");
+         settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
          host().runtime->set_settings(settings);
       }
    }
@@ -196,9 +201,9 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       }
    }
 
-   // ReShade compiles its library on a worker and keeps presenting; this does the
-   // same. Until the thread finishes, the draw entry renders nothing and the
-   // overlay keeps drawing the captured frame.
+   // The engine compiles its library on a worker and keeps presenting. Until
+   // the thread finishes, the draw entry renders nothing and the overlay keeps
+   // drawing the captured frame.
    // Effects are compiled by the worker after the menu is up. Compiling here is
    // what held the overlay's first frame for minutes with nothing on screen.
    host().width = width;
@@ -292,34 +297,76 @@ ID3D11Texture2D *overlay_depth_texture() {
    return SUCCEEDED(cast) ? texture : nullptr;
 }
 
-bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
-   host().swap = swapchain;
-   if (swapchain == nullptr || device == nullptr || context == nullptr) {
+bool start_loader(uint32_t width, uint32_t height) {
+   if (host().runtime == nullptr) {
       return false;
    }
-   DXGI_SWAP_CHAIN_DESC description = {};
-   if (FAILED(swapchain->GetDesc(&description))) {
-      return false;
+   if (host().loader.joinable()) {
+      host().loader.join();
    }
-   // Synchronous, and cheap now that the library is not compiled here: the menu
-   // is up on the first frame. The compile runs afterwards on its own thread.
-   const bool ok = initialize(swapchain, device, context, description.BufferDesc.Width,
-                              description.BufferDesc.Height);
-   host().effects_ready.store(ok);
-   if (ok) {
-      host().loader = std::thread([width = description.BufferDesc.Width,
-                                   height = description.BufferDesc.Height] {
+   host().width = width;
+   host().height = height;
+   host().effects_ready.store(false, std::memory_order_release);
+   host().loader_running.store(true, std::memory_order_release);
+   host().loader_started = true;
+   host().runtime->reload();
+   try {
+      host().loader = std::thread([width, height] {
          std::string errors;
+         bool loaded = false;
          try {
-            if (host().runtime->load_effects(width, height, &errors)) {
+            log_line("engine: compiling effects");
+            loaded = host().runtime != nullptr && host().runtime->load_effects(width, height, &errors);
+            if (loaded) {
                log_line("engine: effects ready");
             } else {
                log_line(("engine: effect load failed: " + errors).c_str());
             }
          } catch (const std::exception &error) {
             log_line((std::string("engine: compile threw: ") + error.what()).c_str());
+         } catch (...) {
+            log_line("engine: compile threw");
+         }
+         // Present must see a finished worker whenever effects_ready is true,
+         // otherwise a pending reload or resize is skipped for a stale render.
+         host().loader_running.store(false, std::memory_order_release);
+         if (loaded) {
+            host().effects_ready.store(true, std::memory_order_release);
          }
       });
+   } catch (const std::exception &error) {
+      log_line((std::string("engine: loader start threw: ") + error.what()).c_str());
+      host().loader_running.store(false, std::memory_order_release);
+      return false;
+   }
+   return true;
+}
+
+bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
+   if (swapchain == nullptr || device == nullptr || context == nullptr) {
+      return false;
+   }
+   host().swap = swapchain;
+   DXGI_SWAP_CHAIN_DESC description = {};
+   if (FAILED(swapchain->GetDesc(&description))) {
+      return false;
+   }
+   // Synchronous, and cheap now that the library is not compiled here: the menu
+   // is up on the first frame. The compile runs afterwards on its own thread.
+   const bool wasInitialized = host().initialized;
+   const bool ok = initialize(swapchain, device, context, description.BufferDesc.Width,
+                              description.BufferDesc.Height);
+   if (!ok) {
+      if (!wasInitialized) {
+         host().runtime.reset();
+         host().swap = nullptr;
+      }
+      return false;
+   }
+   if (!wasInitialized) {
+      host().effects_ready.store(false, std::memory_order_release);
+      host().loader_running.store(false, std::memory_order_release);
+      host().loader_started = false;
    }
    return ok;
 }
@@ -341,17 +388,24 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 
    // The menu is up as soon as init returns; effects join it when the compile
    // thread finishes. Never wait on the compile here - that is the frame the
-   // overlay used to lose.
-   if (host().runtime == nullptr) {
+   // overlay used to lose. While the worker compiles, do not touch the runtime
+   // from this thread: its effect vectors are still being built.
+   if (!host().initialized || host().runtime == nullptr) {
       return;
    }
-   const bool effectsReady = host().effects_ready.load();
-
-   if (description.BufferDesc.Width != host().width || description.BufferDesc.Height != host().height) {
-      std::string errors;
-      host().runtime->load_effects(description.BufferDesc.Width, description.BufferDesc.Height, &errors);
-      host().width = description.BufferDesc.Width;
-      host().height = description.BufferDesc.Height;
+   bool effectsReady = host().effects_ready.load(std::memory_order_acquire);
+   if (!host().loader_started) {
+      host().runtime->take_reload_request();
+      start_loader(description.BufferDesc.Width, description.BufferDesc.Height);
+      effectsReady = false;
+   } else if (!host().loader_running.load(std::memory_order_acquire)) {
+      const bool reload = host().runtime->take_reload_request();
+      const bool resized = description.BufferDesc.Width != host().width
+         || description.BufferDesc.Height != host().height;
+      if (reload || resized) {
+         start_loader(description.BufferDesc.Width, description.BufferDesc.Height);
+         effectsReady = false;
+      }
    }
 
    ComPtr<ID3D11Texture2D> backbuffer;
@@ -386,22 +440,10 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
                           : "depth: no scene depth yet; waiting on the producer");
    }
 
-   // Home opens and closes the menu. Global key state, so it works whether the
-   // game or our window holds the focus; ReShade used to read it for us.
-   if (host().menu_toggle != nullptr) {
-      static bool homeDown = false;
-      const bool down = (GetAsyncKeyState(VK_HOME) & 0x8000) != 0;
-      if (down && !homeDown) {
-         host().menu_toggle();
-         log_line("menu: Home");
-      }
-      homeDown = down;
-   }
-
+   // Home is registered through RegisterHotKey by the menu host. Do not poll
+   // the same key here: two toggles per press cancel each other out.
    if (host().addon_ready) {
-      log_line("menu: render begin");
       host().menu_render(backbuffer.Get());
-      log_line("menu: render end");
       static int menuFrames = 0;
       if (menuFrames++ == 30) {
          log_line("menu: drawing");
@@ -410,7 +452,6 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 }
 
 void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
-   log_line("menu: export called");
    if (!host().addon_ready || host().menu_render == nullptr) {
       return;
    }
@@ -429,6 +470,11 @@ void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
 }
 
 void proxy_effects_release_targets() {
+   // The menu host also caches an RTV of back-buffer 0; a live back-buffer view
+   // makes the swap chain's ResizeBuffers fail with DXGI_ERROR_INVALID_CALL.
+   if (host().addon_ready && host().menu_release != nullptr) {
+      host().menu_release();
+   }
    if (host().runtime != nullptr) {
       host().runtime->release_frame_targets();
    }
@@ -442,6 +488,9 @@ void proxy_effects_shutdown() {
    if (host().loader.joinable()) {
       host().loader.join();
    }
+   host().effects_ready.store(false, std::memory_order_release);
+   host().loader_running.store(false, std::memory_order_release);
+   host().loader_started = false;
 
    if (host().addon_ready && host().menu_shutdown != nullptr) {
       host().menu_shutdown();
@@ -455,6 +504,7 @@ void proxy_effects_shutdown() {
       host().addon = nullptr;
    }
 
+   host().swap = nullptr;
    host().initialized = false;
    log_line("engine: stopped");
 }

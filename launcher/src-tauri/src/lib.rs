@@ -23,7 +23,7 @@ use crate::kit::KitStatus;
 use crate::logs::Reading;
 use crate::processes::Running;
 use crate::roblox::Install;
-use crate::settings::Settings;
+use crate::settings::{Accent, Settings};
 
 /// Called before Tauri starts: the children the kit launches inherit this
 /// process token, so this is the one place elevation has to happen.
@@ -32,7 +32,6 @@ pub fn ensure_elevated() {
 }
 
 const SETTINGS_FILE: &str = "Settings.json";
-const RESHADE_PAGE: &str = "https://reshade.me/";
 
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
    app.path()
@@ -46,7 +45,7 @@ fn load_settings(app: &AppHandle) -> Result<Settings, String> {
    if let Some(path) = std::env::var_os("PRISMSHADE_BUNDLED_KIT") {
       let directory = PathBuf::from(path);
       let status = kit::inspect(Some(&directory));
-      if !(status.injector && status.overlay && status.reshade && status.addon_file) {
+      if !(status.injector && status.overlay && status.engine && status.addon_file) {
          return Err("The included PrismShade files are incomplete. Reopen the downloaded EXE to repair them.".into());
       }
       settings.kit_dir = Some(directory.to_string_lossy().into_owned());
@@ -64,7 +63,7 @@ fn kit_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
    // A kit beside this executable wins over the remembered folder. The stored
    // path survives reinstalls and upgrades, so a launcher that trusted it started
-   // whatever kit was chosen months ago - an old ReShade-era one - while the
+   // whatever kit was chosen months ago - an old engine build - while the
    // folder the person actually extracted sat next to the exe unused.
    if let Ok(launcher) = std::env::current_exe() {
       if let Some(beside) = kit::find_beside(&launcher) {
@@ -185,11 +184,17 @@ fn set_kit_dir(app: AppHandle, path: String) -> Result<KitStatus, String> {
 }
 
 #[tauri::command]
-async fn roblox_status() -> Result<RobloxStatus, String> {
-   tauri::async_runtime::spawn_blocking(|| {
+async fn roblox_status(app: AppHandle) -> Result<RobloxStatus, String> {
+   let overlay = kit_dir(&app)
+      .ok()
+      .as_deref()
+      .and_then(kit::overlay_name)
+      .unwrap_or("overlay.exe");
+
+   tauri::async_runtime::spawn_blocking(move || {
       let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
 
-      RobloxStatus { install: roblox::detect(&local), running: processes::snapshot("overlay.exe").roblox }
+      RobloxStatus { install: roblox::detect(&local), running: processes::snapshot(overlay).roblox }
    })
    .await
    .map_err(|error| error.to_string())
@@ -197,18 +202,25 @@ async fn roblox_status() -> Result<RobloxStatus, String> {
 
 #[tauri::command]
 async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
-   let dir = load_settings(&app)?.kit_dir.map(PathBuf::from);
+   let dir = match payload::kit() {
+      Some(embedded) => Some(embedded),
+      None => load_settings(&app)?.kit_dir.map(PathBuf::from),
+   };
 
    tauri::async_runtime::spawn_blocking(move || {
       let overlay = dir.as_deref().and_then(kit::overlay_name).unwrap_or("overlay.exe");
       let running = processes::snapshot(overlay);
-      let reading = dir
-         .as_deref()
-         .map(|dir| dir.join("logs"))
-         .and_then(|logs| logs::newest(&logs, "injector-"))
-         .map(|file| logs::reading_from(&logs::tail_text(&file)))
-         .filter(|_| running.injector)
-         .unwrap_or(Reading { stage: logs::Stage::Idle, message: None });
+      // The log tail is only worth reading while the injector is running; when it
+      // is not, the answer is Idle without touching the log folder.
+      let reading = if running.injector {
+         dir.as_deref()
+            .map(|dir| dir.join("logs"))
+            .and_then(|logs| logs::newest(&logs, "injector-"))
+            .map(|file| logs::reading_from(&logs::tail_text(&file)))
+            .unwrap_or(Reading { stage: logs::Stage::Idle, message: None })
+      } else {
+         Reading { stage: logs::Stage::Idle, message: None }
+      };
 
       SessionStatus { running, reading }
    })
@@ -261,7 +273,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // the watcher, which meant a controller that was already running - the
    // normal case when the console is left open between sessions - skipped it
    // entirely and every session came up with no depth host at all.
-   // An overlay from an older install, or one whose ReShade never loaded, keeps the
+   // An overlay from an older install, or one whose engine never loaded, keeps the
    // launcher from opening this one - and Home then talks to a process with no menu.
    // Both are self-healed here rather than left to Task Manager.
    clear_stale_overlays(&dir, &running);
@@ -298,7 +310,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 }
 
 // Closes any overlay that is not this kit's own file, and any whose last session
-// could not load ReShade. WM_CLOSE first, because it lets the process clean up; a
+// could not load the engine. WM_CLOSE first, because it lets the process clean up; a
 // process that does not answer within two seconds is ended, because a hung overlay
 // would otherwise block every session after it.
 // Ends any overlay and controller that is not this session's, by image name. The
@@ -333,20 +345,11 @@ fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
       .and_then(|path| path.canonicalize().ok())
       .is_none_or(|actual| Some(&actual) != ours.as_ref());
 
-   // The log from the last session says whether ReShade initialised. A session that
-   // logged load=0 has no menu, whatever the window looks like.
-   let unhealthy = kit_dir
-      .join("logs")
-      .is_dir()
-      .then(|| logs::newest(&kit_dir.join("logs"), "overlay-"))
-      .flatten()
-      .map(|file| {
-         let tail = logs::tail_text(&file);
-         tail.contains("RESHADE overlay-process load=0")
-      })
-      .unwrap_or(false);
-
-   if !foreign && !unhealthy {
+   // The old external host load fails in a healthy session too:
+   // the engine boots as the local dxgi.dll first, and that line is a second attempt.
+   // Treating it as unhealthy killed working overlays at Start, which reads as
+   // "it didn't boot".  Only an overlay that is not this kit's file is stale.
+   if !foreign {
       return;
    }
 
@@ -388,11 +391,22 @@ const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // numbers into the kit is how both routes see the same session - the controller reads
 // this file immediately before it creates the overlay process.
 fn write_session_file(dir: &std::path::Path, settings: &Settings) {
+   // The accent travels with the session so the in-game menu and the launcher are
+   // the same colour. The menu reads this only while its own accent switch is off.
+   let accent = match settings.accent {
+      Accent::Blue => "6496F0",
+      Accent::Violet => "9B7BF0",
+      Accent::Teal => "3FB9A8",
+      Accent::Rose => "E9A0A0",
+      Accent::Amber => "E8B063",
+   };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\n",
+      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\nsnow={}\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
       settings.capture_fps.value(),
+      accent,
+      u8::from(settings.snow),
    );
 
    if let Err(error) = std::fs::write(dir.join("Session.ini"), contents) {
@@ -442,8 +456,9 @@ fn open_overlay_soon(
 }
 
 #[tauri::command]
-fn offsets_status() -> offsets::OffsetsStatus {
-   offsets::status()
+fn offsets_status(app: AppHandle) -> offsets::OffsetsStatus {
+   let dir = kit_dir(&app).ok();
+   offsets::status(dir.as_deref())
 }
 
 // Runs the kit's own dump against the running client - booting a hidden one when
@@ -575,16 +590,12 @@ fn shader_state(app: AppHandle) -> Result<Vec<String>, String> {
 
 #[tauri::command]
 fn open_place(app: AppHandle, place: String) -> Result<(), String> {
-   if place == "reshade" {
-      return control::open_page(RESHADE_PAGE);
-   }
-
    let dir = kit_dir(&app)?;
    let target = match place.as_str() {
       "kit" => dir,
       "logs" => dir.join("logs"),
-      "shaders" => dir.join("reshade-shaders"),
-      "presets" => dir.join("reshade-presets"),
+      "shaders" => dir.join("prismshade-shaders"),
+      "presets" => dir.join("prismshade-presets"),
       _ => return Err("unknown place".to_string()),
    };
 
@@ -689,6 +700,15 @@ pub fn start_guard() {
 
 pub fn run() {
    tauri::Builder::default()
+      // The depth supervisor starts with the app, not with a session action. With
+      // the game auto-booting, the launcher window could be open and Roblox running
+      // with nothing ever arming the depth host - no depth log, no map, no depth.
+      .setup(|app| {
+         if let Ok(dir) = kit_dir(&app.handle()) {
+            depth::start(dir);
+         }
+         Ok(())
+      })
       .plugin(tauri_plugin_dialog::init())
       .invoke_handler(tauri::generate_handler![
          app_info,

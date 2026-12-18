@@ -85,6 +85,46 @@ inline constexpr std::uintptr_t kGpuHeight = 0x16E0;   // u64
 inline constexpr std::uintptr_t kGpuFrame = 0x16E8;    // u64: binds counted
 inline constexpr std::uintptr_t kGpuMode = 0x16F0;     // u64: 0/1/2
 
+// Client colour, published beside the depth handoff: the frame's bound colour
+// target copied into a keyed-mutex shared surface by the client, read here by
+// handle.  Same five words the depth block uses, one surface over.  The words
+// sit below the sampler block and above the page end.
+inline constexpr std::uintptr_t kColourHandle = 0x1DC0; // u64: shared handle
+inline constexpr std::uintptr_t kColourWidth = 0x1DC8;  // u64
+inline constexpr std::uintptr_t kColourHeight = 0x1DD0; // u64
+inline constexpr std::uintptr_t kColourFrame = 0x1DD8;  // u64: copies counted
+inline constexpr std::uintptr_t kColourFormat = 0x1DE0; // u64: DXGI_FORMAT
+// Why the copy took the path it did, written last in its pair so a torn read is
+// visible.  Stage: 1 deferred context, 2 no base, 3 no target, 4 format/shape
+// refused, 5 surface create failed, 6 key wait timed out, 7 copied.  Seen packs
+// the last refused or considered target as width << 32 | height.
+inline constexpr std::uintptr_t kColourSeen = 0x1DE8;    // u64
+inline constexpr std::uintptr_t kColourStage = 0x1DF0;   // u64
+// The depth handoff's frame counter at the instant the colour copy ran.  Read
+// beside the colour frame, it makes the pair self-proving: equal numbers mean
+// both surfaces are one client frame, with no reader-side skew.
+inline constexpr std::uintptr_t kColourDepthFrame = 0x1DF8; // u64
+// Live pair for the rate check: the depth frame count and the colour frame count
+// as of the end of the last bind that published both.  Read once a second, their
+// slopes are the two delivery rates.
+inline constexpr std::uintptr_t kColourSync = 0x1E00;   // 2 x u64: depth, colour
+// The viewport the client rendered the 3D scene into, in pixels: left, top,
+// right, bottom.  Under Dynamic Resolution Scaling the scene occupies a
+// top-left sub-rect of the full-size colour and depth textures and is upscaled
+// when compositing; a consumer that samples depth 1:1 against the drawable sees
+// the sub-rect in the corner instead of the scene.  Full size means no scaling.
+inline constexpr std::uintptr_t kSceneViewport = 0x1E10; // 4 x u64
+// Which producer wrote the colour block last: 1 = the composited target (OM
+// path), 2 = the presented frame (Present hook).  A session that shows 1 has
+// not armed Present and is therefore the soft, tonemapped composite.
+inline constexpr std::uintptr_t kColourSource = 0x1E30;  // u64
+// A ring shape the presented frame needs, packed like kColourSeen (width,
+// height, format, samples).  The Present body writes it when the ring does not
+// match - after a resize or a fullscreen toggle - because it may not create
+// surfaces itself; the OM path reads it, rebuilds the ring there and clears it.
+inline constexpr std::uintptr_t kColourWant = 0x1E38;    // u64
+inline constexpr std::uintptr_t kColourDepthHandle = 0x1E40; // u64: depth ring handle paired with the published colour slot
+
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.
 inline constexpr std::uintptr_t kDsvAnchor = 0xA00;       // u64: ID3D11DepthStencilView vtable (remote)

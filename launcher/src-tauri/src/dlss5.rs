@@ -2,7 +2,7 @@
 //
 // The neural pass does not exist in a driver setting: it is an add-on that feeds
 // DLSS a frame, depth and motion vectors the game never supplied. PrismShade already
-// presents a captured frame through ReShade and already supplies real client depth,
+// presents a captured frame through PrismShade and already supplies real client depth,
 // so the feeder can run in the overlay process and do its work on that frame.
 //
 // Nothing here is bundled. The pieces are other people's work and NVIDIA's runtime:
@@ -27,7 +27,7 @@ const FEEDER_URL: &str =
    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/download/v2.0.0/DLSS5-Feeder-2.0.0.zip";
 const FEEDER_SHA: &str = "fa41fe2c5d3da803688775b802dc373a922daab0e721c8154a17066fcdd62584";
 const NEURAL_REPOSITORY: &str = "jlrouzies-fr/OptiScaler-DLSSNR-PreSR-Multipass";
-// The technique and the file it lives in, as they appear in a ReShade preset.
+// The technique and the file it lives in, as they appear in a PrismShade preset.
 const TECHNIQUE: &str = "DLSS5_Feed@DLSS5_Feed.fx";
 const MV_DEFINITION: &str = "DLSS5_MV_PROVIDER=5";
 const MAX_DOWNLOAD: u64 = 420 * 1024 * 1024;
@@ -532,8 +532,8 @@ fn kit_preset(kit: &Path) -> PathBuf {
    kit.join("PrismShadePreset.ini")
 }
 
-fn kit_reshade_ini(kit: &Path) -> PathBuf {
-   kit.join("ReShade.ini")
+fn kit_engine_ini(kit: &Path) -> PathBuf {
+   kit.join("PrismShadeEngine.ini")
 }
 
 fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
@@ -551,7 +551,7 @@ fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
 // ---------------------------------------------------------------------- install
 
 pub fn install(kit: &Path) -> Result<DlssStatus, String> {
-   if !kit.join("prismshade-reshade.dll").is_file() {
+   if !kit.join("PrismShadeEngine.dll").is_file() && !kit.join("dxgi.dll").is_file() {
       return Err("the kit is not on disk yet. Start PrismShade once, then install.".into());
    }
 
@@ -569,7 +569,7 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
       &mut journal,
       &root,
       &effect,
-      &kit.join("reshade-shaders").join("Shaders").join("DLSS5_Feed.fx"),
+      &kit.join("prismshade-shaders").join("Shaders").join("DLSS5_Feed.fx"),
    )?;
 
    let neural = neural_dir(&root).join("OptiScaler.dll");
@@ -591,10 +591,10 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
 
    journal.save(&root);
 
-   let exists = kit_reshade_ini(kit).is_file();
+   let exists = kit_engine_ini(kit).is_file();
    if exists {
       let mut journal = Journal::load(&root);
-      patch_ini(&mut journal, &root, &kit_reshade_ini(kit), "PreprocessorDefinitions", MV_DEFINITION, true)?;
+      patch_ini(&mut journal, &root, &kit_engine_ini(kit), "PreprocessorDefinitions", MV_DEFINITION, true)?;
       journal.save(&root);
    }
 
@@ -679,7 +679,7 @@ pub fn status(kit: Option<&Path>) -> DlssStatus {
 
    let installed = kit.is_some_and(|kit| {
       kit.join("dlss5-feed.addon64").is_file()
-         && kit.join("reshade-shaders").join("Shaders").join("DLSS5_Feed.fx").is_file()
+         && kit.join("prismshade-shaders").join("Shaders").join("DLSS5_Feed.fx").is_file()
    });
 
    let enabled = kit.is_some_and(|kit| {
@@ -800,11 +800,11 @@ mod tests {
       let base = std::env::temp_dir().join(format!("prismshade-dlss5-{}", std::process::id()));
       let _ = fs::remove_dir_all(&base);
       let kit = base.join("kit");
-      fs::create_dir_all(kit.join("reshade-shaders/Shaders")).unwrap();
-      fs::write(kit.join("prismshade-reshade.dll"), b"dll").unwrap();
+      fs::create_dir_all(kit.join("prismshade-shaders/Shaders")).unwrap();
+      fs::write(kit.join("PrismShadeEngine.dll"), b"dll").unwrap();
       fs::write(
-         kit.join("ReShade.ini"),
-         "[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**\nPresetPath=.\\PrismShadePreset.ini\n",
+         kit.join("PrismShadeEngine.ini"),
+         "[GENERAL]\nEffectSearchPaths=.\\prismshade-shaders\\Shaders\\**\nPresetPath=.\\PrismShadePreset.ini\n",
       )
       .unwrap();
       fs::write(kit.join("PrismShadePreset.ini"), "Techniques=Color@Color.fx\nTechniqueSorting=\n").unwrap();
@@ -813,8 +813,8 @@ mod tests {
       let installed = install(&kit).expect("install");
       assert!(installed.installed);
       assert!(kit.join("dlss5-feed.addon64").is_file());
-      assert!(kit.join("reshade-shaders/Shaders/DLSS5_Feed.fx").is_file());
-      assert!(fs::read_to_string(kit.join("ReShade.ini")).unwrap().contains(MV_DEFINITION));
+      assert!(kit.join("prismshade-shaders/Shaders/DLSS5_Feed.fx").is_file());
+      assert!(fs::read_to_string(kit.join("PrismShadeEngine.ini")).unwrap().contains(MV_DEFINITION));
       assert!(fs::read_to_string(kit.join("PrismShadePreset.ini")).unwrap().contains(TECHNIQUE));
 
       let removed = remove(&kit).expect("remove");
@@ -823,7 +823,7 @@ mod tests {
       let preset = fs::read_to_string(kit.join("PrismShadePreset.ini")).unwrap();
       assert!(!preset.contains(TECHNIQUE));
       assert!(preset.contains("Color@Color.fx"));
-      assert!(!fs::read_to_string(kit.join("ReShade.ini")).unwrap().contains(MV_DEFINITION));
+      assert!(!fs::read_to_string(kit.join("PrismShadeEngine.ini")).unwrap().contains(MV_DEFINITION));
       let _ = fs::remove_dir_all(&base);
    }
 

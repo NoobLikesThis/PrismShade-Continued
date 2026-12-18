@@ -1,7 +1,8 @@
 #include "MSMenuHost.h"
 
 #include "MSMenu.h"
-#include "MSReShadeCompat.h"
+#include "MSMenuModel.h"
+#include "MSCompat.h"
 
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
@@ -38,13 +39,41 @@ std::recursive_mutex g_imgui_mutex;
 ComPtr<ID3D11Texture2D> g_backbuffer_source;
 ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
 
+prismshade::menu::KeyChord overlay_chord() {
+   char buffer[64] = {};
+   std::size_t size = sizeof(buffer);
+   prismshade::menu::KeyChord chord;
+   if (prism::get_config_value(prism::compat::runtime(), "INPUT", "KeyOverlay", buffer, &size)
+       && prismshade::menu::parse_key_chord(std::string_view(buffer, size), chord) && chord.key != 0) {
+      return chord;
+   }
+   chord.key = 36;   // VK_HOME
+   return chord;
+}
+
+UINT chord_modifiers(const prismshade::menu::KeyChord &chord) {
+   UINT modifiers = MOD_NOREPEAT;
+   if (chord.ctrl) modifiers |= MOD_CONTROL;
+   if (chord.shift) modifiers |= MOD_SHIFT;
+   if (chord.alt) modifiers |= MOD_ALT;
+   return modifiers;
+}
+
 bool menu_open() {
    return prismshade::menu::ui_open();
 }
 
-void toggle_menu() {
-   if (reshade::compat::runtime() != nullptr) {
-      prismshade::menu::on_open_overlay(reshade::compat::runtime(), true, reshade::api::input_source::keyboard);
+void toggle_menu(bool debounce = false) {
+   if (prism::compat::runtime() != nullptr) {
+      static ULONGLONG lastToggle = 0;
+      const ULONGLONG now = GetTickCount64();
+      if (debounce && lastToggle != 0 && now - lastToggle < 250) {
+         return;
+      }
+      lastToggle = now;
+      prismshade::menu::on_open_overlay(prism::compat::runtime(), true, prism::api::input_source::keyboard);
+      prism::log::message(prism::log::level::info,
+         menu_open() ? "PrismShade menu: hotkey opened the menu." : "PrismShade menu: hotkey closed the menu.");
    }
 }
 
@@ -55,17 +84,18 @@ LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
       // The overlay window is click-through and never holds focus, so WM_KEYDOWN
       // never arrives. A registered hotkey does, whatever has the focus.
       if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
-         toggle_menu();
+         g_overlay_key_down = true;
+         toggle_menu(true);
          return 0;
       }
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
 
-      if (release_message && static_cast<std::uint32_t>(wparam) == reshade::compat::overlay_key()) {
+      if (release_message && static_cast<std::uint32_t>(wparam) == prism::compat::overlay_key()) {
          g_overlay_key_down = false;
       }
 
-      if (toggle_message && static_cast<std::uint32_t>(wparam) == reshade::compat::overlay_key()) {
+      if (toggle_message && static_cast<std::uint32_t>(wparam) == prism::compat::overlay_key()) {
          if (!g_overlay_key_down) {
             g_overlay_key_down = true;
             toggle_menu();
@@ -152,7 +182,7 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
                                                                             : std::filesystem::path();
    std::filesystem::path config_path = host->config_path != nullptr ? host->config_path : std::filesystem::path();
 
-   reshade::compat::attach(g_host.window, g_host.device, g_host.context, g_host.runtime, config_path);
+   prism::compat::attach(g_host.window, g_host.device, g_host.context, g_host.runtime, config_path);
 
    prismshade::menu::initialize(addon_directory);
 
@@ -167,27 +197,29 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
       ImGui_ImplDX11_Shutdown();
       ImGui_ImplWin32_Shutdown();
       ImGui::DestroyContext();
-      reshade::compat::detach();
+      prism::compat::detach();
       return false;
    }
 
    g_imgui_ready = true;
    g_initialized = true;
    menu_state("init ok");
-   // Open on start: the UI is what the person came for, and Home still toggles it.
-   toggle_menu();
 
-   // Registered here rather than polled: the window is click-through, so a global
-   // key is the only way the overlay can hear Home.
-   const BOOL hotkey = RegisterHotKey(g_host.window, kOverlayHotkeyId, 0, reshade::compat::overlay_key());
-   reshade::log::message(reshade::log::level::info, hotkey ? "PrismShade menu: Home registered as a hotkey." : "PrismShade menu: the overlay hotkey could not be registered.");
-
+   // Install the subclass before registering so an early WM_HOTKEY is not lost.
    g_original_window_proc = reinterpret_cast<WNDPROC>(
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&menu_window_proc)));
+   // Registered here rather than polled: the window is click-through, so a global
+   // key is the only way the overlay can hear the overlay key. The full chord
+   // (key and modifiers) comes from the same INPUT/KeyOverlay config the menu reads.
+   const prismshade::menu::KeyChord chord = overlay_chord();
+   const BOOL hotkey = RegisterHotKey(g_host.window, kOverlayHotkeyId, chord_modifiers(chord), chord.key);
+   prism::log::message(prism::log::level::info, hotkey
+      ? "PrismShade menu: overlay key registered as a hotkey."
+      : "PrismShade menu: the overlay hotkey could not be registered.");
 
-   prismshade::menu::initialize_runtime(reshade::compat::runtime());
+   prismshade::menu::initialize_runtime(prism::compat::runtime());
 
-   reshade::log::message(reshade::log::level::info, "PrismShade menu hosted by the PrismShade engine.");
+   prism::log::message(prism::log::level::info, "PrismShade menu hosted by the PrismShade engine.");
 
    return true;
 }
@@ -197,10 +229,14 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
       return;
    }
 
-   prismshade::menu::destroy_runtime(reshade::compat::runtime());
+   prismshade::menu::destroy_runtime(prism::compat::runtime());
    prismshade::menu::shutdown();
 
-   if (g_original_window_proc != nullptr && IsWindow(g_host.window)) {
+   if (g_host.window != nullptr) {
+      UnregisterHotKey(g_host.window, kOverlayHotkeyId);
+   }
+   if (g_original_window_proc != nullptr && g_original_window_proc != &menu_window_proc
+       && IsWindow(g_host.window)) {
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_original_window_proc));
    }
 
@@ -216,7 +252,7 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
    }
 
    g_initialized = false;
-   reshade::compat::detach();
+   prism::compat::detach();
 }
 
 extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer) {
@@ -249,7 +285,7 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
    ImGui::GetIO().MouseDrawCursor = menu_open();
    ImGui::NewFrame();
 
-   prismshade::menu::draw_overlay(reshade::compat::runtime());
+   prismshade::menu::draw_overlay(prism::compat::runtime());
 
    ImGui::Render();
 
@@ -288,6 +324,12 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
    if (viewport_count > 0) {
       g_host.context->RSSetViewports(viewport_count, previous_viewports);
    }
+}
+
+extern "C" __declspec(dllexport) void PrismShadeMenuReleaseTargets() {
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+   g_backbuffer_view.Reset();
+   g_backbuffer_source.Reset();
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuOpen() {

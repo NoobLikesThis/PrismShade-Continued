@@ -13,7 +13,7 @@ Get-ChildItem "$env:LOCALAPPDATA\Roblox\Versions" -Directory | ForEach-Object {
 $paths | Sort-Object -Unique | ForEach-Object {
    Write-Output ("EXE {0}" -f $_)
    $dir = Split-Path $_
-   foreach ($name in @('dxgi.dll', 'd3d11.dll', 'winmm.dll', 'version.dll', 'd3d9.dll', 'ReShade64.dll')) {
+   foreach ($name in @('dxgi.dll', 'd3d11.dll', 'winmm.dll', 'version.dll', 'd3d9.dll')) {
       $probe = Join-Path $dir $name
       if (Test-Path $probe) {
          $file = Get-Item $probe

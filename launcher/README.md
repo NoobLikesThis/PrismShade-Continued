@@ -1,20 +1,20 @@
 # PrismShade launcher for Windows
 
 A Tauri 2 and React app that starts and watches the Windows kit: the watcher (`injector.exe`),
-the overlay, ReShade and `PrismShade.addon`. It adds nothing to the capture path
+the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture path
 ([ADR 0039](../docs/adr/0039-the-windows-launcher-is-a-tauri-app-in-the-games-look.md)).
 
 ## What it does
 
-- Home shows the state of the kit, ReShade, the add-on, Roblox and the watcher, with one button
-  for the next step: choose the kit folder, get ReShade, start, open the overlay.
+- Home shows the state of the kit, PrismShade, the add-on, Roblox and the watcher, with one button
+  for the next step: choose the kit folder, get PrismShade, start, open the overlay.
 - Effects uses the supplied 2,049-entry JSON catalog, grouped into 62 GitHub collections.
   Select individual effects, a collection, search matches, or the entire catalog.
   Selections keep their source identity, including repeated filenames.
 - Diagnostics tails the newest watcher log and opens the logs folder.
 - Settings sets the accent, shader quality, animations and the kit folder, and opens the kit's
   presets and effects folders.
-- The welcome tour finds the kit and checks ReShade.
+- The welcome tour finds the kit and checks PrismShade.
 
 Depth effects cannot work on window capture, and Home says so.
 
@@ -34,7 +34,7 @@ npm run dev          # browser preview with mocked commands, http://localhost:14
 npm run tauri dev    # the real window, on Windows
 ```
 
-Preview scenes: `ready`, `waiting`, `rendering`, `failed`, `setup`, `noreshade`, `limited`,
+Preview scenes: `ready`, `waiting`, `rendering`, `failed`, `setup`, `noprism`, `limited`,
 `onboarding`.
 
 ## Check it
@@ -60,7 +60,7 @@ review those terms before bundling third-party effects in a release.
 The installer downloads each selected repository/reference archive once per batch. It
 installs only selected FX files, plus the archive's shared FXH headers, textures and license
 notices. Directory structure and repository/reference namespaces keep repeated filenames
-separate. Shared `ReShade.fxh` and `ReShadeUI.fxh` are fetched from upstream
+separate. Shared `PrismShade.fxh` and `PrismShadeUI.fxh` are fetched from upstream
 at revision `fd0022170615ce0d8162d219bff07232fa6dd84f` when missing.
 
 Archived paths must match the supplied catalog. Moved files, missing branches, unavailable

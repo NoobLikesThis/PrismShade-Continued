@@ -14,5 +14,5 @@
 #endif
 #include <imgui.h>
 #ifdef _WIN32
-#include "MSReShadeCompat.h"
+#include "MSCompat.h"
 #endif

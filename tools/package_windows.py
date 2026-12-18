@@ -1,4 +1,4 @@
-"""Package the Windows ReShade overlay and diagnostic controls under out/."""
+"""Package the Windows PrismShade overlay and diagnostic controls under out/."""
 
 import argparse
 import hashlib
@@ -28,10 +28,11 @@ def package_windows(root, build):
    if overlay not in ("overlay.exe", "eurotrucks2.exe"):
       raise ValueError("Unexpected Windows overlay filename")
    nvidia = overlay == "eurotrucks2.exe"
-   kit_name = "PrismShade-Windows-NVIDIA-Test-x64" if nvidia else "PrismShade-Windows-ReShade-Test-x64"
+   kit_name = "PrismShade-Windows-NVIDIA-Test-x64" if nvidia else "PrismShade-Windows-Test-x64"
    names = ("injector.exe", overlay, "PrismShadeRuntime.dll",
       "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
-      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon", "dxgi.dll")
+      "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon",
+      "PrismShadeEngine.dll")
    # The stub the depth supervisor maps, and the producer the mapper delivers.
    # Both are built under other names (graphics_cache.dll) or beside the
    # artifacts folder, so a name-driven copy missed them and a kit shipped
@@ -41,7 +42,7 @@ def package_windows(root, build):
          names = names + (extra,)
    for name in names:
       check_x64_image(build / name)
-   output = root / "out" / ("windows-nvidia-test" if nvidia else "windows-reshade-test")
+   output = root / "out" / ("windows-nvidia-test" if nvidia else "windows-test")
    output.mkdir(parents=True, exist_ok=True)
    for name in names:
       shutil.copy2(build / name, output / name)
@@ -49,12 +50,9 @@ def package_windows(root, build):
       shutil.copy2(root / "windows" / script, output / script)
    instructions = (root / "windows/TESTING.md").read_text(encoding="utf-8").replace("overlay.exe", overlay)
    if nvidia:
-      instructions = instructions.replace("Install ReShade for", "**Optional for this NVIDIA kit:** install ReShade for")
-      instructions = instructions.replace("The standard kit requires\nthis installation.", "This NVIDIA kit can run without ReShade.")
       instructions = """# NVIDIA Game Filters filename experiment
 
 This kit already includes `eurotrucks2.exe`. Do not rename files or mix kits.
-ReShade is optional for an NVIDIA-only test.
 
 1. Open `injector.exe` and keep its live console open.
 2. Open Roblox and wait for **Open eurotrucks2.exe** in that console.
@@ -67,34 +65,32 @@ This interaction needs a live Windows test. Check clicks, resize and minimize/re
 
 The Euro Truck Simulator 2 label only identifies NVIDIA's detected profile. Record actual
 filter output separately, with app/driver versions, filter names, screenshots and logs.
-The current log folder is printed in the injector console. ReShade setup below is optional.
+The current log folder is printed in the injector console.
 
 """ + instructions
    (output / "README.md").write_text(instructions, encoding="utf-8")
    shutil.copy2(root / "LICENSE", output / "LICENSE")
    shutil.copy2(root / "third_party/minhook/LICENSE.txt", output / "MinHook-LICENSE.txt")
-   shutil.copy2(root / "third_party/reshade-api/LICENSE.md", output / "ReShade-API-LICENSE.md")
+   shutil.copy2(root / "third_party/reshadefx/LICENSE.md", output / "FX-Compiler-LICENSE.md")
    shutil.copy2(root / "third_party/imgui-docking/LICENSE.txt", output / "ImGui-LICENSE.txt")
    packaged = (*names, "test-depth.ps1", "observe-roblox.cmd", "test-manual.cmd", "test-loader.cmd", "README.md", "LICENSE",
-      "MinHook-LICENSE.txt", "ReShade-API-LICENSE.md", "ImGui-LICENSE.txt")
+      "MinHook-LICENSE.txt", "FX-Compiler-LICENSE.md", "ImGui-LICENSE.txt")
    manifest = {
-      "name": "PrismShade Windows NVIDIA filename test kit" if nvidia else "PrismShade Windows ReShade test kit",
+      "name": "PrismShade Windows NVIDIA filename test kit" if nvidia else "PrismShade Windows test kit",
       "architecture": "AMD64",
       "build": "2026-10-09-bootstrap-clients",
       "overlay_executable": overlay,
-      "requires_reshade": not nvidia,
       "nvidia_filter_validation": "Experimental filename; NVIDIA recognition, filter output and depth support are unverified." if nvidia else "Not a filename experiment.",
-      "scope": f"Manual D3D11 color/depth overlay host; optional ReShade installed separately against {overlay}" if nvidia
-         else f"Manual D3D11 color/depth overlay host; ReShade installed separately against {overlay}",
+      "scope": f"Own D3D11 effect engine and diagnostic controls; overlay {overlay}",
       "startup": f"Opening injector.exe keeps a live console and registers per-account login startup for capture preparation. The renderer opens automatically for the selected game; open {overlay} to retry. injector.exe --uninstall removes startup.",
       "quit_diagnostics": "observe-roblox.cmd uses injector.exe --observe with no loading or startup registration; target exit codes and capture setup stages are logged.",
       "fixture_diagnostics": "Double-click test-manual.cmd after closing other sessions. Timestamped depth-host logs identify stage, graphics/Windows failures, child PIDs, the targeted status-window shutdown request and decimal/hex exit codes. Injector logs record observed console-control events.",
       "control_protocol": "PSC1 v1: fixed 72-byte account/session-local control packets; creation identities and peer image checks.",
-      "setup": f"The tray Configure ReShade action opens {overlay} --setup; ordinary launches never open the colored preview.",
+      "setup": f"The tray Configure PrismShade action opens {overlay} --setup; ordinary launches never open the colored preview.",
       "runtime_validation": "Consult tester logs; cross-compilation does not verify Windows execution.",
       "minhook_revision": "c3fcafdc10146beb5919319d0683e44e3c30d537",
-      "reshade_api_revision": "7bf9de8b33bc",
-      "menu_addon": "PrismShade.addon beside the ReShade DLL adds the PrismShade tab to ReShade's overlay. It needs the ReShade build with full add-on support; the regular build logs that it skipped the file.",
+      "engine": "PrismShadeEngine.dll",
+      "menu_addon": "PrismShade.addon is loaded by the PrismShade engine inside the overlay process.",
       "sha256": {name: hashlib.sha256((output / name).read_bytes()).hexdigest() for name in packaged},
    }
    (output / "manifest.json").write_text(json.dumps(manifest, indent=3) + "\n", encoding="utf-8")

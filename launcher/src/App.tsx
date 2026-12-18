@@ -28,6 +28,13 @@ import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
 import { Settings } from "./pages/Settings";
 import { Shaders } from "./pages/Shaders";
+import "./snow.js";
+
+declare global {
+   interface Window {
+      createSnowOverlay?: (canvas: HTMLCanvasElement) => { setEnabled(on: boolean): void; setPaused(paused: boolean): void };
+   }
+}
 
 const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
@@ -41,7 +48,7 @@ const EMPTY_KIT: KitStatus = {
    injector: false,
    overlay: false,
    addonFile: false,
-   reshade: false,
+   engine: false,
    addon: "unknown",
    logsDir: null,
 };
@@ -73,9 +80,19 @@ function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T,
    useEffect(() => {
       refresh();
 
-      const timer = window.setInterval(refresh, intervalMs);
+      // Hidden windows keep their last answer; refresh as soon as they come back.
+      const tick = () => {
+         if (!document.hidden) {
+            refresh();
+         }
+      };
+      const timer = window.setInterval(tick, intervalMs);
+      document.addEventListener("visibilitychange", tick);
 
-      return () => window.clearInterval(timer);
+      return () => {
+         window.clearInterval(timer);
+         document.removeEventListener("visibilitychange", tick);
+      };
    }, [refresh, intervalMs]);
 
    return [value, refresh];
@@ -110,6 +127,15 @@ export default function App() {
       root.dataset.accent = settings.accent;
       root.dataset.motion = settings.animations;
    }, [settings]);
+
+   // Snow: one canvas over the whole shell, driven by the launcher's own snow switch.
+   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void } | null>(null);
+   useEffect(() => {
+      const canvas = document.getElementById("snow-canvas") as HTMLCanvasElement | null;
+      if (!canvas || !window.createSnowOverlay) return;
+      if (!snowOverlay.current) snowOverlay.current = window.createSnowOverlay(canvas);
+      snowOverlay.current?.setEnabled(!!settings?.snow);
+   }, [settings?.snow]);
 
    const kitReady = kit.dir !== null && kit.injector && kit.overlay;
 
@@ -147,6 +173,7 @@ export default function App() {
             <Tooltip.Provider delayDuration={350}>
                <div className="shell">
                   {settings.onboarded ? <Backdrop /> : null}
+                  <canvas id="snow-canvas" style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }} />
                   <TitleBar running={session.running.injector} stage={session.reading.stage} />
                   <div className="shell__body">
                      <Sidebar page={page} onPage={setPage} />
@@ -155,10 +182,10 @@ export default function App() {
                            <motion.div
                               key={page}
                               className="main__page"
-                              initial={{ opacity: 0, y: 12, filter: "blur(4px)" }}
-                              animate={{ opacity: 1, y: 0, filter: "blur(0px)" }}
-                              exit={{ opacity: 0, y: -8, filter: "blur(4px)" }}
-                              transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                              initial={{ opacity: 0, y: 8 }}
+                              animate={{ opacity: 1, y: 0 }}
+                              exit={{ opacity: 0, y: -4 }}
+                              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
                            >
                               {page === "home" ? (
                                  <Home

@@ -1,7 +1,7 @@
 #pragma once
 
-// The small part of ReShade's add-on API the PrismShade menu uses, backed by
-// the Direct3D 11 engine instead of ReShade. The menu sources are unchanged:
+// The small part of PrismShade's add-on API the PrismShade menu uses, backed by
+// the Direct3D 11 engine instead of PrismShade. The menu sources are unchanged:
 // they include this header through MSMenuImGui.h, and every call lands on the
 // engine, the ImGui host or the configuration file.
 
@@ -22,11 +22,11 @@
 
 #include <d3d11.h>
 
-#define RESHADE_API_VERSION 20
+#define PRISM_HOST_API_VERSION 20
 
 class MSEffectRuntime;
 
-namespace reshade {
+namespace prism {
 
 namespace api {
 
@@ -215,10 +215,10 @@ public:
 enum class addon_event {
    init_effect_runtime,
    destroy_effect_runtime,
-   reshade_overlay,
-   reshade_begin_effects,
-   reshade_open_overlay,
-   reshade_set_effects_state,
+   prism_overlay,
+   prism_begin_effects,
+   advanced_open_overlay,
+   prism_set_effects_state,
 };
 
 namespace log {
@@ -251,7 +251,7 @@ bool get_config_value(api::effect_runtime *runtime, const char *section, const c
 bool set_config_value(api::effect_runtime *runtime, const char *section, const char *key,
                       const char *value);
 bool set_config_value(api::effect_runtime *runtime, const char *section, const char *key, bool value);
-bool get_reshade_base_path(char *path, std::size_t *size);
+bool get_host_base_path(char *path, std::size_t *size);
 
 namespace compat {
 
@@ -259,10 +259,11 @@ void attach(HWND window, ID3D11Device *device, ID3D11DeviceContext *context, MSE
             const std::filesystem::path &config_path);
 void detach();
 api::effect_runtime *runtime();
+MSEffectRuntime *engine_runtime();
 HWND window();
 ID3D11Device *device();
 std::uint32_t overlay_key();
 
 }  // namespace compat
 
-}  // namespace reshade
+}  // namespace prism

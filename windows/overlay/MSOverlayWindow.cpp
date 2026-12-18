@@ -153,7 +153,7 @@ bool window_shown_to_user(HWND window)
 bool configure_overlay_window(HWND window)
 {
    // Opaque, with no frame extended into the client area: each draw covers the
-   // whole game frame, and the effects ReShade runs over it do not keep the
+   // whole game frame, and the effects PrismShade runs over it do not keep the
    // alpha channel at one (a pass returning three components leaves it
    // undefined). A window whose per-pixel alpha DWM honored would mix the
    // live game, a frame ahead, under the shaded frame as a ghost.
@@ -187,6 +187,8 @@ bool align_overlay_window(HWND window, const RECT &bounds, bool show)
    if (sameBounds) flags |= SWP_NOMOVE | SWP_NOSIZE;
    if (show) flags |= SWP_SHOWWINDOW;
    if (!raise) flags |= SWP_NOZORDER;
+   // Topmost, not merely top: a window that another window covers is composed
+   // only occasionally by DWM, and its presents are throttled with it.
    return SetWindowPos(window, raise ? HWND_TOP : nullptr, bounds.left, bounds.top,
       width, height, flags) != FALSE;
 }

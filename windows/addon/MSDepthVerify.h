@@ -9,7 +9,7 @@
 // numbers but rewrites viewport, render targets, blend, raster and shader slots
 // on the immediate context in the middle of the client's frame.  A region copy
 // costs one CopySubresourceRegion and one Map, and leaves the context exactly as
-// it found it, which matters because the caller runs inside ReShade's frame.
+// it found it, which matters because the caller runs inside PrismShade's frame.
 //
 // Limits, stated where the caller can see them:
 //   * MSAA depth cannot be copied to a single-sample staging texture, so a

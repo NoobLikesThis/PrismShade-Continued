@@ -95,6 +95,7 @@ export function Sidebar({ page, onPage }: SidebarProps) {
                            type="button"
                            className={active ? "row row--nav row--active" : "row row--nav"}
                            aria-current={active ? "page" : undefined}
+                           title={item.label}
                            onClick={() => onPage(item.page)}
                         >
                            {active ? item.active : item.icon}

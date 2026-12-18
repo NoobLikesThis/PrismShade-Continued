@@ -49,14 +49,23 @@ int main(int argc, char **argv) {
       return 1;
    }
 
-   std::filesystem::path proxy_path = argv[1];
-   std::filesystem::path directory = proxy_path.parent_path();
-   std::filesystem::path config_path = directory / "ReShade.ini";
-
-   if (!std::filesystem::exists(config_path)) {
+   const std::filesystem::path source_proxy = argv[1];
+   const std::filesystem::path source_directory = source_proxy.parent_path();
+   // Work from an isolated copy with a tiny config: the installed kit's
+   // PrismShadeEngine.ini points at the full shader library and this test only needs the
+   // proxy, the addon and an empty effect search path.
+   const std::filesystem::path directory = std::filesystem::temp_directory_path() / "prismshade-proxy-host-test";
+   std::error_code setupError;
+   std::filesystem::create_directories(directory, setupError);
+   const std::filesystem::path proxy_path = directory / "dxgi.dll";
+   const std::filesystem::path config_path = directory / "PrismShadeEngine.ini";
+   std::filesystem::copy_file(source_proxy, proxy_path, std::filesystem::copy_options::overwrite_existing, setupError);
+   std::filesystem::copy_file(source_directory / "PrismShade.addon", directory / "PrismShade.addon",
+      std::filesystem::copy_options::overwrite_existing, setupError);
+   {
       std::ofstream config(config_path, std::ios::trunc);
-      config << "[GENERAL]\nEffectSearchPaths=.\\reshade-shaders\\Shaders\\**\n";
-      config << "TextureSearchPaths=.\\reshade-shaders\\Textures\\**\n";
+      config << "[GENERAL]\nEffectSearchPaths=.\\empty-shaders\\**\n";
+      config << "TextureSearchPaths=.\\empty-shaders\\**\n";
       config << "[INPUT]\nKeyOverlay=36,0,0,0\n";
    }
 
@@ -130,6 +139,26 @@ int main(int argc, char **argv) {
    const float clear[4] = {0.1f, 0.2f, 0.3f, 1.0f};
    context->ClearRenderTargetView(view.Get(), clear);
 
+   // The overlay drives the engine explicitly; exercise the same exports the
+   // overlay uses rather than expecting Present to host the engine.
+   using InitFn = int (*)(void *, void *, void *);
+   using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
+   const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "PrismShadeInitEngine")));
+   const auto draw_frame = reinterpret_cast<DrawFrameFn>(reinterpret_cast<void *>(GetProcAddress(proxy, "PrismShadeDrawFrame")));
+
+   if (init == nullptr || draw_frame == nullptr) {
+      std::printf("FAIL proxy engine exports\n");
+      return 1;
+   }
+   const std::filesystem::path isolated_profile = directory / "profile";
+   std::filesystem::create_directories(isolated_profile, setupError);
+   SetEnvironmentVariableW(L"LOCALAPPDATA", isolated_profile.c_str());
+   if (!init(swapchain.Get(), device.Get(), context.Get())) {
+      std::printf("FAIL engine init\n");
+      return 1;
+   }
+   draw_frame(swapchain.Get(), device.Get(), context.Get(), nullptr, 1);
+
    HRESULT present = swapchain->Present(0, 0);
 
    if (FAILED(present)) {
@@ -168,6 +197,8 @@ int main(int argc, char **argv) {
 
    const float menu_clear[4] = {0.0f, 0.0f, 0.0f, 1.0f};
    context->ClearRenderTargetView(view.Get(), menu_clear);
+   // The menu and effects are drawn onto the back buffer before Present.
+   draw_frame(swapchain.Get(), device.Get(), context.Get(), nullptr, 2);
    present = swapchain->Present(0, 0);
 
    if (FAILED(present)) {
@@ -215,9 +246,14 @@ int main(int argc, char **argv) {
    context->Unmap(staging.Get(), 0);
    std::printf("frame pixels with menu: %zu\n", lit);
 
+   using ShutdownFn = void (*)();
+   const auto shutdown = reinterpret_cast<ShutdownFn>(reinterpret_cast<void *>(
+      GetProcAddress(proxy, "PrismShadeShutdownEngine")));
+   if (shutdown != nullptr) shutdown();
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);
-   FreeLibrary(proxy);
+   // The proxy hooks the factory and swapchain tables for the life of the
+   // process; leaving the module loaded matches the real overlay lifecycle.
 
    if (lit < 1000) {
       std::printf("FAIL menu did not draw onto the swap chain\n");

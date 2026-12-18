@@ -154,12 +154,12 @@ static void defaults()
       std::filesystem::create_directories(userEffects, created);
    }
 
-   const auto config = directory / L"ReShade.ini";
+   const auto config = directory / L"PrismShadeEngine.ini";
    const std::string userEffectsUtf8 = std::filesystem::path(userEffects).u8string();
 
-   // ReShade.ini ships with the kit and names only the kit's own library. It was only
+   // PrismShadeEngine.ini ships with the kit and names only the kit's own library. It was only
    // written when missing, so the user's folder never reached the search path and
-   // ReShade kept reading whichever kit it found - an older version's, in the report.
+   // the engine kept reading whichever kit it found - an older version's, in the report.
    // The line is checked and rewritten on every session instead.
    std::string text;
    if (std::filesystem::exists(config)) {
@@ -172,18 +172,17 @@ static void defaults()
       }
    }
 
-   // One path, the kit's own. This ReShade treats the whole value as a single glob -
-   // its log shows `...\Shaders\**;...\user-effects\**` failing to resolve as one
-   // path, error 123 - so the person's folder cannot be a second entry. It is mirrored
-   // into the kit under the one glob instead.
-   const std::string wanted = MS_STR(0x020f, ".\\reshade-shaders\\Shaders\\**");
+   // One path, the kit's own. The engine treats the whole value as a single glob,
+   // so the person's folder cannot be a second entry. It is mirrored into the kit
+   // under the one glob instead.
+   const std::string wanted = MS_STR(0x020f, ".\\prismshade-shaders\\Shaders\\**");
 
    if (!userEffects.empty()) {
       const std::filesystem::path person(userEffects);
-      const auto shaders = directory / L"reshade-shaders" / L"Shaders";
+      const auto shaders = directory / L"prismshade-shaders" / L"Shaders";
 
       mirror_tree(person / L"Shaders", shaders / L"User");
-      mirror_tree(person / L"Textures", directory / L"reshade-shaders" / L"Textures" / L"User");
+      mirror_tree(person / L"Textures", directory / L"prismshade-shaders" / L"Textures" / L"User");
 
       // An import drops the .fx straight into the folder, not into Shaders. Those live
       // beside the mirrored tree, in Imported, so pruning one never touches the other.
@@ -219,15 +218,20 @@ static void defaults()
    }
 
    const std::string key = MS_STR(0x0203, "EffectSearchPaths=");
-   const std::size_t line = text.find(key);
-   if (line != std::string::npos) {
-      const std::size_t end = text.find('\n', line);
-      const std::string current = text.substr(line + key.size(),
-         end == std::string::npos ? std::string::npos : end - (line + key.size()));
-      if (current == wanted) return;
-   } else if (text.empty()) {
-      // nothing to preserve; the block below writes a fresh file
-   }
+   const std::string textureKey = MS_STR(0x0212, "TextureSearchPaths=");
+   const std::string wantedTextures = MS_STR(0x0213, ".\\prismshade-shaders\\Textures\\**");
+   const auto currentValue = [&](const std::string &name) -> std::string {
+      const std::size_t at = text.find(name);
+      if (at == std::string::npos) return {};
+      const std::size_t end = text.find('\n', at);
+      std::string value = text.substr(at + name.size(),
+         end == std::string::npos ? std::string::npos : end - (at + name.size()));
+      if (!value.empty() && value.back() == '\r') value.pop_back();
+      return value;
+   };
+   const bool haveBoth = text.find(key) != std::string::npos
+      && text.find(textureKey) != std::string::npos;
+   if (haveBoth && currentValue(key) == wanted && currentValue(textureKey) == wantedTextures) return;
 
    if (text.empty()) {
       FILE *file = open_file(config.c_str(), L"w");
@@ -236,19 +240,40 @@ static void defaults()
       // with %s in it cannot be protected.
       std::fputs(MS_STR(0x0210, "[GENERAL]\nEffectSearchPaths="), file);
       std::fputs(wanted.c_str(), file);
-      std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\reshade-shaders\\Textures\\**\n"
+      std::fputs(MS_STR(0x0211, "\nTextureSearchPaths=.\\prismshade-shaders\\Textures\\**\n"
+                               "SkipLoadingDisabledEffects=1\n"
                                "PresetPath=.\\PrismShadePreset.ini\n\n[INPUT]\nKeyOverlay=36,0,0,0\n"), file);
       std::fclose(file);
       return;
    }
 
-   const std::size_t at = text.find(key);
-   if (at != std::string::npos) {
+   // Both search paths are single globs: a quoted two-entry value written by an
+   // older launcher is repaired here as well as a missing key. A missing key goes
+   // into [GENERAL] rather than at EOF, where it could land under [INPUT] and be ignored.
+   const auto insert_general = [&](const std::string &line) {
+      const std::size_t general = text.find("[GENERAL]");
+      if (general == std::string::npos) {
+         text = "[GENERAL]\n" + line + "\n" + text;
+         return;
+      }
+      const std::size_t headerEnd = text.find('\n', general);
+      if (headerEnd == std::string::npos) {
+         text += "\n" + line + "\n";
+         return;
+      }
+      text.insert(headerEnd + 1, line + "\n");
+   };
+   const auto repair = [&](const std::string &name, const std::string &value) {
+      const std::size_t at = text.find(name);
+      if (at == std::string::npos) {
+         insert_general(name + value);
+         return;
+      }
       const std::size_t end = text.find('\n', at);
-      text.replace(at, end == std::string::npos ? std::string::npos : end - at, key + wanted);
-   } else {
-      text += MS_STR(0x0204, "\nEffectSearchPaths=") + wanted + "\n";
-   }
+      text.replace(at, end == std::string::npos ? std::string::npos : end - at, name + value);
+   };
+   repair(key, wanted);
+   repair(textureKey, wantedTextures);
 
    FILE *file = open_file(config.c_str(), L"w");
    if (!file) return;
@@ -542,6 +567,10 @@ static bool begin(Session &session, bool control)
 static void start_renderer(Session &session)
 {
    session.autoLaunchAttempted = true;
+   // The overlay reads its output height and frame generation from the environment.
+   // The automatic start used to skip this, so the launcher settings never reached
+   // a renderer the controller started: Session.ini has to be applied here too.
+   apply_session_settings(directory);
    const auto executable = directory / OverlayExecutable;
    std::wstring command = L"\"" + executable.wstring() + L"\"";
    STARTUPINFOW info{};
@@ -914,7 +943,7 @@ static LRESULT CALLBACK status_proc(HWND window, UINT message, WPARAM key, LPARA
 {
    if (message == WM_APP + 1 && LOWORD(data) == WM_RBUTTONUP) {
       HMENU menu = CreatePopupMenu();
-      AppendMenuW(menu, MF_STRING, 1, L"Configure ReShade");
+      AppendMenuW(menu, MF_STRING, 1, L"Configure PrismShade");
       AppendMenuW(menu, MF_STRING, 2, L"Open logs");
       AppendMenuW(menu, MF_STRING, 3, L"Disable automatic startup and quit");
       AppendMenuW(menu, MF_STRING, 4, L"Quit");
@@ -976,9 +1005,19 @@ namespace {
 
 std::filesystem::path g_log_folder;
 
+// One sealer for the controller's lifetime so the 500 ms thread and the exit
+// handler share the per-file byte offsets. Deliberately leaked: the detached
+// thread can still be inside seal() while static objects are being destroyed.
+prismshade::logging::LogSealer &log_sealer()
+{
+   static prismshade::logging::LogSealer *sealer = new prismshade::logging::LogSealer();
+   return *sealer;
+}
+
 // Runs after the controller's own log object has closed, because locals in
 // wWinMain are destroyed before atexit handlers. stdout moves to NUL first so no
-// handle keeps the plain log open, then every remaining .log is sealed.
+// handle keeps the plain log open, then only bytes not yet sealed are appended
+// and each plaintext is removed/truncated (writers are closing).
 void seal_logs_at_exit()
 {
    if (!prismshade::logging::available() || g_log_folder.empty()) return;
@@ -987,8 +1026,11 @@ void seal_logs_at_exit()
    FILE *sink = nullptr;
    _wfreopen_s(&sink, L"NUL", L"w", stdout);
    _wfreopen_s(&sink, L"NUL", L"w", stderr);
-   prismshade::logging::encrypt_previous(g_log_folder);
-   prismshade::logging::encrypt_previous(g_log_folder / L"logs");
+   // Only closed logs are removed; a log another process still holds open is
+   // left sealed in place so truncating it cannot lose that writer's appends.
+   log_sealer().seal(g_log_folder, true);
+   log_sealer().seal(g_log_folder / L"logs", true);
+   log_sealer().seal(prismshade::windows::fallback_logs(), true);
 }
 
 }
@@ -1004,23 +1046,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // removed with the launcher. Hidden and system here keeps it out of an
    // ordinary folder view while it exists.
    SetFileAttributesW(directory.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
-   // Nothing readable survives a session in a distribution: the previous logs are
-   // sealed with this build's key at start-up, and the pass repeats every half
-   // second so a kill costs at most half a second of text.
+   // Previous logs are sealed with this build's key at start-up; the controller
+   // thread append-seals only new bytes every half second without touching writer
+   // offsets, and the exit handler seals the remainder and removes the plaintext.
    g_log_folder = directory;
    if (prismshade::logging::available()) {
-      prismshade::logging::encrypt_previous(directory);
-      prismshade::logging::encrypt_previous(directory / L"logs");
-      prismshade::logging::encrypt_previous(prismshade::windows::fallback_logs());
+      // Append-seal rather than truncate at start-up: the depth host and the
+      // overlay may already be writing into these folders while the controller
+      // is still starting, and truncating a live writer loses its log.
+      log_sealer().seal(directory);
+      log_sealer().seal(directory / L"logs");
+      log_sealer().seal(prismshade::windows::fallback_logs());
       std::atexit(seal_logs_at_exit);
-      static const std::filesystem::path kit = directory;
-      static const std::filesystem::path fallback = prismshade::windows::fallback_logs();
-      std::thread([] {
+      const std::filesystem::path kit = directory;
+      const std::filesystem::path fallback = prismshade::windows::fallback_logs();
+      std::thread([kit, fallback] {
          for (;;) {
             Sleep(500);
-            prismshade::logging::encrypt_previous(kit);
-            prismshade::logging::encrypt_previous(kit / L"logs");
-            prismshade::logging::encrypt_previous(fallback);
+            log_sealer().seal(kit);
+            log_sealer().seal(kit / L"logs");
+            log_sealer().seal(fallback);
          }
       }).detach();
    }
@@ -1115,13 +1160,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       MessageBoxW(nullptr, L"Extract the entire kit into one folder. Required files are missing. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
       return 1;
    }
-   const bool requiresReShade = !observation && !attach && !preparation && !NvidiaFilenameExperiment;
-   if (requiresReShade && !std::filesystem::exists(directory / L"dxgi.dll") && !std::filesystem::exists(directory / L"d3d11.dll")) {
+   const bool requiresEngine = !observation && !attach && !preparation && !NvidiaFilenameExperiment;
+   if (requiresEngine && !std::filesystem::exists(directory / L"dxgi.dll") && !std::filesystem::exists(directory / L"d3d11.dll")) {
       // Status only. A modal box here ran before the controller loop started, so
       // a double-click launch sat on a dialog waiting for a keypress and looked
       // like the injector had failed to load. The console and the process log
-      // both carry the same notice, and capture keeps waiting for ReShade.
-      std::fputs("STATUS Failed: ReShade DLL missing. Install ReShade using DirectX 10/11/12; capture waits until it is present.\n", stderr);
+      // both carry the same notice, and capture keeps waiting for the engine.
+      std::fputs("STATUS Failed: PrismShade engine DLL missing. Reinstall the kit so dxgi.dll ships beside the overlay.\n", stderr);
    }
    if (attach) {
       Session session;
