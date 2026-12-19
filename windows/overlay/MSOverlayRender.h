@@ -75,6 +75,18 @@ public:
          depthRectUV_[3] = 1.0f;
          return;
       }
+      // The stub crops its shared depth surface to the scene rect.  When the
+      // paired depth texture already has the rect's shape, the whole texture
+      // is the scene and the rect's full-target origin must not be applied a
+      // second time.  An uncropped full-target depth still gets the sub-rect
+      // remap below.
+      if (right - left == pairedDepthWidth_ && bottom - top == pairedDepthHeight_) {
+         depthRectUV_[0] = 0.0f;
+         depthRectUV_[1] = 0.0f;
+         depthRectUV_[2] = 1.0f;
+         depthRectUV_[3] = 1.0f;
+         return;
+      }
       if (right > pairedDepthWidth_) right = pairedDepthWidth_;
       if (bottom > pairedDepthHeight_) bottom = pairedDepthHeight_;
       if (right <= left || bottom <= top) {

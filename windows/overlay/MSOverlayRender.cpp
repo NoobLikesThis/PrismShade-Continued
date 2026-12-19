@@ -485,8 +485,19 @@ bool OverlayRender::import_color(const ColorFrame &color)
    }
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
+   // Once the key is released the cached surface views must not be sampled
+   // again without a key: drop the pair so the next draw clears instead of
+   // reading a slot the producer may already be overwriting.
    release_held_colour();
-   if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) return false;
+   if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) {
+      color_.Reset();
+      colorView_.Reset();
+      pairedDepthTexture_.Reset();
+      pairedDepthSrv_.Reset();
+      pairedDepthWidth_ = 0;
+      pairedDepthHeight_ = 0;
+      return false;
+   }
    if (generation_ != frame.generation || session_ != frame.session) {
       release_held_colour();
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};

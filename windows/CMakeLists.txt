@@ -531,6 +531,14 @@ endif()
       prismshade_windows_warnings(prismshade_color_ring_test)
       add_test(NAME prismshade_color_ring COMMAND prismshade_color_ring_test)
       set_tests_properties(prismshade_color_ring PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+      # Manual post-FX frame generation: shared client colour/depth pair ->
+      # overlay raw pass -> real FX runtime -> processed frame, then idle reuse.
+      add_executable(prismshade_overlay_manual_test tests/MSOverlayManualTest.cpp)
+      target_compile_features(prismshade_overlay_manual_test PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_overlay_manual_test PRIVATE prismshade_overlay_render prismfx)
+      prismshade_windows_warnings(prismshade_overlay_manual_test)
+      add_test(NAME prismshade_overlay_manual COMMAND prismshade_overlay_manual_test)
+      set_tests_properties(prismshade_overlay_manual PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
