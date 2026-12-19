@@ -2649,7 +2649,8 @@ std::string environment_value(const char *name)
    return read ? std::string(value, length) : std::string();
 }
 
-// The compact bottom utility bar: every effect, performance mode and record.
+// The compact bottom utility bar: every effect, performance mode, record and
+// under-UI grading.
 void master_rows(effect_runtime *runtime)
 {
    ImGuiStyle &style = ImGui::GetStyle();
@@ -2658,6 +2659,7 @@ void master_rows(effect_runtime *runtime)
    const float w_effects = shell_switch_chip_width("Effects");
    const float w_performance = shell_switch_chip_width("Performance mode");
    const float w_record = shell_switch_chip_width("Record");
+   const float w_under_ui = shell_switch_chip_width("Under UI");
    float used = 0.0f;
 
    auto place = [&](float width) {
@@ -2707,6 +2709,22 @@ void master_rows(effect_runtime *runtime)
    }
 
    ImGui::SetItemTooltip("Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.");
+
+   place(w_under_ui);
+   bool under_ui = menu.prefs.under_ui;
+
+   if (shell_switch_chip("##under_ui", "Under UI", &under_ui)) {
+      menu.prefs.under_ui = under_ui;
+
+      // Written at the toggle as well as on the next frame and at shutdown, so
+      // the choice survives however PrismShade is left.
+      if (save_prefs(menu.prefs_file, menu.prefs)) {
+         menu.written_prefs = menu.prefs;
+      }
+   }
+
+   ImGui::SetItemTooltip("Grades the 3D scene before Roblox draws its own UI, so effects stay under the UI. Off by default; "
+                         "saved with window settings.");
 }
 
 // How much room the utility chips need under the list, including the gap the
@@ -2716,8 +2734,8 @@ float home_utility_height()
    ImGuiStyle &style = ImGui::GetStyle();
    const float gap = style.ItemSpacing.x;
    const float available = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
-   const float widths[3] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
-                            shell_switch_chip_width("Record")};
+   const float widths[4] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
+                            shell_switch_chip_width("Record"), shell_switch_chip_width("Under UI")};
    int rows = 1;
    float used = 0.0f;
 
@@ -5196,4 +5214,9 @@ bool on_set_effects_state(effect_runtime *runtime, bool)
    return old_key_pressed(runtime, KeyAction::effects);
 }
 
+}  // namespace prismshade::menu
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuUnderUiEnabled()
+{
+   return prismshade::menu::state().prefs.under_ui;
 }

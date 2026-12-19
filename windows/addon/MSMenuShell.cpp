@@ -1033,7 +1033,7 @@ float shell_switch_chip_width(const char *label)
 {
    float font = ImGui::GetFontSize();
 
-   return font * 1.1f + ImGui::CalcTextSize(label).x + font * 0.5f + font * 2.25f;
+   return font * 0.45f + ImGui::CalcTextSize(label).x + font * 0.35f + font * 2.0f;
 }
 
 float shell_switch_chip_height()
@@ -1075,13 +1075,13 @@ bool shell_switch_chip(const char *id, const char *label, bool *value)
                  ImGui::GetColorU32(with_alpha(mixed(surface.outline, surface.accent, shown), 0.35f + 0.3f * shown)),
                  rounding, 0, 1.0f);
 
-   const float padding_x = font * 0.55f;
-   draw->PushClipRect(origin, ImVec2(end.x - font * 2.9f, end.y), true);
+   const float padding_x = font * 0.45f;
+   draw->PushClipRect(origin, ImVec2(end.x - font * 2.55f, end.y), true);
    draw->AddText(ImVec2(origin.x + padding_x, origin.y + (height - font) * 0.5f),
                  ImGui::GetColorU32(surface.text), label);
    draw->PopClipRect();
 
-   const float switch_width = font * 2.25f;
+   const float switch_width = font * 2.0f;
    const float switch_height = font * 1.4f;
    const ImVec2 switch_min(end.x - padding_x - switch_width, origin.y + (height - switch_height) * 0.5f);
    const ImVec2 switch_max(switch_min.x + switch_width, switch_min.y + switch_height);

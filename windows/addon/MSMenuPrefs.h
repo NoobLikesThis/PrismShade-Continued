@@ -80,6 +80,9 @@ struct Prefs {
    // scene/UI boundary can be found from the client itself. Off by default: it
    // writes a file per session and is only ever on while someone is looking.
    bool pass_order_log = false;
+   // Grades the 3D scene below Roblox's own UI instead of running the chain
+   // over the finished image; off keeps the chain over the composited frame.
+   bool under_ui = false;
    FrameLimit frame_limit = FrameLimit::display;
    int frame_rate_limit = 60;
 };

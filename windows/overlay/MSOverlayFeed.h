@@ -9,6 +9,7 @@
 
 #include <array>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 #include <atomic>
@@ -57,7 +58,28 @@ inline bool bridge_color_frame(const std::uint64_t words[5], std::uint32_t proce
 
 class OverlayFeed {
 public:
-   explicit OverlayFeed(DWORD process) : process_(process) {}
+   struct UnderUiParams {
+      float saturation = 1.08f;
+      float contrast = 1.04f;
+      float exposure = 0.0f;
+      float sharpness = 0.30f;
+      float vignette = 0.25f;
+   };
+   struct SceneRequest {
+      std::uint64_t frame = 0;
+      std::uint64_t colourHandle = 0;
+      std::uint64_t depthHandle = 0;
+      std::uint32_t width = 0;
+      std::uint32_t height = 0;
+      std::uint32_t format = 0;
+   };
+   explicit OverlayFeed(DWORD process) : process_(process) {
+      underUiParams_[0].store(1.08f, std::memory_order_relaxed);
+      underUiParams_[1].store(1.04f, std::memory_order_relaxed);
+      underUiParams_[2].store(0.0f, std::memory_order_relaxed);
+      underUiParams_[3].store(0.30f, std::memory_order_relaxed);
+      underUiParams_[4].store(0.25f, std::memory_order_relaxed);
+   }
    ~OverlayFeed() { stop(); }
    bool start(FILE *log = nullptr);
    void stop();
@@ -65,6 +87,35 @@ public:
    // The client's own colour, published into the bridge page.  Fresh or false;
    // a dead producer never counts as a frame.
    bool bridge_color(ColorFrame &frame);
+   // Host-side under-UI switch: written into the client's bridge page at
+   // psbridge::kUnderUi when it changes (0 = off, default; 1 = stub grades the
+   // scene under its UI and the overlay shows the result without re-grading).
+   void set_under_ui(bool enabled) { underUi_.store(enabled ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   bool under_ui() const { return underUi_.load(std::memory_order_relaxed) != 0; }
+   // Requested and acknowledged by the client stub: only then may the overlay
+   // stop running its own effect chain.
+   bool under_ui_active() const {
+      return underUi_.load(std::memory_order_relaxed) != 0
+         && underUiAck_.load(std::memory_order_relaxed) != 0;
+   }
+   void set_under_ui_params(const UnderUiParams &params) {
+      underUiParams_[0].store(params.saturation, std::memory_order_relaxed);
+      underUiParams_[1].store(params.contrast, std::memory_order_relaxed);
+      underUiParams_[2].store(params.exposure, std::memory_order_relaxed);
+      underUiParams_[3].store(params.sharpness, std::memory_order_relaxed);
+      underUiParams_[4].store(params.vignette, std::memory_order_relaxed);
+   }
+   void set_scene_preset_path(const std::wstring &path) {
+      std::lock_guard<std::mutex> lock(scenePathLock_);
+      scenePresetPath_ = path;
+   }
+   // Latest cross-process under-UI scene request read from the bridge page.
+   bool scene_request(SceneRequest &out) const;
+   // Completion words written back to the client's bridge page.
+   void set_scene_done(std::uint64_t frame) { sceneDone_.store(frame, std::memory_order_relaxed); }
+   void set_scene_ready(bool ready) { sceneReady_.store(ready ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   // Auto-reset event pulsed when a new scene request frame lands.
+   HANDLE scene_request_event() const { return sceneRequestEvent_.get(); }
    // Takes the newest unread published frame and drops older queued frames,
    // whose paired depth may already be overwritten by the producer.
    bool take_bridge_color(ColorFrame &frame);
@@ -126,6 +177,16 @@ private:
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<bool> bridgeFresh_{false};
+   std::atomic<std::uint64_t> underUi_{0};
+   std::atomic<std::uint64_t> underUiAck_{0};
+   std::array<std::atomic<float>, 5> underUiParams_{};
+   mutable std::mutex sceneRequestLock_;
+   SceneRequest sceneRequest_{};
+   Handle sceneRequestEvent_;
+   std::atomic<std::uint64_t> sceneDone_{0};
+   std::atomic<std::uint64_t> sceneReady_{0};
+   std::mutex scenePathLock_;
+   std::wstring scenePresetPath_;
    std::atomic<ULONGLONG> pipeDepthMilliseconds_{0};
    FILE *log_ = nullptr;
 };

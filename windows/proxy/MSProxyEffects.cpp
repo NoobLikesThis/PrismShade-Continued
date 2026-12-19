@@ -23,6 +23,7 @@ using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
 using MenuReleaseFn = void (*)();
+using MenuUnderUiFn = bool (*)();
 
 struct Host {
    std::unique_ptr<MSEffectRuntime> runtime;
@@ -32,6 +33,11 @@ struct Host {
    MenuRenderFn menu_render = nullptr;
    MenuShutdownFn menu_shutdown = nullptr;
    MenuReleaseFn menu_release = nullptr;
+   // Optional: older add-ons do not export the under-UI preference getter.
+   MenuUnderUiFn menu_under_ui = nullptr;
+   // Set by the overlay only when the stub has acknowledged a graded scene
+   // frame; the over-UI chain runs until then.
+   bool under_ui_active = false;
    std::wstring addon_directory;
    std::wstring config_path;
    bool initialized = false;
@@ -129,6 +135,8 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
    host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "PrismShadeMenuReleaseTargets"));
+   host().menu_under_ui = reinterpret_cast<MenuUnderUiFn>(
+      GetProcAddress(host().addon, "PrismShadeMenuUnderUiEnabled"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -138,6 +146,7 @@ bool load_addon(const std::filesystem::path &directory) {
       host().menu_render = nullptr;
       host().menu_shutdown = nullptr;
       host().menu_release = nullptr;
+      host().menu_under_ui = nullptr;
       return false;
    }
 
@@ -408,7 +417,7 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    // view the overlay had already released: read of 0x20, crash in this module.
    ID3D11Texture2D *scene = depth;
 
-   if (effectsReady) {
+   if (effectsReady && !host().under_ui_active) {
       host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
    }
 
@@ -441,11 +450,25 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
    double delta = 0.0;
    frame_times(seconds, delta);
 
-   if (effectsReady) {
+   if (effectsReady && !host().under_ui_active) {
       host().runtime->render(target, depth, seconds, delta, frame);
    }
 
    log_depth_state(depth);
+}
+
+int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
+   if (!host().initialized || host().runtime == nullptr || colour == nullptr
+       || !host().effects_ready.load(std::memory_order_acquire)) {
+      return 0;
+   }
+
+   double seconds = 0.0;
+   double delta = 0.0;
+   frame_times(seconds, delta);
+   host().runtime->render(static_cast<ID3D11Texture2D *>(colour),
+      static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame);
+   return static_cast<int>(host().runtime->techniques_rendered_last_frame());
 }
 
 bool proxy_effects_uses_depth() {
@@ -456,6 +479,18 @@ bool proxy_effects_uses_depth() {
       return false;
    }
    return host().runtime->uses_depth();
+}
+
+bool proxy_effects_under_ui() {
+   Host &state = host();
+   if (!state.addon_ready || state.menu_under_ui == nullptr) {
+      return false;
+   }
+   try {
+      return state.menu_under_ui();
+   } catch (...) {
+      return false;
+   }
 }
 
 void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
@@ -519,9 +554,50 @@ void proxy_effects_shutdown() {
    host().menu_render = nullptr;
    host().menu_shutdown = nullptr;
    host().menu_release = nullptr;
+   host().menu_under_ui = nullptr;
    host().swap = nullptr;
    host().initialized = false;
    log_line("engine: stopped");
+}
+
+// Read by the overlay through the engine module it already loads: the add-on
+// owns the persisted under-UI preference, the client stub receives the switch
+// through its bridge page.
+extern "C" __declspec(dllexport) int PrismShadeUnderUiEnabled() {
+   return proxy_effects_under_ui() ? 1 : 0;
+}
+
+// The preset the overlay engine is currently running, copied as UTF-16 for the
+// in-client scene module so it compiles the same effects under the UI.
+extern "C" __declspec(dllexport) int PrismShadeActivePresetPath(wchar_t *buffer, int capacity) {
+   if (buffer == nullptr || capacity <= 0 || !host().initialized || host().runtime == nullptr) {
+      return 0;
+   }
+   const std::wstring text = host().runtime->preset_path().wstring();
+   const int length = static_cast<int>(text.size() < static_cast<std::size_t>(capacity - 1)
+      ? text.size() : static_cast<std::size_t>(capacity - 1));
+   for (int index = 0; index < length; ++index) {
+      buffer[index] = text[static_cast<std::size_t>(index)];
+   }
+   buffer[length] = L'\0';
+   return length;
+}
+
+extern "C" __declspec(dllexport) int PrismShadeRenderScene(void *colour, void *depth,
+   unsigned long long frame) {
+   return proxy_effects_render_scene(colour, depth, frame);
+}
+
+extern "C" __declspec(dllexport) int PrismShadeSceneReady() {
+   return host().initialized && host().runtime != nullptr
+      && host().effects_ready.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+// The overlay sets this only after the client stub acknowledged a graded scene
+// frame, so the over-UI chain stays as the fallback until the under-UI scene
+// service is actually working.
+extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
+   host().under_ui_active = active != 0;
 }
 
 }  // namespace prismshade::windows

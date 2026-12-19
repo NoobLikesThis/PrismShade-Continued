@@ -42,6 +42,7 @@ OverlayRender::~OverlayRender()
    drawFrame_ = nullptr;
    drawFrameTo_ = nullptr;
    usesDepth_ = nullptr;
+   underUi_ = false;
    drawMenu_ = nullptr;
    releaseTargets_ = nullptr;
    release_held_colour();
@@ -616,8 +617,9 @@ bool OverlayRender::import_color(const ColorFrame &color)
    set_source_size(frame.colorWidth, frame.colorHeight);
    // The manual post-effect path keeps the previous processed frame; the raw
    // shared colour copy is only needed by the automatic-Present fallback.
-   const bool manualPath = frameGeneration_ && drawFrameTo_ != nullptr;
-   if (frameGeneration_ && !manualPath) {
+   const bool frameGenActive = frameGeneration_;
+   const bool manualPath = frameGenActive && drawFrameTo_ != nullptr;
+   if (frameGenActive && !manualPath) {
       ensure_previous_color();
    } else {
       previousColor_.Reset();
@@ -729,8 +731,9 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    // and the manual post-effect path is not keeping the processed history.
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
    context_->PSSetShaderResources(0, 3, empty);
-   const bool manualPath = frameGeneration_ && drawFrameTo_ != nullptr;
-   if (frameGeneration_ && color_ && !manualPath) {
+   const bool frameGenActive = frameGeneration_;
+   const bool manualPath = frameGenActive && drawFrameTo_ != nullptr;
+   if (frameGenActive && color_ && !manualPath) {
       if (ensure_previous_color()) context_->CopyResource(previousColor_.Get(), color_.Get());
    } else {
       previousColorView_.Reset();
@@ -1347,6 +1350,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // PrismShade draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
+   // Under-UI: the client stub already graded the scene below its UI, so the
+   // colour imported here is final.  Keep the plain copy/resample pass for it,
+   // draw the menu, and run neither the engine chain nor frame generation.
+   const bool underUi = under_ui_active();
    if (!blankView_) {
       D3D11_TEXTURE2D_DESC blank{};
       blank.Width = blank.Height = 1;
@@ -1568,9 +1575,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // paired) value instead of being overwritten with the unbound sampler's zero.
    // Client colour carries its paired depth in the colour slot itself; legacy
    // shared-depth readiness must not hide a valid paired view.
-   ID3D11ShaderResourceView *depthBinding = clientColour_
+   ID3D11ShaderResourceView *depthBinding = underUi ? nullptr : (clientColour_
       ? pairedDepthSrv_.Get()
-      : (haveShared ? depthInput : (depthReady ? depthInput : nullptr));
+      : (haveShared ? depthInput : (depthReady ? depthInput : nullptr)));
    const bool keepDepth = depthCopied || depthBinding == nullptr;
    const bool sampleDepth = depthBinding != nullptr && !keepDepth;
    lastDepthSampled_ = sampleDepth;
@@ -1583,7 +1590,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Scaling paths keep the linear shader.
    const bool pointScene = sourceWidth_ > 0 && sourceHeight_ > 0
       && sourceWidth_ == width_ && sourceHeight_ == height_ && !upscale_ && !downscale_;
-   const bool fullDepthPoint = pointScene && clientColour_ && pairedDepthSrv_
+   const bool fullDepthPoint = !underUi && pointScene && clientColour_ && pairedDepthSrv_
       && depthRectValid_
       && pairedDepthWidth_ == width_ && pairedDepthHeight_ == height_
       && depthRectUV_[0] == 0.0f && depthRectUV_[1] == 0.0f
@@ -1655,11 +1662,16 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          // whole preset.
          release_held_colour();
          context_->OMSetRenderTargets(0, nullptr, nullptr);
-         try {
-            drawFrameTo_(postFxTexture_[current].Get(),
-               engineDepthReady ? outputDepth_.Get() : nullptr,
-               static_cast<unsigned long long>(colorSequence_));
-         } catch (...) {
+         // Under-UI: the client stub already graded the scene below its UI, so
+         // the raw final client frame stays in postFx[current] for frame
+         // generation; only the engine's chain is skipped.
+         if (!underUi) {
+            try {
+               drawFrameTo_(postFxTexture_[current].Get(),
+                  engineDepthReady ? outputDepth_.Get() : nullptr,
+                  static_cast<unsigned long long>(colorSequence_));
+            } catch (...) {
+            }
          }
       } else {
          release_held_colour();
@@ -1697,14 +1709,32 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (lastInterpolated_) {
          prepare_final(0.5f, true);
          context_->Draw(3, 0);
-         draw_menu();
+         if (underUi && drawFrame_ != nullptr) {
+            // Engine present still runs so the effect loader and menu stay
+            // alive; proxy_effects_present skips runtime->render under-UI.
+            try {
+               drawFrame_(swap_.Get(), device_.Get(), context_.Get(), nullptr,
+                  static_cast<unsigned long long>(colorSequence_));
+            } catch (...) {
+            }
+         } else {
+            draw_menu();
+         }
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
          const HRESULT interpolated = swap_->Present(0, 0);
          if (SUCCEEDED(interpolated)) ++presented_;
       }
       prepare_final(0.0f, false);
       context_->Draw(3, 0);
-      draw_menu();
+      if (underUi && drawFrame_ != nullptr) {
+         try {
+            drawFrame_(swap_.Get(), device_.Get(), context_.Get(), nullptr,
+               static_cast<unsigned long long>(colorSequence_));
+         } catch (...) {
+         }
+      } else {
+         draw_menu();
+      }
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
       {
          LARGE_INTEGER presentStart{};
@@ -1736,8 +1766,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The own engine's chain and menu need depth from the same frame as the
    // colour. The interpolated frame is a 50/50 cross-fade of two frames and
    // has no matching depth (outputDepth_ still holds the previous frame), so
-   // frame generation is skipped while an engine draw entry is attached.
-   lastInterpolated_ = frameGeneration_ && drawFrame_ == nullptr && newColour
+   // frame generation is skipped while an engine draw entry is attached or while
+   // the client stub grades under its UI (the composited frame is final).
+   lastInterpolated_ = !underUi && frameGeneration_ && drawFrame_ == nullptr && newColour
       && previousColorView_ && (clientColour_ || interpolation_safe());
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
@@ -1803,6 +1834,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Present keeps the client's copy from ever finding this slot busy, which is
    // what dropped its publishes to a third of its frame rate.
    release_held_colour();
+   // The client stub graded the scene under Roblox's UI before publishing this
+   // colour; running the engine chain here would grade the composite a second
+   // time.  The engine call is still made so its effect loader and menu pump
+   // stay alive; proxy_effects_present skips only runtime->render when under-UI
+   // is active.  Without an engine, draw the menu directly.
    if (drawFrame_ != nullptr) {
       ID3D11Texture2D *scene = clientColour_
          ? (engineDepthReady ? outputDepth_.Get() : nullptr)
@@ -1812,6 +1848,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             static_cast<unsigned long long>(colorSequence_));
       } catch (...) {
       }
+   } else if (underUi) {
+      draw_menu();
    }
    {
       // Timing only: how long Present itself blocks, split from the shader.

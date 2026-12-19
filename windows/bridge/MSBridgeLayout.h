@@ -7,6 +7,7 @@
 // so a new field is an edit in one place and an overlap is a compile-time
 // duplicate instead of a silent zero.
 
+#include <cstddef>
 #include <cstdint>
 
 namespace psbridge {
@@ -128,6 +129,49 @@ inline constexpr std::uintptr_t kColourDepthHandle = 0x1E40; // u64: depth ring 
 // 1 = just-presented, 2 = just-presented with the depth saved from the previous
 // pair) and how often the depth view alternated between pairs.
 inline constexpr std::uintptr_t kPairDebug = 0x1E48;      // 2 x u64
+
+// Under-UI switch, written by the overlay into the client's bridge page and
+// read by the client stub at the scene/UI boundary.  0 = off (default: the
+// overlay grades the composited frame as before), 1 = the stub grades the 3D
+// scene before Roblox draws its UI and the overlay only draws its own menu.
+inline constexpr std::uintptr_t kUnderUi = 0x1E58;       // u64: 0 = off, 1 = on
+// Written by the stub: 1 once its scene grade has run successfully, 0 when
+// off or unsupported.  The overlay only skips its own chain on this ack, so an
+// old or failing stub never leaves the picture ungraded.
+inline constexpr std::uintptr_t kUnderUiAck = 0x1E60;    // u64: 0/1
+// Overlay heartbeat in GetTickCount64() milliseconds while under-UI is on;
+// the stub stops grading when it goes stale (overlay killed or crashed).
+inline constexpr std::uintptr_t kUnderUiHeartbeat = 0x1E68; // u64: ms
+// The active PrismShadeColor look, written by the overlay from its saved preset
+// and read by the stub's under-UI pass: saturation, contrast, exposure,
+// sharpness, vignette (5 x f32).
+inline constexpr std::uintptr_t kUnderUiParams = 0x1E70; // 5 x f32
+// In-client scene effect module API published by PrismShadeSceneFx.dll into
+// this bridge page: [0] magic 0x50534658, [1] set_device, [2] grade,
+// [3] release, [4] shutdown, [5] uses_depth, [6] ready (0 loading, 1 ready,
+// 2 failed), [7] status, [8..15] reserved.
+inline constexpr std::uintptr_t kSceneFxApi = 0x1E80; // 16 x u64
+inline constexpr std::uintptr_t kScenePresetPath = 0x20000; // wchar_t[520]
+inline constexpr std::uintptr_t kSceneFxError = 0x21000;    // char[512]
+inline constexpr std::size_t kScenePresetPathChars = 520;
+inline constexpr std::size_t kSceneFxErrorChars = 512;
+// Cross-process under-UI scene service: the client stub resolves its 3D scene
+// colour and depth into shared textures and asks the overlay's engine to grade
+// them before Roblox composites its UI. 8 x u64:
+// [0] request frame (client writes, increments per request)
+// [1] done frame (overlay writes after the engine render)
+// [2] shared colour handle, [3] shared depth handle
+// [4] width, [5] height, [6] colour DXGI format
+// [7] ready (overlay writes 1 when its engine is loaded and under-UI is on)
+inline constexpr std::uintptr_t kUnderUiScene = 0x1F00; // 8 x u64
+static_assert(kPairDebug + 2 * sizeof(std::uint64_t) <= kUnderUi,
+   "the pair debug words overlap the under-UI switch");
+static_assert(kUnderUiParams + 5 * sizeof(float) <= 0x2000,
+   "the under-UI words run past the bridge page");
+static_assert(kSceneFxApi + 16 * sizeof(std::uint64_t) <= 0x2000,
+   "the scene module API runs past the bridge page");
+static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= 0x2000,
+   "the under-UI scene handshake runs past the bridge page");
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

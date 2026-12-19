@@ -34,8 +34,17 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 // cross-fades already-effected frames.
 void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, std::uint64_t frame);
 
+// Runs the already-loaded effect chain on the shared scene textures published
+// through the under-UI scene service. Never triggers a load or compile; returns
+// the number of techniques rendered, or 0 while the engine is not ready.
+int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame);
+
 // True while an enabled effect samples the DEPTH semantic.
 bool proxy_effects_uses_depth();
+
+// The add-on's under-UI preference, forwarded from PrismShadeMenuUnderUiEnabled
+// when the add-on is loaded and it exports the getter; false otherwise.
+bool proxy_effects_under_ui();
 
 void proxy_effects_release_targets();
 

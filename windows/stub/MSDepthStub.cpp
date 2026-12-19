@@ -16,6 +16,7 @@
 #include "../transport/MSDepthPacket.h"
 #include "../proxy/MSSkyCluster.h"
 #include "MSMsaaResolveBytes.h"
+#include "MSUnderUiCopyBytes.h"
 
 #include <d3d11.h>
 #include <d3d11_4.h>   // ID3D11Multithread: the legal cross-thread context lock
@@ -4345,6 +4346,693 @@ static void sample_depth_thumb(ID3D11DeviceContext *context,
    InterlockedExchangePointer(&gThumbView, static_cast<void *>(depth));
 }
 
+// ---- under-UI scene service -----------------------------------------------
+// Resolves the 3D scene colour and depth into shared surfaces at the
+// scene/UI boundary and asks the overlay's engine to grade them, then copies
+// the graded colour back into the client's scene target before UI draws.
+// Bridge layout: ::psbridge::kUnderUiScene, 8 x u64. Off by default: no
+// resources exist until the switch is on, and turning it off releases them.
+// Everything rides the existing OM slot patch; no other hook is installed.
+static ID3D11Device *gUnderUiDevice = nullptr;
+static ID3D11DeviceContext *gUnderUiDeferred = nullptr;
+static ID3D11VertexShader *gUnderUiVs = nullptr;
+static ID3D11PixelShader *gUnderUiPs = nullptr;
+static ID3D11RasterizerState *gUnderUiRaster = nullptr;
+
+static ID3D11Texture2D *gUnderUiSharedColour = nullptr;
+static IDXGIKeyedMutex *gUnderUiColourMutex = nullptr;
+static bool gUnderUiColourHeld = false;   // keyed mutex ownership across frames
+static std::uint64_t gUnderUiColourHandle = 0;
+static DXGI_FORMAT gUnderUiSharedColourFormat = DXGI_FORMAT_UNKNOWN;
+static ID3D11Texture2D *gUnderUiSharedDepth = nullptr;
+static std::uint64_t gUnderUiDepthHandle = 0;
+static ID3D11RenderTargetView *gUnderUiSharedDepthRtv = nullptr;
+static DXGI_FORMAT gUnderUiSharedDepthFormat = DXGI_FORMAT_UNKNOWN;
+static DXGI_FORMAT gUnderUiSharedSceneColourFormat = DXGI_FORMAT_UNKNOWN;
+static DXGI_FORMAT gUnderUiSharedSceneDepthFormat = DXGI_FORMAT_UNKNOWN;
+static DXGI_FORMAT gUnderUiSharedViewFormat = DXGI_FORMAT_UNKNOWN;
+static UINT gUnderUiSharedWidth = 0;
+static UINT gUnderUiSharedHeight = 0;
+static UINT gUnderUiSharedDepthWidth = 0;
+static UINT gUnderUiSharedDepthHeight = 0;
+
+static ID3D11ShaderResourceView *gUnderUiSharedSrv = nullptr;
+static ID3D11Texture2D *gUnderUiSrvSource = nullptr;
+static DXGI_FORMAT gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
+static ID3D11RenderTargetView *gUnderUiSceneRtv = nullptr;
+static ID3D11Texture2D *gUnderUiSceneRtvTexture = nullptr;
+static DXGI_FORMAT gUnderUiSceneRtvFormat = DXGI_FORMAT_UNKNOWN;
+static UINT gUnderUiSceneRtvSamples = 0;
+static UINT gUnderUiSceneRtvWidth = 0;
+static UINT gUnderUiSceneRtvHeight = 0;
+
+struct UnderUiScene {
+   ID3D11RenderTargetView *rtv = nullptr;
+   ID3D11Texture2D *texture = nullptr;
+   DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+   DXGI_FORMAT viewFormat = DXGI_FORMAT_UNKNOWN;
+   UINT width = 0;
+   UINT height = 0;
+   UINT samples = 0;
+   std::uint64_t rect[4] = {0, 0, 0, 0};
+   ID3D11DepthStencilView *depthView = nullptr;
+   ID3D11Texture2D *depthTexture = nullptr;
+   DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN;
+   UINT depthWidth = 0;
+   UINT depthHeight = 0;
+   UINT depthSamples = 0;
+};
+static UnderUiScene gUnderUiScene;
+static bool gUnderUiHaveScene = false;
+static bool gUnderUiRequestedLast = false;
+static LONG gUnderUiScenePresent = -1;
+static LONG gUnderUiGradedPresent = -1;
+static int gUnderUiSceneCount = 0;
+static std::uintptr_t gUnderUiAckBase = 0;
+static std::uint64_t gUnderUiAckValue = 0;
+static bool gUnderUiAckKnown = false;
+
+static void underui_release_views()
+{
+   if (gUnderUiSharedSrv != nullptr) { gUnderUiSharedSrv->Release(); gUnderUiSharedSrv = nullptr; }
+   if (gUnderUiSrvSource != nullptr) { gUnderUiSrvSource->Release(); gUnderUiSrvSource = nullptr; }
+   gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
+   if (gUnderUiSceneRtv != nullptr) { gUnderUiSceneRtv->Release(); gUnderUiSceneRtv = nullptr; }
+   if (gUnderUiSceneRtvTexture != nullptr) {
+      gUnderUiSceneRtvTexture->Release();
+      gUnderUiSceneRtvTexture = nullptr;
+   }
+   gUnderUiSceneRtvFormat = DXGI_FORMAT_UNKNOWN;
+   gUnderUiSceneRtvSamples = 0;
+   gUnderUiSceneRtvWidth = 0;
+   gUnderUiSceneRtvHeight = 0;
+}
+
+static void underui_release_shared()
+{
+   if (gUnderUiSharedColour != nullptr) {
+      gUnderUiSharedColour->Release();
+      gUnderUiSharedColour = nullptr;
+   }
+   if (gUnderUiColourMutex != nullptr) {
+      if (gUnderUiColourHeld) gUnderUiColourMutex->ReleaseSync(0);
+      gUnderUiColourMutex->Release();
+      gUnderUiColourMutex = nullptr;
+   }
+   gUnderUiColourHeld = false;
+   gUnderUiColourHandle = 0;
+   gUnderUiSharedColourFormat = DXGI_FORMAT_UNKNOWN;
+   if (gUnderUiSharedDepth != nullptr) {
+      gUnderUiSharedDepth->Release();
+      gUnderUiSharedDepth = nullptr;
+   }
+   if (gUnderUiSharedDepthRtv != nullptr) {
+      gUnderUiSharedDepthRtv->Release();
+      gUnderUiSharedDepthRtv = nullptr;
+   }
+   gUnderUiDepthHandle = 0;
+   gUnderUiSharedDepthFormat = DXGI_FORMAT_UNKNOWN;
+   gUnderUiSharedSceneColourFormat = DXGI_FORMAT_UNKNOWN;
+   gUnderUiSharedSceneDepthFormat = DXGI_FORMAT_UNKNOWN;
+   gUnderUiSharedViewFormat = DXGI_FORMAT_UNKNOWN;
+   gUnderUiSharedWidth = 0;
+   gUnderUiSharedHeight = 0;
+   gUnderUiSharedDepthWidth = 0;
+   gUnderUiSharedDepthHeight = 0;
+}
+
+static void underui_release_pipeline()
+{
+   if (gUnderUiDeferred != nullptr) { gUnderUiDeferred->Release(); gUnderUiDeferred = nullptr; }
+   if (gUnderUiVs != nullptr) { gUnderUiVs->Release(); gUnderUiVs = nullptr; }
+   if (gUnderUiPs != nullptr) { gUnderUiPs->Release(); gUnderUiPs = nullptr; }
+   if (gUnderUiRaster != nullptr) { gUnderUiRaster->Release(); gUnderUiRaster = nullptr; }
+   if (gUnderUiDevice != nullptr) { gUnderUiDevice->Release(); gUnderUiDevice = nullptr; }
+}
+
+static void underui_release_scene()
+{
+   if (gUnderUiScene.rtv != nullptr) gUnderUiScene.rtv->Release();
+   if (gUnderUiScene.texture != nullptr) gUnderUiScene.texture->Release();
+   if (gUnderUiScene.depthView != nullptr) gUnderUiScene.depthView->Release();
+   if (gUnderUiScene.depthTexture != nullptr) gUnderUiScene.depthTexture->Release();
+   gUnderUiScene = UnderUiScene{};
+   gUnderUiHaveScene = false;
+   gUnderUiScenePresent = -1;
+   gUnderUiGradedPresent = -1;
+   gUnderUiSceneCount = 0;
+}
+
+static void underui_release_all()
+{
+   underui_release_scene();
+   underui_release_views();
+   underui_release_shared();
+   underui_release_pipeline();
+}
+
+static void underui_set_ack(std::uintptr_t base, std::uint64_t size, std::uint64_t value)
+{
+   if (base == 0 || size < ::psbridge::kUnderUiAck + sizeof(std::uint64_t)) return;
+   if (gUnderUiAckKnown && gUnderUiAckBase == base && gUnderUiAckValue == value) return;
+   *reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUiAck) = value;
+   gUnderUiAckBase = base;
+   gUnderUiAckValue = value;
+   gUnderUiAckKnown = true;
+}
+
+static bool underui_requested(std::uintptr_t base, std::uint64_t size)
+{
+   if (base == 0 || size < ::psbridge::kUnderUiHeartbeat + sizeof(std::uint64_t)) return false;
+   if (*reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUi) == 0) return false;
+   const std::uint64_t beat = *reinterpret_cast<volatile std::uint64_t *>(
+      base + ::psbridge::kUnderUiHeartbeat);
+   if (beat != 0) {
+      const ULONGLONG now = GetTickCount64();
+      if (now > beat && now - beat > 3000) return false;
+   }
+   return true;
+}
+
+static bool underui_ensure_pipeline(ID3D11Device *device)
+{
+   if (device == nullptr) return false;
+   if (gUnderUiDevice == device) {
+      device->Release();
+      return gUnderUiDeferred != nullptr && gUnderUiVs != nullptr
+         && gUnderUiPs != nullptr && gUnderUiRaster != nullptr;
+   }
+   underui_release_views();
+   underui_release_shared();
+   underui_release_pipeline();
+   gUnderUiDevice = device;
+   device->CreateVertexShader(g_underUiCopyVsBytes, sizeof(g_underUiCopyVsBytes),
+      nullptr, &gUnderUiVs);
+   device->CreatePixelShader(g_underUiCopyPsBytes, sizeof(g_underUiCopyPsBytes),
+      nullptr, &gUnderUiPs);
+   D3D11_RASTERIZER_DESC raster{};
+   raster.FillMode = D3D11_FILL_SOLID;
+   raster.CullMode = D3D11_CULL_NONE;
+   raster.DepthClipEnable = TRUE;
+   raster.ScissorEnable = TRUE;
+   device->CreateRasterizerState(&raster, &gUnderUiRaster);
+   device->CreateDeferredContext(0, &gUnderUiDeferred);
+   const bool ready = gUnderUiDeferred != nullptr && gUnderUiVs != nullptr
+      && gUnderUiPs != nullptr && gUnderUiRaster != nullptr;
+   if (!ready) underui_release_pipeline();
+   return ready;
+}
+
+static bool underui_ensure_shared(ID3D11Device *device, const UnderUiScene &scene)
+{
+   if (device == nullptr || scene.width == 0 || scene.height == 0
+       || scene.depthWidth == 0 || scene.depthHeight == 0
+       || scene.format == DXGI_FORMAT_UNKNOWN || scene.viewFormat == DXGI_FORMAT_UNKNOWN
+       || scene.depthFormat == DXGI_FORMAT_UNKNOWN)
+      return false;
+   if (gUnderUiSharedColour != nullptr && gUnderUiColourMutex != nullptr
+       && gUnderUiSharedDepth != nullptr && gUnderUiSharedDepthRtv != nullptr
+       && gUnderUiSharedWidth == scene.width && gUnderUiSharedHeight == scene.height
+       && gUnderUiSharedDepthWidth == scene.depthWidth
+       && gUnderUiSharedDepthHeight == scene.depthHeight
+       && gUnderUiSharedSceneColourFormat == scene.format
+       && gUnderUiSharedSceneDepthFormat == scene.depthFormat
+       && gUnderUiSharedViewFormat == scene.viewFormat)
+      return true;
+
+   underui_release_views();
+   underui_release_shared();
+
+   D3D11_TEXTURE2D_DESC colourDesc{};
+   colourDesc.Width = scene.width;
+   colourDesc.Height = scene.height;
+   colourDesc.MipLevels = 1;
+   colourDesc.ArraySize = 1;
+   colourDesc.Format = scene.format;
+   colourDesc.SampleDesc.Count = 1;
+   colourDesc.Usage = D3D11_USAGE_DEFAULT;
+   colourDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+   colourDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+   DXGI_FORMAT colourFormat = scene.format;
+   ID3D11Texture2D *colour = nullptr;
+   HRESULT result = device->CreateTexture2D(&colourDesc, nullptr, &colour);
+   if ((FAILED(result) || colour == nullptr) && scene.viewFormat != colourFormat) {
+      if (colour != nullptr) { colour->Release(); colour = nullptr; }
+      colourFormat = scene.viewFormat;
+      colourDesc.Format = colourFormat;
+      result = device->CreateTexture2D(&colourDesc, nullptr, &colour);
+   }
+   if (FAILED(result) || colour == nullptr) {
+      if (colour != nullptr) colour->Release();
+      return false;
+   }
+   IDXGIKeyedMutex *mutex = nullptr;
+   if (FAILED(colour->QueryInterface(__uuidof(IDXGIKeyedMutex),
+         reinterpret_cast<void **>(&mutex))) || mutex == nullptr) {
+      colour->Release();
+      return false;
+   }
+   IDXGIResource *resource = nullptr;
+   HANDLE colourToken = nullptr;
+   bool colourShared = false;
+   if (SUCCEEDED(colour->QueryInterface(__uuidof(IDXGIResource),
+         reinterpret_cast<void **>(&resource))) && resource != nullptr) {
+      colourShared = SUCCEEDED(resource->GetSharedHandle(&colourToken)) && colourToken != nullptr;
+      resource->Release();
+   }
+   if (!colourShared) {
+      mutex->Release();
+      colour->Release();
+      return false;
+   }
+
+   DXGI_FORMAT depthFormat = scene.depthFormat;
+   ID3D11Texture2D *depth = nullptr;
+   ID3D11RenderTargetView *depthRtv = nullptr;
+   for (int attempt = 0; attempt < 2; ++attempt) {
+      D3D11_TEXTURE2D_DESC depthDesc{};
+      depthDesc.Width = scene.depthWidth;
+      depthDesc.Height = scene.depthHeight;
+      depthDesc.MipLevels = 1;
+      depthDesc.ArraySize = 1;
+      depthDesc.Format = depthFormat;
+      depthDesc.SampleDesc.Count = 1;
+      depthDesc.Usage = D3D11_USAGE_DEFAULT;
+      depthDesc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      depthDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+      result = device->CreateTexture2D(&depthDesc, nullptr, &depth);
+      if (SUCCEEDED(result) && depth != nullptr) {
+         D3D11_RENDER_TARGET_VIEW_DESC depthRtvDesc{};
+         depthRtvDesc.Format = DXGI_FORMAT_R32_FLOAT;
+         depthRtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+         depthRtvDesc.Texture2D.MipSlice = 0;
+         result = device->CreateRenderTargetView(depth, &depthRtvDesc, &depthRtv);
+         if (SUCCEEDED(result) && depthRtv != nullptr) break;
+         if (depthRtv != nullptr) { depthRtv->Release(); depthRtv = nullptr; }
+         depth->Release();
+         depth = nullptr;
+      } else if (depth != nullptr) {
+         depth->Release();
+         depth = nullptr;
+      }
+      if (attempt == 0 && depthFormat != DXGI_FORMAT_R32_FLOAT
+          && resolves_to_r32(scene.depthFormat)) {
+         depthFormat = DXGI_FORMAT_R32_FLOAT;
+         continue;
+      }
+      mutex->Release();
+      colour->Release();
+      return false;
+   }
+   resource = nullptr;
+   HANDLE depthToken = nullptr;
+   bool depthShared = false;
+   if (SUCCEEDED(depth->QueryInterface(__uuidof(IDXGIResource),
+         reinterpret_cast<void **>(&resource))) && resource != nullptr) {
+      depthShared = SUCCEEDED(resource->GetSharedHandle(&depthToken)) && depthToken != nullptr;
+      resource->Release();
+   }
+   if (!depthShared) {
+      depthRtv->Release();
+      depth->Release();
+      mutex->Release();
+      colour->Release();
+      return false;
+   }
+
+   gUnderUiSharedColour = colour;
+   gUnderUiColourMutex = mutex;
+   gUnderUiColourHandle = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(colourToken));
+   gUnderUiSharedColourFormat = colourFormat;
+   gUnderUiSharedDepth = depth;
+   gUnderUiSharedDepthRtv = depthRtv;
+   gUnderUiDepthHandle = static_cast<std::uint64_t>(
+      reinterpret_cast<std::uintptr_t>(depthToken));
+   gUnderUiSharedDepthFormat = depthFormat;
+   gUnderUiSharedSceneColourFormat = scene.format;
+   gUnderUiSharedSceneDepthFormat = scene.depthFormat;
+   gUnderUiSharedViewFormat = scene.viewFormat;
+   gUnderUiSharedWidth = scene.width;
+   gUnderUiSharedHeight = scene.height;
+   gUnderUiSharedDepthWidth = scene.depthWidth;
+   gUnderUiSharedDepthHeight = scene.depthHeight;
+   return true;
+}
+
+static bool underui_ensure_views(ID3D11Device *device, UnderUiScene &scene)
+{
+   if (device == nullptr || gUnderUiSharedColour == nullptr || scene.texture == nullptr
+       || scene.viewFormat == DXGI_FORMAT_UNKNOWN)
+      return false;
+   if (gUnderUiSharedSrv == nullptr || gUnderUiSrvSource != gUnderUiSharedColour
+       || gUnderUiSrvFormat != scene.viewFormat) {
+      if (gUnderUiSharedSrv != nullptr) {
+         gUnderUiSharedSrv->Release();
+         gUnderUiSharedSrv = nullptr;
+      }
+      if (gUnderUiSrvSource != nullptr) {
+         gUnderUiSrvSource->Release();
+         gUnderUiSrvSource = nullptr;
+      }
+      gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
+      D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+      srv.Format = scene.viewFormat;
+      srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      srv.Texture2D.MostDetailedMip = 0;
+      srv.Texture2D.MipLevels = 1;
+      if (FAILED(device->CreateShaderResourceView(gUnderUiSharedColour, &srv, &gUnderUiSharedSrv))
+          || gUnderUiSharedSrv == nullptr) {
+         if (gUnderUiSharedSrv != nullptr) {
+            gUnderUiSharedSrv->Release();
+            gUnderUiSharedSrv = nullptr;
+         }
+         return false;
+      }
+      gUnderUiSharedColour->AddRef();
+      gUnderUiSrvSource = gUnderUiSharedColour;
+      gUnderUiSrvFormat = scene.viewFormat;
+   }
+   if (gUnderUiSceneRtv == nullptr || gUnderUiSceneRtvTexture != scene.texture
+       || gUnderUiSceneRtvFormat != scene.viewFormat
+       || gUnderUiSceneRtvSamples != scene.samples
+       || gUnderUiSceneRtvWidth != scene.width
+       || gUnderUiSceneRtvHeight != scene.height) {
+      if (gUnderUiSceneRtv != nullptr) {
+         gUnderUiSceneRtv->Release();
+         gUnderUiSceneRtv = nullptr;
+      }
+      if (gUnderUiSceneRtvTexture != nullptr) {
+         gUnderUiSceneRtvTexture->Release();
+         gUnderUiSceneRtvTexture = nullptr;
+      }
+      D3D11_RENDER_TARGET_VIEW_DESC rtv{};
+      rtv.Format = scene.viewFormat;
+      if (scene.samples > 1) {
+         rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2DMS;
+      } else {
+         rtv.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+         rtv.Texture2D.MipSlice = 0;
+      }
+      if (FAILED(device->CreateRenderTargetView(scene.texture, &rtv, &gUnderUiSceneRtv))
+          || gUnderUiSceneRtv == nullptr) {
+         if (gUnderUiSceneRtv != nullptr) {
+            gUnderUiSceneRtv->Release();
+            gUnderUiSceneRtv = nullptr;
+         }
+         return false;
+      }
+      scene.texture->AddRef();
+      gUnderUiSceneRtvTexture = scene.texture;
+      gUnderUiSceneRtvFormat = scene.viewFormat;
+      gUnderUiSceneRtvSamples = scene.samples;
+      gUnderUiSceneRtvWidth = scene.width;
+      gUnderUiSceneRtvHeight = scene.height;
+   }
+   return true;
+}
+
+static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t request)
+{
+   LARGE_INTEGER frequency{};
+   if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
+      LARGE_INTEGER start{};
+      QueryPerformanceCounter(&start);
+      const std::uint64_t budget = static_cast<std::uint64_t>(frequency.QuadPart) * 40u / 1000u;
+      for (;;) {
+         if (words[1] == request) return true;
+         LARGE_INTEGER now{};
+         QueryPerformanceCounter(&now);
+         if (static_cast<std::uint64_t>(now.QuadPart - start.QuadPart) >= budget) return false;
+         Sleep(0);
+      }
+   }
+   const ULONGLONG start = GetTickCount64();
+   for (;;) {
+      if (words[1] == request) return true;
+      if (GetTickCount64() - start >= 40) return false;
+      Sleep(0);
+   }
+}
+
+static bool underui_copy_back(ID3D11DeviceContext *context)
+{
+   if (context == nullptr || gUnderUiDeferred == nullptr || gUnderUiVs == nullptr
+       || gUnderUiPs == nullptr || gUnderUiRaster == nullptr
+       || gUnderUiSharedSrv == nullptr || gUnderUiSceneRtv == nullptr)
+      return false;
+   const std::uint64_t *r = gUnderUiScene.rect;
+   std::uint64_t left = r[0];
+   std::uint64_t top = r[1];
+   std::uint64_t right = r[2];
+   std::uint64_t bottom = r[3];
+   if (right <= left || bottom <= top || right > gUnderUiScene.width
+       || bottom > gUnderUiScene.height) {
+      left = 0;
+      top = 0;
+      right = gUnderUiScene.width;
+      bottom = gUnderUiScene.height;
+   }
+   D3D11_VIEWPORT viewport{};
+   viewport.TopLeftX = static_cast<FLOAT>(left);
+   viewport.TopLeftY = static_cast<FLOAT>(top);
+   viewport.Width = static_cast<FLOAT>(right - left);
+   viewport.Height = static_cast<FLOAT>(bottom - top);
+   viewport.MinDepth = 0.0f;
+   viewport.MaxDepth = 1.0f;
+   const D3D11_RECT scissor{static_cast<LONG>(left), static_cast<LONG>(top),
+      static_cast<LONG>(right), static_cast<LONG>(bottom)};
+   ID3D11RenderTargetView *targets[1] = {gUnderUiSceneRtv};
+   ID3D11ShaderResourceView *views[1] = {gUnderUiSharedSrv};
+   gUnderUiDeferred->OMSetRenderTargets(1, targets, nullptr);
+   gUnderUiDeferred->RSSetViewports(1, &viewport);
+   gUnderUiDeferred->RSSetScissorRects(1, &scissor);
+   gUnderUiDeferred->RSSetState(gUnderUiRaster);
+   gUnderUiDeferred->IASetInputLayout(nullptr);
+   gUnderUiDeferred->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   gUnderUiDeferred->VSSetShader(gUnderUiVs, nullptr, 0);
+   gUnderUiDeferred->PSSetShader(gUnderUiPs, nullptr, 0);
+   gUnderUiDeferred->PSSetShaderResources(0, 1, views);
+   gUnderUiDeferred->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   gUnderUiDeferred->OMSetDepthStencilState(nullptr, 0);
+   gUnderUiDeferred->Draw(3, 0);
+   ID3D11CommandList *list = nullptr;
+   const bool recorded = SUCCEEDED(gUnderUiDeferred->FinishCommandList(FALSE, &list))
+      && list != nullptr;
+   if (list != nullptr) {
+      if (recorded) context->ExecuteCommandList(list, TRUE);
+      list->Release();
+   }
+   return recorded;
+}
+
+static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std::uint64_t size)
+{
+   if (context == nullptr || base == 0
+       || size < ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)
+       || gUnderUiScene.rtv == nullptr || gUnderUiScene.texture == nullptr
+       || gUnderUiScene.depthTexture == nullptr)
+      return 0;
+   auto *words = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUiScene);
+   if (words[7] == 0) return 0;
+   ID3D11Device *device = nullptr;
+   gUnderUiScene.texture->GetDevice(&device);
+   if (device == nullptr) return 0;
+   if (!underui_ensure_pipeline(device)) return 0;
+   if (!underui_ensure_shared(gUnderUiDevice, gUnderUiScene)) return 0;
+   if (!underui_ensure_views(gUnderUiDevice, gUnderUiScene)) return 0;
+   if (gUnderUiColourMutex == nullptr || gUnderUiSharedColour == nullptr
+       || gUnderUiSharedDepth == nullptr)
+      return 0;
+   if (!gUnderUiColourHeld) {
+      if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return -1;
+      gUnderUiColourHeld = true;
+   }
+   if (gUnderUiScene.samples > 1
+       || gUnderUiScene.format != gUnderUiSharedColourFormat) {
+      context->ResolveSubresource(gUnderUiSharedColour, 0, gUnderUiScene.texture, 0,
+         gUnderUiSharedColourFormat);
+   } else {
+      context->CopyResource(gUnderUiSharedColour, gUnderUiScene.texture);
+   }
+   bool depthResolved = true;
+   if (gUnderUiScene.depthSamples > 1) {
+      depthResolved = resolve_msaa_depth(context, gUnderUiScene.depthTexture,
+         gUnderUiSharedDepthRtv, gUnderUiScene.depthWidth, gUnderUiScene.depthHeight);
+   } else if (gUnderUiScene.depthFormat == gUnderUiSharedDepthFormat) {
+      context->CopyResource(gUnderUiSharedDepth, gUnderUiScene.depthTexture);
+   } else {
+      context->ResolveSubresource(gUnderUiSharedDepth, 0, gUnderUiScene.depthTexture, 0,
+         gUnderUiSharedDepthFormat);
+   }
+   if (!depthResolved) {
+      gUnderUiColourMutex->ReleaseSync(0);
+      gUnderUiColourHeld = false;
+      return 0;
+   }
+   words[2] = gUnderUiColourHandle;
+   words[3] = gUnderUiDepthHandle;
+   words[4] = static_cast<std::uint64_t>(gUnderUiScene.width);
+   words[5] = static_cast<std::uint64_t>(gUnderUiScene.height);
+   words[6] = static_cast<std::uint64_t>(gUnderUiSharedColourFormat);
+   const std::uint64_t request = words[0] + 1;
+   words[0] = request;
+   MemoryBarrier();
+   gUnderUiColourMutex->ReleaseSync(0);
+   gUnderUiColourHeld = false;
+   if (!underui_wait_done(words, request)) return 0;
+   if (gUnderUiColourMutex->AcquireSync(0, 40) != S_OK) return 0;
+   gUnderUiColourHeld = true;
+   if (!underui_copy_back(context)) {
+      gUnderUiColourMutex->ReleaseSync(0);
+      gUnderUiColourHeld = false;
+      return 0;
+   }
+   // Leave the colour keyed mutex held for the next frame's resolve.
+   return 1;
+}
+
+static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *depth)
+{
+   if (rtv == nullptr || depth == nullptr) return;
+   const LONG presents = present_colour_count();
+   if (presents != gUnderUiScenePresent) {
+      gUnderUiScenePresent = presents;
+      gUnderUiGradedPresent = -1;
+      gUnderUiSceneCount = 0;
+   }
+   ++gUnderUiSceneCount;
+   if (gUnderUiScene.rtv == rtv && gUnderUiScene.depthView == depth && gUnderUiHaveScene)
+      return;
+   if (gUnderUiScene.rtv != nullptr) gUnderUiScene.rtv->Release();
+   if (gUnderUiScene.texture != nullptr) gUnderUiScene.texture->Release();
+   if (gUnderUiScene.depthView != nullptr) gUnderUiScene.depthView->Release();
+   if (gUnderUiScene.depthTexture != nullptr) gUnderUiScene.depthTexture->Release();
+   gUnderUiScene = UnderUiScene{};
+   gUnderUiHaveScene = false;
+   D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+   rtv->GetDesc(&viewDesc);
+   ID3D11Resource *resource = nullptr;
+   rtv->GetResource(&resource);
+   ID3D11Texture2D *texture = nullptr;
+   ID3D11Texture2D *depthTexture = nullptr;
+   if (resource != nullptr) {
+      if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+             reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+         D3D11_TEXTURE2D_DESC desc{};
+         texture->GetDesc(&desc);
+         ID3D11Resource *depthResource = nullptr;
+         depth->GetResource(&depthResource);
+         if (depthResource != nullptr) {
+            if (FAILED(depthResource->QueryInterface(__uuidof(ID3D11Texture2D),
+                   reinterpret_cast<void **>(&depthTexture)))) {
+               depthTexture = nullptr;
+            }
+            depthResource->Release();
+         }
+         D3D11_TEXTURE2D_DESC depthDesc{};
+         if (depthTexture != nullptr) depthTexture->GetDesc(&depthDesc);
+         if (desc.Width >= 640 && desc.Height >= 360 && desc.Width != desc.Height
+             && viewDesc.Format != DXGI_FORMAT_UNKNOWN
+             && depthTexture != nullptr && depthDesc.Width >= 640 && depthDesc.Height >= 360) {
+            std::uint64_t rect[4] = {0, 0, desc.Width, desc.Height};
+            scene_viewport_rect(depth, desc.Width, desc.Height, rect);
+            if (rect[2] <= rect[0] || rect[3] <= rect[1]
+                || rect[2] > desc.Width || rect[3] > desc.Height) {
+               rect[0] = 0;
+               rect[1] = 0;
+               rect[2] = desc.Width;
+               rect[3] = desc.Height;
+            }
+            rtv->AddRef();
+            depth->AddRef();
+            gUnderUiScene.rtv = rtv;
+            gUnderUiScene.texture = texture;
+            texture = nullptr;
+            gUnderUiScene.format = desc.Format;
+            gUnderUiScene.viewFormat = viewDesc.Format;
+            gUnderUiScene.width = desc.Width;
+            gUnderUiScene.height = desc.Height;
+            gUnderUiScene.samples = desc.SampleDesc.Count;
+            gUnderUiScene.rect[0] = rect[0];
+            gUnderUiScene.rect[1] = rect[1];
+            gUnderUiScene.rect[2] = rect[2];
+            gUnderUiScene.rect[3] = rect[3];
+            gUnderUiScene.depthView = depth;
+            gUnderUiScene.depthTexture = depthTexture;
+            depthTexture = nullptr;
+            gUnderUiScene.depthFormat = depthDesc.Format;
+            gUnderUiScene.depthWidth = depthDesc.Width;
+            gUnderUiScene.depthHeight = depthDesc.Height;
+            gUnderUiScene.depthSamples = depthDesc.SampleDesc.Count;
+            gUnderUiHaveScene = true;
+         }
+      }
+      resource->Release();
+   }
+   if (texture != nullptr) texture->Release();
+   if (depthTexture != nullptr) depthTexture->Release();
+}
+
+static void underui_om(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth,
+   std::uintptr_t base, std::uint64_t size, bool requested)
+{
+   if (!requested) {
+      if (gUnderUiRequestedLast) {
+         gUnderUiRequestedLast = false;
+         underui_release_all();
+      }
+      underui_set_ack(base, size, 0);
+      return;
+   }
+   if (!gUnderUiRequestedLast) {
+      gUnderUiRequestedLast = true;
+      gUnderUiScenePresent = -1;
+      gUnderUiGradedPresent = -1;
+      gUnderUiSceneCount = 0;
+   }
+   if (is_frame_depth(depth, count, targets)) {
+      underui_record_scene(targets[0], depth);
+      return;
+   }
+   if (depth != nullptr || !gUnderUiHaveScene) return;
+   const LONG presents = present_colour_count();
+   if (gUnderUiGradedPresent == presents) return;
+   if (gUnderUiSceneCount < 2) {
+      bool display = false;
+      if (count != 0 && targets != nullptr && targets[0] != nullptr) {
+         D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+         targets[0]->GetDesc(&viewDesc);
+         const DXGI_FORMAT format = viewDesc.Format;
+         display = (format == DXGI_FORMAT_R8G8B8A8_UNORM
+            || format == DXGI_FORMAT_B8G8R8A8_UNORM
+            || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+      }
+      if (!display) return;
+   }
+   int graded = -1;
+   bool ready = false;
+   __try {
+      if (base != 0 && size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
+         ready = *reinterpret_cast<volatile std::uint64_t *>(
+            base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
+      }
+      if (ready) graded = underui_grade(context, base, size);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      graded = -1;
+   }
+   gUnderUiGradedPresent = presents;
+   if (!ready) {
+      underui_set_ack(base, size, 0);
+   } else if (graded > 0) {
+      // Sticky once a scene round trip has succeeded: a single late frame must
+      // not flip the overlay back to its over-UI chain and make the picture
+      // alternate between graded and composited frames.
+      underui_set_ack(base, size, 1);
+   }
+}
 // Exported so the host can write its address into slot 33 without creating a
 // thread in the client: every remote-thread attempt from this image has been
 // accepted and never executed, so the install is done from outside.
@@ -4549,6 +5237,16 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // there from suppressing the client's forward call.
    __try {
       gpu_copy_colour(context, (count != 0 && targets != nullptr) ? targets[0] : nullptr);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   }
+   __try {
+      std::uint64_t underBase = 0;
+      std::uint64_t underSize = 0;
+      dsv_base_size(&underBase, &underSize);
+      const bool underRequested = underui_requested(
+         static_cast<std::uintptr_t>(underBase), underSize);
+      underui_om(context, count, targets, depth, static_cast<std::uintptr_t>(underBase),
+         underSize, underRequested);
    } __except (EXCEPTION_EXECUTE_HANDLER) {
    }
    if (original != nullptr)

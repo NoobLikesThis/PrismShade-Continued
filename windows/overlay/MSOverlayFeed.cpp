@@ -15,6 +15,8 @@ bool OverlayFeed::start(FILE *log)
    if (!stopped_) return false;
    bridgeColorEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!bridgeColorEvent_) return false;
+   sceneRequestEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+   if (!sceneRequestEvent_) return false;
    try {
       colorWorker_ = std::thread([this] {
          try { receive_color(); }
@@ -47,6 +49,7 @@ void OverlayFeed::stop()
    if (bridgeWorker_.joinable()) bridgeWorker_.join();
    stopped_.reset();
    bridgeColorEvent_.reset();
+   sceneRequestEvent_.reset();
 }
 
 void OverlayFeed::receive_color()
@@ -286,18 +289,193 @@ void OverlayFeed::receive_bridge()
    ULONGLONG lastGpuPollAt = 0;
    bool gpuPolled = false;
    std::vector<float> pixels(kWidth * kHeight, 0.0f);
-   while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
-      {
-         // Stand down only while the pipe itself is producing.  Checking the
-         // depth state alone locked this loop out after its own first publish,
-         // because a byte frame is kept rather than consumed and so stays
-         // "available" forever - the thumbnail then froze on frame 1.
-         const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
-         if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
-            wait_ms(200);
-            continue;
+   // The host-side under-UI switch lives in the client's bridge page.  The read
+   // handle stays read-only; a read/write handle is opened lazily for the switch,
+   // heartbeat and ack words and a refusal is retried on a slow beat, logged once.
+   HANDLE writeProcess = nullptr;
+   bool wroteUnderUi = false;
+   std::uintptr_t writtenUnderUiBase = 0;
+   std::uint64_t writtenUnderUiValue = 0;
+   bool underUiWriteLogged = false;
+   ULONGLONG underUiRetryAt = 0;
+   ULONGLONG lastHeartbeat = 0;
+   float writtenParams[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+   bool wroteParams = false;
+   std::uintptr_t cachedSize = 0;
+   std::uintptr_t sceneReadBase = 0;
+   std::uint64_t lastSceneRequestFrame = 0;
+   std::uintptr_t sceneWriteBase = 0;
+   const std::uint64_t kSceneWriteUnknown = ~static_cast<std::uint64_t>(0);
+   std::uint64_t writtenSceneDone = kSceneWriteUnknown;
+   std::uint64_t writtenSceneReady = kSceneWriteUnknown;
+   const auto forget_bridge_writer = [&]() {
+      if (writeProcess != nullptr) {
+         CloseHandle(writeProcess);
+         writeProcess = nullptr;
+      }
+      wroteUnderUi = false;
+      writtenUnderUiBase = 0;
+      writtenUnderUiValue = ~0ULL;
+      wroteParams = false;
+      lastHeartbeat = 0;
+      sceneWriteBase = 0;
+      writtenSceneDone = kSceneWriteUnknown;
+      writtenSceneReady = kSceneWriteUnknown;
+   };
+   const auto service_under_ui = [&](std::uintptr_t base, std::uintptr_t size) {
+      if (size < ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) return;
+      if (cachedProcess != nullptr) {
+         if (sceneReadBase != base) {
+            sceneReadBase = base;
+            lastSceneRequestFrame = 0;
+         }
+         std::uint64_t scene[8]{};
+         SIZE_T sceneRead = 0;
+         if (ReadProcessMemory(cachedProcess,
+                reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiScene),
+                scene, sizeof(scene), &sceneRead)
+             && sceneRead == sizeof(scene)
+             && scene[0] != lastSceneRequestFrame) {
+            lastSceneRequestFrame = scene[0];
+            SceneRequest request{};
+            request.frame = scene[0];
+            request.colourHandle = scene[2];
+            request.depthHandle = scene[3];
+            request.width = static_cast<std::uint32_t>(scene[4]);
+            request.height = static_cast<std::uint32_t>(scene[5]);
+            request.format = static_cast<std::uint32_t>(scene[6]);
+            {
+               std::lock_guard<std::mutex> guard(sceneRequestLock_);
+               sceneRequest_ = request;
+            }
+            if (sceneRequestEvent_) SetEvent(sceneRequestEvent_.get());
          }
       }
+      const std::uint64_t wanted = underUi_.load(std::memory_order_relaxed) != 0 ? 1ULL : 0ULL;
+      const ULONGLONG now = GetTickCount64();
+      if (writeProcess != nullptr && writtenUnderUiBase != 0 && writtenUnderUiBase != base) {
+         forget_bridge_writer();
+      }
+      if (writeProcess == nullptr) {
+         if (now < underUiRetryAt) return;
+         writeProcess = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION,
+            FALSE, process_);
+         if (writeProcess == nullptr) {
+            underUiRetryAt = now + 2000;
+            if (!underUiWriteLogged && log_) {
+               underUiWriteLogged = true;
+               std::fprintf(log_, "UNDERUI bridge write unavailable error=%lu\n", GetLastError());
+               std::fflush(log_);
+            }
+            return;
+         }
+      }
+      if (sceneWriteBase != base) {
+         sceneWriteBase = base;
+         writtenSceneDone = kSceneWriteUnknown;
+         writtenSceneReady = kSceneWriteUnknown;
+      }
+      const std::uint64_t sceneDone = sceneDone_.load(std::memory_order_relaxed);
+      if (sceneDone != writtenSceneDone) {
+         SIZE_T wrote = 0;
+         if (!WriteProcessMemory(writeProcess,
+                reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiScene + sizeof(std::uint64_t)),
+                &sceneDone, sizeof(sceneDone), &wrote) || wrote != sizeof(sceneDone)) {
+            underUiRetryAt = now + 2000;
+            forget_bridge_writer();
+            return;
+         }
+         writtenSceneDone = sceneDone;
+      }
+      const std::uint64_t sceneReady = sceneReady_.load(std::memory_order_relaxed);
+      if (sceneReady != writtenSceneReady) {
+         SIZE_T wrote = 0;
+         if (!WriteProcessMemory(writeProcess,
+                reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)),
+                &sceneReady, sizeof(sceneReady), &wrote) || wrote != sizeof(sceneReady)) {
+            underUiRetryAt = now + 2000;
+            forget_bridge_writer();
+            return;
+         }
+         writtenSceneReady = sceneReady;
+      }
+      if (!wroteUnderUi || writtenUnderUiValue != wanted) {
+         SIZE_T wrote = 0;
+         const std::uint64_t value = wanted;
+         if (WriteProcessMemory(writeProcess, reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUi),
+                &value, sizeof(value), &wrote) && wrote == sizeof(value)) {
+            wroteUnderUi = true;
+            writtenUnderUiBase = base;
+            writtenUnderUiValue = wanted;
+            lastHeartbeat = 0;
+            if (wanted == 0) underUiAck_.store(0, std::memory_order_relaxed);
+            if (log_) {
+               std::fprintf(log_, "UNDERUI bridge under_ui=%llu\n",
+                  static_cast<unsigned long long>(value));
+               std::fflush(log_);
+            }
+         } else {
+            const DWORD error = GetLastError();
+            underUiRetryAt = now + 2000;
+            forget_bridge_writer();
+            if (!underUiWriteLogged && log_) {
+               underUiWriteLogged = true;
+               std::fprintf(log_, "UNDERUI bridge write failed error=%lu\n", error);
+               std::fflush(log_);
+            }
+            return;
+         }
+      }
+      if (wanted != 0) {
+         if (lastHeartbeat == 0 || now - lastHeartbeat >= 100) {
+            const std::uint64_t beat = static_cast<std::uint64_t>(now);
+            SIZE_T wrote = 0;
+            if (!WriteProcessMemory(writeProcess,
+                   reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiHeartbeat),
+                   &beat, sizeof(beat), &wrote) || wrote != sizeof(beat)) {
+               underUiRetryAt = now + 2000;
+               forget_bridge_writer();
+               return;
+            }
+            lastHeartbeat = now;
+         }
+         const float params[5] = {
+            underUiParams_[0].load(std::memory_order_relaxed),
+            underUiParams_[1].load(std::memory_order_relaxed),
+            underUiParams_[2].load(std::memory_order_relaxed),
+            underUiParams_[3].load(std::memory_order_relaxed),
+            underUiParams_[4].load(std::memory_order_relaxed),
+         };
+         bool paramsChanged = !wroteParams;
+         for (int i = 0; i < 5; ++i) {
+            paramsChanged = paramsChanged || params[i] != writtenParams[i];
+         }
+         if (paramsChanged) {
+            SIZE_T wrote = 0;
+            if (!WriteProcessMemory(writeProcess,
+                   reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiParams),
+                   params, sizeof(params), &wrote) || wrote != sizeof(params)) {
+               underUiRetryAt = now + 2000;
+               forget_bridge_writer();
+               return;
+            }
+            for (int i = 0; i < 5; ++i) writtenParams[i] = params[i];
+            wroteParams = true;
+         }
+         std::uint64_t ack = 0;
+         SIZE_T got = 0;
+         if (ReadProcessMemory(writeProcess,
+                reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiAck),
+                &ack, sizeof(ack), &got) && got == sizeof(ack) && ack != 0) {
+            underUiAck_.store(1, std::memory_order_relaxed);
+         } else {
+            underUiAck_.store(0, std::memory_order_relaxed);
+         }
+      } else {
+         underUiAck_.store(0, std::memory_order_relaxed);
+      }
+   };
+   while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
       const ULONGLONG baseNow = GetTickCount64();
       if (cachedBase == 0 || baseNow - baseReadAt > 5000) {
          wchar_t folder[MAX_PATH]{};
@@ -313,10 +491,39 @@ void OverlayFeed::receive_bridge()
                ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
                CloseHandle(file);
                if (got != 0) {
-                  cachedBase = static_cast<std::uintptr_t>(_strtoui64(text, nullptr, 16));
+                  text[got] = '\0';
+                  char *end = nullptr;
+                  const unsigned long long parsedBase = _strtoui64(text, &end, 16);
+                  if (parsedBase != 0 && end != nullptr) {
+                     while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+                     const unsigned long long parsedSize = *end != '\0'
+                        ? _strtoui64(end, nullptr, 16) : 0ULL;
+                     if (parsedSize != 0) {
+                        cachedBase = static_cast<std::uintptr_t>(parsedBase);
+                        cachedSize = static_cast<std::uintptr_t>(parsedSize);
+                     }
+                  }
                   baseReadAt = baseNow;
                }
             }
+         }
+      }
+      // Runs before the pipe check: the under-UI switch belongs to the stub's
+      // bridge page whether or not the depth pipe is also producing.  The scene
+      // request block sits beside the switch, so open the read handle first.
+      if (cachedBase != 0) {
+         if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
+         service_under_ui(cachedBase, cachedSize);
+      }
+      {
+         // Stand down only while the pipe itself is producing.  Checking the
+         // depth state alone locked this loop out after its own first publish,
+         // because a byte frame is kept rather than consumed and so stays
+         // "available" forever - the thumbnail then froze on frame 1.
+         const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
+         if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
+            wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 200);
+            continue;
          }
       }
       if (cachedBase == 0) {
@@ -324,7 +531,6 @@ void OverlayFeed::receive_bridge()
          continue;
       }
       const std::uintptr_t base = cachedBase;
-      if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
       HANDLE process = cachedProcess;
       if (process == nullptr) {
          wait_ms(500);
@@ -685,8 +891,9 @@ void OverlayFeed::receive_bridge()
       if (!ok || header[0] == 0 || header[4] == 0 || header[4] == lastSamples) {
          // Four milliseconds, not 250: this wait also paces the colour read at
          // the top of the pass, and 250 ms capped the overlay at four looks a
-         // second no matter what the client delivered.
-         wait_ms(4);
+         // second no matter what the client delivered.  Under-UI scene requests
+         // share this loop, so keep the bridge responsive while it is on.
+         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 4);
          continue;
       }
       lastSamples = header[4];
@@ -710,9 +917,43 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      wait_ms(4);
+      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 4);
+   }
+   if (writeProcess != nullptr) {
+      if (wroteUnderUi && writtenUnderUiValue != 0) {
+         // Clean shutdown: stop grading in the client even if the next bind
+         // would otherwise wait for the heartbeat to go stale.
+         SIZE_T wrote = 0;
+         const std::uint64_t zero = 0;
+         WriteProcessMemory(writeProcess,
+            reinterpret_cast<LPVOID>(writtenUnderUiBase + ::psbridge::kUnderUi),
+            &zero, sizeof(zero), &wrote);
+         WriteProcessMemory(writeProcess,
+            reinterpret_cast<LPVOID>(writtenUnderUiBase + ::psbridge::kUnderUiHeartbeat),
+            &zero, sizeof(zero), &wrote);
+      }
+      const std::uintptr_t clearBase = sceneWriteBase != 0 ? sceneWriteBase : cachedBase;
+      if (clearBase != 0
+          && cachedSize >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
+         SIZE_T wrote = 0;
+         const std::uint64_t zero = 0;
+         WriteProcessMemory(writeProcess,
+            reinterpret_cast<LPVOID>(clearBase + ::psbridge::kUnderUiScene + sizeof(std::uint64_t)),
+            &zero, sizeof(zero), &wrote);
+         WriteProcessMemory(writeProcess,
+            reinterpret_cast<LPVOID>(clearBase + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)),
+            &zero, sizeof(zero), &wrote);
+      }
+      CloseHandle(writeProcess);
    }
    if (cachedProcess != nullptr) CloseHandle(cachedProcess);
+}
+
+bool OverlayFeed::scene_request(SceneRequest &out) const
+{
+   std::lock_guard<std::mutex> guard(sceneRequestLock_);
+   out = sceneRequest_;
+   return out.frame != 0;
 }
 
 bool OverlayFeed::color(ColorFrame &frame)

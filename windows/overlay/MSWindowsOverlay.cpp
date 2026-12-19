@@ -25,6 +25,9 @@
 #include <atomic>
 #include <exception>
 #include <cwchar>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 using namespace prismshade::windows;
 
@@ -187,9 +190,9 @@ static double refresh_interval_seconds(HWND window)
    return rateKnown ? 1.0 / static_cast<double>(mode.dmDisplayFrequency) : fallback;
 }
 
-// Sleeps until the capture signals a frame, a message arrives, or `seconds`
-// pass, whichever comes first.
-static void wait_for_next_pass(HANDLE frameEvent, HANDLE timer, double seconds)
+// Sleeps until the capture signals a frame, the scene service asks for one,
+// a message arrives, or `seconds` pass, whichever comes first.
+static void wait_for_next_pass(HANDLE frameEvent, HANDLE sceneEvent, HANDLE timer, double seconds)
 {
    const double bounded = std::min(seconds, kLongestPaceWaitSeconds);
    if (bounded <= 0.0) return;
@@ -197,9 +200,10 @@ static void wait_for_next_pass(HANDLE frameEvent, HANDLE timer, double seconds)
    // loop into a busy spin; wait at least one timer tick instead.
    const double wait = bounded < kShortestPaceWaitSeconds ? 0.001 : bounded;
 
-   HANDLE handles[2]{};
+   HANDLE handles[3]{};
    DWORD count = 0;
    if (frameEvent) handles[count++] = frameEvent;
+   if (sceneEvent) handles[count++] = sceneEvent;
 
    LARGE_INTEGER due{};
    due.QuadPart = -static_cast<LONGLONG>(wait * 10000000.0);
@@ -679,6 +683,53 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
+// The built-in PrismShadeColor look from the kit's saved preset, sent to the
+// client stub so the under-UI pass matches the over-UI effect chain. Missing
+// or malformed values keep the built-in defaults.
+static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_path)
+{
+   OverlayFeed::UnderUiParams look;
+   std::filesystem::path path;
+   if (preset_path != nullptr && preset_path[0] != L'\0') {
+      path = preset_path;
+   } else {
+      wchar_t exePath[MAX_PATH]{};
+      if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return look;
+      path = exePath;
+      path.replace_filename(L"PrismShadePreset.ini");
+   }
+   FILE *file = nullptr;
+   if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || file == nullptr) return look;
+   char line[256];
+   bool inColour = false;
+   while (std::fgets(line, sizeof(line), file) != nullptr) {
+      char *p = line;
+      while (*p == ' ' || *p == '\t') ++p;
+      if (*p == '[') {
+         inColour = std::strncmp(p, "[PrismShadeColor.fx]", 20) == 0;
+         continue;
+      }
+      if (!inColour) continue;
+      char *equals = std::strchr(p, '=');
+      if (equals == nullptr) continue;
+      *equals = '\0';
+      char *key = p;
+      size_t length = std::strlen(key);
+      while (length > 0 && (key[length - 1] == ' ' || key[length - 1] == '\t'
+             || key[length - 1] == '\r' || key[length - 1] == '\n')) {
+         key[--length] = '\0';
+      }
+      const float value = static_cast<float>(std::strtod(equals + 1, nullptr));
+      if (std::strcmp(key, "PS_Saturation") == 0) look.saturation = value;
+      else if (std::strcmp(key, "PS_Contrast") == 0) look.contrast = value;
+      else if (std::strcmp(key, "PS_Exposure") == 0) look.exposure = value;
+      else if (std::strcmp(key, "PS_Sharpness") == 0) look.sharpness = value;
+      else if (std::strcmp(key, "PS_Vignette") == 0) look.vignette = value;
+   }
+   std::fclose(file);
+   return look;
+}
+
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -844,12 +895,36 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::unique_ptr<OverlayRender> renderer;
    HMODULE engineModule = nullptr;
    bool engineLoadTried = false;
+   using UnderUiFn = int (*)();
+   // Resolved from the engine module beside the overlay; null means off.
+   UnderUiFn underUiFn = nullptr;
+   using RenderSceneFn = int (*)(void *, void *, unsigned long long);
+   RenderSceneFn renderSceneFn = nullptr;
+   using SceneReadyFn = int (*)();
+   SceneReadyFn sceneReadyFn = nullptr;
+   using PresetPathFn = int (*)(wchar_t *, int);
+   PresetPathFn presetPathFn = nullptr;
+   using SetUnderUiActiveFn = void (*)(int);
+   SetUnderUiActiveFn setUnderUiActiveFn = nullptr;
    const auto shutdown_engine = [&engineModule]() {
       if (engineModule == nullptr) return;
       using ShutdownFn = void (*)();
       const auto shutdown = reinterpret_cast<ShutdownFn>(reinterpret_cast<void *>(
          GetProcAddress(engineModule, "PrismShadeShutdownEngine")));
       if (shutdown != nullptr) shutdown();
+   };
+   std::uint64_t sceneLastServicedFrame = 0;
+   std::uint64_t sceneColourHandle = 0;
+   std::uint64_t sceneDepthHandle = 0;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> sceneColourTexture;
+   Microsoft::WRL::ComPtr<ID3D11Texture2D> sceneDepthTexture;
+   Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sceneColourMutex;
+   const auto release_scene_textures = [&]() {
+      sceneColourMutex.Reset();
+      sceneDepthTexture.Reset();
+      sceneColourTexture.Reset();
+      sceneColourHandle = 0;
+      sceneDepthHandle = 0;
    };
    ColorFrame color{};
    // The recorder reads the overlay's own window while a take runs: it is the
@@ -879,6 +954,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    bool gameFramePending = false;
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
+   bool loggedUnderUi = false;
+   bool loggedUnderUiRequested = false;
+   bool loggedUnderUiEffective = false;
    RECT loggedBounds{};
    const ULONGLONG started = GetTickCount64();
    const ULONGLONG deadline = started + 18000;
@@ -1043,6 +1121,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          ShowWindow(window, SW_HIDE);
          // The engine and menu hold the old device/swapchain and its cached
          // back-buffer views; shut them down before replacing the renderer.
+         release_scene_textures();
+         sceneLastServicedFrame = 0;
+         feed.set_scene_ready(false);
          shutdown_engine();
          renderer.reset();
          copiedTime = 0;
@@ -1050,6 +1131,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
+         underUiFn = nullptr;
+         renderSceneFn = nullptr;
+         sceneReadyFn = nullptr;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
          // renderer publishes through PrismShadeOverlayDepthView.
@@ -1118,9 +1202,35 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (release_targets != nullptr) {
                   renderer->set_release_targets(release_targets);
                }
-               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d\n", ready,
+               // Optional: under-UI presentation follows the add-on preference.
+               const auto under_ui = reinterpret_cast<UnderUiFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeUnderUiEnabled")));
+               if (under_ui != nullptr) {
+                  underUiFn = under_ui;
+               }
+               const auto preset_path = reinterpret_cast<PresetPathFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeActivePresetPath")));
+               if (preset_path != nullptr) {
+                  presetPathFn = preset_path;
+               }
+               const auto render_scene = reinterpret_cast<RenderSceneFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeRenderScene")));
+               if (render_scene != nullptr) {
+                  renderSceneFn = render_scene;
+               }
+               const auto scene_ready = reinterpret_cast<SceneReadyFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSceneReady")));
+               if (scene_ready != nullptr) {
+                  sceneReadyFn = scene_ready;
+               }
+               const auto set_active = reinterpret_cast<SetUnderUiActiveFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSetUnderUiActive")));
+               if (set_active != nullptr) {
+                  setUnderUiActiveFn = set_active;
+               }
+               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d\n", ready,
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
-                  release_targets != nullptr ? 1 : 0);
+                  release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0);
             } else {
                std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
@@ -1154,6 +1264,120 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          control.report(ControlStage::WaitingColor);
          Sleep(10);
          continue;
+      }
+      // Under-UI presentation follows the add-on's preference through the
+      // engine getter.  The feed writes the client's bridge word and polls the
+      // stub's ack; only an acknowledged stub lets the overlay drop its own
+      // chain, so an old or failing stub keeps the over-UI path.
+      {
+         if (presetPathFn != nullptr) {
+            static ULONGLONG presetPathAt = 0;
+            const ULONGLONG now = GetTickCount64();
+            if (presetPathAt == 0 || now - presetPathAt >= 500) {
+               presetPathAt = now;
+               wchar_t path[::psbridge::kScenePresetPathChars]{};
+               if (presetPathFn(path, static_cast<int>(::psbridge::kScenePresetPathChars)) > 0) {
+                  feed.set_scene_preset_path(path);
+               }
+            }
+         }
+         const bool underUiRequested = underUiFn != nullptr && underUiFn() != 0;
+         if (underUiRequested) {
+            static ULONGLONG lookReadAt = 0;
+            const ULONGLONG lookNow = GetTickCount64();
+            if (lookReadAt == 0 || lookNow - lookReadAt >= 500) {
+               lookReadAt = lookNow;
+               wchar_t activePreset[::psbridge::kScenePresetPathChars]{};
+               if (presetPathFn != nullptr) {
+                  presetPathFn(activePreset, static_cast<int>(::psbridge::kScenePresetPathChars));
+               }
+               feed.set_under_ui_params(read_under_ui_params(activePreset));
+            }
+         }
+         feed.set_under_ui(underUiRequested);
+         const bool underUiEffective = feed.under_ui_active();
+         if (!loggedUnderUi || underUiRequested != loggedUnderUiRequested
+             || underUiEffective != loggedUnderUiEffective) {
+            loggedUnderUi = true;
+            loggedUnderUiRequested = underUiRequested;
+            loggedUnderUiEffective = underUiEffective;
+            if (log) {
+               std::fprintf(log, "UNDERUI mode=%s requested=%u ack=%u\n",
+                  underUiEffective ? "on" : "off", underUiRequested ? 1U : 0U,
+                  underUiEffective ? 1U : 0U);
+               std::fflush(log);
+            }
+         }
+         renderer->set_under_ui(underUiEffective);
+         if (setUnderUiActiveFn != nullptr) {
+            setUnderUiActiveFn(underUiEffective ? 1 : 0);
+         }
+
+         // Cross-process under-UI scene service: the stub publishes shared
+         // colour/depth textures and a request frame; this process opens them
+         // on the engine device, runs the active chain, then reports done.
+         const bool sceneReady = underUiRequested && renderSceneFn != nullptr
+            && sceneReadyFn != nullptr && sceneReadyFn() != 0;
+         feed.set_scene_ready(sceneReady);
+         if (sceneReady) {
+            OverlayFeed::SceneRequest request{};
+            if (feed.scene_request(request) && request.frame != 0
+                && request.frame != sceneLastServicedFrame && request.colourHandle != 0) {
+               ID3D11Device *const device = renderer->engine_device();
+               if (device != nullptr) {
+                  if (request.colourHandle != sceneColourHandle) {
+                     sceneColourMutex.Reset();
+                     sceneColourTexture.Reset();
+                     sceneColourHandle = 0;
+                     Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
+                     const HANDLE token = reinterpret_cast<HANDLE>(
+                        static_cast<std::uintptr_t>(request.colourHandle));
+                     if (SUCCEEDED(device->OpenSharedResource(token,
+                            IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
+                        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+                        if (SUCCEEDED(opened.As(&mutex)) && mutex) {
+                           sceneColourTexture = opened;
+                           sceneColourMutex = mutex;
+                           sceneColourHandle = request.colourHandle;
+                        }
+                     }
+                  }
+                  if (request.depthHandle != sceneDepthHandle) {
+                     sceneDepthTexture.Reset();
+                     sceneDepthHandle = 0;
+                     if (request.depthHandle != 0) {
+                        Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
+                        const HANDLE token = reinterpret_cast<HANDLE>(
+                           static_cast<std::uintptr_t>(request.depthHandle));
+                        if (SUCCEEDED(device->OpenSharedResource(token,
+                               IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
+                           sceneDepthTexture = opened;
+                           sceneDepthHandle = request.depthHandle;
+                        }
+                     }
+                  }
+                  if (sceneColourTexture != nullptr && sceneColourMutex != nullptr) {
+                     const HRESULT acquired = sceneColourMutex->AcquireSync(0, 50);
+                     if (acquired == S_OK) {
+                        const int rendered = renderSceneFn(sceneColourTexture.Get(),
+                           sceneDepthTexture.Get(),
+                           static_cast<unsigned long long>(request.frame));
+                        sceneColourMutex->ReleaseSync(0);
+                        if (rendered > 0) {
+                           feed.set_scene_done(request.frame);
+                        }
+                     }
+                  }
+               }
+               // One look per published request frame. A failed acquire or open
+               // leaves done unwritten so the stub times out and retries on the
+               // next frame instead of spinning on this one.
+               sceneLastServicedFrame = request.frame;
+            }
+         } else {
+            release_scene_textures();
+            sceneLastServicedFrame = 0;
+         }
       }
       const auto previousIndex = renderer->copied_index();
       bool freshFrame = false;
@@ -1908,18 +2132,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (untilDue < 0.0) untilDue = 0.0;
          if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
-         wait_for_next_pass(feed.bridge_color_event(), paceTimer.get(), untilDue);
+         wait_for_next_pass(feed.bridge_color_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          if (untilDue < 0.0) untilDue = 0.0;
          if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
-         wait_for_next_pass(capture.frame_event(), paceTimer.get(), untilDue);
+         wait_for_next_pass(capture.frame_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       }
    }
    UnregisterHotKey(window, OverlayInputHotkey);
    capture.stop();
+   release_scene_textures();
+   sceneLastServicedFrame = 0;
+   feed.set_scene_ready(false);
    feed.stop();
    shutdown_engine();
    renderer.reset();

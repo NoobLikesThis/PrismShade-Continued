@@ -133,6 +133,12 @@ public:
    // while true so a cross-faded frame never carries a single frame's depth.
    using UsesDepthFn = int (*)();
    void set_uses_depth(UsesDepthFn entry) { usesDepth_ = entry; }
+   // Under-UI presentation: the client stub has already graded the 3D scene
+   // below its UI, so the overlay must not run its own effect chain or frame
+   // generation over the composited frame.  It still draws the client colour
+   // and the PrismShade menu.  Set per pass from the stub-acknowledged feed state.
+   void set_under_ui(bool enabled) { underUi_ = enabled; }
+   bool under_ui_active() const { return underUi_; }
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
@@ -273,6 +279,7 @@ private:
    static inline DrawFrameFn drawFrame_ = nullptr;
    static inline DrawFrameToFn drawFrameTo_ = nullptr;
    static inline UsesDepthFn usesDepth_ = nullptr;
+   static inline bool underUi_ = false;
    static inline DrawMenuFn drawMenu_ = nullptr;
    static inline ReleaseTargetsFn releaseTargets_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
