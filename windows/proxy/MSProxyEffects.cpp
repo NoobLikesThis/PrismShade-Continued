@@ -53,6 +53,7 @@ struct Host {
    LARGE_INTEGER frequency = {};
    LARGE_INTEGER start = {};
    LARGE_INTEGER previous = {};
+   LARGE_INTEGER scene_previous = {};
 };
 
 Host &host() {
@@ -253,6 +254,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    QueryPerformanceFrequency(&host().frequency);
    QueryPerformanceCounter(&host().start);
    host().previous = host().start;
+   host().scene_previous = host().start;
    host().width = width;
    host().height = height;
    host().initialized = true;
@@ -346,6 +348,19 @@ void frame_times(double &seconds, double &delta) {
    seconds = host().frequency.QuadPart == 0 ? 0.0
       : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
    host().previous = now;
+}
+
+// The under-UI scene path runs on its own clock so its delta is not consumed
+// by, or consumed from, the overlay's present path.
+void frame_times_scene(double &seconds, double &delta) {
+   LARGE_INTEGER now = {};
+   QueryPerformanceCounter(&now);
+   if (host().scene_previous.QuadPart == 0) host().scene_previous = host().start;
+   delta = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().scene_previous.QuadPart) / host().frequency.QuadPart;
+   seconds = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
+   host().scene_previous = now;
 }
 
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
@@ -465,7 +480,7 @@ int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
 
    double seconds = 0.0;
    double delta = 0.0;
-   frame_times(seconds, delta);
+   frame_times_scene(seconds, delta);
    host().runtime->render(static_cast<ID3D11Texture2D *>(colour),
       static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame);
    return static_cast<int>(host().runtime->techniques_rendered_last_frame());
@@ -588,9 +603,15 @@ extern "C" __declspec(dllexport) int PrismShadeRenderScene(void *colour, void *d
    return proxy_effects_render_scene(colour, depth, frame);
 }
 
+// Bit 0: the engine has enabled techniques and can grade a scene frame.
+// Bit 1: at least one enabled technique samples DEPTH.
 extern "C" __declspec(dllexport) int PrismShadeSceneReady() {
-   return host().initialized && host().runtime != nullptr
-      && host().effects_ready.load(std::memory_order_acquire) ? 1 : 0;
+   if (!host().initialized || host().runtime == nullptr
+       || !host().effects_ready.load(std::memory_order_acquire)
+       || !host().runtime->has_enabled_techniques()) {
+      return 0;
+   }
+   return 1 | (host().runtime->uses_depth() ? 2 : 0);
 }
 
 // The overlay sets this only after the client stub acknowledged a graded scene

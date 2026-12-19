@@ -140,6 +140,9 @@ public:
 
    bool effects_enabled() const;
    void set_effects_enabled(bool enabled);
+   // True when at least one technique in the active preset is enabled and the
+   // runtime has finished loading. Cheap enough to poll from the overlay host.
+   bool has_enabled_techniques() const;
    // Overlay state the ui_open / overlay_active / overlay_hovered sources read.
    void set_overlay_state(bool open, bool active, bool hovered);
    void set_screenshot_active(bool active);

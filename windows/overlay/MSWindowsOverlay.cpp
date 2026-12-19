@@ -1123,7 +1123,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // back-buffer views; shut them down before replacing the renderer.
          release_scene_textures();
          sceneLastServicedFrame = 0;
-         feed.set_scene_ready(false);
+         feed.set_scene_ready(0);
          shutdown_engine();
          renderer.reset();
          copiedTime = 0;
@@ -1316,9 +1316,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // Cross-process under-UI scene service: the stub publishes shared
          // colour/depth textures and a request frame; this process opens them
          // on the engine device, runs the active chain, then reports done.
-         const bool sceneReady = underUiRequested && renderSceneFn != nullptr
-            && sceneReadyFn != nullptr && sceneReadyFn() != 0;
-         feed.set_scene_ready(sceneReady);
+         const std::uint64_t sceneFlags = underUiRequested && renderSceneFn != nullptr
+            && sceneReadyFn != nullptr ? static_cast<std::uint64_t>(sceneReadyFn() & 3) : 0ULL;
+         const bool sceneReady = (sceneFlags & 1u) != 0;
+         feed.set_scene_ready(sceneFlags);
          if (sceneReady) {
             OverlayFeed::SceneRequest request{};
             if (feed.scene_request(request) && request.frame != 0
@@ -1357,21 +1358,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      }
                   }
                   if (sceneColourTexture != nullptr && sceneColourMutex != nullptr) {
-                     const HRESULT acquired = sceneColourMutex->AcquireSync(0, 50);
+                     const HRESULT acquired = sceneColourMutex->AcquireSync(0, 8);
                      if (acquired == S_OK) {
                         const int rendered = renderSceneFn(sceneColourTexture.Get(),
                            sceneDepthTexture.Get(),
                            static_cast<unsigned long long>(request.frame));
                         sceneColourMutex->ReleaseSync(0);
-                        if (rendered > 0) {
-                           feed.set_scene_done(request.frame);
-                        }
+                        (void)rendered;
                      }
                   }
                }
-               // One look per published request frame. A failed acquire or open
-               // leaves done unwritten so the stub times out and retries on the
-               // next frame instead of spinning on this one.
+               // Complete every serviced request, even when the engine had no
+               // technique to run, so the client never sits on its timeout.
+               feed.set_scene_done(request.frame);
                sceneLastServicedFrame = request.frame;
             }
          } else {
@@ -2027,9 +2026,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             recordSelfTried = false;
          }
       } else if (!renderWanted) {
-         // The overlay is hidden (game minimised or target gone): idle instead of
-         // waking every composition to run the draw path for nothing.
-         Sleep(10);
+         // The overlay is hidden (game minimised or target gone): idle instead
+         // of waking every composition, but still answer under-UI scene
+         // requests so the client is never stalled behind this loop.
+         wait_for_next_pass(feed.bridge_color_event(), feed.scene_request_event(),
+            paceTimer.get(), 0.010);
       }
       if (showGame) {
          const bool windowVisible = IsWindowVisible(window) != FALSE;
@@ -2121,7 +2122,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          positiveDepth.reset();
       }
       if (!currentColor) {
-         Sleep(10);
+         wait_for_next_pass(feed.bridge_color_event(), feed.scene_request_event(),
+            paceTimer.get(), 0.010);
       } else if (clientColourFresh || clientColour) {
          // Wait for the next client frame, a window message, or the next pacing
          // due time instead of spinning a Sleep(0) pass loop between arrivals.
@@ -2146,7 +2148,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    capture.stop();
    release_scene_textures();
    sceneLastServicedFrame = 0;
-   feed.set_scene_ready(false);
+   feed.set_scene_ready(0);
    feed.stop();
    shutdown_engine();
    renderer.reset();

@@ -705,6 +705,7 @@ struct MSEffectRuntime::Impl {
    bool uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const;
    bool technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const;
    bool uses_depth() const;
+   bool has_enabled_techniques() const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    std::size_t technique_count() const;
    bool technique_at(std::size_t index, MSEffectTechniqueView *view,
@@ -1457,6 +1458,8 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    D3D11_TEXTURE2D_DESC color_desc = {};
    color->GetDesc(&color_desc);
 
+   techniques_rendered_last_frame = 0;
+
    // Nothing to draw: leave the caller's context untouched instead of paying a
    // full state capture, pipeline unbind and restore for an empty frame.
    if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
@@ -1468,7 +1471,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    frame_time = time_seconds;
    delta_time = delta_seconds;
    frame_count = new_frame_count;
-   techniques_rendered_last_frame = 0;
 
    if (!effects_enabled) {
       frames_rendered++;
@@ -3561,6 +3563,23 @@ bool MSEffectRuntime::Impl::uses_depth() const {
    return false;
 }
 
+bool MSEffectRuntime::Impl::has_enabled_techniques() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   if (!effects_loaded || !effects_enabled) {
+      return false;
+   }
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+      const Effect &effect = effects[entry.first];
+      if (entry.second < effect.techniques.size() && effect.techniques[entry.second].enabled) {
+         return true;
+      }
+   }
+   return false;
+}
+
 std::size_t MSEffectRuntime::Impl::technique_count() const {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    return technique_order.size();
@@ -3842,6 +3861,10 @@ bool MSEffectRuntime::uniform_by_handle(uint64_t handle, MSEffectUniformView *vi
 
 bool MSEffectRuntime::technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const {
    return impl_->technique_by_handle(handle, view);
+}
+
+bool MSEffectRuntime::has_enabled_techniques() const {
+   return impl_->has_enabled_techniques();
 }
 
 bool MSEffectRuntime::uses_depth() const {

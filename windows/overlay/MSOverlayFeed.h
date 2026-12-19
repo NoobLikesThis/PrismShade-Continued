@@ -113,7 +113,7 @@ public:
    bool scene_request(SceneRequest &out) const;
    // Completion words written back to the client's bridge page.
    void set_scene_done(std::uint64_t frame) { sceneDone_.store(frame, std::memory_order_relaxed); }
-   void set_scene_ready(bool ready) { sceneReady_.store(ready ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   void set_scene_ready(std::uint64_t flags) { sceneReady_.store(flags, std::memory_order_relaxed); }
    // Auto-reset event pulsed when a new scene request frame lands.
    HANDLE scene_request_event() const { return sceneRequestEvent_.get(); }
    // Takes the newest unread published frame and drops older queued frames,
@@ -143,6 +143,7 @@ public:
 private:
    void receive_color();
    void receive_depth();
+   void receive_scene();
    // Fallback for a client whose depth is published in the bridge page rather
    // than over the pipe: reads the 2 Hz thumbnail and its header from the page
    // the injector names in %TEMP%, and publishes it as a depth frame.
@@ -153,6 +154,7 @@ private:
    std::thread colorWorker_;
    std::thread depthWorker_;
    std::thread bridgeWorker_;
+   std::thread sceneWorker_;
    std::mutex colorLock_;
    std::mutex depthLock_;
    std::mutex bridgeColorLock_;
@@ -183,6 +185,8 @@ private:
    mutable std::mutex sceneRequestLock_;
    SceneRequest sceneRequest_{};
    Handle sceneRequestEvent_;
+   Handle sceneDoneEvent_;
+   std::atomic<std::uintptr_t> bridgeBase_{0};
    std::atomic<std::uint64_t> sceneDone_{0};
    std::atomic<std::uint64_t> sceneReady_{0};
    std::mutex scenePathLock_;
