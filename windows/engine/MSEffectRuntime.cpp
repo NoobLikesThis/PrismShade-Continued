@@ -249,7 +249,7 @@ DXGI_FORMAT depth_srv_format(DXGI_FORMAT format) {
       case DXGI_FORMAT_R32_TYPELESS:
       case DXGI_FORMAT_D32_FLOAT:
          return DXGI_FORMAT_R32_FLOAT;
-      case DXGI_FORMAT_R32G32_TYPELESS:
+      case DXGI_FORMAT_R32G8X24_TYPELESS:
       case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
          return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
       case DXGI_FORMAT_R24G8_TYPELESS:
@@ -578,6 +578,7 @@ struct MSEffectRuntime::Impl {
    uint32_t depth_copy_width = 0;
    uint32_t depth_copy_height = 0;
    DXGI_FORMAT depth_copy_format = DXGI_FORMAT_UNKNOWN;
+   bool depth_direct = false;
 
    ComPtr<ID3D11Texture2D> stencil_texture;
    ComPtr<ID3D11DepthStencilView> stencil_view;
@@ -624,6 +625,8 @@ struct MSEffectRuntime::Impl {
    std::size_t uniform_count() const;
    bool uniform_at(std::size_t index, MSEffectUniformView *view,
                    std::vector<MSEffectAnnotationView> *annotations) const;
+   std::vector<MSEffectUniformEntry> uniforms_for_effect(const std::string &effect_file) const;
+   bool uses_depth() const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    std::size_t technique_count() const;
    bool technique_at(std::size_t index, MSEffectTechniqueView *view,
@@ -1107,6 +1110,31 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
    }
 
+   // Every directory under the search roots is an include path, the way a `**`
+   // search path behaves: effects in Imported/ include the shared headers from
+   // User/ and the pack folders. Shallow directories come first so the kit's
+   // own ReShade.fxh wins over the copies inside community packs.
+   std::vector<fs::path> include_roots;
+   for (const fs::path &root : compile_settings.effect_search_paths) {
+      std::error_code code;
+      include_roots.push_back(root);
+      if (!fs::is_directory(root, code)) {
+         continue;
+      }
+      for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
+           it != end && !code; it.increment(code)) {
+         if (it->is_directory(code)) {
+            include_roots.push_back(it->path());
+         }
+      }
+   }
+   std::sort(include_roots.begin(), include_roots.end(), [](const fs::path &left, const fs::path &right) {
+      const auto left_depth = std::distance(left.begin(), left.end());
+      const auto right_depth = std::distance(right.begin(), right.end());
+      return left_depth != right_depth ? left_depth < right_depth : left < right;
+   });
+   include_roots.erase(std::unique(include_roots.begin(), include_roots.end()), include_roots.end());
+
    // Compile the whole library across a bounded worker pool; one 64 MiB
    // stack thread per effect ran the cold load for minutes. Only the device
    // resource build stays on this thread.
@@ -1148,7 +1176,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
                request.optimization_level = 1;
                request.include_paths.push_back(file.parent_path());
 
-               for (const fs::path &root : compile_settings.effect_search_paths) {
+               for (const fs::path &root : include_roots) {
                   request.include_paths.push_back(root);
                }
 
@@ -1239,6 +1267,10 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    SavedState saved;
    capture_state(saved);
+   // The caller's raw pass may still have its render target / depth attachment
+   // bound; clear the output stage before copying the colour or creating and
+   // binding the depth SRV on the same surfaces.
+   unbind_pipeline(context);
 
    struct RestoreGuard {
       Impl *impl;
@@ -1918,10 +1950,14 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
    if (depth != depth_source.Get()) {
       depth_source = depth;
+      depth_direct = false;
+      depth_copy.Reset();
+      depth_srv.Reset();
 
       if (depth == nullptr) {
-         depth_copy.Reset();
-         depth_srv.Reset();
+         depth_copy_width = 0;
+         depth_copy_height = 0;
+         depth_copy_format = DXGI_FORMAT_UNKNOWN;
       }
    }
 
@@ -1932,9 +1968,39 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       if (depth_desc.SampleDesc.Count != 1) {
          depth_copy.Reset();
          depth_srv.Reset();
+         depth_direct = false;
          return true;
       }
 
+      // The overlay's depth attachment is already a viewable R32_TYPELESS /
+      // D32_FLOAT surface. Bind an SRV on it directly, the way ReShade's DEPTH
+      // binding samples outputDepthSrv_ directly, instead of copying it every
+      // frame into a second texture.
+      const bool can_direct = depth_desc.Format == DXGI_FORMAT_R32_TYPELESS
+         || depth_desc.Format == DXGI_FORMAT_D32_FLOAT;
+      if (can_direct) {
+         if (!depth_direct || depth_srv == nullptr) {
+            depth_copy.Reset();
+            D3D11_SHADER_RESOURCE_VIEW_DESC direct = {};
+            direct.Format = DXGI_FORMAT_R32_FLOAT;
+            direct.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            direct.Texture2D.MostDetailedMip = 0;
+            direct.Texture2D.MipLevels = 1;
+            ComPtr<ID3D11ShaderResourceView> view;
+            if (SUCCEEDED(device->CreateShaderResourceView(depth, &direct, view.GetAddressOf()))
+                && view != nullptr) {
+               depth_srv = view;
+               depth_direct = true;
+            } else {
+               depth_srv.Reset();
+               depth_direct = false;
+            }
+         }
+      } else {
+         depth_direct = false;
+      }
+
+      if (!depth_direct) {
       bool copy_matches = depth_copy != nullptr && depth_srv != nullptr && depth_copy_width == depth_desc.Width
          && depth_copy_height == depth_desc.Height && depth_copy_format == depth_desc.Format;
 
@@ -1967,7 +2033,7 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
                   copy_desc.Format = DXGI_FORMAT_R16_TYPELESS;
                   break;
                case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-                  copy_desc.Format = DXGI_FORMAT_R32G32_TYPELESS;
+                  copy_desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
                   break;
                default:
                   copy_desc.Format = depth_desc.Format;
@@ -1993,9 +2059,10 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
             }
          }
       }
+      }
    }
 
-   if (depth != nullptr && depth_copy != nullptr) {
+   if (depth != nullptr && !depth_direct && depth_copy != nullptr) {
       context->CopyResource(depth_copy.Get(), depth);
    }
 
@@ -2982,6 +3049,86 @@ bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *v
    return false;
 }
 
+std::vector<MSEffectUniformEntry> MSEffectRuntime::Impl::uniforms_for_effect(
+   const std::string &effect_file) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   std::vector<MSEffectUniformEntry> list;
+   const std::string wanted = lower(effect_file);
+
+   for (size_t effect_index = 0; effect_index < effects.size(); effect_index++) {
+      const Effect &effect = effects[effect_index];
+
+      if (lower(effect.file) != wanted) {
+         continue;
+      }
+
+      list.reserve(effect.uniforms.size());
+
+      for (size_t uniform_index = 0; uniform_index < effect.uniforms.size(); uniform_index++) {
+         const Uniform &uniform = effect.uniforms[uniform_index];
+         MSEffectUniformEntry entry;
+         entry.view.handle = make_handle(effect_index, uniform_index);
+         entry.view.name = uniform.info.name;
+         entry.view.effect_file = effect.file;
+         entry.view.type = value_type(uniform.info.type);
+         entry.view.rows = uniform.info.type.rows;
+         entry.view.columns = uniform.info.type.cols;
+         entry.view.array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
+         entry.view.components = component_count(uniform.info.type);
+
+         for (const reshadefx::annotation &annotation : uniform.info.annotations) {
+            entry.annotations.push_back(annotation_view(annotation));
+         }
+
+         list.push_back(std::move(entry));
+      }
+
+      break;
+   }
+
+   return list;
+}
+
+bool MSEffectRuntime::Impl::uses_depth() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+
+      const Effect &effect = effects[entry.first];
+
+      if (entry.second >= effect.techniques.size()) {
+         continue;
+      }
+
+      const Technique &technique = effect.techniques[entry.second];
+
+      if (!technique.enabled) {
+         continue;
+      }
+
+      for (const Pass &pass : technique.passes) {
+         for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
+            if (binding.second >= effect.compiled.module.samplers.size()) {
+               continue;
+            }
+
+            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.second];
+            auto found = effect.textures.find(sampler.texture_name);
+
+            if (found != effect.textures.end() && found->second != nullptr
+                && lower(found->second->semantic) == "depth") {
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 std::size_t MSEffectRuntime::Impl::technique_count() const {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    return technique_order.size();
@@ -3183,7 +3330,9 @@ void MSEffectRuntime::release_frame_targets() {
    impl_->backbuffer_rtv.Reset();
    impl_->color_srv.Reset();
    impl_->depth_source.Reset();
+   impl_->depth_copy.Reset();
    impl_->depth_srv.Reset();
+   impl_->depth_direct = false;
    impl_->backbuffer_dirty = false;
 }
 
@@ -3253,6 +3402,15 @@ std::size_t MSEffectRuntime::uniform_count() const {
 bool MSEffectRuntime::uniform_at(std::size_t index, MSEffectUniformView *view,
                                  std::vector<MSEffectAnnotationView> *annotations) const {
    return impl_->uniform_at(index, view, annotations);
+}
+
+std::vector<MSEffectUniformEntry> MSEffectRuntime::uniforms_for_effect(
+   const std::string &effect_file) const {
+   return impl_->uniforms_for_effect(effect_file);
+}
+
+bool MSEffectRuntime::uses_depth() const {
+   return impl_->uses_depth();
 }
 
 bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const {

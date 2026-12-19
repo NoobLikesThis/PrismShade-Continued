@@ -51,16 +51,16 @@ public:
    }
    // Frame generation: present an interpolated frame before each real one, so the
    // display sees two per captured frame. Capped at 2x by design - past that the
-   // ghosting costs more than the smoothness buys. Disabled when the own engine
-   // hosts the frame: interpolating raw client colour would pair a blended colour
-   // with a single frame's depth, and the alignment contract requires the same
-   // client frame for both.
+   // ghosting costs more than the smoothness buys. With the own engine attached
+   // the chain runs once per client frame into post-FX targets and the final pass
+   // cross-fades those processed frames, so both Presents stay aligned.
    void set_frame_generation(bool enabled)
    {
-      frameGeneration_ = enabled && drawFrame_ == nullptr;
+      frameGeneration_ = enabled;
       if (!frameGeneration_) {
          previousColor_.Reset();
          previousColorView_.Reset();
+         postFxPreviousValid_ = false;
       }
    }
    // The scene viewport the client rendered the 3D depth into, in depth-target
@@ -92,6 +92,11 @@ public:
       depthRectUV_[3] = static_cast<float>(bottom - top) / height;
    }
    bool frame_generation() const { return frameGeneration_; }
+   // Whether the last draw sampled a paired client depth (and therefore wrote
+   // it into the depth attachment). A false here means the engine got a stale
+   // attachment; surfaced on the FRAME log line.
+   bool paired_depth_ready() const { return pairedDepthSrv_ != nullptr; }
+   bool depth_sampled_last_draw() const { return lastDepthSampled_; }
    // Whether the last draw actually issued the interpolated Present. With
    // PrismShade effects on, each Present runs the effect chain, so the extra
    // Present is skipped while one Present alone fills the frame budget.
@@ -109,15 +114,14 @@ public:
    IDXGISwapChain *swapchain() const { return swap_.Get(); }
    // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
    using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
-   void set_draw_frame(DrawFrameFn entry)
-   {
-      drawFrame_ = entry;
-      if (drawFrame_ != nullptr) {
-         frameGeneration_ = false;
-         previousColor_.Reset();
-         previousColorView_.Reset();
-      }
-   }
+   void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
+   // Renders the engine chain into a private target (post-FX frame generation).
+   using DrawFrameToFn = int (*)(void *, void *, unsigned long long);
+   void set_draw_frame_to(DrawFrameToFn entry) { drawFrameTo_ = entry; }
+   // Whether an enabled effect samples DEPTH; interpolated Presents are skipped
+   // while true so a cross-faded frame never carries a single frame's depth.
+   using UsesDepthFn = int (*)();
+   void set_uses_depth(UsesDepthFn entry) { usesDepth_ = entry; }
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
@@ -254,6 +258,8 @@ private:
    // Static: a renderer is recreated when the adapter or the mode changes, and
    // the bindings must survive that.
    static inline DrawFrameFn drawFrame_ = nullptr;
+   static inline DrawFrameToFn drawFrameTo_ = nullptr;
+   static inline UsesDepthFn usesDepth_ = nullptr;
    static inline DrawMenuFn drawMenu_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
@@ -311,6 +317,7 @@ private:
    UINT pairedDepthWidth_ = 0;
    UINT pairedDepthHeight_ = 0;
    float depthRectUV_[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+   bool lastDepthSampled_ = false;
    void release_held_colour();
    // One black pixel, sampled when no frame has arrived. PrismShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.

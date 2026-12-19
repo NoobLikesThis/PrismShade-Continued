@@ -798,6 +798,11 @@ void effect_runtime::set_current_preset_path(const char *path) {
 
    std::string errors;
    host().runtime->load_preset(std::filesystem::u8path(path), &errors);
+   // Fast startup only compiles the active preset's effects; switching preset
+   // has to ask the loader to compile the newly named ones.
+   if (host().runtime->settings().skip_loading_disabled_effects) {
+      host().runtime->reload();
+   }
 }
 
 void effect_runtime::save_current_preset() {

@@ -28,6 +28,15 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
 void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
                            ID3D11Texture2D *depth, std::uint64_t frame);
 
+// Runs the effect chain into `target` (a private post-FX texture owned by the
+// overlay) with `depth` bound, without drawing the menu or presenting. Used by
+// frame generation so the chain runs once per client frame and the final pass
+// cross-fades already-effected frames.
+void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, std::uint64_t frame);
+
+// True while an enabled effect samples the DEPTH semantic.
+bool proxy_effects_uses_depth();
+
 void proxy_effects_release_targets();
 
 void proxy_effects_shutdown();

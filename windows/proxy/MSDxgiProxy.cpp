@@ -808,6 +808,18 @@ __declspec(dllexport) int PrismShadeDrawFrame(void *swapchain, void *device, voi
    return 1;
 }
 
+__declspec(dllexport) int PrismShadeDrawFrameTo(void *target, void *depth, unsigned long long frame)
+{
+   prismshade::windows::proxy_effects_render_to(static_cast<ID3D11Texture2D *>(target),
+      static_cast<ID3D11Texture2D *>(depth), frame);
+   return 1;
+}
+
+__declspec(dllexport) int PrismShadeUsesDepth(void)
+{
+   return prismshade::windows::proxy_effects_uses_depth() ? 1 : 0;
+}
+
 __declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
 {
    // Started here, not in DllMain: creating a thread under the loader lock is

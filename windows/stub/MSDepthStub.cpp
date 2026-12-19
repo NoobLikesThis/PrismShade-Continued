@@ -3314,20 +3314,24 @@ static void publish_gpu_handoff(std::uintptr_t page)
 {
    auto *handle = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kGpuHandle);
    const unsigned slot = gGpuPublishedSlot < kGpuDepthSlots ? gGpuPublishedSlot : 0;
+   // The frame id is the present count, not a per-call counter: it moves exactly
+   // once per client frame, so the colour record and the depth record carry the
+   // same number.  A per-call clock ran several times per frame and the two
+   // records drifted - at 120 Hz the depth read a frame behind and snapped back.
+   const LONG presents = present_colour_count();
+   const std::uint64_t frame = presents > 0 ? static_cast<std::uint64_t>(presents) : ++gFrameClock;
+   // Publish the frame id before the handle and the colour block: a reader that
+   // sees the new depth handle with an old colour block then also sees the new
+   // frame id and rejects the torn pair instead of pairing colour N with depth
+   // N+1.
+   handle[3] = frame;
+   gGpuFrames = frame;
    // The depth handle for this published frame; the colour block names it too.
    *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourDepthHandle) =
       static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken[slot]));
    handle[0] = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(gGpuToken[slot]));
    handle[1] = gGpuWidth;
    handle[2] = gGpuHeight;
-   // The frame id is the present count, not a per-call counter: it moves exactly
-   // once per client frame, so the colour record and the depth record carry the
-   // same number.  A per-call clock ran several times per frame and the two
-   // records drifted - at 120 Hz the depth read a frame behind and snapped back.
-   const LONG presents = present_colour_count();
-   handle[3] = presents > 0 ? static_cast<std::uint64_t>(presents) : ++gFrameClock;
-   // One frame id for both records: the colour handoff carries this same number.
-   gGpuFrames = handle[3];
 }
 
 // Diagnostic: what the copy path actually sees.  A multisampled depth is the

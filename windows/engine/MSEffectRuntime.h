@@ -64,6 +64,11 @@ struct MSEffectUniformView {
    uint32_t components = 1;
 };
 
+struct MSEffectUniformEntry {
+   MSEffectUniformView view;
+   std::vector<MSEffectAnnotationView> annotations;
+};
+
 struct MSEffectTechniqueView {
    uint64_t handle = 0;
    std::string name;
@@ -146,6 +151,14 @@ public:
    std::size_t uniform_count() const;
    bool uniform_at(std::size_t index, MSEffectUniformView *view,
                    std::vector<MSEffectAnnotationView> *annotations = nullptr) const;
+   // Every uniform of one effect file, in one locked pass. The menu's settings
+   // drawer uses this instead of uniform_count()/uniform_at() which scans all
+   // effects for every index.
+   std::vector<MSEffectUniformEntry> uniforms_for_effect(const std::string &effect_file) const;
+   // True when any enabled technique's effect samples the DEPTH semantic. The
+   // overlay uses this to skip interpolated Presents while a depth-reading
+   // effect is on: a 0.5 cross-fade has no matching depth frame.
+   bool uses_depth() const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    bool uniform_annotations(uint64_t handle, std::vector<MSEffectAnnotationView> *annotations) const;
    bool get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const;

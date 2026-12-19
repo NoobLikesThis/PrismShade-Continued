@@ -398,7 +398,6 @@ void OverlayFeed::receive_bridge()
             std::fflush(log_);
          }
          if (colour[3] != lastColourFrame) {
-            ++seenColourFrames;
             ColorFrame fresh{};
             std::uint64_t pairedDepth = 0;
             std::uint64_t pairedDepthAgain = 0;
@@ -411,6 +410,27 @@ void OverlayFeed::receive_bridge()
                   &pairedDepthAgain, sizeof(pairedDepthAgain), &pairedRead)
                   && pairedRead == sizeof(pairedDepthAgain)
                && pairedDepth == pairedDepthAgain;
+            // The stub publishes the depth handle before the colour block. Check
+            // the GPU handoff block names the same frame and handle, so a poll
+            // that straddles the next publish never pairs colour N with depth N+1.
+            std::uint64_t pairGpu[4]{};
+            std::uint64_t pairGpuAgain[4]{};
+            SIZE_T pairGpuRead = 0;
+            const bool pairGpuStable = pairedStable
+               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                     pairGpu, sizeof(pairGpu), &pairGpuRead) && pairGpuRead == sizeof(pairGpu)
+               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                     pairGpuAgain, sizeof(pairGpuAgain), &pairGpuRead)
+                  && pairGpuRead == sizeof(pairGpuAgain)
+               && std::memcmp(pairGpu, pairGpuAgain, sizeof(pairGpu)) == 0;
+            std::uint64_t colourFrameAgain = 0;
+            SIZE_T colourFrameRead = 0;
+            const bool colourStillStable = ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
+                  &colourFrameAgain, sizeof(colourFrameAgain), &colourFrameRead)
+               && colourFrameRead == sizeof(colourFrameAgain) && colourFrameAgain == colour[3];
+            pairedStable = pairGpuStable && colourStillStable && pairGpu[3] == colour[3]
+               && pairGpu[0] == pairedDepth;
             // The scene viewport travels with the pair: under dynamic resolution
             // the 3D depth occupies a top-left sub-rect of the full-size target.
             std::uint64_t viewport[4]{};
@@ -428,8 +448,9 @@ void OverlayFeed::receive_bridge()
                sceneRight_.store(viewport[2]);
                sceneBottom_.store(viewport[3]);
             }
-            if (bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
-               fresh.pairedDepthHandle = pairedStable ? pairedDepth : 0;
+            if (pairedStable && bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
+               ++seenColourFrames;
+               fresh.pairedDepthHandle = pairedDepth;
                if (viewportStable) {
                   for (int i = 0; i < 4; ++i) fresh.sceneRect[i] = viewport[i];
                }
@@ -533,6 +554,27 @@ void OverlayFeed::receive_bridge()
                   static_cast<unsigned long long>(viewport[1]),
                   colourSource == 2 ? "present" : colourSource == 1 ? "composite" : "none");
                std::fflush(log_);
+               {
+                  std::uint64_t dsv[48]{};
+                  std::uint64_t dsvCount = 0;
+                  SIZE_T dsvRead = 0;
+                  if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kDsvTable),
+                         dsv, sizeof(dsv), &dsvRead) && dsvRead == sizeof(dsv)
+                      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kDsvTableCount),
+                         &dsvCount, sizeof(dsvCount), &dsvRead) && dsvRead == sizeof(dsvCount)) {
+                     std::fprintf(log_, "DSV count=%llu", static_cast<unsigned long long>(dsvCount));
+                     for (unsigned i = 0; i < 8; ++i) {
+                        if (dsv[i * 6] == 0) continue;
+                        std::fprintf(log_, " [%u %llux%llu fmt=%llu score=%llu]",
+                           i, static_cast<unsigned long long>(dsv[i * 6 + 1]),
+                           static_cast<unsigned long long>(dsv[i * 6 + 2]),
+                           static_cast<unsigned long long>(dsv[i * 6 + 3]),
+                           static_cast<unsigned long long>(dsv[i * 6 + 5]));
+                     }
+                     std::fprintf(log_, "\n");
+                     std::fflush(log_);
+                  }
+               }
             }
          } else if (syncLoggedAt == 0) {
             std::uint64_t sync[2]{};

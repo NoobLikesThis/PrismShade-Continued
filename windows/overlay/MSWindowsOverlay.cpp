@@ -1165,9 +1165,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                GetProcAddress(engineModule, "PrismShadeInitEngine")));
             const auto draw_frame = reinterpret_cast<DrawFn>(reinterpret_cast<void *>(
                GetProcAddress(engineModule, "PrismShadeDrawFrame")));
+            using DrawToFn = int (*)(void *, void *, unsigned long long);
+            const auto draw_frame_to = reinterpret_cast<DrawToFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeDrawFrameTo")));
+            using UsesDepthFn = int (*)();
+            const auto uses_depth = reinterpret_cast<UsesDepthFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeUsesDepth")));
             if (init != nullptr && draw_frame != nullptr) {
                const int ready = init(renderer->swapchain(), renderer->engine_device(), renderer->engine_context());
                renderer->set_draw_frame(draw_frame);
+               if (draw_frame_to != nullptr) {
+                  renderer->set_draw_frame_to(draw_frame_to);
+               }
+               if (uses_depth != nullptr) {
+                  renderer->set_uses_depth(uses_depth);
+               }
                using MenuFn = void (*)(ID3D11Texture2D *);
                const auto draw_menu = reinterpret_cast<MenuFn>(reinterpret_cast<void *>(
                   GetProcAddress(engineModule, "PrismShadeDrawMenu")));
@@ -1931,7 +1943,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log,
                "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
                "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
-               "depth-bands=%u depth-copy=%u ring-entries=%llu frame-gen-now=%u\n",
+               "depth-bands=%u depth-copy=%u ring-entries=%llu frame-gen-now=%u paired=%u depth-sampled=%u\n",
                static_cast<unsigned long long>(now - started),
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
@@ -1940,7 +1952,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                renderer->color_ring_live() ? 1U : 0U, renderer->frame_generation() ? 1U : 0U,
                renderer->last_depth_bands(), renderer->last_depth_copied() ? 1U : 0U,
                static_cast<unsigned long long>(renderer->ring_client_entries()),
-               renderer->frame_generation_active() ? 1U : 0U);
+               renderer->frame_generation_active() ? 1U : 0U,
+               renderer->paired_depth_ready() ? 1U : 0U,
+               renderer->depth_sampled_last_draw() ? 1U : 0U);
             std::fflush(log);
          }
       }

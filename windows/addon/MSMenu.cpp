@@ -442,6 +442,47 @@ std::vector<TechniqueView> read_techniques(effect_runtime *runtime)
 {
    std::vector<TechniqueView> techniques;
 
+   // The engine answers each indexed technique in one call. The compatibility
+   // layer resolves a handle by walking the whole library instead, so reading
+   // the list through it was quadratic and made every menu refresh expensive.
+   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+      std::vector<MSEffectAnnotationView> annotations;
+      const std::size_t count = engine->technique_count();
+      techniques.reserve(count);
+
+      for (std::size_t index = 0; index < count; index++) {
+         MSEffectTechniqueView view;
+         annotations.clear();
+
+         if (!engine->technique_at(index, &view, &annotations)) {
+            continue;
+         }
+
+         TechniqueView technique;
+         technique.handle = effect_technique(view.handle);
+         technique.name = std::move(view.name);
+         technique.effect_name = std::move(view.effect_file);
+         technique.enabled = view.enabled;
+         technique.listable = !view.hidden;
+
+         for (const MSEffectAnnotationView &annotation : annotations) {
+            if (annotation.name == "ui_label") {
+               technique.label = annotation.text;
+            } else if (annotation.name == "ui_tooltip") {
+               technique.tooltip = annotation.text;
+            }
+         }
+
+         if (technique.label.empty()) {
+            technique.label = technique.name;
+         }
+
+         techniques.push_back(std::move(technique));
+      }
+
+      return techniques;
+   }
+
    runtime->enumerate_techniques(nullptr, [](effect_runtime *inner, effect_technique technique, void *user_data) {
       auto &list = *static_cast<std::vector<TechniqueView> *>(user_data);
 
@@ -527,9 +568,101 @@ UniformAnnotations read_annotations(effect_runtime *runtime, effect_uniform_vari
    return annotations;
 }
 
+UniformAnnotations engine_annotations(const std::vector<MSEffectAnnotationView> &list, BaseType type)
+{
+   UniformAnnotations annotations;
+   auto number = [](const MSEffectAnnotationView &a) -> double {
+      switch (a.kind) {
+         case MSEffectAnnotationKind::floating: return a.floating;
+         case MSEffectAnnotationKind::signed_integer: return static_cast<double>(a.integer);
+         case MSEffectAnnotationKind::unsigned_integer: return static_cast<double>(a.unsigned_integer);
+         case MSEffectAnnotationKind::boolean: return a.boolean ? 1.0 : 0.0;
+         default: return 0.0;
+      }
+   };
+   auto integer = [&](const MSEffectAnnotationView &a) -> std::int32_t {
+      return static_cast<std::int32_t>(number(a));
+   };
+   auto unsigned_value = [&](const MSEffectAnnotationView &a) -> std::uint32_t {
+      return static_cast<std::uint32_t>(number(a));
+   };
+   auto flag = [&](const MSEffectAnnotationView &a) -> bool {
+      return a.kind == MSEffectAnnotationKind::boolean ? a.boolean : number(a) != 0.0;
+   };
+
+   for (const MSEffectAnnotationView &a : list) {
+      const std::string &name = a.name;
+      if (name == "ui_type") annotations.ui_type = a.text;
+      else if (name == "ui_label") annotations.ui_label = a.text;
+      else if (name == "ui_tooltip") annotations.ui_tooltip = a.text;
+      else if (name == "ui_items") annotations.ui_items = a.text;
+      else if (name == "ui_units") annotations.ui_units = a.text;
+      else if (name == "ui_category") annotations.ui_category = a.text;
+      else if (name == "ui_text") annotations.ui_text = a.text;
+      else if (name == "ui_min" || name == "ui_max" || name == "ui_step") {
+         const bool is_min = name == "ui_min";
+         const bool is_max = name == "ui_max";
+         if (type == BaseType::floating) {
+            const float value = static_cast<float>(number(a));
+            if (is_min) { annotations.has_min = true; annotations.min_float = value; }
+            else if (is_max) { annotations.has_max = true; annotations.max_float = value; }
+            else { annotations.has_step = true; annotations.step_float = value; }
+         } else if (type == BaseType::unsigned_integer) {
+            const std::uint32_t value = unsigned_value(a);
+            if (is_min) { annotations.has_min = true; annotations.min_uint = value; }
+            else if (is_max) { annotations.has_max = true; annotations.max_uint = value; }
+            else { annotations.has_step = true; annotations.step_uint = value; }
+         } else {
+            const std::int32_t value = integer(a);
+            if (is_min) { annotations.has_min = true; annotations.min_int = value; }
+            else if (is_max) { annotations.has_max = true; annotations.max_int = value; }
+            else { annotations.has_step = true; annotations.step_int = value; }
+         }
+      } else if (name == "ui_spacing") annotations.spacing = integer(a);
+      else if (name == "hidden") annotations.hidden = flag(a);
+      else if (name == "noedit") annotations.noedit = flag(a);
+      else if (name == "noreset") annotations.noreset = flag(a);
+      else if (name == "ui_category_closed") annotations.category_closed = flag(a);
+      else if (name == "ui_category_toggle") annotations.category_toggle = flag(a);
+   }
+
+   return annotations;
+}
+
 std::vector<UniformView> read_uniforms(effect_runtime *runtime, const std::string &effect_name)
 {
    std::vector<UniformView> uniforms;
+
+   // One locked pass over the engine's uniforms for this effect; the
+   // compatibility callbacks look every annotation up by scanning the whole
+   // library, which stalled the drawer while its sliders refreshed.
+   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+      for (MSEffectUniformEntry &entry : engine->uniforms_for_effect(effect_name)) {
+         UniformView uniform;
+         uniform.handle = effect_uniform_variable(entry.view.handle);
+         uniform.name = std::move(entry.view.name);
+         switch (entry.view.type) {
+            case MSEffectValueType::boolean: uniform.type = BaseType::boolean; break;
+            case MSEffectValueType::signed_integer: uniform.type = BaseType::signed_integer; break;
+            case MSEffectValueType::unsigned_integer: uniform.type = BaseType::unsigned_integer; break;
+            default: uniform.type = BaseType::floating; break;
+         }
+         uniform.rows = entry.view.rows;
+         uniform.columns = entry.view.columns;
+         uniform.array_length = entry.view.array_length;
+
+         for (const MSEffectAnnotationView &annotation : entry.annotations) {
+            if (annotation.name == "source") {
+               uniform.is_special = !annotation.text.empty();
+            }
+         }
+
+         uniform.annotations = engine_annotations(entry.annotations, uniform.type);
+         uniforms.push_back(std::move(uniform));
+      }
+
+      return uniforms;
+   }
 
    runtime->enumerate_uniform_variables(effect_name.c_str(), [](effect_runtime *inner, effect_uniform_variable variable, void *user_data) {
       auto &list = *static_cast<std::vector<UniformView> *>(user_data);
@@ -593,6 +726,25 @@ UniformValue read_value(effect_runtime *runtime, const UniformView &uniform)
    UniformValue value;
    std::size_t components = component_count(uniform);
 
+   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+      std::uint32_t raw[kMaxComponents] = {};
+      engine->get_uniform_bytes(uniform.handle.handle, raw, components * sizeof(std::uint32_t));
+
+      if (uniform.type == BaseType::floating) {
+         std::memcpy(value.as_float, raw, components * sizeof(float));
+      } else if (uniform.type == BaseType::signed_integer) {
+         std::memcpy(value.as_int, raw, components * sizeof(std::int32_t));
+      } else if (uniform.type == BaseType::boolean) {
+         for (std::size_t index = 0; index < components; index++) {
+            value.as_uint[index] = raw[index] != 0 ? 1u : 0u;
+         }
+      } else {
+         std::memcpy(value.as_uint, raw, components * sizeof(std::uint32_t));
+      }
+
+      return value;
+   }
+
    if (uniform.type == BaseType::floating) {
       runtime->get_uniform_value_float(uniform.handle, value.as_float, components);
    } else if (uniform.type == BaseType::signed_integer) {
@@ -614,6 +766,25 @@ UniformValue read_value(effect_runtime *runtime, const UniformView &uniform)
 void write_value(effect_runtime *runtime, const UniformView &uniform, const UniformValue &value)
 {
    std::size_t components = component_count(uniform);
+
+   if (MSEffectRuntime *engine = prism::compat::engine_runtime(); engine != nullptr) {
+      std::uint32_t raw[kMaxComponents] = {};
+
+      if (uniform.type == BaseType::floating) {
+         std::memcpy(raw, value.as_float, components * sizeof(float));
+      } else if (uniform.type == BaseType::signed_integer) {
+         std::memcpy(raw, value.as_int, components * sizeof(std::int32_t));
+      } else if (uniform.type == BaseType::boolean) {
+         for (std::size_t index = 0; index < components; index++) {
+            raw[index] = value.as_uint[index] != 0 ? 1u : 0u;
+         }
+      } else {
+         std::memcpy(raw, value.as_uint, components * sizeof(std::uint32_t));
+      }
+
+      engine->set_uniform_bytes(uniform.handle.handle, raw, components * sizeof(std::uint32_t));
+      return;
+   }
 
    if (uniform.type == BaseType::floating) {
       runtime->set_uniform_value_float(uniform.handle, value.as_float, components);
@@ -4365,6 +4536,14 @@ void tell_host_menu_is_open()
 {
    Keybinds &keys = state().keybinds;
    if (keys.input_message == 0 || keys.game_window == nullptr) return;
+
+   // Every post wakes the overlay's message wait for an extra pass; one post
+   // per drawn frame spun its loop at two to three times the client's rate.
+   // Its menu timeout is 1.5 s, so a quarter-second heartbeat holds it open.
+   static ULONGLONG postedAt = 0;
+   const ULONGLONG now = GetTickCount64();
+   if (postedAt != 0 && now - postedAt < 250) return;
+   postedAt = now;
 
    PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayMenu, 0);
 }

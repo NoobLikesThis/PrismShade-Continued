@@ -92,8 +92,7 @@ void log_line(const char *text) {
    std::fclose(file);
 }
 
-std::filesystem::path pick_config(const std::filesystem::path &directory) {
-   std::error_code code;
+std::filesystem::path pick_config(const std::filesystem::path &directory) {   std::error_code code;
    std::filesystem::path beside = directory / "PrismShadeEngine.ini";
 
    if (std::filesystem::exists(beside, code)) {
@@ -169,6 +168,11 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
       settings.effect_search_paths.push_back(directory / "prismshade-shaders" / "Shaders");
       settings.texture_search_paths.push_back(directory / "prismshade-shaders" / "Textures");
       settings.preset_path = directory / "PrismClientPreset.ini";
+      settings.definitions = {
+         {"RESHADE_DEPTH_INPUT_IS_REVERSED", "1"},
+         {"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN", "0"},
+         {"RESHADE_DEPTH_INPUT_IS_LOGARITHMIC", "0"},
+      };
       host().runtime->set_settings(settings);
    } else {
       MSEffectRuntimeSettings settings = host().runtime->settings();
@@ -247,6 +251,16 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
    log_line("engine: started");
    return true;
+}
+
+void log_depth_state(ID3D11Texture2D *scene) {
+   static int loggedDepth = -1;
+   const int depthState = scene != nullptr ? 1 : 0;
+   if (depthState != loggedDepth) {
+      loggedDepth = depthState;
+      log_line(depthState ? "depth: scene depth bound to the engine"
+                          : "depth: no scene depth yet; waiting on the producer");
+   }
 }
 
 }  // namespace
@@ -432,13 +446,7 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
    }
 
-   static int loggedDepth = -1;
-   const int depthState = scene != nullptr ? 1 : 0;
-   if (depthState != loggedDepth) {
-      loggedDepth = depthState;
-      log_line(depthState ? "depth: scene depth bound to the engine"
-                          : "depth: no scene depth yet; waiting on the producer");
-   }
+   log_depth_state(scene);
 
    // Home is registered through RegisterHotKey by the menu host. Do not poll
    // the same key here: two toggles per press cancel each other out.
@@ -449,6 +457,57 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
          log_line("menu: drawing");
       }
    }
+}
+
+void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, std::uint64_t frame) {
+   if (target == nullptr || !host().initialized || host().runtime == nullptr) {
+      return;
+   }
+
+   D3D11_TEXTURE2D_DESC description = {};
+   target->GetDesc(&description);
+   if (description.Width < 320 || description.Height < 180) {
+      return;
+   }
+
+   bool effectsReady = host().effects_ready.load(std::memory_order_acquire);
+   if (!host().loader_started) {
+      host().runtime->take_reload_request();
+      start_loader(description.Width, description.Height);
+      effectsReady = false;
+   } else if (!host().loader_running.load(std::memory_order_acquire)) {
+      const bool reload = host().runtime->take_reload_request();
+      const bool resized = description.Width != host().width
+         || description.Height != host().height;
+      if (reload || resized) {
+         start_loader(description.Width, description.Height);
+         effectsReady = false;
+      }
+   }
+
+   LARGE_INTEGER now = {};
+   QueryPerformanceCounter(&now);
+   const double delta = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().previous.QuadPart) / host().frequency.QuadPart;
+   const double seconds = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
+   host().previous = now;
+
+   if (effectsReady) {
+      host().runtime->render(target, depth, seconds, delta, frame);
+   }
+
+   log_depth_state(depth);
+}
+
+bool proxy_effects_uses_depth() {
+   if (!host().initialized || host().runtime == nullptr) {
+      return false;
+   }
+   if (!host().effects_ready.load(std::memory_order_acquire)) {
+      return false;
+   }
+   return host().runtime->uses_depth();
 }
 
 void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
@@ -466,7 +525,11 @@ void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
       backbuffer = target.Get();
    }
    host().menu_render(backbuffer);
-   log_line("menu: drawn");
+   static bool loggedDrawn = false;
+   if (!loggedDrawn) {
+      loggedDrawn = true;
+      log_line("menu: drawn");
+   }
 }
 
 void proxy_effects_release_targets() {
