@@ -3,9 +3,11 @@
 The Windows engine that replaces the PrismShade runtime with our own. It compiles
 PrismShade FX files, keeps PrismShade's reflection and preset values, builds them into
 Direct3D 11 resources, and runs the enabled techniques on the frame the host
-supplies. The injector, the overlay and the launcher are out of scope here: the
-engine is a static library plus two test hosts until the present path is wired
-to it.
+supplies. The injector, the overlay and the launcher are out of scope here. The engine
+is a static library (`prismfx`) plus two test hosts; it is linked into the
+`PrismShadeDxgiProxy` target, staged as `PrismShadeEngine.dll`, and hosted by the
+overlay through `windows/proxy/MSProxyEffects.cpp`. The older direct-client
+`client\` payload is retained for tests/reference only.
 
 ## What works today
 
@@ -68,27 +70,41 @@ out/engine-build/Release/prismfx-runtime-test.exe windows\engine\tests\effects c
 
 ## Host API
 
-The client delivery is `dxgi.dll` (the proxy) plus `PrismShade.addon` (the menu).
-The proxy hooks the game's swap chain, runs the engine on the presented frame,
-then lets the addon draw its ImGui menu into the same back buffer. Neither file
-imports PrismShade.
+Current integration (see
+[`docs/ARCHITECTURE-2026-12-19-new-engine.md`](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)):
+the launcher maps the client stub (`graphics_cache.dll`, target `PrismShadeDepthStub`)
+into Roblox; the stub publishes client colour and paired depth over the bridge page. The
+overlay imports that pair and loads the engine module from `PrismShadeEngine.dll` (or the
+kit's `dxgi.dll`, which exports the same `PrismShade*` entry points). Neither
+`PrismShadeEngine.dll` nor the addon is installed beside `RobloxPlayerBeta.exe` by the
+current launcher. `windows/proxy/MSProxyEffects.cpp` creates the `MSEffectRuntime`, loads
+`PrismShadeEngine.ini` beside the overlay (fallback `%LOCALAPPDATA%\PrismShade\...`), adds
+`%LOCALAPPDATA%\PrismShade\user-effects\{Shaders,Textures}` when present, and loads
+`PrismShade.addon` from the same folder so it draws the menu into the same back buffer.
+The overlay calls `PrismShadeDrawFrame` (single pass, engine renders into the swapchain
+and draws the menu) or `PrismShadeDrawFrameTo` (manual post-FX frame-generation path:
+render into an overlay-owned processed target, no menu).
 
 ```cpp
 MSEffectRuntime runtime;
 runtime.initialize(device, context);
 runtime.load_settings_ini(L"%LOCALAPPDATA%\\PrismShade\\PrismShadeEngine.ini"); // optional
 runtime.load_preset(L"%LOCALAPPDATA%\\PrismShade\\presets\\default.ini"); // optional
-runtime.load_effects(width, height);
-// once per present, after the frame is drawn:
+runtime.load_effects(width, height); // required before render for this width/height
+// once per presented frame, after the frame is drawn:
 runtime.render(color_texture, depth_texture, seconds_since_start, delta_seconds, frame_index);
 ```
 
-`load_effects` is called lazily by `render` when the size changes, so a host
-that never calls it still gets the current frame size. `render` copies the
-presented texture once, so every pass samples the pre-effect image as PrismShade
-does.
+`load_effects` is **not** called lazily by `render`: `render` returns early when effects
+are not loaded or the colour texture's size differs from the loaded size. The host must
+call `load_effects(width, height)` (the proxy does this on its compile worker; the menu's
+reload/preset/resize paths request a reload). `render` copies the presented texture once
+(and again after a pass writes the back buffer), so every pass samples the pre-effect
+image as PrismShade does. For `R32_TYPELESS`/`D32_FLOAT` depth the runtime binds an
+`R32_FLOAT` SRV directly on the supplied texture; other single-sample formats are copied
+to a typeless staging texture, and multisampled depth is not copied.
 
-`load_settings_ini` reads the PrismShade keys the client already writes:
+`load_settings_ini` reads these keys:
 
 | Key | Effect |
 |---|---|
@@ -97,6 +113,7 @@ does.
 | `[GENERAL] PresetPath` | preset loaded before the first frame |
 | `[GENERAL] PreprocessorDefinitions` | macros handed to every effect |
 | `[GENERAL] PerformanceMode` | initialised uniforms become constants |
+| `[GENERAL] SkipLoadingDisabledEffects` | compile only effects named by the preset; load the rest on demand |
 
 Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 `TechniqueSorting=...`, and one section per effect with its uniform values.
@@ -114,7 +131,7 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 | `tests/MSAlignmentTest.cpp` | colour/depth pairing, sRGB, macros, stencil and shared-texture probes |
 | `tests/effects/` | test effects, include and PPM texture |
 | `tests/alignment/` | effects used by the alignment probes |
-| `../../third_party/prismfx/` | vendored PrismShade FX front end plus the DXBC generator |
+| `../../third_party/reshadefx/` | vendored PrismShade FX front end plus the DXBC generator |
 | `../../third_party/stb/` | vendored image decoder |
 
 ## Pass execution
@@ -132,7 +149,9 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
   values; textures bind at the `entry_point_binding` registers the DXBC uses.
 - The colour copy and the depth copy are single-sample textures, so effects see
   stable data even when the game's target is multisampled (colour is resolved;
-  a multisampled depth buffer is not handed to effects).
+  a multisampled depth buffer is not resolved by the engine and is not handed to
+  effects; on the current client path the stub resolves MSAA depth into the shared
+  depth ring first).
 - The context state the engine touches is captured before the first technique
   and restored after the last: render targets, depth view, viewports, scissor
   rects, blend and depth-stencil state, rasterizer, input layout, topology,
@@ -161,45 +180,56 @@ until the host supplies input.
 - An untrusted effect never throws: every failure is a line in `errors`, and
   parsing runs on a dedicated 64 MiB stack.
 
-## Client install
+## Host integration and legacy client folder
 
-Copy the contents of `client\` beside `RobloxPlayerBeta.exe` in the Roblox
-version folder:
+The current launcher ships the kit and runs the overlay; `PrismShadeEngine.dll`, the
+kit's `dxgi.dll`, `PrismShade.addon`, `PrismShadeEngine.ini` and the shaders stay in the
+kit beside `overlay.exe` (or `eurotrucks2.exe`). The launcher does **not** copy the
+older `client\` folder beside `RobloxPlayerBeta.exe`. On the current path the client
+receives only the mapped stub (`graphics_cache.dll`) that publishes colour and paired
+depth; the overlay hosts the engine and menu. `Home` (or the key in
+`PrismShadeEngine.ini`) opens the menu in the overlay.
 
-```
-dxgi.dll                 the proxy, engine and present hook
-PrismShade.addon         the menu DLL
-PrismShadeEngine.ini              engine configuration (search paths, preset, key)
-PrismClientPreset.ini    the preset the menu edits
-prismshade-shaders\         effects and headers
-fonts\                   the menu's icon font
-```
+`client\` is an older prebuilt direct-client folder kept for tests and reference
+(`client\dxgi.dll`, `client\PrismShade.addon`, `client\PrismShadeEngine.ini`,
+`client\PrismClientPreset.ini`, `client\prismshade-shaders\...`, `client\fonts\...`).
+Copying it beside `RobloxPlayerBeta.exe` describes the earlier direct-client route,
+not the current own-engine launcher/stub integration.
 
-The proxy loads `PrismShade.addon` from its own folder and starts the engine on
-the first presented frame. `Home` (or the key in `PrismShadeEngine.ini`) opens the menu.
+## Known limits
 
-## Known limits to close before PrismShade leaves the build
-
-- The external overlay process still loads its own PrismShade for DLSS feed and its
-  old menu; the in-client path below no longer does.
+- The overlay menu uses the limited `prism::` compatibility layer
+  (`windows/addon/MSCompat.cpp`): texture-variable enumeration/bindings, screenshots and
+  the external PrismShade advanced overlay are not implemented; no ReShade add-on host
+  or installed PrismShade is used.
+- Manual post-FX frame generation with the own engine (`PrismShadeDrawFrameTo`) is covered
+  by `prismshade_overlay_manual` offscreen; no live measurement of that 2026-12-19 path is
+  recorded in this repository. It remains a 50/50 cross-fade capped at 2x, not motion
+  compensation.
+- Output scaling is sharpen-only at the game window's native size; the overlay swapchain
+  is not grown.
 - A texture source is decoded to RGBA8. Files that need RGBA16F/R32F precision
   sample the same eight-bit values.
-- A multisampled depth buffer is not resolved; effects that read depth see the
-  last non-multisampled source.
-- Effects with a `[DEPTH]` replacement strategy (PrismShade's `DepthCopyBeforeClears`
-  path) rely on the host handing the engine a depth texture it can copy.
-- Input-driven special uniforms are not wired to the input system yet.
-- Screenshot timing (`screenshot`) is a host-set flag, not connected to the
-  capture code.
+- A multisampled depth buffer passed directly to the engine is not resolved; effects that
+  read depth see the last non-multisampled source (the current client stub resolves MSAA
+  depth into the shared ring before the overlay).
+- Effects with a `[DEPTH]` replacement strategy rely on the host handing the engine a depth
+  texture it can copy.
+- Input-driven special uniforms are not wired to the input system yet; `save_screenshot`
+  is a no-op in the compatibility layer.
+- The engine settings report the default BGRA8/sRGB/8-bit macros to effects; the runtime
+  does not switch `color_format`/`color_space`/`color_bit_depth` from an R10G10B10A2
+  client target.
 
 ## Provenance
 
-`third_party/prismfx` is PrismShade's BSD-3-Clause front end at revision
-`7bf9de8b33bc`, with the local hardening recorded in its `PATCHES.md`.
-`effect_codegen_hlsl.cpp`, `effect_codegen_dxbc.cpp` and `com_ptr.hpp` come from
-the same revision; the macOS build did not need them. The Windows edit to the
-vendored tree is the lexer's float conversion, which uses `std::from_chars`
-because MSVC has no `xlocale.h`.
+`third_party/reshadefx` is PrismShade's BSD-3-Clause front end (upstream `crosire/reshade`
+revision `7bf9de8b33bc`), with the local hardening recorded in its `PATCHES.md`.
+`effect_codegen_hlsl.cpp`, `effect_codegen_dxbc.cpp` and `com_ptr.hpp` come from the same
+revision; the macOS build did not need them. The Windows edit to the vendored tree is the
+lexer's float conversion, which uses `std::from_chars` on Windows because Visual C++ has no
+`xlocale.h`; the non-Windows branch uses `strtof_l` in the C locale, as recorded in
+`third_party/reshadefx/PATCHES.md`.
 
 `third_party/stb` carries `stb_image.h` unchanged from `nothings/stb`
 `28d546d5eb77`, with its licence and patch notes.

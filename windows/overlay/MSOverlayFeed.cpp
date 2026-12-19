@@ -433,27 +433,43 @@ void OverlayFeed::receive_bridge()
                && pairGpu[0] == pairedDepth;
             // The scene viewport travels with the pair: under dynamic resolution
             // the 3D depth occupies a top-left sub-rect of the full-size target.
+            // Retry a torn read instead of falling back to a stale/zero rect:
+            // using the wrong rect during a DRS change scales depth out of
+            // alignment with colour. If the read still will not settle, drop
+            // this poll and catch the next frame rather than mis-pair it.
             std::uint64_t viewport[4]{};
             std::uint64_t viewportAgain[4]{};
             SIZE_T viewportRead = 0;
-            const bool viewportStable =
-                ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                   viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
-                && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                   viewportAgain, sizeof(viewportAgain), &viewportRead) && viewportRead == sizeof(viewportAgain)
-                && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
+            bool viewportStable = false;
+            for (int attempt = 0; attempt < 4 && !viewportStable; ++attempt) {
+               viewportStable =
+                   ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                      viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
+                   && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                      viewportAgain, sizeof(viewportAgain), &viewportRead)
+                      && viewportRead == sizeof(viewportAgain)
+                   && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
+            }
+            // Confirm the colour frame did not advance while the viewport was
+            // read, so a new viewport cannot pair with old colour.
+            std::uint64_t colourFrameAfterViewport = 0;
+            SIZE_T colourFrameAfterRead = 0;
+            const bool colourStillStableAfterViewport = ReadProcessMemory(process,
+                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
+                  &colourFrameAfterViewport, sizeof(colourFrameAfterViewport), &colourFrameAfterRead)
+               && colourFrameAfterRead == sizeof(colourFrameAfterViewport)
+               && colourFrameAfterViewport == colour[3];
             if (viewportStable) {
                sceneLeft_.store(viewport[0]);
                sceneTop_.store(viewport[1]);
                sceneRight_.store(viewport[2]);
                sceneBottom_.store(viewport[3]);
             }
+            pairedStable = pairedStable && viewportStable && colourStillStableAfterViewport;
             if (pairedStable && bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                ++seenColourFrames;
                fresh.pairedDepthHandle = pairedDepth;
-               if (viewportStable) {
-                  for (int i = 0; i < 4; ++i) fresh.sceneRect[i] = viewport[i];
-               }
+               for (int i = 0; i < 4; ++i) fresh.sceneRect[i] = viewport[i];
                lastColourFrame = colour[3];
                {
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);

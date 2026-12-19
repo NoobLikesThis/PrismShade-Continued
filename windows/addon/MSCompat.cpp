@@ -28,6 +28,7 @@ struct CompatHost {
    ComPtr<ID3D11DeviceContext> context;
    MSEffectRuntime *runtime = nullptr;
    std::unique_ptr<prism::api::device> api_device;
+   std::unique_ptr<prism::api::command_queue> api_queue;
    prism::api::effect_runtime *api_runtime = nullptr;
    std::filesystem::path config_path;
    MSEffectIni config;
@@ -98,16 +99,9 @@ bool find_uniform(std::uint64_t handle, MSEffectUniformView &view) {
       return false;
    }
 
-   for (std::size_t index = 0; index < runtime->uniform_count(); index++) {
-      MSEffectUniformView candidate;
-
-      if (runtime->uniform_at(index, &candidate) && candidate.handle == handle) {
-         view = std::move(candidate);
-         return true;
-      }
-   }
-
-   return false;
+   // Direct handle lookup: the menu queries each property through here and a
+   // scan over every uniform made each property O(total uniforms).
+   return runtime->uniform_by_handle(handle, &view);
 }
 
 bool lookup_technique(std::uint64_t handle, MSEffectTechniqueView &view) {
@@ -117,16 +111,7 @@ bool lookup_technique(std::uint64_t handle, MSEffectTechniqueView &view) {
       return false;
    }
 
-   for (std::size_t index = 0; index < runtime->technique_count(); index++) {
-      MSEffectTechniqueView candidate;
-
-      if (runtime->technique_at(index, &candidate) && candidate.handle == handle) {
-         view = std::move(candidate);
-         return true;
-      }
-   }
-
-   return false;
+   return runtime->technique_by_handle(handle, &view);
 }
 
 const MSEffectAnnotationView *find_annotation(const std::vector<MSEffectAnnotationView> &annotations,
@@ -384,11 +369,15 @@ void get_uniform_typed(effect_uniform_variable variable, T *values, std::size_t 
       return;
    }
 
+   // Largest uniform in FX is a 4x4 matrix; a fixed scratch avoids a heap
+   // allocation on every widget value read and write.
+   constexpr std::size_t kMaxComponents = 16;
    std::size_t components = std::min<std::size_t>(count, component_count(view));
-   std::vector<std::uint32_t> raw(components, 0);
+   components = std::min<std::size_t>(components, kMaxComponents);
+   std::uint32_t raw[kMaxComponents] = {};
 
    if (host().runtime != nullptr) {
-      host().runtime->get_uniform_bytes(variable.handle, raw.data(), components * sizeof(std::uint32_t));
+      host().runtime->get_uniform_bytes(variable.handle, raw, components * sizeof(std::uint32_t));
    }
 
    for (std::size_t index = 0; index < components; index++) {
@@ -412,8 +401,10 @@ void set_uniform_typed(effect_uniform_variable variable, const T *values, std::s
       return;
    }
 
+   constexpr std::size_t kMaxComponents = 16;
    std::size_t components = std::min<std::size_t>(count, component_count(view));
-   std::vector<std::uint32_t> raw(components, 0);
+   components = std::min<std::size_t>(components, kMaxComponents);
+   std::uint32_t raw[kMaxComponents] = {};
 
    for (std::size_t index = 0; index < components; index++) {
       if constexpr (std::is_same_v<T, float>) {
@@ -424,7 +415,7 @@ void set_uniform_typed(effect_uniform_variable variable, const T *values, std::s
    }
 
    if (host().runtime != nullptr) {
-      host().runtime->set_uniform_bytes(variable.handle, raw.data(), components * sizeof(std::uint32_t));
+      host().runtime->set_uniform_bytes(variable.handle, raw, components * sizeof(std::uint32_t));
    }
 }
 
@@ -618,11 +609,13 @@ void effect_runtime::get_uniform_value_bool(effect_uniform_variable variable, bo
       return;
    }
 
+   constexpr std::size_t kMaxComponents = 16;
    std::size_t components = std::min<std::size_t>(count, component_count(view));
-   std::vector<std::uint32_t> raw(components, 0);
+   components = std::min<std::size_t>(components, kMaxComponents);
+   std::uint32_t raw[kMaxComponents] = {};
 
    if (host().runtime != nullptr) {
-      host().runtime->get_uniform_bytes(variable.handle, raw.data(), components * sizeof(std::uint32_t));
+      host().runtime->get_uniform_bytes(variable.handle, raw, components * sizeof(std::uint32_t));
    }
 
    for (std::size_t index = 0; index < components; index++) {
@@ -657,15 +650,17 @@ void effect_runtime::set_uniform_value_bool(effect_uniform_variable variable, co
       return;
    }
 
+   constexpr std::size_t kMaxComponents = 16;
    std::size_t components = std::min<std::size_t>(count, component_count(view));
-   std::vector<std::uint32_t> raw(components, 0);
+   components = std::min<std::size_t>(components, kMaxComponents);
+   std::uint32_t raw[kMaxComponents] = {};
 
    for (std::size_t index = 0; index < components; index++) {
       raw[index] = values[index] ? 1u : 0u;
    }
 
    if (host().runtime != nullptr) {
-      host().runtime->set_uniform_bytes(variable.handle, raw.data(), components * sizeof(std::uint32_t));
+      host().runtime->set_uniform_bytes(variable.handle, raw, components * sizeof(std::uint32_t));
    }
 }
 
@@ -856,9 +851,7 @@ device *effect_runtime::get_device() {
 }
 
 command_queue *effect_runtime::get_command_queue() {
-   static command_queue queue(host().context.Get());
-
-   return &queue;
+   return host().api_queue.get();
 }
 
 }  // namespace api
@@ -872,6 +865,7 @@ void attach(HWND window, ID3D11Device *device, ID3D11DeviceContext *context, MSE
    host().context = context;
    host().runtime = runtime;
    host().api_device = std::make_unique<api::device>(device);
+   host().api_queue = std::make_unique<api::command_queue>(context);
    static api::effect_runtime runtime_object;
    host().api_runtime = &runtime_object;
    host().config_path = config_path;
@@ -885,6 +879,9 @@ void detach() {
    host().runtime = nullptr;
    host().api_runtime = nullptr;
    host().api_device.reset();
+   host().api_queue.reset();
+   host().device.Reset();
+   host().context.Reset();
    host().window = nullptr;
 }
 

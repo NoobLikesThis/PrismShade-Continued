@@ -1,7 +1,24 @@
 # Colour / depth pairing — the fix (2026-12-14)
 
-Status: **fixed and confirmed visually on the rim light** (2026-12-14, commit
-`9c12a3d`, ship `DEEF2F80…FF6E`). §1–§8 are the original pairing write-up;
+> **Historical / superseded for the current client (2026-12-19, `3fe34be`).**
+> This write-up describes the old distinct-buffer pairing rule: at the first OM bind
+> after Present, copy `gPreviousPresentedTexture` (and the depth bound there) so
+> colour and depth are both the previous finished frame. The live 2026-12-19 client
+> exposes a rotating single back-buffer wrapper (consecutive Presents return the same
+> texture pointer; after Present that texture holds the previous colour while the
+> OM-bound depth already holds the new frame). The 2026-12-19 measurement
+> (`docs/re/2026-12-19-pair-measurement.md`, commit `2d1deb0`) found the old pair had
+> colour N with depth N+1; commit `3fe34be` parks the newest depth for one pair and
+> publishes the previous pair's parked depth slot with this colour slot
+> (`pair=delayed`, guarded by ring epoch, consecutive-present and shape checks). The
+> "copy `gPreviousPresentedTexture`" rule in §7.2 still applies only to the
+> non-reused/alternating path in `copy_presented_colour`; do not apply it blindly to
+> the current client. See
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../ARCHITECTURE-2026-12-19-new-engine.md).
+> Everything below is kept as the 2026-12-14 history.
+
+Status at the time: **fixed and confirmed visually on the rim light** (2026-12-14,
+commit `9c12a3d`, ship `DEEF2F80…FF6E`). §1–§8 are the original pairing write-up;
 §9 records the later 2026-12-14 audit fix pass on build sha256
 `50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.
 

@@ -451,6 +451,10 @@ struct MSEffectRuntime::Impl {
 
       std::string unique_name;
       std::string semantic;
+      // Resolved once at load: resolve_texture runs per binding per frame and
+      // used to lowercase the semantic string every time.
+      enum class SemanticKind : uint8_t { none, color, depth, other };
+      SemanticKind semantic_kind = SemanticKind::none;
       std::string source;
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
       uint32_t width = 1;
@@ -588,6 +592,16 @@ struct MSEffectRuntime::Impl {
    mutable std::recursive_mutex mutex;
    bool effects_loaded = false;
    bool effects_enabled = true;
+   // Recomputed only when a new effect set commits, not scanned every frame.
+   bool any_stencil_pass = false;
+   // Render-thread scratch, reused across frames and passes so a pass does not
+   // allocate its binding arrays on every draw.
+   std::vector<uint8_t> active_effects;
+   std::vector<ID3D11RenderTargetView *> pass_views;
+   std::vector<TexturePtr> pass_targets;
+   std::vector<ID3D11ShaderResourceView *> pass_srvs;
+   std::vector<ID3D11SamplerState *> pass_samplers;
+   std::vector<ID3D11UnorderedAccessView *> pass_uavs;
    std::atomic<bool> compile_active{false};
    std::atomic<bool> reload_requested{false};
    std::atomic<uint32_t> compile_total{0};
@@ -604,6 +618,27 @@ struct MSEffectRuntime::Impl {
    ComPtr<ID3D11Texture2D> color_source;
    ComPtr<ID3D11RenderTargetView> backbuffer_rtv;
    ComPtr<ID3D11RenderTargetView> backbuffer_rtv_srgb;
+   // A flip-model swap chain and the manual post-FX ping-pong alternate between
+   // a few textures. Keep one RTV pair per resource instead of creating views on
+   // every present.
+   struct CachedBackbufferView {
+      ComPtr<ID3D11Texture2D> resource;
+      DXGI_FORMAT view_format = DXGI_FORMAT_UNKNOWN;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11RenderTargetView> srgb;
+   };
+   static constexpr size_t kCachedBackbufferViews = 4;
+   CachedBackbufferView cached_backbuffer_views[kCachedBackbufferViews];
+   size_t cached_backbuffer_next = 0;
+   // Slots the engine itself bound in the previous pass; only those need
+   // clearing between passes.
+   UINT bound_vs_srvs = 0;
+   UINT bound_ps_srvs = 0;
+   UINT bound_cs_srvs = 0;
+   UINT bound_vs_samplers = 0;
+   UINT bound_ps_samplers = 0;
+   UINT bound_cs_samplers = 0;
+   UINT bound_cs_uavs = 0;
    ComPtr<ID3D11Texture2D> color_copy;
    ComPtr<ID3D11ShaderResourceView> color_srv;
    ComPtr<ID3D11ShaderResourceView> color_srv_srgb;
@@ -643,6 +678,7 @@ struct MSEffectRuntime::Impl {
    void shutdown();
    void capture_state(SavedState &state);
    void restore_state(const SavedState &state);
+   void release_pass_bindings();
    bool load_settings_ini(const fs::path &path, std::string *out_errors);
    bool load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors);
    void reload();
@@ -666,6 +702,8 @@ struct MSEffectRuntime::Impl {
    bool uniform_at(std::size_t index, MSEffectUniformView *view,
                    std::vector<MSEffectAnnotationView> *annotations) const;
    std::vector<MSEffectUniformEntry> uniforms_for_effect(const std::string &effect_file) const;
+   bool uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const;
+   bool technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const;
    bool uses_depth() const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    std::size_t technique_count() const;
@@ -673,13 +711,16 @@ struct MSEffectRuntime::Impl {
                      std::vector<MSEffectAnnotationView> *annotations) const;
    bool decode_technique(uint64_t handle, size_t &effect, size_t &technique) const;
    bool decode_uniform(uint64_t handle, size_t &effect, size_t &uniform) const;
+   MSEffectUniformView make_uniform_view(size_t effect_index, size_t uniform_index) const;
+   const reshadefx::technique *find_technique_source(const Effect &effect, const std::string &name) const;
    bool move_technique(uint64_t handle, uint64_t target_handle);
    bool set_technique_enabled_handle(uint64_t handle, bool enabled);
    bool set_technique_order(const uint64_t *handles, std::size_t count);
 
+   static Texture::SemanticKind classify_semantic(const std::string &semantic);
    TexturePtr find_texture(Effect &effect, const std::string &unique_name);
-   ComPtr<ID3D11ShaderResourceView> resolve_texture(Effect &effect, const std::string &unique_name,
-                                                    bool srgb = false);
+   ID3D11ShaderResourceView *resolve_texture(Effect &effect, const std::string &unique_name,
+                                             bool srgb = false);
    ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
    TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors,
                              const std::vector<fs::path> &texture_search_paths);
@@ -759,10 +800,21 @@ void MSEffectRuntime::Impl::shutdown() {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    effects.clear();   technique_order.clear();
    effects_loaded = false;
+   any_stencil_pass = false;
+   active_effects.clear();
+   pass_views.clear();
+   pass_targets.clear();
+   pass_srvs.clear();
+   pass_samplers.clear();
+   pass_uavs.clear();
    backbuffer_dirty = false;
    color_source.Reset();
    backbuffer_rtv.Reset();
    backbuffer_rtv_srgb.Reset();
+   for (CachedBackbufferView &cached : cached_backbuffer_views) {
+      cached = CachedBackbufferView{};
+   }
+   cached_backbuffer_next = 0;
    color_copy.Reset();
    color_srv.Reset();
    color_srv_srgb.Reset();
@@ -966,6 +1018,49 @@ void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
 
    context->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, access,
                                       state.compute_access_counts);
+}
+
+void MSEffectRuntime::Impl::release_pass_bindings() {
+   if (context == nullptr) {
+      bound_vs_srvs = bound_ps_srvs = bound_cs_srvs = 0;
+      bound_vs_samplers = bound_ps_samplers = bound_cs_samplers = 0;
+      bound_cs_uavs = 0;
+      return;
+   }
+
+   ID3D11ShaderResourceView *no_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   ID3D11SamplerState *no_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+   ID3D11UnorderedAccessView *no_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+
+   if (bound_vs_srvs != 0) {
+      context->VSSetShaderResources(0, std::min<UINT>(bound_vs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_vs_srvs = 0;
+   }
+   if (bound_ps_srvs != 0) {
+      context->PSSetShaderResources(0, std::min<UINT>(bound_ps_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_ps_srvs = 0;
+   }
+   if (bound_cs_srvs != 0) {
+      context->CSSetShaderResources(0, std::min<UINT>(bound_cs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT), no_srvs);
+      bound_cs_srvs = 0;
+   }
+   if (bound_vs_samplers != 0) {
+      context->VSSetSamplers(0, std::min<UINT>(bound_vs_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT), no_samplers);
+      bound_vs_samplers = 0;
+   }
+   if (bound_ps_samplers != 0) {
+      context->PSSetSamplers(0, std::min<UINT>(bound_ps_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT), no_samplers);
+      bound_ps_samplers = 0;
+   }
+   if (bound_cs_samplers != 0) {
+      context->CSSetSamplers(0, std::min<UINT>(bound_cs_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT), no_samplers);
+      bound_cs_samplers = 0;
+   }
+   if (bound_cs_uavs != 0) {
+      context->CSSetUnorderedAccessViews(0, std::min<UINT>(bound_cs_uavs, D3D11_PS_CS_UAV_REGISTER_COUNT), no_uavs, nullptr);
+      bound_cs_uavs = 0;
+   }
+   context->OMSetRenderTargets(0, nullptr, nullptr);
 }
 
 bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string *out_errors) {
@@ -1317,6 +1412,16 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       effects = std::move(built);
       loaded_width = compile_width;
       loaded_height = compile_height;
+      any_stencil_pass = false;
+      for (const Effect &effect : effects) {
+         for (const Technique &technique : effect.techniques) {
+            for (const Pass &pass : technique.passes) {
+               if (pass.uses_stencil) {
+                  any_stencil_pass = true;
+               }
+            }
+         }
+      }
       technique_order.clear();
       errors = std::move(localErrors);
       // A reload requested while the worker ran leaves the runtime unloaded
@@ -1349,25 +1454,11 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    std::lock_guard<std::recursive_mutex> lock(mutex);
 
-   SavedState saved;
-   capture_state(saved);
-   // The caller's raw pass may still have its render target / depth attachment
-   // bound; clear the output stage before copying the colour or creating and
-   // binding the depth SRV on the same surfaces.
-   unbind_pipeline(context);
-
-   struct RestoreGuard {
-      Impl *impl;
-      SavedState *state;
-
-      ~RestoreGuard() {
-         impl->restore_state(*state);
-      }
-   } guard = {this, &saved};
-
    D3D11_TEXTURE2D_DESC color_desc = {};
    color->GetDesc(&color_desc);
 
+   // Nothing to draw: leave the caller's context untouched instead of paying a
+   // full state capture, pipeline unbind and restore for an empty frame.
    if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
       return;
    }
@@ -1384,16 +1475,61 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       return;
    }
 
+   active_effects.assign(effects.size(), 0);
+   bool any_enabled = false;
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size() || entry.first >= active_effects.size()) {
+         continue;
+      }
+
+      Effect &effect = effects[entry.first];
+
+      if (entry.second >= effect.techniques.size() || !effect.techniques[entry.second].enabled) {
+         continue;
+      }
+
+      active_effects[entry.first] = 1;
+      any_enabled = true;
+   }
+
+   if (!any_enabled) {
+      frames_rendered++;
+      return;
+   }
+
+   SavedState saved;
+   capture_state(saved);
+   // The caller's raw pass may still have its render target / depth attachment
+   // bound; clear the output stage before copying the colour or creating and
+   // binding the depth SRV on the same surfaces.
+   unbind_pipeline(context);
+   release_pass_bindings();
+
+   struct RestoreGuard {
+      Impl *impl;
+      SavedState *state;
+
+      ~RestoreGuard() {
+         impl->restore_state(*state);
+      }
+   } guard = {this, &saved};
+
    if (!ensure_frame_targets(color, depth)) {
       return;
    }
 
-   for (Effect &effect : effects) {
+   // Only effects with an enabled technique can reach the GPU this frame; their
+   // constants still get the current specials. Disabled effects pay nothing.
+   for (size_t index = 0; index < effects.size(); ++index) {
+      if (index >= active_effects.size() || active_effects[index] == 0) {
+         continue;
+      }
+
+      Effect &effect = effects[index];
       update_specials(effect);
       upload_constants(effect);
    }
-
-   unbind_pipeline(context);
 
    for (const std::pair<size_t, size_t> &entry : technique_order) {
       if (entry.first >= effects.size()) {
@@ -1416,7 +1552,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       techniques_rendered_last_frame++;
    }
 
-   unbind_pipeline(context);
    frames_rendered++;
 }
 
@@ -1427,38 +1562,54 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::find_texture(Effect &ef
    return found == effect.textures.end() ? nullptr : found->second;
 }
 
-ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &effect,
-                                                                        const std::string &unique_name,
-                                                                        bool srgb) {
+MSEffectRuntime::Impl::Texture::SemanticKind MSEffectRuntime::Impl::classify_semantic(const std::string &semantic) {
+   if (semantic.empty()) {
+      return Texture::SemanticKind::none;
+   }
+
+   const std::string kind = lower(semantic);
+
+   if (kind == "color" || kind == "backbuffer") {
+      return Texture::SemanticKind::color;
+   }
+
+   if (kind == "depth") {
+      return Texture::SemanticKind::depth;
+   }
+
+   return Texture::SemanticKind::other;
+}
+
+ID3D11ShaderResourceView *MSEffectRuntime::Impl::resolve_texture(Effect &effect,
+                                                                 const std::string &unique_name,
+                                                                 bool srgb) {
    TexturePtr texture = find_texture(effect, unique_name);
 
    if (texture == nullptr) {
       return nullptr;
    }
 
-   if (!texture->semantic.empty()) {
-      std::string semantic = lower(texture->semantic);
-
-      if (semantic == "color" || semantic == "backbuffer") {
+   switch (texture->semantic_kind) {
+      case Texture::SemanticKind::color:
          if (srgb && color_srv_srgb != nullptr) {
-            return color_srv_srgb;
+            return color_srv_srgb.Get();
          }
 
-         return color_srv;
-      }
-
-      if (semantic == "depth") {
-         return depth_srv;
-      }
-
-      return nullptr;
+         return color_srv.Get();
+      case Texture::SemanticKind::depth:
+         return depth_srv.Get();
+      case Texture::SemanticKind::other:
+         return nullptr;
+      case Texture::SemanticKind::none:
+      default:
+         break;
    }
 
    if (srgb && texture->srv_srgb != nullptr) {
-      return texture->srv_srgb;
+      return texture->srv_srgb.Get();
    }
 
-   return texture->srv;
+   return texture->srv.Get();
 }
 
 fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name,
@@ -1506,6 +1657,7 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
 
    texture->unique_name = info.unique_name;
    texture->semantic = info.semantic;
+   texture->semantic_kind = classify_semantic(texture->semantic);
    texture->source = annotation_string(info.annotations, "source");
    texture->render_target = info.render_target;
    texture->storage = info.storage_access;
@@ -2021,27 +2173,32 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
    DXGI_FORMAT color_view_format = typed_format(color_desc.Format);
 
-   if (color_source.Get() != color || backbuffer_rtv == nullptr) {
-      color_source = color;
-      backbuffer_rtv.Reset();
-      backbuffer_rtv_srgb.Reset();
-
+   color_source = color;
+   CachedBackbufferView *cached_view = nullptr;
+   for (CachedBackbufferView &candidate : cached_backbuffer_views) {
+      if (candidate.resource.Get() == color && candidate.view_format == color_view_format) {
+         cached_view = &candidate;
+         break;
+      }
+   }
+   if (cached_view == nullptr) {
+      CachedBackbufferView fresh;
       D3D11_RENDER_TARGET_VIEW_DESC rtv = {};
       rtv.Format = color_view_format;
       rtv.ViewDimension = color_desc.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS
                                                          : D3D11_RTV_DIMENSION_TEXTURE2D;
 
-      if (FAILED(device->CreateRenderTargetView(color, &rtv, backbuffer_rtv.ReleaseAndGetAddressOf()))) {
+      if (FAILED(device->CreateRenderTargetView(color, &rtv, fresh.rtv.GetAddressOf()))) {
          errors = "the presented texture cannot be a render target";
          backbuffer_rtv.Reset();
-
+         backbuffer_rtv_srgb.Reset();
          return false;
       }
 
       // Pass.SRGBWriteEnable renders through the sRGB view, as ReShade does;
       // when the target has no sRGB variant the plain UNORM view is the right
       // (and only) fallback.
-      backbuffer_rtv_srgb = backbuffer_rtv;
+      fresh.srgb = fresh.rtv;
       const DXGI_FORMAT backbuffer_srgb = srgb_format(color_view_format);
 
       if (backbuffer_srgb != color_view_format) {
@@ -2050,10 +2207,19 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
          if (SUCCEEDED(device->CreateRenderTargetView(color, &rtv, srgb_view.GetAddressOf()))
              && srgb_view != nullptr) {
-            backbuffer_rtv_srgb = srgb_view;
+            fresh.srgb = srgb_view;
          }
       }
+      fresh.resource = color;
+      fresh.view_format = color_view_format;
+      // Replace the least recently inserted entry; the cache is tiny and only
+      // has to cover the swap chain's back buffers and the post-FX ping-pong.
+      cached_view = &cached_backbuffer_views[cached_backbuffer_next];
+      cached_backbuffer_next = (cached_backbuffer_next + 1) % kCachedBackbufferViews;
+      *cached_view = std::move(fresh);
    }
+   backbuffer_rtv = cached_view->rtv;
+   backbuffer_rtv_srgb = cached_view->srgb;
 
    // A flip-model swap chain alternates between a few textures, so the copy
    // and its view are keyed on the description, not on the pointer. Only the
@@ -2246,18 +2412,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       context->CopyResource(depth_copy.Get(), depth);
    }
 
-   bool needs_stencil = false;
-
-   for (const Effect &effect : effects) {
-      for (const Technique &technique : effect.techniques) {
-         for (const Pass &pass : technique.passes) {
-            needs_stencil = needs_stencil || pass.uses_stencil;
-         }
-      }
-   }
-
-   if (needs_stencil && (stencil_texture == nullptr || stencil_width != color_desc.Width
-                         || stencil_height != color_desc.Height)) {
+   if (any_stencil_pass && (stencil_texture == nullptr || stencil_width != color_desc.Width
+                            || stencil_height != color_desc.Height)) {
       stencil_texture.Reset();
       stencil_view.Reset();
 
@@ -2304,7 +2460,7 @@ void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &techniqu
 }
 
 void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
-   unbind_pipeline(context);
+   release_pass_bindings();
 
    // Each pass sees the back buffer as left by the previous pass. The frame
    // start copy is refreshed only after a pass actually wrote the back buffer.
@@ -2330,8 +2486,9 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
          context->CSSetConstantBuffers(0, 1, &constant_buffer);
       }
 
-      std::vector<ID3D11ShaderResourceView *> srvs;
-      std::vector<ID3D11SamplerState *> samplers;
+      pass_srvs.clear();
+      pass_samplers.clear();
+      pass_uavs.clear();
 
       for (const TextureBinding &binding : pass.textures) {
          if (binding.index >= module.samplers.size()) {
@@ -2339,13 +2496,13 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
          }
 
          const reshadefx::sampler &info = module.samplers[binding.index];
-         ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name, binding.srgb);
+         ID3D11ShaderResourceView *view = resolve_texture(effect, info.texture_name, binding.srgb);
 
-         if (binding.slot >= srvs.size()) {
-            srvs.resize(binding.slot + 1, nullptr);
+         if (binding.slot >= pass_srvs.size()) {
+            pass_srvs.resize(binding.slot + 1, nullptr);
          }
 
-         srvs[binding.slot] = view.Get();
+         pass_srvs[binding.slot] = view;
       }
 
       for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
@@ -2360,60 +2517,62 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
             continue;
          }
 
-         if (binding.first >= samplers.size()) {
-            samplers.resize(binding.first + 1, nullptr);
+         if (binding.first >= pass_samplers.size()) {
+            pass_samplers.resize(binding.first + 1, nullptr);
          }
 
-         samplers[binding.first] = state->second.Get();
+         pass_samplers[binding.first] = state->second.Get();
       }
 
-      if (!srvs.empty()) {
-         context->CSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+      if (!pass_srvs.empty()) {
+         context->CSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
+         bound_cs_srvs = static_cast<UINT>(pass_srvs.size());
       }
 
-      if (!samplers.empty()) {
-         context->CSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
+      if (!pass_samplers.empty()) {
+         context->CSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
+         bound_cs_samplers = static_cast<UINT>(pass_samplers.size());
       }
-
-      std::vector<ID3D11UnorderedAccessView *> uavs;
 
       for (const std::pair<uint32_t, size_t> &binding : pass.storages) {
          if (binding.second >= effect.storage_views.size()) {
             continue;
          }
 
-         if (binding.first >= uavs.size()) {
-            uavs.resize(binding.first + 1, nullptr);
+         if (binding.first >= pass_uavs.size()) {
+            pass_uavs.resize(binding.first + 1, nullptr);
          }
 
-         uavs[binding.first] = effect.storage_views[binding.second].Get();
+         pass_uavs[binding.first] = effect.storage_views[binding.second].Get();
       }
 
-      if (!uavs.empty()) {
-         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(uavs.size()), uavs.data(), nullptr);
+      if (!pass_uavs.empty()) {
+         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(pass_uavs.size()), pass_uavs.data(), nullptr);
+         bound_cs_uavs = static_cast<UINT>(pass_uavs.size());
       }
 
       context->Dispatch(pass.viewport_width, pass.viewport_height, pass.dispatch_z);
 
-      if (!uavs.empty()) {
-         std::vector<ID3D11UnorderedAccessView *> empty(uavs.size(), nullptr);
-         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(empty.size()), empty.data(), nullptr);
+      if (!pass_uavs.empty()) {
+         std::fill(pass_uavs.begin(), pass_uavs.end(), nullptr);
+         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(pass_uavs.size()), pass_uavs.data(), nullptr);
+         bound_cs_uavs = 0;
       }
 
       return;
    }
 
-   std::vector<ID3D11RenderTargetView *> views;
+   pass_views.clear();
+   pass_targets.clear();
    uint32_t target_width = width;
    uint32_t target_height = height;
-   std::vector<TexturePtr> targets;
 
    if (pass.targets.empty()) {
       if (backbuffer_rtv == nullptr) {
          return;
       }
 
-      views.push_back(pass.srgb_write_enable && backbuffer_rtv_srgb != nullptr
+      pass_views.push_back(pass.srgb_write_enable && backbuffer_rtv_srgb != nullptr
          ? backbuffer_rtv_srgb.Get() : backbuffer_rtv.Get());
    } else {
       for (const std::string &name : pass.targets) {
@@ -2423,16 +2582,19 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
             return;
          }
 
-         targets.push_back(texture);
-         views.push_back(pass.srgb_write_enable && texture->rtv_srgb != nullptr
+         pass_targets.push_back(texture);
+         pass_views.push_back(pass.srgb_write_enable && texture->rtv_srgb != nullptr
             ? texture->rtv_srgb.Get() : texture->rtv.Get());
 
-         if (targets.size() == 1) {
+         if (pass_targets.size() == 1) {
             target_width = texture->width;
             target_height = texture->height;
          }
       }
    }
+
+   std::vector<ID3D11RenderTargetView *> &views = pass_views;
+   std::vector<TexturePtr> &targets = pass_targets;
 
    if (views.empty()) {
       return;
@@ -2492,8 +2654,8 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       context->PSSetConstantBuffers(0, 1, &constant_buffer);
    }
 
-   std::vector<ID3D11ShaderResourceView *> srvs;
-   std::vector<ID3D11SamplerState *> samplers;
+   pass_srvs.clear();
+   pass_samplers.clear();
 
    for (const TextureBinding &binding : pass.textures) {
       if (binding.index >= module.samplers.size()) {
@@ -2501,13 +2663,13 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       }
 
       const reshadefx::sampler &info = module.samplers[binding.index];
-      ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name, binding.srgb);
+      ID3D11ShaderResourceView *view = resolve_texture(effect, info.texture_name, binding.srgb);
 
-      if (binding.slot >= srvs.size()) {
-         srvs.resize(binding.slot + 1, nullptr);
+      if (binding.slot >= pass_srvs.size()) {
+         pass_srvs.resize(binding.slot + 1, nullptr);
       }
 
-      srvs[binding.slot] = view.Get();
+      pass_srvs[binding.slot] = view;
    }
 
    for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
@@ -2522,21 +2684,23 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
          continue;
       }
 
-      if (binding.first >= samplers.size()) {
-         samplers.resize(binding.first + 1, nullptr);
+      if (binding.first >= pass_samplers.size()) {
+         pass_samplers.resize(binding.first + 1, nullptr);
       }
 
-      samplers[binding.first] = state->second.Get();
+      pass_samplers[binding.first] = state->second.Get();
    }
 
-   if (!srvs.empty()) {
-      context->VSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
-      context->PSSetShaderResources(0, static_cast<UINT>(srvs.size()), srvs.data());
+   if (!pass_srvs.empty()) {
+      context->VSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
+      context->PSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
+      bound_vs_srvs = bound_ps_srvs = static_cast<UINT>(pass_srvs.size());
    }
 
-   if (!samplers.empty()) {
-      context->VSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
-      context->PSSetSamplers(0, static_cast<UINT>(samplers.size()), samplers.data());
+   if (!pass_samplers.empty()) {
+      context->VSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
+      context->PSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
+      bound_vs_samplers = bound_ps_samplers = static_cast<UINT>(pass_samplers.size());
    }
 
    context->Draw(pass.vertices, 0);
@@ -2547,7 +2711,7 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
 
    if (pass.generate_mipmaps) {
       context->OMSetRenderTargets(0, nullptr, nullptr);
-      unbind_pipeline(context);
+      release_pass_bindings();
 
       for (const TexturePtr &texture : targets) {
          if (texture != nullptr && texture->mip_autogen && texture->srv != nullptr) {
@@ -3174,6 +3338,32 @@ bool MSEffectRuntime::Impl::decode_technique(uint64_t handle, size_t &effect_ind
    return effect_index < effects.size() && technique_index < effects[effect_index].techniques.size();
 }
 
+MSEffectUniformView MSEffectRuntime::Impl::make_uniform_view(size_t effect_index,
+                                                             size_t uniform_index) const {
+   const Effect &effect = effects[effect_index];
+   const Uniform &uniform = effect.uniforms[uniform_index];
+   MSEffectUniformView view;
+   view.handle = make_handle(effect_index, uniform_index);
+   view.name = uniform.info.name;
+   view.effect_file = effect.file;
+   view.type = value_type(uniform.info.type);
+   view.rows = uniform.info.type.rows;
+   view.columns = uniform.info.type.cols;
+   view.array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
+   view.components = component_count(uniform.info.type);
+   return view;
+}
+
+const reshadefx::technique *MSEffectRuntime::Impl::find_technique_source(
+   const Effect &effect, const std::string &name) const {
+   for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
+      if (candidate.name == name) {
+         return &candidate;
+      }
+   }
+   return nullptr;
+}
+
 std::size_t MSEffectRuntime::Impl::uniform_count() const {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    std::size_t count = 0;
@@ -3222,14 +3412,7 @@ bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *v
       const Uniform &uniform = effect.uniforms[index - seen];
 
       if (view != nullptr) {
-         view->handle = make_handle(effect_index, index - seen);
-         view->name = uniform.info.name;
-         view->effect_file = effect.file;
-         view->type = value_type(uniform.info.type);
-         view->rows = uniform.info.type.rows;
-         view->columns = uniform.info.type.cols;
-         view->array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
-         view->components = component_count(uniform.info.type);
+         *view = make_uniform_view(effect_index, index - seen);
       }
 
       if (annotations != nullptr) {
@@ -3244,6 +3427,65 @@ bool MSEffectRuntime::Impl::uniform_at(std::size_t index, MSEffectUniformView *v
    }
 
    return false;
+}
+
+bool MSEffectRuntime::Impl::uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   size_t effect_index = 0;
+   size_t uniform_index = 0;
+
+   if (!decode_uniform(handle, effect_index, uniform_index)) {
+      return false;
+   }
+
+   const Effect &effect = effects[effect_index];
+   const Uniform &uniform = effect.uniforms[uniform_index];
+
+   if (view != nullptr) {
+      view->handle = handle;
+      view->name = uniform.info.name;
+      view->effect_file = effect.file;
+      view->type = value_type(uniform.info.type);
+      view->rows = uniform.info.type.rows;
+      view->columns = uniform.info.type.cols;
+      view->array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
+      view->components = component_count(uniform.info.type);
+   }
+
+   return true;
+}
+
+bool MSEffectRuntime::Impl::technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   size_t effect_index = 0;
+   size_t technique_index = 0;
+
+   if (!decode_technique(handle, effect_index, technique_index)) {
+      return false;
+   }
+
+   if (view != nullptr) {
+      const Effect &effect = effects[effect_index];
+      const Technique &technique = effect.techniques[technique_index];
+      view->handle = handle;
+      view->name = technique.name;
+      view->effect_file = effect.file;
+      view->enabled = technique.enabled;
+      view->hidden = false;
+
+      for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
+         if (candidate.name == technique.name) {
+            for (const reshadefx::annotation &annotation : candidate.annotations) {
+               if (annotation.name == "hidden") {
+                  view->hidden = annotation.value.as_uint[0] != 0;
+               }
+            }
+            break;
+         }
+      }
+   }
+
+   return true;
 }
 
 std::vector<MSEffectUniformEntry> MSEffectRuntime::Impl::uniforms_for_effect(
@@ -3264,14 +3506,7 @@ std::vector<MSEffectUniformEntry> MSEffectRuntime::Impl::uniforms_for_effect(
       for (size_t uniform_index = 0; uniform_index < effect.uniforms.size(); uniform_index++) {
          const Uniform &uniform = effect.uniforms[uniform_index];
          MSEffectUniformEntry entry;
-         entry.view.handle = make_handle(effect_index, uniform_index);
-         entry.view.name = uniform.info.name;
-         entry.view.effect_file = effect.file;
-         entry.view.type = value_type(uniform.info.type);
-         entry.view.rows = uniform.info.type.rows;
-         entry.view.columns = uniform.info.type.cols;
-         entry.view.array_length = uniform.info.type.array_length == 0xFFFFFFFFu ? 0 : uniform.info.type.array_length;
-         entry.view.components = component_count(uniform.info.type);
+         entry.view = make_uniform_view(effect_index, uniform_index);
 
          for (const reshadefx::annotation &annotation : uniform.info.annotations) {
             entry.annotations.push_back(annotation_view(annotation));
@@ -3316,7 +3551,7 @@ bool MSEffectRuntime::Impl::uses_depth() const {
             auto found = effect.textures.find(sampler.texture_name);
 
             if (found != effect.textures.end() && found->second != nullptr
-                && lower(found->second->semantic) == "depth") {
+                && found->second->semantic_kind == Texture::SemanticKind::depth) {
                return true;
             }
          }
@@ -3355,14 +3590,7 @@ bool MSEffectRuntime::Impl::technique_at(std::size_t index, MSEffectTechniqueVie
       view->enabled = technique.enabled;
       view->hidden = false;
 
-      const reshadefx::technique *source = nullptr;
-
-      for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
-         if (candidate.name == technique.name) {
-            source = &candidate;
-            break;
-         }
-      }
+      const reshadefx::technique *source = find_technique_source(effect, technique.name);
 
       if (source != nullptr) {
          for (const reshadefx::annotation &annotation : source->annotations) {
@@ -3376,16 +3604,12 @@ bool MSEffectRuntime::Impl::technique_at(std::size_t index, MSEffectTechniqueVie
    if (annotations != nullptr) {
       annotations->clear();
 
-      for (const reshadefx::technique &candidate : effect.compiled.module.techniques) {
-         if (candidate.name != technique.name) {
-            continue;
-         }
+      const reshadefx::technique *source = find_technique_source(effect, technique.name);
 
-         for (const reshadefx::annotation &annotation : candidate.annotations) {
+      if (source != nullptr) {
+         for (const reshadefx::annotation &annotation : source->annotations) {
             annotations->push_back(annotation_view(annotation));
          }
-
-         break;
       }
    }
 
@@ -3526,6 +3750,10 @@ void MSEffectRuntime::release_frame_targets() {
    impl_->color_source.Reset();
    impl_->backbuffer_rtv.Reset();
    impl_->backbuffer_rtv_srgb.Reset();
+   for (auto &cached : impl_->cached_backbuffer_views) {
+      cached = {};
+   }
+   impl_->cached_backbuffer_next = 0;
    impl_->color_srv.Reset();
    impl_->color_srv_srgb.Reset();
    impl_->depth_source.Reset();
@@ -3606,6 +3834,14 @@ bool MSEffectRuntime::uniform_at(std::size_t index, MSEffectUniformView *view,
 std::vector<MSEffectUniformEntry> MSEffectRuntime::uniforms_for_effect(
    const std::string &effect_file) const {
    return impl_->uniforms_for_effect(effect_file);
+}
+
+bool MSEffectRuntime::uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const {
+   return impl_->uniform_by_handle(handle, view);
+}
+
+bool MSEffectRuntime::technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const {
+   return impl_->technique_by_handle(handle, view);
 }
 
 bool MSEffectRuntime::uses_depth() const {
@@ -3717,18 +3953,14 @@ bool MSEffectRuntime::technique_annotations(uint64_t handle,
 
    if (annotations != nullptr) {
       annotations->clear();
-      const std::string &name = impl_->effects[effect_index].techniques[technique_index].name;
+      const MSEffectRuntime::Impl::Effect &effect = impl_->effects[effect_index];
+      const reshadefx::technique *source =
+         impl_->find_technique_source(effect, effect.techniques[technique_index].name);
 
-      for (const reshadefx::technique &candidate : impl_->effects[effect_index].compiled.module.techniques) {
-         if (candidate.name != name) {
-            continue;
-         }
-
-         for (const reshadefx::annotation &annotation : candidate.annotations) {
+      if (source != nullptr) {
+         for (const reshadefx::annotation &annotation : source->annotations) {
             annotations->push_back(annotation_view(annotation));
          }
-
-         break;
       }
    }
 

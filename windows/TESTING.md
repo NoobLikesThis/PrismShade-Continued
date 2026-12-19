@@ -1,43 +1,74 @@
 # PrismShade Windows test kit
 
-Build: `2026-10-09-bootstrap-clients`. Windows 10/11 on native AMD64 for graphics capture.
+> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** This file mixes current
+> steps with the earlier 2026-10 window-capture/legacy-host instructions; sections that
+> say "nothing is loaded into Roblox", "window capture only", "depth effects cannot work",
+> "PrismShade must be installed", "login startup", or "advanced view" are historical.
+> The current supported path is:
+> - `PrismShade.exe` (single-EXE launcher) extracts the kit to
+>   `%LOCALAPPDATA%\PrismShade\kit` and opens the launcher. Press **Start**: the launcher
+>   starts the depth supervisor, optionally boots Roblox, starts `injector.exe` and opens
+>   the overlay.
+> - The depth supervisor runs `prismshade-injector.exe mapdisguised` + `patchom` once per
+>   Roblox client. That maps the stub (`graphics_cache.dll`, target
+>   `PrismShadeDepthStub`) into Roblox and hooks the D3D11 context/Present tables. The stub
+>   publishes **client colour and paired depth** into 5-slot shared rings through the
+>   bridge page.
+> - The overlay (`overlay.exe`; spoofed kit `eurotrucks2.exe`) imports that pair, hosts
+>   the own D3D11 FX engine (`PrismShadeEngine.dll` / kit `dxgi.dll`) and
+>   `PrismShade.addon`, and draws the menu. Window capture is only a fallback colour
+>   source. No external effect runtime and no installed PrismShade are used.
+>
+> See [docs/ARCHITECTURE-2026-12-19-new-engine.md](../docs/ARCHITECTURE-2026-12-19-new-engine.md)
+> for the full current flow, limits and tests. Historical sections below are retained
+> for context.
+
+Build: current `new-engine` at `3fe34be` (2026-12-19). Windows 10/11 on native AMD64.
 
 ## Start in three steps
 
-1. Double-click `injector.exe`. **Keep its live console open.** It shows the active log
-   folder and waits for Roblox. Login startup also opens this console.
-2. Open Roblox and enter a 3D scene. PrismShade prepares capture for its window.
-3. The renderer opens automatically when the game window is ready. Press **Home** in Roblox
-   to open the Material 3 menu. The renderer fits the inside of the game window automatically.
-   If a previous renderer failed, open `overlay.exe` from the same kit to retry.
+1. Open `PrismShade.exe` (the launcher). On first use it extracts its kit to
+   `%LOCALAPPDATA%\PrismShade\kit`; the kit folder is disposable and removed when the
+   launcher exits (presets move to `%LOCALAPPDATA%\PrismShade\presets`). Press **Start**.
+   For a loose developer kit without the launcher, double-click `injector.exe`.
+   **Keep its live console open.** The launcher's depth supervisor (`prismshade-injector.exe mapdisguised`
+   + `patchom`) must still run to arm the client stub and paired colour/depth.
+2. Open Roblox (or let **Start** auto-boot it) and enter a 3D scene. The mapped stub
+   publishes colour and paired depth; the controller reserves the target and the
+   renderer opens automatically when the game window is ready.
+3. Press **Home** (or the configured overlay key/button) to open the Material 3 menu. The
+   overlay fits the inside of the game window. If a previous renderer failed, open
+   `overlay.exe` (or `eurotrucks2.exe`) from the same kit to retry.
 
-The NVIDIA kit uses `eurotrucks2.exe` for step 3. Its README already uses that filename.
-No PID entry or overlay click is needed. Opening the overlay again activates the existing
-renderer. Closing it lets you reopen it in the same Roblox session. Closing Roblox closes
-its overlay; the injector keeps waiting for the next game.
+The NVIDIA-named kit uses `eurotrucks2.exe` as the overlay executable. No PID entry or
+overlay click is needed. Opening the overlay again activates the existing renderer.
+Closing it lets you reopen it in the same Roblox session. Closing Roblox closes its
+overlay; the injector keeps waiting for the next game.
 
 The game overlay has no title bar or border and passes clicks through to Roblox. It hides
-when Roblox is minimized, another app has focus, or capture is unavailable. Windows may
-reject the first focus request: if the console reports that, click Roblox once. It does
-not repeatedly steal focus. The game image and enabled effects fill the overlay; window
-transparency does not fade the rendered effects.
+when Roblox is minimized, another app has focus, or colour is unavailable/stale. Windows
+may reject the first focus request: if the console reports that, click Roblox once. It
+does not repeatedly steal focus. The game image and enabled effects fill the overlay;
+window transparency does not fade the rendered effects.
 
-The game image comes from Windows window capture of the Roblox window, from outside its
-process: nothing is loaded into Roblox, which rejected loading on 2026-10-08 and 2026-10-13
-([ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)). The console says
-**MODE Window capture**. Effects that read depth (MXAO, depth of field, god rays,
-DisplayDepth) draw nothing useful on this path; color effects work. Windows 10 before
-version 1903 has no window capture and the overlay says so. The PrismShade menu's Home
-carries a line saying depth readers draw nothing whenever the overlay reports no depth. Older Windows draws a thin
-border around a captured window; the overlay asks for none and, where Windows refuses,
-takes desktop capture instead, which draws none
+On the current client-colour path the game image and depth come from the stub mapped
+into Roblox: `mapdisguised` maps the stub over a system `d3d9.dll` image section and
+`patchom` seeds/patches the live D3D11 context table slot 33, `RSSetViewports` slot 44
+and the Present slot 8 tables. The stub publishes client colour and paired depth into
+shared rings; the overlay imports the pair and prefers it over window capture. Window
+capture remains a fallback when the bridge colour stays absent (and is the historical
+path from [ADR 0038](../docs/adr/0038-windows-color-comes-from-window-capture.md)); on
+that fallback there is no paired depth unless the legacy depth feed is live. Windows 10
+before version 1903 has no window capture and the overlay says so. Older Windows draws a
+thin border around a captured window; the overlay asks for none and, where Windows
+refuses, takes desktop capture instead, which draws none
 ([ADR 0040](../docs/adr/0040-windows-10-capture-without-a-border-uses-desktop-duplication.md)).
 The overlay log's `CAPTURE started` line names the `backend` (`window` or `desktop`) and
 `border-removed`. Windows 10 before version 2004 has neither, so the border stays there.
 While the desktop backend runs, the overlay is left out of screen recordings. Setting
-`PRISMSHADE_CAPTURE` to `window` or `desktop` before starting the overlay forces one backend,
-for comparing the two. `injector.exe --hook-capture` keeps the earlier loader path for a
-client that accepts it.
+`PRISMSHADE_CAPTURE` to `window` or `desktop` before starting the overlay forces one
+backend, for comparing the two. `injector.exe --hook-capture` keeps the earlier
+loader/manual-map path for a client that accepts it.
 
 ## Included effects and Material 3
 
@@ -63,18 +94,22 @@ The controller selects `RobloxPlayerBeta.exe`, and also `eurotrucks2.exe` when
 `RobloxPlayerBeta.dll` sits in the same folder. That second form is a client renamed by a
 bootstrapper option such as Voidstrap's "rename client to eurotrucks2.exe"; the folder check
 keeps PrismShade's own `eurotrucks2.exe` overlay and the real Euro Truck Simulator 2 from
-being selected. On the window capture path the name only decides which window is captured,
-and nothing is loaded into the client. Loading is attempted only under
-`injector.exe --hook-capture`, where the official client rejected it in tester logs on
+being selected. The launcher also offers a Roblox target picker for bootstrappers and
+installed clients. The controller itself loads no runtime on its default route; the
+launcher's depth supervisor maps the client stub (`graphics_cache.dll`) into the client
+separately. `injector.exe --hook-capture` keeps the earlier loader/manual-map route for
+clients that accept it, where the official client rejected loading in tester logs on
 2026-10-08 and 2026-10-13; whether a bootstrapped client behaves differently is untested.
 When reporting, state which launcher started Roblox and the injector's `TARGET` line.
 
 ## If Roblox quits
 
-The default path loads nothing into Roblox and opens no handle for writing to it, so a quit
-is not caused by preparing capture. Report it with the logs anyway; the steps below isolate
-it, and they are the diagnosis for `injector.exe --hook-capture`, where a runtime is
-delivered.
+On the default route the controller itself loads no runtime and opens no handle for writing,
+but the launcher's depth supervisor does map the client stub into the process (the lens
+image-section stub `graphics_cache.dll`); a quit still needs the logs, including
+`logs\depth-supervisor.log` and `logs\depth-<pid>.log`. Report it with the logs anyway; the
+steps below isolate it, and they are also the diagnosis for `injector.exe --hook-capture`,
+where a runtime DLL is delivered.
 
 The supplied older log reaches a missing/unreadable target module list before invoking the
 capture entry point. That message alone does not establish why Roblox quit. The hook path
@@ -103,38 +138,43 @@ stage can narrow the failure. An exit code or last stage alone does not establis
 
 `injector.exe --observe` is the command behind the baseline shortcut. It does not provide
 color/depth to the overlay. Use `overlay.exe --setup` to test the setup preview separately.
-Observation leaves an existing login startup entry unchanged; remove it with `--uninstall`
-if the baseline needs to continue after signing out or restarting Windows.
+The current controller removes any legacy login startup entry on start (`startup(false)`);
+the console's "Login startup is unchanged" line is older wording. `--uninstall` also
+removes the entry and signals controller stop.
 
 ## First start
 
 Extract the **entire kit** into a permanent writable folder before starting.
 
-The kit carries its own Direct3D 11 effect engine (`PrismShadeEngine.dll`) and menu
-(`PrismShade.addon`); no separate effect runtime install is needed. On a cold start the
-engine compiles its effect library on a worker while the overlay presents, and a
-**Compiling** pill at the top of the game shows how many effects remain. Effects start
-off until a preset turns them on. Press **Home** (set in Settings > **Keybinds**) in the
-colored preview and PrismShade's **simple view** opens: a sidebar with Home, Performance,
-Settings and About and the engine's status, and beside it the preset, every effect with
-its switch and settings, a search, and **Add effect**. Drag an effect's name to move it
-in the chain; right-click it to turn it on or off, reset its settings, move it, or remove
-it (Undo appears under the search box). When effect files load twice, Home says so and
-**Keep one copy of each** moves the extra copies into `Duplicate effects` in the kit;
-Settings > Folders puts them back. **Performance mode** at the foot of Home reloads every
-effect with its settings built in. Escape or the key closes it. The square **+** beside
-the preset picker is **Import custom presets**: it opens a file picker, copies the chosen
-preset into the presets folder beside the current one, and loads it. **Advanced view** at
-the foot of the sidebar opens the advanced pages. The window's own settings (accent, tone,
-opacity, corner roundness, size, width, chosen view, keybinds, how the overlay opens, the
-FPS readout, the overlay's frame rate limit) are in `PrismShade.ini` beside it. Settings >
+The kit carries its own Direct3D 11 effect engine (`PrismShadeEngine.dll`, also shipped
+under the proxy target's name `dxgi.dll`) and menu (`PrismShade.addon`); no separate
+effect runtime or PrismShade installation is needed. On a cold start the engine compiles
+its effect library on a worker while the overlay presents; rows show their state as
+effects load. Effects start off until a preset turns them on. Press **Home** (set in
+Settings > **Keybinds**) to open the own-engine menu: a sidebar with Effects (Home),
+Performance, Settings and About (plus DLSS 5 when the feeder is installed) and the
+engine's status, and beside it the preset, every effect with its switch and settings, a
+search, and **Add effect**. Drag an effect's name to move it in the chain; right-click it
+to turn it on or off, reset its settings, move it, or remove it (Undo appears under the
+search box). When effect files load twice, Home says so and **Keep one copy of each**
+moves the extra copies into `Duplicate effects` in the kit; Settings > Folders puts them
+back. **Performance mode** at the foot of Home reloads every effect with its settings
+built in. Escape or the key closes it. The square **+** beside the preset picker is
+**Import custom presets**: it opens a file picker, copies the chosen preset into the
+presets folder beside the current one, and loads it. The compatibility layer stubs
+`open_overlay`/screenshots/texture-variable UI, so there is no external PrismShade
+"advanced view" window on this path. The window's own settings (accent, tone, opacity,
+corner roundness, size, width, chosen view, keybinds, how the overlay opens, the FPS
+readout, the overlay's frame rate limit) are in `PrismShade.ini` beside it. Settings >
 **Keybinds** changes the keys; a changed key works at once. **Performance** shows Roblox's
-and the overlay's frame rates, processor, graphics and memory use, a switch that shows both
-average rates in a corner over the game, and the overlay's frame rate limit. Roblox's rate
-counts the frames Windows hands the overlay, so it reads at most the display's refresh
-rate; Roblox's own rate is not changed. The overlay shows each Roblox frame one composed
-frame after Roblox's own window would: with an effect on, turn the camera quickly and
-nothing that moves may show a second, fainter copy.
+and the overlay's frame rates, processor, graphics and memory use, a switch that shows
+both average rates in a corner over the game, and the overlay's frame rate limit.
+Roblox's rate counts the frames the overlay receives (bridge imports or captured frames),
+so it reads at most the client/display cadence; Roblox's own rate is not changed. The
+overlay presents the client colour/depth pair; with frame generation off there is no
+second interpolated frame. With frame generation on, the manual post-FX path cross-fades
+two processed frames 50/50 (2x cap), so fast motion can show a double image; that is the
+known limit, not a Renderer bug.
 
 Run the injector, right-click its PrismShade tray icon near the Windows clock, and choose
 **Configure PrismShade**. Press **Home** in the colored preview, choose effects and save
@@ -178,38 +218,38 @@ injector is available, it reports that failure rather than silently forwarding a
 The console prints **LOGS** followed by the active directory. Normally this is the kit's
 `logs` folder. If that folder cannot be written, diagnostics use
 `%LOCALAPPDATA%\PrismShade\Logs`. Each launch gets its own timestamped injector/overlay
-log with the actual process PID. Runtime setup and raw capture write a timestamped
-`capture-*` log directly there before probe device creation and hook setup. The DLL's pipe
-workers also write `capture-color-*` and `capture-depth-*` logs, including exceptions and
-early exits. Capture restart receives a new log. Keep `PrismShade.log` from the kit folder too
-when it exists. A short PrismShade initialization log alone does not identify renderer failure.
+log with the actual process PID. The launcher's depth supervisor writes
+`depth-supervisor.log` and `depth-<pid>.log` (and `depth.txt` on failure); the own-engine
+module and menu write `%TEMP%\prismshade-engine.txt` and `%TEMP%\prismshade-menu.log`.
+Runtime setup and raw capture write a timestamped `capture-*` log directly there before
+probe device creation and hook setup; the older DLL pipe workers also write
+`capture-color-*` and `capture-depth-*` logs. A short `PrismShade.log` from the old legacy host alone does not identify renderer failure on the own-engine path.
 
-Send the devs the current injector, overlay and capture logs, PrismShade log, synthetic exit
-codes, Windows/Roblox/PrismShade versions, GPU/driver, resolution, preset and screenshots.
-If the console says capture is ready but the overlay is missing, the overlay log identifies
-its target, pipe state, graphics initialization and visibility/presentation stage.
+Send the devs the current injector, overlay, depth-supervisor and depth logs, engine/menu
+logs (`%TEMP%`), synthetic exit codes, Windows/Roblox/PrismShade versions, GPU/driver,
+resolution, preset and screenshots. If the console says capture is ready but the overlay
+is missing, the overlay log identifies its target, bridge/capture state, graphics
+initialization and visibility/presentation stage.
 
 To update, quit the old injector from its tray menu, close Roblox and the setup preview,
-then replace the included kit files. Preserve your PrismShade DLL, shader folder, INI files and
-presets. Use the three steps above. Keep each filename variant in its own folder and run
-only one injector at a time.
+then replace the included kit files (or install the new single-EXE; the kit is extracted
+from the payload). Preserve your presets (the launcher keeps them in
+`%LOCALAPPDATA%\PrismShade\presets`) and user effects (`user-effects`); generated config
+files are rewritten. Use the three steps above. Keep each filename variant in its own
+folder and run only one injector at a time.
 
 ## Stop and login startup
 
-Close the injector console, press Ctrl+C, or use the tray's **Quit** action to stop the
-controller, request overlay closure and stop capture. This shutdown path does not terminate
-Roblox; confirm it stays running in the Windows controls. **Quit** keeps
-login startup enabled. **Disable automatic startup and quit** removes it. The equivalent is:
-
-```powershell
-.\injector.exe --uninstall
-```
-
-The first ordinary injector launch registers `PrismShadeWindows` in the current account's
-`Software/Microsoft/Windows/CurrentVersion/Run`, using `injector.exe --watch`. Login startup
-prepares capture and waits for manual overlay launch. It does not rewrite the startup entry.
-An inactive/uninstalled injector leaves ordinary Roblox launch vanilla. Stop releases capture
-workers/resources; the runtime DLL remains resident until the game exits.
+Close the launcher (its exit stops the depth supervisor, controller and overlay), close the
+injector console, press Ctrl+C, or use the tray's **Quit** action to stop the controller,
+request overlay closure and stop capture. This shutdown path does not terminate Roblox
+unless the close-with-app option was enabled; confirm it stays running in the Windows
+controls. The current controller does not register login startup: it calls `startup(false)`
+at startup and deletes an old `PrismShadeWindows` Run entry. `injector.exe --uninstall`
+removes any legacy entry and signals the controller stop event. Plain `--watch` is kept for
+an older startup entry. An inactive/uninstalled injector leaves ordinary Roblox launch
+vanilla. Stop releases capture workers/resources; on the stub route the mapped image stays
+resident until the game exits, and a client restart is needed for a fresh arm.
 
 ## Run the synthetic controls first
 
@@ -274,6 +314,12 @@ prepares capture first, launches a separate
 renderer, checks known GPU color and raw/D32 depth values 0.2/0.8, absent depth, a duplicate
 launch, reopening, and controller/renderer shutdown while its host remains running.
 The older `test-depth.ps1 -Control` and `-Synthetic` raw-depth diagnostics remain available.
+The CTest set also includes the current own-engine controls: `prismshade_stub_self`,
+`prismshade_color_ring`, `prismshade_overlay_manual`, `prismshade_proxy_self`,
+`prismshade_sky_cluster`, `menu_host_offscreen`, `proxy_host_offscreen`,
+`proxy_effects_offscreen` and the engine subproject tests (`fx_compile_sample`,
+`fx_runtime_offscreen`, `fx_alignment`). `prismshade_overlay_manual` offscreen-tests the
+paired colour/depth -> raw pass -> engine manual post-FX chain and idle reuse.
 
 ## Windows visual checks
 
@@ -288,51 +334,56 @@ camera and survive resizing. Configure depth direction and linearization from th
 The colored preview's synthetic depth does not establish Roblox geometry or camera truth.
 For NVIDIA, record its label separately from visible filter output and depth behavior.
 
-The overlay requires color no older than one second and candidate depth no older than 250 ms.
-Missing depth hides the whole overlay. Supported color is single-sample RGBA8/BGRA8. Raw depth
-updates at most 10 Hz and is not paired with every color frame. HDR color, MSAA depth,
-DX12/Vulkan, indirect/deferred draws, multiple swapchains, exclusive fullscreen, camera
-validity and before-UI parity remain unsupported or unverified. No direction or camera
-values are inferred.
+On the client-colour path, colour and paired depth arrive together from the bridge page;
+`MSOverlayFeed`/`MSWindowsOverlay` consider both fresh for one second after import, and a
+frame without paired depth clears the depth attachment to far plane 1.0 instead of reusing
+older depth. On the window-capture fallback, only colour is required (the legacy depth feed
+may supply depth if live). The bridge accepts single-sample B8G8R8A8_UNORM, R8G8B8A8_UNORM
+and R10G10B10A2_UNORM colour targets; the overlay/engine depth path expects the stub's
+single-sample shared R32 depth. HDR output, DX12/Vulkan, indirect/deferred draws, multiple
+swapchains, exclusive fullscreen, camera/projection validity and before-UI parity remain
+unsupported or unverified. No direction or camera values are inferred. The 2026-12-19
+parked-depth pairing (`3fe34be`) is mock-validated only and has no automated CTest
+coverage; run `tools/diag/pair-align` against a live session to check
+`SPATIAL`/`DIFFLAG`/`VERDICT` (`pair=delayed` expected).
 
 ## Source checkout checks
 
-With Git, Python, CMake 3.28+ and Visual Studio 2022 C++/Windows SDK:
+With Git, Python, CMake 3.28+ and a Windows MSVC C++/Windows SDK installation:
 
 ```powershell
 ./tools/msdev.ps1 windows verify
 ```
 
-Expected: twenty-two CTest entries and repository consistency pass; nineteen did on
-2026-10-12 with MSVC 19.44 on Windows 11 (18.7 s), before the menu model and window capture
-entries were added.
-Ten portable entries cover loader preflight, frame/depth/color packets, manual launch,
-session lifecycle, the menu model, the overlay's frame pacer, coverage and packaging.
-Twelve native entries cover process logging fallback, saved fixture failure diagnostics,
-targeted fixture shutdown, window styles/bounds, capture-free observation and three synthetic
-GPU paths, capture preparation, ordinary delivery and restricted-policy loader controls, and
-the window capture control, in which the overlay captures its own preview window through
-Windows.Graphics.Capture and reads the pattern back from the frames. The shutdown regression checks unrelated owned windows, another process's matching
-status window, missing windows and exited processes. Cross-builds compile these native controls
-but cannot execute them on macOS. Return
-`out/windows-x64/verification.txt` and `out/windows-x64/Testing/Temporary/LastTest.log`.
+`tools/msdev.ps1` currently hardcodes the `Visual Studio 17 2022` generator and `python`
+on PATH. With Visual Studio 18 2026 and the `py` launcher the equivalent direct steps are:
 
-## Packaged MinGW menu ABI control
-
-On a cross-build host with Clang and MinGW binutils, create an isolated Python
-environment and install `unicorn==2.1.4`. Run its Python interpreter with:
-
-```sh
-python tools/test_windows_imgui_machine_abi.py --addon out/zip-staging/PrismShade/PrismShade.addon
+```powershell
+cmake -S windows -B out/windows-x64 -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake --build out/windows-x64 --config Release --parallel
+ctest --test-dir out/windows-x64 -C Release --output-on-failure
+py -3 tools/verify_repository.py --root .
 ```
 
-This executes all fourteen vector-return adapters from the actual packaged PE
-image against foreign functions compiled with Clang's Windows MSVC ABI and the
-pinned `ImVec2` definition. Each adapter runs one hundred calls. Mixed pointer,
-boolean, integer and float arguments must survive the register and stack shifts.
-An unadapted call must first reproduce an unmapped write at address `0x8`.
-The control uses CPU emulation; Windows window capture, D3D11 presentation and
-visible effect output still require the native checks below.
+On MSVC Windows CTest currently registers 39 entries: 36 from `windows/CMakeLists.txt`
+(the MinGW-only capture-dispatch test is not registered there) and 3 engine tests. The
+old 21/22 counts in historical notes are stale. Portable entries cover loader preflight,
+frame/depth/color packets, manual launch, session lifecycle, menu model, frame pacer,
+input shortcuts, material colors, color scale, depth codec, overlay window, process log,
+fixture shutdown, coverage and packaging; native entries cover the synthetic GPU paths,
+loader controls, capture-preparation/observation controls, window capture, the stub self
+test, color ring, overlay manual post-FX framegen, proxy/menu host offscreen controls and
+engine alignment/runtime. Cross-builds compile native controls but do not execute them.
+Return `out/windows-x64/verification.txt` and
+`out/windows-x64/Testing/Temporary/LastTest.log`.
+
+## Removed MinGW menu ABI control (historical)
+
+The old `tools/test_windows_imgui_machine_abi.py` control and the legacy-host foreign
+`ImVec2` return adapters were removed with the legacy add-on host. The current
+`PrismShade.addon` is exercised by `menu_host_offscreen`, `proxy_host_offscreen`,
+`proxy_effects_offscreen` and the engine runtime tests instead; no `unicorn`/Clang
+emulation step is part of the current test kit.
 
 ## Floating menu and library controls
 
@@ -342,8 +393,9 @@ visible effect output still require the native checks below.
   the close control and resize handles at the smallest supported viewport.
 - In Settings choose Light, Charcoal, Midnight and Black, then an accent tile and a custom
   color. Change opacity, text size and Compact rows. Reopen and restart to verify persistence.
-  Existing tone values 0, 1 and 2 must retain their dark appearance. Check Advanced view keeps
-  its own styling and popup text remains readable in each theme.
+  Existing tone values 0, 1 and 2 must retain their dark appearance. Popup text remains
+  readable in each theme. (The old legacy-hosted advanced view is not present on the
+  own-engine host; `open_overlay` is stubbed.)
 - Install a known color-only shader and a depth shader outside the active preset. Start with
   `SkipLoadingDisabledEffects=1`; restart with the add-on and check both appear once the
   **All effects** checkbox is on, dimmed, after the preset's effects. Switch each on independently, edit
@@ -352,10 +404,11 @@ visible effect output still require the native checks below.
   other.
 - Include a timed technique: it must be available and still time out as the engine specifies.
   Hidden helpers show dimmed and off. A deliberately broken `.fx` must have a compilation
-  diagnostic in Advanced view rather than being counted as a working effect.
-- Color capture should report unavailable depth, setup a synthetic test pattern, and the
-  hook path only an unvalidated candidate while fresh. Read the full notice from the status
-  tooltip. Stale candidates must never report validated depth.
+  diagnostic (menu/engine errors) rather than being counted as a working effect.
+- The host's depth status should report paired scene depth on the client-colour bridge path,
+  and a synthetic test pattern in `--setup` preview; the capture fallback reports unavailable
+  unless the legacy feed is live. Read the full notice from the status tooltip. Stale
+  candidates must never report validated depth.
 
 Check wide text navigation and narrow text pivots at 360 px, then UI scales 0.75 and 2.0,
 with Compact rows on and off. Long effect names must stop before the toggle. Enabling a row

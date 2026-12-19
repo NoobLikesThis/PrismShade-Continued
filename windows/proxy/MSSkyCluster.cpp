@@ -20,6 +20,9 @@ unsigned SkyCluster::distinct_around(std::uintptr_t module, std::uint32_t host, 
    // the caller stores it first; the caller decides by passing countNewest.
    (void)countNewest;
    const std::uint32_t low = host > kWindowBytes ? host - kWindowBytes : 0;
+   // Runs for every PSSetShader call, so dedupe against the handful of distinct
+   // sites collected so far instead of rescanning the whole history per entry.
+   std::uint32_t seen[kDistinctSites]{};
    unsigned distinct = 0;
    for (std::size_t index = 0; index < count_; ++index) {
       const Entry &entry = history_[index];
@@ -27,15 +30,15 @@ unsigned SkyCluster::distinct_around(std::uintptr_t module, std::uint32_t host, 
       if (entry.rva < low || entry.rva > host) continue;
       // Count distinct RVAs, not observations: one site hammering the same
       // shader is a loop, not a burst of different shaders.
-      bool seen = false;
-      for (std::size_t other = 0; other < index; ++other) {
-         if (history_[other].module == entry.module && history_[other].rva == entry.rva) {
-            seen = true;
+      bool known = false;
+      for (unsigned other = 0; other < distinct; ++other) {
+         if (seen[other] == entry.rva) {
+            known = true;
             break;
          }
       }
-      if (!seen) {
-         ++distinct;
+      if (!known) {
+         seen[distinct++] = entry.rva;
          if (distinct >= kDistinctSites) return distinct;
       }
    }

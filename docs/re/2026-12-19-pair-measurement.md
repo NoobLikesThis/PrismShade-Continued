@@ -1,5 +1,16 @@
 # Colour/depth pair measurement — 2026-12-19 (live session, commit 2d1deb0)
 
+> **Follow-up (commit `3fe34be`, same day).** This document measures the pre-fix
+> `2d1deb0` pair (colour N with depth N+1). The immediate fix in `50c402c`/fgfix7 delayed
+> the published depth slot one pair and was live-checked on the 0.751 client
+> (`pair=presented`, `paired=1`, `depth-sampled=1`). Commit `3fe34be` replaces that with
+> rotating-wrapper parked-depth pairing (`pair=delayed`) using a reused-buffer detector,
+> ring-epoch and consecutive-present guards, and fail-closed handling; the delayed path
+> was mock-validated during development but has no automated CTest coverage, and no
+> live `pair-align` measurement is recorded for `3fe34be` in this repository. See
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../ARCHITECTURE-2026-12-19-new-engine.md)
+> for the current pairing code and limits.
+
 Scope: read-only measurement of the live PrismShade stack on Roblox 0.751
 (`launcher 13228`, `injector 67148`, `overlay 7720`, `Roblox 52708`). No live
 process was changed, restarted, or injected into further. Worktree

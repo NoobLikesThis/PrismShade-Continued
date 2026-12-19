@@ -1,19 +1,31 @@
 # Windows PrismShade overlay host
 
+> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** On the supported path the
+> launcher starts the overlay; the mapped client stub (`graphics_cache.dll`) publishes
+> client colour and paired depth through the bridge page, and the overlay imports that
+> pair, hosts the own D3D11 engine (`PrismShadeEngine.dll` / kit `dxgi.dll`) and calls
+> `PrismShade.addon`'s menu host. No installed PrismShade or ReShade runtime is used.
+> The window-capture material and the "PrismShade's installed runtime processes this
+> swapchain" descriptions below are the earlier path; window capture is now only a
+> fallback colour source. The own-engine manual post-FX frame-generation path
+> (`PrismShadeDrawFrameTo` into two processed targets) replaces the old add-on
+> `render_effects` flow. See
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md).
+
 `overlay.exe` without arguments discovers a prepared game through the persistent injector
 and remains the rendering process. Open `injector.exe`, open Roblox, then open the overlay
 from the same kit. Duplicate opening activates the existing renderer; closing it permits
 reopening while capture remains ready. `--pid <PID>` and `--check <PID>` retain diagnostic
 attachment/checker modes. The tray's Configure PrismShade action opens `overlay.exe --setup`
-for the explicit preview. Install PrismShade for this executable, choose DirectX 10/11/12,
-and configure effects/presets with Home in that preview.
+for the explicit preview; the preview uses the own engine/menu, so no installed PrismShade
+is needed.
 
 The experimental NVIDIA build uses `eurotrucks2.exe` for this same target and manual
 workflow. It does not require PrismShade installation. Filename recognition and actual NVIDIA
 filter/color/depth output are separate Windows tester controls; no alternate renderer or
 NVIDIA runtime code is introduced.
 
-`MSWindowCapture` is the Roblox path ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)):
+`MSWindowCapture` is the legacy fallback Roblox colour path ([ADR 0038](../../docs/adr/0038-windows-color-comes-from-window-capture.md)):
 one Windows.Graphics.Capture session over the game window, created through the WinRT
 activation factories bound at run time, delivering frames on the overlay's own D3D11 device
 through a free-threaded pool. The pool's `FrameArrived` handler sets an event the render loop
@@ -46,13 +58,15 @@ wakeups/s). Its latency against window capture is unmeasured.
 `PRISMSHADE_CAPTURE=window` or `desktop` forces one source. `MSCapturePolicy.h` holds the
 mode parsing, attempt order and crop rule as pure functions with native tests.
 
-`MSOverlayFeed` is the hook path: it receives color metadata and raw depth on separate local pipe workers.
-`MSOverlayRender` opens the color resource on the advertised adapter, compares actual
-metadata and uses bounded keyed-mutex ownership to copy it into a private texture. It
-uploads current raw depth candidates into R32 and writes an independent D32 attachment
-while drawing color. PrismShade's installed runtime processes this HWND-backed swapchain.
-A windowless composition swapchain is not used because PrismShade registers input against
-its native HWND. The official implementation references are in
+`MSOverlayFeed` reads the bridge page (`MSBridgeLayout.h`) for client colour and paired
+depth (`%TEMP%\prismshade-bridge-<pid>.txt` names the page; optional queue depth 4), and
+retains the older pipe/depth workers and capture fallback. `MSOverlayRender` opens the
+paired colour slot and its `kColourDepthHandle` depth slot on the advertised adapter,
+holds the colour keyed mutex only for the raw/final pass, samples both colour and paired
+depth, and writes the resampled depth into `outputDepth_` for the engine. The own engine
+module and `PrismShade.addon` process/draw the HWND-backed swapchain. A windowless
+composition swapchain is not used because the menu registers input against the overlay's
+native HWND. The official implementation references are in
 [REFERENCES.md](../../docs/REFERENCES.md).
 
 The game mode uses layered, transparent, no-activate styles to pass mouse input through.
@@ -147,18 +161,22 @@ presentation, input, scene ownership and Windows execution still require
   each newly imported client frame gets an interpolated Present before its real one
   (2× client rate: 240 fps on a 120 fps client, with higher-refresh displays taking the
   full stream). An idle draw of a frame already presented is not duplicated
-  (`frame-gen-now=0` only for a draw that did not interpolate). When PrismShade's effects
-  are on, the add-on exposes a manual `render_effects` entry: the overlay draws the raw
-  client scene into a post-FX texture, runs PrismShade's chain once in place there, then
-  the frame-generation cross-fade and final output pass read the processed frame; both
-  Presents suppress PrismShade's automatic Present chain, and duplicate menu/idle draws
-  reuse the last processed frame. The manual path is used only while frame generation
-  is on; with it off the automatic Present path runs the chain once with one fewer
-  full-frame pass. The raw pass releases the client colour key before the chain, the
-  two final Present passes use a colour-only shader (no depth export, depth disabled),
-  and `FX runs=/delta=` logs the chain invocations once a second. The 2026-12-14 pass
-  live-measured sharpen-only output scaling
-  (`outputHeight=1440`, swapchain 1920x1080) and frame generation in both modes.
+  (`frame-gen-now=0` only for a draw that did not interpolate). On the current own-engine
+  path, when frame generation is on and `PrismShadeEngine.dll` exports
+  `PrismShadeDrawFrameTo`, the overlay draws the raw client scene plus paired depth into
+  a post-FX texture, releases the client colour key, and calls `PrismShadeDrawFrameTo`
+  so the engine chain runs once in place there; the frame-generation cross-fade and
+  final output pass then read the two processed frames with depth disabled, and duplicate
+  menu/idle draws reuse the last processed frame. With frame generation off, or when
+  `PrismShadeDrawFrameTo` is unavailable, `PrismShadeDrawFrame` runs the chain once on the
+  swapchain back buffer (and draws the menu); with a frame entry attached but the manual
+  post-FX targets unavailable, interpolation is skipped to keep colour/depth paired.
+  The legacy `FX runs=/delta=` log field and its optional `PrismShadeAddonEffectsRuns`
+  lookup were removed in the optimisation pass (the current add-on exports only
+  `PrismShadeMenu*`). The 2026-12-14
+  pass's live measurements below were for the previous ReShade-hosted path; the
+  2026-12-19 manual path has an offscreen control (`prismshade_overlay_manual`) and no
+  recorded live measurement here.
 - **Diagnostics and logging.** `BRIDGE` GPU-handle and `DEPTH` status/source logs are
   rate-limited to at most 1 Hz in steady state; state changes log immediately and every
   field/transition is kept. The live capture check showed

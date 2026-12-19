@@ -183,36 +183,50 @@ int main(int argc, char **argv) {
       return 1;
    }
 
+   const auto present_until_scaled = [&](unsigned long long frame, float &red, float &green, float &blue) {
+      for (int attempt = 0; attempt < 100; ++attempt) {
+         context->ClearRenderTargetView(view.Get(), clear);
+         prismshade::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, frame + attempt);
+         context->CopyResource(staging.Get(), result.Get());
+         D3D11_MAPPED_SUBRESOURCE mapped = {};
+         if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
+         const auto *row = static_cast<const uint8_t *>(mapped.pData)
+            + static_cast<std::size_t>(staging_desc.Height / 2) * mapped.RowPitch;
+         const auto *pixel = row + static_cast<std::size_t>(staging_desc.Width / 2) * 4;
+         red = pixel[0] / 255.0f;
+         green = pixel[1] / 255.0f;
+         blue = pixel[2] / 255.0f;
+         context->Unmap(staging.Get(), 0);
+         if (std::fabs(red - 0.2f) <= 0.01f && std::fabs(green - 0.3f) <= 0.01f && std::fabs(blue - 0.4f) <= 0.01f) {
+            return true;
+         }
+         Sleep(50);
+      }
+      return false;
+   };
+
    float red = 0.0f;
    float green = 0.0f;
    float blue = 0.0f;
-   for (int attempt = 0; attempt < 100; ++attempt) {
-      context->ClearRenderTargetView(view.Get(), clear);
-      prismshade::windows::proxy_effects_present(swapchain.Get(), device.Get(), context.Get(), nullptr, 1);
-      context->CopyResource(staging.Get(), result.Get());
-      D3D11_MAPPED_SUBRESOURCE mapped = {};
-      if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-         std::printf("FAIL readback\n");
-         return 1;
-      }
-      const auto *row = static_cast<const uint8_t *>(mapped.pData)
-         + static_cast<std::size_t>(staging_desc.Height / 2) * mapped.RowPitch;
-      const auto *pixel = row + static_cast<std::size_t>(staging_desc.Width / 2) * 4;
-      red = pixel[0] / 255.0f;
-      green = pixel[1] / 255.0f;
-      blue = pixel[2] / 255.0f;
-      context->Unmap(staging.Get(), 0);
-      if (std::fabs(red - 0.2f) <= 0.01f && std::fabs(green - 0.3f) <= 0.01f && std::fabs(blue - 0.4f) <= 0.01f) break;
-      Sleep(50);
-   }
-
+   bool ok = present_until_scaled(1, red, green, blue);
    std::printf("proxy effect pixel: %.3f %.3f %.3f\n", red, green, blue);
+   bool reinitialized = false;
+   if (ok) {
+      // The overlay shuts the engine and addon down before replacing a renderer
+      // (adapter change); a second init on the same device must work too.
+      prismshade::windows::proxy_effects_shutdown();
+      reinitialized = prismshade::windows::proxy_effects_init(swapchain.Get(), device.Get(), context.Get());
+      if (reinitialized) {
+         ok = present_until_scaled(101, red, green, blue);
+         std::printf("proxy effect pixel after reinit: %.3f %.3f %.3f\n", red, green, blue);
+      }
+   }
 
    prismshade::windows::proxy_effects_shutdown();
    DestroyWindow(window);
    UnregisterClassW(window_class.lpszClassName, instance);
 
-   if (std::fabs(red - 0.2f) > 0.01f || std::fabs(green - 0.3f) > 0.01f || std::fabs(blue - 0.4f) > 0.01f) {
+   if (!ok || !reinitialized || std::fabs(red - 0.2f) > 0.01f || std::fabs(green - 0.3f) > 0.01f || std::fabs(blue - 0.4f) > 0.01f) {
       std::printf("FAIL effect did not scale the presented frame\n");
       return 1;
    }

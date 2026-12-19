@@ -161,6 +161,10 @@ public:
    // drawer uses this instead of uniform_count()/uniform_at() which scans all
    // effects for every index.
    std::vector<MSEffectUniformEntry> uniforms_for_effect(const std::string &effect_file) const;
+   // Direct handle lookups for hosts: uniform_at()/technique_at() scan by index,
+   // which turns per-property menu queries into a linear scan over everything.
+   bool uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const;
+   bool technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const;
    // True when any enabled technique's effect samples the DEPTH semantic. The
    // overlay uses this to skip interpolated Presents while a depth-reading
    // effect is on: a 0.5 cross-fade has no matching depth frame.

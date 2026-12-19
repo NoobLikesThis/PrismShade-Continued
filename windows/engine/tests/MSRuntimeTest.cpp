@@ -184,7 +184,24 @@ int main(int argc, char **argv) {
          check(runtime.set_technique_enabled_handle(first.handle, true), "technique toggled on");
          MSEffectTechniqueView toggled;
          check(runtime.technique_at(0, &toggled) && toggled.enabled, "technique reports on after toggle");
+         MSEffectTechniqueView by_handle;
+         check(runtime.technique_by_handle(first.handle, &by_handle) && by_handle.name == first.name
+               && by_handle.effect_file == first.effect_file && by_handle.enabled == toggled.enabled,
+               "technique handle lookup matches index lookup");
+         check(!runtime.technique_by_handle(0, &by_handle), "technique handle zero is refused");
          check(runtime.set_technique_enabled_handle(first.handle, false), "technique toggled off");
+      }
+
+      MSEffectUniformView uniform_by_index;
+      if (runtime.uniform_count() > 0 && runtime.uniform_at(0, &uniform_by_index)) {
+         MSEffectUniformView uniform_by_handle;
+         check(runtime.uniform_by_handle(uniform_by_index.handle, &uniform_by_handle)
+               && uniform_by_handle.name == uniform_by_index.name
+               && uniform_by_handle.effect_file == uniform_by_index.effect_file
+               && uniform_by_handle.rows == uniform_by_index.rows
+               && uniform_by_handle.columns == uniform_by_index.columns,
+               "uniform handle lookup matches index lookup");
+         check(!runtime.uniform_by_handle(0, &uniform_by_handle), "uniform handle zero is refused");
       }
    }
 

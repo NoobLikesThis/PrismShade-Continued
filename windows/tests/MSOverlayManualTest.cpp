@@ -55,6 +55,12 @@ struct Harness {
 };
 
 Harness *g_harness = nullptr;
+ComPtr<ID3D11RenderTargetView> g_held_backbuffer_view;
+
+void release_held_backbuffer_view()
+{
+   g_held_backbuffer_view.Reset();
+}
 
 void fail(const std::string &message)
 {
@@ -467,6 +473,21 @@ int main()
       run_cropped_scene_rect_case(harness, renderer, producer, producerDevice.Get(), producerContext.Get());
       run_stale_import_case(renderer, producer);
       g_harness = nullptr;
+
+      // ResizeBuffers refuses while any view of back-buffer 0 is alive. The
+      // release hook stands in for the engine/menu cached views; resize must
+      // invoke it before releasing the swap chain's buffers.
+      {
+         ComPtr<ID3D11Texture2D> heldTexture;
+         require(SUCCEEDED(renderer.swapchain()->GetBuffer(0, __uuidof(ID3D11Texture2D),
+            reinterpret_cast<void **>(heldTexture.GetAddressOf()))), "resize control back-buffer query failed");
+         require(SUCCEEDED(harness.device->CreateRenderTargetView(heldTexture.Get(), nullptr,
+            g_held_backbuffer_view.GetAddressOf())), "resize control view creation failed");
+      }
+      renderer.set_release_targets(&release_held_backbuffer_view);
+      require(renderer.resize(kWidth - 40, kHeight - 20, 1440),
+         "resize with a held back-buffer view failed; release targets hook was not called");
+      require(g_held_backbuffer_view == nullptr, "resize did not release the held back-buffer view");
 
       std::printf("overlay manual frame-generation checks passed (chain calls=%d)\n", harness.calls);
       DestroyWindow(window);

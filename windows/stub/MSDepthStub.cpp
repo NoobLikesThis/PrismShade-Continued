@@ -3705,7 +3705,13 @@ static volatile LONG gPresentColourLive = 0;
 static volatile LONG gColourWantPending = 0;
 // The Present count whose colour/depth pair was last published, so later OM
 // binds of the same present with the same depth view skip the publish block.
-static volatile LONG gPairedPresents = -1;
+static std::atomic<LONG> gPairedPresents{-1};
+// Plain aligned read: an InterlockedCompareExchange here put a lock prefix on
+// every render-target bind just to read a word an aligned load already sees.
+static LONG present_pair_count()
+{
+   return gPairedPresents.load(std::memory_order_relaxed);
+}
 // Set on the first entry to the Present body, whether or not it could copy:
 // from then on the OM path stops publishing so the ring holds one source only.
 static volatile LONG gPresentColourArmed = 0;
@@ -4394,7 +4400,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       publishNow = false;
    }
    const bool alreadyPaired = publishNow && gPresentColourLive != 0 && depth == gPublishedView
-      && present_colour_count() == InterlockedCompareExchange(&gPairedPresents, 0, 0);
+      && present_colour_count() == present_pair_count();
    if (alreadyPaired) {
       // This present's pair was published on an earlier OM bind with this same
       // depth view; the rest of the frame's binds have nothing left to do.
@@ -4478,7 +4484,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
                   ++gColourFrames;
                   copiedPresents = presents;
                   InterlockedExchange(&gPresentColourLive, 1);
-                  InterlockedExchange(&gPairedPresents, presents);
+                  gPairedPresents.store(presents, std::memory_order_relaxed);
                   note_colour_stage(13, seen);
                }
             }         }         gColourAfterFrameBind = true;
@@ -4695,7 +4701,6 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       texture->Release();
       return false;
    }
-   write_pair_debug(page);
    if (reusedBuffer) {
       // Park the newest depth for the next presented frame and publish the
       // previous pair's depth beside this colour.  A failed depth copy drops
@@ -4720,13 +4725,15 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       }
       const DelayedDepth partner = pendingBefore;
       gDelayedPending = next;
+      // The shared depth is cropped to the scene viewport under dynamic
+      // resolution, so its shape matches the depth ring (gGpuWidth/Height), not
+      // the full-size colour target; the overlay resamples it with sceneRect.
       const bool partnerValid = depthCopied && partner.slot >= 0
          && partner.epoch == gGpuRingEpoch
          && partner.present > 0 && present_colour_count() == partner.present + 1
          && partner.slot != static_cast<int>(newDepthSlot)
          && partner.width != 0 && partner.height != 0
-         && partner.width == gGpuWidth && partner.height == gGpuHeight
-         && partner.width == gColourWidth && partner.height == gColourHeight;
+         && partner.width == gGpuWidth && partner.height == gGpuHeight;
       if (!partnerValid) {
          note_colour_stage(16, seen);
          texture->Release();
@@ -4761,6 +4768,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       *outDepthSlot = static_cast<unsigned>(partner.slot);
       *outSeen = seen;
       for (int i = 0; i < 4; ++i) outViewport[i] = partner.viewport[i];
+      write_pair_debug(page);
       texture->Release();
       return true;
    }
@@ -4813,6 +4821,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    *outDepthSlot = slot;
    *outSeen = seen;
    scene_viewport_rect(depth, gGpuWidth, gGpuHeight, outViewport);
+   write_pair_debug(page);
    texture->Release();
    return true;
 }

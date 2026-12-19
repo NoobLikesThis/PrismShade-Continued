@@ -14,7 +14,18 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#include <cstdint>
+
 class MSEffectRuntime;
+
+namespace prismshade::menu {
+
+// Keeps the host's global overlay hotkey equal to the chord the menu currently
+// wants: the overlay key in Keybind mode, zero in Button mode or while the
+// Keybinds card waits for a new chord.
+void set_host_overlay_hotkey(std::uint32_t chord);
+
+}
 
 struct PrismShadeMenuHost {
    HWND window = nullptr;

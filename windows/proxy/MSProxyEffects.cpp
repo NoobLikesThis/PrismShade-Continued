@@ -22,7 +22,6 @@ namespace {
 using MenuInitFn = bool (*)(const PrismShadeMenuHost *);
 using MenuRenderFn = void (*)(ID3D11Texture2D *);
 using MenuShutdownFn = void (*)();
-using MenuToggleFn = void (*)();
 using MenuReleaseFn = void (*)();
 
 struct Host {
@@ -32,7 +31,6 @@ struct Host {
    MenuInitFn menu_init = nullptr;
    MenuRenderFn menu_render = nullptr;
    MenuShutdownFn menu_shutdown = nullptr;
-   MenuToggleFn menu_toggle = nullptr;
    MenuReleaseFn menu_release = nullptr;
    std::wstring addon_directory;
    std::wstring config_path;
@@ -49,7 +47,6 @@ struct Host {
    LARGE_INTEGER frequency = {};
    LARGE_INTEGER start = {};
    LARGE_INTEGER previous = {};
-   std::FILE *log = nullptr;
 };
 
 Host &host() {
@@ -131,11 +128,16 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_init = reinterpret_cast<MenuInitFn>(GetProcAddress(host().addon, "PrismShadeMenuInit"));
    host().menu_render = reinterpret_cast<MenuRenderFn>(GetProcAddress(host().addon, "PrismShadeMenuRender"));
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
-   host().menu_toggle = reinterpret_cast<MenuToggleFn>(GetProcAddress(host().addon, "PrismShadeMenuToggle"));
    host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "PrismShadeMenuReleaseTargets"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
+      FreeLibrary(host().addon);
+      host().addon = nullptr;
+      host().menu_init = nullptr;
+      host().menu_render = nullptr;
+      host().menu_shutdown = nullptr;
+      host().menu_release = nullptr;
       return false;
    }
 
@@ -210,9 +212,6 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    // drawing the captured frame.
    // Effects are compiled by the worker after the menu is up. Compiling here is
    // what held the overlay's first frame for minutes with nothing on screen.
-   host().width = width;
-   host().height = height;
-
    host().addon_directory = directory.wstring();
    host().config_path = config.wstring();
 
@@ -267,50 +266,6 @@ void log_depth_state(ID3D11Texture2D *scene) {
 
 namespace prismshade::windows {
 
-// The game renders in another process, so the depth the client publishes is not
-// in this device's context: the overlay owns it and exports the view it opened on
-// its own device. Reading that export is what puts real scene depth under the
-// engine's DEPTH semantic instead of an empty slot.
-ID3D11Texture2D *overlay_depth_texture() {
-   using ViewFn = ID3D11ShaderResourceView *(*)();
-   using SharedFn = int (*)();
-   static ViewFn view = [] {
-      const HMODULE self = GetModuleHandleW(nullptr);
-      return self == nullptr ? nullptr
-         : reinterpret_cast<ViewFn>(reinterpret_cast<void *>(
-              GetProcAddress(self, "PrismShadeOverlayDepthView")));
-   }();
-   // The view is only valid while the overlay says it holds the client's own
-   // shared surface. Taking it unconditionally was the 0xc0000005 in the preview
-   // path, where no shared depth exists and the export has nothing to hand out.
-   static SharedFn shared = [] {
-      const HMODULE self = GetModuleHandleW(nullptr);
-      return self == nullptr ? nullptr
-         : reinterpret_cast<SharedFn>(reinterpret_cast<void *>(
-              GetProcAddress(self, "PrismShadeOverlayDepthShared")));
-   }();
-   if (view == nullptr) {
-      return nullptr;
-   }
-   if (shared != nullptr && shared() == 0) {
-      return nullptr;
-   }
-   ID3D11ShaderResourceView *shader_view = view();
-   if (shader_view == nullptr) {
-      return nullptr;
-   }
-   ID3D11Resource *resource = nullptr;
-   shader_view->GetResource(&resource);
-   if (resource == nullptr) {
-      return nullptr;
-   }
-   ID3D11Texture2D *texture = nullptr;
-   const HRESULT cast = resource->QueryInterface(__uuidof(ID3D11Texture2D),
-      reinterpret_cast<void **>(&texture));
-   resource->Release();
-   return SUCCEEDED(cast) ? texture : nullptr;
-}
-
 bool start_loader(uint32_t width, uint32_t height) {
    if (host().runtime == nullptr) {
       return false;
@@ -354,6 +309,34 @@ bool start_loader(uint32_t width, uint32_t height) {
       return false;
    }
    return true;
+}
+
+bool prepare_effects(uint32_t width, uint32_t height) {
+   bool ready = host().effects_ready.load(std::memory_order_acquire);
+   if (!host().loader_started) {
+      host().runtime->take_reload_request();
+      start_loader(width, height);
+      return false;
+   }
+   if (!host().loader_running.load(std::memory_order_acquire)) {
+      const bool reload = host().runtime->take_reload_request();
+      const bool resized = width != host().width || height != host().height;
+      if (reload || resized) {
+         start_loader(width, height);
+         return false;
+      }
+   }
+   return ready;
+}
+
+void frame_times(double &seconds, double &delta) {
+   LARGE_INTEGER now = {};
+   QueryPerformanceCounter(&now);
+   delta = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().previous.QuadPart) / host().frequency.QuadPart;
+   seconds = host().frequency.QuadPart == 0 ? 0.0
+      : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
+   host().previous = now;
 }
 
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
@@ -407,20 +390,7 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    if (!host().initialized || host().runtime == nullptr) {
       return;
    }
-   bool effectsReady = host().effects_ready.load(std::memory_order_acquire);
-   if (!host().loader_started) {
-      host().runtime->take_reload_request();
-      start_loader(description.BufferDesc.Width, description.BufferDesc.Height);
-      effectsReady = false;
-   } else if (!host().loader_running.load(std::memory_order_acquire)) {
-      const bool reload = host().runtime->take_reload_request();
-      const bool resized = description.BufferDesc.Width != host().width
-         || description.BufferDesc.Height != host().height;
-      if (reload || resized) {
-         start_loader(description.BufferDesc.Width, description.BufferDesc.Height);
-         effectsReady = false;
-      }
-   }
+   const bool effectsReady = prepare_effects(description.BufferDesc.Width, description.BufferDesc.Height);
 
    ComPtr<ID3D11Texture2D> backbuffer;
 
@@ -429,13 +399,9 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
       return;
    }
 
-   LARGE_INTEGER now = {};
-   QueryPerformanceCounter(&now);
-   const double delta = host().frequency.QuadPart == 0 ? 0.0
-      : static_cast<double>(now.QuadPart - host().previous.QuadPart) / host().frequency.QuadPart;
-   const double seconds = host().frequency.QuadPart == 0 ? 0.0
-      : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
-   host().previous = now;
+   double seconds = 0.0;
+   double delta = 0.0;
+   frame_times(seconds, delta);
 
    // The overlay hands the engine the depth it holds - the client's shared surface
    // when there is one. Asking the overlay for it again through its export walked a
@@ -470,28 +436,10 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
       return;
    }
 
-   bool effectsReady = host().effects_ready.load(std::memory_order_acquire);
-   if (!host().loader_started) {
-      host().runtime->take_reload_request();
-      start_loader(description.Width, description.Height);
-      effectsReady = false;
-   } else if (!host().loader_running.load(std::memory_order_acquire)) {
-      const bool reload = host().runtime->take_reload_request();
-      const bool resized = description.Width != host().width
-         || description.Height != host().height;
-      if (reload || resized) {
-         start_loader(description.Width, description.Height);
-         effectsReady = false;
-      }
-   }
-
-   LARGE_INTEGER now = {};
-   QueryPerformanceCounter(&now);
-   const double delta = host().frequency.QuadPart == 0 ? 0.0
-      : static_cast<double>(now.QuadPart - host().previous.QuadPart) / host().frequency.QuadPart;
-   const double seconds = host().frequency.QuadPart == 0 ? 0.0
-      : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
-   host().previous = now;
+   const bool effectsReady = prepare_effects(description.Width, description.Height);
+   double seconds = 0.0;
+   double delta = 0.0;
+   frame_times(seconds, delta);
 
    if (effectsReady) {
       host().runtime->render(target, depth, seconds, delta, frame);
@@ -567,6 +515,10 @@ void proxy_effects_shutdown() {
       host().addon = nullptr;
    }
 
+   host().menu_init = nullptr;
+   host().menu_render = nullptr;
+   host().menu_shutdown = nullptr;
+   host().menu_release = nullptr;
    host().swap = nullptr;
    host().initialized = false;
    log_line("engine: stopped");

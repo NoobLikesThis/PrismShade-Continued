@@ -169,12 +169,20 @@ int main(int argc, char **argv) {
 
    // The overlay key arrives as WM_HOTKEY on the host window; the host's
    // subclassed window procedure must toggle the menu on that message.
-   SendMessageW(window, WM_HOTKEY, 0x5053, 0);
+   // WM_HOTKEY packs LOWORD=modifiers, HIWORD=virtual-key; the test config
+   // registers VK_HOME (36) with no modifiers.
+   const LPARAM home = MAKELPARAM(0, VK_HOME);
+   SendMessageW(window, WM_HOTKEY, 0x5053, MAKELPARAM(0, VK_F1));
+   if (menu_open()) {
+      std::printf("FAIL wrong hotkey chord opened the menu\n");
+      return 1;
+   }
+   SendMessageW(window, WM_HOTKEY, 0x5053, home);
    if (!menu_open()) {
       std::printf("FAIL hotkey message did not open the menu\n");
       return 1;
    }
-   SendMessageW(window, WM_HOTKEY, 0x5053, 0);
+   SendMessageW(window, WM_HOTKEY, 0x5053, home);
    if (menu_open()) {
       std::printf("FAIL hotkey message did not close the menu\n");
       return 1;

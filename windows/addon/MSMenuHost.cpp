@@ -35,6 +35,10 @@ bool g_overlay_key_down = false;
 // the overlay dies on it.
 constexpr int kOverlayHotkeyId = 0x5053;   // 'PS': one id, one window
 std::recursive_mutex g_imgui_mutex;
+HWND g_hotkey_window = nullptr;
+UINT g_hotkey_key = 0;
+UINT g_hotkey_modifiers = 0;
+bool g_hotkey_registered = false;
 
 ComPtr<ID3D11Texture2D> g_backbuffer_source;
 ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
@@ -49,14 +53,6 @@ prismshade::menu::KeyChord overlay_chord() {
    }
    chord.key = 36;   // VK_HOME
    return chord;
-}
-
-UINT chord_modifiers(const prismshade::menu::KeyChord &chord) {
-   UINT modifiers = MOD_NOREPEAT;
-   if (chord.ctrl) modifiers |= MOD_CONTROL;
-   if (chord.shift) modifiers |= MOD_SHIFT;
-   if (chord.alt) modifiers |= MOD_ALT;
-   return modifiers;
 }
 
 bool menu_open() {
@@ -78,8 +74,20 @@ LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
       // The overlay window is click-through and never holds focus, so WM_KEYDOWN
       // never arrives. A registered hotkey does, whatever has the focus.
       if (message == WM_HOTKEY && wparam == kOverlayHotkeyId) {
-         g_overlay_key_down = true;
-         toggle_menu();
+         // WM_HOTKEY packs LOWORD=modifiers and HIWORD=virtual-key.
+         const UINT mods = static_cast<UINT>(lparam & 0xFFFF) & ~static_cast<UINT>(MOD_NOREPEAT);
+         const UINT vk = static_cast<UINT>((lparam >> 16) & 0xFFFF);
+         // lparam 0 is the synthetic hotkey seam the smoke test uses; a real
+         // message must match the chord currently registered, so a message
+         // queued before a chord change cannot toggle the menu. Matching does
+         // not depend on RegisterHotKey succeeding: if it failed, Windows sends
+         // no real WM_HOTKEY for that chord anyway.
+         const bool current = lparam == 0 || (vk == g_hotkey_key
+            && mods == (g_hotkey_modifiers & ~static_cast<UINT>(MOD_NOREPEAT)));
+         if (current) {
+            g_overlay_key_down = true;
+            toggle_menu();
+         }
          return 0;
       }
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
@@ -151,6 +159,34 @@ void load_fonts() {
 
 }  // namespace
 
+namespace prismshade::menu {
+
+void set_host_overlay_hotkey(std::uint32_t chord) {
+   std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+   const UINT key = static_cast<UINT>(chord & 0xFFFFu);
+   const UINT modifiers = static_cast<UINT>((chord >> 16) & 0xFFFFu) | MOD_NOREPEAT;
+   const HWND window = g_host.window;
+   if (window == g_hotkey_window && key == g_hotkey_key && modifiers == g_hotkey_modifiers) {
+      return;
+   }
+   if (g_hotkey_registered && g_hotkey_window != nullptr) {
+      UnregisterHotKey(g_hotkey_window, kOverlayHotkeyId);
+   }
+   g_hotkey_registered = false;
+   g_hotkey_window = window;
+   g_hotkey_key = key;
+   g_hotkey_modifiers = modifiers;
+   if (window == nullptr || key == 0) {
+      return;
+   }
+   g_hotkey_registered = RegisterHotKey(window, kOverlayHotkeyId, modifiers, key) != FALSE;
+   prism::log::message(prism::log::level::info, g_hotkey_registered
+      ? "PrismShade menu: overlay key registered as a hotkey."
+      : "PrismShade menu: the overlay hotkey could not be registered.");
+}
+
+}  // namespace prismshade::menu
+
 // A state file the harness can read while the overlay runs: shared for read, so
 // nothing has to hold a handle open and nothing has to guess.
 static void menu_state(const char *text) {
@@ -204,12 +240,11 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&menu_window_proc)));
    // Registered here rather than polled: the window is click-through, so a global
    // key is the only way the overlay can hear the overlay key. The full chord
-   // (key and modifiers) comes from the same INPUT/KeyOverlay config the menu reads.
+   // (key and modifiers) comes from the same INPUT/KeyOverlay config the menu reads,
+   // and the menu keeps it in step when the chord or open mode changes.
+   g_overlay_key_down = false;
    const prismshade::menu::KeyChord chord = overlay_chord();
-   const BOOL hotkey = RegisterHotKey(g_host.window, kOverlayHotkeyId, chord_modifiers(chord), chord.key);
-   prism::log::message(prism::log::level::info, hotkey
-      ? "PrismShade menu: overlay key registered as a hotkey."
-      : "PrismShade menu: the overlay hotkey could not be registered.");
+   prismshade::menu::set_host_overlay_hotkey(prismshade::menu::overlay_input_chord(chord));
 
    prismshade::menu::initialize_runtime(prism::compat::runtime());
 
@@ -226,9 +261,8 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
    prismshade::menu::destroy_runtime(prism::compat::runtime());
    prismshade::menu::shutdown();
 
-   if (g_host.window != nullptr) {
-      UnregisterHotKey(g_host.window, kOverlayHotkeyId);
-   }
+   prismshade::menu::set_host_overlay_hotkey(0);
+   g_overlay_key_down = false;
    if (g_original_window_proc != nullptr && g_original_window_proc != &menu_window_proc
        && IsWindow(g_host.window)) {
       SetWindowLongPtrW(g_host.window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_original_window_proc));

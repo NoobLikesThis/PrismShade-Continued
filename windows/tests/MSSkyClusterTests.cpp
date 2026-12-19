@@ -98,6 +98,22 @@ static void check_cluster_expires()
       "The cluster must expire once its hold window passes");
 }
 
+// Repeats of a site already in the window do not count toward the threshold,
+// even when they sit between distinct sites.
+static void check_duplicates_count_once()
+{
+   SkyCluster cluster;
+   bool fired = false;
+   const std::uint32_t sites[] = {0x8000, 0x8100, 0x8000, 0x8200, 0x8300, 0x8400};
+   for (std::uint32_t rva : sites) {
+      fired = cluster.observe(site(0x1000, rva, 1000)) || fired;
+   }
+   require(!fired, "Five distinct sites with one repeat must not count as the sky pass");
+
+   fired = cluster.observe(site(0x1000, 0x8500, 1000));
+   require(fired, "The sixth distinct site must be the moment to sample");
+}
+
 int main()
 {
    check_burst_threshold();
@@ -106,5 +122,6 @@ int main()
    check_module_is_part_of_the_key();
    check_sampling_is_paced();
    check_cluster_expires();
+   check_duplicates_count_once();
    std::cout << "Sky-pass cluster controls passed\n";
 }

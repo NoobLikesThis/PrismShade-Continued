@@ -5,9 +5,54 @@ renderer and the effects installer work. Everything here is **not fixed**, with 
 is known about it and what it needs to be fixed properly. Nothing in this list is
 closed by being mentioned; it is a work queue, not a changelog.
 
-Current after 2026-12-14 performance fix pass: the live state is summarised in
-"Current after 2026-12-14 performance fix pass" below; older descriptions that the
-overlay or logging changes superseded are kept as history and marked inline.
+> **Current state note (2026-12-19, `new-engine` @ `3fe34be`).** The rest of this
+> file is the ReShade-era work queue (written 2026-11-22 and updated through
+> 2026-12-14), kept as history. The current build does not host or install ReShade:
+> - **Own engine and menu:** the overlay loads the own D3D11 FX engine and
+>   `PrismShade.addon` through `PrismShadeEngine.dll` / the kit's `dxgi.dll`; the
+>   engine uses `PrismShadeEngine.ini` and `prism::` compatibility layer
+>   (`windows/addon/MSCompat.cpp`), not ReShade config or the ReShade add-on API.
+> - **Colour and depth:** the mapped client stub (`graphics_cache.dll`) publishes
+>   client colour and paired depth into shared rings through the bridge page. Window
+>   capture is only a fallback. Pair measurement at `2d1deb0` found live depth led
+>   colour by one frame
+>   ([2026-12-19-pair-measurement.md](re/2026-12-19-pair-measurement.md)). Commit
+>   `50c402c`/fgfix7 delayed the published depth slot one pair and was live-verified on
+>   the 0.751 client (`pair=presented`, `paired=1`, `depth-sampled=1`). Commit `3fe34be`
+>   adds rotating-wrapper parked-depth pairing (`pair=delayed`, with ring-epoch,
+>   consecutive-present and shape guards; fail-closed); that delayed path is
+>   mock-validated only and has no automated CTest coverage, not live-tested in the
+>   recorded evidence. No live `pair-align`
+>   measurement after `3fe34be` is recorded in this repository; run
+>   `tools/diag/pair-align` against a live session to confirm `DIFFLAG +0` / same-frame.
+> - **Frame generation:** the current own-engine path is the manual post-FX path in
+>   `windows/overlay/MSOverlayRender.cpp` (`manualMode`): the raw scene plus paired
+>   depth is drawn into one of two `postFxTexture_[2]` targets, the engine chain runs
+>   once per new client frame via `PrismShadeDrawFrameTo`, and only the two processed
+>   frames are cross-faded (50/50, 2x cap). Idle/menu draws reuse the last processed
+>   frame. Offscreen control: `prismshade_overlay_manual`
+>   (`windows/tests/MSOverlayManualTest.cpp`). The old ReShade `render_effects` /
+>   automatic-Present notes below describe the previous host and are historical. Live
+>   measurement of the 2026-12-19 manual path is not recorded here.
+> - **Automated overlay frame-path coverage:** the earlier "no automated test covers the
+>   overlay frame path" statement below is superseded in part; `prismshade_overlay_manual`
+>   now offscreen-tests the paired colour/depth import, raw pass, engine manual post-FX
+>   chain, idle reuse, cropped scene rect and stale import. It still does not cover a live
+>   capture/client session.
+> - **Output scale:** sharpen-only at the game window's resolution; the swapchain no
+>   longer grows to `outputHeight`.
+> - **Open issues still current:** depth with a game/upscaler-owned depth buffer;
+>   live verification of the parked-depth pairing and manual post-FX frame generation;
+>   the overlay frame path has no automated live-capture test; the unsigned installer
+>   and AV false positives; menu clipping reports; effects-install collection failures;
+>   no hardware ray tracing. See
+>   [ARCHITECTURE-2026-12-19-new-engine.md](ARCHITECTURE-2026-12-19-new-engine.md)
+>   for the current pipeline and limits.
+
+Historical orientation after the 2026-12-14 performance fix pass: the live state was
+summarised in "Current after 2026-12-14 performance fix pass" below; older
+descriptions that the overlay or logging changes superseded are kept as history and
+marked inline.
 
 ## Blocking — need a report from an affected machine
 
@@ -90,18 +135,29 @@ This is sharpening at game-window resolution, not supersampling.
 
 ### 6. Frame generation is a cross-fade
 
-It blends the previous frame at 0.5, capped at 2×. Not motion compensation; fast
-motion shows a double image. Documented in the plan, stated in the UI. The interpolated
-Present is issued before every newly imported client frame (2× client rate: 240 fps on
-a 120 fps client, with higher-refresh displays taking the full stream); an idle draw of
-a frame already presented is not duplicated (`frame-gen-now=0` only when that draw did
-not interpolate). With ReShade effects on, the overlay now renders the chain once per
-client frame into a post-FX target via the add-on's manual `render_effects` export and
-suppresses ReShade's automatic Present chain for both Presents; duplicate idle/menu
-draws reuse the last processed frame. `previousColor_` exists only on the
-automatic-Present fallback while frame generation is enabled and is copied per frame;
-the manual path ping-pongs the processed post-FX targets instead, and the interpolated
-present keeps the previous depth (`depthKeepState_`).
+**Current (2026-12-19 own-engine path).** Frame generation remains a 50/50 cross-fade
+between two frames, capped at 2×, not motion compensation; fast motion shows a double
+image. With the own engine attached, `MSOverlayRender::draw` uses the manual post-FX
+path when `frameGeneration_` is on and `PrismShadeDrawFrameTo` is available: the raw
+client scene and its paired depth are drawn into `postFxTexture_[current]` (depth
+written into `outputDepth_`), the client colour key is released, the engine chain runs
+once per new client frame into that target via `PrismShadeDrawFrameTo`, then the
+interpolated Present cross-fades the two already-processed `postFxView_` targets with
+depth disabled and the real Present shows the newest processed target. The menu is
+drawn on both Presents. Idle/menu draws reuse the last processed frame without calling
+the chain; `frame-gen-now=0` only when a draw did not interpolate. If the engine frame
+entry is present but `ensure_postfx_targets()` fails, the non-manual path disables
+interpolation (`drawFrame_ != nullptr`) so colour and depth stay paired. Offscreen
+control: `prismshade_overlay_manual`. No live measurement of this 2026-12-19 manual
+path is recorded in this repository; the earlier 2026-12-14 live frame-generation
+numbers below were for the previous ReShade-hosted path.
+
+**Historical (ReShade-host):** the overlay rendered the chain once per client frame
+into a post-FX target via the add-on's manual `render_effects` export and suppressed
+ReShade's automatic Present chain for both Presents; `previousColor_` existed only on
+the automatic-Present fallback while frame generation was enabled and was copied per
+frame. `depthKeepState_` kept previous depth on interpolated Presents; the manual path
+ping-ponged processed post-FX targets instead.
 Output scale and frame generation are independent controls: selecting output scale in
 the launcher no longer forces frame generation on; only the combined Quality enhancer
 switch sets both. The 2026-12-14 pass live-verified sharpen-only output scaling
@@ -112,8 +168,10 @@ effects off (present 236 fps for a 118 fps client), and with ReShade effects on
 ### 7. The offline renderer resamples, it does not run effects
 
 `prismshade-render.exe` decodes, resamples (box down / bilinear + unsharp up), encodes
-and carries the depth sidecar. It cannot execute a ReShade `.ini`, because ReShade has
-no offline entry point. The preset name is carried into `render.json` only.
+and carries the depth sidecar. It still does not load a preset or run the FX chain; the
+preset name is carried into `render.json` only. The own engine now has a real compiler
+and offscreen runtime (`windows/engine/tools/MSFxCompile.cpp`,
+`prismfx-runtime-test`), but the take renderer is wired only to resampling.
 
 ### 8. `validated=0` with `shared=1`
 
@@ -152,8 +210,10 @@ and ellipsis discipline on long labels.
   time of writing), including new tests added with the 2026-12-14 pass. The old
   `Shaders/Color.fx` failure was the test comparing a Windows backslash path against a
   slash string, not a staging bug.
-- No automated test covers the overlay frame path: it needs a GPU and a live capture.
-  The depth probe, the recorder and the colour scaler do have tests.
+- No automated test covers a live overlay frame capture path (GPU + live client needed).
+  The offscreen `prismshade_overlay_manual` / `prismshade_color_ring` controls cover the
+  paired shared ring, raw pass, manual post-FX chain and idle reuse without Roblox. The
+  depth probe, the recorder and the colour scaler do have tests.
 - `tools/stage-test-kit.ps1` is still run by hand between builds. Every packaging
   script copies the kit, so a stale staging folder can ship a stale binary — that is
   exactly how the depth stub went out with two exports missing.
@@ -203,13 +263,18 @@ it, and nothing in it belongs to the person.
 
 - The catalog installer writes `user-effects\Shaders\...`, `Textures\...` and
   `Licenses\...`. **Import .fx** writes loose `.fx`/`.fxh` files at the folder's root.
-- This ReShade resolves `EffectSearchPaths` and `TextureSearchPaths` as **one glob**
-  each. The two-entry form (`...\Shaders\**;...\user-effects\**`) failed as a single
-  path with error 123. Current defaults repair both settings to a single unquoted glob
-  (`.\reshade-shaders\Shaders\**`, `.\reshade-shaders\Textures\**`) in the launcher,
-  controller and kit installer, with errors 123 and missing-texture errors at zero in
-  the live check. The controller still mirrors `user-effects` into the kit so one
-  glob finds everything.
+- **Current host:** the own engine reads `PrismShadeEngine.ini` (not ReShade.ini) and
+  resolves each search-path key against the config folder; the launcher writes single
+  unquoted globs (`.\prismshade-shaders\Shaders\**`,
+  `.\prismshade-shaders\Textures\**`) and the controller mirrors `user-effects` into
+  the kit search tree. The old ReShade error-123 note below is historical.
+- (Historical) This ReShade resolves `EffectSearchPaths` and `TextureSearchPaths` as
+  **one glob** each. The two-entry form (`...\Shaders\**;...\user-effects\**`) failed as
+  a single path with error 123. Current defaults repair both settings to a single
+  unquoted glob (`.\reshade-shaders\Shaders\**`,
+  `.\reshade-shaders\Textures\**`) in the launcher, controller and kit installer, with
+  errors 123 and missing-texture errors at zero in the live check. The controller still
+  mirrors `user-effects` into the kit so one glob finds everything.
 - The controller mirrors `user-effects\Shaders` to `kit\reshade-shaders\Shaders\User`
   and `user-effects\Textures` to `...\Textures\User`, and loose files to
   `...\Shaders\Imported`, once per session. Files are **hard-linked** where the

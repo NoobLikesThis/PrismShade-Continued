@@ -86,9 +86,17 @@ ComPtr<ID3D11Texture2D> gCandidate;
 int gCandidateScore = 0;
 std::uint64_t gCandidateFrame = 0;
 std::uint64_t gSampleFrame = 0;
+// The game binds the same depth view for most of a frame; re-reading its
+// description on every OMSetRenderTargets call is pure render-thread overhead.
+// Holding a reference pins the pointer identity so an address cannot be reused.
+ComPtr<ID3D11DepthStencilView> gLastConsideredView;
+int gLastConsideredScore = 0;
+UINT gLastConsideredChainWidth = 0;
+UINT gLastConsideredChainHeight = 0;
 
 void **gSwapchainTable = nullptr;
 void **gSwapchainObjectTable = nullptr;
+ComPtr<IDXGISwapChain> gSwapchainObject;
 void *gOriginalPresent = nullptr;
 
 void **gFactoryTable = nullptr;
@@ -197,9 +205,22 @@ int depth_score(const D3D11_TEXTURE2D_DESC &description, UINT swapWidth, UINT sw
 
 // The view the client bound this call.  Re-selecting only on a strictly better
 // score keeps a 2048x2048 cascade from displacing the 1920x1080 scene buffer.
+void reset_considered_depth()
+{
+   gLastConsideredView.Reset();
+   gLastConsideredScore = 0;
+   gLastConsideredChainWidth = 0;
+   gLastConsideredChainHeight = 0;
+}
+
 void consider_depth(ID3D11DepthStencilView *view)
 {
    if (view == nullptr || !gDevice) return;
+   const UINT chainWidth = gSwapWidth.load(std::memory_order_relaxed);
+   const UINT chainHeight = gSwapHeight.load(std::memory_order_relaxed);
+   if (view == gLastConsideredView.Get()
+       && chainWidth == gLastConsideredChainWidth && chainHeight == gLastConsideredChainHeight
+       && !(gCandidate == nullptr && gLastConsideredScore > 0)) return;
    D3D11_DEPTH_STENCIL_VIEW_DESC viewDescription{};
    view->GetDesc(&viewDescription);
    if (viewDescription.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D) return;
@@ -214,11 +235,13 @@ void consider_depth(ID3D11DepthStencilView *view)
    UINT swapHeight = 0;
    // Shape is recorded when the chain is attached; reading it here would put the
    // Present path back on a call the render thread already owns.
-   const UINT chainWidth = gSwapWidth.load(std::memory_order_relaxed);
-   const UINT chainHeight = gSwapHeight.load(std::memory_order_relaxed);
    swapWidth = chainWidth != 0 ? chainWidth : description.Width;
    swapHeight = chainHeight != 0 ? chainHeight : description.Height;
    const int score = depth_score(description, swapWidth, swapHeight);
+   gLastConsideredView = view;
+   gLastConsideredScore = score;
+   gLastConsideredChainWidth = chainWidth;
+   gLastConsideredChainHeight = chainHeight;
    if (score == 0) return;
    static bool selectionTraced = false;
    if (score > gCandidateScore) {
@@ -372,6 +395,31 @@ bool sample_bound_depth()
       depth.Get(), gFrame.load(std::memory_order_relaxed));
 }
 
+// Owner module of a PSSetShader caller. GetModuleHandleExW takes the loader lock
+// and a frame sets shaders from a handful of sites, so remember caller->module.
+struct CallerModule {
+   void *caller = nullptr;
+   HMODULE owner = nullptr;
+};
+constexpr std::size_t kCallerModuleSlots = 32;
+CallerModule gCallerModules[kCallerModuleSlots]{};
+
+HMODULE module_of_caller(void *caller)
+{
+   const auto key = reinterpret_cast<std::uintptr_t>(caller);
+   CallerModule &slot = gCallerModules[(key >> 2) % kCallerModuleSlots];
+   if (slot.caller == caller && slot.owner != nullptr) return slot.owner;
+   HMODULE owner = nullptr;
+   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+         | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+         reinterpret_cast<LPCWSTR>(caller), &owner) || owner == nullptr) {
+      return nullptr;
+   }
+   slot.caller = caller;
+   slot.owner = owner;
+   return owner;
+}
+
 void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11PixelShader *shader,
    ID3D11ClassInstance *const *classInstances, UINT classInstanceCount)
 {
@@ -382,12 +430,8 @@ void STDMETHODCALLTYPE hook_set_shader(ID3D11DeviceContext *context, ID3D11Pixel
    // sky-pass cluster is built from.
    void *caller = PS_RETURN_ADDRESS();
    if (caller == nullptr) return;
-   HMODULE owner = nullptr;
-   if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
-         | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-         reinterpret_cast<LPCWSTR>(caller), &owner) || owner == nullptr) {
-      return;
-   }
+   HMODULE owner = module_of_caller(caller);
+   if (owner == nullptr) return;
    prismshade::windows::ShaderCallSite site{};
    site.module = reinterpret_cast<std::uintptr_t>(owner);
    site.rva = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(caller)
@@ -450,8 +494,6 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
 
 // Exchanges a swapchain's table for ours so Present and the shader hook can be
 // installed, and remembers the client's table for teardown.
-bool attach_swapchain(IDXGISwapChain *swap);
-
 HRESULT STDMETHODCALLTYPE hook_create_swap_chain(IDXGIFactory *factory, IUnknown *device,
    DXGI_SWAP_CHAIN_DESC *description, IDXGISwapChain **swapchain)
 {
@@ -496,6 +538,7 @@ bool attach_swapchain(IDXGISwapChain *swap)
          return false;
       }
       gSwapchainObjectTable = object_table(swap);
+      gSwapchainObject = swap;
       gOriginalPresent = gSwapchainObjectTable[kPresentSlot];
       table[kPresentSlot] = reinterpret_cast<void *>(&hook_present);
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(swap), static_cast<void *>(table));
@@ -532,6 +575,7 @@ bool attach_swapchain(IDXGISwapChain *swap)
    gDevice = device;
    gContext = context;
    gCluster.reset();
+   reset_considered_depth();
    return true;
 }
 
@@ -627,11 +671,25 @@ void proxy_stop()
       VirtualFree(gContextTable, 0, MEM_RELEASE);
       gContextTable = nullptr;
    }
+   if (gSwapchainObjectTable != nullptr && gSwapchainObject.Get() != nullptr) {
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gSwapchainObject.Get()),
+         static_cast<void *>(gSwapchainObjectTable));
+      gSwapchainObjectTable = nullptr;
+      gSwapchainObject.Reset();
+   }
    if (gSwapchainTable != nullptr) {
       VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
       gSwapchainTable = nullptr;
    }
    prismshade::windows::proxy_effects_shutdown();
+   gLastConsideredView.Reset();
+   gLastConsideredScore = 0;
+   gLastConsideredChainWidth = 0;
+   gLastConsideredChainHeight = 0;
+   gCandidate.Reset();
+   gCandidateScore = 0;
+   gCandidateFrame = 0;
+   gSampleFrame = 0;
    gDevice.Reset();
    gContext.Reset();
    proxy_depth_close();
@@ -791,7 +849,7 @@ extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void 
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context)) ? 1 : 0;
 }
 
-extern "C" extern "C" __declspec(dllexport) void PrismShadeShutdownEngine()
+extern "C" __declspec(dllexport) void PrismShadeShutdownEngine()
 {
    prismshade::windows::proxy_effects_shutdown();
 }

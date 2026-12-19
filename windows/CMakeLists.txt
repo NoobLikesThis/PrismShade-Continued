@@ -428,7 +428,6 @@ endif()
    target_compile_definitions(prismshade_imgui PUBLIC ImTextureID=ImU64)
 
    add_library(PrismShadeAddon SHARED addon/MSMenu.cpp addon/MSMenuShell.cpp addon/MSMenuTheme.cpp
-      proxy/MSProxyDepth.cpp
       addon/MSCompat.cpp addon/MSMenuHost.cpp
       addon/MSWidgets.cpp addon/MSSystemStats.cpp "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc")
    set_target_properties(PrismShadeAddon PROPERTIES PREFIX "" OUTPUT_NAME "PrismShade" SUFFIX ".addon")

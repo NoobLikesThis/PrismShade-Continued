@@ -25,14 +25,11 @@
 #include <string>
 #include <vector>
 
+#include "../../windows/bridge/MSBridgeLayout.h"
+
 using Microsoft::WRL::ComPtr;
 
 namespace {
-
-constexpr std::uintptr_t kGpuHandle = 0x16D0;
-constexpr std::uintptr_t kColourHandle = 0x1DC0;
-constexpr std::uintptr_t kColourDepthHandle = 0x1E40;
-constexpr std::uintptr_t kPairDebug = 0x1E48;
 
 struct Bridge {
    HANDLE process = nullptr;
@@ -81,23 +78,25 @@ Snapshot read_snapshot(const Bridge &bridge)
    Snapshot s{};
    std::uint64_t colour[8]{};
    for (int attempt = 0; attempt < 64; ++attempt) {
-      if (!bridge.read(kColourHandle, colour, sizeof(colour))) return s;
+      if (!bridge.read(psbridge::kColourHandle, colour, sizeof(colour))) return s;
       std::uint64_t again[5]{};
-      if (!bridge.read(kColourHandle, again, sizeof(again))) return s;
+      if (!bridge.read(psbridge::kColourHandle, again, sizeof(again))) return s;
       if (std::memcmp(colour, again, sizeof(again)) != 0) continue;
       std::uint64_t paired = 0, pairedAgain = 0;
-      if (!bridge.read_u64(kColourDepthHandle, paired) || !bridge.read_u64(kColourDepthHandle, pairedAgain)
+      if (!bridge.read_u64(psbridge::kColourDepthHandle, paired)
+          || !bridge.read_u64(psbridge::kColourDepthHandle, pairedAgain)
           || paired != pairedAgain) continue;
       std::uint64_t gpu[4]{}, gpuAgain[4]{};
-      if (!bridge.read(kGpuHandle, gpu, sizeof(gpu)) || !bridge.read(kGpuHandle, gpuAgain, sizeof(gpuAgain))
+      if (!bridge.read(psbridge::kGpuHandle, gpu, sizeof(gpu))
+          || !bridge.read(psbridge::kGpuHandle, gpuAgain, sizeof(gpuAgain))
           || std::memcmp(gpu, gpuAgain, sizeof(gpu)) != 0) continue;
       std::uint64_t frameAgain = 0;
-      if (!bridge.read_u64(kColourHandle + 24, frameAgain) || frameAgain != colour[3]) continue;
+      if (!bridge.read_u64(psbridge::kColourFrame, frameAgain) || frameAgain != colour[3]) continue;
       if (gpu[3] != colour[3] || gpu[0] != paired) continue;
       if (colour[7] != 0 && colour[7] != colour[3]) continue;
       std::memcpy(s.colour, colour, sizeof(colour));
       s.pairedDepth = paired;
-      bridge.read(kPairDebug, s.pairDebug, sizeof(s.pairDebug));
+      bridge.read(psbridge::kPairDebug, s.pairDebug, sizeof(s.pairDebug));
       s.valid = true;
       return s;
    }

@@ -1,14 +1,31 @@
 # PrismShade Windows
 
-The current single-EXE delivery prepares its kit automatically and opens the launcher.
-See [single-EXE delivery](bootstrap/README.md) for packaging and native verification.
-The detailed notes below also cover raw dev kits.
+> **Historical record (2026-10, window-capture / ReShade-hosted port).** This file is kept
+> for history and does not describe the current build. For the current architecture at
+> `3fe34be` (2026-12-19) see
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../docs/ARCHITECTURE-2026-12-19-new-engine.md).
+>
+> Current in one paragraph: the launcher (`PrismShade.exe`) extracts the kit and arms the
+> mapped client stub (`graphics_cache.dll`, target `PrismShadeDepthStub`) through
+> `prismshade-injector.exe mapdisguised` + `patchom`. The stub publishes client colour and
+> paired depth into shared rings through the bridge page. The overlay hosts the own D3D11
+> engine (`PrismShadeEngine.dll` / the kit's `dxgi.dll`) and `PrismShade.addon`; no ReShade
+> runtime or installed PrismShade is used. Window capture remains only a fallback colour
+> source. Statements below such as "nothing is loaded into Roblox", "capture is window
+> capture only", "depth effects cannot work", "PrismShade must be installed", and "the
+> subsystem state is pending" are historical. Build commands remain useful; the CTest set
+> is defined by `windows/CMakeLists.txt` and `windows/engine/CMakeLists.txt` rather than
+> the old counts below.
 
-Status: working over Roblox since 2026-10-13. `overlay.exe` captures the Roblox window from
-outside its process, the installed PrismShade runs effects on those frames, `PrismShade.addon`
-draws the menu over the game, and switching Effects off and on visibly changed the image in
-a live session. Nothing is loaded into Roblox. Depth effects cannot work on this path and
-the menu says so. NVIDIA filter recognition is still untested.
+The current single-EXE delivery prepares its kit automatically and opens the launcher.
+See [single-EXE delivery](bootstrap/README.md) and
+[the architecture](../docs/ARCHITECTURE-2026-12-19-new-engine.md) for the current packaging
+and runtime path.
+
+Status at the time of this historical record (2026-10-13): `overlay.exe` captured the
+Roblox window from outside its process, an installed PrismShade ran effects on those
+frames, and `PrismShade.addon` drew the menu. That was the window-capture/ReShade path,
+not the current own-engine and paired client colour/depth path.
 
 The kit is x64 cross-compiled and, since 2026-10-12, built and verified with MSVC on
 Windows 11 against its own synthetic host. PrismShade 6.8.0 loaded `PrismShade.addon` into the
@@ -98,7 +115,7 @@ projection, scene ownership and PrismShade depth selection still require visual 
 No projection or camera values are synthesized.
 
 The PrismShade menu is a PrismShade add-on, `PrismShade.addon`, loaded by the installed PrismShade
-beside `overlay.exe` ([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-prism-add-on.md)).
+beside `overlay.exe` ([ADR 0036](../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)).
 It draws the macOS simple view as its own window on the overlay key: a sidebar with Home,
 Settings, About and the engine's status, and beside it the preset picker, one switch per
 effect, each effect's settings, a search and a list to add more, in the macOS theme with its
@@ -131,8 +148,7 @@ Studio 2022 C++/Windows SDK. From the repository root in PowerShell:
 ./tools/msdev.ps1 windows package
 ```
 
-The x64 Release build uses `/W4 /WX` and a static C++ runtime. Verification runs twenty-one CTest entries: nine portable and twelve native controls,
-then repository consistency through `tools/verify_repository.py`.
+The x64 Release build uses `/W4 /WX` and the runtime configured in `windows/CMakeLists.txt`. Verification runs the CTest entries defined in `windows/CMakeLists.txt` (and the engine subproject's tests) and then repository consistency through `tools/verify_repository.py`; historical test counts are not kept here.
 The GPU controls inject their own synthetic host, never Roblox, and do not register startup.
 Binaries are in `out/windows-x64/artifacts/`; logs include `verification.txt` and
 `Testing/Temporary/LastTest.log` in that build directory.

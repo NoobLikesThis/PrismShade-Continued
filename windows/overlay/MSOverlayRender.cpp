@@ -22,32 +22,28 @@ static DXGI_FORMAT color_format(TextureFormat format)
 
 namespace {
 OverlayRender *gLive = nullptr;
-using AddonRenderEffectsFn = int (__cdecl *)(void *, void *, int);
-using AddonEffectsEnabledFn = int (__cdecl *)(void);
-using AddonEffectsRunsFn = unsigned long long (__cdecl *)(void);
-AddonRenderEffectsFn gAddonRenderEffects = nullptr;
-AddonEffectsEnabledFn gAddonEffectsEnabled = nullptr;
-AddonEffectsRunsFn gAddonEffectsRuns = nullptr;
 
-void resolve_addon_api()
+double qpc_frequency()
 {
-   if (gAddonRenderEffects != nullptr) return;
-   HMODULE module = GetModuleHandleW(L"PrismShade.addon");
-   if (module == nullptr) module = GetModuleHandleW(L"PrismShade.addon64");
-   if (module == nullptr) return;
-   gAddonEffectsEnabled = reinterpret_cast<AddonEffectsEnabledFn>(
-      GetProcAddress(module, "PrismShadeAddonEffectsEnabled"));
-   gAddonEffectsRuns = reinterpret_cast<AddonEffectsRunsFn>(
-      GetProcAddress(module, "PrismShadeAddonEffectsRuns"));
-   const auto render = reinterpret_cast<AddonRenderEffectsFn>(
-      GetProcAddress(module, "PrismShadeAddonRenderEffects"));
-   if (render != nullptr && gAddonEffectsEnabled != nullptr) gAddonRenderEffects = render;
+   static const double frequency = [] {
+      LARGE_INTEGER value{};
+      QueryPerformanceFrequency(&value);
+      return static_cast<double>(value.QuadPart != 0 ? value.QuadPart : 1);
+   }();
+   return frequency;
 }
 }
 
 OverlayRender::~OverlayRender()
 {
    if (gLive == this) gLive = nullptr;
+   // The addon is unloaded with the engine; never keep pointers into it or into
+   // an engine instance that has been shut down across a renderer recreate.
+   drawFrame_ = nullptr;
+   drawFrameTo_ = nullptr;
+   usesDepth_ = nullptr;
+   drawMenu_ = nullptr;
+   releaseTargets_ = nullptr;
    release_held_colour();
    if (ring_ != nullptr) {
       UnmapViewOfFile(ring_);
@@ -63,11 +59,6 @@ ID3D11ShaderResourceView *overlay_depth_shader_view()
 {
    if (gLive == nullptr) return nullptr;
    return gLive->depth_shader_view();
-}
-
-std::uint64_t OverlayRender::effects_runs() const
-{
-   return gAddonEffectsRuns != nullptr ? gAddonEffectsRuns() : 0;
 }
 
 // PrismShade is loaded into this process, so its add-on can resolve this export and
@@ -419,6 +410,9 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
       }
       return true;
    }
+   // The engine runtime and the addon cache views of back-buffer 0; DXGI refuses
+   // ResizeBuffers while any of them is alive. Release them before the swap chain.
+   if (releaseTargets_ != nullptr) releaseTargets_();
    reset_postfx_targets();
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
@@ -472,17 +466,6 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // generation blends against a private copy of the last frame (no CPU
    // readback, so the client's key is never waited on).
    clientColour_ = true;
-   // With frame generation on, the manual post-FX path reuses its processed
-   // frame for duplicate passes (menu refresh): no need to take the keyed mutex
-   // again for a frame that is already loaded.
-   resolve_addon_api();
-   const bool manualEffects = frameGeneration_ && gAddonRenderEffects != nullptr
-      && gAddonEffectsEnabled != nullptr && gAddonEffectsEnabled() != 0;
-   if (manualEffects && frame.index == copiedIndex_ && color_ && colorView_
-       && generation_ == frame.generation && session_ == frame.session) {
-      ++importOk_;
-      return true;
-   }
    // A stale or invalid frame must still give the key back: the one from the
    // last draw is held here, and the client cannot write that slot without it.
    // Once the key is released the cached surface views must not be sampled
@@ -631,11 +614,9 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // The source is the client's colour size: when the swap chain renders larger
    // (outputHeight), upscale_ turns on and the pass sharpens the enlargement.
    set_source_size(frame.colorWidth, frame.colorHeight);
-   resolve_addon_api();
-   // The manual post-effect path keeps the previous PrismShade-processed frame;
-   // the raw shared colour copy is only needed by the automatic-Present fallback.
-   const bool manualPath = (gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
-      && gAddonEffectsEnabled() != 0) || (frameGeneration_ && drawFrameTo_ != nullptr);
+   // The manual post-effect path keeps the previous processed frame; the raw
+   // shared colour copy is only needed by the automatic-Present fallback.
+   const bool manualPath = frameGeneration_ && drawFrameTo_ != nullptr;
    if (frameGeneration_ && !manualPath) {
       ensure_previous_color();
    } else {
@@ -748,12 +729,10 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    // and the manual post-effect path is not keeping the processed history.
    ID3D11ShaderResourceView *empty[] = {nullptr, nullptr, nullptr};
    context_->PSSetShaderResources(0, 3, empty);
-   resolve_addon_api();
-   const bool manualPostFx = gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
-      && gAddonEffectsEnabled() != 0;
-   if (frameGeneration_ && color_ && !manualPostFx) {
+   const bool manualPath = frameGeneration_ && drawFrameTo_ != nullptr;
+   if (frameGeneration_ && color_ && !manualPath) {
       if (ensure_previous_color()) context_->CopyResource(previousColor_.Get(), color_.Get());
-   } else if (!manualPostFx) {
+   } else {
       previousColorView_.Reset();
       previousColor_.Reset();
    }
@@ -813,25 +792,25 @@ bool OverlayRender::interpolation_safe()
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(motionStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
    const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
-   std::vector<std::uint8_t> current(rowBytes * height, 0);
+   motionCurrent_.resize(rowBytes * height);
    for (UINT y = 0; y < height; ++y) {
-      std::memcpy(current.data() + rowBytes * y,
+      std::memcpy(motionCurrent_.data() + rowBytes * y,
          static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
          rowBytes);
    }
    context_->Unmap(motionStaging_.Get(), 0);
 
-   if (haveMotion_ && previousMotion_.size() == current.size()) {
+   if (haveMotion_ && previousMotion_.size() == motionCurrent_.size()) {
       double total = 0.0;
-      for (std::size_t index = 0; index < current.size(); ++index) {
-         total += std::abs(static_cast<int>(current[index]) - static_cast<int>(previousMotion_[index]));
+      for (std::size_t index = 0; index < motionCurrent_.size(); ++index) {
+         total += std::abs(static_cast<int>(motionCurrent_[index]) - static_cast<int>(previousMotion_[index]));
       }
-      motion_ = static_cast<float>(total / static_cast<double>(current.size()));
+      motion_ = static_cast<float>(total / static_cast<double>(motionCurrent_.size()));
    } else {
       motion_ = 255.0f;
    }
 
-   previousMotion_.swap(current);
+   previousMotion_.swap(motionCurrent_);
    haveMotion_ = true;
    return motion_ <= 1.5f;
 }
@@ -990,20 +969,19 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    const std::uint32_t outHeight = colorDesc.Height;
    const bool sameSize = header.width == outWidth && header.height == outHeight;
    const float *source = pixels.data();
-   std::vector<float> resampled;
    if (!sameSize) {
-      resampled.resize(static_cast<std::size_t>(outWidth) * outHeight);
+      depthResample_.resize(static_cast<std::size_t>(outWidth) * outHeight);
       for (std::uint32_t y = 0; y < outHeight; ++y) {
          const std::uint32_t sourceY = std::min(header.height - 1,
             static_cast<std::uint32_t>(static_cast<std::uint64_t>(y) * header.height / outHeight));
          for (std::uint32_t x = 0; x < outWidth; ++x) {
             const std::uint32_t sourceX = std::min(header.width - 1,
                static_cast<std::uint32_t>(static_cast<std::uint64_t>(x) * header.width / outWidth));
-            resampled[static_cast<std::size_t>(y) * outWidth + x]
+            depthResample_[static_cast<std::size_t>(y) * outWidth + x]
                = pixels[static_cast<std::size_t>(sourceY) * header.width + sourceX];
          }
       }
-      source = resampled.data();
+      source = depthResample_.data();
    }
 
    D3D11_TEXTURE2D_DESC descriptor{};
@@ -1567,13 +1545,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          probe_.tick(device_.Get(), context_.Get(), vertex_.Get(), depthInput);
       }
    }
-   resolve_addon_api();
-   const bool addonEffectsOn = gAddonRenderEffects != nullptr && gAddonEffectsEnabled != nullptr
-      && gAddonEffectsEnabled() != 0;
    // If frame generation was switched on after the last import, create and seed
    // the previous-colour copy lazily now that the client key is held.
    const bool manualFrameGen = frameGeneration_ && drawFrameTo_ != nullptr;
-   if (frameGeneration_ && clientColour_ && color_ && heldColour_ && !addonEffectsOn && !manualFrameGen) {
+   if (frameGeneration_ && clientColour_ && color_ && heldColour_ && !manualFrameGen) {
       ensure_previous_color();
    }
    ID3D11RenderTargetView *output = output_.Get();
@@ -1733,15 +1708,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       {
          LARGE_INTEGER presentStart{};
          LARGE_INTEGER presentEnd{};
-         LARGE_INTEGER frequency{};
          QueryPerformanceCounter(&presentStart);
          lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
          QueryPerformanceCounter(&presentEnd);
-         QueryPerformanceFrequency(&frequency);
-         presentCallMs_ = frequency.QuadPart != 0
-            ? static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
-               / static_cast<double>(frequency.QuadPart)
-            : 0.0;
+         presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+            / qpc_frequency();
       }
       if (SUCCEEDED(lastResult_)) ++presented_;
       if (!reuseLatest) {
@@ -1848,12 +1819,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       QueryPerformanceCounter(&presentStart);
       lastResult_ = swap_->Present(waitForRefresh ? 1 : 0, 0);
       QueryPerformanceCounter(&presentEnd);
-      LARGE_INTEGER frequency{};
-      QueryPerformanceFrequency(&frequency);
-      presentCallMs_ = frequency.QuadPart != 0
-         ? static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
-            / static_cast<double>(frequency.QuadPart)
-         : 0.0;
+      presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+         / qpc_frequency();
    }
    if (SUCCEEDED(lastResult_)) ++presented_;
    lastDrawnSequence_ = colorSequence_;

@@ -1,5 +1,20 @@
 # The client boundary — depth only, everything else outside
 
+> **Historical / superseded (current version: `new-engine` @ `3fe34be`, 2026-12-19).**
+> This document records the earlier 2026-11 client boundary, when the client carried
+> only depth and colour came from window capture. It is no longer the rule for the
+> current build. On the supported path the launcher maps the disguised stub
+> (`graphics_cache.dll` = `PrismShadeDepthStub`) into the client and the stub publishes
+> **client colour and paired depth** into shared rings through the bridge page; the
+> overlay imports that pair and hosts the own D3D11 engine (`PrismShadeEngine.dll` /
+> kit `dxgi.dll`) and `PrismShade.addon`. No ReShade runtime, producer DLL, or menu is
+> loaded into the client. Window capture remains only a fallback colour source. See
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../ARCHITECTURE-2026-12-19-new-engine.md)
+> for the current boundary, delivery route, hook tables, ring protocol and pairing.
+> Statements below about "depth only", "colour is window capture", "nothing is loaded
+> into Roblox", and `graphics_cache.dll` provenance are historical; in particular
+> `tools/build-spoofed.ps1` now stages the stub from the plain build tree.
+
 Written so the split can be read backwards later, in particular to put colour back
 into the client without rediscovering why it was taken out.
 

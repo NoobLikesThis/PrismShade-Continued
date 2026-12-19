@@ -1,30 +1,41 @@
 # PrismShade add-on
 
-`PrismShade.addon` is the Windows menu: the macOS overlay's simple view as the add-on's own
-window, drawn through the PrismShade that the tester installs into `overlay.exe`, with PrismShade's
-own window as the advanced view. [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-prism-add-on.md)
-records why it is an add-on rather than a second interface in the overlay process, and
-[ADR 0037](../../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md) why the simple
-view is a window of its own rather than a tab in PrismShade's.
+> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** `PrismShade.addon` is the
+> own-engine in-overlay menu: the engine module (`PrismShadeEngine.dll` / kit `dxgi.dll`)
+> loads it and calls the `PrismShadeMenu*` host exports; `windows/addon/MSCompat.cpp`
+> implements the small `prism::` API the ported menu uses over `MSEffectRuntime`. It is
+> not loaded by an installed PrismShade or ReShade. No external PrismShade advanced
+> window exists on this path (`effect_runtime::open_overlay` returns false), and
+> texture-variable enumeration/bindings and screenshots are stubbed. The paragraphs below
+> about PrismShade 6.8.0 loading the add-on, the ReShade add-on API, the external depth
+> host and the advanced view are the earlier history. See
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md).
+
+`PrismShade.addon` is the Windows menu: the ported macOS simple view drawn through the
+own engine host in the overlay process. Older history: [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)
+recorded the earlier ReShade add-on decision, and
+[ADR 0037](../../docs/adr/0037-the-simple-view-is-the-add-ons-own-window.md) recorded the
+simple view as its own window.
 
 | File | Responsibility |
 | --- | --- |
 | `MSMenuModel.{h,cpp}` | Which techniques the preset lists, which widget a uniform draws with, preset folder listing, whether a file chosen for import is a preset and the name its copy takes, which preset a new presets folder loads, the Keybinds card's shortcuts and how a changed one stays in step with `PrismShadeEngine.ini`, removing a technique from the list and moving one in the render order, the search filter, the empty notices, the reader for PrismShade's string getters, the names of PrismShade's key chords, the frame rate meter, the graphics engines' load per process and the FPS readout's corner placement. Portable and unit tested. |
 | `MSEffectFiles.{h,cpp}` | PrismShade's effect search paths and the `.fx` files in them, found as PrismShade finds them; the file names it loads from more than one folder and the copy of each to keep; moving the extra copies aside and back with a record of each move. Portable and unit tested. |
 | `MSMenuPrefs.{h,cpp}` | `PrismShade.ini` beside the add-on: accent and whether it applies, tone, window opacity, corner roundness, size, drag-as-slider, compact rows, the chosen view, the window's position and size, the shortcuts chosen in the Keybinds card, the average FPS readout and its corner, and the overlay's frame rate limit. Portable and unit tested. |
-| `MSPrismShadeWidgets.{h,cpp}` | PrismShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
+| `MSWidgets.{h,cpp}` | PrismShade's overlay widgets as the macOS overlay translates them, through public ImGui calls. |
 | `MSMenuTheme.{h,cpp}` | PrismShade's default style with the accent on every highlight, the palette roles, and the scope that pushes them over PrismShade's style for the window. |
 | `MSMenuShell.{h,cpp}` | The window's shell: tonal backdrop and accent flare, tone surfaces, the logo mark and brand block, the top strip with its close bubble, vector navigation icons, the status chip, effect rows and their settings bubble, chips, pill switches, checklist/checkbox/chevron/slider/swatch vector controls, tonal cards, the Look card, shortcut, choice, folder and tool rows, the Activity stat tiles and graph, empty/loading states, the button and the FPS readout over the game, through ImGui's draw list. Every corner follows the roundness preference and every row the density. |
 | `MSSystemStats.{h,cpp}` | Processor, graphics and memory load for the system, the game and the overlay, sampled once a second on a thread of its own while the Performance page asks. |
-| `MSMenu.{h,cpp}` | The simple window (top strip, Effects, Activity, Customize, About, footer), the frame rates and the overlay's frame pacing, the Import custom presets picker, the Keybinds card and the shortcuts it handles until PrismShade next starts, the Folders card, the Simple view tab in PrismShade's window, and the overlay key takeover, over `prism::api::effect_runtime`. |
-| `MSAddonEntry.cpp` | `AddonInit`, `AddonUninit`, the events and overlay the add-on registers, the font and tutorial defaults, and the name exports PrismShade reads. |
-| `MSAddonVersion.rc.in` | The version resource PrismShade shows beside the add-on's name; CMake fills its numbers. |
-| `MSMenuImGui.h` | The one include of `imgui.h` and `prism.hpp`, in the order PrismShade requires. |
-| `MSMenuIcons.h` | The Fork Awesome glyphs PrismShade's font carries. |
+| `MSMenu.{h,cpp}` | The own-engine menu window (Effects/Home, Performance, Settings, About, optional DLSS 5), frame rates and overlay frame pacing, Import custom presets picker, Keybinds card, Folders/duplicates card, and overlay key takeover, over `prism::api::effect_runtime` (compatibility layer). |
+| `MSMenuHost.{h,cpp}` | The current host contract and exports: `PrismShadeMenuInit`, `PrismShadeMenuRender`, `PrismShadeMenuShutdown`, `PrismShadeMenuReleaseTargets`, `PrismShadeMenuOpen`, `PrismShadeMenuToggle`; ImGui/Win32/DX11 setup, window-proc subclass and overlay hotkey. |
+| `MSCompat.{h,cpp}` | The local `prism::` compatibility API over `MSEffectRuntime`, config file and log; texture-variable/screenshot/open-overlay hooks are stubbed. |
+| `MSAddonVersion.rc.in` | The version resource CMake fills with the add-on version numbers. |
+| `MSMenuImGui.h` | The one include of `imgui.h` and the compatibility headers (`MSImGui.h`), with `ImTextureID` as `ImU64`. |
+| `MSMenuIcons.h` | The Fork Awesome glyphs the menu font carries. |
 
-The add-on compiles against `third_party/prism-api/` and `third_party/imgui-docking/`
-only. It needs the PrismShade build with full add-on support: PrismShade's regular build does not
-load `.addon` files and says so in `PrismShade.log`. Config it reads includes `PrismShadeEngine.ini`
+The add-on compiles against `third_party/imgui-docking/` and the local compatibility
+layer only; `third_party/prism-api/` is not present in this tree and no installed
+PrismShade or ReShade host is required. Config it reads includes `PrismShadeEngine.ini`
 including `Session.ini` (snow comes from `Session.ini` `snow=1`; there is no `[SNOW]`
 section). Edits save to the current preset a second
 after the last change, or at once with the Save button.

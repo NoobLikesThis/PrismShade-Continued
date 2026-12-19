@@ -20,7 +20,6 @@
 #include <mmsystem.h>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <algorithm>
 #include <atomic>
@@ -145,13 +144,23 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS *info)
    return EXCEPTION_CONTINUE_SEARCH;
 }
 
+// The counter frequency never changes; reading it once keeps the QPC calls in
+// the render loop and the Present timing from issuing a second query each time.
+static double qpc_frequency()
+{
+   static const double frequency = [] {
+      LARGE_INTEGER value{};
+      QueryPerformanceFrequency(&value);
+      return static_cast<double>(value.QuadPart != 0 ? value.QuadPart : 1);
+   }();
+   return frequency;
+}
+
 static double steady_seconds()
 {
-   LARGE_INTEGER frequency{};
    LARGE_INTEGER counter{};
-   QueryPerformanceFrequency(&frequency);
    QueryPerformanceCounter(&counter);
-   return static_cast<double>(counter.QuadPart) / static_cast<double>(frequency.QuadPart);
+   return static_cast<double>(counter.QuadPart) / qpc_frequency();
 }
 
 // The longest the window capture loop sleeps, so focus changes and window
@@ -524,9 +533,8 @@ static void poll_input_shortcut(HWND window)
    if (inputShortcut.poll(held, true)) switch_input(window, !editing);
 }
 
-// Registers the chord while the overlay is shown and releases it while it is
-// hidden; a new chord from the add-on replaces the old one at once.
-static void sync_input_hotkey(HWND window, bool shown, FILE *log)
+// Registers the chord; a new chord from the add-on replaces the old one at once.
+static void sync_input_hotkey(HWND window, FILE *log)
 {
    if (addonControlsInput) {
       if (inputHotkeyRegistered) {
@@ -546,7 +554,6 @@ static void sync_input_hotkey(HWND window, bool shown, FILE *log)
    }
    // Registered whether or not the menu is up: the chord is how the menu is
    // opened, so gating it on the menu being visible made it dead on arrival.
-   (void)shown;
    const bool wanted = inputKey != 0;
    if (wanted && !inputHotkeyRegistered) {
       inputHotkeyRegistered = RegisterHotKey(window, OverlayInputHotkey, inputModifiers | MOD_NOREPEAT, inputKey) != FALSE;
@@ -672,89 +679,6 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
    return DefWindowProcW(window, message, key, data);
 }
 
-// PrismShade saves a screenshot beside the game executable by default, which is this
-// ephemeral kit, so the file vanished with the session. The pack writes the path
-// into the staged PrismShadeEngine.ini, but a saved preset restored over the kit can bring
-// an older ini without it - so it is ensured here, before PrismShade reads the file.
-static void ensure_screenshot_path(const std::filesystem::path &ini)
-{
-   std::error_code error;
-   if (!std::filesystem::exists(ini, error)) return;
-   std::ifstream in(ini, std::ios::binary);
-   if (!in) return;
-   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-   in.close();
-   const std::string wanted = "SavePath=%USERPROFILE%\\Pictures\\PrismShade";
-   const std::string newline = text.find("\r\n") != std::string::npos ? "\r\n" : "\n";
-   std::vector<std::string> lines;
-   std::size_t at = 0;
-   while (at <= text.size()) {
-      const std::size_t end = text.find('\n', at);
-      std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
-      if (!line.empty() && line.back() == '\r') line.pop_back();
-      lines.push_back(line);
-      if (end == std::string::npos) break;
-      at = end + 1;
-   }
-   bool inScreenshot = false;
-   bool foundSection = false;
-   bool hasSavePath = false;
-   bool changed = false;
-   const auto starts_with_ci = [](const std::string &value, const char *prefix) {
-      const std::size_t length = std::strlen(prefix);
-      return value.size() >= length && _strnicmp(value.c_str(), prefix, length) == 0;
-   };
-   for (auto &line : lines) {
-      std::string trimmed = line;
-      const std::size_t begin = trimmed.find_first_not_of(" \t");
-      const std::size_t finish = trimmed.find_last_not_of(" \t");
-      trimmed = begin == std::string::npos ? std::string() : trimmed.substr(begin, finish - begin + 1);
-      if (!trimmed.empty() && trimmed.front() == '[') {
-         inScreenshot = starts_with_ci(trimmed, "[SCREENSHOT]");
-         if (inScreenshot) foundSection = true;
-         continue;
-      }
-      if (inScreenshot && starts_with_ci(trimmed, "savepath=")) {
-         hasSavePath = true;
-         std::string value = trimmed.substr(9);
-         const std::size_t valueBegin = value.find_first_not_of(" \t");
-         const std::size_t valueEnd = value.find_last_not_of(" \t");
-         value = valueBegin == std::string::npos ? std::string() : value.substr(valueBegin, valueEnd - valueBegin + 1);
-         if (value.size() >= 2 && value.front() == '"' && value.back() == '"') value = value.substr(1, value.size() - 2);
-         if (value.empty() || value == ".\\" || value == "./") {
-            line = wanted;
-            changed = true;
-         }
-      }
-   }
-   if (!foundSection) {
-      if (!lines.empty() && !lines.back().empty()) lines.push_back("");
-      lines.push_back("[SCREENSHOT]");
-      lines.push_back(wanted);
-      changed = true;
-   } else if (!hasSavePath) {
-      for (std::size_t index = 0; index < lines.size(); ++index) {
-         std::string trimmed = lines[index];
-         const std::size_t begin = trimmed.find_first_not_of(" \t");
-         if (begin == std::string::npos) continue;
-         trimmed.erase(0, begin);
-         if (starts_with_ci(trimmed, "[SCREENSHOT]")) {
-            lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(index + 1), wanted);
-            changed = true;
-            break;
-         }
-      }
-   }
-   if (!changed) return;
-   std::string output;
-   for (const auto &line : lines) {
-      output += line;
-      output += newline;
-   }
-   std::ofstream out(ini, std::ios::binary | std::ios::trunc);
-   if (out) out.write(output.data(), static_cast<std::streamsize>(output.size()));
-}
-
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
 {
    wchar_t executable[32768]{};
@@ -861,14 +785,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    }();
    bool windowCapture = allowWindowCapture && manual && (session.flags & ControlWindowCapture) != 0;
    const CaptureMode captureMode = requested_capture_mode();
-   // PrismShade loads its add-ons when the graphics device is created, below, so
-   // the PrismShade menu reads this at its initialization and can say that
-   // effects which read depth have none.
-   // Depth is supplied externally on both paths, so no "none" notice is published.
-   SetEnvironmentVariableW(MS_WSTR(0x0105, L"PRISMSHADE_DEPTH"), nullptr);
-   // Depth is always on for the loading path; clear any inherited notice so the
-   // menu cannot report that depth effects have nothing to read.
-   // Inherited notices are cleared so the menu cannot report depth as absent.
    // Shared by the startup decision and the loop's fallback so the support
    // probe and its log line happen exactly once per attempt.
    bool captureDeclined = false;
@@ -926,6 +842,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    ULONGLONG firstImportAt = 0;
    bool reanchored = false;
    std::unique_ptr<OverlayRender> renderer;
+   HMODULE engineModule = nullptr;
+   bool engineLoadTried = false;
+   const auto shutdown_engine = [&engineModule]() {
+      if (engineModule == nullptr) return;
+      using ShutdownFn = void (*)();
+      const auto shutdown = reinterpret_cast<ShutdownFn>(reinterpret_cast<void *>(
+         GetProcAddress(engineModule, "PrismShadeShutdownEngine")));
+      if (shutdown != nullptr) shutdown();
+   };
    ColorFrame color{};
    // The recorder reads the overlay's own window while a take runs: it is the
    // only surface PrismShade's effects are already on. Falls back to the captured
@@ -1116,6 +1041,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const bool hasColor = preview || clientColour || (colorFeedWanted && feed.color(color));
       if (renderer && colorFeedWanted && hasColor && renderingAdapter != color.frame.adapter) {
          ShowWindow(window, SW_HIDE);
+         // The engine and menu hold the old device/swapchain and its cached
+         // back-buffer views; shut them down before replacing the renderer.
+         shutdown_engine();
          renderer.reset();
          copiedTime = 0;
          depthReady = false;
@@ -1125,8 +1053,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
          // renderer publishes through PrismShadeOverlayDepthView.
-         static HMODULE engineModule = nullptr;
-         static bool engineLoadTried = false;
          const bool hostEngine = launch.mode == OverlayMode::Setup || (!preview && !check);
          if (hostEngine && !engineLoadTried) {
             engineLoadTried = true;
@@ -1186,8 +1112,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (draw_menu != nullptr) {
                   renderer->set_draw_menu(draw_menu);
                }
-               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d\n", ready,
-                  draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0);
+               using ReleaseFn = void (*)();
+               const auto release_targets = reinterpret_cast<ReleaseFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeReleaseTargets")));
+               if (release_targets != nullptr) {
+                  renderer->set_release_targets(release_targets);
+               }
+               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d\n", ready,
+                  draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
+                  release_targets != nullptr ? 1 : 0);
             } else {
                std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
@@ -1403,13 +1336,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          {
             static double importMsTotal = 0.0;
             static unsigned importCount = 0;
-            LARGE_INTEGER frequency{};
-            QueryPerformanceFrequency(&frequency);
-            if (frequency.QuadPart != 0) {
-               importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
-                  * 1000.0 / static_cast<double>(frequency.QuadPart);
-               ++importCount;
-            }
+            const double frequency = qpc_frequency();
+            importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
+               * 1000.0 / frequency;
+            ++importCount;
             static ULONGLONG importLoggedAt = 0;
             const ULONGLONG importNow = GetTickCount64();
             if (importLoggedAt == 0) importLoggedAt = importNow;
@@ -1608,7 +1538,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // that made the overlay impossible to photograph.  The overlay is owned
          // by the game window, so while the game is still shown it stays above
          // the game and below whatever took focus - nothing to hide from.
-         const bool gameShown = targetReady && !IsIconic(targetWindow) && window_shown_to_user(targetWindow);
+         const bool gameShown = targetReady && window_shown_to_user(targetWindow);
          const bool active = focused || menuOpen || gameShown
             || now - inactiveSince < inactiveGraceMilliseconds;
          // Own the overlay to the game window: the window manager keeps an owned
@@ -1895,7 +1825,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          static ULONGLONG frameLoggedAt = 0;
          static std::uint64_t previousPresented = 0;
          static std::uint64_t previousCaptured = 0;
-         static std::uint64_t previousEffectsRuns = 0;
 
          // Steady-state frames matter most during a menu-close regression.  Do
          // not gate this report on geometry changing, or the slowdown leaves no
@@ -1929,13 +1858,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                clientColourFresh ? 1U : 0U, currentColor ? 1U : 0U);
             std::fprintf(log, "PRESENT ms=%.2f\n",
                renderer ? renderer->present_call_ms() : 0.0);
-            if (renderer) {
-               const std::uint64_t runs = renderer->effects_runs();
-               std::fprintf(log, "FX runs=%llu delta=%llu\n",
-                  static_cast<unsigned long long>(runs),
-                  static_cast<unsigned long long>(runs - previousEffectsRuns));
-               previousEffectsRuns = runs;
-            }
             std::fprintf(log, "IMPORT calls=%llu ok=%llu busy=%llu\n",
                static_cast<unsigned long long>(renderer->import_calls()),
                static_cast<unsigned long long>(renderer->import_ok()),
@@ -1958,7 +1880,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fflush(log);
          }
       }
-      sync_input_hotkey(window, !preview && !check && IsWindowVisible(window), log);
+      sync_input_hotkey(window, log);
       if (!preview && !check) poll_input_shortcut(window);
       const bool rendering = showGame && currentColor
          && (windowCapture || clientColourFresh || currentDepth)
@@ -1999,6 +1921,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    UnregisterHotKey(window, OverlayInputHotkey);
    capture.stop();
    feed.stop();
+   shutdown_engine();
+   renderer.reset();
    std::fprintf(log, "STOP control=%s fatal=%u\n", passed ? "passed" : "not-passed-or-interactive", fatal ? 1U : 0U);
    if (IsWindow(window)) DestroyWindow(window);
    if (veh) RemoveVectoredExceptionHandler(veh);

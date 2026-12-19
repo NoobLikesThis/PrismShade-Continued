@@ -137,6 +137,9 @@ public:
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
+   // Drops the engine's and menu's cached back-buffer views before ResizeBuffers.
+   using ReleaseTargetsFn = void (*)();
+   void set_release_targets(ReleaseTargetsFn entry) { releaseTargets_ = entry; }
    // Called by the overlay after draw(): draws the menu on the back buffer.
    void draw_menu();
    // Presents the menu on its own when no captured frame was drawn this pass.
@@ -235,7 +238,6 @@ public:
    std::uint64_t import_calls() const { return importCalls_; }
    std::uint64_t import_ok() const { return importOk_; }
    std::uint64_t import_busy() const { return importBusy_; }
-   std::uint64_t effects_runs() const;
 
 private:
    bool service_color_ring();
@@ -273,6 +275,7 @@ private:
    static inline DrawFrameToFn drawFrameTo_ = nullptr;
    static inline UsesDepthFn usesDepth_ = nullptr;
    static inline DrawMenuFn drawMenu_ = nullptr;
+   static inline ReleaseTargetsFn releaseTargets_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
    Pointer<ID3D11Texture2D> sharedDepth_;
@@ -353,6 +356,9 @@ private:
    // the extra present is only made while that crop barely changed.
    Pointer<ID3D11Texture2D> motionStaging_;
    std::vector<std::uint8_t> previousMotion_;
+   // Scratch for the readback rows, swapped with previousMotion_ each frame so
+   // the per-frame compare allocates nothing after the first crop.
+   std::vector<std::uint8_t> motionCurrent_;
    std::uint64_t motionIndex_ = 0;
    UINT motionWidth_ = 0;
    UINT motionHeight_ = 0;
@@ -376,6 +382,9 @@ private:
    bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;
+   // Reused across uploads: resampling a small take up to output size is a
+   // full-frame float buffer that would otherwise allocate on every take.
+   std::vector<float> depthResample_;
    Pointer<ID3D11Texture2D> controlReadback_;
    Pointer<ID3D11Texture2D> recordColor_;
    Pointer<ID3D11Texture2D> recordDepth_;

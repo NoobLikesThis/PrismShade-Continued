@@ -25,6 +25,7 @@
 #include "MSEffectRuntime.h"
 #include "MSMenuIcons.h"
 #include "MSMenuGrain.h"
+#include "MSMenuHost.h"
 #include "MSMenuModel.h"
 #include "MSMenuPrefs.h"
 #include "MSMenuShell.h"
@@ -2968,6 +2969,9 @@ void update_input_chord()
    }
 
    PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayInputChord, static_cast<LPARAM>(chord));
+   // The addon host owns the global overlay hotkey; move it with the chord so
+   // a changed key or Button mode leaves no stale chord registered.
+   set_host_overlay_hotkey(chord);
    keys.sent_chord = chord;
    keys.chord_sent = true;
 

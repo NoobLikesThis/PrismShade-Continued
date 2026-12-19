@@ -292,6 +292,10 @@ void proxy_depth_close()
    }
    gStaging.Reset();
    gStagingDevice.Reset();
+   gStagingDesc = {};
+   gResolve.Reset();
+   gResolveDevice.Reset();
+   gResolveDesc = {};
    gHandle = 0;
 }
 
