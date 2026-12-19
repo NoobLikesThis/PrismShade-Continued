@@ -65,8 +65,8 @@ public:
    // The client's own colour, published into the bridge page.  Fresh or false;
    // a dead producer never counts as a frame.
    bool bridge_color(ColorFrame &frame);
-   // Pops the oldest unread published frame, so a frame arriving while the
-   // overlay is drawing is not overwritten by the next one.
+   // Takes the newest unread published frame and drops older queued frames,
+   // whose paired depth may already be overwritten by the producer.
    bool take_bridge_color(ColorFrame &frame);
    bool bridge_color_pending() const { return bridgeColorPending_.load() != 0; }
    // Auto-reset event pulsed when a new bridge colour frame lands; the render

@@ -75,12 +75,13 @@ try {
                Write-Warning "Kit file not found, skipping: $name"
             }
          }
-         # The depth supervisor maps PrismShadeDepthStub.dll, which is built under
-         # the name graphics_cache.dll.  Shipping the stale stub that an older
-         # kit left behind is what makes depth look broken with a healthy route:
-         # the old image publishes no bridge at all.
+         # The depth supervisor maps graphics_cache.dll (depth.rs STUB), which is
+         # built under that name in artifacts.  PrismShadeDepthStub.dll is kept
+         # as the legacy alias.  Shipping only the alias left the mapped name
+         # stale or absent in the kit.
          $stub = Join-Path $output "artifacts/graphics_cache.dll"
          if (Test-Path $stub) {
+            Copy-Item $stub (Join-Path $launcherKit "graphics_cache.dll") -Force
             Copy-Item $stub (Join-Path $launcherKit "PrismShadeDepthStub.dll") -Force
          } else {
             Write-Warning "graphics_cache.dll was not built; the kit has no depth stub"
@@ -89,6 +90,30 @@ try {
          Invoke-Checked -Executable "npm" -Arguments @("install", "--prefix", $launcherDir)
          Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "build")
          Invoke-Checked -Executable "npm" -Arguments @("run", "--prefix", $launcherDir, "tauri", "--", "build")
+         # webview2-com-sys emits WebView2Loader.dll under the launcher cargo
+         # target directory; the loose kit needs it beside the launcher exe.
+         $webview = $null
+         foreach ($targetRoot in @(
+            (Join-Path $projectRoot "out/launcher/target"),
+            (Join-Path $projectRoot "launcher/src-tauri/target")
+         )) {
+            foreach ($config in @("release", "debug")) {
+               $buildDir = Join-Path $targetRoot "$config/build"
+               if (-not (Test-Path $buildDir)) { continue }
+               if (-not $webview) {
+                  $webview = Get-ChildItem -Path $buildDir -Directory -Filter "webview2-com-sys-*" -ErrorAction SilentlyContinue |
+                     Sort-Object LastWriteTime -Descending |
+                     ForEach-Object { Join-Path $_.FullName "out/x64/WebView2Loader.dll" } |
+                     Where-Object { Test-Path $_ } |
+                     Select-Object -First 1
+               }
+            }
+         }
+         if ($webview) {
+            Copy-Item $webview (Join-Path $launcherKit "WebView2Loader.dll") -Force
+         } else {
+            Write-Warning "WebView2Loader.dll not found under the launcher cargo target; the loose kit has no WebView2 loader"
+         }
          Write-Host "Launcher installer: $launcherDir/src-tauri/target/release/bundle/nsis/"
       }
    }

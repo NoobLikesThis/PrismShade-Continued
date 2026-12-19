@@ -454,6 +454,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    height_ = heightUsed;
    windowHeight_ = height;
    sharpenOutput_ = sharpenRequested;
+   clear_depth_rect();
    set_source_size(sourceWidth_, sourceHeight_);
    return true;
 }
@@ -491,8 +492,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
       pairedDepthWidth_ = 0;
       pairedDepthHeight_ = 0;
       postFxPreviousValid_ = false;
-      depthRectUV_[0] = depthRectUV_[1] = 0.0f;
-      depthRectUV_[2] = depthRectUV_[3] = 1.0f;
+      clear_depth_rect();
       generation_ = frame.generation;
       session_ = frame.session;
       copiedIndex_ = 0;
@@ -502,9 +502,9 @@ bool OverlayRender::import_color(const ColorFrame &color)
       if (candidate.handle != 0 && candidate.handle == frame.colorHandle) { slot = &candidate; break; }
    }
    if (slot == nullptr) {
-      // Three slots, like MV: while one is held for a draw, the client still has
-      // two to copy into.  The one that has gone longest without a frame is the
-      // one to rebuild.
+      // The stub ring has eight slots: while one is held for a draw, the client
+      // still has the rest to copy into.  The one that has gone longest without
+      // a frame is the one to rebuild.
       release_held_colour();
       slot = &colourSlots_[0];
       for (auto &candidate : colourSlots_) {
@@ -1584,6 +1584,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    const bool pointScene = sourceWidth_ > 0 && sourceHeight_ > 0
       && sourceWidth_ == width_ && sourceHeight_ == height_ && !upscale_ && !downscale_;
    const bool fullDepthPoint = pointScene && clientColour_ && pairedDepthSrv_
+      && depthRectValid_
       && pairedDepthWidth_ == width_ && pairedDepthHeight_ == height_
       && depthRectUV_[0] == 0.0f && depthRectUV_[1] == 0.0f
       && depthRectUV_[2] == 1.0f && depthRectUV_[3] == 1.0f;

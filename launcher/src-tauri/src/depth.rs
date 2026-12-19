@@ -26,6 +26,11 @@ const ACTIVE_HOLD: Duration = Duration::from_secs(10);
 const SETTLE: Duration = Duration::from_millis(2000);
 // refs\run-final.cmd waits three seconds before re-running the patch.
 const RETRY_SETTLE: Duration = Duration::from_millis(3000);
+// An arm failure used to kill the supervisor thread for the rest of the
+// process lifetime.  Retry while the client is still running, backing off so a
+// bad host or missing stub is not hammered every poll.
+const ARM_RETRY_MIN: Duration = Duration::from_secs(5);
+const ARM_RETRY_MAX: Duration = Duration::from_secs(60);
 
 
 // The map writes the bridge file, so a file newer than the client is proof that
@@ -156,6 +161,14 @@ fn poll_delay(client_running: bool, recently_active: bool) -> Duration {
    if client_running || recently_active { POLL } else { IDLE_POLL }
 }
 
+fn next_retry_delay(current: Duration, same_client: bool) -> Duration {
+   if same_client {
+      (current * 2).min(ARM_RETRY_MAX)
+   } else {
+      ARM_RETRY_MIN
+   }
+}
+
 // One line per change: what the supervisor saw and what it did with it.  A depth
 // route that does nothing must leave a trace, or the next report is another guess.
 fn note(kit_dir: &Path, line: &str) {
@@ -177,6 +190,9 @@ fn supervise(kit_dir: &Path) {
    let mut seen = String::new();
    let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
    let mut hold_until: Option<Instant> = None;
+   let mut retry_pid: Option<u32> = None;
+   let mut retry_at: Option<Instant> = None;
+   let mut retry_delay = ARM_RETRY_MIN;
 
    while !STOPPING.load(Ordering::SeqCst) {
       let now = Instant::now();
@@ -205,21 +221,39 @@ fn supervise(kit_dir: &Path) {
       match live {
          Some(pid) => {
             if armed() != Some(pid) {
-               // The stub rebinds its shared depth ring when the client changes
-               // shape, so arm as soon as the client exists; waiting for a 3D
-               // join only left the overlay colourless through the menu.
-               note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
-               if let Err(error) = spawn(kit_dir, pid) {
-                  record(kit_dir, &error);
-                  note(kit_dir, &format!("supervisor: arm failed: {error}"));
-                  release();
-                  return;
+               let waiting = retry_at.is_some_and(|deadline| now < deadline);
+               if !waiting {
+                  // The stub rebinds its shared depth ring when the client changes
+                  // shape, so arm as soon as the client exists; waiting for a 3D
+                  // join only left the overlay colourless through the menu.
+                  note(kit_dir, &format!("supervisor: arming depth for pid {pid}"));
+                  match spawn(kit_dir, pid) {
+                     Ok(()) => {
+                        note(kit_dir, &format!("supervisor: armed pid {pid}"));
+                        retry_pid = None;
+                        retry_at = None;
+                        retry_delay = ARM_RETRY_MIN;
+                     }
+                     Err(error) => {
+                        record(kit_dir, &error);
+                        let same_client = retry_pid == Some(pid);
+                        retry_delay = next_retry_delay(retry_delay, same_client);
+                        retry_pid = Some(pid);
+                        retry_at = Some(Instant::now() + retry_delay);
+                        note(kit_dir, &format!(
+                           "supervisor: arm failed: {error}; retrying in {}s",
+                           retry_delay.as_secs()
+                        ));
+                     }
+                  }
                }
-               note(kit_dir, &format!("supervisor: armed pid {pid}"));
             }
          }
          None => {
             set_armed(None);
+            retry_pid = None;
+            retry_at = None;
+            retry_delay = ARM_RETRY_MIN;
          }
       }
       let recently_active = hold_until.is_some_and(|deadline| now < deadline);
@@ -359,5 +393,16 @@ mod tests {
    fn process_alive_tracks_the_current_process() {
       let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
       assert!(process_alive(&mut system, std::process::id()));
+   }
+
+   #[test]
+   fn arm_retry_backs_off_and_resets_for_a_new_client() {
+      let first = next_retry_delay(ARM_RETRY_MIN, false);
+      assert_eq!(first, ARM_RETRY_MIN);
+      let second = next_retry_delay(first, true);
+      assert_eq!(second, ARM_RETRY_MIN * 2);
+      let capped = next_retry_delay(ARM_RETRY_MAX, true);
+      assert_eq!(capped, ARM_RETRY_MAX);
+      assert_eq!(next_retry_delay(ARM_RETRY_MAX, false), ARM_RETRY_MIN);
    }
 }

@@ -2882,6 +2882,7 @@ extern "C" __declspec(dllexport) HostSeed gHostSeed{};
 // atlases and other passes set their own viewports on their own depth views.
 struct ViewportRecord {
    void *dsv = nullptr;
+   ID3D11Resource *resource = nullptr;
    std::uint64_t left = 0;
    std::uint64_t top = 0;
    std::uint64_t right = 0;
@@ -2890,35 +2891,71 @@ struct ViewportRecord {
 constexpr unsigned kViewportRecordSlots = 8;
 static ViewportRecord gViewportRecords[kViewportRecordSlots];
 static unsigned gViewportNextSlot = 0;
+// Fast-path for the latest RSSetViewports call.  The depth view pointer is not
+// an identity on its own: a graphics-quality switch can free one view and
+// allocate the next at the same address, so the bound resource is part of the
+// key and forces remember_viewport even when the rect itself is unchanged.
+static void *gViewportLastDsv = nullptr;
+static ID3D11Resource *gViewportLastResource = nullptr;
+static std::uint64_t gViewportLastLeft = 0;
+static std::uint64_t gViewportLastTop = 0;
+static std::uint64_t gViewportLastRight = 0;
+static std::uint64_t gViewportLastBottom = 0;
+
+static ID3D11Resource *depth_view_resource(void *dsv)
+{
+   if (dsv == nullptr) return nullptr;
+   ID3D11Resource *resource = nullptr;
+   static_cast<ID3D11DepthStencilView *>(dsv)->GetResource(&resource);
+   return resource;
+}
+
+static void clear_viewport_record(ViewportRecord &slot)
+{
+   if (slot.resource != nullptr) slot.resource->Release();
+   slot = ViewportRecord{};
+}
+
 // Only a viewport set while a depth view is bound belongs to that depth view.
 // A depthless render pass (post-processing, UI) sets its own viewport while no
 // depth is bound; associating that with the next depth bind overwrote the scene
-// viewport with a half-size/thumbnail rect.
+// viewport with a half-size/thumbnail rect.  The depth resource is stored too:
+// a graphics-quality switch can free one depth view and allocate the next at the
+// same address, and matching only the pointer would keep the old mode's rect.
 static void remember_viewport(void *dsv, std::uint64_t left, std::uint64_t top,
    std::uint64_t right, std::uint64_t bottom)
 {
    if (dsv == nullptr || right <= left || bottom <= top) return;
+   ID3D11Resource *resource = depth_view_resource(dsv);
+   if (resource == nullptr) return;
    for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
-      if (gViewportRecords[i].dsv == dsv) {
-         gViewportRecords[i].left = left;
-         gViewportRecords[i].top = top;
-         gViewportRecords[i].right = right;
-         gViewportRecords[i].bottom = bottom;
+      ViewportRecord &slot = gViewportRecords[i];
+      if (slot.dsv == dsv && slot.resource == resource) {
+         slot.left = left;
+         slot.top = top;
+         slot.right = right;
+         slot.bottom = bottom;
+         resource->Release();
          return;
       }
    }
    for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
-      if (gViewportRecords[i].dsv == nullptr) {
-         gViewportRecords[i].dsv = dsv;
-         gViewportRecords[i].left = left;
-         gViewportRecords[i].top = top;
-         gViewportRecords[i].right = right;
-         gViewportRecords[i].bottom = bottom;
+      ViewportRecord &slot = gViewportRecords[i];
+      if (slot.dsv == nullptr || slot.dsv == dsv) {
+         clear_viewport_record(slot);
+         slot.dsv = dsv;
+         slot.resource = resource;
+         slot.left = left;
+         slot.top = top;
+         slot.right = right;
+         slot.bottom = bottom;
          return;
       }
    }
    ViewportRecord &slot = gViewportRecords[gViewportNextSlot++ % kViewportRecordSlots];
+   clear_viewport_record(slot);
    slot.dsv = dsv;
+   slot.resource = resource;
    slot.left = left;
    slot.top = top;
    slot.right = right;
@@ -2933,20 +2970,24 @@ static void scene_viewport_rect(void *depth, std::uint64_t width, std::uint64_t 
    rect[2] = width;
    rect[3] = height;
    if (depth != nullptr && width != 0 && height != 0) {
-      for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
-         const ViewportRecord &slot = gViewportRecords[i];
-         if (slot.dsv != depth) continue;
-         std::uint64_t left = slot.left > width ? width : slot.left;
-         std::uint64_t top = slot.top > height ? height : slot.top;
-         std::uint64_t right = slot.right > width ? width : slot.right;
-         std::uint64_t bottom = slot.bottom > height ? height : slot.bottom;
-         if (right > left && bottom > top) {
-            rect[0] = left;
-            rect[1] = top;
-            rect[2] = right;
-            rect[3] = bottom;
+      ID3D11Resource *resource = depth_view_resource(depth);
+      if (resource != nullptr) {
+         for (unsigned i = 0; i < kViewportRecordSlots; ++i) {
+            const ViewportRecord &slot = gViewportRecords[i];
+            if (slot.dsv != depth || slot.resource != resource) continue;
+            std::uint64_t left = slot.left > width ? width : slot.left;
+            std::uint64_t top = slot.top > height ? height : slot.top;
+            std::uint64_t right = slot.right > width ? width : slot.right;
+            std::uint64_t bottom = slot.bottom > height ? height : slot.bottom;
+            if (right > left && bottom > top) {
+               rect[0] = left;
+               rect[1] = top;
+               rect[2] = right;
+               rect[3] = bottom;
+            }
+            break;
          }
-         break;
+         resource->Release();
       }
    }
 }
@@ -2976,17 +3017,20 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheRsSetViewports(
          const std::uint64_t right = left + static_cast<std::uint64_t>(v.Width + 0.5f);
          const std::uint64_t bottom = top + static_cast<std::uint64_t>(v.Height + 0.5f);
          void *bound = *reinterpret_cast<void *volatile *>(&gOmRecordDsv);
-         static void *lastDsv = nullptr;
-         static std::uint64_t lastLeft = 0, lastTop = 0, lastRight = 0, lastBottom = 0;
-         if (bound != nullptr && (bound != lastDsv || left != lastLeft || top != lastTop
-             || right != lastRight || bottom != lastBottom)) {
-            lastDsv = bound;
-            lastLeft = left;
-            lastTop = top;
-            lastRight = right;
-            lastBottom = bottom;
+         ID3D11Resource *boundResource = depth_view_resource(bound);
+         if (bound != nullptr && boundResource != nullptr
+             && (bound != gViewportLastDsv || boundResource != gViewportLastResource
+                 || left != gViewportLastLeft || top != gViewportLastTop
+                 || right != gViewportLastRight || bottom != gViewportLastBottom)) {
+            gViewportLastDsv = bound;
+            gViewportLastResource = boundResource;
+            gViewportLastLeft = left;
+            gViewportLastTop = top;
+            gViewportLastRight = right;
+            gViewportLastBottom = bottom;
             remember_viewport(bound, left, top, right, bottom);
          }
+         if (boundResource != nullptr) boundResource->Release();
       }
    }
    const auto original = reinterpret_cast<RsSetViewportsFn>(
@@ -3276,7 +3320,7 @@ static std::uint64_t gProbeFrames = 0;
 // One shared depth surface per colour slot: the same slot index holds the depth
 // and the colour of one client frame, both plain shared (no cross-process key
 // wait - a single key handoff throttled the producer to 34/s, docs/re/2026-12-02).
-constexpr unsigned kGpuDepthSlots = 5;
+constexpr unsigned kGpuDepthSlots = 8;
 static ID3D11Texture2D *gGpuShared[kGpuDepthSlots] = {};
 static HANDLE gGpuToken[kGpuDepthSlots] = {};
 // Which slot the last publish carried; publish_gpu_handoff reads it.
@@ -3678,7 +3722,7 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
 // failed 2 ms key wait rather than a frame.  The copy starts two seconds after
 // the first bind so the client's start-up deserialisation is never inside it -
 // that window is where the old always-on ring copy killed the client.
-constexpr unsigned kColourSlots = 5;
+constexpr unsigned kColourSlots = 8;
 static_assert(kColourSlots == kGpuDepthSlots, "depth ring must mirror the colour ring");
 static ID3D11Texture2D *gColourShared[kColourSlots] = {};
 static IDXGIKeyedMutex *gColourOwnership[kColourSlots] = {};
@@ -4606,11 +4650,14 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       return false;
    }
    // Pair the colour with the depth frame this OM bind is about to copy.  Same
-   // depth resource as the last pair: it still holds the frame just presented,
-   // so copy the just-presented buffer.  A different depth resource: the client
-   // alternates depth buffers and this one holds the frame before that, so copy
-   // the previous presented buffer.  Compare the resource, not the view: two
-   // views can alternate over one depth surface.
+   // depth resource as the last pair: with one reused depth view the depth at
+   // this boundary already holds the newer frame while the presented colour is
+   // this frame; with a rotating back-buffer wrapper the same holds for the
+   // colour.  Either way the newest depth is parked and the previous pair's
+   // depth is published beside this colour.  A different depth resource: the
+   // client alternates depth buffers and this one holds the frame before that,
+   // so copy the previous presented buffer now.  Compare the resource, not the
+   // view: two views can alternate over one depth surface.
    void *depthResource = nullptr;
    if (depth != nullptr) {
       ID3D11Resource *resource = nullptr;
@@ -4625,24 +4672,18 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    }
    const bool depthChanged = depthResource != nullptr && gLastPairDepth != nullptr
       && depthResource != gLastPairDepth;
+   const bool delayedDepth = reusedBuffer || !depthChanged;
    if (depthResource != nullptr) {
       if (depthChanged) {
          ++gPairDebugChanges;
       }
       gLastPairDepth = depthResource;
-      gPairDebugChoice = depthChanged ? 0 : 1;
-   }
-   if (reusedBuffer) {
-      // The swapchain rotates one exposed back-buffer wrapper at Present: after
-      // the flip the same pointer names the next buffer, which still holds the
-      // previous frame's colour.  The depth bound here is the newer frame, so
-      // pair this colour with the depth parked on the previous pair instead.
-      gPairDebugChoice = 2;
+      gPairDebugChoice = delayedDepth ? 2 : 0;
    }
    ID3D11Texture2D *texture = nullptr;
    // On a reused wrapper gPresentedTexture and gPreviousPresentedTexture are the
    // same texture; the non-reused path keeps choosing by depth alternation.
-   const bool choosePresented = reusedBuffer || !depthChanged;
+   const bool choosePresented = delayedDepth;
    ID3D11Texture2D *recorded = static_cast<ID3D11Texture2D *>(
       InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(
          choosePresented ? &gPresentedTexture : &gPreviousPresentedTexture), nullptr, nullptr));
@@ -4701,12 +4742,18 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       texture->Release();
       return false;
    }
-   if (reusedBuffer) {
+   if (delayedDepth) {
       // Park the newest depth for the next presented frame and publish the
-      // previous pair's depth beside this colour.  A failed depth copy drops
-      // the parked partner (fail closed); when colour publishing fails the new
-      // depth is still parked so the next colour frame pairs with it.
-      const unsigned newDepthSlot = gDelayedNextSlot;
+      // previous pair's depth beside this colour.  The depth slot advances by
+      // one per parked copy and never lands on the parked partner, so writing
+      // the new depth cannot overwrite the surface published with this pair.
+      // A failed depth copy drops the parked partner (fail closed); when colour
+      // publishing fails the new depth is still parked so the next colour frame
+      // pairs with it.
+      unsigned newDepthSlot = gDelayedNextSlot % kGpuDepthSlots;
+      if (pendingBefore.slot >= 0 && static_cast<int>(newDepthSlot) == pendingBefore.slot) {
+         newDepthSlot = (newDepthSlot + 1) % kGpuDepthSlots;
+      }
       bool depthCopied = false;
       __try {
          depthCopied = gpu_copy_depth(depthContext, depth, newDepthSlot);
@@ -4729,6 +4776,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       // resolution, so its shape matches the depth ring (gGpuWidth/Height), not
       // the full-size colour target; the overlay resamples it with sceneRect.
       const bool partnerValid = depthCopied && partner.slot >= 0
+         && static_cast<unsigned>(partner.slot) < kGpuDepthSlots
          && partner.epoch == gGpuRingEpoch
          && partner.present > 0 && present_colour_count() == partner.present + 1
          && partner.slot != static_cast<int>(newDepthSlot)
@@ -5720,6 +5768,14 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    ++gGpuRingEpoch;
    release_colour_ring();
    release_view_shape_caches();
+   for (ViewportRecord &slot : gViewportRecords) clear_viewport_record(slot);
+   gViewportNextSlot = 0;
+   gViewportLastDsv = nullptr;
+   gViewportLastResource = nullptr;
+   gViewportLastLeft = 0;
+   gViewportLastTop = 0;
+   gViewportLastRight = 0;
+   gViewportLastBottom = 0;
    release_msaa_views();
    if (gScannedView != nullptr) {
       gScannedView->Release();

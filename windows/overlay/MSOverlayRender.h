@@ -65,43 +65,42 @@ public:
    }
    // The scene viewport the client rendered the 3D depth into, in depth-target
    // pixels (dynamic resolution: top-left sub-rect of a full-size target).
+   // A zero or out-of-range rect keeps the last valid mapping for the current
+   // session, generation and depth-surface size instead of snapping to identity.
    void set_scene_depth_rect(std::uint64_t left, std::uint64_t top,
       std::uint64_t right, std::uint64_t bottom)
    {
-      if (right <= left || bottom <= top || pairedDepthWidth_ == 0 || pairedDepthHeight_ == 0) {
-         depthRectUV_[0] = 0.0f;
-         depthRectUV_[1] = 0.0f;
-         depthRectUV_[2] = 1.0f;
-         depthRectUV_[3] = 1.0f;
-         return;
+      if (pairedDepthWidth_ == 0 || pairedDepthHeight_ == 0) return;
+      if (depthRectSurfaceWidth_ != pairedDepthWidth_
+          || depthRectSurfaceHeight_ != pairedDepthHeight_) {
+         clear_depth_rect();
+         depthRectSurfaceWidth_ = pairedDepthWidth_;
+         depthRectSurfaceHeight_ = pairedDepthHeight_;
       }
+      if (right <= left || bottom <= top) return;
       // The stub crops its shared depth surface to the scene rect.  When the
       // paired depth texture already has the rect's shape, the whole texture
       // is the scene and the rect's full-target origin must not be applied a
-      // second time.  An uncropped full-target depth still gets the sub-rect
-      // remap below.
+      // second time.  This compares before clipping: the cropped rect lives at
+      // its full-target origin, which is usually outside the cropped texture.
       if (right - left == pairedDepthWidth_ && bottom - top == pairedDepthHeight_) {
          depthRectUV_[0] = 0.0f;
          depthRectUV_[1] = 0.0f;
          depthRectUV_[2] = 1.0f;
          depthRectUV_[3] = 1.0f;
+         depthRectValid_ = true;
          return;
       }
       if (right > pairedDepthWidth_) right = pairedDepthWidth_;
       if (bottom > pairedDepthHeight_) bottom = pairedDepthHeight_;
-      if (right <= left || bottom <= top) {
-         depthRectUV_[0] = 0.0f;
-         depthRectUV_[1] = 0.0f;
-         depthRectUV_[2] = 1.0f;
-         depthRectUV_[3] = 1.0f;
-         return;
-      }
+      if (right <= left || bottom <= top) return;
       const float width = static_cast<float>(pairedDepthWidth_);
       const float height = static_cast<float>(pairedDepthHeight_);
       depthRectUV_[0] = static_cast<float>(left) / width;
       depthRectUV_[1] = static_cast<float>(top) / height;
       depthRectUV_[2] = static_cast<float>(right - left) / width;
       depthRectUV_[3] = static_cast<float>(bottom - top) / height;
+      depthRectValid_ = true;
    }
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
@@ -322,7 +321,8 @@ private:
       Pointer<ID3D11Texture2D> depthShared;
       Pointer<ID3D11ShaderResourceView> depthView;
    };
-   ColourSlot colourSlots_[5];
+   // One cache entry per stub colour/depth ring slot (8 handles).
+   ColourSlot colourSlots_[8];
    // MV's shape: the key is taken before sampling and released after the draw,
    // so the surface is sampled in place instead of copied into our own texture.
    Pointer<IDXGIKeyedMutex> heldColour_;
@@ -332,6 +332,19 @@ private:
    UINT pairedDepthWidth_ = 0;
    UINT pairedDepthHeight_ = 0;
    float depthRectUV_[4] = {0.0f, 0.0f, 1.0f, 1.0f};
+   // Last valid rect is scoped to one depth-surface shape; generator/session
+   // changes and swap-chain resizes clear it back to identity.
+   bool depthRectValid_ = false;
+   UINT depthRectSurfaceWidth_ = 0;
+   UINT depthRectSurfaceHeight_ = 0;
+   void clear_depth_rect()
+   {
+      depthRectUV_[0] = depthRectUV_[1] = 0.0f;
+      depthRectUV_[2] = depthRectUV_[3] = 1.0f;
+      depthRectValid_ = false;
+      depthRectSurfaceWidth_ = 0;
+      depthRectSurfaceHeight_ = 0;
+   }
    bool lastDepthSampled_ = false;
    void release_held_colour();
    // One black pixel, sampled when no frame has arrived. PrismShade draws its menu

@@ -260,6 +260,7 @@ $wanted = @(
     "PrismShadePreset.ini",
     "PrismShadeEngine.ini",
     "PrismShadeProducer.dll",
+    "WebView2Loader.dll",
     "windows-kit.json"
 )
 
@@ -277,12 +278,22 @@ foreach ($name in $wanted) {
     # kit's ini pointed at an unshipped preset and carried SkipLoadingDisabledEffects=0,
     # which compiled every installed effect at launch.
     $fromAssets = @("PrismShadeEngine.ini")
+    $webviewLoader = Get-ChildItem (Join-Path $kitSource "build") -Directory -Filter "webview2-com-sys-*" -ErrorAction SilentlyContinue |
+        Sort-Object LastWriteTime -Descending |
+        ForEach-Object { Join-Path $_.FullName "out/x64/WebView2Loader.dll" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
     $candidates = if ($fromAssets -contains $name) {
         @(
             (Join-Path $root "windows/assets/$name"),
             (Join-Path $kitSource $name),
             (Join-Path $normalArtifacts $name),
             (Join-Path $normalRelease $name)
+        )
+    } elseif ($name -eq "WebView2Loader.dll") {
+        @(
+            (Join-Path $kitSource $name),
+            $webviewLoader
         )
     } elseif ($fromKit -contains $name) {
         @(

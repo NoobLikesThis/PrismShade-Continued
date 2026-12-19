@@ -450,27 +450,38 @@ void OverlayFeed::receive_bridge()
                       && viewportRead == sizeof(viewportAgain)
                    && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
             }
-            // Confirm the colour frame did not advance while the viewport was
-            // read, so a new viewport cannot pair with old colour.
+            // The producer writes gpu -> viewport -> colour. Re-read the pair
+            // fields after the viewport so a poll that straddled a publish
+            // cannot accept an old colour or depth with the new viewport.
+            std::uint64_t pairedDepthAfter = 0;
+            std::uint64_t pairGpuAfter[4]{};
             std::uint64_t colourFrameAfterViewport = 0;
-            SIZE_T colourFrameAfterRead = 0;
-            const bool colourStillStableAfterViewport = ReadProcessMemory(process,
+            SIZE_T afterRead = 0;
+            const bool pairStableAfterViewport =
+               ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                  &pairedDepthAfter, sizeof(pairedDepthAfter), &afterRead)
+               && afterRead == sizeof(pairedDepthAfter)
+               && pairedDepthAfter == pairedDepth
+               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                  pairGpuAfter, sizeof(pairGpuAfter), &afterRead)
+               && afterRead == sizeof(pairGpuAfter)
+               && pairGpuAfter[0] == pairedDepth
+               && pairGpuAfter[3] == colour[3]
+               && ReadProcessMemory(process,
                   reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
-                  &colourFrameAfterViewport, sizeof(colourFrameAfterViewport), &colourFrameAfterRead)
-               && colourFrameAfterRead == sizeof(colourFrameAfterViewport)
+                  &colourFrameAfterViewport, sizeof(colourFrameAfterViewport), &afterRead)
+               && afterRead == sizeof(colourFrameAfterViewport)
                && colourFrameAfterViewport == colour[3];
-            if (viewportStable) {
-               sceneLeft_.store(viewport[0]);
-               sceneTop_.store(viewport[1]);
-               sceneRight_.store(viewport[2]);
-               sceneBottom_.store(viewport[3]);
-            }
-            pairedStable = pairedStable && viewportStable && colourStillStableAfterViewport;
+            pairedStable = pairedStable && viewportStable && pairStableAfterViewport;
             if (pairedStable && bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                ++seenColourFrames;
                fresh.pairedDepthHandle = pairedDepth;
                for (int i = 0; i < 4; ++i) fresh.sceneRect[i] = viewport[i];
                lastColourFrame = colour[3];
+               sceneLeft_.store(viewport[0]);
+               sceneTop_.store(viewport[1]);
+               sceneRight_.store(viewport[2]);
+               sceneBottom_.store(viewport[3]);
                {
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);
                   bridgeColor_ = fresh;
@@ -723,18 +734,21 @@ bool OverlayFeed::bridge_color(ColorFrame &frame)
 bool OverlayFeed::take_bridge_color(ColorFrame &frame)
 {
    std::lock_guard<std::mutex> guard(bridgeColorLock_);
-   const ULONGLONG now = GetTickCount64();
-   while (bridgeQueueCount_ != 0) {
-      ColorFrame candidate = bridgeQueued_[bridgeQueueHead_];
-      bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
-      --bridgeQueueCount_;
-      if (!color_fresh(candidate, now, 1000)) continue;
-      bridgeColorPending_.store(bridgeQueueCount_);
-      frame = candidate;
-      return true;
+   if (bridgeQueueCount_ == 0) {
+      bridgeColorPending_.store(0);
+      return false;
    }
+   // The depth ring reuses a slot within a few pairs, so queued frames older
+   // than the newest already point at overwritten depth. Drop the backlog and
+   // consume only the newest published frame.
+   const std::size_t newest = (bridgeQueueHead_ + bridgeQueueCount_ - 1) % kBridgeColorQueue;
+   const ColorFrame candidate = bridgeQueued_[newest];
+   bridgeQueueHead_ = (newest + 1) % kBridgeColorQueue;
+   bridgeQueueCount_ = 0;
    bridgeColorPending_.store(0);
-   return false;
+   if (!color_fresh(candidate, GetTickCount64(), 1000)) return false;
+   frame = candidate;
+   return true;
 }
 
 bool OverlayFeed::depth(DepthHeader &header, std::vector<float> &pixels)
