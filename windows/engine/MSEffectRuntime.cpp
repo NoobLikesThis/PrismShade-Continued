@@ -977,6 +977,7 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
    }
 
    loaded.performance_mode = trim(ini.get("GENERAL", "PerformanceMode")) == "1";
+   loaded.skip_loading_disabled_effects = trim(ini.get("GENERAL", "SkipLoadingDisabledEffects")) == "1";
 
    settings = loaded;
    preset_path = loaded.preset_path;
@@ -1017,9 +1018,15 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
    const uint32_t compile_width = new_width == 0 ? 1 : new_width;
    const uint32_t compile_height = new_height == 0 ? 1 : new_height;
    MSEffectRuntimeSettings compile_settings;
+   bool preset_has_techniques = false;
+   std::string preset_techniques;
    {
       std::lock_guard<std::recursive_mutex> lock(mutex);
       compile_settings = settings;
+      preset_has_techniques = has_preset && preset.has(std::string(), "Techniques");
+      if (preset_has_techniques) {
+         preset_techniques = preset.get(std::string(), "Techniques");
+      }
    }
 
    std::vector<fs::path> files;
@@ -1063,6 +1070,41 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 
       uniqueFiles.push_back(file);
       uniqueNames.push_back(file.filename().string());
+   }
+
+   // Fast startup: compile only the effect files the active preset names. The
+   // menu's "Browse all installed" clears SkipLoadingDisabledEffects and reloads
+   // the full library. An empty or unmatched preset falls back to all files.
+   if (compile_settings.skip_loading_disabled_effects && preset_has_techniques) {
+      std::set<std::string> wanted;
+      for (const std::string &entry : split_list(preset_techniques, ',')) {
+         const size_t at = entry.rfind('@');
+         if (at == std::string::npos) {
+            continue;
+         }
+         std::string file = lower(trim(entry.substr(at + 1)));
+         const size_t slash = file.find_last_of("/\\");
+         if (slash != std::string::npos) {
+            file = file.substr(slash + 1);
+         }
+         if (!file.empty()) {
+            wanted.insert(file);
+         }
+      }
+      if (!wanted.empty()) {
+         std::vector<fs::path> filteredFiles;
+         std::vector<std::string> filteredNames;
+         for (size_t index = 0; index < uniqueFiles.size(); index++) {
+            if (wanted.count(lower(uniqueNames[index])) != 0) {
+               filteredFiles.push_back(uniqueFiles[index]);
+               filteredNames.push_back(uniqueNames[index]);
+            }
+         }
+         if (!filteredFiles.empty()) {
+            uniqueFiles.swap(filteredFiles);
+            uniqueNames.swap(filteredNames);
+         }
+      }
    }
 
    // Compile the whole library across a bounded worker pool; one 64 MiB
@@ -3114,6 +3156,16 @@ void MSEffectRuntime::set_performance_mode(bool enabled) {
    }
 
    impl_->settings.performance_mode = enabled;
+   impl_->reload();
+}
+
+void MSEffectRuntime::set_skip_loading_disabled_effects(bool enabled) {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+   if (impl_->settings.skip_loading_disabled_effects == enabled) {
+      return;
+   }
+
+   impl_->settings.skip_loading_disabled_effects = enabled;
    impl_->reload();
 }
 

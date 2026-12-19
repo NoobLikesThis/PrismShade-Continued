@@ -2883,8 +2883,14 @@ void couple_view_and_input(effect_runtime *runtime)
    // Keep the overlay's input switch and the visible menu in lockstep. The
    // menu can open while another window has focus, or close while the overlay
    // is between frames; a single mismatch must still restore click-through.
+   // Retry a refused switch at a human cadence instead of every menu frame.
    if (input_on != view_open_now) {
-      request_input(view_open_now);
+      static ULONGLONG lastRequest = 0;
+      const ULONGLONG now = GetTickCount64();
+      if (view_open_now != keys.view_was_open || now - lastRequest >= 250) {
+         request_input(view_open_now);
+         lastRequest = now;
+      }
    }
 
    keys.view_was_open = view_open_now;

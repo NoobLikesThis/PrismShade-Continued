@@ -79,6 +79,9 @@ struct MSEffectRuntimeSettings {
    std::vector<std::pair<std::string, std::string>> definitions;
    // PrismShade's Performance Mode: initialised uniforms become constants.
    bool performance_mode = false;
+   // Only compile effects named in the preset; the rest of the installed
+   // library loads on demand when the menu asks for it.
+   bool skip_loading_disabled_effects = false;
 };
 
 class MSEffectRuntime {
@@ -97,6 +100,9 @@ public:
    // PrismShade's Performance Mode switch: the next effect load folds initialised
    // uniforms into constants.
    void set_performance_mode(bool enabled);
+   // Fast startup switch: the next effect load compiles only the active preset's
+   // effect files when enabled.
+   void set_skip_loading_disabled_effects(bool enabled);
    // Reads [GENERAL] EffectSearchPaths, TextureSearchPaths, PresetPath,
    // PreprocessorDefinitions and PerformanceMode from a PrismShadeEngine.ini, resolving
    // relative paths against the file's folder.

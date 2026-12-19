@@ -246,6 +246,10 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
    if (_stricmp(section, "GENERAL") == 0 && _stricmp(key, "PerformanceMode") == 0 && host().runtime != nullptr) {
       host().runtime->set_performance_mode(_stricmp(value, "1") == 0 || _stricmp(value, "true") == 0);
    }
+   if (_stricmp(section, "GENERAL") == 0 && _stricmp(key, "SkipLoadingDisabledEffects") == 0
+       && host().runtime != nullptr) {
+      host().runtime->set_skip_loading_disabled_effects(_stricmp(value, "1") == 0 || _stricmp(value, "true") == 0);
+   }
 
    return host().config.save(host().config_path, &errors);
 }

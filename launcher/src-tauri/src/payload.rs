@@ -203,6 +203,52 @@ fn preferred_preset(store: &Path) -> Option<String> {
    fs::read_to_string(store.join("PrismShadeEngine.ini")).ok().and_then(|text| preset_path_value(&text))
 }
 
+fn preset_effect_files(path: &Path) -> Vec<String> {
+   let Ok(text) = fs::read_to_string(path) else { return Vec::new(); };
+   for line in text.lines() {
+      let trimmed = line.trim();
+      if let Some(rest) = key_value(trimmed, "techniques=") {
+         return rest.split(',')
+            .filter_map(|entry| entry.rsplit_once('@').map(|(_, file)| file.trim().to_string()))
+            .filter(|file| !file.is_empty())
+            .collect();
+      }
+   }
+   Vec::new()
+}
+
+fn kit_effect_files(folder: &Path) -> std::collections::HashSet<String> {
+   fn walk(dir: &Path, out: &mut std::collections::HashSet<String>) {
+      let Ok(entries) = fs::read_dir(dir) else { return; };
+      for entry in entries.flatten() {
+         let path = entry.path();
+         if path.is_dir() {
+            walk(&path, out);
+         } else if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+            if name.to_ascii_lowercase().ends_with(".fx") {
+               out.insert(name.to_ascii_lowercase());
+            }
+         }
+      }
+   }
+   let mut out = std::collections::HashSet::new();
+   walk(&folder.join("prismshade-shaders").join("Shaders"), &mut out);
+   out
+}
+
+fn preset_usable(folder: &Path, available: &std::collections::HashSet<String>, name: &str) -> bool {
+   let path = folder.join(name);
+   if !path.is_file() {
+      return false;
+   }
+   let required = preset_effect_files(&path);
+   required.is_empty() || required.iter().all(|file| {
+      let normalized = file.replace('\\', "/");
+      let base = normalized.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+      available.contains(&base)
+   })
+}
+
 fn keep_presets_in(folder: &Path, store: &Path) {
    let Ok(entries) = fs::read_dir(folder) else { return };
    for entry in entries.flatten() {
@@ -411,10 +457,13 @@ fn configure_engine_ini(text: &str, cache: &Path) -> String {
 fn configure_preset_path(text: &str, folder: &Path, store: &Path) -> String {
    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
    let current = preset_path_value(text);
-   let exists = |name: &str| folder.join(name).is_file();
+   let available = kit_effect_files(folder);
+   // An upgraded install can still point at a preset from the old shader set;
+   // its enabled effects are not in this kit, so loading it shows no effects.
+   // Keep such presets on disk, but start on the bundled working preset instead.
    let chosen = preferred_preset(store)
-      .filter(|name| exists(name))
-      .or_else(|| current.filter(|name| exists(name)))
+      .filter(|name| preset_usable(folder, &available, name))
+      .or_else(|| current.filter(|name| preset_usable(folder, &available, name)))
       .unwrap_or_else(|| "PrismShadePreset.ini".to_string());
    let replacement = format!("PresetPath=.\\{chosen}");
    let mut found = false;
