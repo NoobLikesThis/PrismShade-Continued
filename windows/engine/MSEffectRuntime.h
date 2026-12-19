@@ -82,6 +82,12 @@ struct MSEffectRuntimeSettings {
    std::vector<std::filesystem::path> texture_search_paths;
    std::filesystem::path preset_path;
    std::vector<std::pair<std::string, std::string>> definitions;
+   // Frame colour format handed to effects as BUFFER_COLOR_FORMAT/SPACE/BIT_DEPTH.
+   // Defaults match the overlay's B8G8R8A8_UNORM target using ReShade's
+   // api::format numbering: b8g8r8a8_unorm (87), sRGB colour space, 8 bits.
+   uint32_t color_format = 87;
+   uint32_t color_space = 1;
+   uint32_t color_bit_depth = 8;
    // PrismShade's Performance Mode: initialised uniforms become constants.
    bool performance_mode = false;
    // Only compile effects named in the preset; the rest of the installed

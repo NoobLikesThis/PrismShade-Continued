@@ -67,6 +67,10 @@ add_executable(prismfx-runtime-test tests/MSRuntimeTest.cpp)
 target_link_libraries(prismfx-runtime-test PRIVATE prismfx)
 target_compile_options(prismfx-runtime-test PRIVATE /W4 /permissive-)
 
+add_executable(prismfx-alignment-test tests/MSAlignmentTest.cpp)
+target_link_libraries(prismfx-alignment-test PRIVATE prismfx)
+target_compile_options(prismfx-alignment-test PRIVATE /W4 /permissive-)
+
 enable_testing()
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime")
@@ -83,5 +87,11 @@ add_test(
    NAME fx_runtime_offscreen
    COMMAND prismfx-runtime-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/effects"
            "${CMAKE_CURRENT_SOURCE_DIR}/../../client/prismshade-shaders/Shaders"
+   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime"
+)
+
+add_test(
+   NAME fx_alignment
+   COMMAND prismfx-alignment-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/alignment"
    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime"
 )

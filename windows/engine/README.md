@@ -30,6 +30,7 @@ to it.
 | Offscreen runtime: preset uniform changes the result | passes |
 | Offscreen runtime: PPM texture from the search path | passes |
 | Offscreen runtime: game depth as the DEPTH semantic | passes |
+| Alignment probes: typeless colour + direct R32 depth, copy path, chained techniques, alternating post-FX targets, stencil per technique, sRGB views, format macros, shared textures | passes |
 | Offscreen runtime: client `PrismShadeEngine.ini` and preset | passes |
 | Offscreen runtime: preset save and reload | passes |
 | Offscreen runtime: effects disabled draws nothing | passes |
@@ -110,7 +111,9 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 | `MSImage.h/.cpp` | stb_image decode to RGBA8 for texture sources |
 | `tools/MSFxCompile.cpp` | host-free compiler and report tool |
 | `tests/MSRuntimeTest.cpp` | offscreen runtime positive control |
+| `tests/MSAlignmentTest.cpp` | colour/depth pairing, sRGB, macros, stencil and shared-texture probes |
 | `tests/effects/` | test effects, include and PPM texture |
+| `tests/alignment/` | effects used by the alignment probes |
 | `../../third_party/prismfx/` | vendored PrismShade FX front end plus the DXBC generator |
 | `../../third_party/stb/` | vendored image decoder |
 

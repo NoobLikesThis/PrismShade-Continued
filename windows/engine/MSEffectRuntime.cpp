@@ -242,6 +242,35 @@ DXGI_FORMAT typed_format(DXGI_FORMAT format) {
    }
 }
 
+// The sRGB view format for an 8-bit UNORM colour format, or the same format
+// when no sRGB variant exists. ReShade creates both views for every RGBA8
+// texture and for the back buffer colour resource.
+DXGI_FORMAT srgb_format(DXGI_FORMAT format) {
+   switch (format) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+         return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+         return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+      default:
+         return format;
+   }
+}
+
+// D3D11 only allows both UNORM and sRGB views on a typeless resource (or a
+// swap chain back buffer). ReShade creates its RGBA8 textures typeless for
+// this reason; color_copy does the same so sampler.srgb and SRGBWriteEnable
+// have real views to bind when the source is not a swap chain buffer.
+DXGI_FORMAT resource_format_for_views(DXGI_FORMAT view_format) {
+   switch (view_format) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM:
+         return DXGI_FORMAT_R8G8B8A8_TYPELESS;
+      case DXGI_FORMAT_B8G8R8A8_UNORM:
+         return DXGI_FORMAT_B8G8R8A8_TYPELESS;
+      default:
+         return view_format;
+   }
+}
+
 // An SRV of a depth texture reads one channel, and a typeless depth resource
 // cannot be read directly.
 DXGI_FORMAT depth_srv_format(DXGI_FORMAT format) {
@@ -415,7 +444,9 @@ struct MSEffectRuntime::Impl {
    struct Texture {
       ComPtr<ID3D11Resource> resource;
       ComPtr<ID3D11ShaderResourceView> srv;
+      ComPtr<ID3D11ShaderResourceView> srv_srgb;
       ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11RenderTargetView> rtv_srgb;
       ComPtr<ID3D11UnorderedAccessView> uav;
 
       std::string unique_name;
@@ -462,6 +493,12 @@ struct MSEffectRuntime::Impl {
       bool ping_pong_started = false;
    };
 
+   struct TextureBinding {
+      uint32_t slot = 0;
+      size_t index = 0;
+      bool srgb = false;
+   };
+
    struct Pass {
       bool compute = false;
       ComPtr<ID3D11VertexShader> vertex_shader;
@@ -470,11 +507,12 @@ struct MSEffectRuntime::Impl {
       ComPtr<ID3D11BlendState> blend_state;
       ComPtr<ID3D11DepthStencilState> depth_stencil_state;
       std::vector<std::string> targets;
-      std::vector<std::pair<uint32_t, size_t>> textures;
+      std::vector<TextureBinding> textures;
       std::vector<std::pair<uint32_t, size_t>> sampler_bindings;
       std::vector<std::pair<uint32_t, size_t>> storages;
       bool generate_mipmaps = true;
       bool clear_targets = false;
+      bool srgb_write_enable = false;
       bool uses_stencil = false;
       uint8_t stencil_reference = 0;
       D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -565,8 +603,10 @@ struct MSEffectRuntime::Impl {
 
    ComPtr<ID3D11Texture2D> color_source;
    ComPtr<ID3D11RenderTargetView> backbuffer_rtv;
+   ComPtr<ID3D11RenderTargetView> backbuffer_rtv_srgb;
    ComPtr<ID3D11Texture2D> color_copy;
    ComPtr<ID3D11ShaderResourceView> color_srv;
+   ComPtr<ID3D11ShaderResourceView> color_srv_srgb;
    bool backbuffer_dirty = false;
    uint32_t color_copy_width = 0;
    uint32_t color_copy_height = 0;
@@ -609,7 +649,7 @@ struct MSEffectRuntime::Impl {
    bool take_reload_request();
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds, double delta_seconds,
                uint64_t new_frame_count);
-   bool build_effect(Effect &effect, const std::vector<fs::path> &texture_search_paths);
+   bool build_effect(Effect &effect, const std::map<std::string, TexturePtr> &texture_pool);
    bool ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth);
    void render_technique(Effect &effect, Technique &technique);
    void render_pass(Effect &effect, Pass &pass);
@@ -638,7 +678,8 @@ struct MSEffectRuntime::Impl {
    bool set_technique_order(const uint64_t *handles, std::size_t count);
 
    TexturePtr find_texture(Effect &effect, const std::string &unique_name);
-   ComPtr<ID3D11ShaderResourceView> resolve_texture(Effect &effect, const std::string &unique_name);
+   ComPtr<ID3D11ShaderResourceView> resolve_texture(Effect &effect, const std::string &unique_name,
+                                                    bool srgb = false);
    ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
    TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors,
                              const std::vector<fs::path> &texture_search_paths);
@@ -721,8 +762,10 @@ void MSEffectRuntime::Impl::shutdown() {
    backbuffer_dirty = false;
    color_source.Reset();
    backbuffer_rtv.Reset();
+   backbuffer_rtv_srgb.Reset();
    color_copy.Reset();
    color_srv.Reset();
+   color_srv_srgb.Reset();
    color_copy_width = 0;
    color_copy_height = 0;
    color_copy_format = DXGI_FORMAT_UNKNOWN;
@@ -1169,6 +1212,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
                request.source_file = file;
                request.buffer_width = compile_width;
                request.buffer_height = compile_height;
+               request.color_format = compile_settings.color_format;
+               request.color_space = compile_settings.color_space;
+               request.color_bit_depth = compile_settings.color_bit_depth;
                request.definitions = compile_settings.definitions;
                request.performance_mode = compile_settings.performance_mode;
                // Level 1 keeps the common simplifications without the slow
@@ -1191,8 +1237,46 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
    }
 
+   // ReShade keeps one resource per texture unique name across every effect
+   // file, merging render-target/storage usage. Build that pool once here so a
+   // scratch texture written by one effect is the same render target the next
+   // effect samples.
+   std::vector<std::pair<std::string, reshadefx::texture>> texture_specs;
+   std::map<std::string, size_t> texture_spec_index;
+
+   for (const MSEffectCompileResult &result : compiled) {
+      if (!result.success) {
+         continue;
+      }
+
+      for (const reshadefx::texture &info : result.module.textures) {
+         auto found = texture_spec_index.find(info.unique_name);
+
+         if (found == texture_spec_index.end()) {
+            texture_spec_index.emplace(info.unique_name, texture_specs.size());
+            texture_specs.emplace_back(info.unique_name, info);
+         } else {
+            reshadefx::texture &merged = texture_specs[found->second].second;
+            merged.render_target = merged.render_target || info.render_target;
+            merged.storage_access = merged.storage_access || info.storage_access;
+         }
+      }
+   }
+
+   std::map<std::string, TexturePtr> texture_pool;
+   std::string texture_pool_errors;
+
+   for (const std::pair<std::string, reshadefx::texture> &entry : texture_specs) {
+      TexturePtr texture = create_texture(entry.second, texture_pool_errors,
+                                          compile_settings.texture_search_paths);
+
+      if (texture != nullptr) {
+         texture_pool.emplace(entry.first, texture);
+      }
+   }
+
    std::vector<Effect> built;
-   std::string localErrors;
+   std::string localErrors = texture_pool_errors;
 
    for (size_t index = 0; index < uniqueFiles.size(); ++index) {
       Effect effect;
@@ -1216,7 +1300,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
          continue;
       }
 
-      if (!build_effect(effect, compile_settings.texture_search_paths)) {
+      if (!build_effect(effect, texture_pool)) {
          localErrors += "[" + effect.file + "] " + effect.errors + '\n';
          continue;
       }
@@ -1344,7 +1428,8 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::find_texture(Effect &ef
 }
 
 ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &effect,
-                                                                        const std::string &unique_name) {
+                                                                        const std::string &unique_name,
+                                                                        bool srgb) {
    TexturePtr texture = find_texture(effect, unique_name);
 
    if (texture == nullptr) {
@@ -1355,6 +1440,10 @@ ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &
       std::string semantic = lower(texture->semantic);
 
       if (semantic == "color" || semantic == "backbuffer") {
+         if (srgb && color_srv_srgb != nullptr) {
+            return color_srv_srgb;
+         }
+
          return color_srv;
       }
 
@@ -1363,6 +1452,10 @@ ComPtr<ID3D11ShaderResourceView> MSEffectRuntime::Impl::resolve_texture(Effect &
       }
 
       return nullptr;
+   }
+
+   if (srgb && texture->srv_srgb != nullptr) {
+      return texture->srv_srgb;
    }
 
    return texture->srv;
@@ -1460,8 +1553,11 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
    device->CheckFormatSupport(texture->format, &format_support);
 
    if (texture->render_target) {
-      texture->mip_autogen = (format_support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0;
-      texture->levels = info.levels > 1 ? info.levels : (texture->mip_autogen ? 0 : 1);
+      // ReShade only creates a mip chain for a render target when the effect
+      // asked for more than one level; a plain RT is one level and costs no
+      // GenerateMips work. Explicit levels need the autogen flag to be filled.
+      texture->mip_autogen = info.levels > 1 && (format_support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN) != 0;
+      texture->levels = info.levels > 1 ? info.levels : 1;
    }
 
    UINT bind_flags = D3D11_BIND_SHADER_RESOURCE;
@@ -1474,12 +1570,14 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       bind_flags |= D3D11_BIND_UNORDERED_ACCESS;
    }
 
+   const DXGI_FORMAT resource_format = resource_format_for_views(texture->format);
+
    if (info.type == reshadefx::texture_type::texture_1d && !texture->render_target) {
       D3D11_TEXTURE1D_DESC desc = {};
       desc.Width = texture->width;
       desc.MipLevels = texture->levels;
       desc.ArraySize = 1;
-      desc.Format = texture->format;
+      desc.Format = resource_format;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = bind_flags;
       desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
@@ -1507,7 +1605,7 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       desc.Height = texture->height;
       desc.Depth = texture->depth;
       desc.MipLevels = texture->levels;
-      desc.Format = texture->format;
+      desc.Format = resource_format;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = bind_flags;
       desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
@@ -1535,7 +1633,7 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       desc.Height = texture->height;
       desc.MipLevels = texture->levels;
       desc.ArraySize = 1;
-      desc.Format = texture->format;
+      desc.Format = resource_format;
       desc.SampleDesc.Count = 1;
       desc.Usage = D3D11_USAGE_DEFAULT;
       desc.BindFlags = bind_flags;
@@ -1584,14 +1682,49 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       return nullptr;
    }
 
+   texture->srv_srgb = texture->srv;
+   const DXGI_FORMAT srgb = srgb_format(texture->format);
+
+   if (srgb != texture->format && !texture->storage) {
+      D3D11_SHADER_RESOURCE_VIEW_DESC srgb_desc = srv;
+      srgb_desc.Format = srgb;
+      ComPtr<ID3D11ShaderResourceView> srgb_view;
+
+      if (SUCCEEDED(device->CreateShaderResourceView(texture->resource.Get(), &srgb_desc,
+                                                     srgb_view.GetAddressOf()))
+          && srgb_view != nullptr) {
+         texture->srv_srgb = srgb_view;
+      }
+   }
+
    if (texture->render_target && texture->is_2d) {
-      result = device->CreateRenderTargetView(texture->resource.Get(), nullptr,
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc = {};
+      rtv_desc.Format = texture->format;
+      rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      rtv_desc.Texture2D.MipSlice = 0;
+      result = device->CreateRenderTargetView(texture->resource.Get(), &rtv_desc,
                                                texture->rtv.ReleaseAndGetAddressOf());
 
       if (FAILED(result)) {
          out_errors += "texture '" + info.unique_name + "' cannot be a render target\n";
 
          return nullptr;
+      }
+
+      texture->rtv_srgb = texture->rtv;
+
+      if (srgb != texture->format && !texture->storage) {
+         D3D11_RENDER_TARGET_VIEW_DESC srgb_desc = {};
+         srgb_desc.Format = srgb;
+         srgb_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+         srgb_desc.Texture2D.MipSlice = 0;
+         ComPtr<ID3D11RenderTargetView> srgb_view;
+
+         if (SUCCEEDED(device->CreateRenderTargetView(texture->resource.Get(), &srgb_desc,
+                                                      srgb_view.GetAddressOf()))
+             && srgb_view != nullptr) {
+            texture->rtv_srgb = srgb_view;
+         }
       }
    }
 
@@ -1623,7 +1756,7 @@ ComPtr<ID3D11SamplerState> MSEffectRuntime::Impl::create_sampler(const reshadefx
    desc.BorderColor[2] = 0.0f;
    desc.BorderColor[3] = 0.0f;
    desc.MinLOD = std::max(info.min_lod, 0.0f);
-   desc.MaxLOD = info.max_lod >= 1000.0f ? D3D11_FLOAT32_MAX : std::max(info.max_lod, desc.MinLOD);
+   desc.MaxLOD = std::min(std::max(info.max_lod, desc.MinLOD), D3D11_FLOAT32_MAX);
 
    ComPtr<ID3D11SamplerState> sampler;
    HRESULT result = device->CreateSamplerState(&desc, sampler.ReleaseAndGetAddressOf());
@@ -1637,18 +1770,25 @@ ComPtr<ID3D11SamplerState> MSEffectRuntime::Impl::create_sampler(const reshadefx
    return sampler;
 }
 
-bool MSEffectRuntime::Impl::build_effect(Effect &effect, const std::vector<fs::path> &texture_search_paths) {
+bool MSEffectRuntime::Impl::build_effect(Effect &effect,
+                                         const std::map<std::string, TexturePtr> &texture_pool) {
    const reshadefx::effect_module &module = effect.compiled.module;
    std::string &build_errors = effect.errors;
 
    for (const reshadefx::texture &info : module.textures) {
-      TexturePtr texture = create_texture(info, build_errors, texture_search_paths);
+      auto found = texture_pool.find(info.unique_name);
 
-      if (texture == nullptr) {
+      if (found == texture_pool.end() || found->second == nullptr) {
          continue;
       }
 
-      effect.textures.emplace(texture->unique_name, texture);
+      if (found->second->semantic != info.semantic) {
+         build_errors += "texture '" + info.unique_name
+            + "': another effect defines the same texture with a different semantic\n";
+         continue;
+      }
+
+      effect.textures.emplace(info.unique_name, found->second);
    }
 
    for (const reshadefx::sampler &info : module.samplers) {
@@ -1781,6 +1921,10 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect, const std::vector<fs::p
             pass.pixel_shader = pixel->second;
             pass.topology = dxgi_topology(pass_info.topology);
             pass.vertices = pass_info.num_vertices == 0 ? 3 : pass_info.num_vertices;
+            // ReShade forces a back-buffer pass to the full frame and uses the
+            // parser's target dimensions for named render targets.
+            pass.viewport_width = pass_info.render_target_names[0].empty() ? 0 : pass_info.viewport_width;
+            pass.viewport_height = pass_info.render_target_names[0].empty() ? 0 : pass_info.viewport_height;
 
             D3D11_BLEND_DESC blend = {};
             blend.AlphaToCoverageEnable = FALSE;
@@ -1842,7 +1986,7 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect, const std::vector<fs::p
          }
 
          for (const reshadefx::texture_binding &binding : pass_info.texture_bindings) {
-            pass.textures.emplace_back(binding.entry_point_binding, binding.index);
+            pass.textures.push_back(TextureBinding{binding.entry_point_binding, binding.index, binding.srgb});
          }
 
          for (const reshadefx::sampler_binding &binding : pass_info.sampler_bindings) {
@@ -1855,6 +1999,7 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect, const std::vector<fs::p
 
          pass.generate_mipmaps = pass_info.generate_mipmaps;
          pass.clear_targets = pass_info.clear_render_targets;
+         pass.srgb_write_enable = pass_info.srgb_write_enable;
          technique.passes.push_back(std::move(pass));
       }
 
@@ -1879,6 +2024,7 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
    if (color_source.Get() != color || backbuffer_rtv == nullptr) {
       color_source = color;
       backbuffer_rtv.Reset();
+      backbuffer_rtv_srgb.Reset();
 
       D3D11_RENDER_TARGET_VIEW_DESC rtv = {};
       rtv.Format = color_view_format;
@@ -1891,6 +2037,22 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
          return false;
       }
+
+      // Pass.SRGBWriteEnable renders through the sRGB view, as ReShade does;
+      // when the target has no sRGB variant the plain UNORM view is the right
+      // (and only) fallback.
+      backbuffer_rtv_srgb = backbuffer_rtv;
+      const DXGI_FORMAT backbuffer_srgb = srgb_format(color_view_format);
+
+      if (backbuffer_srgb != color_view_format) {
+         rtv.Format = backbuffer_srgb;
+         ComPtr<ID3D11RenderTargetView> srgb_view;
+
+         if (SUCCEEDED(device->CreateRenderTargetView(color, &rtv, srgb_view.GetAddressOf()))
+             && srgb_view != nullptr) {
+            backbuffer_rtv_srgb = srgb_view;
+         }
+      }
    }
 
    // A flip-model swap chain alternates between a few textures, so the copy
@@ -1900,6 +2062,7 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
        || color_copy_height != color_desc.Height || color_copy_format != color_view_format) {
       color_copy.Reset();
       color_srv.Reset();
+      color_srv_srgb.Reset();
 
       D3D11_TEXTURE2D_DESC copy_desc = color_desc;
       copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
@@ -1913,6 +2076,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
 
       if (color_desc.SampleDesc.Count > 1) {
          copy_desc.Format = color_view_format;
+      } else {
+         copy_desc.Format = resource_format_for_views(color_view_format);
       }
 
       ComPtr<ID3D11Texture2D> copy;
@@ -1933,6 +2098,21 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
          errors = "could not read the effect's copy of the presented texture";
 
          return false;
+      }
+
+      color_srv_srgb = color_srv;
+      const DXGI_FORMAT copy_view_format = typed_format(copy_desc.Format);
+      const DXGI_FORMAT copy_srgb = srgb_format(copy_view_format);
+      const bool castable_copy = copy_desc.Format != copy_view_format;
+
+      if (copy_srgb != copy_view_format && castable_copy) {
+         srv.Format = copy_srgb;
+         ComPtr<ID3D11ShaderResourceView> srgb_view;
+
+         if (SUCCEEDED(device->CreateShaderResourceView(copy.Get(), &srv, srgb_view.GetAddressOf()))
+             && srgb_view != nullptr) {
+            color_srv_srgb = srgb_view;
+         }
       }
 
       color_copy = copy;
@@ -2098,14 +2278,26 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       }
    }
 
-   if (needs_stencil && stencil_view != nullptr) {
-      context->ClearDepthStencilView(stencil_view.Get(), D3D11_CLEAR_STENCIL, 0.0f, 0);
-   }
-
    return true;
 }
 
 void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &technique) {
+   // ReShade clears the effect stencil on the first stencil pass of each
+   // technique, not once per frame: a technique that relies on discard keeping
+   // the previous stencil must not inherit values from an earlier technique.
+   bool uses_stencil = false;
+
+   for (const Pass &pass : technique.passes) {
+      if (pass.uses_stencil) {
+         uses_stencil = true;
+         break;
+      }
+   }
+
+   if (uses_stencil && stencil_view != nullptr) {
+      context->ClearDepthStencilView(stencil_view.Get(), D3D11_CLEAR_STENCIL, 0.0f, 0);
+   }
+
    for (Pass &pass : technique.passes) {
       render_pass(effect, pass);
    }
@@ -2141,19 +2333,19 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       std::vector<ID3D11ShaderResourceView *> srvs;
       std::vector<ID3D11SamplerState *> samplers;
 
-      for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
-         if (binding.second >= module.samplers.size()) {
+      for (const TextureBinding &binding : pass.textures) {
+         if (binding.index >= module.samplers.size()) {
             continue;
          }
 
-         const reshadefx::sampler &info = module.samplers[binding.second];
-         ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name);
+         const reshadefx::sampler &info = module.samplers[binding.index];
+         ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name, binding.srgb);
 
-         if (binding.first >= srvs.size()) {
-            srvs.resize(binding.first + 1, nullptr);
+         if (binding.slot >= srvs.size()) {
+            srvs.resize(binding.slot + 1, nullptr);
          }
 
-         srvs[binding.first] = view.Get();
+         srvs[binding.slot] = view.Get();
       }
 
       for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
@@ -2221,7 +2413,8 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
          return;
       }
 
-      views.push_back(backbuffer_rtv.Get());
+      views.push_back(pass.srgb_write_enable && backbuffer_rtv_srgb != nullptr
+         ? backbuffer_rtv_srgb.Get() : backbuffer_rtv.Get());
    } else {
       for (const std::string &name : pass.targets) {
          TexturePtr texture = find_texture(effect, name);
@@ -2231,7 +2424,8 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
          }
 
          targets.push_back(texture);
-         views.push_back(texture->rtv.Get());
+         views.push_back(pass.srgb_write_enable && texture->rtv_srgb != nullptr
+            ? texture->rtv_srgb.Get() : texture->rtv.Get());
 
          if (targets.size() == 1) {
             target_width = texture->width;
@@ -2244,7 +2438,10 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       return;
    }
 
-   ID3D11DepthStencilView *depth_view = pass.uses_stencil ? stencil_view.Get() : nullptr;
+   const bool use_stencil = pass.uses_stencil && stencil_view != nullptr
+      && (pass.viewport_width == 0 || pass.viewport_width == width)
+      && (pass.viewport_height == 0 || pass.viewport_height == height);
+   ID3D11DepthStencilView *depth_view = use_stencil ? stencil_view.Get() : nullptr;
 
    context->OMSetRenderTargets(static_cast<UINT>(views.size()), views.data(), depth_view);
 
@@ -2272,7 +2469,7 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
    }
 
-   if (pass.uses_stencil) {
+   if (use_stencil) {
       context->OMSetDepthStencilState(pass.depth_stencil_state.Get(), pass.stencil_reference);
    } else {
       context->OMSetDepthStencilState(nullptr, 0);
@@ -2298,19 +2495,19 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    std::vector<ID3D11ShaderResourceView *> srvs;
    std::vector<ID3D11SamplerState *> samplers;
 
-   for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
-      if (binding.second >= module.samplers.size()) {
+   for (const TextureBinding &binding : pass.textures) {
+      if (binding.index >= module.samplers.size()) {
          continue;
       }
 
-      const reshadefx::sampler &info = module.samplers[binding.second];
-      ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name);
+      const reshadefx::sampler &info = module.samplers[binding.index];
+      ComPtr<ID3D11ShaderResourceView> view = resolve_texture(effect, info.texture_name, binding.srgb);
 
-      if (binding.first >= srvs.size()) {
-         srvs.resize(binding.first + 1, nullptr);
+      if (binding.slot >= srvs.size()) {
+         srvs.resize(binding.slot + 1, nullptr);
       }
 
-      srvs[binding.first] = view.Get();
+      srvs[binding.slot] = view.Get();
    }
 
    for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
@@ -3110,12 +3307,12 @@ bool MSEffectRuntime::Impl::uses_depth() const {
       }
 
       for (const Pass &pass : technique.passes) {
-         for (const std::pair<uint32_t, size_t> &binding : pass.textures) {
-            if (binding.second >= effect.compiled.module.samplers.size()) {
+         for (const TextureBinding &binding : pass.textures) {
+            if (binding.index >= effect.compiled.module.samplers.size()) {
                continue;
             }
 
-            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.second];
+            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
             auto found = effect.textures.find(sampler.texture_name);
 
             if (found != effect.textures.end() && found->second != nullptr
@@ -3328,7 +3525,9 @@ void MSEffectRuntime::release_frame_targets() {
    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    impl_->color_source.Reset();
    impl_->backbuffer_rtv.Reset();
+   impl_->backbuffer_rtv_srgb.Reset();
    impl_->color_srv.Reset();
+   impl_->color_srv_srgb.Reset();
    impl_->depth_source.Reset();
    impl_->depth_copy.Reset();
    impl_->depth_srv.Reset();

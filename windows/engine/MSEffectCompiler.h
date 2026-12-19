@@ -56,10 +56,13 @@ struct MSEffectCompileRequest {
    uint32_t buffer_width = 1920;
    uint32_t buffer_height = 1080;
 
-   // PrismShade API values describing the frame the effects run on.
-   uint32_t color_format = 24;  // DXGI_FORMAT_R10G10B10A2_UNORM in PrismShade's numbering
+   // PrismShade API values describing the frame the effects run on. The default
+   // matches the overlay's B8G8R8A8_UNORM sRGB target, using ReShade's
+   // api::format numbering: b8g8r8a8_unorm is 87 (api::format::b8g8r8a8_unorm),
+   // not reshadefx::texture_format::rgba8 (28), which describes RGBA8 textures.
+   uint32_t color_format = 87;  // api::format::b8g8r8a8_unorm for the B8G8R8A8_UNORM target
    uint32_t color_space = 1;    // BUFFER_COLOR_SPACE_SRGB
-   uint32_t color_bit_depth = 10;
+   uint32_t color_bit_depth = 8;
 
    uint32_t vendor_id = 0;
    uint32_t device_id = 0;
