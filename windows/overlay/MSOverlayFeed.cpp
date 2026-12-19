@@ -17,6 +17,11 @@ bool OverlayFeed::start(FILE *log)
    if (!bridgeColorEvent_) return false;
    sceneRequestEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!sceneRequestEvent_) return false;
+   wchar_t doneName[64]{};
+   _snwprintf_s(doneName, _countof(doneName), _TRUNCATE, L"Local\\PrismShadeSceneDone-%lu",
+      static_cast<unsigned long>(process_));
+   sceneDoneEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, doneName));
+   if (!sceneDoneEvent_) return false;
    try {
       colorWorker_ = std::thread([this] {
          try { receive_color(); }
@@ -50,6 +55,7 @@ void OverlayFeed::stop()
    stopped_.reset();
    bridgeColorEvent_.reset();
    sceneRequestEvent_.reset();
+   sceneDoneEvent_.reset();
 }
 
 void OverlayFeed::receive_color()
@@ -267,17 +273,17 @@ void OverlayFeed::receive_bridge()
    // of rounding the 1 ms/4 ms polling waits up to the 15.6 ms system tick.
    Handle bridgeTimer(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
    if (!bridgeTimer) bridgeTimer.reset(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
-   const auto wait_ms = [&](DWORD milliseconds) {
+   const auto wait_ms = [&](double milliseconds) {
       if (bridgeTimer) {
          LARGE_INTEGER due{};
-         due.QuadPart = -static_cast<LONGLONG>(milliseconds) * 10000LL;
+         due.QuadPart = -static_cast<LONGLONG>(milliseconds * 10000.0);
          if (SetWaitableTimer(bridgeTimer.get(), &due, 0, nullptr, nullptr, FALSE)) {
             HANDLE handles[2] = {stopped_.get(), bridgeTimer.get()};
-            WaitForMultipleObjects(2, handles, FALSE, milliseconds + 50);
+            WaitForMultipleObjects(2, handles, FALSE, static_cast<DWORD>(milliseconds) + 50);
             return;
          }
       }
-      WaitForSingleObject(stopped_.get(), milliseconds);
+      WaitForSingleObject(stopped_.get(), static_cast<DWORD>(milliseconds));
    };
    // One process handle for the life of the feed: opening one every 16 ms was
    // the bridge thread's own 30 a second ceiling, and it starved colour.
@@ -386,6 +392,7 @@ void OverlayFeed::receive_bridge()
             return;
          }
          writtenSceneDone = sceneDone;
+         if (sceneDoneEvent_) SetEvent(sceneDoneEvent_.get());
       }
       const std::uint64_t sceneReady = sceneReady_.load(std::memory_order_relaxed);
       if (sceneReady != writtenSceneReady) {
@@ -522,7 +529,7 @@ void OverlayFeed::receive_bridge()
          // "available" forever - the thumbnail then froze on frame 1.
          const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
          if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
-            wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 200);
+            wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 200);
             continue;
          }
       }
@@ -876,7 +883,7 @@ void OverlayFeed::receive_bridge()
          // One millisecond so a 240 fps client is sampled every 4.17 ms window
          // with margin for timer jitter; the bridge thread must not miss a frame.
          // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
-         wait_ms(1);
+         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 1);
          continue;
       }
       std::uint64_t header[5]{};
@@ -893,7 +900,7 @@ void OverlayFeed::receive_bridge()
          // the top of the pass, and 250 ms capped the overlay at four looks a
          // second no matter what the client delivered.  Under-UI scene requests
          // share this loop, so keep the bridge responsive while it is on.
-         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 4);
+         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 4);
          continue;
       }
       lastSamples = header[4];
@@ -917,7 +924,7 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 1 : 4);
+      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 4);
    }
    if (writeProcess != nullptr) {
       if (wroteUnderUi && writtenUnderUiValue != 0) {

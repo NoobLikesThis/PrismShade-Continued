@@ -1721,7 +1721,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             draw_menu();
          }
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-         const HRESULT interpolated = swap_->Present(0, 0);
+         const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
          if (SUCCEEDED(interpolated)) ++presented_;
       }
       prepare_final(0.0f, false);
@@ -1779,7 +1779,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-      const HRESULT interpolated = swap_->Present(0, 0);
+      const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
       if (SUCCEEDED(interpolated)) ++presented_;
       context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);

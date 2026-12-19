@@ -5012,6 +5012,7 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       }
       if (!display) return;
    }
+   if (InterlockedExchange(&gUnderUiGradedPresent, presents) == presents) return;
    int graded = -1;
    bool ready = false;
    __try {
@@ -5023,7 +5024,6 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       graded = -1;
    }
-   gUnderUiGradedPresent = presents;
    if (!ready) {
       underui_set_ack(base, size, 0);
    } else if (graded > 0) {

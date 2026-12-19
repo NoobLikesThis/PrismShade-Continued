@@ -1459,6 +1459,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    // Nothing to draw: leave the caller's context untouched instead of paying a
    // full state capture, pipeline unbind and restore for an empty frame.
+   techniques_rendered_last_frame = 0;
    if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
       return;
    }
@@ -1468,7 +1469,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    frame_time = time_seconds;
    delta_time = delta_seconds;
    frame_count = new_frame_count;
-   techniques_rendered_last_frame = 0;
 
    if (!effects_enabled) {
       frames_rendered++;

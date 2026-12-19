@@ -183,6 +183,7 @@ private:
    mutable std::mutex sceneRequestLock_;
    SceneRequest sceneRequest_{};
    Handle sceneRequestEvent_;
+   Handle sceneDoneEvent_;
    std::atomic<std::uint64_t> sceneDone_{0};
    std::atomic<std::uint64_t> sceneReady_{0};
    std::mutex scenePathLock_;
