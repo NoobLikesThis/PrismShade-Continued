@@ -1805,7 +1805,7 @@ bool sample_bound_depth()
 void attach_context(IDXGISwapChain *swap, bool swapTable);
 bool attach_swapchain(IDXGISwapChain *swap);
 static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *context,
-   ID3D11DepthStencilView *depth, unsigned *outSlot, std::uint64_t *outSeen);
+   ID3D11DepthStencilView *depth, unsigned *outSlot, unsigned *outDepthSlot, std::uint64_t *outSeen);
 static LONG present_colour_count();
 static void *presenting_swapchain();
 
@@ -3699,6 +3699,12 @@ static ID3D11Texture2D *volatile gPreviousPresentedTexture = nullptr;
 static void *gLastPairDepth = nullptr;
 static std::uint64_t gPairDebugChoice = 0;
 static std::uint64_t gPairDebugChanges = 0;
+// With one reused depth resource the depth bound at the first OM bind after
+// Present already holds the next frame's scene depth, one frame ahead of the
+// colour buffer presented with it.  The slot written last pair holds the depth
+// that matches this pair's colour, so publish that slot as the paired depth.
+static unsigned gPreviousDepthSlot = 0;
+static bool gHavePreviousDepth = false;
 // The one composited target this session copies.  Pinning it is what stops the
 // source alternating between two 8-bit targets - that alternation was the
 // flicker; the quality is the composited frame.
@@ -4424,15 +4430,16 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
                 && presents != copiedPresents && presents != attemptedPresents) {
                attemptedPresents = presents;
                unsigned slot = 0;
+               unsigned depthSlot = 0;
                std::uint64_t seen = 0;
                bool paired = false;
                __try {
-                  paired = copy_presented_colour(presenting, context, depth, &slot, &seen);
+                  paired = copy_presented_colour(presenting, context, depth, &slot, &depthSlot, &seen);
                } __except (EXCEPTION_EXECUTE_HANDLER) {
                   paired = false;
                }
                if (paired) {
-                  gGpuPublishedSlot = slot;
+                  gGpuPublishedSlot = depthSlot;
                   publish_gpu_handoff(page);
                   publish_scene_viewport(page, depth, gGpuWidth, gGpuHeight);
                   publish_colour_handoff(page, slot);
@@ -4535,7 +4542,7 @@ static void ensure_function_table()
 // first hooked frame.  The ring is created on the OM path, outside Present, and
 // this body only copies into it.
 static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *depthContext,
-   ID3D11DepthStencilView *depth, unsigned *outSlot, std::uint64_t *outSeen)
+   ID3D11DepthStencilView *depth, unsigned *outSlot, unsigned *outDepthSlot, std::uint64_t *outSeen)
 {
    if (swap == nullptr) return false;
    // From the first Present on, the OM path stops publishing: one producer only.
@@ -4677,10 +4684,19 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       texture->Release();
       return false;
    }
+   unsigned pairedDepthSlot = slot;
+   if (!depthChanged) {
+      pairedDepthSlot = gHavePreviousDepth ? gPreviousDepthSlot : slot;
+      gPreviousDepthSlot = slot;
+      gHavePreviousDepth = true;
+   } else {
+      gHavePreviousDepth = false;
+   }
    gColourOwnership[slot]->ReleaseSync(0);
    gColourSlot = (slot + 1) % kColourSlots;
    gColourLastTick = GetTickCount64();
    *outSlot = slot;
+   if (outDepthSlot != nullptr) *outDepthSlot = pairedDepthSlot;
    *outSeen = seen;
    texture->Release();
    return true;
