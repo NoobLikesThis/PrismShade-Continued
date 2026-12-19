@@ -3691,6 +3691,14 @@ static ID3D11Texture2D *volatile gPresentedTexture = nullptr;
 // bind after Present N is the finished frame N-1's, so the colour copied beside
 // it is the buffer presented at N-1 (this one), not the one just flipped.
 static ID3D11Texture2D *volatile gPreviousPresentedTexture = nullptr;
+// The depth view the last pair copied.  A client that reuses one depth view
+// leaves the just-finished frame's depth in it at the next OM bind, so the
+// matching colour is the buffer just presented.  A client that alternates two
+// depth views binds the view last filled two frames ago, so the matching colour
+// is the previously presented buffer.  Pair by whichever the client does.
+static void *gLastPairDepth = nullptr;
+static std::uint64_t gPairDebugChoice = 0;
+static std::uint64_t gPairDebugChanges = 0;
 // The one composited target this session copies.  Pinning it is what stops the
 // source alternating between two 8-bit targets - that alternation was the
 // flicker; the quality is the composited frame.
@@ -4539,13 +4547,42 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       note_colour_stage(2, 0);
       return false;
    }
-   // The depth copied at this boundary is the previous finished frame's, so the
-   // colour is the buffer presented at the previous Present too.  In the flip
-   // model its content is intact until the client renders into it next, and the
-   // copy queued here runs on the same context before that render.
+   // Pair the colour with the depth frame this OM bind is about to copy.  Same
+   // depth resource as the last pair: it still holds the frame just presented,
+   // so copy the just-presented buffer.  A different depth resource: the client
+   // alternates depth buffers and this one holds the frame before that, so copy
+   // the previous presented buffer.  Compare the resource, not the view: two
+   // views can alternate over one depth surface.
+   void *depthResource = nullptr;
+   if (depth != nullptr) {
+      ID3D11Resource *resource = nullptr;
+      depth->GetResource(&resource);
+      if (resource != nullptr) {
+         depthResource = resource;
+         resource->Release();
+      }
+      if (depthResource == nullptr) {
+         depthResource = depth;
+      }
+   }
+   const bool depthChanged = depthResource != nullptr && gLastPairDepth != nullptr
+      && depthResource != gLastPairDepth;
+   if (depthResource != nullptr) {
+      if (depthChanged) {
+         ++gPairDebugChanges;
+      }
+      gLastPairDepth = depthResource;
+      gPairDebugChoice = depthChanged ? 0 : 1;
+   }
    ID3D11Texture2D *texture = nullptr;
    ID3D11Texture2D *recorded = static_cast<ID3D11Texture2D *>(
-      InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), nullptr, nullptr));
+      InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(
+         depthChanged ? &gPreviousPresentedTexture : &gPresentedTexture), nullptr, nullptr));
+   if (recorded == nullptr) {
+      recorded = static_cast<ID3D11Texture2D *>(
+         InterlockedCompareExchangePointer(reinterpret_cast<void *volatile *>(
+            depthChanged ? &gPresentedTexture : &gPreviousPresentedTexture), nullptr, nullptr));
+   }
    if (recorded != nullptr) {
       recorded->AddRef();
       texture = recorded;
@@ -4595,6 +4632,11 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    if (page == 0) {
       texture->Release();
       return false;
+   }
+   {
+      auto *debug = reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kPairDebug);
+      debug[0] = gPairDebugChoice;
+      debug[1] = gPairDebugChanges;
    }
    // One slot per frame, plain key-0 lock held for the pair: choose and lock the
    // slot first, then copy depth into it, and only copy colour if depth landed.

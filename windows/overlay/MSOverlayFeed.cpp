@@ -543,8 +543,12 @@ void OverlayFeed::receive_bridge()
                      std::fflush(log_);
                   }
                }
+               std::uint64_t pairDebug[2]{};
+               SIZE_T pairDebugRead = 0;
+               ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kPairDebug),
+                  pairDebug, sizeof(pairDebug), &pairDebugRead);
                std::fprintf(log_,
-                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s seen=%.0f/s lag-binds=%lld vp=%llux%llu+%llu+%llu src=%s\n",
+                  "SYNC depth=%llu colour=%llu depth-rate=%.0f/s colour-rate=%.0f/s seen=%.0f/s lag-binds=%lld vp=%llux%llu+%llu+%llu src=%s pair=%s changes=%llu\n",
                   static_cast<unsigned long long>(sync[0]),
                   static_cast<unsigned long long>(sync[1]),
                   depthDelta / seconds, colourDelta / seconds, seenDelta / seconds, lagBinds,
@@ -552,7 +556,9 @@ void OverlayFeed::receive_bridge()
                   static_cast<unsigned long long>(viewport[3] - viewport[1]),
                   static_cast<unsigned long long>(viewport[0]),
                   static_cast<unsigned long long>(viewport[1]),
-                  colourSource == 2 ? "present" : colourSource == 1 ? "composite" : "none");
+                  colourSource == 2 ? "present" : colourSource == 1 ? "composite" : "none",
+                  pairDebug[0] == 1 ? "presented" : "previous",
+                  static_cast<unsigned long long>(pairDebug[1]));
                std::fflush(log_);
                {
                   std::uint64_t dsv[48]{};
