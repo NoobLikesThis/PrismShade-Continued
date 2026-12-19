@@ -51,11 +51,14 @@ public:
    }
    // Frame generation: present an interpolated frame before each real one, so the
    // display sees two per captured frame. Capped at 2x by design - past that the
-   // ghosting costs more than the smoothness buys.
+   // ghosting costs more than the smoothness buys. Disabled when the own engine
+   // hosts the frame: interpolating raw client colour would pair a blended colour
+   // with a single frame's depth, and the alignment contract requires the same
+   // client frame for both.
    void set_frame_generation(bool enabled)
    {
-      frameGeneration_ = enabled;
-      if (!enabled) {
+      frameGeneration_ = enabled && drawFrame_ == nullptr;
+      if (!frameGeneration_) {
          previousColor_.Reset();
          previousColorView_.Reset();
       }
@@ -106,7 +109,15 @@ public:
    IDXGISwapChain *swapchain() const { return swap_.Get(); }
    // The engine's frame entry, resolved from PrismShadeEngine.dll by the overlay.
    using DrawFrameFn = int (*)(void *, void *, void *, void *, unsigned long long);
-   void set_draw_frame(DrawFrameFn entry) { drawFrame_ = entry; }
+   void set_draw_frame(DrawFrameFn entry)
+   {
+      drawFrame_ = entry;
+      if (drawFrame_ != nullptr) {
+         frameGeneration_ = false;
+         previousColor_.Reset();
+         previousColorView_.Reset();
+      }
+   }
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }

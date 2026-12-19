@@ -1579,9 +1579,11 @@ static void STDMETHODCALLTYPE sampler_tick_body()
       __try {
          vptr = *reinterpret_cast<void **>(gScannedView);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+      if (reinterpret_cast<std::uint64_t>(vptr) != anchor) {
+         gScannedView->Release();
          gScannedView = nullptr;
       }
-      if (reinterpret_cast<std::uint64_t>(vptr) != anchor) gScannedView = nullptr;
    }
    if (gScannedView != nullptr) {
       safe_sample();
@@ -5500,6 +5502,10 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       gShared->Release();
       gShared = nullptr;
    }
+   if (gMultithread != nullptr) {
+      gMultithread->Release();
+      gMultithread = nullptr;
+   }
    if (gContext != nullptr) {
       gContext->Release();
       gContext = nullptr;
@@ -5510,14 +5516,31 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
       gPresentContext->Release();
       gPresentContext = nullptr;
    }
+   {
+      ID3D11Texture2D *presented = static_cast<ID3D11Texture2D *>(
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPresentedTexture), nullptr));
+      if (presented != nullptr) presented->Release();
+      ID3D11Texture2D *previous = static_cast<ID3D11Texture2D *>(
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), nullptr));
+      if (previous != nullptr) previous->Release();
+   }
    release_colour_ring();
    release_view_shape_caches();
    release_msaa_views();
+   if (gScannedView != nullptr) {
+      gScannedView->Release();
+      gScannedView = nullptr;
+   }
    for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
       if (gGpuSharedRtv[i] != nullptr) {
          gGpuSharedRtv[i]->Release();
          gGpuSharedRtv[i] = nullptr;
       }
+      if (gGpuShared[i] != nullptr) {
+         gGpuShared[i]->Release();
+         gGpuShared[i] = nullptr;
+      }
+      gGpuToken[i] = nullptr;
    }
    if (gDevice != nullptr) {
       gDevice->Release();

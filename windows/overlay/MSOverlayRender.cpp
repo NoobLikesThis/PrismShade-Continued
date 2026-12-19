@@ -1745,8 +1745,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // refresh displays take the full stream.  An idle/menu draw of a frame that
    // was already presented is not duplicated.
    const bool newColour = colorSequence_ != lastDrawnSequence_;
-   lastInterpolated_ = frameGeneration_ && newColour && previousColorView_
-      && (clientColour_ || interpolation_safe());
+   // The own engine's chain and menu need depth from the same frame as the
+   // colour. The interpolated frame is a 50/50 cross-fade of two frames and
+   // has no matching depth (outputDepth_ still holds the previous frame), so
+   // frame generation is skipped while an engine draw entry is attached.
+   lastInterpolated_ = frameGeneration_ && drawFrame_ == nullptr && newColour
+      && previousColorView_ && (clientColour_ || interpolation_safe());
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
@@ -1756,40 +1760,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-      // The engine chain and menu must run on the interpolated frame too. They
-      // used to run only on the real frame, so every other presented frame was
-      // raw game colour with no effects and no menu: the visible 120 Hz flicker.
-      if (drawFrame_ != nullptr) {
-         ID3D11Texture2D *scene = clientColour_ ? outputDepth_.Get()
-            : (haveShared && sharedDepth_ ? sharedDepth_.Get() : depth_.Get());
-         try {
-            drawFrame_(swap_.Get(), device_.Get(), context_.Get(), scene,
-               static_cast<unsigned long long>(presented_));
-         } catch (...) {
-         }
-      }
       const HRESULT interpolated = swap_->Present(0, 0);
       if (SUCCEEDED(interpolated)) ++presented_;
-      // drawFrame_ / the menu changed shaders, targets, blend and samplers;
-      // restore the overlay's raw-scene pipeline for the real frame below.
       context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
-      context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-      context_->RSSetState(nullptr);
-      const D3D11_RECT fullScissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-      context_->RSSetScissorRects(1, &fullScissor);
-      context_->IASetInputLayout(nullptr);
-      context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      context_->GSSetShader(nullptr, nullptr, 0);
-      context_->HSSetShader(nullptr, nullptr, 0);
-      context_->DSSetShader(nullptr, nullptr, 0);
-      context_->CSSetShader(nullptr, nullptr, 0);
-      context_->VSSetShader(vertex_.Get(), nullptr, 0);
-      context_->PSSetShader(pointScene ? (fullDepthPoint ? pixelPointDepth_.Get() : pixelPoint_.Get())
-                                       : pixel_.Get(), nullptr, 0);
-      context_->PSSetShaderResources(0, 3, resources);
-      context_->PSSetSamplers(0, 2, samplers);
-      context_->PSSetConstantBuffers(0, 1, &screenBuffer);
    }
 
    set_blend(0.0f, sampleDepth, 1);
