@@ -4376,9 +4376,14 @@ static UINT gUnderUiSharedHeight = 0;
 static UINT gUnderUiSharedDepthWidth = 0;
 static UINT gUnderUiSharedDepthHeight = 0;
 
-static ID3D11ShaderResourceView *gUnderUiSharedSrv = nullptr;
-static ID3D11Texture2D *gUnderUiSrvSource = nullptr;
-static DXGI_FORMAT gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
+// Last colour the overlay's chain finished with, kept on this device.  The
+// round trip completes at the overlay's frame rate, not the client's, so
+// sampling the shared surface directly made the picture alternate between
+// graded and raw frames.  Every frame now copies this cached image back and a
+// missed round trip only leaves it one frame older, never ungraded.
+static ID3D11Texture2D *gUnderUiGraded = nullptr;
+static ID3D11ShaderResourceView *gUnderUiGradedSrv = nullptr;
+static bool gUnderUiGradedValid = false;
 static ID3D11RenderTargetView *gUnderUiSceneRtv = nullptr;
 static ID3D11Texture2D *gUnderUiSceneRtvTexture = nullptr;
 static DXGI_FORMAT gUnderUiSceneRtvFormat = DXGI_FORMAT_UNKNOWN;
@@ -4414,9 +4419,9 @@ static bool gUnderUiAckKnown = false;
 
 static void underui_release_views()
 {
-   if (gUnderUiSharedSrv != nullptr) { gUnderUiSharedSrv->Release(); gUnderUiSharedSrv = nullptr; }
-   if (gUnderUiSrvSource != nullptr) { gUnderUiSrvSource->Release(); gUnderUiSrvSource = nullptr; }
-   gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
+   if (gUnderUiGradedSrv != nullptr) { gUnderUiGradedSrv->Release(); gUnderUiGradedSrv = nullptr; }
+   if (gUnderUiGraded != nullptr) { gUnderUiGraded->Release(); gUnderUiGraded = nullptr; }
+   gUnderUiGradedValid = false;
    if (gUnderUiSceneRtv != nullptr) { gUnderUiSceneRtv->Release(); gUnderUiSceneRtv = nullptr; }
    if (gUnderUiSceneRtvTexture != nullptr) {
       gUnderUiSceneRtvTexture->Release();
@@ -4660,6 +4665,37 @@ static bool underui_ensure_shared(ID3D11Device *device, const UnderUiScene &scen
       return false;
    }
 
+   // The cache the copy-back samples.  Same shape and format as the shared
+   // colour so one CopyResource fills it; not shared, because only this
+   // process reads it.
+   ID3D11Texture2D *graded = nullptr;
+   ID3D11ShaderResourceView *gradedSrv = nullptr;
+   {
+      D3D11_TEXTURE2D_DESC gradedDesc = colourDesc;
+      gradedDesc.MiscFlags = 0;
+      gradedDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+      result = device->CreateTexture2D(&gradedDesc, nullptr, &graded);
+      if (SUCCEEDED(result) && graded != nullptr) {
+         D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+         srv.Format = scene.viewFormat;
+         srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+         srv.Texture2D.MipLevels = 1;
+         result = device->CreateShaderResourceView(graded, &srv, &gradedSrv);
+      }
+   }
+   if (FAILED(result) || gradedSrv == nullptr) {
+      if (gradedSrv != nullptr) gradedSrv->Release();
+      if (graded != nullptr) graded->Release();
+      depthRtv->Release();
+      depth->Release();
+      mutex->Release();
+      colour->Release();
+      return false;
+   }
+   gUnderUiGraded = graded;
+   gUnderUiGradedSrv = gradedSrv;
+   gUnderUiGradedValid = false;
+
    gUnderUiSharedColour = colour;
    gUnderUiColourMutex = mutex;
    gUnderUiColourHandle = static_cast<std::uint64_t>(
@@ -4685,34 +4721,6 @@ static bool underui_ensure_views(ID3D11Device *device, UnderUiScene &scene)
    if (device == nullptr || gUnderUiSharedColour == nullptr || scene.texture == nullptr
        || scene.viewFormat == DXGI_FORMAT_UNKNOWN)
       return false;
-   if (gUnderUiSharedSrv == nullptr || gUnderUiSrvSource != gUnderUiSharedColour
-       || gUnderUiSrvFormat != scene.viewFormat) {
-      if (gUnderUiSharedSrv != nullptr) {
-         gUnderUiSharedSrv->Release();
-         gUnderUiSharedSrv = nullptr;
-      }
-      if (gUnderUiSrvSource != nullptr) {
-         gUnderUiSrvSource->Release();
-         gUnderUiSrvSource = nullptr;
-      }
-      gUnderUiSrvFormat = DXGI_FORMAT_UNKNOWN;
-      D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
-      srv.Format = scene.viewFormat;
-      srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-      srv.Texture2D.MostDetailedMip = 0;
-      srv.Texture2D.MipLevels = 1;
-      if (FAILED(device->CreateShaderResourceView(gUnderUiSharedColour, &srv, &gUnderUiSharedSrv))
-          || gUnderUiSharedSrv == nullptr) {
-         if (gUnderUiSharedSrv != nullptr) {
-            gUnderUiSharedSrv->Release();
-            gUnderUiSharedSrv = nullptr;
-         }
-         return false;
-      }
-      gUnderUiSharedColour->AddRef();
-      gUnderUiSrvSource = gUnderUiSharedColour;
-      gUnderUiSrvFormat = scene.viewFormat;
-   }
    if (gUnderUiSceneRtv == nullptr || gUnderUiSceneRtvTexture != scene.texture
        || gUnderUiSceneRtvFormat != scene.viewFormat
        || gUnderUiSceneRtvSamples != scene.samples
@@ -4760,7 +4768,10 @@ static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t reque
       QueryPerformanceCounter(&start);
       const std::uint64_t budget = static_cast<std::uint64_t>(frequency.QuadPart) * 40u / 1000u;
       for (;;) {
-         if (words[1] == request) return true;
+         // >= and not ==: the overlay may finish a later request after this
+         // frame's wait already gave up, and an exact match would then never
+         // be satisfied again - every later frame timing out in turn.
+         if (request != 0 && words[1] >= request) return true;
          LARGE_INTEGER now{};
          QueryPerformanceCounter(&now);
          if (static_cast<std::uint64_t>(now.QuadPart - start.QuadPart) >= budget) return false;
@@ -4769,7 +4780,7 @@ static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t reque
    }
    const ULONGLONG start = GetTickCount64();
    for (;;) {
-      if (words[1] == request) return true;
+      if (request != 0 && words[1] >= request) return true;
       if (GetTickCount64() - start >= 40) return false;
       Sleep(0);
    }
@@ -4779,7 +4790,7 @@ static bool underui_copy_back(ID3D11DeviceContext *context)
 {
    if (context == nullptr || gUnderUiDeferred == nullptr || gUnderUiVs == nullptr
        || gUnderUiPs == nullptr || gUnderUiRaster == nullptr
-       || gUnderUiSharedSrv == nullptr || gUnderUiSceneRtv == nullptr)
+       || gUnderUiGradedSrv == nullptr || gUnderUiSceneRtv == nullptr)
       return false;
    const std::uint64_t *r = gUnderUiScene.rect;
    std::uint64_t left = r[0];
@@ -4803,7 +4814,7 @@ static bool underui_copy_back(ID3D11DeviceContext *context)
    const D3D11_RECT scissor{static_cast<LONG>(left), static_cast<LONG>(top),
       static_cast<LONG>(right), static_cast<LONG>(bottom)};
    ID3D11RenderTargetView *targets[1] = {gUnderUiSceneRtv};
-   ID3D11ShaderResourceView *views[1] = {gUnderUiSharedSrv};
+   ID3D11ShaderResourceView *views[1] = {gUnderUiGradedSrv};
    gUnderUiDeferred->OMSetRenderTargets(1, targets, nullptr);
    gUnderUiDeferred->RSSetViewports(1, &viewport);
    gUnderUiDeferred->RSSetScissorRects(1, &scissor);
@@ -4882,13 +4893,13 @@ static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std:
    gUnderUiColourHeld = false;
    if (!underui_wait_done(words, request)) return 0;
    if (gUnderUiColourMutex->AcquireSync(0, 40) != S_OK) return 0;
-   gUnderUiColourHeld = true;
-   if (!underui_copy_back(context)) {
-      gUnderUiColourMutex->ReleaseSync(0);
-      gUnderUiColourHeld = false;
-      return 0;
-   }
-   // Leave the colour keyed mutex held for the next frame's resolve.
+   // The finished frame moves to the private cache under the key, then the key
+   // goes straight back: holding it across frames only made the overlay's own
+   // acquire time out.  The copy-back draw reads the cache, so a frame whose
+   // round trip misses can still show the last graded image.
+   context->CopyResource(gUnderUiGraded, gUnderUiSharedColour);
+   gUnderUiColourMutex->ReleaseSync(0);
+   gUnderUiGradedValid = true;
    return 1;
 }
 
@@ -5024,6 +5035,12 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       graded = -1;
    }
+   if (graded < 0) {
+      // The key was busy, so nothing was touched: put the present back and let
+      // a later bind in the same frame try again instead of losing the frame.
+      InterlockedExchange(&gUnderUiGradedPresent, -1);
+      return;
+   }
    if (!ready) {
       underui_set_ack(base, size, 0);
    } else if (graded > 0) {
@@ -5031,6 +5048,15 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       // not flip the overlay back to its over-UI chain and make the picture
       // alternate between graded and composited frames.
       underui_set_ack(base, size, 1);
+   }
+   // One copy-back per presented frame, from the cache, whether or not this
+   // frame's round trip completed.  Only while the overlay has actually stood
+   // down - otherwise its chain would grade this already-graded image again.
+   if (ready && gUnderUiGradedValid && gUnderUiAckValue != 0) {
+      __try {
+         underui_copy_back(context);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
    }
 }
 // Exported so the host can write its address into slot 33 without creating a

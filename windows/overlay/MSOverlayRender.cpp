@@ -1352,7 +1352,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    if (!output_) return false;
    // Under-UI: the client stub already graded the scene below its UI, so the
    // colour imported here is final.  Keep the plain copy/resample pass for it,
-   // draw the menu, and run neither the engine chain nor frame generation.
+   // draw the menu, and skip the engine chain.  Frame generation still issues
+   // its extra Present, but it repeats this frame instead of cross-fading the
+   // previous one, which would ghost the moving UI.
    const bool underUi = under_ui_active();
    if (!blankView_) {
       D3D11_TEXTURE2D_DESC blank{};
@@ -1684,7 +1686,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // own paired depth, then the interpolated Present cross-fades the two
       // already-processed frames. Depth-reading effects stay aligned because
       // the chain never samples depth for a blended frame.
-      lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
+      // Under-UI the composited frame is final: there is no in-between to show,
+      // so the extra Present repeats the current frame instead of blending the
+      // previous scene/UI frame, which is the ghosting.
+      lastInterpolated_ = frameGeneration_ && newColour && (underUi || havePrevious);
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -1707,7 +1712,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->RSSetViewports(1, &full);
       };
       if (lastInterpolated_) {
-         prepare_final(0.5f, true);
+         // Under-UI repeats the frame: no previous-frame sample, no blend.
+         prepare_final(underUi ? 0.0f : 0.5f, !underUi);
          context_->Draw(3, 0);
          if (underUi && drawFrame_ != nullptr) {
             // Engine present still runs so the effect loader and menu stay

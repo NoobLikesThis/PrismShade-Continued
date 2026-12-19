@@ -134,9 +134,11 @@ public:
    using UsesDepthFn = int (*)();
    void set_uses_depth(UsesDepthFn entry) { usesDepth_ = entry; }
    // Under-UI presentation: the client stub has already graded the 3D scene
-   // below its UI, so the overlay must not run its own effect chain or frame
-   // generation over the composited frame.  It still draws the client colour
-   // and the PrismShade menu.  Set per pass from the stub-acknowledged feed state.
+   // below its UI, so the overlay must not run its own effect chain and must
+   // not cross-fade over the composited frame.  The frame-generation extra
+   // Present still runs, repeating this frame instead of blending the previous
+   // one.  It still draws the client colour and the PrismShade menu.  Set per
+   // pass from the stub-acknowledged feed state.
    void set_under_ui(bool enabled) { underUi_ = enabled; }
    bool under_ui_active() const { return underUi_; }
    // The menu draws on the back buffer the overlay just composed.
