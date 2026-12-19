@@ -557,7 +557,7 @@ void OverlayFeed::receive_bridge()
                   static_cast<unsigned long long>(viewport[0]),
                   static_cast<unsigned long long>(viewport[1]),
                   colourSource == 2 ? "present" : colourSource == 1 ? "composite" : "none",
-                  pairDebug[0] == 1 ? "presented" : "previous",
+                  pairDebug[0] == 2 ? "delayed" : pairDebug[0] == 1 ? "presented" : "previous",
                   static_cast<unsigned long long>(pairDebug[1]));
                std::fflush(log_);
                {

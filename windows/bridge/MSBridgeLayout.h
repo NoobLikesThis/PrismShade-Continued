@@ -124,8 +124,9 @@ inline constexpr std::uintptr_t kColourSource = 0x1E30;  // u64
 // surfaces itself; the OM path reads it, rebuilds the ring there and clears it.
 inline constexpr std::uintptr_t kColourWant = 0x1E38;    // u64
 inline constexpr std::uintptr_t kColourDepthHandle = 0x1E40; // u64: depth ring handle paired with the published colour slot
-// Diagnostic: which colour buffer the last pair copied (0 = previous presented,
-// 1 = just-presented) and how often the depth view alternated between pairs.
+// Diagnostic: which colour pairing the last pair used (0 = previous presented,
+// 1 = just-presented, 2 = just-presented with the depth saved from the previous
+// pair) and how often the depth view alternated between pairs.
 inline constexpr std::uintptr_t kPairDebug = 0x1E48;      // 2 x u64
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
