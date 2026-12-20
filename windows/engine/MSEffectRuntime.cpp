@@ -520,6 +520,27 @@ constexpr uint64_t kSteadyFnvOffset = 14695981039346656037ull;
 constexpr uint64_t kSteadyFnvPrime = 1099511628211ull;
 constexpr size_t kSteadyMaxRuns = 64;
 
+// Real distances only suits effects whose own code turns the depth value into
+// a distance. Testing the RESHADE_DEPTH_* macros cannot tell: ReShade.fxh's
+// #ifndef guards pull FAR_PLANE into every effect that includes the header,
+// even when the effect never calls GetLinearizedDepth (Zeal_RimLight stubs its
+// linearization out). The effect's own source is the reliable signal.
+bool source_linearizes_depth(const fs::path &path) {
+   std::ifstream stream(path, std::ios::binary);
+
+   if (!stream) {
+      return false;
+   }
+
+   std::string text((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+   const std::string lowered = lower(text);
+
+   return lowered.find("getlinearizeddepth") != std::string::npos
+      || lowered.find("linearizeddepth") != std::string::npos
+      || lowered.find("linear_depth") != std::string::npos
+      || lowered.find("reshade_depth_linearization_far_plane") != std::string::npos;
+}
+
 }  // namespace
 
 struct MSEffectRuntime::Impl {
@@ -3022,19 +3043,7 @@ void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect) {
 
    effect.depth_decoding = decoding;
    effect.depth_problem = problem;
-   effect.linearizes_depth = false;
-
-   for (const std::pair<std::string, float> &constant : effect.compiled.depth_constants) {
-      if (constant.first == "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE") {
-         effect.linearizes_depth = true;
-      }
-   }
-
-   for (const std::string &name : effect.compiled.unresolved_depth_definitions) {
-      if (name == "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE") {
-         effect.linearizes_depth = true;
-      }
-   }
+   effect.linearizes_depth = source_linearizes_depth(effect.path);
 }
 
 bool MSEffectRuntime::Impl::ensure_distance_pipeline() {
