@@ -457,6 +457,23 @@ bool is_depth_of_field_effect(const std::string &file) {
 constexpr float kDefaultClipNear = 0.1f;
 constexpr float kDefaultClipFar = 3000.0f;
 
+// Effects that read raw depth in raw reversed-Z units or whose whole
+// parameterization is tuned in the old far-plane metric. Real distances'
+// metric change rescales them (MXAO's AO radius 5-8x broader, RimLight's
+// normals stretched), so they keep raw depth even when Real distances is on.
+bool keeps_raw_depth_effect(const std::string &file) {
+   static const char *const names[] = {"mxao.fx", "zeal_rimlight.fx"};
+   const std::string lowered = lower(file);
+
+   for (const char *name : names) {
+      if (lowered == name) {
+         return true;
+      }
+   }
+
+   return false;
+}
+
 std::string effect_stem(const std::string &file) {
    const size_t dot = file.find_last_of('.');
    const size_t slash = file.find_last_of("/\\");
@@ -3337,8 +3354,8 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
          const Effect &effect = effects[index];
          const bool camera_candidate = measuring && degrees > 0.0f && effect.has_field_of_view;
 
-         if ((real_depth && effect.linearizes_depth) || is_depth_of_field_effect(effect.file)
-             || camera_candidate) {
+         if ((real_depth && effect.linearizes_depth && !keeps_raw_depth_effect(effect.file))
+             || is_depth_of_field_effect(effect.file) || camera_candidate) {
             if (!ensure_distance_pipeline() && !distance_problem.empty()) {
                errors += "DEPTH encode: " + distance_problem + "\n";
                distance_problem.clear();
@@ -3359,7 +3376,8 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
 
       const bool takes_camera = measuring && degrees > 0.0f && distance_ready
          && effect.depth_problem.empty() && effect.has_field_of_view;
-      const bool real_depth_effect = real_depth && effect.linearizes_depth;
+      const bool real_depth_effect = real_depth && effect.linearizes_depth
+         && !keeps_raw_depth_effect(effect.file);
       const bool reads_distance = real_depth_effect || is_depth_of_field_effect(effect.file) || takes_camera;
 
       effect.frame_takes_camera = takes_camera;
