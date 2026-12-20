@@ -906,6 +906,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    PresetPathFn presetPathFn = nullptr;
    using SetUnderUiActiveFn = void (*)(int);
    SetUnderUiActiveFn setUnderUiActiveFn = nullptr;
+   // Measured camera plumbing: the proxy decides whether anything wants the
+   // camera, the stub publishes it, and the proxy hands it to the engine runtime.
+   using CameraWantedFn = int (*)();
+   CameraWantedFn cameraWantedFn = nullptr;
+   using SetFrameCameraFn = void (*)(const float *, float, float, float, float, float, int);
+   SetFrameCameraFn setFrameCameraFn = nullptr;
+   bool cameraInvalidSent = false;
    const auto shutdown_engine = [&engineModule]() {
       if (engineModule == nullptr) return;
       using ShutdownFn = void (*)();
@@ -1134,6 +1141,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          underUiFn = nullptr;
          renderSceneFn = nullptr;
          sceneReadyFn = nullptr;
+         cameraWantedFn = nullptr;
+         setFrameCameraFn = nullptr;
+         cameraInvalidSent = false;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
          // renderer publishes through PrismShadeOverlayDepthView.
@@ -1228,9 +1238,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (set_active != nullptr) {
                   setUnderUiActiveFn = set_active;
                }
-               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d\n", ready,
+               // Optional: camera consumers and the frame camera handoff.
+               const auto camera_wanted = reinterpret_cast<CameraWantedFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeCameraWanted")));
+               if (camera_wanted != nullptr) {
+                  cameraWantedFn = camera_wanted;
+               }
+               const auto set_frame_camera = reinterpret_cast<SetFrameCameraFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSetFrameCamera")));
+               if (set_frame_camera != nullptr) {
+                  setFrameCameraFn = set_frame_camera;
+               }
+               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d camera-bound=%d\n", ready,
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
-                  release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0);
+                  release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0,
+                  camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0);
             } else {
                std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
@@ -1377,6 +1399,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          } else {
             release_scene_textures();
             sceneLastServicedFrame = 0;
+         }
+      }
+      // Measured camera: the proxy says whether a camera consumer (follow-game-
+      // camera or steady effects) is active, the feed requests it from the stub
+      // and reads the published block, and the proxy hands it to the engine
+      // runtime.  A stale or invalid block is sent as valid=0 so the runtime
+      // drops the last camera instead of following a dead one.
+      {
+         const bool cameraWanted = cameraWantedFn != nullptr && cameraWantedFn() != 0;
+         feed.set_camera_wanted(cameraWanted);
+         if (setFrameCameraFn != nullptr) {
+            float worldToView[12]{};
+            float projectionX = 0.0f;
+            float projectionY = 0.0f;
+            float nearPlane = 0.0f;
+            float verticalFov = 0.0f;
+            float aspect = 0.0f;
+            if (cameraWanted
+                && feed.camera(worldToView, &projectionX, &projectionY, &nearPlane, &verticalFov, &aspect)) {
+               setFrameCameraFn(worldToView, projectionX, projectionY, nearPlane, verticalFov, aspect, 1);
+               cameraInvalidSent = false;
+            } else if (!cameraInvalidSent) {
+               setFrameCameraFn(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+               cameraInvalidSent = true;
+            }
          }
       }
       const auto previousIndex = renderer->copied_index();

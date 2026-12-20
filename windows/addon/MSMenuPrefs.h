@@ -83,6 +83,12 @@ struct Prefs {
    // Grades the 3D scene below Roblox's own UI instead of running the chain
    // over the finished image; off keeps the chain over the composited frame.
    bool under_ui = false;
+   // Smooths noisy depth-reading effects without changing the preset.
+   bool steady_effects = false;
+   // Feeds depth-reading effects linear distances instead of raw depth.
+   bool real_depth = false;
+   // Matches the effects' field of view to the game's measured camera.
+   bool follow_game_camera = true;
    FrameLimit frame_limit = FrameLimit::display;
    int frame_rate_limit = 60;
 };

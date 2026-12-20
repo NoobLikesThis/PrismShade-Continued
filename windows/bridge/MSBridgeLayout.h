@@ -164,14 +164,40 @@ inline constexpr std::size_t kSceneFxErrorChars = 512;
 // [4] width, [5] height, [6] colour DXGI format
 // [7] ready (overlay writes 1 when its engine is loaded and under-UI is on)
 inline constexpr std::uintptr_t kUnderUiScene = 0x1F00; // 8 x u64
+// Measured game camera published by the client stub for FX camera following and
+// steady-effects reprojection. 17 x f32 at kCamera: worldToView row-major 3x4
+// (12 floats), then projectionX, projectionY, nearPlane, verticalFovRadians,
+// aspect. Valid/tick/sequence are written after the floats so a reader that
+// checks the sequence around them never sees a torn camera. The overlay writes
+// kCameraWanted = 1 while a camera consumer is active.
+// worldToView is in the column-vector convention (view * world): rows are the
+// camera's right, up and back axes and the fourth column holds the view
+// translation. Projection terms are positive, fov is vertical and in radians,
+// aspect is width/height, and nearPlane is published only when exactly one depth
+// convention yields a plausible value - otherwise the block stays invalid.
+inline constexpr std::uintptr_t kCamera = 0x1F40;       // 17 x f32 = 68 bytes
+inline constexpr std::uintptr_t kCameraValid = 0x1F88;  // u64: 0/1
+inline constexpr std::uintptr_t kCameraTick = 0x1F90;   // u64: GetTickCount64 ms
+inline constexpr std::uintptr_t kCameraSequence = 0x1F98; // u64: odd while writing, even after
+inline constexpr std::uintptr_t kCameraWanted = 0x1FA0; // u64: overlay request (0/1)
 static_assert(kPairDebug + 2 * sizeof(std::uint64_t) <= kUnderUi,
    "the pair debug words overlap the under-UI switch");
 static_assert(kUnderUiParams + 5 * sizeof(float) <= 0x2000,
    "the under-UI words run past the bridge page");
 static_assert(kSceneFxApi + 16 * sizeof(std::uint64_t) <= 0x2000,
    "the scene module API runs past the bridge page");
-static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= 0x2000,
-   "the under-UI scene handshake runs past the bridge page");
+static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= kCamera,
+   "the under-UI scene handshake overlaps the camera block");
+static_assert(kCamera + 17 * sizeof(float) <= kCameraValid,
+   "the camera floats overlap the camera flags");
+static_assert(kCameraValid + sizeof(std::uint64_t) <= kCameraTick,
+   "the camera valid flag overlaps its tick");
+static_assert(kCameraTick + sizeof(std::uint64_t) <= kCameraSequence,
+   "the camera tick overlaps its sequence");
+static_assert(kCameraSequence + sizeof(std::uint64_t) <= kCameraWanted,
+   "the camera sequence overlaps the wanted flag");
+static_assert(kCameraWanted + sizeof(std::uint64_t) <= 0x2000,
+   "the camera block runs past the bridge page");
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

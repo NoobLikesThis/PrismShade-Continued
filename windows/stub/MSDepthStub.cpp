@@ -31,6 +31,7 @@
 #include <string>
 
 #include <tlhelp32.h>
+#include <xmmintrin.h>   // one SSE square root; the stub adds no CRT math import
 #include "hde64.h"
 
 #if defined(_MSC_VER)
@@ -5059,6 +5060,263 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       }
    }
 }
+// ---- measured camera -------------------------------------------------------
+// The game's own camera, published into the bridge page for the overlay's
+// camera-following effects.  Read-only: this is the same VisualEngine pointer and
+// combined world-to-clip matrix the external depth path already walks
+// (windows/external/MSExternalScene.cpp), read in-process because this image can
+// dereference a pointer but may not open a process or a file.  A constant-buffer
+// readback would be the build-independent route, but it means creating a staging
+// buffer and mapping it on the client's render thread every sampled frame - GPU
+// sync on the one thread this client has never tolerated a stall on.  Two reads
+// against a static structure cost nothing by comparison.
+// The RVAs move with the client build.  A stale one reads junk, every value
+// below is validated, and a mismatch publishes nothing: the block stays invalid
+// rather than carrying a plausible wrong camera.
+constexpr std::uintptr_t kVisualEnginePointer = 0x8a11808;  // exe RVA -> VisualEngine*
+constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;   // 16 x f32 world-to-clip
+constexpr std::uintptr_t kMinUserAddress = 0x10000;
+constexpr std::uintptr_t kMaxUserAddress = 0x00007FFFFFFFFFFFULL;
+
+// No CRT math: the stub's import table is part of what it is, so the root is one
+// SSE instruction and the arctangent is a polynomial (error under 2e-4 rad).
+static float camera_sqrt(float value)
+{
+   return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value)));
+}
+
+static float camera_atan(float value)
+{
+   if (!(value > 0.0f)) return 0.0f;
+   const bool inverted = value > 1.0f;
+   const float x = inverted ? 1.0f / value : value;
+   const float x2 = x * x;
+   float angle = x * (0.9998660f + x2 * (-0.3302995f + x2 * (0.1801410f
+      + x2 * (-0.0851330f + x2 * 0.0208351f))));
+   if (inverted) angle = 1.57079632679f - angle;
+   return angle;
+}
+
+static bool camera_finite(float value)
+{
+   return value > -3.4e38f && value < 3.4e38f;
+}
+
+static float camera_dot(const float a[3], const float b[3])
+{
+   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static float camera_det(const float a[3], const float b[3], const float c[3])
+{
+   return a[0] * (b[1] * c[2] - b[2] * c[1])
+      - a[1] * (b[0] * c[2] - b[2] * c[0])
+      + a[2] * (b[0] * c[1] - b[1] * c[0]);
+}
+
+// Splits world-to-clip into the view 3x4 and the projection terms.  The clip
+// convention is column-vector (clip = M * world), the one the external reader's
+// projection probe already proved for this matrix.  The view rows are the
+// camera's right, up and back axes; w = row3 . world is view depth, so row3 is
+// the back axis up to its sign, and the sign is the one that makes the basis
+// right-handed.  The projection is recovered from the same rows: its diagonal is
+// the length of rows 0 and 1, and its z row is read off row 2.
+static bool camera_extract(const float m[16], float out[17])
+{
+   for (int i = 0; i < 16; ++i)
+      if (!camera_finite(m[i])) return false;
+
+   const float row0[3] = {m[0], m[1], m[2]};
+   const float row1[3] = {m[4], m[5], m[6]};
+   const float row3[3] = {m[12], m[13], m[14]};
+   const float len0 = camera_sqrt(camera_dot(row0, row0));
+   const float len1 = camera_sqrt(camera_dot(row1, row1));
+   const float len3 = camera_sqrt(camera_dot(row3, row3));
+   if (!(len0 > 0.01f && len0 < 1000.0f)) return false;
+   if (!(len1 > 0.01f && len1 < 1000.0f)) return false;
+   // The w row is a unit view axis: a fourth row that is not unit-length is not
+   // this matrix.
+   if (!(len3 > 0.98f && len3 < 1.02f)) return false;
+
+   float axis0[3], axis1[3], axis2[3];
+   for (int i = 0; i < 3; ++i) {
+      axis0[i] = row0[i] / len0;
+      axis1[i] = row1[i] / len1;
+   }
+   // Row 3 is +/- the third basis row.  Pick the sign that makes (right, up,
+   // back) right-handed, which is the only basis a view matrix is built from.
+   const float sign = camera_det(axis0, axis1, row3) >= 0.0f ? 1.0f : -1.0f;
+   for (int i = 0; i < 3; ++i) axis2[i] = sign * row3[i] / len3;
+   if (!(camera_det(axis0, axis1, axis2) > 0.95f)) return false;
+
+   // View translation, one component per row: row i = (axis_i, t_i).
+   const float t0 = m[3] / len0;
+   const float t1 = m[7] / len1;
+   const float t2 = sign * m[15];
+   float position[3];
+   for (int i = 0; i < 3; ++i)
+      position[i] = -(t0 * axis0[i] + t1 * axis1[i] + t2 * axis2[i]);
+   for (int i = 0; i < 3; ++i)
+      if (!camera_finite(position[i]) || position[i] < -1.0e7f || position[i] > 1.0e7f)
+         return false;
+
+   const float projX = len0;
+   const float projY = len1;
+   const float aspect = projY / projX;
+   if (!(aspect > 0.05f && aspect < 20.0f)) return false;
+   const float fov = 2.0f * camera_atan(1.0f / projY);
+   const float fovDegrees = fov * 57.2957795f;
+   if (!(fovDegrees > 5.0f && fovDegrees < 175.0f)) return false;
+
+   // Projection z row: row2 = p22 * axis2 + p23 * (0,0,0,1).
+   const float p22 = m[8] * axis2[0] + m[9] * axis2[1] + m[10] * axis2[2];
+   const float p23 = m[11] - p22 * t2;
+   // Near plane: the w row's sign fixes the handedness, so each depth range gives
+   // one closed form, and exactly one plausible near plane is the only accepted
+   // answer.  More than one means the matrix cannot be told apart; none means it
+   // is not a perspective.
+   const float nearCandidates[2] = {
+      sign < 0.0f ? p23 / p22 : -p23 / p22,                // near maps to 0
+      sign < 0.0f ? p23 / (1.0f + p22) : p23 / (1.0f - p22) // reversed depth
+   };
+   float nearPlane = 0.0f;
+   int nearMatches = 0;
+   for (int i = 0; i < 2; ++i) {
+      const float candidate = nearCandidates[i];
+      if (candidate > 0.0005f && candidate < 10.0f) {
+         nearPlane = candidate;
+         ++nearMatches;
+      }
+   }
+   if (nearMatches != 1) return false;
+
+   // Self-check, the same one the external projection probe uses: a point ten
+   // units in front of the camera must land at w = 10 on the screen centre.
+   const float forward[3] = {sign * axis2[0], sign * axis2[1], sign * axis2[2]};
+   const float probe[3] = {position[0] + forward[0] * 10.0f,
+      position[1] + forward[1] * 10.0f, position[2] + forward[2] * 10.0f};
+   const float w = m[12] * probe[0] + m[13] * probe[1] + m[14] * probe[2] + m[15];
+   const float x = m[0] * probe[0] + m[1] * probe[1] + m[2] * probe[2] + m[3];
+   const float y = m[4] * probe[0] + m[5] * probe[1] + m[6] * probe[2] + m[7];
+   if (!(w > 9.0f && w < 11.0f)) return false;
+   if (!(x / w > -0.2f && x / w < 0.2f)) return false;
+   if (!(y / w > -0.2f && y / w < 0.2f)) return false;
+
+   for (int i = 0; i < 3; ++i) out[i] = axis0[i];
+   out[3] = t0;
+   for (int i = 0; i < 3; ++i) out[4 + i] = axis1[i];
+   out[7] = t1;
+   for (int i = 0; i < 3; ++i) out[8 + i] = axis2[i];
+   out[11] = t2;
+   out[12] = projX;
+   out[13] = projY;
+   out[14] = nearPlane;
+   out[15] = fov;
+   out[16] = aspect;
+   return true;
+}
+
+// Reads the matrix and accepts either storage order: a row-major world-to-clip
+// validates as it is, a column-major one validates once transposed.  Anything
+// else publishes nothing.
+static bool camera_capture(float out[17])
+{
+   const std::uintptr_t moduleBase =
+      reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
+   if (moduleBase == 0) return false;
+   std::uintptr_t visualEngine = 0;
+   __try {
+      visualEngine = *reinterpret_cast<const std::uintptr_t *>(
+         moduleBase + kVisualEnginePointer);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+   if (visualEngine < kMinUserAddress || visualEngine > kMaxUserAddress
+       || (visualEngine & 7) != 0) return false;
+   float vp[16];
+   __try {
+      const volatile float *source = reinterpret_cast<const volatile float *>(
+         visualEngine + kVisualEngineViewMatrix);
+      for (int i = 0; i < 16; ++i) vp[i] = source[i];
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
+   if (camera_extract(vp, out)) return true;
+   float transposed[16];
+   for (int r = 0; r < 4; ++r)
+      for (int c = 0; c < 4; ++c)
+         transposed[r * 4 + c] = vp[c * 4 + r];
+   return camera_extract(transposed, out);
+}
+
+// Publishes the camera block.  The 17 floats are bracketed by an odd sequence
+// while writing and an even one after, so a reader that sees an even value on
+// both sides of its copy holds a whole block.  invalid only clears the valid
+// word: the sequence stays even and no float is touched.
+static void camera_publish(std::uintptr_t base, std::uint64_t size,
+   const float values[17], bool valid)
+{
+   if (base == 0 || size < ::psbridge::kCameraWanted + sizeof(std::uint64_t)) return;
+   auto *validWord = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kCameraValid);
+   if (!valid) {
+      *validWord = 0;
+      return;
+   }
+   auto *sequence = reinterpret_cast<volatile std::uint64_t *>(
+      base + ::psbridge::kCameraSequence);
+   *sequence = *sequence + 1;
+   MemoryBarrier();   // odd, before any float lands
+   auto *out = reinterpret_cast<volatile float *>(base + ::psbridge::kCamera);
+   for (int i = 0; i < 17; ++i) out[i] = values[i];
+   MemoryBarrier();
+   *validWord = 1;
+   *reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kCameraTick) =
+      GetTickCount64();
+   MemoryBarrier();   // every field is visible before the sequence goes even
+   *sequence = *sequence + 1;
+}
+
+// Runs on the client's render thread at the scene bind, and only while the
+// overlay asks for the camera.  With the flag clear it costs one shared-page
+// read; the block is cleared once on the falling edge so a stale camera never
+// outlives the consumer that wanted it.
+static void camera_service(ID3D11DepthStencilView *depth, UINT count,
+   ID3D11RenderTargetView *const *targets)
+{
+   std::uintptr_t base = 0;
+   std::uint64_t size = 0;
+   if (dsv_base_size(&base, &size) == 0) return;
+   if (size < ::psbridge::kCameraWanted + sizeof(std::uint64_t)) return;
+   const std::uint64_t wanted = *reinterpret_cast<volatile std::uint64_t *>(
+      base + ::psbridge::kCameraWanted);
+   static bool requestedLast = false;
+   if (wanted == 0) {
+      if (requestedLast) {
+         requestedLast = false;
+         camera_publish(base, size, nullptr, false);
+      }
+      return;
+   }
+   requestedLast = true;
+   // Only the scene bind: the same depth-and-colour pair the scene recording
+   // accepts, never a shadow pass or a post-process target.
+   if (!is_frame_depth(depth, count, targets)) return;
+   // At most one capture per frame edge, and never twice in one millisecond.
+   const ULONGLONG now = GetTickCount64();
+   static ULONGLONG lastTick = 0;
+   static LONG lastPresent = -1;
+   const LONG presents = present_colour_count();
+   if (presents == lastPresent && now - lastTick < 16) return;
+   lastPresent = presents;
+   lastTick = now;
+   float values[17];
+   if (!camera_capture(values)) {
+      camera_publish(base, size, nullptr, false);
+      return;
+   }
+   camera_publish(base, size, values, true);
+}
+
 // Exported so the host can write its address into slot 33 without creating a
 // thread in the client: every remote-thread attempt from this image has been
 // accepted and never executed, so the install is done from outside.
@@ -5114,6 +5372,13 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
       gOmForward = reinterpret_cast<void *>(original);
    publish_om_record();
    record_dsv(context, depth, count, targets);
+   // Measured camera, while the overlay asks for it: one scene-bind publish per
+   // frame, nothing at all when the flag is clear.  Guarded like every other
+   // block here, so a stale pointer costs a frame of camera, never the client.
+   __try {
+      camera_service(depth, count, targets);
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   }
    // Once a view has been published it stays the published one, so a frame that
    // binds it without a matching colour target does not drop the handoff.  The
    // gate reads the client's own view and target pointers, so it is guarded as

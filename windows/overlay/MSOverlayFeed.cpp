@@ -56,6 +56,8 @@ void OverlayFeed::stop()
    bridgeColorEvent_.reset();
    sceneRequestEvent_.reset();
    sceneDoneEvent_.reset();
+   std::lock_guard<std::mutex> guard(cameraLock_);
+   cameraProcess_.reset();
 }
 
 void OverlayFeed::receive_color()
@@ -302,6 +304,8 @@ void OverlayFeed::receive_bridge()
    bool wroteUnderUi = false;
    std::uintptr_t writtenUnderUiBase = 0;
    std::uint64_t writtenUnderUiValue = 0;
+   bool wroteCameraWanted = false;
+   std::uint64_t writtenCameraWantedValue = ~static_cast<std::uint64_t>(0);
    bool underUiWriteLogged = false;
    ULONGLONG underUiRetryAt = 0;
    ULONGLONG lastHeartbeat = 0;
@@ -322,6 +326,8 @@ void OverlayFeed::receive_bridge()
       wroteUnderUi = false;
       writtenUnderUiBase = 0;
       writtenUnderUiValue = ~0ULL;
+      wroteCameraWanted = false;
+      writtenCameraWantedValue = ~0ULL;
       wroteParams = false;
       lastHeartbeat = 0;
       sceneWriteBase = 0;
@@ -433,6 +439,24 @@ void OverlayFeed::receive_bridge()
             return;
          }
       }
+      // The camera request rides the same bridge writer: the stub only keeps the
+      // measured camera publishing while a consumer asks for it.
+      if (size >= ::psbridge::kCameraWanted + sizeof(std::uint64_t)) {
+         const std::uint64_t cameraWanted = cameraWanted_.load(std::memory_order_relaxed) != 0 ? 1ULL : 0ULL;
+         if (!wroteCameraWanted || writtenCameraWantedValue != cameraWanted) {
+            SIZE_T wrote = 0;
+            if (WriteProcessMemory(writeProcess,
+                   reinterpret_cast<LPVOID>(base + ::psbridge::kCameraWanted),
+                   &cameraWanted, sizeof(cameraWanted), &wrote) && wrote == sizeof(cameraWanted)) {
+               wroteCameraWanted = true;
+               writtenCameraWantedValue = cameraWanted;
+            } else {
+               underUiRetryAt = now + 2000;
+               forget_bridge_writer();
+               return;
+            }
+         }
+      }
       if (wanted != 0) {
          if (lastHeartbeat == 0 || now - lastHeartbeat >= 100) {
             const std::uint64_t beat = static_cast<std::uint64_t>(now);
@@ -520,6 +544,7 @@ void OverlayFeed::receive_bridge()
       // request block sits beside the switch, so open the read handle first.
       if (cachedBase != 0) {
          if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
+         bridgeBase_.store(cachedBase, std::memory_order_release);
          service_under_ui(cachedBase, cachedSize);
       }
       {
@@ -961,6 +986,53 @@ bool OverlayFeed::scene_request(SceneRequest &out) const
    std::lock_guard<std::mutex> guard(sceneRequestLock_);
    out = sceneRequest_;
    return out.frame != 0;
+}
+
+bool OverlayFeed::camera(float world_to_view[12], float *projection_x, float *projection_y,
+   float *near_plane, float *vertical_fov_radians, float *aspect) const
+{
+   const std::uintptr_t base = bridgeBase_.load(std::memory_order_acquire);
+   if (base == 0 || world_to_view == nullptr) return false;
+   std::lock_guard<std::mutex> guard(cameraLock_);
+   // One read handle for the session: the overlay asks every frame, and an
+   // OpenProcess per frame is the kind of cost that shows up as pacing jitter.
+   if (!cameraProcess_) {
+      cameraProcess_.reset(OpenProcess(PROCESS_VM_READ, FALSE, process_));
+      if (!cameraProcess_) return false;
+   }
+   HANDLE process = cameraProcess_.get();
+   // The stub brackets its 17 floats with an odd sequence while writing and an
+   // even one after, so an even value that is unchanged across the read means
+   // the block is whole.
+   std::uint64_t sequenceBefore = 0;
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraSequence),
+          &sequenceBefore, sizeof(sequenceBefore), nullptr)
+       || (sequenceBefore & 1ULL) != 0) {
+      return false;
+   }
+   float values[17]{};
+   std::uint64_t valid = 0;
+   std::uint64_t tick = 0;
+   std::uint64_t sequenceAfter = 0;
+   const bool read = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCamera),
+         values, sizeof(values), nullptr)
+      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraValid),
+         &valid, sizeof(valid), nullptr)
+      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraTick),
+         &tick, sizeof(tick), nullptr)
+      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraSequence),
+         &sequenceAfter, sizeof(sequenceAfter), nullptr);
+   if (!read || sequenceAfter != sequenceBefore || (sequenceAfter & 1ULL) != 0) return false;
+   if (valid != 1) return false;
+   const std::uint64_t now = GetTickCount64();
+   if (tick == 0 || now < tick || now - tick > 500) return false;
+   for (int index = 0; index < 12; ++index) world_to_view[index] = values[index];
+   if (projection_x != nullptr) *projection_x = values[12];
+   if (projection_y != nullptr) *projection_y = values[13];
+   if (near_plane != nullptr) *near_plane = values[14];
+   if (vertical_fov_radians != nullptr) *vertical_fov_radians = values[15];
+   if (aspect != nullptr) *aspect = values[16];
+   return true;
 }
 
 bool OverlayFeed::color(ColorFrame &frame)

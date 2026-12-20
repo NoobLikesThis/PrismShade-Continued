@@ -98,6 +98,15 @@ public:
       return underUi_.load(std::memory_order_relaxed) != 0
          && underUiAck_.load(std::memory_order_relaxed) != 0;
    }
+   // Host-side camera request: written into the client's bridge page at
+   // psbridge::kCameraWanted when it changes, so the stub publishes the measured
+   // game camera while an FX camera consumer is active.
+   void set_camera_wanted(bool wanted) { cameraWanted_.store(wanted ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   bool camera_wanted() const { return cameraWanted_.load(std::memory_order_relaxed) != 0; }
+   // The client's measured camera. Sequence-checked (even and unchanged across
+   // the read), valid-flagged, and no older than 500 ms; false otherwise.
+   bool camera(float world_to_view[12], float *projection_x, float *projection_y,
+      float *near_plane, float *vertical_fov_radians, float *aspect) const;
    void set_under_ui_params(const UnderUiParams &params) {
       underUiParams_[0].store(params.saturation, std::memory_order_relaxed);
       underUiParams_[1].store(params.contrast, std::memory_order_relaxed);
@@ -180,6 +189,12 @@ private:
    std::atomic<std::uint64_t> underUi_{0};
    std::atomic<std::uint64_t> underUiAck_{0};
    std::array<std::atomic<float>, 5> underUiParams_{};
+   std::atomic<std::uint64_t> cameraWanted_{0};
+   // Bridge page base published by the bridge worker, so camera() can read the
+   // measured camera block without its own mapping walk.
+   std::atomic<std::uintptr_t> bridgeBase_{0};
+   mutable std::mutex cameraLock_;
+   mutable Handle cameraProcess_;
    mutable std::mutex sceneRequestLock_;
    SceneRequest sceneRequest_{};
    Handle sceneRequestEvent_;

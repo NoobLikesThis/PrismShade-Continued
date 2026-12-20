@@ -35,6 +35,9 @@ struct Host {
    MenuReleaseFn menu_release = nullptr;
    // Optional: older add-ons do not export the under-UI preference getter.
    MenuUnderUiFn menu_under_ui = nullptr;
+   MenuUnderUiFn menu_steady_effects = nullptr;
+   MenuUnderUiFn menu_real_depth = nullptr;
+   MenuUnderUiFn menu_follow_game_camera = nullptr;
    // Set by the overlay only when the stub has acknowledged a graded scene
    // frame; the over-UI chain runs until then.
    bool under_ui_active = false;
@@ -137,6 +140,12 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_release = reinterpret_cast<MenuReleaseFn>(GetProcAddress(host().addon, "PrismShadeMenuReleaseTargets"));
    host().menu_under_ui = reinterpret_cast<MenuUnderUiFn>(
       GetProcAddress(host().addon, "PrismShadeMenuUnderUiEnabled"));
+   host().menu_steady_effects = reinterpret_cast<MenuUnderUiFn>(
+      GetProcAddress(host().addon, "PrismShadeMenuSteadyEffectsEnabled"));
+   host().menu_real_depth = reinterpret_cast<MenuUnderUiFn>(
+      GetProcAddress(host().addon, "PrismShadeMenuRealDepthEnabled"));
+   host().menu_follow_game_camera = reinterpret_cast<MenuUnderUiFn>(
+      GetProcAddress(host().addon, "PrismShadeMenuFollowGameCameraEnabled"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -147,6 +156,9 @@ bool load_addon(const std::filesystem::path &directory) {
       host().menu_shutdown = nullptr;
       host().menu_release = nullptr;
       host().menu_under_ui = nullptr;
+      host().menu_steady_effects = nullptr;
+      host().menu_real_depth = nullptr;
+      host().menu_follow_game_camera = nullptr;
       return false;
    }
 
@@ -418,6 +430,9 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    ID3D11Texture2D *scene = depth;
 
    if (effectsReady && !host().under_ui_active) {
+      host().runtime->set_steady_effects(proxy_effects_steady_effects());
+      host().runtime->set_real_depth(proxy_effects_real_depth());
+      host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
       host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
    }
 
@@ -451,6 +466,9 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
    frame_times(seconds, delta);
 
    if (effectsReady && !host().under_ui_active) {
+      host().runtime->set_steady_effects(proxy_effects_steady_effects());
+      host().runtime->set_real_depth(proxy_effects_real_depth());
+      host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
       host().runtime->render(target, depth, seconds, delta, frame);
    }
 
@@ -466,6 +484,11 @@ int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
    double seconds = 0.0;
    double delta = 0.0;
    frame_times(seconds, delta);
+   // The under-UI scene service reaches render through here, so the camera and
+   // depth switches are applied on this path too, not only at Present.
+   host().runtime->set_steady_effects(proxy_effects_steady_effects());
+   host().runtime->set_real_depth(proxy_effects_real_depth());
+   host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
    host().runtime->render(static_cast<ID3D11Texture2D *>(colour),
       static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame);
    return static_cast<int>(host().runtime->techniques_rendered_last_frame());
@@ -491,6 +514,35 @@ bool proxy_effects_under_ui() {
    } catch (...) {
       return false;
    }
+}
+
+namespace {
+
+// One add-on preference getter. A missing export keeps `fallback`, so an older
+// add-on behaves exactly as it did before the switch existed.
+bool addon_preference(MenuUnderUiFn getter, bool fallback) {
+   if (!host().addon_ready || getter == nullptr) {
+      return fallback;
+   }
+   try {
+      return getter();
+   } catch (...) {
+      return fallback;
+   }
+}
+
+}  // namespace
+
+bool proxy_effects_steady_effects() {
+   return addon_preference(host().menu_steady_effects, false);
+}
+
+bool proxy_effects_real_depth() {
+   return addon_preference(host().menu_real_depth, false);
+}
+
+bool proxy_effects_follow_game_camera() {
+   return addon_preference(host().menu_follow_game_camera, true);
 }
 
 void proxy_effects_menu(ID3D11Texture2D *backbuffer) {
@@ -555,6 +607,9 @@ void proxy_effects_shutdown() {
    host().menu_shutdown = nullptr;
    host().menu_release = nullptr;
    host().menu_under_ui = nullptr;
+   host().menu_steady_effects = nullptr;
+   host().menu_real_depth = nullptr;
+   host().menu_follow_game_camera = nullptr;
    host().swap = nullptr;
    host().initialized = false;
    log_line("engine: stopped");
@@ -598,6 +653,35 @@ extern "C" __declspec(dllexport) int PrismShadeSceneReady() {
 // service is actually working.
 extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
    host().under_ui_active = active != 0;
+}
+
+// Whether anything in the engine wants the measured game camera: following the
+// camera for FOV, or steady effects that reproject with it.
+extern "C" __declspec(dllexport) int PrismShadeCameraWanted() {
+   return proxy_effects_follow_game_camera() || proxy_effects_steady_effects() ? 1 : 0;
+}
+
+// The overlay's measured camera, handed to the runtime. valid=0 clears it and
+// the float block may be null.
+extern "C" __declspec(dllexport) void PrismShadeSetFrameCamera(const float *world_to_view12,
+   float projection_x, float projection_y, float near_plane, float vertical_fov_radians,
+   float aspect, int valid) {
+   if (!host().initialized || host().runtime == nullptr) {
+      return;
+   }
+   MSEffectCamera camera{};
+   camera.valid = valid != 0 && world_to_view12 != nullptr;
+   if (world_to_view12 != nullptr) {
+      for (int index = 0; index < 12; ++index) {
+         camera.world_to_view[index] = world_to_view12[index];
+      }
+   }
+   camera.projection_x = projection_x;
+   camera.projection_y = projection_y;
+   camera.near_plane = near_plane;
+   camera.vertical_fov_radians = vertical_fov_radians;
+   camera.aspect = aspect;
+   host().runtime->set_frame_camera(camera);
 }
 
 }  // namespace prismshade::windows

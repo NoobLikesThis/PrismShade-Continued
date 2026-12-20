@@ -41,6 +41,38 @@ bool close_to(float actual, float expected, float tolerance = 2.5f / 255.0f) {
    return std::fabs(actual - expected) <= tolerance;
 }
 
+bool find_uniform(const MSEffectRuntime &runtime, const std::string &effect_file, const std::string &name,
+                  uint64_t &handle) {
+   for (std::size_t index = 0; index < runtime.uniform_count(); index++) {
+      MSEffectUniformView view;
+
+      if (runtime.uniform_at(index, &view) && view.effect_file == effect_file && view.name == name) {
+         handle = view.handle;
+         return true;
+      }
+   }
+
+   return false;
+}
+
+bool write_preset(const char *path, const char *technique, const char *effect, const char *extra_keys = "") {
+   std::ofstream preset(path, std::ios::trunc);
+
+   if (!preset) {
+      return false;
+   }
+
+   if (extra_keys[0] != '\0') {
+      preset << extra_keys;
+   }
+
+   preset << "Techniques=" << technique << '@' << effect << '\n';
+   preset << "TechniqueSorting=" << technique << '@' << effect << '\n';
+   preset << '[' << effect << "]\n";
+
+   return static_cast<bool>(preset);
+}
+
 bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &context) {
    D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1};
    D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -332,6 +364,168 @@ int main(int argc, char **argv) {
 
    check(runtime.frames_rendered() == 7, "frame counter advanced");
    check(runtime.last_errors().empty(), "no engine errors were reported");
+
+   // --- real distances, measured FOV and the depth encode ---
+   check(!runtime.real_depth(), "real depth off by default");
+   check(runtime.measured_fov(), "measured FOV on by default");
+
+   {
+      float near_plane = 0.0f;
+      float far_plane = 0.0f;
+      runtime.clip_planes(&near_plane, &far_plane);
+      check(near_plane == 0.1f && far_plane == 3000.0f, "clip planes default to 0.1 / 3000");
+      runtime.set_clip_planes(5.0f, 10.0f);
+      runtime.clip_planes(&near_plane, &far_plane);
+      check(near_plane == 5.0f && far_plane == 10.0f, "clip planes set when valid");
+      runtime.set_clip_planes(10.0f, 5.0f);
+      runtime.set_clip_planes(-1.0f, 10.0f);
+      runtime.clip_planes(&near_plane, &far_plane);
+      check(near_plane == 5.0f && far_plane == 10.0f, "invalid clip planes ignored");
+      runtime.set_clip_planes(0.1f, 3000.0f);
+   }
+
+   // A 32-bit float depth target so a raw value of 0.0083 reads exactly.
+   D3D11_TEXTURE2D_DESC real_depth_desc = color_desc;
+   real_depth_desc.Format = DXGI_FORMAT_D32_FLOAT;
+   real_depth_desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+   ComPtr<ID3D11Texture2D> real_depth;
+   ComPtr<ID3D11DepthStencilView> real_depth_view;
+   const float raw_depth_value = 0.0083f;
+   check(SUCCEEDED(device->CreateTexture2D(&real_depth_desc, nullptr, real_depth.ReleaseAndGetAddressOf()))
+         && SUCCEEDED(device->CreateDepthStencilView(real_depth.Get(), nullptr,
+                                                     real_depth_view.ReleaseAndGetAddressOf())),
+         "real depth texture created");
+   context->ClearDepthStencilView(real_depth_view.Get(), D3D11_CLEAR_DEPTH, raw_depth_value, 0);
+
+   const float clip_near = 0.1f;
+   const float clip_far = 3000.0f;
+   const float expected_distance = clip_near * clip_far
+      / (clip_near + raw_depth_value * (clip_far - clip_near));
+
+   {
+      check(write_preset("distance-test.ini", "DistanceTest", "distance_test.fx"), "distance preset written");
+      check(runtime.load_preset("distance-test.ini", &errors), "distance preset loaded");
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), depth.Get(), 8.0, 1.0 / 60.0, 8);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "raw depth pixel read back");
+      check(close_to(pixel[0], 0.5f, 0.005f), "default DEPTH semantic is the raw depth buffer");
+      check(pixel[2] > 0.9f, "bufready_depth true for raw depth");
+   }
+
+   {
+      check(write_preset("real-depth-test.ini", "DistanceTest", "distance_test.fx", "PrismShadeRealDepth=1\n"),
+            "real distance preset written");
+      check(runtime.load_preset("real-depth-test.ini", &errors), "real distance preset loaded");
+      check(runtime.real_depth(), "PrismShadeRealDepth=1 enables real distances");
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), real_depth.Get(), 9.0, 1.0 / 60.0, 9);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "encoded depth pixel read back");
+      std::printf("distance_test.fx pixel: %.3f %.3f %.3f %.3f (expected %.3f studs)\n",
+                  pixel[0], pixel[1], pixel[2], pixel[3], expected_distance);
+      check(close_to(pixel[1] * 16.0f, expected_distance, 0.25f),
+            "encoded depth decodes back to the clip-plane distance");
+      check(pixel[2] > 0.9f, "bufready_depth true for encoded depth");
+   }
+
+   {
+      check(write_preset("unresolved-depth-test.ini", "DistanceUnresolvedTest", "distance_unresolved_test.fx",
+                         "PrismShadeRealDepth=1\n"),
+            "unresolved depth preset written");
+      check(runtime.load_preset("unresolved-depth-test.ini", &errors), "unresolved depth preset loaded");
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), real_depth.Get(), 10.0, 1.0 / 60.0, 10);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "unresolved depth pixel read back");
+      check(pixel[2] < 0.1f, "bufready_depth false when reading distance without a usable depth");
+
+      check(write_preset("unresolved-raw-test.ini", "DistanceUnresolvedTest", "distance_unresolved_test.fx"),
+            "unresolved raw preset written");
+      check(runtime.load_preset("unresolved-raw-test.ini", &errors), "unresolved raw preset loaded");
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), depth.Get(), 11.0, 1.0 / 60.0, 11);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "unresolved raw pixel read back");
+      check(pixel[2] > 0.9f, "bufready_depth true when the effect reads raw depth");
+   }
+
+   {
+      check(write_preset("dof-test.ini", "DofTest", "DOF.fx"), "depth-of-field preset written");
+      check(runtime.load_preset("dof-test.ini", &errors), "depth-of-field preset loaded");
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), real_depth.Get(), 12.0, 1.0 / 60.0, 12);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "depth-of-field pixel read back");
+      check(close_to(pixel[1] * 16.0f, expected_distance, 0.25f),
+            "a depth-of-field effect reads distance without RealDepth or a camera");
+      check(pixel[2] > 0.9f, "bufready_depth true for depth of field");
+   }
+
+   {
+      check(write_preset("fov-test.ini", "FovTest", "fov_test.fx"), "FOV preset written");
+      check(runtime.load_preset("fov-test.ini", &errors), "FOV preset loaded");
+      runtime.set_measured_camera(90.0f, 0.1f, 16.0f / 9.0f);
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), depth.Get(), 13.0, 1.0 / 60.0, 13);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "FOV pixel read back");
+      std::printf("fov_test.fx pixel: %.3f %.3f %.3f %.3f\n", pixel[0], pixel[1], pixel[2], pixel[3]);
+      check(close_to(pixel[0], 80.0f / 180.0f), "measured FOV clamped to ui_max");
+      check(close_to(pixel[1], 70.0f / 180.0f), "only the named FOV uniform is overridden");
+
+      runtime.set_measured_camera(30.0f, 0.1f, 16.0f / 9.0f);
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), depth.Get(), 13.5, 1.0 / 60.0, 13);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "FOV low clamp pixel read back");
+      check(close_to(pixel[0], 60.0f / 180.0f), "measured FOV clamped to ui_min");
+
+      uint64_t fov_handle = 0;
+      float stored = 0.0f;
+      check(find_uniform(runtime, "fov_test.fx", "VERTICAL_FOV", fov_handle), "FOV uniform found");
+      check(runtime.get_uniform_bytes(fov_handle, &stored, sizeof(stored)) && stored == 70.0f,
+            "the uniform store keeps the author's value");
+
+      runtime.set_measured_fov(false);
+      context->ClearRenderTargetView(color_view.Get(), clear_color);
+      runtime.render(color.Get(), depth.Get(), 14.0, 1.0 / 60.0, 14);
+      check(read_center(device.Get(), context.Get(), color.Get(), pixel), "FOV opt-out pixel read back");
+      check(close_to(pixel[0], 70.0f / 180.0f), "following off uploads the preset value");
+      runtime.set_measured_fov(true);
+
+      check(write_preset("fov-off-test.ini", "FovTest", "fov_test.fx", "PrismShadeMeasuredFov=0\n"),
+            "FOV opt-out preset written");
+      check(runtime.load_preset("fov-off-test.ini", &errors), "FOV opt-out preset loaded");
+      check(!runtime.measured_fov(), "PrismShadeMeasuredFov=0 parsed from the preset");
+      check(runtime.load_preset("fov-test.ini", &errors), "FOV preset reloaded");
+      check(runtime.measured_fov(), "measured FOV returns to its default");
+   }
+
+   {
+      MSEffectCamera camera;
+      camera.valid = true;
+      camera.near_plane = 0.5f;
+      camera.aspect = 16.0f / 9.0f;
+      camera.vertical_fov_radians = 60.0f * 3.14159265358979323846f / 180.0f;
+      camera.world_to_view[0] = 1.0f;
+      runtime.set_frame_camera(camera);
+      MSEffectCamera round_trip = runtime.frame_camera();
+      check(round_trip.valid && round_trip.near_plane == 0.5f
+            && round_trip.vertical_fov_radians == camera.vertical_fov_radians
+            && round_trip.world_to_view[0] == 1.0f, "frame camera round trips");
+
+      float degrees = 0.0f;
+      float near_plane = 0.0f;
+      float aspect = 0.0f;
+      runtime.measured_camera(&degrees, &near_plane, &aspect);
+      check(std::fabs(degrees - 60.0f) < 0.01f && near_plane == 0.5f
+            && std::fabs(aspect - 16.0f / 9.0f) < 1e-4f, "valid frame camera feeds the measured numbers");
+      check(std::fabs(runtime.applied_field_of_view() - 60.0f) < 0.01f,
+            "applied FOV reports the angle in force");
+
+      camera.vertical_fov_radians = 200.0f * 3.14159265358979323846f / 180.0f;
+      runtime.set_frame_camera(camera);
+      runtime.measured_camera(&degrees, nullptr, nullptr);
+      check(std::fabs(degrees - 60.0f) < 0.01f, "out-of-range camera FOV ignored");
+
+      runtime.set_measured_fov(false);
+      check(runtime.applied_field_of_view() == 0.0f, "applied FOV zero when following is off");
+      runtime.set_measured_fov(true);
+   }
 
    runtime.reload();
    check(!runtime.effects_ready(), "reload drops ready effects");

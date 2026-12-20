@@ -77,6 +77,19 @@ struct MSEffectTechniqueView {
    bool hidden = false;
 };
 
+// The camera a frame was drawn with, handed in by the host. `world_to_view`
+// is a row-major 3x4 view matrix; only the projection numbers cross into the
+// effects as the measured vertical field of view.
+struct MSEffectCamera {
+   bool valid = false;
+   float world_to_view[12] = {};
+   float projection_x = 0.0f;
+   float projection_y = 0.0f;
+   float near_plane = 0.0f;
+   float vertical_fov_radians = 0.0f;
+   float aspect = 0.0f;
+};
+
 struct MSEffectRuntimeSettings {
    std::vector<std::filesystem::path> effect_search_paths;
    std::vector<std::filesystem::path> texture_search_paths;
@@ -143,6 +156,38 @@ public:
    // Overlay state the ui_open / overlay_active / overlay_hovered sources read.
    void set_overlay_state(bool open, bool active, bool hovered);
    void set_screenshot_active(bool active);
+
+   // Clip planes the depth encode uses. Valid only when near > 0 and far >
+   // near; an invalid pair is ignored. Defaults are 0.1 and 3000.
+   void set_clip_planes(float near_plane, float far_plane);
+   void clip_planes(float *near_plane, float *far_plane) const;
+
+   // PrismShadeRealDepth (default off) and PrismShadeMeasuredFov (default on),
+   // also read from the preset's unnamed section.
+   void set_real_depth(bool enabled);
+   bool real_depth() const;
+   void set_measured_fov(bool enabled);
+   bool measured_fov() const;
+
+   // The measured camera. `degrees` is the vertical field of view; the near
+   // plane and aspect are readout only. Non-finite or non-positive values are
+   // ignored.
+   void set_measured_camera(float degrees, float near_plane, float aspect);
+   void measured_camera(float *degrees, float *near_plane, float *aspect) const;
+   // The vertical FOV in force, or zero when not following the camera.
+   float applied_field_of_view() const;
+
+   // The frame's camera. A valid one also feeds the measured FOV: its vertical
+   // angle is accepted only in (5, 175) degrees, with a positive near plane
+   // and aspect.
+   void set_frame_camera(const MSEffectCamera &camera);
+   MSEffectCamera frame_camera() const;
+
+   // Steady effects: smooths what runs of noisy depth-reading techniques added
+   // to the image. Off by default. steady_status() is the menu's status line.
+   void set_steady_effects(bool enabled);
+   bool steady_effects() const;
+   std::string steady_status() const;
 
    // The colour texture is the one just presented (the host's back buffer or
    // its copy). The depth texture is optional. `time_seconds` is seconds since

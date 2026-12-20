@@ -46,6 +46,13 @@ bool proxy_effects_uses_depth();
 // when the add-on is loaded and it exports the getter; false otherwise.
 bool proxy_effects_under_ui();
 
+// Add-on feature preferences, forwarded from their menu getters when the add-on
+// exports them. Steady effects and real depth default off; following the game
+// camera defaults on, so a missing getter keeps the old behaviour.
+bool proxy_effects_steady_effects();
+bool proxy_effects_real_depth();
+bool proxy_effects_follow_game_camera();
+
 void proxy_effects_release_targets();
 
 void proxy_effects_shutdown();

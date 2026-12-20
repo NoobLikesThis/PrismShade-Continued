@@ -2660,6 +2660,8 @@ void master_rows(effect_runtime *runtime)
    const float w_performance = shell_switch_chip_width("Performance mode");
    const float w_record = shell_switch_chip_width("Record");
    const float w_under_ui = shell_switch_chip_width("Under UI");
+   const float w_steady = shell_switch_chip_width("Steady effects");
+   const float w_real_depth = shell_switch_chip_width("Real distances");
    float used = 0.0f;
 
    auto place = [&](float width) {
@@ -2725,6 +2727,32 @@ void master_rows(effect_runtime *runtime)
 
    ImGui::SetItemTooltip("Grades the 3D scene before Roblox draws its own UI, so effects stay under the UI. Off by default; "
                          "saved with window settings.");
+
+   place(w_steady);
+   bool steady_effects = menu.prefs.steady_effects;
+
+   if (shell_switch_chip("##steady_effects", "Steady effects", &steady_effects)) {
+      menu.prefs.steady_effects = steady_effects;
+
+      if (save_prefs(menu.prefs_file, menu.prefs)) {
+         menu.written_prefs = menu.prefs;
+      }
+   }
+
+   ImGui::SetItemTooltip("Smooths noisy depth-reading effects without changing the preset.");
+
+   place(w_real_depth);
+   bool real_depth = menu.prefs.real_depth;
+
+   if (shell_switch_chip("##real_depth", "Real distances", &real_depth)) {
+      menu.prefs.real_depth = real_depth;
+
+      if (save_prefs(menu.prefs_file, menu.prefs)) {
+         menu.written_prefs = menu.prefs;
+      }
+   }
+
+   ImGui::SetItemTooltip("Feeds depth-reading effects linear distances instead of raw depth.");
 }
 
 // How much room the utility chips need under the list, including the gap the
@@ -2734,8 +2762,9 @@ float home_utility_height()
    ImGuiStyle &style = ImGui::GetStyle();
    const float gap = style.ItemSpacing.x;
    const float available = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
-   const float widths[4] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
-                            shell_switch_chip_width("Record"), shell_switch_chip_width("Under UI")};
+   const float widths[6] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
+                            shell_switch_chip_width("Record"), shell_switch_chip_width("Under UI"),
+                            shell_switch_chip_width("Steady effects"), shell_switch_chip_width("Real distances")};
    int rows = 1;
    float used = 0.0f;
 
@@ -4070,6 +4099,22 @@ void system_card(const SystemSnapshot &system, bool over_game)
    shell_card_end();
 }
 
+void effects_card()
+{
+   MenuState &menu = state();
+   Prefs &prefs = menu.prefs;
+
+   shell_card_begin("##effects_card");
+   shell_section("Effects");
+   shell_toggle_row("##steady_effects", "Steady effects",
+                    "Smooth noisy depth-reading effects without changing the preset", &prefs.steady_effects);
+   shell_toggle_row("##real_depth", "Real distances",
+                    "Feed depth-reading effects linear distances instead of raw depth", &prefs.real_depth);
+   shell_toggle_row("##follow_game_camera", "Follow game camera",
+                    "Match effect field of view to the game's measured camera", &prefs.follow_game_camera);
+   shell_card_end();
+}
+
 void draw_performance()
 {
    MenuState &menu = state();
@@ -4090,6 +4135,7 @@ void draw_performance()
    }
 
    frame_rate_card();
+   effects_card();
    overlay_limit_card();
    system_card(system_stats(), over_game);
 }
@@ -5219,4 +5265,19 @@ bool on_set_effects_state(effect_runtime *runtime, bool)
 extern "C" __declspec(dllexport) bool PrismShadeMenuUnderUiEnabled()
 {
    return prismshade::menu::state().prefs.under_ui;
+}
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuSteadyEffectsEnabled()
+{
+   return prismshade::menu::state().prefs.steady_effects;
+}
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuRealDepthEnabled()
+{
+   return prismshade::menu::state().prefs.real_depth;
+}
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuFollowGameCameraEnabled()
+{
+   return prismshade::menu::state().prefs.follow_game_camera;
 }

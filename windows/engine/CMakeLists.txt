@@ -16,6 +16,7 @@ add_library(prismfx STATIC
    MSEffectIni.cpp
    MSEffectRuntime.cpp
    MSImage.cpp
+   MSSteady.cpp
    "${PRISMFX_THIRD_PARTY}/effect_lexer.cpp"
    "${PRISMFX_THIRD_PARTY}/effect_expression.cpp"
    "${PRISMFX_THIRD_PARTY}/effect_preprocessor.cpp"
@@ -51,6 +52,7 @@ if(MSVC)
       "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectIni.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectRuntime.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSImage.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/MSSteady.cpp"
       PROPERTIES COMPILE_OPTIONS "/W4;/permissive-;/utf-8;/Zc:__cplusplus"
    )
 
@@ -70,6 +72,10 @@ target_compile_options(prismfx-runtime-test PRIVATE /W4 /permissive-)
 add_executable(prismfx-alignment-test tests/MSAlignmentTest.cpp)
 target_link_libraries(prismfx-alignment-test PRIVATE prismfx)
 target_compile_options(prismfx-alignment-test PRIVATE /W4 /permissive-)
+
+add_executable(prismshade_steady_test tests/MSSteadyTest.cpp)
+target_link_libraries(prismshade_steady_test PRIVATE prismfx)
+target_compile_options(prismshade_steady_test PRIVATE /W4 /permissive-)
 
 enable_testing()
 
@@ -95,3 +101,5 @@ add_test(
    COMMAND prismfx-alignment-test "${CMAKE_CURRENT_SOURCE_DIR}/tests/alignment"
    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime"
 )
+
+add_test(NAME prismshade_steady COMMAND prismshade_steady_test)
