@@ -1,5 +1,15 @@
 # Windows runtime loading boundary
 
+> **Current version (2026-12-20, `new-engine` @ `060cb4e`).** The supported launcher
+> path is the manual map in `MSManualMap.cpp`: `mapdisguised` + `patchom` into the client
+> (see [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)).
+> On that route the injector stages through a private-DACL, high-integrity-label handoff
+> rather than a world-readable temp file; every PE structure is bounds-checked against
+> `SizeOfImage` and the file size and fails closed; TLS is installed; per-pid caches are
+> keyed by pid and process creation time; and the `NtCreateSection` syscall number is read
+> from the on-disk ntdll, not hard-coded. The standard-LoadLibrary description below is the
+> older explicit-load route, still used by the synthetic controls and `--hook-capture`.
+
 `prismshade-injector.exe {start|stop} <x64 PID> <absolute DLL path>` uses normal Windows
 DLL loading and explicit `prism_runtime_start` / `prism_runtime_stop` exports. It validates
 target architecture and DLL exports, locates the remote Windows loader module independently
@@ -28,10 +38,11 @@ and [TESTING.md](../TESTING.md).
 
 ## Persistent capture controller
 
-`injector.exe` keeps a live console and tray menu, registers optional per-account login
-startup on initial ordinary launch, and prepares capture for visible Roblox sessions.
-The selected overlay executable is opened manually; no-argument launch registers that
-persistent renderer over the account/session-local control pipe. Both filename variants
+`injector.exe` keeps a live console and tray menu and prepares capture for visible
+Roblox sessions. It does not register login startup: the controller calls
+`startup(false)` and removes a legacy `PrismShadeWindows` Run entry. The controller
+launches the overlay automatically once on the current path; the older manual
+open-and-reopen workflow is kept for the explicit-load routes. Both filename variants
 have the same lifecycle. Closing/reopening the renderer preserves capture readiness.
 
 Retained target and renderer creation identities reject PID reuse. The standard loader

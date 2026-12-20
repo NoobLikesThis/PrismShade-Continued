@@ -94,15 +94,21 @@ bool move_file(const fs::path &from, const fs::path &to, std::string &error_text
    std::error_code copy_error;
    bool copied = fs::copy_file(from, to, fs::copy_options::none, copy_error);
 
-   if (copied && fs::remove(from, copy_error)) {
-      return true;
-   }
-
    if (copied) {
-      fs::remove(to, copy_error);
+      std::error_code remove_error;
+
+      if (fs::remove(from, remove_error)) {
+         return true;
+      }
+
+      std::string reason = remove_error.message();
+      fs::remove(to, remove_error);
+      error_text = from.u8string() + ": " + reason;
+
+      return false;
    }
 
-   error_text = from.u8string() + ": " + error.message();
+   error_text = from.u8string() + ": " + copy_error.message();
 
    return false;
 }
@@ -144,7 +150,12 @@ std::vector<RecordLine> read_record(const fs::path &store)
       bool usable = !line.empty() && line[0] != '#' && tab != std::string::npos;
 
       if (usable) {
-         lines.push_back({fs::u8path(line.substr(0, tab)), fs::u8path(line.substr(tab + 1))});
+         // The record is a file like any other: a corrupted line is skipped,
+         // never an exception out of the render thread.
+         try {
+            lines.push_back({fs::u8path(line.substr(0, tab)), fs::u8path(line.substr(tab + 1))});
+         } catch (const fs::filesystem_error &) {
+         }
       }
    }
 
@@ -398,6 +409,7 @@ FileMoves set_aside(const std::vector<DuplicateEffect> &duplicates, const fs::pa
 {
    FileMoves moves;
    std::vector<RecordLine> record = read_record(store);
+   std::vector<RecordLine> moved_now;
 
    for (const DuplicateEffect &duplicate : duplicates) {
       for (const fs::path &extra : duplicate.extra) {
@@ -406,6 +418,7 @@ FileMoves set_aside(const std::vector<DuplicateEffect> &duplicates, const fs::pa
 
          if (move_file(extra, target, error_text)) {
             record.push_back({extra, target});
+            moved_now.push_back({extra, target});
             moves.moved++;
          } else {
             moves.failed++;
@@ -417,10 +430,20 @@ FileMoves set_aside(const std::vector<DuplicateEffect> &duplicates, const fs::pa
       }
    }
 
-   bool recorded = moves.moved == 0 || write_record(store, record);
+   // A moved file with no record line can never be put back, so a failed
+   // record write undoes this run's moves instead of leaving them hidden.
+   if (moves.moved > 0 && !write_record(store, record)) {
+      for (const RecordLine &line : moved_now) {
+         std::string ignored;
+         move_file(line.moved, line.original, ignored);
+      }
 
-   if (!recorded && moves.error.empty()) {
-      moves.error = "could not write " + set_aside_record(store).u8string();
+      moves.failed += moves.moved;
+      moves.moved = 0;
+
+      if (moves.error.empty()) {
+         moves.error = "could not write " + set_aside_record(store).u8string();
+      }
    }
 
    return moves;
@@ -461,8 +484,12 @@ FileMoves put_back(const fs::path &store)
    if (kept.empty()) {
       fs::remove(set_aside_record(store), error);
       remove_empty_folders(store);
-   } else {
-      write_record(store, kept);
+   } else if (!write_record(store, kept)) {
+      moves.failed++;
+
+      if (moves.error.empty()) {
+         moves.error = "could not update " + set_aside_record(store).u8string();
+      }
    }
 
    return moves;

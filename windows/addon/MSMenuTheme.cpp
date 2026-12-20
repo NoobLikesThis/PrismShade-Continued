@@ -26,7 +26,7 @@ std::uint32_t launcher_accent()
           reinterpret_cast<LPCWSTR>(&launcher_accent), &self) == FALSE) return 0;
    if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return 0;
    if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
-   wcscat_s(path, L"\\Session.ini");
+   wcscat_s(path, _TRUNCATE, L"\\Session.ini");
 
    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -70,6 +70,29 @@ ImVec4 material_color(std::uint32_t argb)
       static_cast<float>((argb >> 8) & 255) / 255.0f, static_cast<float>(argb & 255) / 255.0f, 1.0f);
 }
 
+// The three dark themes are one Material scheme at three depths: charcoal
+// keeps it, midnight sinks a step, black two.
+float tone_depth(Tone tone)
+{
+   switch (tone) {
+      case Tone::midnight: return 0.3f;
+      case Tone::black: return 0.55f;
+      default: return 0.0f;
+   }
+}
+
+void deepen_surfaces(MSMaterialScheme &scheme, float amount)
+{
+   if (amount <= 0.0f) return;
+   const std::uint32_t black = 0xFF000000u;
+   std::uint32_t *surfaces[] = {&scheme.background, &scheme.surface, &scheme.surface_dim,
+      &scheme.surface_container_lowest, &scheme.surface_container_low, &scheme.surface_container,
+      &scheme.surface_container_high, &scheme.surface_container_highest};
+   for (std::uint32_t *surface : surfaces) {
+      *surface = ms_material_blend(*surface, black, amount);
+   }
+}
+
 const MSMaterialScheme &material_scheme(const Prefs &prefs)
 {
    auto channel = [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
@@ -79,11 +102,14 @@ const MSMaterialScheme &material_scheme(const Prefs &prefs)
    const bool dark = prefs.tone != Tone::light;
    static std::uint32_t previous_seed = 0;
    static bool previous_dark = false;
+   static Tone previous_tone = Tone::charcoal;
    static MSMaterialScheme scheme{};
-   if (seed != previous_seed || dark != previous_dark) {
+   if (seed != previous_seed || dark != previous_dark || prefs.tone != previous_tone) {
       scheme = ms_material_scheme(seed, dark);
+      deepen_surfaces(scheme, tone_depth(prefs.tone));
       previous_seed = seed;
       previous_dark = dark;
+      previous_tone = prefs.tone;
    }
    return scheme;
 }

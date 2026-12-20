@@ -29,10 +29,20 @@ Unicode true
 !ifndef ANSEL_DIR
    !define NO_ANSEL
 !endif
+!ifdef ANSEL_DIR
+   !if "${ANSEL_DIR}" == ""
+      !define NO_ANSEL
+   !endif
+!endif
 
 !define APPNAME "PrismShade"
 !define PUBLISHER "PrismShade devs"
-!define VERSION "0.1.0"
+; The version comes from the launcher's tauri.conf.json through build-spoofed.ps1.
+; One source; this file only defaults when makensis is run by hand.
+!ifndef APP_VERSION
+   !define APP_VERSION "0.1.0"
+!endif
+!define VERSION "${APP_VERSION}"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"
 
 ; The uninstaller's answers. Set in un.onInit so a silent uninstall behaves like the
@@ -52,10 +62,10 @@ RequestExecutionLevel admin
 SetCompressor /SOLID lzma
 ShowInstDetails show
 
-VIProductVersion "0.1.0.0"
+VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APPNAME}"
 VIAddVersionKey "FileDescription" "${APPNAME} setup"
-VIAddVersionKey "FileVersion" "0.1.0.0"
+VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
 VIAddVersionKey "LegalCopyright" "${PUBLISHER}"
 
 !define MUI_ICON "${ICON_FILE}"
@@ -215,35 +225,28 @@ FunctionEnd
    ${EndIf}
 !macroend
 
-; Runs first, before any file is written. An older PrismShade is stopped, its program
-; folder removed, and the kit it unpacked in LocalAppData deleted: that unpacked kit
-; is what made a fresh install keep running a broken payload, and no amount of
-; reinstalling the executable could change it.
-Section "-Before install"
-   ; The launcher is the file the setup replaces. A copy left running makes the write
-   ; fail, and a silent setup would then finish with the old build still in place - it
-   ; did exactly that once. The setup is a separate process, so killing the window it
-   ; was started from does not stop it.
-   nsExec::Exec 'taskkill /IM PrismShade.exe /F'
+; Stops only PrismShade-owned processes. The resolved image path decides, never the
+; file name: eurotrucks2.exe is also the real Euro Truck Simulator 2 executable and
+; injector.exe is a common modding tool, and killing those by name was killing other
+; people's programs. The current process is excluded so the uninstaller does not
+; delete itself mid-run.
+!macro stop_owned_processes
+   InitPluginsDir
+   FileOpen $2 "$PLUGINSDIR\stop-owned.ps1" w
+   FileWrite $2 "Get-CimInstance Win32_Process | Where-Object { $$_.ExecutablePath -and ($$_.ExecutablePath.StartsWith($\"$INSTDIR$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase) -or $$_.ExecutablePath.StartsWith($\"$$env:LOCALAPPDATA\PrismShade$\" + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) -and $$_.ProcessId -ne $$PID } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }$\r$\n"
+   FileClose $2
+   nsExec::Exec '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\stop-owned.ps1"'
    Pop $1
-   ReadRegStr $0 HKLM "${UNINSTKEY}" "InstallLocation"
-   ${If} $0 != ""
-      nsExec::Exec 'taskkill /IM eurotrucks2.exe /F'
-      Pop $1
-      nsExec::Exec 'taskkill /IM injector.exe /F'
-      Pop $1
-      nsExec::Exec 'taskkill /IM prismshade-injector.exe /F'
-      Pop $1
-      Sleep 700
-      !insertmacro stage_effects
-      ; The kit only. user-effects is the person's own folder and outlives every
-      ; install, update and uninstall.
-      RMDir /r "$LOCALAPPDATA\PrismShade\kit"
-      RMDir /r "$0"
-   ${Else}
-      ; A portable copy leaves no registry entry but still leaves its kit behind.
-      RMDir /r "$LOCALAPPDATA\PrismShade\kit"
-   ${EndIf}
+   Delete "$PLUGINSDIR\stop-owned.ps1"
+!macroend
+
+; An upgrade used to delete the old install before the new one was written, so a
+; failed write left nothing installed. The new launcher is written over the old one
+; first; nothing is removed until that write has succeeded.
+Section "-Before install"
+   !insertmacro stop_owned_processes
+   Sleep 700
+   !insertmacro stage_effects
 SectionEnd
 
 Section "PrismShade" MainSection
@@ -259,6 +262,9 @@ Section "PrismShade" MainSection
       SetErrorLevel 3
       Abort
    ${EndIf}
+   ; Only now is the old unpacked kit removed: the new launcher is on disk and will
+   ; unpack its own payload on first run. A failed write above left it untouched.
+   RMDir /r "$LOCALAPPDATA\PrismShade\kit"
    SetOutPath "$INSTDIR\licenses"
    File /r "${LICENSES_DIR}\*.*"
    SetOutPath "$INSTDIR"
@@ -305,6 +311,10 @@ SectionEnd
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
 
 Section "Uninstall"
+   ; A running launcher or overlay holds its files open; the uninstaller used to
+   ; leave them behind silently.
+   !insertmacro stop_owned_processes
+   Sleep 700
    Delete "$INSTDIR\PrismShade.exe"
    Delete "$INSTDIR\Uninstall.exe"
    RMDir /r "$INSTDIR\licenses"

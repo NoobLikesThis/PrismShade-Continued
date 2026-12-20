@@ -1,6 +1,6 @@
 # PrismShade add-on
 
-> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** `PrismShade.addon` is the
+> **Current version (2026-12-20, `new-engine` @ `060cb4e`).** `PrismShade.addon` is the
 > own-engine in-overlay menu: the engine module (`PrismShadeEngine.dll` / kit `dxgi.dll`)
 > loads it and calls the `PrismShadeMenu*` host exports; `windows/addon/MSCompat.cpp`
 > implements the small `prism::` API the ported menu uses over `MSEffectRuntime`. It is
@@ -10,6 +10,11 @@
 > about PrismShade 6.8.0 loading the add-on, the ReShade add-on API, the external depth
 > host and the advanced view are the earlier history. See
 > [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md).
+
+Current behaviour: uniform widgets follow the uniform's signedness (`as_int` for
+signed, `as_uint` for unsigned); effect import writes atomically and is polled from
+`draw_overlay`; shortcuts match the full key chord; and `MSMenuPrefs` owns the
+`PrismShadeRealDepth` and `PrismShadeMeasuredFov` switches, seeded from the preset on load.
 
 `PrismShade.addon` is the Windows menu: the ported macOS simple view drawn through the
 own engine host in the overlay process. Older history: [ADR 0036](../../docs/adr/0036-the-windows-menu-is-a-reshade-add-on.md)

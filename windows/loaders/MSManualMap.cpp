@@ -50,6 +50,9 @@
 
 namespace prismshade::windows {
 
+// Defined in MSNtSyscall.cpp beside the resolved syscall stubs.
+namespace nt { bool create_section_ssn(std::uint32_t *ssn); }
+
 namespace {
 
 constexpr DWORD kStubPage  = 0x1000;
@@ -92,12 +95,15 @@ struct CachedBase {
 std::map<DWORD, CachedBase> remoteBases;
 // Where each mapped runtime writes its stage word, so the injector can keep
 // reading progress after the entry returns.
-std::map<DWORD, std::uintptr_t> progressWords;
+// Every per-pid address is tagged with the creation time it was resolved for:
+// a recycled pid must not hand a later command the old process's memory.
+std::map<DWORD, CachedBase> progressWords;
 // Bridge page per target, so the injector can read frames after the entry
 // returns without keeping a handle open.
 struct BridgePage {
    std::uintptr_t base = 0;
    DWORD size = 0;
+   std::uint64_t creation = 0;
 };
 std::map<DWORD, BridgePage> bridgePages;
 
@@ -170,9 +176,332 @@ bool read_remote(HANDLE process, const void *source, void *destination, SIZE_T s
    return nt::succeeded(status) && read == size;
 }
 
+// ── private staging and handoff files ────────────────────────────────────────
+// The records below are written by this host and read by another process of
+// the same user - the client through the runtime, or this injector running
+// elevated.  They live in %TEMP%, which every process of that user can write,
+// so a deterministic path can be squatted: a squatter keeps its own permissive
+// DACL and rewrites the file between the write and the use.  Each file is
+// therefore created fresh with a DACL that grants only this user and SYSTEM,
+// carries a high mandatory label when the writer can set one, and is refused on
+// read unless it is a plain file owned by this user.
+
+bool current_user_sid(std::vector<std::uint8_t> &sid, ULONG infoClass = 1 /* TokenUser */)
+{
+   using OpenTokenFn = LONG (NTAPI *)(HANDLE, ULONG, PHANDLE);
+   using QueryTokenFn = LONG (NTAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   if (ntdll == nullptr) return false;
+   const auto openToken =
+      reinterpret_cast<OpenTokenFn>(GetProcAddress(ntdll, "NtOpenProcessToken"));
+   const auto queryToken =
+      reinterpret_cast<QueryTokenFn>(GetProcAddress(ntdll, "NtQueryInformationToken"));
+   if (openToken == nullptr || queryToken == nullptr) return false;
+   HANDLE token = nullptr;
+   if (openToken(GetCurrentProcess(), 0x0008 /* TOKEN_QUERY */, &token) < 0
+      || token == nullptr)
+      return false;
+   ULONG bytes = 0;
+   queryToken(token, infoClass, nullptr, 0, &bytes);
+   std::vector<std::uint8_t> buffer(bytes);
+   const LONG status = queryToken(token, infoClass, buffer.data(), bytes, &bytes);
+   CloseHandle(token);
+   if (status < 0 || bytes < sizeof(void *)) return false;
+   const auto *user = reinterpret_cast<const TOKEN_USER *>(buffer.data());
+   if (user->User.Sid == nullptr) return false;
+   const auto *raw = reinterpret_cast<const std::uint8_t *>(user->User.Sid);
+   // SID: revision, count, 6-byte authority, then count 4-byte sub-authorities.
+   const std::size_t length = 8 + 4 * static_cast<std::size_t>(
+      reinterpret_cast<const SID *>(user->User.Sid)->SubAuthorityCount);
+   if (static_cast<std::size_t>(raw - buffer.data()) + length > bytes) return false;
+   sid.assign(raw, raw + length);
+   return true;
+}
+
+constexpr std::uint8_t kSystemSid[] = {0x01, 0x01, 0, 0, 0, 0, 0, 5, 0x12, 0, 0, 0};
+
+// A DACL holding this user and SYSTEM, full control, nothing else.  Built by
+// hand because the injector does not link the security APIs.  CreateFileW wants
+// an absolute descriptor (pointer fields), not the self-relative form.
+bool private_descriptor(std::vector<std::uint8_t> &descriptor)
+{
+   std::vector<std::uint8_t> user;
+   if (!current_user_sid(user)) return false;
+   const std::size_t userAce = sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + user.size();
+   const std::size_t systemAce =
+      sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + sizeof(kSystemSid);
+   const std::size_t aclBytes = sizeof(ACL) + userAce + systemAce;
+   descriptor.assign(sizeof(SECURITY_DESCRIPTOR) + aclBytes, 0);
+   auto *sd = reinterpret_cast<SECURITY_DESCRIPTOR *>(descriptor.data());
+   auto *acl = reinterpret_cast<ACL *>(descriptor.data() + sizeof(SECURITY_DESCRIPTOR));
+   sd->Revision = SECURITY_DESCRIPTOR_REVISION;
+   sd->Control = SE_DACL_PRESENT;
+   sd->Owner = nullptr;
+   sd->Group = nullptr;
+   sd->Sacl = nullptr;
+   sd->Dacl = acl;
+   acl->AclRevision = ACL_REVISION;
+   acl->AclSize = static_cast<WORD>(aclBytes);
+   acl->AceCount = 2;
+   std::uint8_t *at = reinterpret_cast<std::uint8_t *>(acl) + sizeof(ACL);
+   const auto add = [&at](const std::uint8_t *sid, std::size_t length) {
+      auto *ace = reinterpret_cast<ACCESS_ALLOWED_ACE *>(at);
+      ace->Header.AceType = ACCESS_ALLOWED_ACE_TYPE;
+      ace->Header.AceSize =
+         static_cast<WORD>(sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD) + length);
+      ace->Mask = 0x1F01FF;   // FILE_ALL_ACCESS
+      std::memcpy(&ace->SidStart, sid, length);
+      at += ace->Header.AceSize;
+   };
+   add(user.data(), user.size());
+   add(kSystemSid, sizeof(kSystemSid));
+   return true;
+}
+
+// High mandatory label: a medium-integrity process of this user can read the
+// file but not rewrite it.  Only a writer already at High (the elevated
+// injector) can raise a label above its own level, so an unelevated run keeps
+// the private DACL alone.
+void apply_high_label(HANDLE file)
+{
+   using SetSecurityFn = LONG (NTAPI *)(HANDLE, ULONG, PSECURITY_DESCRIPTOR);
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   const auto setSecurity = ntdll == nullptr ? nullptr
+      : reinterpret_cast<SetSecurityFn>(GetProcAddress(ntdll, "NtSetSecurityObject"));
+   if (setSecurity == nullptr) return;
+   // S-1-16-12288, the High mandatory level.
+   constexpr std::uint8_t kHighSid[] = {0x01, 0x01, 0, 0, 0, 0, 0, 0x10, 0x00, 0x30, 0, 0};
+   std::uint8_t buffer[sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sizeof(ACL)
+      + sizeof(SYSTEM_MANDATORY_LABEL_ACE) + sizeof(kHighSid)]{};
+   auto *sd = reinterpret_cast<SECURITY_DESCRIPTOR_RELATIVE *>(buffer);
+   auto *acl = reinterpret_cast<ACL *>(buffer + sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+   auto *label = reinterpret_cast<SYSTEM_MANDATORY_LABEL_ACE *>(
+      buffer + sizeof(SECURITY_DESCRIPTOR_RELATIVE) + sizeof(ACL));
+   label->Header.AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE;
+   label->Header.AceSize = static_cast<WORD>(
+      sizeof(SYSTEM_MANDATORY_LABEL_ACE) - sizeof(DWORD) + sizeof(kHighSid));
+   label->Mask = 0x1;   // SYSTEM_MANDATORY_LABEL_NO_WRITE_UP
+   std::memcpy(&label->SidStart, kHighSid, sizeof(kHighSid));
+   acl->AclRevision = ACL_REVISION;
+   acl->AclSize = static_cast<WORD>(sizeof(ACL) + label->Header.AceSize);
+   acl->AceCount = 1;
+   sd->Revision = SECURITY_DESCRIPTOR_REVISION;
+   sd->Control = SE_SELF_RELATIVE | SE_SACL_PRESENT;
+   // NtSetSecurityObject takes a self-relative descriptor: header offsets are
+   // 32-bit DWORDs starting after the 20-byte relative header.
+   sd->Sacl = static_cast<DWORD>(sizeof(SECURITY_DESCRIPTOR_RELATIVE));
+   setSecurity(file, 0x10 /* LABEL_SECURITY_INFORMATION */, sd);
+}
+
+// Creates `path` fresh with the private DACL.  An existing record - stale from
+// an earlier run, or planted - is removed first; a file that cannot be removed
+// is one that cannot be made private, so the write is refused.
+Handle create_private_file(const std::filesystem::path &path)
+{
+   std::vector<std::uint8_t> descriptor;
+   if (!private_descriptor(descriptor)) return Handle{};
+   SECURITY_ATTRIBUTES attributes{};
+   attributes.nLength = sizeof(attributes);
+   attributes.lpSecurityDescriptor = descriptor.data();
+   for (int attempt = 0; attempt < 8; ++attempt) {
+      const HANDLE file = CreateFileW(path.c_str(),
+         GENERIC_READ | GENERIC_WRITE | 0x00080000 /* WRITE_OWNER, for the label */,
+         FILE_SHARE_READ, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (file != INVALID_HANDLE_VALUE) {
+         apply_high_label(file);
+         return Handle(file);
+      }
+      const DWORD error = GetLastError();
+      if (error != ERROR_FILE_EXISTS && error != ERROR_ALREADY_EXISTS) return Handle{};
+      if (!DeleteFileW(path.c_str())) return Handle{};
+   }
+   return Handle{};
+}
+
+// Refuses a record that is not a plain file owned by this user: a reparse
+// point (the path redirected elsewhere) or another account's file is not ours.
+bool validate_private_file(HANDLE file)
+{
+   FILE_ATTRIBUTE_TAG_INFO tag{};
+   if (!GetFileInformationByHandleEx(file, FileAttributeTagInfo, &tag, sizeof(tag))
+      || (tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+      return false;
+
+   using QuerySecurityFn = LONG (NTAPI *)(HANDLE, ULONG, PSECURITY_DESCRIPTOR, ULONG, PULONG);
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   const auto querySecurity = ntdll == nullptr ? nullptr
+      : reinterpret_cast<QuerySecurityFn>(GetProcAddress(ntdll, "NtQuerySecurityObject"));
+   if (querySecurity == nullptr) return false;
+   std::uint8_t buffer[0x200]{};
+   ULONG needed = 0;
+   if (querySecurity(file, 0x1 /* OWNER_SECURITY_INFORMATION */,
+          reinterpret_cast<PSECURITY_DESCRIPTOR>(buffer), sizeof(buffer), &needed) < 0
+      || needed > sizeof(buffer))
+      return false;
+   const auto *sd = reinterpret_cast<const SECURITY_DESCRIPTOR_RELATIVE *>(buffer);
+   if ((sd->Control & SE_SELF_RELATIVE) == 0 || sd->Owner == 0) return false;
+   const auto ownerOffset = static_cast<std::size_t>(sd->Owner);
+   if (ownerOffset < sizeof(SECURITY_DESCRIPTOR_RELATIVE) || ownerOffset > needed
+      || needed - ownerOffset < 8)
+      return false;
+   const auto *owner = reinterpret_cast<const SID *>(buffer + ownerOffset);
+   const std::size_t ownerBytes = 8 + 4 * static_cast<std::size_t>(owner->SubAuthorityCount);
+   if (needed - ownerOffset < ownerBytes) return false;
+   std::vector<std::uint8_t> self;
+   std::vector<std::uint8_t> tokenOwner;
+   if (!current_user_sid(self)) return false;
+   if (self.size() == ownerBytes && std::memcmp(self.data(), owner, ownerBytes) == 0)
+      return true;
+   // An elevated process's files are owned by BUILTIN\Administrators (its token
+   // owner), not by the user SID in the token.  The two SIDs differ in length, so
+   // compare only after the user check falls through, not as an early refusal.
+   if (!current_user_sid(tokenOwner, 4 /* TokenOwner */)) return false;
+   return tokenOwner.size() == ownerBytes
+      && std::memcmp(tokenOwner.data(), owner, ownerBytes) == 0;
+}
+
+Handle open_private_file(const std::filesystem::path &path, DWORD access)
+{
+   Handle file(CreateFileW(path.c_str(), access | READ_CONTROL,
+      FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+      FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL, nullptr));
+   if (!file || !validate_private_file(file.get())) return Handle{};
+   return file;
+}
+
+bool write_private_file(const std::filesystem::path &path, const void *data, std::size_t size)
+{
+   Handle file = create_private_file(path);
+   if (!file) return false;
+   DWORD wrote = 0;
+   return WriteFile(file.get(), data, static_cast<DWORD>(size), &wrote, nullptr)
+      && wrote == size;
+}
+
+bool read_private_file(const std::filesystem::path &path, std::string &text)
+{
+   Handle file = open_private_file(path, GENERIC_READ);
+   if (!file) return false;
+   char buffer[192]{};
+   DWORD got = 0;
+   if (!ReadFile(file.get(), buffer, sizeof(buffer) - 1, &got, nullptr) || got == 0)
+      return false;
+   text.assign(buffer, got);
+   return true;
+}
+
+std::filesystem::path handoff_path(const wchar_t *name, DWORD pid)
+{
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return {};
+   wchar_t file[MAX_PATH]{};
+   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-%ls-%lu.txt", folder, name,
+      static_cast<unsigned long>(pid));
+   return std::filesystem::path(file);
+}
+
+// The record carries the process creation time it was written for, so a reader
+// can tell a live handoff from one left behind for a recycled pid.
+bool write_bridge_handoff(DWORD pid, std::uintptr_t base, DWORD size, std::uint64_t chain)
+{
+   const std::filesystem::path path = handoff_path(L"bridge", pid);
+   if (path.empty()) return false;
+   char text[96]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx %llx %llx\n",
+      static_cast<unsigned long long>(base), static_cast<unsigned long>(size),
+      static_cast<unsigned long long>(chain),
+      static_cast<unsigned long long>(process_creation_time(pid)));
+   return length > 0 && write_private_file(path, text, static_cast<std::size_t>(length));
+}
+
+bool write_maparg_handoff(DWORD pid, std::uintptr_t argument)
+{
+   const std::filesystem::path path = handoff_path(L"maparg", pid);
+   if (path.empty()) return false;
+   char text[64]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %llx\n",
+      static_cast<unsigned long long>(argument),
+      static_cast<unsigned long long>(process_creation_time(pid)));
+   return length > 0 && write_private_file(path, text, static_cast<std::size_t>(length));
+}
+
+// Parses a bridge handoff and checks it against the live target: it must belong
+// to this process instance, and the address must be a committed region of it
+// large enough for the recorded size - a number in a file is not a pointer.
+bool read_bridge_handoff(DWORD pid, std::uintptr_t *base, DWORD *size, std::uint64_t *chain)
+{
+   const std::filesystem::path path = handoff_path(L"bridge", pid);
+   if (path.empty()) return false;
+   std::string text;
+   if (!read_private_file(path, text)) return false;
+   char *end = nullptr;
+   const unsigned long long parsedBase = std::strtoull(text.c_str(), &end, 16);
+   if (end == nullptr || *end == 0 || parsedBase == 0) return false;
+   const unsigned long parsedSize = std::strtoul(end, &end, 16);
+   const unsigned long long parsedChain = std::strtoull(end, &end, 16);
+   const unsigned long long parsedCreation = std::strtoull(end, &end, 16);
+   if (parsedSize == 0) return false;
+   if (parsedCreation == 0 || parsedCreation != process_creation_time(pid)) {
+      log("MANUALMAP handoff-stale pid=%lu\n", static_cast<unsigned long>(pid));
+      return false;
+   }
+   Handle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+   MEMORY_BASIC_INFORMATION info{};
+   if (!process
+      || VirtualQueryEx(process.get(),
+            reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(parsedBase)), &info,
+            sizeof(info)) != sizeof(info)
+      || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0
+      || info.RegionSize < parsedSize) {
+      log("MANUALMAP handoff-not-in-target base=0x%llx size=0x%lx\n", parsedBase, parsedSize);
+      return false;
+   }
+   if (base != nullptr) *base = static_cast<std::uintptr_t>(parsedBase);
+   if (size != nullptr) *size = static_cast<DWORD>(parsedSize);
+   if (chain != nullptr) *chain = static_cast<std::uint64_t>(parsedChain);
+   return true;
+}
+
+// Suspend, write, resume.  Borrowed from the reference kit: it resolves
+// NtSuspendProcess/NtResumeProcess at init and brackets every write with them.  A
+// vptr the client can rewrite between two of our polls is a race we cannot win by
+// polling faster; it is a race that stops existing while the client is not running.
+// Failures are not fatal - a client that refuses to be suspended still gets the
+// write, it just keeps the old race - so every call is best-effort and logged once.
+using NtProcessFn = LONG(NTAPI *)(HANDLE);
+
+struct ProcessSuspension {
+   HANDLE process = nullptr;
+   NtProcessFn resume = nullptr;
+   bool suspended = false;
+
+   explicit ProcessSuspension(HANDLE target) : process(target)
+   {
+      static NtProcessFn suspend = [] () -> NtProcessFn {
+         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+         return ntdll == nullptr ? nullptr
+            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtSuspendProcess"));
+      }();
+      resume = [] () -> NtProcessFn {
+         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+         return ntdll == nullptr ? nullptr
+            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtResumeProcess"));
+      }();
+      if (process != nullptr && suspend != nullptr && resume != nullptr) {
+         suspended = suspend(process) == 0;
+      }
+   }
+
+   ~ProcessSuspension()
+   {
+      if (suspended && resume != nullptr) resume(process);
+   }
+};
+
 namespace {
 
 DWORD gRearmPid = 0;
+std::uint64_t gRearmCreation = 0;
 void *gRearmEntry = nullptr;
 unsigned char gRearmPatch[12]{};
 unsigned char gRearmOriginal[12]{};
@@ -317,6 +646,8 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
    }
    if (!write_remote(process, trampoline, image, imageBytes)) {
       log("MANUALMAP om relay: trampoline write failed\n");
+      // Never leave the page executable and writable behind.
+      protect_remote(process, trampoline, imageBytes, previous);
       return false;
    }
    if (!protect_remote(process, trampoline, imageBytes, PAGE_EXECUTE_READ, &previous)) {
@@ -396,22 +727,35 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       log("MANUALMAP om relay: entry protect failed\n");
       return false;
    }
-   // Everything after the first byte lands first and the opcode lands last, so a
-   // thread decoding mid-write sees either the original prologue or a complete
-   // jump - never a displaced prologue followed by a stray tail.
-   const bool tail = write_remote(process, static_cast<unsigned char *>(entry) + 1,
-      patch + 1, patchBytes - 1);
-   LARGE_INTEGER flipQpc{};
-   QueryPerformanceCounter(&flipQpc);
-   gLastFlipQpc = static_cast<long long>(flipQpc.QuadPart);
-   // The reader is a different process and never sees gLastFlipQpc: publish the
-   // flip stamp into the bridge so the first-call delta can be computed live.
-   if (bridge != 0) {
-      const std::uint64_t flipStamp = static_cast<std::uint64_t>(flipQpc.QuadPart);
-      write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridge) + 0x740),
-         &flipStamp, sizeof(flipStamp));
+   // A prologue is several instructions long, so a thread entering between two
+   // of the writes below could decode a hybrid of old and new bytes.  Freeze the
+   // client for the patch, and put the original bytes back if any write fails:
+   // a half-written prologue is worse than no patch at all.
+   bool head = false;
+   {
+      ProcessSuspension freeze(process);
+      if (!freeze.suspended) log("MANUALMAP om relay: patch-unsuspended\n");
+      // Everything after the first byte lands first and the opcode lands last, so
+      // even a thread that runs during the window sees the original prologue or a
+      // complete jump - never a displaced prologue followed by a stray tail.
+      const bool tail = write_remote(process, static_cast<unsigned char *>(entry) + 1,
+         patch + 1, patchBytes - 1);
+      LARGE_INTEGER flipQpc{};
+      QueryPerformanceCounter(&flipQpc);
+      gLastFlipQpc = static_cast<long long>(flipQpc.QuadPart);
+      // The reader is a different process and never sees gLastFlipQpc: publish the
+      // flip stamp into the bridge so the first-call delta can be computed live.
+      if (bridge != 0) {
+         const std::uint64_t flipStamp = static_cast<std::uint64_t>(flipQpc.QuadPart);
+         write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridge) + 0x740),
+            &flipStamp, sizeof(flipStamp));
+      }
+      head = tail && write_remote(process, entry, patch, 1);
+      if (!head && haveOriginal) {
+         const bool rolledBack = write_remote(process, entry, original, sizeof(original));
+         log("MANUALMAP om relay: patch rolled back=%u\n", rolledBack ? 1U : 0U);
+      }
    }
-   const bool head = tail && write_remote(process, entry, patch, 1);
    {
       // The replay is the only code the client runs that nobody has looked at.
       // Read all three sites back from the client: the trampoline page that
@@ -457,6 +801,7 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
       // present relay: not the entry the re-arm writes
    } else {
    gRearmPid = GetProcessId(process);
+   gRearmCreation = process_creation_time(gRearmPid);
    gRearmEntry = entry;
    std::memcpy(gRearmPatch, patch, sizeof(patch));
    std::memcpy(gRearmOriginal, original, sizeof(original));
@@ -500,10 +845,17 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
             DWORD again = 0;
             if (!protect_remote(process, entry, sizeof(patch),
                   PAGE_EXECUTE_READWRITE, &again)) break;
-            const bool tailOn = write_remote(process,
-               static_cast<unsigned char *>(entry) + 2, patch + 2, 10);
-            const bool headOn = tailOn
-               && write_remote(process, entry, patch, 2);
+            bool headOn = false;
+            {
+               // Same freeze and rollback as the first patch: a cycle that
+               // fails halfway must not leave a hybrid prologue behind.
+               ProcessSuspension freeze(process);
+               const bool tailOn = write_remote(process,
+                  static_cast<unsigned char *>(entry) + 2, patch + 2, 10);
+               headOn = tailOn && write_remote(process, entry, patch, 2);
+               if (!headOn && haveOriginal)
+                  write_remote(process, entry, original, sizeof(original));
+            }
             protect_remote(process, entry, sizeof(patch), again);
             log("MANUALMAP relay: cycle %lu patch again yes=%u\n",
                static_cast<unsigned long>(cycle), headOn ? 1U : 0U);
@@ -511,8 +863,11 @@ static bool complete_om_relay(HANDLE process, DWORD64 bridge, std::uint64_t tram
             DWORD off = 0;
             if (!protect_remote(process, entry, sizeof(original),
                   PAGE_EXECUTE_READWRITE, &off)) break;
-            const bool putOff = write_remote(process, entry, original,
-               sizeof(original));
+            bool putOff = false;
+            {
+               ProcessSuspension freeze(process);
+               putOff = write_remote(process, entry, original, sizeof(original));
+            }
             protect_remote(process, entry, sizeof(original), off);
             log("MANUALMAP relay: cycle %lu restored yes=%u\n",
                static_cast<unsigned long>(cycle), putOff ? 1U : 0U);
@@ -549,14 +904,33 @@ bool protect_remote(HANDLE process, void *address, SIZE_T size, DWORD protection
 // ── imports ──────────────────────────────────────────────────────────────────
 // Writes resolved function addresses into the IAT.  Returns false on the first
 // unresolved symbol.
-bool resolve_imports(std::uint8_t *image, const IMAGE_NT_HEADERS64 &nt)
+bool resolve_imports(std::uint8_t *image, std::size_t imageSize, const IMAGE_NT_HEADERS64 &nt)
 {
    const auto &impDir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
    if (impDir.VirtualAddress == 0 || impDir.Size == 0) return true;
+   if (impDir.VirtualAddress >= imageSize
+      || sizeof(IMAGE_IMPORT_DESCRIPTOR) > imageSize - impDir.VirtualAddress) {
+      std::fprintf(stderr, "MANUALMAP import-directory-out-of-range rva=0x%lx size=0x%lx\n",
+         static_cast<unsigned long>(impDir.VirtualAddress),
+         static_cast<unsigned long>(impDir.Size));
+      return false;
+   }
 
    auto *desc = rva_ptr<IMAGE_IMPORT_DESCRIPTOR>(image, impDir.VirtualAddress);
-   for (; desc->Name != 0; ++desc) {
+   // Every walk below is bounded by the image rather than by a terminator
+   // inside it: a table with no null descriptor - or one that points back at
+   // itself - runs out of room and is refused instead of read forever.
+   for (;; ++desc) {
+      const auto descAt = static_cast<std::size_t>(
+         reinterpret_cast<const std::uint8_t *>(desc) - image);
+      if (descAt > imageSize || sizeof(*desc) > imageSize - descAt) return false;
+      if (desc->Name == 0) break;
+      if (desc->Name >= imageSize) return false;
       const char *dllName = rva_ptr<char>(image, desc->Name);
+      if (std::memchr(dllName, '\0', imageSize - desc->Name) == nullptr) {
+         std::fprintf(stderr, "MANUALMAP import-name-unterminated\n");
+         return false;
+      }
       HMODULE mod = LoadLibraryA(dllName);
       if (!mod) {
          std::fprintf(stderr, "MANUALMAP import-load-failed dll=%s\n", dllName);
@@ -564,17 +938,33 @@ bool resolve_imports(std::uint8_t *image, const IMAGE_NT_HEADERS64 &nt)
       }
 
       // OriginalFirstThunk → names; FirstThunk → IAT slots we write.
-      auto *origThunk = rva_ptr<IMAGE_THUNK_DATA64>(image,
-         desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk);
+      const DWORD namesRva = desc->OriginalFirstThunk
+         ? desc->OriginalFirstThunk : desc->FirstThunk;
+      if (namesRva >= imageSize || desc->FirstThunk >= imageSize) return false;
+      auto *origThunk = rva_ptr<IMAGE_THUNK_DATA64>(image, namesRva);
       auto *iatThunk  = rva_ptr<IMAGE_THUNK_DATA64>(image, desc->FirstThunk);
 
-      for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
+      for (;; ++origThunk, ++iatThunk) {
+         const auto thunkAt = static_cast<std::size_t>(
+            reinterpret_cast<const std::uint8_t *>(origThunk) - image);
+         const auto iatAt = static_cast<std::size_t>(
+            reinterpret_cast<const std::uint8_t *>(iatThunk) - image);
+         if (thunkAt > imageSize || sizeof(*origThunk) > imageSize - thunkAt
+            || iatAt > imageSize || sizeof(*iatThunk) > imageSize - iatAt)
+            return false;
+         if (origThunk->u1.AddressOfData == 0) break;
          FARPROC fn = nullptr;
          if (IMAGE_SNAP_BY_ORDINAL64(origThunk->u1.Ordinal)) {
             fn = GetProcAddress(mod, MAKEINTRESOURCEA(IMAGE_ORDINAL64(origThunk->u1.Ordinal)));
          } else {
-            const auto *ibn = rva_ptr<IMAGE_IMPORT_BY_NAME>(image,
-               static_cast<DWORD>(origThunk->u1.AddressOfData));
+            const DWORD ibnRva = static_cast<DWORD>(origThunk->u1.AddressOfData);
+            if (ibnRva >= imageSize
+               || offsetof(IMAGE_IMPORT_BY_NAME, Name) >= imageSize - ibnRva)
+               return false;
+            const auto *ibn = rva_ptr<IMAGE_IMPORT_BY_NAME>(image, ibnRva);
+            const std::size_t hintRoom =
+               imageSize - ibnRva - offsetof(IMAGE_IMPORT_BY_NAME, Name);
+            if (std::memchr(ibn->Name, '\0', hintRoom) == nullptr) return false;
             fn = GetProcAddress(mod, ibn->Name);
          }
          if (!fn) {
@@ -623,6 +1013,33 @@ void apply_relocs(std::uint8_t *image, std::size_t imageSize, const IMAGE_NT_HEA
       block = reinterpret_cast<IMAGE_BASE_RELOCATION *>(
          reinterpret_cast<std::uint8_t *>(block) + block->SizeOfBlock);
    }
+}
+
+// The NT headers and the section table, bounded by the file.  Every route that
+// reads a PE out of a file goes through this first: e_lfanew is file-controlled,
+// and a section table past the buffer is an out-of-bounds read waiting to
+// happen.
+bool headers_in_file(const std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 *&nt)
+{
+   nt = nullptr;
+   if (image.size() < sizeof(IMAGE_DOS_HEADER)) return false;
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+   const std::size_t ntOffset = static_cast<std::size_t>(dos->e_lfanew);
+   if (ntOffset < sizeof(IMAGE_DOS_HEADER) || ntOffset > image.size()
+      || sizeof(IMAGE_NT_HEADERS64) > image.size() - ntOffset)
+      return false;
+   const auto *candidate = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(image.data() + ntOffset);
+   if (candidate->Signature != IMAGE_NT_SIGNATURE
+      || candidate->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
+      return false;
+   const std::size_t sectionTable = ntOffset + sizeof(IMAGE_NT_HEADERS64);
+   if (static_cast<std::size_t>(candidate->FileHeader.NumberOfSections)
+         > (image.size() - sectionTable) / sizeof(IMAGE_SECTION_HEADER))
+      return false;
+   if (candidate->OptionalHeader.SizeOfImage == 0) return false;
+   nt = candidate;
+   return true;
 }
 
 // ── export lookup / erasure ──────────────────────────────────────────────────
@@ -995,35 +1412,6 @@ static bool flag_file_present(const wchar_t *name)
 // Failures are not fatal - a client that refuses to be suspended still gets the
 // write, it just keeps the old race - so every call is best-effort and logged once.
 namespace {
-using NtProcessFn = LONG(NTAPI *)(HANDLE);
-
-struct ProcessSuspension {
-   HANDLE process = nullptr;
-   NtProcessFn resume = nullptr;
-   bool suspended = false;
-
-   explicit ProcessSuspension(HANDLE target) : process(target)
-   {
-      static NtProcessFn suspend = [] () -> NtProcessFn {
-         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-         return ntdll == nullptr ? nullptr
-            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtSuspendProcess"));
-      }();
-      resume = [] () -> NtProcessFn {
-         HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-         return ntdll == nullptr ? nullptr
-            : reinterpret_cast<NtProcessFn>(GetProcAddress(ntdll, "NtResumeProcess"));
-      }();
-      if (process != nullptr && suspend != nullptr && resume != nullptr) {
-         suspended = suspend(process) == 0;
-      }
-   }
-
-   ~ProcessSuspension()
-   {
-      if (suspended && resume != nullptr) resume(process);
-   }
-};
 
 // Pinning the page the vptr points at is the belt to the suspension's braces: a
 // locked page cannot be trimmed out and refilled from the client's own file image
@@ -1113,7 +1501,8 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
       // of the client's is touched at all.
       DWORD64 inlineOm = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
       WriteProcessMemory(process,
-         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase) + 0x360),
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(bridgeBase)
+            + ::psbridge::kBisectInlineOm),
          &inlineOm, sizeof(inlineOm), nullptr);
       if (inlineOm != 0) log("MANUALMAP inline-om armed\n");
    }
@@ -1300,20 +1689,189 @@ bool install_context_capture(HANDLE process, DWORD pid, DWORD64 bridgeBase)
    return true;
 }
 
-void apply_section_protections(HANDLE process, std::uint8_t *base, const IMAGE_NT_HEADERS64 &nt)
+bool apply_section_protections(HANDLE process, std::uint8_t *base, const IMAGE_NT_HEADERS64 &nt)
 {
+   const std::uint64_t imageSize = nt.OptionalHeader.SizeOfImage;
+   if (imageSize == 0 || (imageSize & 0xFFF) != 0) return false;
    const auto *section = IMAGE_FIRST_SECTION(&nt);
 
+   bool ok = true;
    for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++section) {
       const DWORD vsize = section->Misc.VirtualSize ? section->Misc.VirtualSize : section->SizeOfRawData;
       if (!vsize) continue;
-      const DWORD pages = (vsize + 0xFFFU) & ~0xFFFU;
-      protect_remote(process, base + section->VirtualAddress, pages,
-         section_prot(section->Characteristics));
+      // A section outside the view is a forged header: protecting it would
+      // change pages this host never allocated, and skipping it would leave
+      // the image half protected.
+      if (section->VirtualAddress >= imageSize
+         || vsize > imageSize - section->VirtualAddress) {
+         log("MANUALMAP section-protect-refused index=%u va=0x%lx size=0x%lx image=0x%llx\n",
+            static_cast<unsigned>(i), static_cast<unsigned long>(section->VirtualAddress),
+            static_cast<unsigned long>(vsize),
+            static_cast<unsigned long long>(imageSize));
+         return false;
+      }
+      DWORD pages = (vsize + 0xFFFU) & ~0xFFFU;
+      const DWORD room = static_cast<DWORD>(imageSize - section->VirtualAddress);
+      if (pages > room) pages = room;
+      if (!protect_remote(process, base + section->VirtualAddress, pages,
+             section_prot(section->Characteristics)))
+         ok = false;
    }
    // PE headers → read-only (erased earlier but protect the page anyway)
+   if (nt.OptionalHeader.SizeOfHeaders == 0
+      || nt.OptionalHeader.SizeOfHeaders > imageSize)
+      return false;
    const DWORD headerPages = (nt.OptionalHeader.SizeOfHeaders + 0xFFFU) & ~0xFFFU;
-   protect_remote(process, base, headerPages, PAGE_READONLY);
+   if (!protect_remote(process, base, headerPages, PAGE_READONLY)) ok = false;
+   return ok;
+}
+
+// True when `rva` names a byte inside an executable section of the image.
+bool rva_in_executable_section(const IMAGE_NT_HEADERS64 &nt, DWORD rva)
+{
+   const auto *section = IMAGE_FIRST_SECTION(&nt);
+   for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++section) {
+      const DWORD span = section->Misc.VirtualSize ? section->Misc.VirtualSize
+         : section->SizeOfRawData;
+      if ((section->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0 || span == 0) continue;
+      if (rva >= section->VirtualAddress && rva - section->VirtualAddress < span) return true;
+   }
+   return false;
+}
+
+// The loader owns TLS: it assigns an index, gives every thread a block copied
+// from the template, and runs the callbacks.  A manual map has no loader, so
+// the index and one block per thread alive at map time are installed here.
+// Threads created afterwards are not covered - their slot reads zero - which is
+// the same gap the image has without this; what changes is that the running
+// threads no longer read a TLS slot that belongs to another module.
+bool install_tls(HANDLE process, DWORD pid, std::uint64_t remoteBase,
+   const IMAGE_NT_HEADERS64 &nt, const std::vector<std::uint8_t> &image)
+{
+   const auto &dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+   if (dir.VirtualAddress == 0) return true;
+   if (dir.VirtualAddress >= image.size()
+      || sizeof(IMAGE_TLS_DIRECTORY64) > image.size() - dir.VirtualAddress)
+      return false;
+   IMAGE_TLS_DIRECTORY64 tls{};
+   std::memcpy(&tls, image.data() + dir.VirtualAddress, sizeof(tls));
+
+   const std::uint64_t preferred = nt.OptionalHeader.ImageBase;
+   const auto rva_of = [preferred](std::uint64_t address) -> std::uint64_t {
+      return address >= preferred ? address - preferred : ~0ull;
+   };
+   std::size_t templateSize = 0;
+   if (tls.EndAddressOfRawData > tls.StartAddressOfRawData)
+      templateSize = static_cast<std::size_t>(tls.EndAddressOfRawData - tls.StartAddressOfRawData);
+   const std::size_t blockSize = templateSize + static_cast<std::size_t>(tls.SizeOfZeroFill);
+   const std::uint64_t indexRva = rva_of(tls.AddressOfIndex);
+   if (indexRva == ~0ull || indexRva > image.size()
+      || sizeof(DWORD) > image.size() - indexRva)
+      return false;
+   if (blockSize == 0) return true;
+   if (blockSize > 0x10000) return false;
+   const std::uint64_t templateRva = rva_of(tls.StartAddressOfRawData);
+   if (templateRva == ~0ull || templateRva > image.size()
+      || templateSize > image.size() - templateRva)
+      return false;
+
+   // The thread list is read first: a free index is one no thread uses.
+   struct ThreadBasic {
+      LONG exitStatus;
+      ULONG padding;
+      void *teb;
+      HANDLE uniqueProcess;
+      HANDLE uniqueThread;
+      ULONG_PTR affinity;
+      LONG priority;
+      LONG basePriority;
+   };
+   static_assert(sizeof(ThreadBasic) == 48, "THREAD_BASIC_INFORMATION layout");
+   using QueryThreadFn = LONG (NTAPI *)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+   const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+   const auto queryThread = ntdll == nullptr ? nullptr : reinterpret_cast<QueryThreadFn>(
+      GetProcAddress(ntdll, "NtQueryInformationThread"));
+   if (queryThread == nullptr) return false;
+   std::vector<std::uint64_t> tebs;
+   const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+   if (snapshot == INVALID_HANDLE_VALUE) return false;
+   THREADENTRY32 threadEntry{};
+   threadEntry.dwSize = sizeof(threadEntry);
+   if (Thread32First(snapshot, &threadEntry)) {
+      do {
+         if (threadEntry.th32OwnerProcessID != pid) continue;
+         Handle thread(OpenThread(THREAD_QUERY_INFORMATION, FALSE, threadEntry.th32ThreadID));
+         if (!thread) continue;
+         ThreadBasic basic{};
+         if (queryThread(thread.get(), 0 /* ThreadBasicInformation */, &basic, sizeof(basic),
+                nullptr) < 0 || basic.teb == nullptr)
+            continue;
+         tebs.push_back(reinterpret_cast<std::uint64_t>(basic.teb));
+      } while (Thread32Next(snapshot, &threadEntry));
+   }
+   CloseHandle(snapshot);
+   if (tebs.empty()) return false;
+
+   // x64 TEB layout: the 64 static TLS slots.
+   constexpr std::uint64_t kTebTlsSlots = 0x1480;
+
+   DWORD index = 0;
+   if (!read_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(
+          remoteBase + indexRva)), &index, sizeof(index)))
+      return false;
+   if (index >= 64) return false;   // expanded index: not ours to manage
+   if (index == 0) {
+      // No index yet: take the highest slot no thread uses.  The loader hands
+      // out the lowest clear bit first, so the top of the array is the least
+      // likely to be claimed by a later load.
+      for (DWORD candidate = 63; candidate >= 1 && index == 0; --candidate) {
+         bool used = false;
+         for (std::uint64_t teb : tebs) {
+            std::uint64_t value = 0;
+            if (!read_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(
+                   teb + kTebTlsSlots + candidate * 8)), &value, sizeof(value))
+               || value != 0) {
+               used = true;
+               break;
+            }
+         }
+         if (!used) index = candidate;
+      }
+      if (index == 0) {
+         log("MANUALMAP tls-no-free-index threads=%zu\n", tebs.size());
+         return true;
+      }
+      if (!write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(
+             remoteBase + indexRva)), &index, sizeof(index)))
+         return false;
+   }
+
+   std::size_t installed = 0;
+   for (std::uint64_t teb : tebs) {
+      const std::uint64_t at = teb + kTebTlsSlots + index * 8;
+      std::uint64_t current = 0;
+      // A slot already taken belongs to a thread that has a block (a re-arm, or
+      // another mapper): allocating one first would leak it on every pass.
+      if (!read_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(at)),
+             &current, sizeof(current)) || current != 0)
+         continue;
+      // One block per thread: thread_local state is per thread by definition.
+      auto *block = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, blockSize,
+         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+      if (block == nullptr) continue;
+      if (templateSize != 0
+         && !write_remote(process, block, image.data() + templateRva, templateSize))
+         continue;
+      const std::uint64_t value = reinterpret_cast<std::uint64_t>(block);
+      if (write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(at)),
+             &value, sizeof(value)))
+         ++installed;
+   }
+   log("MANUALMAP tls index=%lu block=0x%llx threads=%zu installed=%zu\n",
+      static_cast<unsigned long>(index),
+      static_cast<unsigned long long>(blockSize),
+      tebs.size(), installed);
+   return true;
 }
 
 // ── resolve d3d11/dxgi hook targets in the injector ──────────────────────────
@@ -2843,6 +3401,23 @@ const ModuleRange *named_range(const ModuleRange *ranges, std::size_t count, con
    return nullptr;
 }
 
+// The slot fields are written as plain decimal numbers, so they are read the
+// same way: parsing "53" as hex turned it into 83 on every reload.
+bool json_dec(const std::string &text, const char *key, std::uint64_t *out)
+{
+   const std::size_t at = text.find(key);
+   if (at == std::string::npos || out == nullptr) return false;
+   std::size_t cursor = at + std::strlen(key);
+   while (cursor < text.size() && (text[cursor] == ' ' || text[cursor] == ':'
+             || text[cursor] == '"'))
+      ++cursor;
+   char *end = nullptr;
+   const unsigned long long value = std::strtoull(text.c_str() + cursor, &end, 10);
+   if (end == text.c_str() + cursor) return false;
+   *out = value;
+   return true;
+}
+
 bool json_hex(const std::string &text, const char *key, std::uint64_t *out)
 {
    const std::size_t at = text.find(key);
@@ -2859,6 +3434,18 @@ bool json_hex(const std::string &text, const char *key, std::uint64_t *out)
 }
 
 } // namespace
+
+// The private-file primitives above, shared with the other loader translation
+// units.  They have no header of their own: the loaders are one program.
+bool write_handoff_record(const std::filesystem::path &path, const void *data, std::size_t size)
+{
+   return write_private_file(path, data, size);
+}
+
+bool read_handoff_record(const std::filesystem::path &path, std::string &text)
+{
+   return read_private_file(path, text);
+}
 
 // The three entry points below have external linkage: the injector calls them
 // through MSOffsetDump.h.  Everything they use stays in the unnamed namespace
@@ -3081,8 +3668,8 @@ bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstri
    std::uint64_t clientStamp = 0;
    json_hex(text, "\"client_stamp\"", &clientStamp);
    std::uint64_t value = 0;
-   if (json_hex(text, "\"om_anchor_slot\"", &value)) dump.omAnchorSlot = static_cast<std::uint32_t>(value);
-   if (json_hex(text, "\"om_forward_slot\"", &value)) dump.omForwardSlot = static_cast<std::uint32_t>(value);
+   if (json_dec(text, "\"om_anchor_slot\"", &value)) dump.omAnchorSlot = static_cast<std::uint32_t>(value);
+   if (json_dec(text, "\"om_forward_slot\"", &value)) dump.omForwardSlot = static_cast<std::uint32_t>(value);
    if (json_hex(text, "\"om_table_object\"", &value)) dump.omTableObject = value;
    if (json_hex(text, "\"om_clear_rva\"", &value)) dump.omClearRva = value;
    if (json_hex(text, "\"om_forward_rva\"", &value)) dump.omForwardRva = value;
@@ -3270,6 +3857,41 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          static_cast<unsigned long>(nt.OptionalHeader.SizeOfImage));
       return false;
    }
+   // Every PE structure below is an offset into something: a section into the
+   // mapped view, a raw range into the file, an import into the image.  Bound
+   // them all here, once, and refuse instead of skipping.
+   {
+      const std::size_t declared = nt.OptionalHeader.SizeOfImage;
+      const std::size_t sectionTable = ntOffset + sizeof(IMAGE_NT_HEADERS64);
+      if ((declared & 0xFFF) != 0
+         || nt.OptionalHeader.SizeOfHeaders == 0
+         || nt.OptionalHeader.SizeOfHeaders > declared
+         || nt.OptionalHeader.SizeOfHeaders > image.size()
+         || sectionTable > image.size()
+         || static_cast<std::size_t>(nt.FileHeader.NumberOfSections)
+               > (image.size() - sectionTable) / sizeof(IMAGE_SECTION_HEADER)) {
+         log("MANUALMAP header-out-of-bounds headers=%lu image=%llu file=%llu\n",
+            static_cast<unsigned long>(nt.OptionalHeader.SizeOfHeaders),
+            static_cast<unsigned long long>(declared),
+            static_cast<unsigned long long>(image.size()));
+         return false;
+      }
+      const auto *checkedSection = IMAGE_FIRST_SECTION(&nt);
+      for (WORD i = 0; i < nt.FileHeader.NumberOfSections; ++i, ++checkedSection) {
+         const DWORD span = checkedSection->Misc.VirtualSize
+            ? checkedSection->Misc.VirtualSize : checkedSection->SizeOfRawData;
+         if (span == 0) continue;
+         if (checkedSection->VirtualAddress >= declared
+            || span > declared - checkedSection->VirtualAddress) {
+            log("MANUALMAP section-out-of-bounds index=%u va=0x%lx size=0x%lx image=0x%llx\n",
+               static_cast<unsigned>(i),
+               static_cast<unsigned long>(checkedSection->VirtualAddress),
+               static_cast<unsigned long>(span),
+               static_cast<unsigned long long>(declared));
+            return false;
+         }
+      }
+   }
 
    const DWORD imageSize = nt.OptionalHeader.SizeOfImage;
    const ULONGLONG preferred = nt.OptionalHeader.ImageBase;
@@ -3375,11 +3997,19 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          static_cast<unsigned>(entryRva));
       if (entryRva == 0) return bail();
    }
+   // The entry has to be a mapped, executable byte of this image: a forwarded
+   // export or a crafted table can name an RVA past SizeOfImage, and the stub
+   // would jump to unmapped memory in the client.
+   if (entryRva >= imageSize || !rva_in_executable_section(ntv, entryRva)) {
+      log("MANUALMAP entry-out-of-image rva=0x%x image=0x%lx\n",
+         static_cast<unsigned>(entryRva), static_cast<unsigned long>(imageSize));
+      return bail();
+   }
    const std::uintptr_t remoteEntry = reinterpret_cast<std::uintptr_t>(remoteBase) + entryRva;
 
    // ── 5. relocations, imports, export erasure, cookie ──────────────────────
    apply_relocs(virt.data(), virt.size(), ntv, delta);
-   if (!resolve_imports(virt.data(), ntv)) return bail();
+   if (!resolve_imports(virt.data(), virt.size(), ntv)) return bail();
    erase_export_directory(virt, ntv);
    seed_security_cookie(virt, ntv, reinterpret_cast<std::uintptr_t>(remoteBase),
       static_cast<std::uintptr_t>(preferred));
@@ -3400,8 +4030,15 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          const DWORD virtualSize = section->Misc.VirtualSize ? section->Misc.VirtualSize
             : section->SizeOfRawData;
          if (virtualSize == 0) continue;
+         // Bounded above; a raw range that is not in the file is a forged
+         // header, and skipping it would leave the view half written.
          if (section->VirtualAddress >= imageSize
-            || virtualSize > imageSize - section->VirtualAddress) continue;
+            || virtualSize > imageSize - section->VirtualAddress)
+            return bail();
+         if (section->PointerToRawData != 0 && section->SizeOfRawData != 0
+            && (section->PointerToRawData >= image.size()
+               || section->SizeOfRawData > image.size() - section->PointerToRawData))
+            return bail();
          if (!write_remote(process, remoteBytes + section->VirtualAddress,
                virt.data() + section->VirtualAddress, virtualSize)) {
             log("MANUALMAP write-section-failed section=%u error=%lu\n",
@@ -3443,6 +4080,26 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    argument.excDirRva   = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
    argument.excDirSize  = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
    argument.crtEntryRva = nt.OptionalHeader.AddressOfEntryPoint;
+   // Both are RVAs the runtime will register or jump to: bound them against
+   // the image before they cross the process boundary.
+   if (argument.excDirRva != 0
+      && (argument.excDirRva >= imageSize
+         || argument.excDirSize > imageSize - argument.excDirRva
+         || argument.excDirSize % 12 != 0)) {
+      log("MANUALMAP exception-directory-out-of-image rva=0x%lx size=0x%lx image=0x%lx\n",
+         static_cast<unsigned long>(argument.excDirRva),
+         static_cast<unsigned long>(argument.excDirSize),
+         static_cast<unsigned long>(imageSize));
+      return bail();
+   }
+   if (argument.crtEntryRva != 0
+      && (argument.crtEntryRva >= imageSize
+         || !rva_in_executable_section(ntv, argument.crtEntryRva))) {
+      log("MANUALMAP crt-entry-out-of-image rva=0x%lx image=0x%lx\n",
+         static_cast<unsigned long>(argument.crtEntryRva),
+         static_cast<unsigned long>(imageSize));
+      return bail();
+   }
    // Without a registered exception table an unwind through the mapped image
    // faults inside the target, so the injector hands the entry ntdll's own
    // RtlAddFunctionTable plus the table address and entry count.
@@ -3511,25 +4168,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          // The host is a different process: manual_map_bridge_address resolves the
          // page from this process's own table, which the external host never has.
          // Leaving the address here is what lets `external` read the record at all.
-         {
-            wchar_t folder[MAX_PATH]{};
-            if (GetTempPathW(MAX_PATH, folder) != 0) {
-               wchar_t file[MAX_PATH]{};
-               _snwprintf_s(file, MAX_PATH, _TRUNCATE,
-                  L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(targetPid));
-               HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-               if (out != INVALID_HANDLE_VALUE) {
-                  char text[48]{};
-                  const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
-                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
-                     static_cast<unsigned long>(kBridgeBytes));
-                  DWORD wrote = 0;
-                  if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
-                  CloseHandle(out);
-               }
-            }
-         }
+         if (!write_bridge_handoff(targetPid, reinterpret_cast<std::uintptr_t>(bridge),
+                kBridgeBytes, 0))
+            log("MANUALMAP bridge-handoff-write-failed\n");
          // The entry-patch switch has to be in the page before the stub's thread
          // exists: the stub reads it in run_init, and the later write in the
          // post-map block was losing that race (bench stage 78 = gate refused).
@@ -3544,7 +4185,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                // only one that survives a section-integrity scan.  The prologue
                // route stays as an opt-in for comparing the two.
                DWORD64 wantInline = flag_file_present(L"prismshade-inline-om.flag") ? 1 : 0;
-               if (!write_remote(process, bridge + 0x360, &wantInline, sizeof(wantInline)))
+               if (!write_remote(process, bridge + ::psbridge::kBisectInlineOm, &wantInline,
+                      sizeof(wantInline)))
                   log("MANUALMAP route early-write-failed\n");
                else
                   log("MANUALMAP route early-write inline=%llu\n",
@@ -3607,7 +4249,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                 // page, so a death with this flag up can only belong to the build.
                 if (flag_file_present(L"prismshade-om-stop-before-write.flag")) {
                    DWORD64 parked = 1;
-                   if (!write_remote(process, bridge + 0x3A0, &parked, sizeof(parked)))
+                   if (!write_remote(process, bridge + ::psbridge::kBisectParkBeforeWrite,
+                         &parked, sizeof(parked)))
                       log("MANUALMAP om-stop-write-failed\n");
                    else
                       log("MANUALMAP om patch: parked before the page flip\n");
@@ -3616,13 +4259,18 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
                // (zero records in every cell, fatal arm live).
                if (flag_file_present(L"prismshade-om-notrampoline.flag")) {
                   DWORD64 noTramp = 1;
-                  if (!write_remote(process, bridge + 0x380, &noTramp, sizeof(noTramp)))
+                  if (!write_remote(process, bridge + ::psbridge::kBisectNoTrampoline,
+                         &noTramp, sizeof(noTramp)))
                      log("MANUALMAP om-notrampoline-write-failed\n");
                   else
                      log("MANUALMAP om no-trampoline: retired, stub refuses with 133\n");
                }
                if (early != 0) {
-                  if (!write_remote(process, bridge + 0x370, &early, sizeof(early)))
+                  // 4 is the decode-only park, which the stub reads from its own
+                  // word; 1..3 are the stop points on the early-stop word.
+                  const std::uintptr_t earlyAt = early == 4
+                     ? ::psbridge::kBisectDecodePark : ::psbridge::kBisectEarlyStop;
+                  if (!write_remote(process, bridge + earlyAt, &early, sizeof(early)))
                      log("MANUALMAP stop-early-write-failed\n");
                   else if (early == 1)
                      log("MANUALMAP stop-early=map: the stub will not touch the client\n");
@@ -4150,24 +4798,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // The entry this image exports takes no parameter on the dispatch path, so the
    // argument address also goes to a file beside the handoff.  The runtime reads
    // it the same way it reads the swapchain: by pid, before it touches anything.
-   {
-      wchar_t folder[MAX_PATH]{};
-      if (GetTempPathW(MAX_PATH, folder) != 0) {
-         wchar_t file[MAX_PATH]{};
-         _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-maparg-%lu.txt", folder,
-            static_cast<unsigned long>(targetPid));
-         HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-         if (out != INVALID_HANDLE_VALUE) {
-            char text[40]{};
-            const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx",
-               static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(payload)));
-            DWORD wrote = 0;
-            if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
-            CloseHandle(out);
-         }
-      }
-   }
+   if (!write_maparg_handoff(targetPid,
+          reinterpret_cast<std::uintptr_t>(payload)))
+      log("MANUALMAP maparg-handoff-write-failed\n");
    // Feed mode needs the live swapchain object too: the vtable route reaches the
    // device through it, and the scan that would have found it lives in the
    // non-feed branch above.
@@ -4331,7 +4964,13 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       return bail();
    }
 
-   if (mappedNow) apply_section_protections(process, remoteBytes, ntv);
+   if (mappedNow && !apply_section_protections(process, remoteBytes, ntv)) {
+      log("MANUALMAP section-protection-failed\n");
+      return bail();
+   }
+   if (mappedNow && !install_tls(process, targetPid, static_cast<std::uint64_t>(
+          reinterpret_cast<std::uintptr_t>(remoteBase)), ntv, virt))
+      return bail();
 
    // Hyperion's YARA pass walks executable allocations of 0xA000 bytes or more.  The
    // image is allocated read-write and only the code section is made executable, so
@@ -4704,7 +5343,9 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
    // RSP 16-byte aligned on entry to the stub, so the entry sees the x64
    // invariant RSP % 16 == 8 after the stub's `call rax`.  The stub loads RCX
    // itself, immune to the syscall-return RCX clobber.
-   context.Rsp = hijack.saved.Rsp & ~DWORD64(0xF);
+   // The stub starts with `push rbx` then `call rax`: RSP must be 8 (mod 16) at
+   // stub entry so the callee sees the ABI's 8 (mod 16) after the call.
+   context.Rsp = (hijack.saved.Rsp & ~DWORD64(0xF)) - 8;
    context.Rip = reinterpret_cast<DWORD64>(stubPage);
    context.Rcx = payloadAddress;
    context.ContextFlags = CONTEXT_FULL;
@@ -5388,7 +6029,8 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       if (argument.bridgeBase != 0) {
          DWORD64 wantInline = 1;
          const BOOL wrote = WriteProcessMemory(process,
-            reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase) + 0x360),
+            reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase)
+               + ::psbridge::kBisectInlineOm),
             &wantInline, sizeof(wantInline), nullptr);
          log("MANUALMAP inline-om word written=%d error=%lu\n",
             wrote ? 1 : 0, wrote ? 0UL : GetLastError());
@@ -5729,12 +6371,13 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       if (!mappedNow) VirtualFreeEx(process, remoteBase, 0, MEM_RELEASE);
    }
 
-   if (start) progressWords[targetPid] = reinterpret_cast<std::uintptr_t>(payload)
-      + offsetof(ManualMapArg, stage);
+   const std::uint64_t creation = process_creation_time(targetPid);
+   if (start) progressWords[targetPid] = CachedBase{
+      reinterpret_cast<std::uintptr_t>(payload) + offsetof(ManualMapArg, stage), creation};
    else progressWords.erase(targetPid);
    if (start && argument.bridgeBase != 0)
       bridgePages[targetPid] = BridgePage{static_cast<std::uintptr_t>(argument.bridgeBase),
-         static_cast<DWORD>(argument.bridgeSize)};
+         static_cast<DWORD>(argument.bridgeSize), creation};
    else
       bridgePages.erase(targetPid);
    // Harden the mapped image: the headers are what YARA rules match on - MZ, the PE
@@ -5952,6 +6595,45 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
       log("MANUALMAP loadlib cave-protect-failed\n"); return false;
    }
 
+   // The stub written over the client's NtCreateSection hook is put back when
+   // this function leaves, whatever path it leaves by.
+   struct SectionHookRestore {
+      HANDLE process = nullptr;
+      std::uint64_t at = 0;
+      std::vector<std::uint8_t> bytes;
+      std::uint64_t slot = 0;
+      std::uint64_t slotTarget = 0;
+      ~SectionHookRestore()
+      {
+         if (slot != 0 && slotTarget != 0 && process != nullptr) {
+            DWORD slotPrevious = 0;
+            if (protect_remote(process, reinterpret_cast<void *>(
+                   static_cast<std::uintptr_t>(slot)), sizeof(slotTarget), PAGE_READWRITE,
+                   &slotPrevious)) {
+               const bool put = write_remote(process, reinterpret_cast<void *>(
+                  static_cast<std::uintptr_t>(slot)), &slotTarget, sizeof(slotTarget));
+               DWORD ignored = 0;
+               protect_remote(process, reinterpret_cast<void *>(
+                  static_cast<std::uintptr_t>(slot)), sizeof(slotTarget), slotPrevious,
+                  &ignored);
+               log("MANUALMAP loadlib NtCreateSection slot restored=%u\n", put ? 1U : 0U);
+            }
+         }
+         if (at == 0 || process == nullptr || bytes.empty()) return;
+         DWORD previous = 0;
+         if (!protect_remote(process, reinterpret_cast<void *>(
+                static_cast<std::uintptr_t>(at)), bytes.size(),
+                PAGE_EXECUTE_READWRITE, &previous))
+            return;
+         const bool put = write_remote(process, reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(at)), bytes.data(), bytes.size());
+         DWORD ignored = 0;
+         protect_remote(process, reinterpret_cast<void *>(
+            static_cast<std::uintptr_t>(at)), bytes.size(), previous, &ignored);
+         log("MANUALMAP loadlib NtCreateSection hook restored=%u\n", put ? 1U : 0U);
+      }
+   } sectionHook{process.get(), 0, {}, 0, 0};
+
    // The client hooks NtCreateSection, and a hooked section create is what a module
    // load trips over: the loader gets a status it cannot explain.  Unhooking is a
    // data write from here - the real syscall stub goes back into the thunk the hook
@@ -5999,18 +6681,33 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
          unsigned char body[8]{};
          if (read_remote(process.get(), reinterpret_cast<const void *>(
                static_cast<std::uintptr_t>(target)), body, 8)) {
-            std::uint32_t ssn = 0x4A;
+            std::uint32_t ssn = 0;
             if (body[0] == 0x4C && body[1] == 0x8B && body[2] == 0xD1 && body[3] == 0xB8) {
                std::memcpy(&ssn, body + 4, 4);
-               unsigned char stub12[12] = {0x49, 0x89, 0xCA, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3, 0x90};
-               std::memcpy(stub12 + 4, &ssn, 4);
-               DWORD oldProtect = 0;
-               if (protect_remote(process.get(), reinterpret_cast<void *>(
-                     static_cast<std::uintptr_t>(target)), sizeof(stub12),
-                     PAGE_EXECUTE_READWRITE, &oldProtect)) {
-                  write_remote(process.get(), reinterpret_cast<void *>(
-                     static_cast<std::uintptr_t>(target)), stub12, sizeof(stub12));
-                  log("MANUALMAP loadlib NtCreateSection unhooked ssn=0x%x\n", ssn);
+               // The number has to be the one this machine's ntdll uses: a stub
+               // with any other number issues the wrong syscall from the client.
+               std::uint32_t diskSsn = 0;
+               const bool known = nt::create_section_ssn(&diskSsn);
+               if (!known || ssn != diskSsn) {
+                  log("MANUALMAP loadlib NtCreateSection ssn-mismatch body=0x%x disk=0x%x known=%u\n",
+                     static_cast<unsigned>(ssn), static_cast<unsigned>(diskSsn),
+                     known ? 1U : 0U);
+               } else {
+                  unsigned char stub12[12] = {0x49, 0x89, 0xCA, 0xB8, 0, 0, 0, 0, 0x0F, 0x05, 0xC3, 0x90};
+                  std::memcpy(stub12 + 4, &ssn, 4);
+                  std::uint8_t original12[12]{};
+                  DWORD oldProtect = 0;
+                  if (read_remote(process.get(), reinterpret_cast<const void *>(
+                        static_cast<std::uintptr_t>(target)), original12, sizeof(original12))
+                     && protect_remote(process.get(), reinterpret_cast<void *>(
+                        static_cast<std::uintptr_t>(target)), sizeof(stub12),
+                        PAGE_EXECUTE_READWRITE, &oldProtect)) {
+                     sectionHook.at = target;
+                     sectionHook.bytes.assign(original12, original12 + sizeof(original12));
+                     write_remote(process.get(), reinterpret_cast<void *>(
+                        static_cast<std::uintptr_t>(target)), stub12, sizeof(stub12));
+                     log("MANUALMAP loadlib NtCreateSection unhooked ssn=0x%x\n", ssn);
+                  }
                }
             } else {
                log("MANUALMAP loadlib NtCreateSection head=%02x %02x %02x %02x %02x %02x %02x %02x",
@@ -6102,6 +6799,10 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
             if (protect_remote(process.get(), reinterpret_cast<void *>(
                   static_cast<std::uintptr_t>(slot)), sizeof(realStub), PAGE_READWRITE,
                   &oldSlot)) {
+               // The original destination goes back when this function leaves:
+               // the hook is the client's, not ours to remove.
+               sectionHook.slot = slot;
+               sectionHook.slotTarget = slotTarget;
                const bool put = write_remote(process.get(), reinterpret_cast<void *>(
                   static_cast<std::uintptr_t>(slot)), &realStub, sizeof(realStub));
                DWORD ignored = 0;
@@ -6265,23 +6966,9 @@ bool manual_map_bringup_stub(DWORD pid)
             }
             // The host resolves the bridge through this file: the mapper's own
             // table only exists in the process that did the map.
-            wchar_t folder[MAX_PATH]{};
-            if (GetTempPathW(MAX_PATH, folder) != 0) {
-               wchar_t file[MAX_PATH]{};
-               _snwprintf_s(file, MAX_PATH, _TRUNCATE,
-                  L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(pid));
-               HANDLE out = CreateFileW(file, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                  CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-               if (out != INVALID_HANDLE_VALUE) {
-                  char text[48]{};
-                  const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx\n",
-                     static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
-                     static_cast<unsigned long>(kBridgeBytes));
-                  DWORD wrote = 0;
-                  if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
-                  CloseHandle(out);
-               }
-            }
+            if (!write_bridge_handoff(pid, reinterpret_cast<std::uintptr_t>(bridge),
+                   kBridgeBytes, 0))
+               log("MANUALMAP loadlib bridge-handoff-write-failed\n");
          } else {
             log("MANUALMAP loadlib bring-up refused chain=%u bridge=%p arg=%p\n",
                haveChain ? 1U : 0U, reinterpret_cast<void *>(bridge),
@@ -6372,9 +7059,12 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(file)),
       std::istreambuf_iterator<char>());
    if (image.size() < 0x200) { log("MANUALMAP section bring-up short-file\n"); return false; }
-   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(image.data() + dos->e_lfanew);
+   const IMAGE_NT_HEADERS64 *headers = nullptr;
+   if (!headers_in_file(image, headers)) {
+      log("MANUALMAP section bring-up headers-invalid\n");
+      return false;
+   }
+   const auto &nt = *headers;
    // find_export_rva reads an RVA-addressed image; the file on disk is section-
    // offset addressed.  Lay the sections out at their virtual addresses first, or
    // the export directory at its RVA lands on unrelated file bytes and every
@@ -6399,6 +7089,12 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    DWORD entryRva = 0;
    if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheStartThread", entryRva)) {
       log("MANUALMAP section bring-up no-export\n");
+      return false;
+   }
+   if (entryRva >= nt.OptionalHeader.SizeOfImage || !rva_in_executable_section(nt, entryRva)) {
+      log("MANUALMAP section bring-up entry-out-of-image rva=0x%x image=0x%lx\n",
+         static_cast<unsigned>(entryRva),
+         static_cast<unsigned long>(nt.OptionalHeader.SizeOfImage));
       return false;
    }
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
@@ -6459,6 +7155,16 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
          const DWORD protSize = sec->Misc.VirtualSize != 0
             ? sec->Misc.VirtualSize : sec->SizeOfRawData;
          if (protSize == 0) continue;
+         // The section table is file-controlled and this runs on the kernel's
+         // own view of the image: a section outside SizeOfImage is forged.
+         if (sec->VirtualAddress >= nt.OptionalHeader.SizeOfImage
+            || protSize > nt.OptionalHeader.SizeOfImage - sec->VirtualAddress) {
+            log("MANUALMAP section bring-up section-out-of-image index=%u va=0x%lx size=0x%lx\n",
+               static_cast<unsigned>(index),
+               static_cast<unsigned long>(sec->VirtualAddress),
+               static_cast<unsigned long>(protSize));
+            return false;
+         }
          DWORD oldProtect = 0;
          if (!VirtualProtectEx(process.get(),
                 reinterpret_cast<void *>(imageBase + sec->VirtualAddress), protSize,
@@ -6477,26 +7183,11 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
       static_cast<unsigned long long>(entry), entryRva,
       static_cast<unsigned long long>(swapchain),
       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)));
-   wchar_t folder[MAX_PATH]{};
-   if (GetTempPathW(MAX_PATH, folder) != 0) {
-      wchar_t handoff[MAX_PATH]{};
-      _snwprintf_s(handoff, MAX_PATH, _TRUNCATE,
-         L"%lsprismshade-bridge-%lu.txt", folder, static_cast<unsigned long>(pid));
-      HANDLE out = CreateFileW(handoff, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (out != INVALID_HANDLE_VALUE) {
-         char text[64]{};
-         // Bridge base and size stay the first two tokens; patchom reads the third
-         // to reuse this discovery instead of walking the address space again.
-         const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %lx %llx\n",
-            static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)),
-            static_cast<unsigned long>(kBridgeBytes),
-            static_cast<unsigned long long>(swapchain));
-         DWORD wrote = 0;
-         if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
-         CloseHandle(out);
-      }
-   }
+   // Bridge base and size stay the first two tokens; patchom reads the third
+   // to reuse this discovery instead of walking the address space again.
+   if (!write_bridge_handoff(pid, reinterpret_cast<std::uintptr_t>(bridge), kBridgeBytes,
+          swapchain))
+      log("MANUALMAP section bridge-handoff-write-failed\n");
    return thread ? true : false;
 }
 
@@ -6571,13 +7262,24 @@ bool resolve_imports(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 
 {
    const auto &dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
    if (dir.VirtualAddress == 0) return true;
-   if (dir.VirtualAddress >= image.size()) return false;
+   if (dir.VirtualAddress >= image.size()
+      || sizeof(IMAGE_IMPORT_DESCRIPTOR) > image.size() - dir.VirtualAddress)
+      return false;
    auto *descriptor = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR *>(
       image.data() + dir.VirtualAddress);
-   for (; descriptor->Name != 0; ++descriptor) {
+   // Bounded by the image, not by a terminator inside it: a descriptor table
+   // with no null entry, or one that points back at itself, runs out of room.
+   for (;; ++descriptor) {
+      const auto descAt = static_cast<std::size_t>(
+         reinterpret_cast<const std::uint8_t *>(descriptor) - image.data());
+      if (descAt > image.size() || sizeof(*descriptor) > image.size() - descAt)
+         return false;
+      if (descriptor->Name == 0) break;
       if (descriptor->Name >= image.size()) return false;
       const char *library = reinterpret_cast<const char *>(
          image.data() + descriptor->Name);
+      if (std::memchr(library, '\0', image.size() - descriptor->Name) == nullptr)
+         return false;
       HMODULE module = LoadLibraryA(library);
       if (module == nullptr) return false;
       if (descriptor->FirstThunk == 0 || descriptor->FirstThunk >= image.size()) continue;
@@ -6587,14 +7289,23 @@ bool resolve_imports(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 
          ? reinterpret_cast<const std::uint64_t *>(
               image.data() + descriptor->OriginalFirstThunk)
          : nullptr;
-      for (std::size_t i = 0; names != nullptr && names[i] != 0; ++i) {
+      for (std::size_t i = 0; names != nullptr; ++i) {
+         const auto namesAt = static_cast<std::size_t>(
+            reinterpret_cast<const std::uint8_t *>(names + i) - image.data());
+         const auto iatAt = static_cast<std::size_t>(
+            reinterpret_cast<const std::uint8_t *>(iat + i) - image.data());
+         if (namesAt > image.size() || sizeof(std::uint64_t) > image.size() - namesAt
+            || iatAt > image.size() || sizeof(std::uint64_t) > image.size() - iatAt)
+            return false;
          const std::uint64_t entry = names[i];
+         if (entry == 0) break;
          FARPROC function = nullptr;
          if ((entry & 0x8000000000000000ULL) != 0) {
             function = GetProcAddress(module, reinterpret_cast<LPCSTR>(entry & 0xFFFF));
-         } else if (entry + 2 < image.size()) {
-            function = GetProcAddress(module,
-               reinterpret_cast<LPCSTR>(image.data() + entry + 2));
+         } else if (entry < image.size() - 2) {
+            const char *name = reinterpret_cast<LPCSTR>(image.data() + entry + 2);
+            if (std::memchr(name, '\0', image.size() - entry - 2) == nullptr) return false;
+            function = GetProcAddress(module, name);
          }
          if (function == nullptr) return false;
          iat[i] = reinterpret_cast<std::uint64_t>(function);
@@ -6652,10 +7363,17 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(stub)),
       std::istreambuf_iterator<char>());
    if (image.size() < 0x200) return false;
-   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
-      image.data() + dos->e_lfanew);
+   const IMAGE_NT_HEADERS64 *headers = nullptr;
+   if (!headers_in_file(image, headers)) { log("DISGUISE headers-invalid\n"); return false; }
+   const auto &nt = *headers;
+   // The view belongs to the host module and is sized by its image: ours has to
+   // fit inside it, or every write below runs into unrelated client memory.
+   if (nt.OptionalHeader.SizeOfImage > viewSize) {
+      log("DISGUISE image-does-not-fit view=0x%llx image=0x%lx\n",
+         static_cast<unsigned long long>(viewSize),
+         static_cast<unsigned long>(nt.OptionalHeader.SizeOfImage));
+      return false;
+   }
    auto laidOut = lay_out_image(image, nt);
    if (laidOut.empty()) return false;
    const std::uint64_t mapped = reinterpret_cast<std::uintptr_t>(base);
@@ -6670,11 +7388,20 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    // compare, and the part that makes the view look like a system image.
    const std::size_t start = std::min<std::size_t>(
       nt.OptionalHeader.SizeOfHeaders, laidOut.size());
+   if (start > viewSize || laidOut.size() - start > viewSize - start) {
+      log("DISGUISE image-does-not-fit view=0x%llx image=0x%llx\n",
+         static_cast<unsigned long long>(viewSize),
+         static_cast<unsigned long long>(laidOut.size()));
+      return false;
+   }
    DWORD old = 0;
    if (start < laidOut.size()) {
-      VirtualProtectEx(process.get(),
-         static_cast<std::uint8_t *>(base) + start, laidOut.size() - start,
-         PAGE_EXECUTE_READWRITE, &old);
+      if (!VirtualProtectEx(process.get(),
+             static_cast<std::uint8_t *>(base) + start, laidOut.size() - start,
+             PAGE_EXECUTE_READWRITE, &old)) {
+         log("DISGUISE protect-failed err=%lu\n", GetLastError());
+         return false;
+      }
       if (!write_remote(process.get(), static_cast<std::uint8_t *>(base) + start,
              laidOut.data() + start, laidOut.size() - start)) {
          log("DISGUISE write-failed err=%lu\n", GetLastError());
@@ -6688,22 +7415,33 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
       const DWORD size = sec.Misc.VirtualSize != 0
          ? sec.Misc.VirtualSize : sec.SizeOfRawData;
       if (size == 0) continue;
+      if (sec.VirtualAddress >= viewSize || size > viewSize - sec.VirtualAddress) {
+         log("DISGUISE section-out-of-view index=%u va=0x%lx size=0x%lx view=0x%llx\n",
+            static_cast<unsigned>(index), static_cast<unsigned long>(sec.VirtualAddress),
+            static_cast<unsigned long>(size),
+            static_cast<unsigned long long>(viewSize));
+         return false;
+      }
       const DWORD protection = (sec.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0
          ? PAGE_EXECUTE_READ
          : ((sec.Characteristics & IMAGE_SCN_MEM_WRITE) != 0 ? PAGE_READWRITE
                                                             : PAGE_READONLY);
       DWORD previous = 0;
-      VirtualProtectEx(process.get(),
-         static_cast<std::uint8_t *>(base) + sec.VirtualAddress, size,
-         protection, &previous);
+      if (!VirtualProtectEx(process.get(),
+             static_cast<std::uint8_t *>(base) + sec.VirtualAddress, size,
+             protection, &previous))
+         log("DISGUISE section-protect-failed index=%u err=%lu\n",
+            static_cast<unsigned>(index), GetLastError());
    }
    // The header page kept the RWX the bulk write left behind; put it back to the
    // read-only the host image had, so the view does not advertise itself.
    {
       DWORD headerOld = 0;
-      VirtualProtectEx(process.get(), base,
-         std::min<std::size_t>(nt.OptionalHeader.SizeOfHeaders, 0x1000),
-         PAGE_READONLY, &headerOld);
+      const std::size_t headerBytes = std::min<std::size_t>(
+         nt.OptionalHeader.SizeOfHeaders, 0x1000);
+      if (headerBytes > viewSize
+         || !VirtualProtectEx(process.get(), base, headerBytes, PAGE_READONLY, &headerOld))
+         log("DISGUISE header-protect-failed err=%lu\n", GetLastError());
    }
    *outBase = reinterpret_cast<std::uintptr_t>(base);
    log("DISGUISE base=0x%llx host=%ls image=0x%x\n",
@@ -6810,7 +7548,16 @@ static DWORD64 probe_local_present_rva()
                 && GetTempPathW(MAX_PATH, temp) != 0) {
                const std::wstring copy = std::wstring(temp) + L"ps-present-probe.exe";
                const std::wstring result = std::wstring(temp) + L"ps-present-rva.txt";
-               CopyFileW(exe, copy.c_str(), FALSE);
+               // This copy is executed, so it must not sit in %TEMP% where any
+               // process of this user can rewrite it between the copy and the
+               // create: stage it as a private file first.
+               {
+                  Handle staged = create_private_file(copy);
+                  if (staged) {
+                     staged.reset();
+                     CopyFileW(exe, copy.c_str(), FALSE);
+                  }
+               }
                DeleteFileW(result.c_str());
                SetEnvironmentVariableW(L"PRISMSHADE_PRESENT_PROBE_CHILD", L"1");
                STARTUPINFOW startup{};
@@ -7017,30 +7764,9 @@ static bool read_handoff_swapchain(DWORD pid, std::uint64_t *swapchain)
 {
    if (swapchain == nullptr) return false;
    *swapchain = 0;
-   wchar_t folder[MAX_PATH]{};
-   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
-   wchar_t file[MAX_PATH]{};
-   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
-      static_cast<unsigned long>(pid));
-   HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (in == INVALID_HANDLE_VALUE) return false;
-   char text[128]{};
-   DWORD got = 0;
-   const BOOL read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr);
-   CloseHandle(in);
-   if (!read || got == 0) return false;
-   text[got] = '\0';
-   char *end = nullptr;
-   (void)std::strtoull(text, &end, 16);
-   if (end == nullptr || end == text) return false;
-   (void)std::strtoul(end, &end, 16);
-   if (end == nullptr) return false;
-   while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
-   if (*end == '\0') return false;
-   const unsigned long long chain = std::strtoull(end, &end, 16);
-   if (end == nullptr || chain == 0) return false;
-   *swapchain = static_cast<std::uint64_t>(chain);
+   std::uint64_t chain = 0;
+   if (!read_bridge_handoff(pid, nullptr, nullptr, &chain) || chain == 0) return false;
+   *swapchain = chain;
    return true;
 }
 
@@ -7071,15 +7797,20 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    if (pid == 0 || imageBase == 0) return false;
    log("PATCHOM begin pid=%lu base=0x%llx slot=%zu\n", pid,
       static_cast<unsigned long long>(imageBase), slotIndex);
+   // The table is anchored on slot 53 and every write is anchor + slot * 8: an
+   // index past the cloned table writes into adjacent heap.
+   if (slotIndex >= 64) {
+      log("PATCHOM slot-out-of-range slot=%zu\n", slotIndex);
+      return false;
+   }
    std::ifstream file(stubPath, std::ios::binary);
    if (!file) { log("PATCHOM no-stub\n"); return false; }
    std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(file)),
       std::istreambuf_iterator<char>());
    if (image.size() < 0x200) return false;
-   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-   const auto &nt = *reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
-      image.data() + dos->e_lfanew);
+   const IMAGE_NT_HEADERS64 *headers = nullptr;
+   if (!headers_in_file(image, headers)) { log("PATCHOM headers-invalid\n"); return false; }
+   const auto &nt = *headers;
    auto laidOut = lay_out_image(image, nt);
    DWORD hookRva = 0;
    DWORD seedRva = 0;
@@ -7088,6 +7819,14 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookRva)
        || !find_export_rva(laidOut.data(), laidOut.size(), nt, "gHostSeed", seedRva)) {
       log("PATCHOM exports-missing hook=%u seed=%u\n", hookRva, seedRva);
+      return false;
+   }
+   // Both addresses are written into the client: the hook has to be executable
+   // code of this image and the seed writable data of it.
+   if (hookRva >= nt.OptionalHeader.SizeOfImage || !rva_in_executable_section(nt, hookRva)
+      || seedRva >= nt.OptionalHeader.SizeOfImage) {
+      log("PATCHOM export-out-of-image hook=%u seed=%u image=0x%lx\n", hookRva, seedRva,
+         static_cast<unsigned long>(nt.OptionalHeader.SizeOfImage));
       return false;
    }
 
@@ -7556,35 +8295,24 @@ bool manual_map_pid(DWORD pid, const std::filesystem::path &dllPath, bool start,
 bool manual_map_bridge_address(DWORD pid, std::uintptr_t *address, DWORD *size)
 {
    if (address == nullptr || size == nullptr) return false;
+   const std::uint64_t creation = process_creation_time(pid);
    const auto found = bridgePages.find(pid);
    if (found != bridgePages.end()) {
-      *address = found->second.base;
-      *size = found->second.size;
-      return true;
+      if (creation != 0 && found->second.creation == creation) {
+         *address = found->second.base;
+         *size = found->second.size;
+         return true;
+      }
+      bridgePages.erase(found);
    }
    // A bridge can also come from a delivery that this process did not perform -
    // the loader route commits its own page and leaves the address in a file
    // beside the other handoff records.
-   wchar_t folder[MAX_PATH]{};
-   if (GetTempPathW(MAX_PATH, folder) == 0) return false;
-   wchar_t file[MAX_PATH]{};
-   _snwprintf_s(file, MAX_PATH, _TRUNCATE, L"%lsprismshade-bridge-%lu.txt", folder,
-      static_cast<unsigned long>(pid));
-   HANDLE in = CreateFileW(file, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (in == INVALID_HANDLE_VALUE) return false;
-   char text[64]{};
-   DWORD got = 0;
-   const BOOL read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr);
-   CloseHandle(in);
-   if (!read || got == 0) return false;
-   char *end = nullptr;
-   const unsigned long long base = std::strtoull(text, &end, 16);
-   if (end == nullptr || *end == 0) return false;
-   const unsigned long bytes = std::strtoul(end, nullptr, 16);
-   if (base == 0 || bytes == 0) return false;
-   *address = static_cast<std::uintptr_t>(base);
-   *size = static_cast<DWORD>(bytes);
+   std::uintptr_t base = 0;
+   DWORD bytes = 0;
+   if (!read_bridge_handoff(pid, &base, &bytes, nullptr)) return false;
+   *address = base;
+   *size = bytes;
    return true;
 }
 
@@ -7593,7 +8321,9 @@ bool manual_map_progress_address(DWORD pid, std::uintptr_t *address)
    if (address == nullptr) return false;
    const auto found = progressWords.find(pid);
    if (found == progressWords.end()) return false;
-   *address = found->second;
+   const std::uint64_t creation = process_creation_time(pid);
+   if (creation == 0 || found->second.creation != creation) return false;
+   *address = found->second.base;
    return true;
 }
 
@@ -7604,6 +8334,12 @@ namespace prismshade::windows {
 bool manual_map_rearm_clear(DWORD pid)
 {
    if (!gRearmReady || pid == 0 || pid != gRearmPid) return false;
+   // A pid is not an identity: after a recycle this would patch the address in
+   // an unrelated process.
+   if (gRearmCreation == 0 || process_creation_time(pid) != gRearmCreation) {
+      log("MANUALMAP rearm: pid reused\n");
+      return false;
+   }
    HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
       FALSE, pid);
    if (process == nullptr) {
@@ -7614,9 +8350,13 @@ bool manual_map_rearm_clear(DWORD pid)
    bool ok = protect_remote(process, gRearmEntry, sizeof(gRearmPatch),
       PAGE_EXECUTE_READWRITE, &previous);
    if (ok) {
+      // Same freeze and rollback as the first patch: a half-written prologue is
+      // worse than no patch.
+      ProcessSuspension freeze(process);
       const bool tail = write_remote(process,
          static_cast<unsigned char *>(gRearmEntry) + 2, gRearmPatch + 2, 10);
       ok = tail && write_remote(process, gRearmEntry, gRearmPatch, 2);
+      if (!ok) write_remote(process, gRearmEntry, gRearmOriginal, sizeof(gRearmOriginal));
    }
    if (ok || previous != 0) protect_remote(process, gRearmEntry, sizeof(gRearmPatch), previous);
    CloseHandle(process);

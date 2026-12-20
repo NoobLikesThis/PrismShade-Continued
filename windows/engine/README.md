@@ -4,7 +4,7 @@ The Windows engine that replaces the PrismShade runtime with our own. It compile
 PrismShade FX files, keeps PrismShade's reflection and preset values, builds them into
 Direct3D 11 resources, and runs the enabled techniques on the frame the host
 supplies. The injector, the overlay and the launcher are out of scope here. The engine
-is a static library (`prismfx`) plus two test hosts; it is linked into the
+is a static library (`prismfx`) plus its test hosts; it is linked into the
 `PrismShadeDxgiProxy` target, staged as `PrismShadeEngine.dll`, and hosted by the
 overlay through `windows/proxy/MSProxyEffects.cpp`. The older direct-client
 `client\` payload is retained for tests/reference only.
@@ -125,10 +125,12 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
 | `MSEffectCompiler.h/.cpp` | preprocess, parse, reflect, generate DXBC |
 | `MSEffectRuntime.h/.cpp` | device resources, uniforms, passes, presets, techniques |
 | `MSEffectIni.h/.cpp` | PrismShadeEngine.ini and preset reader/writer |
+| `MSSteady.h/.cpp` | Steady-effects frame cache and reprojection |
 | `MSImage.h/.cpp` | stb_image decode to RGBA8 for texture sources |
 | `tools/MSFxCompile.cpp` | host-free compiler and report tool |
 | `tests/MSRuntimeTest.cpp` | offscreen runtime positive control |
 | `tests/MSAlignmentTest.cpp` | colour/depth pairing, sRGB, macros, stencil and shared-texture probes |
+| `tests/MSSteadyTest.cpp` | steady-effects cache, resize and reprojection control |
 | `tests/effects/` | test effects, include and PPM texture |
 | `tests/alignment/` | effects used by the alignment probes |
 | `../../third_party/reshadefx/` | vendored PrismShade FX front end plus the DXBC generator |
@@ -156,6 +158,10 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
   and restored after the last: render targets, depth view, viewports, scissor
   rects, blend and depth-stencil state, rasterizer, input layout, topology,
   shaders, constant buffers, shader resources, samplers and compute UAVs.
+- Steady effects reproject the previous frame with the measured camera. The
+  measured FOV expires after 500 ms without a fresh camera. Real Distances
+  converts depth to metric distance, but MXAO and Zeal_RimLight keep raw depth
+  on purpose: metric depth rescales their AO radius and normals by 5-8x.
 
 ## Special uniforms
 

@@ -44,10 +44,10 @@ is deadly in this client"):
 - read-only discovery (`dump`) → survived every run.
 
 What survives is one **8-byte slot write in d3d11's own vtable page** under a temporary
-RW protection — `OMSetRenderTargets` is slot 32, the UAV variant slot 33, `ClearDepthStencilView`
-slot 52. The tree's old `kClearDepthSlot = 53` was hooking `GenerateMips`, whose second
-argument is a shader resource view; that is why that detour "held a view" and died on the
-copy. The object's vptr is never touched.
+RW protection - `OMSetRenderTargets` is slot 33, the UAV variant slot 34, `ClearDepthStencilView`
+slot 53. [Corrected 2026-12-20: this record said 32/33/52 and called the tree's `kClearDepthSlot = 53`
+a `GenerateMips` hook. `ID3D11DeviceContext` puts `ClearDepthStencilView` at 53 and
+`GenerateMips` at 54; the tree was right.] The object's vptr is never touched.
 
 So the rule for anything of ours that runs in the client: **never flip a vptr on a client
 object and never replace one of its DLLs.** `PrismShadeAttachSwapchain` does exactly that

@@ -67,6 +67,9 @@ struct Recorder::Video {
    std::uint32_t fps = kDefaultFps;
    std::int64_t frameDuration = 10'000'000 / static_cast<std::int64_t>(kDefaultFps);
    bool started = false;
+   // MFStartup is reference counted, so the matching MFShutdown must run exactly
+   // once per successful open or every take leaves platform objects behind.
+   bool mediaFoundation = false;
 
    ~Video() { close(); }
 
@@ -81,6 +84,7 @@ struct Recorder::Video {
          problem = "Media Foundation did not start";
          return false;
       }
+      mediaFoundation = true;
       // Throttling paces the writer against playback, which is right for a capture
       // and wrong for a render: offline frames are handed over as fast as the
       // decoder gives them.
@@ -173,6 +177,10 @@ struct Recorder::Video {
          writer = nullptr;
       }
       started = false;
+      if (mediaFoundation) {
+         MFShutdown();
+         mediaFoundation = false;
+      }
    }
 };
 

@@ -129,23 +129,30 @@ fn take_document(folder: &Path) -> serde_json::Value {
 }
 
 // The presets a take can be set to render with: the `.ini` files beside the
-// overlay, which is where the engine keeps them.
+// overlay and in the presets folder, which is where the engine keeps them. The
+// generated configs are not looks and are left out.
 pub fn presets(kit_dir: &Path) -> Vec<String> {
-   let Ok(entries) = fs::read_dir(kit_dir) else {
-      return Vec::new();
-   };
-   let mut names: Vec<String> = entries
-      .filter_map(Result::ok)
-      .filter(|entry| entry.path().is_file())
-      .filter(|entry| {
-         entry
-            .path()
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("ini"))
-      })
-      .map(|entry| entry.file_name().to_string_lossy().to_string())
-      .collect();
+   let mut names = Vec::new();
+   for folder in [kit_dir.to_path_buf(), kit_dir.join("presets")] {
+      let Ok(entries) = fs::read_dir(&folder) else {
+         continue;
+      };
+      names.extend(
+         entries
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .filter(|entry| {
+               entry
+                  .path()
+                  .extension()
+                  .is_some_and(|extension| extension.eq_ignore_ascii_case("ini"))
+            })
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|name| !crate::payload::is_generated_config(name)),
+      );
+   }
    names.sort();
+   names.dedup();
    names
 }
 

@@ -1,4 +1,5 @@
 ﻿#include <cstdio>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -15,13 +16,31 @@
 // byte inside .text, run it again and expect the refusal. That is the whole claim
 // the integrity guard makes, tested end to end.
 
-// Applies the guard exactly as the shipped images do, then does the first thing the
-// controller does afterwards: start a thread. A guard that breaks its own process
+// Applies the guard exactly as the shipped images do, then does the first things the
+// controller does afterwards: start a thread and unwind an exception.  The header
+// wipe removes the PE headers, so an exception directory that went with them shows
+// up here as a terminate instead of a catch.  A guard that breaks its own process
 // fails here instead of on someone's screen.
+__declspec(noinline) static void throw_from_frame()
+{
+   throw std::runtime_error("selftest");
+}
+
 static int guarded_thread()
 {
    prismshade::windows::spoof::apply("selftest", true);
    std::printf("guard applied\n");
+
+   try {
+      throw_from_frame();
+      std::printf("throw: not thrown\n");
+      return 1;
+   } catch (const std::runtime_error &) {
+      std::printf("throw: caught\n");
+   } catch (...) {
+      std::printf("throw: caught the wrong type\n");
+      return 1;
+   }
 
    try {
       std::thread worker([] {});

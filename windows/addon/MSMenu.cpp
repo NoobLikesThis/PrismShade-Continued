@@ -283,8 +283,10 @@ struct MenuState {
    // What the last "Import .fx" said, and when, so the line fades like the others.
    std::string effect_import_notice;
    double effect_import_notice_at = 0.0;
+   // `effect_import_running` belongs to the drawing thread; the picker thread
+   // publishes its result by setting `effect_import_finished`.
    bool effect_import_running = false;
-   bool effect_import_ready = false;
+   std::atomic<bool> effect_import_finished{false};
    HRESULT effect_import_result = S_OK;
    HWND effect_import_owner = nullptr;
    std::vector<fs::path> effect_import_files;
@@ -390,9 +392,6 @@ bool uniform_flag(effect_runtime *runtime, effect_uniform_variable variable, con
    return present && value;
 }
 
-// PrismShade's default overlay key when its configuration does not name one.
-constexpr unsigned kDefaultOverlayKey = 36;
-
 std::string overlay_key_label(effect_runtime *runtime)
 {
    std::string stored = read_host_string([&](char *buffer, std::size_t *size) {
@@ -400,8 +399,9 @@ std::string overlay_key_label(effect_runtime *runtime)
    });
    KeyChord chord;
 
-   if (!parse_key_chord(stored, chord)) {
-      chord.key = kDefaultOverlayKey;
+   // One default for the whole add-on: the key action table's fallback.
+   if (!parse_key_chord(stored, chord) || chord.key == 0) {
+      chord = key_action_info(static_cast<std::size_t>(KeyAction::overlay)).fallback;
    }
 
    return key_chord_label(chord);
@@ -866,32 +866,51 @@ bool draw_integer_widget(const UniformView &uniform, const WidgetPlan &plan, Uni
    const char *label = plan.label.c_str();
    const char *format = plan.format.c_str();
    const std::string &items = uniform.annotations.ui_items;
+   // read_value fills as_uint for unsigned uniforms and as_int for signed ones;
+   // editing the other array would show 0 and write 0 back.
+   void *data = is_signed ? static_cast<void *>(value.as_int) : static_cast<void *>(value.as_uint);
 
    switch (plan.kind) {
       case WidgetKind::slider:
-         return slider_with_buttons(label, data_type, value.as_int, plan.rows, step, minimum, maximum, format);
+         return slider_with_buttons(label, data_type, data, plan.rows, step, minimum, maximum, format);
       case WidgetKind::drag_without_step:
-         return ImGui::DragScalarN(label, data_type, value.as_int, plan.rows, 1.0f, minimum, maximum, format);
+         return ImGui::DragScalarN(label, data_type, data, plan.rows, 1.0f, minimum, maximum, format);
       case WidgetKind::drag:
-         return drag_with_buttons(label, data_type, value.as_int, plan.rows, step, minimum, maximum, format);
+         return drag_with_buttons(label, data_type, data, plan.rows, step, minimum, maximum, format);
       case WidgetKind::list:
-         return list_with_buttons(label, items, &value.as_int[0]);
       case WidgetKind::combo:
-         return combo_with_buttons(label, items, &value.as_int[0]);
-      case WidgetKind::radio:
-         return radio_list(label, items, &value.as_int[0]);
+      case WidgetKind::radio: {
+         // These widgets edit an int index only, so the value is edited in a
+         // copy and carried back into the array its type uses.
+         int index = is_signed ? value.as_int[0] : static_cast<int>(value.as_uint[0]);
+         bool changed = plan.kind == WidgetKind::list ? list_with_buttons(label, items, &index)
+            : plan.kind == WidgetKind::combo ? combo_with_buttons(label, items, &index)
+                                           : radio_list(label, items, &index);
+
+         if (changed) {
+            if (is_signed) {
+               value.as_int[0] = index;
+            } else {
+               value.as_uint[0] = static_cast<std::uint32_t>(index);
+            }
+         }
+
+         return changed;
+      }
       case WidgetKind::matrix_input: {
          bool changed = false;
 
          for (int row = 0; row < plan.rows; row++) {
             std::string row_label = plan.label + " [row " + std::to_string(row) + "]";
-            changed |= ImGui::InputScalarN(row_label.c_str(), data_type, &value.as_int[plan.columns * row], plan.columns);
+            void *row_data = is_signed ? static_cast<void *>(&value.as_int[plan.columns * row])
+                                       : static_cast<void *>(&value.as_uint[plan.columns * row]);
+            changed |= ImGui::InputScalarN(row_label.c_str(), data_type, row_data, plan.columns);
          }
 
          return changed;
       }
       default:
-         return ImGui::InputScalarN(label, data_type, value.as_int, plan.rows);
+         return ImGui::InputScalarN(label, data_type, data, plan.rows);
    }
 }
 
@@ -1507,8 +1526,7 @@ DWORD WINAPI effect_picker_thread(LPVOID parameter)
    PickResult picked = pick_effect_files(menu.effect_import_owner);
    menu.effect_import_result = picked.result;
    menu.effect_import_files = std::move(picked.files);
-   menu.effect_import_running = false;
-   menu.effect_import_ready = true;
+   menu.effect_import_finished.store(true, std::memory_order_release);
 
    FreeLibraryAndExitThread(module, 0);
    return 0;
@@ -1537,7 +1555,7 @@ void start_effect_import(effect_runtime *runtime)
    menu.effect_import_owner = static_cast<HWND>(runtime->get_hwnd());
    menu.effect_import_result = S_OK;
    menu.effect_import_files.clear();
-   menu.effect_import_ready = false;
+   menu.effect_import_finished.store(false);
    menu.effect_import_running = true;
 
    HANDLE thread = CreateThread(nullptr, 0, effect_picker_thread, module, 0, nullptr);
@@ -1558,11 +1576,11 @@ void poll_effect_import(effect_runtime *runtime)
 {
    MenuState &menu = state();
 
-   if (!menu.effect_import_ready) {
+   if (!menu.effect_import_running || !menu.effect_import_finished.load(std::memory_order_acquire)) {
       return;
    }
 
-   menu.effect_import_ready = false;
+   menu.effect_import_running = false;
 
    if (SUCCEEDED(menu.effect_import_result) && !menu.effect_import_files.empty()) {
       import_effects(runtime, menu.effect_import_files);
@@ -2433,7 +2451,6 @@ DWORD WINAPI duplicate_scan_thread(LPVOID parameter)
    scan.finished.store(true, std::memory_order_release);
 
    FreeLibraryAndExitThread(module, 0);
-   return 0;
 }
 
 void apply_duplicate_scan(DuplicateScan &scan)
@@ -2560,7 +2577,16 @@ void put_duplicates_back(effect_runtime *runtime)
    DuplicateScan &scan = state().duplicate_scan;
 
    save_before_reload(runtime);
-   FileMoves moves = put_back(scan.store);
+   FileMoves moves;
+
+   try {
+      moves = put_back(scan.store);
+   } catch (...) {
+      // A record corrupted by something else must not take the overlay down.
+      show_notice(scan.notice, "The set-aside record could not be read; nothing was put back.", true);
+      return;
+   }
+
    std::string text = "Put " + std::to_string(moves.moved) + " copies back; reloading the effects.";
 
    if (moves.failed > 0) {
@@ -2801,8 +2827,6 @@ void draw_home_notices(effect_runtime *runtime)
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
    float font = ImGui::GetFontSize();
-
-   poll_effect_import(runtime);
 
    // The slim top toolbar: preset controls and the overflow menu.
    shell_bar_begin("##home_top_bar");
@@ -4218,7 +4242,8 @@ void draw_about()
       ImGui::Dummy(ImVec2(width, mark + font * 0.45f));
 
       ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("Build %s. PrismShade engine.", kBuild, static_cast<unsigned>(PRISM_HOST_API_VERSION));
+      ImGui::TextDisabled("Build %s. PrismShade engine, API %u.", kBuild,
+                          static_cast<unsigned>(PRISM_HOST_API_VERSION));
       ImGui::PopTextWrapPos();
    }
    shell_card_end();
@@ -4396,8 +4421,10 @@ EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
    summary.technique_count = frame.techniques.size();
    summary.effects_enabled = runtime->get_effects_state();
 
+   // Only what the list shows: hidden helper techniques are loaded but never
+   // listed, so counting them made the chip disagree with the rows.
    for (const TechniqueView &technique : frame.techniques) {
-      summary.enabled_count += technique.enabled ? 1 : 0;
+      summary.enabled_count += technique.enabled && technique.listable ? 1 : 0;
    }
 
    return engine_status(summary);
@@ -4406,9 +4433,21 @@ EngineStatus frame_status(effect_runtime *runtime, const FrameData &frame)
 void show_advanced_view(effect_runtime *runtime)
 {
    MenuState &menu = state();
+   bool opened = runtime->open_overlay(true, input_source::keyboard);
+
+   if (!opened) {
+      // The advanced window lives in PrismShade. Without it the simple view
+      // stays open, so the overlay never takes input with nothing drawn.
+      menu.prefs.simple_view = true;
+      menu.simple_open = true;
+      menu.advanced_open = false;
+
+      return;
+   }
+
    menu.prefs.simple_view = false;
    menu.simple_open = false;
-   menu.advanced_open = runtime->open_overlay(true, input_source::keyboard);
+   menu.advanced_open = true;
 }
 
 void show_simple_view(effect_runtime *runtime)
@@ -4835,7 +4874,7 @@ bool session_snow()
           reinterpret_cast<LPCWSTR>(&session_snow), &self) == FALSE) return false;
    if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return false;
    if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
-   wcscat_s(path, L"\\Session.ini");
+   wcscat_s(path, _TRUNCATE, L"\\Session.ini");
 
    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -4976,14 +5015,6 @@ void save_prefs_if_changed()
    }
 }
 
-}
-
-void on_effects_reloaded(effect_runtime *)
-{
-   MenuState &menu = state();
-   menu.frame_dirty = true;
-   menu.uniform_cache.clear();
-   menu.preset_path_cached = false;
 }
 
 void initialize_runtime(effect_runtime *runtime)
@@ -5135,6 +5166,13 @@ void draw_overlay(effect_runtime *runtime)
    Keybinds &keys = menu.keybinds;
    bool card_hidden = keys.capturing >= 0 && ImGui::GetFrameCount() - keys.drawn_frame > 1;
 
+   // A reload or preset change happened since the last frame: uniform handles
+   // from the old load are stale, and the cache must not be trusted by any
+   // drawer this frame. Cleared here, never in the middle of a draw.
+   if (menu.frame_dirty) {
+      menu.uniform_cache.clear();
+   }
+
    if (card_hidden) {
       end_capture();
    }
@@ -5143,6 +5181,7 @@ void draw_overlay(effect_runtime *runtime)
    update_input_chord();
    update_frame_pacing();
    poll_duplicate_scan();
+   poll_effect_import(runtime);
 
    bool shows_launcher = launcher_wanted();
    bool shows_badge = menu.prefs.fps_counter;
@@ -5243,6 +5282,15 @@ bool on_open_overlay(effect_runtime *runtime, bool open, input_source source)
          menu.simple_open = !menu.simple_open;
 
          return true;
+      }
+
+      // The same key closes the advanced window it opened, instead of leaving
+      // it latched open with no way back.
+      if (menu.advanced_open) {
+         menu.advanced_open = false;
+         runtime->open_overlay(false, source);
+
+         return false;
       }
 
       menu.advanced_open = true;

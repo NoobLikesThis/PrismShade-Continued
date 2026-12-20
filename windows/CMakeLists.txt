@@ -99,6 +99,16 @@ if(PRISMSHADE_SPOOF)
    target_link_libraries(prismshade_spoof_selftest PRIVATE prismshade_spoof)
    target_compile_features(prismshade_spoof_selftest PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_spoof_selftest)
+   if(BUILD_TESTING)
+      # The guard is fail-closed now: an image without the build's guard trailer
+      # refuses, so these only pass in a tree staged by tools/build-spoofed.ps1.
+      add_test(NAME prismshade_spoof_self COMMAND prismshade_spoof_selftest)
+      set_tests_properties(prismshade_spoof_self PROPERTIES TIMEOUT 60)
+      # The header wipe against the image's own exception directory: a throw
+      # that has to unwind through a frame.  A terminate here is the finding.
+      add_test(NAME prismshade_spoof_guarded COMMAND prismshade_spoof_selftest --guarded-thread)
+      set_tests_properties(prismshade_spoof_guarded PROPERTIES TIMEOUT 60)
+   endif()
 endif()
 target_include_directories(prismshade_spoof PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/hardening")
 target_compile_features(prismshade_spoof PUBLIC cxx_std_17)
@@ -336,7 +346,8 @@ endif()
    add_dependencies(prismshade_stub_self_test PrismShadeDepthStub)
    add_test(NAME prismshade_stub_self
       COMMAND prismshade_stub_self_test $<TARGET_FILE:PrismShadeDepthStub>)
-   set_tests_properties(prismshade_stub_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+   set_tests_properties(prismshade_stub_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 3 LABELS gpu)
    # Cross-process survival bench: a disposable D3D11 target the mapper owns and
    # elevates nothing for, so the delivery path is exercised without the game.
    add_executable(prismshade_depth_target tests/MSDepthTarget.cpp)
@@ -463,6 +474,16 @@ endif()
    add_executable(prismshade_runtime_host_test runtime/tests/MSRuntimeHostTest.cpp)
    target_link_libraries(prismshade_runtime_host_test PRIVATE d3d11 dxgi)
    target_compile_features(prismshade_runtime_host_test PRIVATE cxx_std_17)
+   if(BUILD_TESTING AND PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+      # The runtime host test starts capture, and capture start needs the named-pipe
+      # colour publisher; with PRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF it returns 73.
+      # The host test's own main always returns 0 today (test-gaps audit), so this
+      # registration makes its output visible but is not yet a real gate.
+      add_dependencies(prismshade_runtime_host_test PrismShadeRuntime PrismShadeAddon)
+      add_test(NAME prismshade_runtime_host
+         COMMAND prismshade_runtime_host_test $<TARGET_FILE:PrismShadeRuntime> $<TARGET_FILE:PrismShadeAddon>)
+      set_tests_properties(prismshade_runtime_host PROPERTIES TIMEOUT 120)
+   endif()
    if(MSVC)
       target_compile_options(PrismShadeAddon PRIVATE /external:anglebrackets /external:W0 /wd4702)
    endif()
@@ -479,6 +500,13 @@ endif()
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/test_capture_dispatch.py"
                --compiler "${CMAKE_CXX_COMPILER}" --nm "${CMAKE_NM}")
          set_tests_properties(prismshade_windows_capture_dispatch PROPERTIES TIMEOUT 60)
+         # The encrypted string path: compile a fixture with generated data.  The
+         # selftest wants a gcc-style CXX, so it is registered only here.
+         add_test(NAME prismshade_msprotect_selftest
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/../tools/msprotect.py"
+               --root "${CMAKE_CURRENT_SOURCE_DIR}/.." selftest)
+         set_tests_properties(prismshade_msprotect_selftest PROPERTIES
+            ENVIRONMENT "CXX=${CMAKE_CXX_COMPILER}" TIMEOUT 120)
       endif()
       add_executable(prismshade_fixture_shutdown_tests tests/MSFixtureShutdownTests.cpp)
       target_include_directories(prismshade_fixture_shutdown_tests PRIVATE "${CMAKE_BINARY_DIR}/generated")
@@ -505,15 +533,18 @@ endif()
       add_test(NAME prismshade_overlay_window COMMAND prismshade_overlay_window_tests)
       set_tests_properties(prismshade_overlay_window PROPERTIES TIMEOUT 15)
       add_test(NAME prismshade_windows_gpu_control COMMAND prismshade-depth-host --self-test)
-      set_tests_properties(prismshade_windows_gpu_control PROPERTIES TIMEOUT 60)
+      set_tests_properties(prismshade_windows_gpu_control PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
       add_test(NAME prismshade_windows_automatic_control COMMAND prismshade-depth-host --auto-self-test)
-      set_tests_properties(prismshade_windows_automatic_control PROPERTIES TIMEOUT 60)
+      set_tests_properties(prismshade_windows_automatic_control PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
       add_test(NAME prismshade_windows_observation_control COMMAND prismshade-depth-host --observe-self-test)
       set_tests_properties(prismshade_windows_observation_control PROPERTIES TIMEOUT 20 RUN_SERIAL TRUE)
       add_test(NAME prismshade_windows_manual_control COMMAND prismshade-depth-host --manual-self-test)
       set_tests_properties(prismshade_windows_manual_control PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
-      add_test(NAME prismshade_windows_capture_preflight_control COMMAND prismshade-depth-host --capture-preflight-self-test)
-      set_tests_properties(prismshade_windows_capture_preflight_control PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+      # Starts the runtime in this host, which needs the pipe colour publisher.
+      if(PRISMSHADE_ALLOW_PIPE_PUBLISHER)
+         add_test(NAME prismshade_windows_capture_preflight_control COMMAND prismshade-depth-host --capture-preflight-self-test)
+         set_tests_properties(prismshade_windows_capture_preflight_control PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+      endif()
       add_test(NAME prismshade_windows_loader_control COMMAND prismshade-depth-host --loader-self-test)
       add_test(NAME prismshade_windows_restricted_loader_control COMMAND prismshade-depth-host --restricted-loader-self-test)
       set_tests_properties(prismshade_windows_loader_control prismshade_windows_restricted_loader_control
@@ -521,7 +552,8 @@ endif()
       # The overlay captures its own window through Windows.Graphics.Capture
       # and must read the preview pattern back from the frames (ADR 0038).
       add_test(NAME prismshade_windows_window_capture_control COMMAND overlay --capture-check)
-      set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE)
+      set_tests_properties(prismshade_windows_window_capture_control PROPERTIES TIMEOUT 40 RUN_SERIAL TRUE
+         LABELS gpu)
       # Host-owned colour ring: two real D3D11 devices, a named page and keyed
       # shared textures, with no client, swapchain or depth surface.
       add_executable(prismshade_color_ring_test tests/MSColorRingTest.cpp)
@@ -529,7 +561,7 @@ endif()
       target_link_libraries(prismshade_color_ring_test PRIVATE prismshade_overlay_render)
       prismshade_windows_warnings(prismshade_color_ring_test)
       add_test(NAME prismshade_color_ring COMMAND prismshade_color_ring_test)
-      set_tests_properties(prismshade_color_ring PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+      set_tests_properties(prismshade_color_ring PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
       # Manual post-FX frame generation: shared client colour/depth pair ->
       # overlay raw pass -> real FX runtime -> processed frame, then idle reuse.
       add_executable(prismshade_overlay_manual_test tests/MSOverlayManualTest.cpp)
@@ -537,7 +569,17 @@ endif()
       target_link_libraries(prismshade_overlay_manual_test PRIVATE prismshade_overlay_render prismfx)
       prismshade_windows_warnings(prismshade_overlay_manual_test)
       add_test(NAME prismshade_overlay_manual COMMAND prismshade_overlay_manual_test)
-      set_tests_properties(prismshade_overlay_manual PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE)
+      set_tests_properties(prismshade_overlay_manual PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+      # Malformed-PE controls for the manual map: header bounds, the viewSize
+      # clamps, the import walk, and the dump -> load round trip of the OM slots.
+      add_executable(prismshade_loader_bounds_tests tests/MSLoaderBoundsTests.cpp
+         loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSNtSyscall.cpp)
+      target_compile_features(prismshade_loader_bounds_tests PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_loader_bounds_tests PRIVATE
+         prismshade_windows_transport prismshade_windows_pipe d3d11 dxgi)
+      prismshade_windows_warnings(prismshade_loader_bounds_tests)
+      add_test(NAME prismshade_loader_bounds COMMAND prismshade_loader_bounds_tests)
+      set_tests_properties(prismshade_loader_bounds PROPERTIES TIMEOUT 120)
    endif()
    foreach(target prismshade-injector prismshade-depth prismshade-depth-host PrismShadeRuntime overlay injector
       PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDepthStub
@@ -616,7 +658,8 @@ if(BUILD_TESTING)
    add_dependencies(prismshade_proxy_self_test PrismShadeDxgiProxy)
    add_test(NAME prismshade_proxy_self
       COMMAND prismshade_proxy_self_test $<TARGET_FILE:PrismShadeDxgiProxy>)
-   set_tests_properties(prismshade_proxy_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
+   set_tests_properties(prismshade_proxy_self PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+      SKIP_RETURN_CODE 3 LABELS gpu)
    add_executable(prismshade_sky_cluster_tests tests/MSSkyClusterTests.cpp proxy/MSSkyCluster.cpp)
    target_compile_features(prismshade_sky_cluster_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_sky_cluster_tests)
@@ -636,9 +679,32 @@ if(BUILD_TESTING)
       target_link_options(prismshade_menu_model_tests PRIVATE -static)
    endif()
    add_test(NAME prismshade_menu_model COMMAND prismshade_menu_model_tests)
+   # The string-encryption primitive: the unprotected macro path and the
+   # ChaCha20 core.  The encrypted path is msprotect.py's selftest (MinGW above).
+   add_executable(prismshade_protect_tests tests/MSProtectTests.cpp)
+   target_compile_features(prismshade_protect_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_protect_tests)
+   add_test(NAME prismshade_protect COMMAND prismshade_protect_tests)
+   # Bridge page layout: every named region against its neighbours, header-only.
+   add_executable(prismshade_bridge_layout_tests tests/MSBridgeLayoutTests.cpp)
+   target_compile_features(prismshade_bridge_layout_tests PRIVATE cxx_std_17)
+   prismshade_windows_warnings(prismshade_bridge_layout_tests)
+   add_test(NAME prismshade_bridge_layout COMMAND prismshade_bridge_layout_tests)
    add_test(NAME prismshade_windows_source_coverage
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_repository_coverage.py")
    add_test(NAME prismshade_windows_package
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_windows_package.py")
+endif()
+
+if(BUILD_TESTING)
+   # CTest's default is 1500 s per entry.  A hung GUI/GPU fixture must not hold a
+   # runner that long, so every test that did not set its own gets a bound.
+   get_property(prismshade_registered_tests DIRECTORY PROPERTY TESTS)
+   foreach(prismshade_test IN LISTS prismshade_registered_tests)
+      get_test_property("${prismshade_test}" TIMEOUT prismshade_timeout)
+      if(NOT prismshade_timeout)
+         set_tests_properties("${prismshade_test}" PROPERTIES TIMEOUT 300)
+      endif()
+   endforeach()
 endif()
 

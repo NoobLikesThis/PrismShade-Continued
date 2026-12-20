@@ -2,26 +2,30 @@
     Signs the spoofed build.
 
     Usage:
-        powershell -File tools/sign-spoofed.ps1 -Pfx C:\path\codesign.pfx -PfxPassword hunter2
         powershell -File tools/sign-spoofed.ps1 -Thumbprint 0123ABCD...
         ... -Path out/spoofed                              (default)
         ... -SelfTest                                      (proves the plumbing locally)
 
     Why this cannot be generated here: a code-signing certificate is issued by a CA
     after identity verification, and the private key has to belong to whoever ships
-    the file. What this script does is the part either side of that - pick the right
-    signtool, sign in the right order, timestamp, and check the result.
+    the file. The certificate and its private key live in the publisher's certificate
+    store; this script only ever names it by thumbprint. It never reads a .pfx and
+    never puts a password on a command line - a key that travels with the build is a
+    key anyone with the build can use.
 
     Signing order matters for the single-file build: the payload section is embedded
     into PrismShade.exe by the builder, and that changes the file, so the outer image
     is signed after embedding, never before.
+
+    Re-signing a guarded image moves the guard trailer away from EOF; re-run
+    build-spoofed.ps1 (which guards last), not this script, after changing a guarded
+    image.
 #>
 param(
     [string]$Path = "out/spoofed",
-    [string]$Pfx,
-    [string]$PfxPassword,
+    [Parameter(Mandatory = $false)]
     [string]$Thumbprint,
-    [string]$Timestamp = "http://timestamp.digicert.com",
+    [string]$Timestamp = "https://timestamp.digicert.com",
     [switch]$SelfTest
 )
 
@@ -38,8 +42,9 @@ function Find-SignTool {
     $kits = "C:\Program Files (x86)\Windows Kits\10\bin"
     if (-not (Test-Path $kits)) { return $null }
 
+    # SDK folders are versions: "10.0.9" sorts above "10.0.10" as a string.
     Get-ChildItem $kits -Directory |
-        Sort-Object Name -Descending |
+        Sort-Object { $version = $null; if ([version]::TryParse($_.Name, [ref]$version)) { $version } else { [version]'0.0' } } -Descending |
         ForEach-Object { Join-Path $_.FullName "x64\signtool.exe" } |
         Where-Object { Test-Path $_ } |
         Select-Object -First 1
@@ -55,6 +60,21 @@ function New-SelfSignedCertificateForTest {
         -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3")
 
     return $cert
+}
+
+function Test-Signable {
+    param([System.IO.FileInfo]$File)
+
+    # Vendor runtimes keep their own signatures, and a sealed blob is not a PE.
+    if ($File.Name -match '^(vcruntime140|msvcp140|WebView2Loader)') { return $false }
+
+    $head = New-Object byte[] 4
+    $stream = [System.IO.File]::OpenRead($File.FullName)
+    try { $read = $stream.Read($head, 0, 4) } finally { $stream.Dispose() }
+
+    if ($read -lt 2 -or $head[0] -ne 0x4D -or $head[1] -ne 0x5A) { return $false }
+    if ($read -eq 4 -and [System.Text.Encoding]::ASCII.GetString($head) -eq "PSLD") { return $false }
+    return $true
 }
 
 $signtool = Find-SignTool
@@ -93,6 +113,10 @@ if ($SelfTest) {
     return
 }
 
+if (-not $Thumbprint) {
+    throw "pass -Thumbprint of a code-signing certificate in your store, or use -SelfTest"
+}
+
 $target = Resolve-UnderRoot $Path
 if (-not (Test-Path $target)) { throw "nothing to sign at $target" }
 
@@ -104,24 +128,19 @@ $files = if (Test-Path $target -PathType Container) {
 
 if ($files.Count -eq 0) { throw "no images under $target" }
 
-$common = @("sign", "/fd", "sha256", "/tr", $Timestamp, "/td", "sha256", "/a")
-if ($Thumbprint) {
-    $common += @("/sha1", $Thumbprint)
-} elseif ($Pfx) {
-    $pfxPath = Resolve-UnderRoot $Pfx
-    if (-not (Test-Path $pfxPath)) { throw "no certificate at $pfxPath" }
-    $common += @("/f", $pfxPath)
-    if ($PfxPassword) { $common += @("/p", $PfxPassword) }
-} else {
-    throw "pass -Pfx (with -PfxPassword) or -Thumbprint, or use -SelfTest"
-}
+$common = @("sign", "/fd", "sha256", "/tr", $Timestamp, "/td", "sha256", "/sha1", $Thumbprint)
 
 $signed = 0
+$skipped = 0
 foreach ($file in $files) {
+    if (-not (Test-Signable $file)) {
+        $skipped++
+        continue
+    }
     & $signtool @common $file.FullName | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "signing failed: $($file.Name)" }
     $signed++
     Write-Host "signed $($file.Name)"
 }
 Write-Host ""
-Write-Host "$signed image(s) signed and timestamped"
+Write-Host "$signed image(s) signed and timestamped, $skipped left alone (vendor or sealed)"

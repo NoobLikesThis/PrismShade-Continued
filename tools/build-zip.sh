@@ -53,6 +53,10 @@ KIT_FILES=(
    "PrismShade.addon"
    "PrismShadeEngine.dll"
    "dxgi.dll"
+   # The image the depth supervisor maps and the producer the mapper delivers.
+   # verify_distribution requires both, so a kit without them cannot pass.
+   "graphics_cache.dll"
+   "PrismShadeProducer.dll"
 )
 
 echo "==> building current Windows kit ($BUILD_ID)"
@@ -65,7 +69,8 @@ cmake -S "$ROOT/windows" -B "$OUT/mingw-check" \
    -DPRISMSHADE_WINDOWS_OVERLAY_NAME=overlay.exe -DPRISMSHADE_BUILD_ID="$BUILD_ID"
 cmake --build "$OUT/mingw-check" --parallel 4 --target \
    injector overlay PrismShadeRuntime prismshade-injector prismshade-depth \
-   prismshade-depth-host PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDxgiProxy
+   prismshade-depth-host PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDxgiProxy \
+   PrismShadeDepthStub PrismShadeProducer
 ctest --test-dir "$OUT/mingw-check" -R '^prismshade_windows_capture_dispatch$' --output-on-failure
 
 echo "==> staging kit files"

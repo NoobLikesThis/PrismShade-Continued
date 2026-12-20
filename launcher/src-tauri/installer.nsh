@@ -5,9 +5,13 @@
 ; machine without Ansel, or with a locked-down folder, should still finish the
 ; install.  So the installer asks, and a refused or failed write is a note in
 ; the log, never an aborted setup.
-!define PRISMSHADE_ANSEL "C:\Users\Kai\Windows-prism-shade\out\launcher-kit\ansel"
-
+; The Ansel shader set is optional and only exists in a build that stages it:
+; the build has to pass PRISMSHADE_ANSEL as a define (as build-spoofed.ps1 does
+; for the other installer). Without it the hook compiles and offers nothing -
+; the old default was one developer's machine path, so no other machine could
+; build the bundle at all.
 !macro NSIS_HOOK_POSTINSTALL
+!ifdef PRISMSHADE_ANSEL
   StrCpy $R9 "no"
   ${IfNot} ${Silent}
     MessageBox MB_YESNO|MB_ICONQUESTION \
@@ -27,4 +31,5 @@
   ${If} $R9 == "no"
     DetailPrint "Ansel shaders not installed."
   ${EndIf}
+!endif
 !macroend

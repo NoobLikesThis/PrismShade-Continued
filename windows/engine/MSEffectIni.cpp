@@ -40,23 +40,73 @@ bool MSEffectIni::load(const std::filesystem::path &path, std::string *errors) {
 }
 
 bool MSEffectIni::save(const std::filesystem::path &path, std::string *errors) const {
-   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+   // Write beside the target and rename over it: a crash mid-write leaves the
+   // previous file intact instead of a truncated one.
+   std::filesystem::path temporary = path;
+   temporary += ".tmp";
 
-   if (!stream) {
+   {
+      std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
+
+      if (!stream) {
+         if (errors != nullptr) {
+            *errors = "could not write '" + temporary.string() + "'";
+         }
+
+         return false;
+      }
+
+      stream << text();
+
+      if (!stream) {
+         if (errors != nullptr) {
+            *errors = "could not write '" + temporary.string() + "'";
+         }
+
+         stream.close();
+         std::error_code ignored;
+         std::filesystem::remove(temporary, ignored);
+         return false;
+      }
+   }
+
+   std::error_code code;
+   std::filesystem::rename(temporary, path, code);
+
+   if (code) {
+      // Some implementations refuse to rename over an existing file.
+      std::filesystem::remove(path, code);
+      code.clear();
+      std::filesystem::rename(temporary, path, code);
+   }
+
+   if (code) {
       if (errors != nullptr) {
-         *errors = "could not write '" + path.string() + "'";
+         *errors = "could not replace '" + path.string() + "': " + code.message();
       }
 
       return false;
    }
 
-   stream << text();
-
-   return static_cast<bool>(stream);
+   return true;
 }
 
 bool MSEffectIni::parse(const std::string &text) {
-   sections_.clear();
+   decltype(sections_) parsed;
+
+   auto add = [&parsed](const std::string &section, const std::string &key,
+                        const std::string &value) {
+      std::vector<std::pair<std::string, std::string>> &entries = parsed[section];
+
+      for (std::pair<std::string, std::string> &entry : entries) {
+         if (entry.first == key) {
+            entry.second = value;
+            return;
+         }
+      }
+
+      entries.emplace_back(key, value);
+   };
 
    std::string content = text;
 
@@ -80,21 +130,34 @@ bool MSEffectIni::parse(const std::string &text) {
          continue;
       }
 
-      if (trimmed.front() == '[' && trimmed.back() == ']') {
+      if (trimmed.front() == '[') {
+         // A section line must close: a half-written header is not skipped,
+         // it fails the load so the caller keeps the previous preset.
+         if (trimmed.back() != ']') {
+            return false;
+         }
+
          section = trim(trimmed.substr(1, trimmed.size() - 2));
-         sections_.try_emplace(section);
+         parsed.try_emplace(section);
          continue;
       }
 
       size_t equals = trimmed.find('=');
 
       if (equals == std::string::npos) {
-         continue;
+         return false;
       }
 
-      set(section, trim(trimmed.substr(0, equals)), trim(trimmed.substr(equals + 1)));
+      const std::string key = trim(trimmed.substr(0, equals));
+
+      if (key.empty()) {
+         return false;
+      }
+
+      add(section, key, trim(trimmed.substr(equals + 1)));
    }
 
+   sections_ = std::move(parsed);
    return true;
 }
 

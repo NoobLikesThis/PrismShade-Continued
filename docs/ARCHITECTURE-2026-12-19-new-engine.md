@@ -1,9 +1,10 @@
-# PrismShade Windows new-engine architecture (2026-12-19, commit `3fe34be`)
+# PrismShade Windows new-engine architecture (2026-12-20, commit `060cb4e`)
 
-Status: current for `new-engine` at `3fe34be` ("Pair colour with the previously parked
-depth on rotating back-buffer wrappers", 2026-12-19). This describes the own-engine
-Direct3D 11 build: PrismShade compiles and runs FX in its own runtime, with its own
-in-process menu host, and does not host or require ReShade.
+Status: current for `new-engine` at `060cb4e` ("Keep raw depth for MXAO and Zeal_RimLight
+under Real Distances", 2026-12-20). This describes the own-engine Direct3D 11 build:
+PrismShade compiles and runs FX in its own runtime, with its own in-process menu host, and
+does not host or require ReShade. The filename keeps the 2026-12-19 name; its content is
+re-baselined at HEAD.
 
 Historical material lives in the dated `docs/re/` files and in the older READMEs. The
 current implementation is defined by the source paths cited below.
@@ -20,7 +21,7 @@ current implementation is defined by the source paths cited below.
 | Engine module (`PrismShadeEngine.dll`) | Copy of the `PrismShadeDxgiProxy` target (`windows/proxy/MSProxyEffects.cpp`, `MSDxgiProxy.cpp`, `../engine/`) | `MSEffectRuntime`, host exports (`PrismShadeInitEngine`, `PrismShadeDrawFrame`, `PrismShadeDrawFrameTo`, `PrismShadeDrawMenu`, `PrismShadeUsesDepth`) |
 | Own FX engine (`prismfx` static library) | `windows/engine/` | `.fx` preprocess/parse/reflect, DXBC compile via D3DCompile, device resources, presets, pass execution |
 | Menu add-on (`PrismShade.addon`) | `windows/addon/` | ImGui menu drawn into the overlay back buffer; `windows/addon/MSCompat.cpp` implements the small `prism::` API surface the ported menu uses over `MSEffectRuntime` |
-| Bridge page + rings | `windows/bridge/MSBridgeLayout.h`, `windows/stub/MSDepthStub.cpp` | Shared-memory control block in the client, 5 colour slots + 5 depth slots, pass ring, diagnostics |
+| Bridge page + rings | `windows/bridge/MSBridgeLayout.h`, `windows/stub/MSDepthStub.cpp` | One 1 MiB shared-memory control block in the client: identity and bisect words, 8 colour slots + 8 depth slots, under-UI switch/ack/heartbeat/params, scene-FX API, camera block, under-UI scene handshake, pass ring, diagnostics |
 
 The old `PrismShadeRuntime.dll` / `MSDepthCapture.cpp` / pipe publisher and the
 `windows/external/` external-depth/raster route remain in the tree and in some kits, but
@@ -107,11 +108,12 @@ removes a legacy `PrismShadeWindows` Run entry.
   six-word `HostSeed` (`bridgeBase`, `bridgeSize`, `originalOm`, `swapchain`,
   `originalPresent`, `originalRsSetViewports`, `windows/stub/MSDepthStub.cpp:2869-2877`),
   scans the client's live immediate-context table by anchoring on `ClearDepthStencilView`
-  (slot 53) and patches slot 33 (`OMSetRenderTargetsAndUnorderedAccessViews`) with
+  (slot 53) and patches slot 33 (`OMSetRenderTargets`) and slot 34
+  (`OMSetRenderTargetsAndUnorderedAccessViews`) with
   `DxCacheOmRecord`, slot 44 (`RSSetViewports`) with `DxCacheRsSetViewports`, and the
   client's `IDXGISwapChain` Present tables (slot 8) with `DxCachePresentHook` once the
   swapchain is validated/reused from the handoff file. On restore it puts tables and slots
-  back. `patchom` returns success only when the chain was resolved.
+  back. `patchom` returns success only when the chain was resolved. The stub's slot constants are `kOMSetSlot = 33`, `kOMSetUAVSlot = 34`, `kClearDepthSlot = 53`, each with a `static_assert` anchored on slot 53; `kTableSlots = 160` bounds the context table.
 - The host-side bridge page is read by the overlay and diagnostics through the handoff file;
   the overlay re-reads that file every 5 s (`windows/overlay/MSOverlayFeed.cpp:301-320`).
 
@@ -162,6 +164,22 @@ removes a legacy `PrismShadeWindows` Run entry.
 | `0x1E38` | `kColourWant` | Ring shape request written from Present; serviced on the OM path |
 | `0x1E40` | `kColourDepthHandle` | Depth ring handle paired with the published colour slot |
 | `0x1E48` | `kPairDebug` | Last pair choice (0 previous, 1 presented, 2 delayed) and depth-view change count |
+| `0x308`..`0x328` | `kBisect*` | Bring-up bisect switches: `kBisectNoTrampoline` 0x308, `kBisectInlineOm` 0x310, `kBisectParkBeforeWrite` 0x318, `kBisectEarlyStop` 0x320, `kBisectDecodePark` 0x328 |
+| `0x370` | `kBridgeIdentity` | u64 page identity: magic `PSRB` low, layout version 1 high; zero is a legacy page and accepted |
+| `0x1E58` | `kUnderUi` | Under-UI switch: 0 off, 1 the stub grades the 3D scene before UI |
+| `0x1E60` | `kUnderUiAck` | Stub scene-grade ack (0/1) |
+| `0x1E68` | `kUnderUiHeartbeat` | Overlay heartbeat in `GetTickCount64` ms; the stub stops grading when it goes stale |
+| `0x1E70` | `kUnderUiParams` | 5 x f32 look: saturation, contrast, exposure, sharpness, vignette |
+| `0x1E90` | `kSceneFxApi` | 16 x u64 scene-FX module API: magic, set_device, grade, release, shutdown, uses_depth, ready, status, reserved |
+| `0x1F40` | `kCamera` | 17 x f32 measured camera: worldToView 3x4, projectionX/Y, near, vertical FOV, aspect; then `kCameraValid` 0x1F88, `kCameraTick` 0x1F90, `kCameraSequence` 0x1F98, `kCameraWanted` 0x1FA0 |
+| `0x1FA8` | `kUnderUiScene` | 8 x u64 scene service: request frame, done frame, colour handle, depth handle, width, height, colour format, ready |
+| `0x20000` | `kScenePresetPath` | wchar_t[520] preset path for the scene module |
+| `0x21000` | `kSceneFxError` | char[512] scene module error text |
+
+The page itself is 1 MiB (`kBridgeBytes` in `windows/loaders/MSManualMap.cpp`). Every block
+in the table lives in the first 0x2000 bytes except the scene preset path and error text at
+0x20000/0x21000; the pass ring is further out at 0x8000. Overlaps are compile-time
+`static_assert`s in the header, not comments.
 
 Other blocks (`kFaultRecord`, factory counters, DSV table, depth thumbnail/probe, pass ring)
 remain diagnostics. `kPassRingOffset = 0x8000` (`windows/transport/MSBridgeRing.h`) stores
@@ -177,15 +195,15 @@ the colour frame id; mismatches are dropped rather than delivered
 
 ### 3.4 Shared rings and colour/depth pairing
 
-Both rings have 5 slots, asserted equal at compile time (`kColourSlots == kGpuDepthSlots`).
+Both rings have 8 slots, asserted equal at compile time (`kColourSlots == kGpuDepthSlots`).
 
-- **Colour ring** (`gColourShared[5]`, `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`): created by
+- **Colour ring** (`gColourShared[8]`, `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`): created by
   the stub's OM path from the presented/composited target descriptor. Format passed to the
   overlay comes from the source target (`B8G8R8A8_UNORM`, `R8G8B8A8_UNORM`,
   `R10G10B10A2_UNORM` accepted in `colour_format_shareable`, `MSDepthStub.cpp:3747-3754`).
   Producer and consumer use key `0` acquire/release with zero timeout on the producer
   (plain lock, never a cross-process key handoff) and a bounded 6 ms acquire in the overlay.
-- **Depth ring** (`gGpuShared[5]`, `D3D11_RESOURCE_MISC_SHARED`, plain shared): created from
+- **Depth ring** (`gGpuShared[8]`, `D3D11_RESOURCE_MISC_SHARED`, plain shared): created from
   the depth DSV's texture descriptor with `SampleDesc.Count = 1`, target width/height, and
   `MISC_SHARED`. Copies are full-resource `CopyResource` for single-sample depth. Multisampled
   depth is resolved by a pixel-shader pass (`resolve_msaa_depth`, `:3411-3480`) into an R32
@@ -243,6 +261,32 @@ block and colour block do not agree.
   released/paused. Window capture starts only when client colour has been absent for >3 s
   after start-up (`:1076-1085`, grace period 8 s in capture start at `:1291-1296`), or when
   the session flags request it. `PRISMSHADE_ALLOW_WGC=0` disables the capture fallback.
+
+### 3.6 Under-UI scene service
+
+The stub can grade the 3D scene before Roblox composites its UI, instead of the overlay
+grading the finished frame. The handshake lives in the bridge page:
+
+- The overlay writes `kUnderUi`, its heartbeat (`kUnderUiHeartbeat`, `GetTickCount64` ms),
+  the five look floats (`kUnderUiParams`) and `kCameraWanted`; the stub writes
+  `kUnderUiAck`.
+- The stub treats a heartbeat older than 500 ms as dead and a zero beat as never live. The
+  overlay trusts the ack only while its scene is ready and its heartbeat is current, and
+  clears the ack after 3 consecutive misses: one late frame does not flap the chain, three
+  is a broken round trip.
+- The scene handshake is 8 words at `kUnderUiScene`: request frame, done frame, shared
+  colour handle, shared depth handle, width, height, colour format, ready. The done word is
+  always written after servicing a request, including a failed one, so the client never
+  waits on a done that cannot come.
+- The client's done-wait budget is 3 ms (1 ms sleeps) and the overlay polls the request
+  every 2 ms; the earlier 40+40 ms sleeps are gone.
+- Shared depth is created as `R32_TYPELESS` (render target + SRV) and filled with
+  `CopyResource` from the typed depth. A single-sample source is never resolved:
+  `ResolveSubresource` on it is invalid and silently produced nothing.
+- The camera block is handed to the engine before the scene service runs, not after, so a
+  graded scene uses the camera of its own frame.
+- `PrismShadeSceneReady(int width, int height)` takes the scene size and validates it;
+  `PrismShadeRenderScene` grades the shared colour/depth pair.
 
 ## 4. Overlay render path
 
@@ -344,6 +388,18 @@ block and colour block do not agree.
   `random`, `pingpong`, `date`, `overlay_open`, `overlay_active`, `overlay_hovered`,
   `screenshot`, `bufready_depth`) update each frame; `key`, `mousepoint`, `mousedelta`,
   `mousebutton`, `mousewheel` remain preset-driven until the host supplies input.
+- **Steady effects, Real Distances and measured camera (`MSSteady.cpp`,
+  `MSEffectRuntime.cpp`):** Steady reprojects the previous frame with the measured camera.
+  It releases scene references before a resize, restores blend, rasterizer, every MRT slot
+  and the scissor rect after its draws, reconstructs view z as `-view_distance`, and its
+  encoded-depth LRU never evicts the serial the current frame is still using. A measured
+  FOV expires after 500 ms without a fresh camera, so a lost camera stops patching FOV
+  instead of freezing it. Real Distances converts depth to metric distance; MXAO and
+  Zeal_RimLight keep raw depth on purpose, because metric depth rescales MXAO's AO radius
+  and RimLight's normals by 5-8x. Combining MSAA depth to a single-sample source is
+  intentional. `save_preset` owns only `Techniques`, `TechniqueSorting` and the per-effect
+  uniform keys, starts from the loaded map, and writes a temporary file then renames it.
+  INI parsing fails on a malformed line rather than silently skipping it.
 - **Engine module host (`windows/proxy/MSProxyEffects.cpp`):**
   - `proxy_effects_init` (`:359`) creates an `MSEffectRuntime`, loads
     `<module dir>\PrismShadeEngine.ini` (fallback
@@ -370,6 +426,14 @@ block and colour block do not agree.
     factory hooks, `MSProxyDepth`) remain for the proxy/external/legacy routes and tests.
     `overlay_process()` refuses Proxy hooks in the overlay process (`PrismShadeOverlayDepthView`
     export detection, `:402-410`); the overlay uses the explicit engine exports instead.
+  - Proxy depth and staging: a `TEXTURE2DMS` source is accepted and resolved through the
+    shader resolve, not rejected. Staging is double-buffered and mapped with
+    `DO_NOT_WAIT`, carrying a pending texture instead of stalling the frame. The context
+    clone in `MSProducerEntry.cpp` copies 160 entries (`kCloneEntries`), matching
+    `kTableSlots`. `dxgi.def` covers every named export of the system dxgi: the seven
+    entry points the proxy implements itself, and the rest as lazy pass-through stubs.
+    The bridge handoff file pointer is keyed by pid and process creation time, so a
+    reused pid does not inherit a dead session's page.
 
 ## 6. Menu and add-on compatibility
 
@@ -400,6 +464,11 @@ block and colour block do not agree.
   DLSS 5 only when the feeder files are present. The overlay uses the menu's posted
   `OverlayInputChord`/`OverlayInputOn`/`OverlayInputOff`, `OverlayFramePacing`,
   `OverlayCounters`, `OverlayMenu`, `OverlayDriverDepth`, and `OverlayRecord` messages.
+- Uniform widgets follow the uniform's signedness (`as_int` for signed, `as_uint` for
+  unsigned). Effect import is atomic and polled from `draw_overlay`, so a half-written
+  file is never listed. Key matching uses the full chord, not just the last key. Menu
+  preferences own the `PrismShadeRealDepth` and `PrismShadeMeasuredFov` switches and seed
+  them from the preset on load; the engine does not re-override them every frame.
 - The legacy overlay `resolve_addon_api()` lookup and its
   `PrismShadeAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` branches were removed in
   the optimisation pass; the current add-on exports only the `PrismShadeMenu*` functions
@@ -420,6 +489,8 @@ block and colour block do not agree.
   swapchain/wrapper reference scan; writes `offsets.json`, `offsets.h`, and with default
   `shipKit=true` copies kit binaries into `<outdir>\bin`. Default outdir is
   `offsets-<pid>` beside the injector. It returns failure when `om_forward_rva == 0`.
+  OM slot numbers are written and read in decimal; `prismshade_loader_bounds` round-trips
+  them through a dump and a load to catch a base mix-up.
 - Cache location: `%LOCALAPPDATA%\PrismShade\offsets\<TimeDateStamp:08x>-<SizeOfImage:x>\offsets.json`;
   the same key format is implemented in `launcher/src-tauri/src/offsets.rs:37-39`,
   `windows/external/MSExternalDepth.cpp:611-617`, and `windows/loaders/MSManualMap.cpp:2999+`.
@@ -441,20 +512,20 @@ block and colour block do not agree.
 ## 8. Build, package and give-out
 
 - **Core Windows build/test/verify** (`tools/msdev.ps1`):
-  - `./tools/msdev.ps1 windows verify` configures `windows/` with Visual Studio 17 2022 x64
+  - `./tools/msdev.ps1 windows verify` configures `windows/` with an installed Visual Studio generator x64
     (`-DBUILD_TESTING=ON`), builds Release with `/W4 /WX /permissive-` (project targets,
     dynamic CRT `/MD` as configured in `windows/CMakeLists.txt:19`), runs CTest, then
-    `python tools/verify_repository.py --root <root>`. The script hardcodes the
-    `Visual Studio 17 2022` generator and `python` on PATH. On a machine with Visual
-    Studio 18 2026 and the `py` launcher, use the equivalent direct commands:
+    `python tools/verify_repository.py --root <root>`. The script prefers the `py -3`
+    launcher and picks the newest Visual Studio generator CMake knows, or the one an
+    existing cache already chose. To pin a generator, use the equivalent direct commands:
     `cmake -S windows -B out/windows-x64 -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON`,
     `cmake --build out/windows-x64 --config Release --parallel`,
     `ctest --test-dir out/windows-x64 -C Release --output-on-failure`, and
     `py -3 tools/verify_repository.py --root .`. The MSVC Windows CTest set currently has
-    39 entries (36 Windows CMake tests excluding the MinGW-only capture-dispatch test, plus
-    3 engine tests); old 21/22 counts are stale. `verify_repository.py` in this checkout
-    hits a pre-existing non-UTF-8 Markdown decode error, so link/claim checks on the edited
-    files were done separately.
+    44 entries (40 Windows CMake tests excluding the MinGW-only capture-dispatch test, plus
+    4 engine tests) with `PRISMSHADE_ALLOW_PIPE_PUBLISHER=ON` (42 with it off); old 21/22/39 counts are stale. `verify_repository.py`
+    is green on tracked files with named warnings (tracked key material among them), so
+    no claim in this file rests on a checker that was red.
   - `windows build` / `windows test` / `windows package` / `windows launcher` are the other
     actions. `package` runs `tools/package_windows.py --build out/windows-x64/artifacts`
     producing a test kit zip plus manifest/checksums; `launcher` stages `out/launcher-kit`
@@ -463,13 +534,16 @@ block and colour block do not agree.
     filename experiment.
 - **Standalone engine** (`windows/engine/CMakeLists.txt`): `prismfx` static library,
   `prismfx-compile`, `prismfx-runtime-test`, `prismfx-alignment-test`, CTest entries
-  `fx_compile_sample`, `fx_runtime_offscreen`, `fx_alignment`. Build/test commands are in
+  `fx_compile_sample`, `fx_runtime_offscreen`, `fx_alignment`, `prismshade_steady`. Build/test commands are in
   `windows/engine/README.md` (`cmake -S windows/engine -B out/engine-build ...`).
 - **Current single-file give-out** (`tools/build-spoofed.ps1`):
   - Configures/builds the spoof tree (`-DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON`) for
-    `overlay injector prismshade-logview`, matching `PRISMSHADE_PAYLOAD_KEY`/log key; runs
-    `tools/pe_guard.py` over `eurotrucks2.exe` and `injector.exe` (unless a protector owns
-    integrity).
+    `overlay injector prismshade-logview`, matching `PRISMSHADE_PAYLOAD_KEY`/log key. The
+    guard runs last, after scrub, obfuscate and signing: `tools/pe_guard.py` seals the
+    code section (located by `IMAGE_SCN_CNT_CODE`, not by name), then
+    `tools/pe_guard.py --check` must report `armed=yes` for `eurotrucks2.exe` and
+    `injector.exe`, and the build fails otherwise. A protector that owns image integrity
+    replaces this step.
   - Configures/builds the plain tree for `PrismShadeDepthStub`, `PrismShadeAddon`,
     `prismshade-injector` (so the kit gets fresh stub, add-on and depth host).
   - Stages the kit from `out/windows-x64/artifacts` / `out/windows-x64/Release` plus assets:
@@ -480,16 +554,23 @@ block and colour block do not agree.
     `windows-kit.json`; replaces the overlay/controller with the spoofed
     `eurotrucks2.exe`/`injector.exe`; copies VC++ runtime DLLs, starter shaders/root
     library, fonts and licenses; removes `Zeal_RimLight.fx` (copyright) and key-like files;
-    scrubs/obfuscates PE metadata and optionally signs.
+    scrubs/obfuscates PE metadata and optionally signs. A wanted file that is missing is a
+    hard error, not a warning, and the assembled kit must pass
+    `tools/verify_distribution.py` (required files, forbidden extensions, hashes) before it
+    is zipped.
   - `-Portable` writes `out/spoofed/PrismShade/` loose kit + `PrismShade.exe` and
     `PrismShade-portable.zip`.
   - Default path builds the launcher (`npm run tauri -- build --no-bundle [--features spoof]`),
     zips the kit, encrypts with `payload_crypt.exe` (unless `-NoEncrypt`) into `kit.psa`, embeds
     it as a `.pskit` PE section with `tools/embed_payload.py`, optionally signs, and builds the
     NSIS installer (`tools/spoofed-installer.nsi`) into `out/spoofed/PrismShade-Setup.exe` plus
-    `PrismShade.exe`, `README.txt`, `licenses`. `-SkipWindows` / `-SkipLauncher` reuse prior
-    outputs; `-NoGuard` uses the plain tree and no spoof hooks; `-Pfx`/`-PfxPassword` or
-    `-Thumbprint` sign images/setup.
+    `PrismShade.exe`, `README.txt`, `licenses`. The version comes from
+    `launcher/src-tauri/tauri.conf.json`, the one version source for the payload and the
+    setup. `-SkipWindows` / `-SkipLauncher` reuse prior
+    outputs; `-NoGuard` uses the plain tree and no spoof hooks; `-Thumbprint` signs
+    images/setup with a certificate in the user's store (the private key is never
+    exported as a PFX). `-NoEncrypt` ships the kit unencrypted and guards its own cleanup so
+    it does not remove a `$null` path.
   - `tools/build-single-exe.ps1` is the older C# bootstrap wrapper path for a ZIP (outputs
     `PrismShade.exe` with embedded ZIP and `.sha256`); `tools/test-single-exe.ps1` tests
     extraction, hashes, repair, and preset/effect preservation against
@@ -499,6 +580,16 @@ block and colour block do not agree.
   - `tools/verify_distribution.py` requires the kit's binary/asset manifest entries and
     matching hashes/archive contents; `tools/test_distribution.py` and
     `windows/tests/test_windows_package.py` are the packaging regression tests.
+  - The NSIS installer (`tools/spoofed-installer.nsi`) installs the new launcher over the
+    old one before deleting anything, so a failed write leaves the old install intact. It
+    stops only processes whose executable path is under the install folder or
+    `%LOCALAPPDATA%\PrismShade`, matched by path and PID and excluding itself, never by
+    image name alone. Its version is the same `tauri.conf.json` value.
+
+Known release blocker: key material is still tracked in the index
+(`build-signing.pfx`, `tools/harden/keys/runtime.key`, `dist/harden/runtime.key`).
+`verify_repository.py` warns about it; it must be rotated and removed before a release.
+Signing uses a certificate thumbprint from the user's store, never a PFX export.
 
 ## 9. Tests and diagnostics
 
@@ -510,6 +601,12 @@ block and colour block do not agree.
   `prismshade_depth_codec`, `prismshade_loader_preflight`, `prismshade_input_shortcut`,
   `prismshade_overlay_window`, `prismshade_process_log`, `prismshade_logcrypt`,
   `prismshade_fixture_shutdown`, plus Python repository coverage/package/fixture checks.
+  Newer portable entries: `prismshade_protect`, `prismshade_bridge_layout`,
+  `prismshade_loader_bounds`, `prismshade_runtime_host` (only with the pipe publisher on),
+  and `prismshade_spoof_self` / `prismshade_spoof_guarded` in spoof builds. With
+  `BUILD_TESTING=ON` and the pipe publisher on the MSVC set is 44 entries (42 with it
+  off); the 8 `windows_*_control` tests need an elevated shell and return Win32 error 740
+  when run unelevated.
   Windows GPU controls include `prismshade_windows_gpu_control`,
   `prismshade_windows_automatic_control`, `prismshade_windows_observation_control`,
   `prismshade_windows_manual_control`, `prismshade_windows_capture_preflight_control`,
@@ -575,12 +672,15 @@ block and colour block do not agree.
   `windows/external` external-depth/raster, the `client/` prebuilt folder, and window capture
   fallback remain in the tree/some kits but are not the current launcher path. Window capture
   has no paired client depth; it is a fallback when the bridge colour is absent.
-- **Platform:** D3D11 only (no DX12/Vulkan); before-UI parity is not claimed; no camera or
-  projection values are synthesized; depth-only effects depend on the D3D11 paired depth path.
+- **Platform:** D3D11 only (no DX12/Vulkan); before-UI parity is not claimed; the camera
+  block is measured from the client's own matrices, and nothing is invented when they are
+  implausible (the block stays invalid); depth-only effects depend on the D3D11 paired depth path.
   The stub arm is one-shot per client; a graphics-level change requires restarting Roblox.
 - **Scene-rect crop in stub:** the copy path contains crop fields, but `gSceneLeft/Top/Right/
   Bottom` are never updated in this commit; full target depth is copied and the overlay's
   `depthRectUV_` remap handles the published scene viewport.
+- **Under-UI:** the scene handshake has no automated end-to-end test; it needs a live client
+  and overlay. The bridge-layout test checks its regions, not the round trip.
 - **Menu compat gaps:** `MSCompat` stubs texture-variable enumeration/bindings, screenshots,
   and `open_overlay`; there is no external PrismShade advanced window or legacy add-on host.
   The legacy optional `PrismShadeAddonRenderEffects`/`EffectsEnabled`/`EffectsRuns` symbols

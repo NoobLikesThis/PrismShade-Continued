@@ -66,7 +66,7 @@ under the same id is a build error, and that is deliberate.
 
 Highest value per edit, from the codebase survey:
 
-1. **`windows/controller/MSWindowsController.cpp`** — the `ReShade.ini` template
+1. **`windows/controller/MSWindowsController.cpp`** — the `PrismShadeEngine.ini` template
    and the preset defaults. They reveal the exact configuration and paths.
 2. **`windows/overlay/MSWindowsOverlay.cpp`** — failure prose naming
    `injector.exe`, the controller flow and the kit layout.
@@ -87,12 +87,11 @@ churn, no competitive value.
 The survey found these hazards. Wrapping them breaks the build or the program:
 
 - **`constexpr` string pointers and `std::string_view`** — `MSMenu.cpp:49-63`,
-  `MSAddonEntry.cpp:16-19`, `MSMenuPrefs.cpp:14-19`, `MSEffectFiles.cpp:17-21`,
+  `MSMenuPrefs.cpp:14-19`, `MSEffectFiles.cpp:17-21`,
   `MSWindowsHost.h.in`, `MSMenuModel.cpp:325,329,837`. A macro is not a constant
   expression.
-- **Exported `const char *` read at load** — `MSAddonEntry.cpp:8-12`
-  (`__declspec(dllexport) NAME/WEBSITE`). Decoding during static initialisation
-  is unsafe.
+- **Exported `const char *` read at load** — add-on `NAME`/`WEBSITE` exports. Decoding during
+  static initialisation is unsafe.
 - **Address-of-literal** — `MSMenu.cpp:78` passes `kImportTitle` to
   `GetModuleHandleExW` as a module-identifying address; a buffer breaks it.
 - **Format strings** — 138 printf-family call sites. A macro stops MSVC's

@@ -29,6 +29,13 @@
 #include "../loaders/MSManualMap.h"
 #include "hde64.h"
 
+// Defined in MSProxyDepth.cpp: validates the attach handoff's pointer against
+// the optional pid and creation time, and accepts a file that carries only the
+// pointer.
+namespace prismshade::windows {
+bool proxy_handoff_pointer(const char *text, std::uintptr_t &pointer);
+}
+
 namespace {
 
 constexpr std::size_t kSetShaderSlot = 9;   // ID3D11DeviceContext::PSSetShader
@@ -36,8 +43,9 @@ constexpr std::size_t kSetShaderSlot = 9;   // ID3D11DeviceContext::PSSetShader
 // the Clear* family, the Copy/Resolve family).  Copying 64 left the rest
 // of the clone reading past its own page, and the first call to any of
 // those went to whatever followed - which is what a flipped object does
-// when its table is short.
-constexpr std::size_t kCloneEntries = 128;
+// when its table is short.  160 is the documented ceiling on every shipped
+// ID3D11DeviceContextN (114 slots on the widest), so no slot is left null.
+constexpr std::size_t kCloneEntries = 160;
 
 IDXGISwapChain *gSwap = nullptr;
 ID3D11Device *gDevice = nullptr;
@@ -1022,10 +1030,10 @@ bool install_vptr_object(MapArg *arg)
    // Every candidate gets the same copy, so whichever object the renderer actually
    // clears through is the one that starts calling us.  One shared table keeps the
    // original clear entry in a single place.
-   static void *copy[128]{};
+   static void *copy[kCloneEntries]{};
    static bool filled = false;
    if (!filled) {
-      for (int i = 0; i < 128; ++i) copy[i] = nullptr;
+      for (std::size_t i = 0; i < kCloneEntries; ++i) copy[i] = nullptr;
       filled = true;
    }
    bool any = false;
@@ -1037,7 +1045,7 @@ bool install_vptr_object(MapArg *arg)
       if (original == nullptr) continue;
       if (original[53] == reinterpret_cast<void *>(&ps_clear_depth)) continue;
       if (!filled || copy[0] == nullptr) {
-         for (int i = 0; i < 128; ++i) copy[i] = original[i];
+         for (std::size_t i = 0; i < kCloneEntries; ++i) copy[i] = original[i];
       }
       gRealClear = reinterpret_cast<ClearFn>(original[53]);
       copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
@@ -1175,8 +1183,8 @@ bool install_vptr_clear(MapArg *arg)
    static bool installed = false;
    if (installed) { context->Release(); return true; }
    auto **original = *reinterpret_cast<void ***>(context);
-   static void *copy[128]{};
-   for (int i = 0; i < 128; ++i) copy[i] = original[i];
+   static void *copy[kCloneEntries]{};
+   for (std::size_t i = 0; i < kCloneEntries; ++i) copy[i] = original[i];
    gRealClear = reinterpret_cast<ClearFn>(original[53]);
    copy[53] = reinterpret_cast<void *>(&ps_clear_depth);
    DWORD oldProtect = 0;
@@ -1550,8 +1558,7 @@ bool attach(IDXGISwapChain *swap)
    } else if (flag_present(L"prismshade-flip-inline.flag")) {
       // Same 8-byte write, from inside the process.  The host-side write and the
       // write that changes nothing both ended the session; this is the shape the
-      // working version uses, and the full 128-entry clone was never tested with
-      // it.
+      // working version uses, with the full 160-entry clone.
       flip_vptr();
    } else {
       write_flip_file();
@@ -1575,12 +1582,30 @@ unsigned long long read_handoff()
    DWORD read = 0;
    const BOOL ok = ReadFile(file, text, sizeof(text) - 1, &read, nullptr);
    CloseHandle(file);
+   // Consumed once: the same pointer read by a later run names an object that
+   // may already be gone, or a recycled one.
+   DeleteFileW(path);
    if (!ok || read == 0) return 0;
    text[read] = 0;
-   return _strtoui64(text, nullptr, 16);
+   std::uintptr_t pointer = 0;
+   if (!prismshade::windows::proxy_handoff_pointer(text, pointer)) return 0;
+   return static_cast<unsigned long long>(pointer);
 }
 
+bool handoff_readable(IDXGISwapChain *chain)
+{
+   // The pointer arrives through a file any same-user process can write.  A
+   // guarded GetDesc is the only claim that can be checked without knowing the
+   // object: a stale or forged address faults here instead of in attach.
+   DXGI_SWAP_CHAIN_DESC shape{};
+   __try {
+      return SUCCEEDED(chain->GetDesc(&shape));
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      return false;
+   }
 }
+
+}   // namespace
 
 // /ENTRY: no CRT in front of this, and it returns zero - the host treats any
 // other result as a failed start and unmaps the image.
@@ -1724,8 +1749,12 @@ extern "C" int __stdcall ProducerStartup(void *argument)
    const unsigned long long value = read_handoff();
    trace_line("handoff", static_cast<unsigned>(value & 0xFFFFFFFFu));
    if (value != 0 && !gAttached) {
-      gAttached = attach(reinterpret_cast<IDXGISwapChain *>(
-         static_cast<std::uintptr_t>(value)));
+      auto *chain = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(value));
+      if (handoff_readable(chain)) {
+         gAttached = attach(chain);
+      } else {
+         trace_line("handoff-unreadable", 1);
+      }
       trace_line("attach-result", gAttached ? 1U : 0U);
    }
    return 0;

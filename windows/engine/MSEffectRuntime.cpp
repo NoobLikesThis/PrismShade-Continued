@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -82,6 +83,23 @@ std::string join_list(const std::vector<std::string> &items) {
    }
 
    return text;
+}
+
+double now_seconds() {
+   using clock = std::chrono::steady_clock;
+   return std::chrono::duration<double>(clock::now().time_since_epoch()).count();
+}
+
+// The engine has no logger; decisions that are otherwise invisible go to the
+// debugger's output window.
+void debug_log(const std::string &text) {
+   OutputDebugStringA(("PrismShade: " + text + "\n").c_str());
+}
+
+std::filesystem::file_time_type file_write_time(const std::filesystem::path &path) {
+   std::error_code code;
+   const std::filesystem::file_time_type time = std::filesystem::last_write_time(path, code);
+   return code ? std::filesystem::file_time_type{} : time;
 }
 
 std::string annotation_string(const std::vector<reshadefx::annotation> &annotations, const char *name) {
@@ -558,6 +576,34 @@ bool source_linearizes_depth(const fs::path &path) {
       || lowered.find("reshade_depth_linearization_far_plane") != std::string::npos;
 }
 
+// How an effect declared it treats depth:
+//   texture DepthTex : DEPTH < string prismshade_depth = "raw"; >;
+// "raw" keeps the reversed-Z value, "linear" (or "linearized") asks for the
+// distance metric. A declaration beats every name heuristic.
+enum class DepthIntent { undeclared, raw, linearizes };
+
+DepthIntent declared_depth_intent(const reshadefx::effect_module &module) {
+   for (const reshadefx::texture &info : module.textures) {
+      for (const reshadefx::annotation &annotation : info.annotations) {
+         if (annotation.name != "prismshade_depth") {
+            continue;
+         }
+
+         const std::string value = lower(annotation.value.string_data);
+
+         if (value == "raw") {
+            return DepthIntent::raw;
+         }
+
+         if (value == "linear" || value == "linearized") {
+            return DepthIntent::linearizes;
+         }
+      }
+   }
+
+   return DepthIntent::undeclared;
+}
+
 }  // namespace
 
 struct MSEffectRuntime::Impl {
@@ -736,6 +782,12 @@ struct MSEffectRuntime::Impl {
       // that sample raw depth without linearizing (e.g. Zeal_RimLight) keep
       // the raw depth even when Real distances is on.
       bool linearizes_depth = false;
+      // True when the effect keeps raw depth under Real distances: declared,
+      // or matched by the MXAO/RimLight name list.
+      bool keeps_raw_depth = false;
+      // Resolved once at load; prepare_depth_frame used to lowercase the file
+      // name for every technique of every effect, every frame.
+      bool depth_of_field = false;
 
       // Per-frame decisions from prepare_depth_frame, read by the passes,
       // the specials and the constant upload.
@@ -748,7 +800,12 @@ struct MSEffectRuntime::Impl {
    std::vector<std::pair<size_t, size_t>> technique_order;
    mutable std::recursive_mutex mutex;
    bool effects_loaded = false;
-   bool effects_enabled = true;
+   std::atomic<bool> effects_enabled{true};
+   // Bumped by shutdown(); a load that started under an older generation does
+   // not commit its effects into a runtime that is being torn down.
+   uint64_t generation = 0;
+   // The frame number of the last GetDeviceRemovedReason check.
+   uint64_t device_check_frame = ~uint64_t{0};
    // Recomputed only when a new effect set commits, not scanned every frame.
    bool any_stencil_pass = false;
    // Render-thread scratch, reused across frames and passes so a pass does not
@@ -769,6 +826,9 @@ struct MSEffectRuntime::Impl {
    MSEffectIni preset;
    fs::path preset_path;
    bool has_preset = false;
+   // Modification time of the preset as last read or written, so a save picks
+   // up an edit made outside the engine instead of overwriting it.
+   fs::file_time_type preset_write_time{};
 
    ComPtr<ID3D11RasterizerState> rasterizer_state;
 
@@ -849,6 +909,9 @@ struct MSEffectRuntime::Impl {
    std::atomic<float> measured_degrees{0.0f};
    std::atomic<float> measured_near_plane{0.0f};
    std::atomic<float> measured_aspect{0.0f};
+   // Steady-clock seconds of the last accepted measured angle; the camera
+   // expires after 500 ms without a fresh one.
+   std::atomic<double> measured_time{0.0};
    std::atomic<float> clip_near{kDefaultClipNear};
    std::atomic<float> clip_far{kDefaultClipFar};
    mutable std::mutex camera_mutex;
@@ -883,18 +946,20 @@ struct MSEffectRuntime::Impl {
    uint32_t stencil_width = 0;
    uint32_t stencil_height = 0;
 
-   bool overlay_open = false;
-   bool overlay_active = false;
-   bool overlay_hovered = false;
-   bool screenshot_active = false;
+   std::atomic<bool> overlay_open{false};
+   std::atomic<bool> overlay_active{false};
+   std::atomic<bool> overlay_hovered{false};
+   std::atomic<bool> screenshot_active{false};
 
-   uint32_t width = 0;
-   uint32_t height = 0;
+   // Written by the render thread, read by the menu without taking the frame
+   // mutex.
+   std::atomic<uint32_t> width{0};
+   std::atomic<uint32_t> height{0};
+   std::atomic<uint64_t> frames_rendered{0};
+   std::atomic<uint32_t> techniques_rendered_last_frame{0};
    double frame_time = 0.0;
    double delta_time = 0.0;
    uint64_t frame_count = 0;
-   uint64_t frames_rendered = 0;
-   uint32_t techniques_rendered_last_frame = 0;
    std::string errors;
 
    bool initialize(ID3D11Device *new_device, ID3D11DeviceContext *new_context, std::string *out_errors);
@@ -908,7 +973,8 @@ struct MSEffectRuntime::Impl {
    bool take_reload_request();
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds, double delta_seconds,
                uint64_t new_frame_count);
-   bool build_effect(Effect &effect, const std::map<std::string, TexturePtr> &texture_pool);
+   bool build_effect(Effect &effect, const std::map<std::string, TexturePtr> &texture_pool,
+                     const MSEffectRuntimeSettings &compile_settings);
    bool ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth);
    void render_technique(Effect &effect, Technique &technique);
    void render_pass(Effect &effect, Pass &pass);
@@ -917,7 +983,7 @@ struct MSEffectRuntime::Impl {
    void write_defaults(Effect &effect);
    void write_uniform_default(Effect &effect, Uniform &uniform);
    void apply_preset();
-   void resolve_depth_decoding(Effect &effect);
+   void resolve_depth_decoding(Effect &effect, const MSEffectRuntimeSettings &compile_settings);
    bool ensure_distance_pipeline();
    ID3D11ShaderResourceView *encoded_depth_for(const DepthDecoding &decoding);
    void encode_depth(const DepthDecoding &decoding, EncodedDepth &entry);
@@ -1030,6 +1096,7 @@ bool MSEffectRuntime::Impl::initialize(ID3D11Device *new_device, ID3D11DeviceCon
 
 void MSEffectRuntime::Impl::shutdown() {
    std::lock_guard<std::recursive_mutex> lock(mutex);
+   generation++;
    effects.clear();   technique_order.clear();
    effects_loaded = false;
    any_stencil_pass = false;
@@ -1079,8 +1146,8 @@ void MSEffectRuntime::Impl::shutdown() {
    has_preset = false;
    device = nullptr;
    context = nullptr;
-   width = 0;
-   height = 0;
+   width.store(0, std::memory_order_relaxed);
+   height.store(0, std::memory_order_relaxed);
 }
 
 void MSEffectRuntime::Impl::capture_state(SavedState &state) {
@@ -1390,7 +1457,9 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
    if (has_preset) {
       std::string preset_errors;
 
-      if (!preset.load(preset_path, &preset_errors) && out_errors != nullptr) {
+      if (preset.load(preset_path, &preset_errors)) {
+         preset_write_time = file_write_time(preset_path);
+      } else if (out_errors != nullptr) {
          *out_errors = preset_errors;
       }
    }
@@ -1422,11 +1491,13 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
    const uint32_t compile_width = new_width == 0 ? 1 : new_width;
    const uint32_t compile_height = new_height == 0 ? 1 : new_height;
    MSEffectRuntimeSettings compile_settings;
+   uint64_t load_generation = 0;
    bool preset_has_techniques = false;
    std::string preset_techniques;
    {
       std::lock_guard<std::recursive_mutex> lock(mutex);
       compile_settings = settings;
+      load_generation = generation;
       preset_has_techniques = has_preset && preset.has(std::string(), "Techniques");
       if (preset_has_techniques) {
          preset_techniques = preset.get(std::string(), "Techniques");
@@ -1584,7 +1655,16 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
                   request.include_paths.push_back(root);
                }
 
-               compiled[index] = ms_effect_compile_on_large_stack(request);
+               try {
+                  compiled[index] = ms_effect_compile_on_large_stack(request);
+               } catch (const std::exception &error) {
+                  compiled[index].success = false;
+                  compiled[index].errors =
+                     std::string("the effect compiler threw: ") + error.what();
+               } catch (...) {
+                  compiled[index].success = false;
+                  compiled[index].errors = "the effect compiler threw an unknown exception";
+               }
                compile_done.fetch_add(1, std::memory_order_release);
             }
          });
@@ -1658,7 +1738,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
          continue;
       }
 
-      if (!build_effect(effect, texture_pool)) {
+      if (!build_effect(effect, texture_pool, compile_settings)) {
          localErrors += "[" + effect.file + "] " + effect.errors + '\n';
          continue;
       }
@@ -1672,6 +1752,15 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 
    {
       std::lock_guard<std::recursive_mutex> lock(mutex);
+
+      if (generation != load_generation) {
+         if (out_errors != nullptr) {
+            *out_errors = "the engine shut down while the effects were loading";
+         }
+
+         return false;
+      }
+
       effects = std::move(built);
       loaded_width = compile_width;
       loaded_height = compile_height;
@@ -1702,6 +1791,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 void MSEffectRuntime::Impl::reload() {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    reload_requested.store(true, std::memory_order_release);
+   // A failed distance compile is retried after a reload instead of staying
+   // dead for the session.
+   distance_attempted = false;
    effects_loaded = false;
 }
 
@@ -1768,23 +1860,39 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    std::lock_guard<std::recursive_mutex> lock(mutex);
 
+   // Every render call advances the steady serial, including the ones that
+   // return early below: history from two frames ago must never pass for one.
+   steady_serial++;
+
+   // One device-state check per frame: after a TDR every draw is a no-op, so
+   // stop claiming the effects are loaded and let the host rebuild.
+   if (new_frame_count != device_check_frame) {
+      device_check_frame = new_frame_count;
+
+      if (FAILED(device->GetDeviceRemovedReason())) {
+         effects_loaded = false;
+         errors = "the Direct3D device was removed";
+         return;
+      }
+   }
+
    D3D11_TEXTURE2D_DESC color_desc = {};
    color->GetDesc(&color_desc);
 
    // Nothing to draw: leave the caller's context untouched instead of paying a
    // full state capture, pipeline unbind and restore for an empty frame.
-   techniques_rendered_last_frame = 0;
+   techniques_rendered_last_frame.store(0, std::memory_order_relaxed);
    if (!effects_loaded || color_desc.Width != loaded_width || color_desc.Height != loaded_height) {
       return;
    }
 
-   width = color_desc.Width;
-   height = color_desc.Height;
+   width.store(color_desc.Width, std::memory_order_relaxed);
+   height.store(color_desc.Height, std::memory_order_relaxed);
    frame_time = time_seconds;
    delta_time = delta_seconds;
    frame_count = new_frame_count;
 
-   if (!effects_enabled) {
+   if (!effects_enabled.load(std::memory_order_relaxed)) {
       if (steady != nullptr && steady_history_active) {
          steady->reset();
          steady_history_active = false;
@@ -1792,7 +1900,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       }
       steady_status_text = steady_enabled.load(std::memory_order_relaxed)
          ? "No ambient occlusion, reflection or illumination effect is on" : std::string();
-      frames_rendered++;
+      frames_rendered.fetch_add(1, std::memory_order_relaxed);
       return;
    }
 
@@ -1822,7 +1930,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       }
       steady_status_text = steady_enabled.load(std::memory_order_relaxed)
          ? "No ambient occlusion, reflection or illumination effect is on" : std::string();
-      frames_rendered++;
+      frames_rendered.fetch_add(1, std::memory_order_relaxed);
       return;
    }
 
@@ -1851,7 +1959,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    // need before any technique samples it.
    prepare_depth_frame();
 
-   steady_serial++;
    const bool steadyWanted = steady_enabled.load(std::memory_order_relaxed);
    bool steadyUsable = false;
 
@@ -1874,6 +1981,13 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    steady_runs.clear();
    steady_run_for_order.assign(technique_order.size(), -1);
+
+   // Run identity includes the stage. Flip-model back buffers alternate every
+   // frame, so the colour pointer cannot stand for a stage; the paired depth
+   // surface can: under-UI grades against its shared depth, Present against the
+   // client's. Two stages must never share history.
+   const uint64_t steady_stage =
+      depth != nullptr ? static_cast<uint64_t>(reinterpret_cast<uintptr_t>(depth)) : 0;
 
    if (steadyWanted && steadyUsable) {
       int previous_run = -1;
@@ -1903,7 +2017,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
          const std::string stem = effect_stem(effect.file);
          const bool steadied = (named_as_noisy_depth_effect(stem)
                || named_as_noisy_depth_effect(technique.name))
-            && !is_depth_of_field_effect(effect.file)
+            && !effect.depth_of_field
             && technique_reads_depth(effect, technique);
 
          if (!steadied) {
@@ -1922,6 +2036,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
             SteadyRunPlan plan;
             plan.pattern_pixels = pattern;
+            plan.key = (kSteadyFnvOffset ^ steady_stage) * kSteadyFnvPrime;
             plan.first_order = position;
             plan.last_order = position;
             steady_runs.push_back(std::move(plan));
@@ -2013,7 +2128,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
          if (position == plan.first_order) {
             const bool begun = steady->begin(static_cast<uint32_t>(runIndex), plan.key, color,
-               width, height, color_desc.Format, plan.pattern_pixels);
+               color_desc.Width, color_desc.Height, color_desc.Format, plan.pattern_pixels);
 
             if (begun) {
                steady_run_begun[static_cast<size_t>(runIndex)] = 1;
@@ -2025,7 +2140,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       }
 
       render_technique(effect, technique);
-      techniques_rendered_last_frame++;
+      techniques_rendered_last_frame.fetch_add(1, std::memory_order_relaxed);
 
       if (runIndex >= 0 && steadySmoothing) {
          const SteadyRunPlan &plan = steady_runs[static_cast<size_t>(runIndex)];
@@ -2034,6 +2149,9 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
              && steady_run_begun[static_cast<size_t>(runIndex)] != 0) {
             if (steady->finish(static_cast<uint32_t>(runIndex), color, depth, &steadyCamera)) {
                steadyAnyFinished = true;
+               // The apply pass wrote the presented texture through its own
+               // view; the runtime's cached copy is stale now.
+               backbuffer_dirty = true;
             } else {
                steadyFinishFailed = true;
                steadyFailure = steady->problem();
@@ -2086,7 +2204,13 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       steady_last_serial = 0;
    }
 
-   frames_rendered++;
+   // Runs past this frame's plan are stale (a preset change, steady off, a
+   // stage switch). Their textures are the expensive part; drop them now.
+   if (steady != nullptr) {
+      steady->trim(steadySmoothing ? static_cast<uint32_t>(steady_runs.size()) : 0u);
+   }
+
+   frames_rendered.fetch_add(1, std::memory_order_relaxed);
 }
 
 MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::find_texture(Effect &effect,
@@ -2258,6 +2382,14 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
 
    const DXGI_FORMAT resource_format = resource_format_for_views(texture->format);
 
+   // D3D11 takes one initial-data entry per subresource. A source image is one
+   // slice of pixels, so a mipmapped or 3D texture is created empty and mip 0 /
+   // slice 0 is uploaded afterwards instead of letting the runtime read past a
+   // single stack entry.
+   const bool one_subresource = texture->levels <= 1
+      && (info.type != reshadefx::texture_type::texture_3d || texture->depth <= 1);
+   const bool upload_source = has_source && one_subresource;
+
    if (info.type == reshadefx::texture_type::texture_1d && !texture->render_target) {
       D3D11_TEXTURE1D_DESC desc = {};
       desc.Width = texture->width;
@@ -2269,17 +2401,22 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
 
       D3D11_SUBRESOURCE_DATA data = {};
-      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.pSysMem = upload_source ? pixels.data() : nullptr;
       data.SysMemPitch = texture->width * 4;
 
       ComPtr<ID3D11Texture1D> resource;
-      HRESULT result = device->CreateTexture1D(&desc, has_source ? &data : nullptr,
+      HRESULT result = device->CreateTexture1D(&desc, upload_source ? &data : nullptr,
                                                 resource.ReleaseAndGetAddressOf());
 
       if (FAILED(result)) {
          out_errors += "could not create texture '" + info.unique_name + "'\n";
 
          return nullptr;
+      }
+
+      if (has_source && !one_subresource && context != nullptr) {
+         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
+                                    texture->width * 4, 0);
       }
 
       texture->resource = resource;
@@ -2297,18 +2434,23 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
 
       D3D11_SUBRESOURCE_DATA data = {};
-      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.pSysMem = upload_source ? pixels.data() : nullptr;
       data.SysMemPitch = texture->width * 4;
       data.SysMemSlicePitch = texture->width * texture->height * 4;
 
       ComPtr<ID3D11Texture3D> resource;
-      HRESULT result = device->CreateTexture3D(&desc, has_source ? &data : nullptr,
+      HRESULT result = device->CreateTexture3D(&desc, upload_source ? &data : nullptr,
                                                 resource.ReleaseAndGetAddressOf());
 
       if (FAILED(result)) {
          out_errors += "could not create texture '" + info.unique_name + "'\n";
 
          return nullptr;
+      }
+
+      if (has_source && !one_subresource && context != nullptr) {
+         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
+                                    texture->width * 4, texture->width * texture->height * 4);
       }
 
       texture->resource = resource;
@@ -2326,17 +2468,22 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
       desc.MiscFlags = texture->mip_autogen ? D3D11_RESOURCE_MISC_GENERATE_MIPS : 0;
 
       D3D11_SUBRESOURCE_DATA data = {};
-      data.pSysMem = has_source ? pixels.data() : nullptr;
+      data.pSysMem = upload_source ? pixels.data() : nullptr;
       data.SysMemPitch = texture->width * 4;
 
       ComPtr<ID3D11Texture2D> resource;
-      HRESULT result = device->CreateTexture2D(&desc, has_source ? &data : nullptr,
+      HRESULT result = device->CreateTexture2D(&desc, upload_source ? &data : nullptr,
                                                 resource.ReleaseAndGetAddressOf());
 
       if (FAILED(result)) {
          out_errors += "could not create texture '" + info.unique_name + "'\n";
 
          return nullptr;
+      }
+
+      if (has_source && !one_subresource && context != nullptr) {
+         context->UpdateSubresource(resource.Get(), 0, nullptr, pixels.data(),
+                                    texture->width * 4, 0);
       }
 
       texture->resource = resource;
@@ -2457,7 +2604,8 @@ ComPtr<ID3D11SamplerState> MSEffectRuntime::Impl::create_sampler(const reshadefx
 }
 
 bool MSEffectRuntime::Impl::build_effect(Effect &effect,
-                                         const std::map<std::string, TexturePtr> &texture_pool) {
+                                         const std::map<std::string, TexturePtr> &texture_pool,
+                                         const MSEffectRuntimeSettings &compile_settings) {
    const reshadefx::effect_module &module = effect.compiled.module;
    std::string &build_errors = effect.errors;
 
@@ -2541,7 +2689,7 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
       effect.uniforms.push_back(std::move(uniform));
    }
 
-   resolve_depth_decoding(effect);
+   resolve_depth_decoding(effect, compile_settings);
 
    write_defaults(effect);
 
@@ -2986,7 +3134,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
    return true;
 }
 
-void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect) {
+void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect,
+                                                   const MSEffectRuntimeSettings &compile_settings) {
    DepthDecoding decoding;
    std::string problem;
 
@@ -3001,8 +3150,8 @@ void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect) {
       return false;
    };
 
-   auto find_definition = [this](const std::string &name, float &value) {
-      for (const std::pair<std::string, std::string> &definition : settings.definitions) {
+   auto find_definition = [&compile_settings](const std::string &name, float &value) {
+      for (const std::pair<std::string, std::string> &definition : compile_settings.definitions) {
          if (definition.first != name) {
             continue;
          }
@@ -3060,7 +3209,27 @@ void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect) {
 
    effect.depth_decoding = decoding;
    effect.depth_problem = problem;
-   effect.linearizes_depth = source_linearizes_depth(effect.path);
+   effect.depth_of_field = is_depth_of_field_effect(effect.file);
+
+   // A declaration on the effect's depth texture beats the name and source
+   // heuristics; either way, record why so a wrong choice is diagnosable.
+   const DepthIntent intent = declared_depth_intent(effect.compiled.module);
+
+   if (intent != DepthIntent::undeclared) {
+      effect.linearizes_depth = intent == DepthIntent::linearizes;
+      effect.keeps_raw_depth = intent == DepthIntent::raw;
+      debug_log(effect.file + (effect.keeps_raw_depth
+         ? " keeps raw depth (declared)" : " reads distance (declared)"));
+   } else {
+      effect.linearizes_depth = source_linearizes_depth(effect.path);
+      effect.keeps_raw_depth = keeps_raw_depth_effect(effect.file);
+
+      if (effect.keeps_raw_depth) {
+         debug_log(effect.file + " keeps raw depth (name heuristic)");
+      } else if (effect.linearizes_depth) {
+         debug_log(effect.file + " reads distance (source scan)");
+      }
+   }
 }
 
 bool MSEffectRuntime::Impl::ensure_distance_pipeline() {
@@ -3196,6 +3365,9 @@ void MSEffectRuntime::Impl::release_distance_resources() {
    encoded_width = 0;
    encoded_height = 0;
    encoded_source_format = DXGI_FORMAT_UNKNOWN;
+   // A failed compile is retried the next time distance is needed instead of
+   // staying dead for the session.
+   distance_attempted = false;
 }
 
 void MSEffectRuntime::Impl::encode_depth(const DepthDecoding &decoding, EncodedDepth &entry) {
@@ -3251,9 +3423,19 @@ void MSEffectRuntime::Impl::encode_depth(const DepthDecoding &decoding, EncodedD
    D3D11_MAPPED_SUBRESOURCE mapped = {};
 
    if (SUCCEEDED(context->Map(distance_constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      const float far_clip = clip_far.load(std::memory_order_relaxed);
+      // The measured near plane is the game's own projection near; the ini
+      // clip planes stay the fallback when no camera is known.
+      float near_clip = measured_near_plane.load(std::memory_order_relaxed);
+
+      if (!(near_clip > 0.0f) || !std::isfinite(near_clip)) {
+         near_clip = clip_near.load(std::memory_order_relaxed);
+      }
+
+      near_clip = std::min(near_clip, far_clip * 0.5f);
       float values[8] = {
-         clip_near.load(std::memory_order_relaxed),
-         clip_far.load(std::memory_order_relaxed),
+         near_clip,
+         far_clip,
          decoding.far_plane,
          decoding.multiplier,
          decoding.reversed,
@@ -3288,31 +3470,36 @@ ID3D11ShaderResourceView *MSEffectRuntime::Impl::encoded_depth_for(const DepthDe
    }
 
    size_t chosen = kMaxDepthDecodings;
+   size_t reusable = kMaxDepthDecodings;
+   size_t oldest = kMaxDepthDecodings;
 
    for (size_t index = 0; index < kMaxDepthDecodings; index++) {
-      if (encoded_depth[index].used && encoded_depth[index].decoding == decoding) {
+      EncodedDepth &entry = encoded_depth[index];
+
+      if (entry.used && entry.decoding == decoding) {
          chosen = index;
          break;
       }
-   }
 
-   if (chosen == kMaxDepthDecodings) {
-      for (size_t index = 0; index < kMaxDepthDecodings; index++) {
-         if (!encoded_depth[index].used) {
-            chosen = index;
-            break;
+      if (!entry.used) {
+         if (reusable == kMaxDepthDecodings) {
+            reusable = index;
          }
+      } else if (entry.last_frame != depth_frame_serial
+                 && (oldest == kMaxDepthDecodings
+                     || entry.last_frame < encoded_depth[oldest].last_frame)) {
+         oldest = index;
       }
    }
 
    if (chosen == kMaxDepthDecodings) {
-      chosen = 0;
+      // Never evict a slot an earlier effect already sampled this frame: its
+      // stored SRV is still used by that draw. Fail closed instead.
+      chosen = reusable != kMaxDepthDecodings ? reusable : oldest;
+   }
 
-      for (size_t index = 1; index < kMaxDepthDecodings; index++) {
-         if (encoded_depth[index].last_frame < encoded_depth[chosen].last_frame) {
-            chosen = index;
-         }
-      }
+   if (chosen == kMaxDepthDecodings) {
+      return nullptr;
    }
 
    EncodedDepth &entry = encoded_depth[chosen];
@@ -3323,6 +3510,13 @@ ID3D11ShaderResourceView *MSEffectRuntime::Impl::encoded_depth_for(const DepthDe
 
    if (!fresh) {
       encode_depth(decoding, entry);
+
+      if (entry.srv == nullptr) {
+         // Nothing was encoded: leave the slot unclaimed so the next effect can
+         // retry, and report no depth rather than an aliased one.
+         return nullptr;
+      }
+
       entry.decoding = decoding;
       entry.used = true;
    }
@@ -3340,6 +3534,20 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
    const bool real_depth = real_depth_enabled.load(std::memory_order_relaxed);
    const bool measuring = measured_fov_enabled.load(std::memory_order_relaxed)
       && !settings.performance_mode;
+
+   // The measured camera is only trusted while it is fresh, matching the
+   // overlay's 500 ms gate. A lost camera must stop patching FOV, not freeze the
+   // last angle forever.
+   if (measuring) {
+      const double last = measured_time.load(std::memory_order_relaxed);
+
+      if (last <= 0.0 || now_seconds() - last > 0.5) {
+         measured_degrees.store(0.0f, std::memory_order_relaxed);
+         measured_near_plane.store(0.0f, std::memory_order_relaxed);
+         measured_aspect.store(0.0f, std::memory_order_relaxed);
+      }
+   }
+
    const float degrees = measuring ? measured_degrees.load(std::memory_order_relaxed) : 0.0f;
 
    // The distance pipeline is only worth compiling when an effect could read
@@ -3354,8 +3562,8 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
          const Effect &effect = effects[index];
          const bool camera_candidate = measuring && degrees > 0.0f && effect.has_field_of_view;
 
-         if ((real_depth && effect.linearizes_depth && !keeps_raw_depth_effect(effect.file))
-             || is_depth_of_field_effect(effect.file) || camera_candidate) {
+         if ((real_depth && effect.linearizes_depth && !effect.keeps_raw_depth)
+             || effect.depth_of_field || camera_candidate) {
             if (!ensure_distance_pipeline() && !distance_problem.empty()) {
                errors += "DEPTH encode: " + distance_problem + "\n";
                distance_problem.clear();
@@ -3374,22 +3582,30 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
 
       Effect &effect = effects[index];
 
-      const bool takes_camera = measuring && degrees > 0.0f && distance_ready
-         && effect.depth_problem.empty() && effect.has_field_of_view;
-      const bool real_depth_effect = real_depth && effect.linearizes_depth
-         && !keeps_raw_depth_effect(effect.file);
-      const bool reads_distance = real_depth_effect || is_depth_of_field_effect(effect.file) || takes_camera;
+      // Patching a FOV uniform needs no depth: never gate it on the distance
+      // pipeline.
+      const bool takes_camera = measuring && degrees > 0.0f && effect.has_field_of_view;
+      const bool real_depth_effect = real_depth && effect.linearizes_depth && !effect.keeps_raw_depth;
+      const bool distance_reader = real_depth_effect || effect.depth_of_field;
 
       effect.frame_takes_camera = takes_camera;
       effect.frame_field_of_view = takes_camera ? degrees : 0.0f;
       effect.frame_depth = depth_srv.Get();
 
-      if (reads_distance) {
-         if (!distance_ready || !clip_valid || depth_srv == nullptr || !effect.depth_problem.empty()) {
+      if (distance_reader) {
+         if (!effect.depth_problem.empty()) {
+            // The effect's own decode chain cannot be resolved: it asked for
+            // distance and must not silently receive raw depth instead.
             effect.frame_depth = nullptr;
-         } else {
-            effect.frame_depth = encoded_depth_for(effect.depth_decoding);
+         } else if (distance_ready && clip_valid && depth_srv != nullptr) {
+            // The encode pass leaves its target and the raw depth bound, so its
+            // bindings are cleared below whether or not it produced a texture.
             encoded = true;
+
+            // Replace the raw depth only when the encode produced a texture.
+            if (ID3D11ShaderResourceView *encoded_view = encoded_depth_for(effect.depth_decoding)) {
+               effect.frame_depth = encoded_view;
+            }
          }
       }
    }
@@ -3531,8 +3747,10 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
 
    pass_views.clear();
    pass_targets.clear();
-   uint32_t target_width = width;
-   uint32_t target_height = height;
+   const uint32_t frame_width = width.load(std::memory_order_relaxed);
+   const uint32_t frame_height = height.load(std::memory_order_relaxed);
+   uint32_t target_width = frame_width;
+   uint32_t target_height = frame_height;
 
    if (pass.targets.empty()) {
       if (backbuffer_rtv == nullptr) {
@@ -3568,8 +3786,8 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    }
 
    const bool use_stencil = pass.uses_stencil && stencil_view != nullptr
-      && (pass.viewport_width == 0 || pass.viewport_width == width)
-      && (pass.viewport_height == 0 || pass.viewport_height == height);
+      && (pass.viewport_width == 0 || pass.viewport_width == frame_width)
+      && (pass.viewport_height == 0 || pass.viewport_height == frame_height);
    ID3D11DepthStencilView *depth_view = use_stencil ? stencil_view.Get() : nullptr;
 
    context->OMSetRenderTargets(static_cast<UINT>(views.size()), views.data(), depth_view);
@@ -3754,13 +3972,20 @@ void MSEffectRuntime::Impl::write_scalar(Effect &effect, Uniform &uniform, doubl
       }
       case reshadefx::type::t_int:
       case reshadefx::type::t_min16int: {
-         int32_t converted = static_cast<int32_t>(value);
+         const double finite = std::isfinite(value) ? value : 0.0;
+         const double bounded = std::min(std::max(finite,
+            static_cast<double>(std::numeric_limits<int32_t>::min())),
+            static_cast<double>(std::numeric_limits<int32_t>::max()));
+         int32_t converted = static_cast<int32_t>(bounded);
          write_bytes(effect, offset, &converted, sizeof(converted));
          break;
       }
       case reshadefx::type::t_uint:
       case reshadefx::type::t_min16uint: {
-         uint32_t converted = static_cast<uint32_t>(value);
+         const double finite = std::isfinite(value) ? value : 0.0;
+         const double bounded = std::min(std::max(finite, 0.0),
+            static_cast<double>(std::numeric_limits<uint32_t>::max()));
+         uint32_t converted = static_cast<uint32_t>(bounded);
          write_bytes(effect, offset, &converted, sizeof(converted));
          break;
       }
@@ -3951,16 +4176,16 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
             write_scalar(effect, uniform, frame_time * 1000.0);
             break;
          case Special::overlay_open:
-            write_scalar(effect, uniform, overlay_open ? 1.0 : 0.0);
+            write_scalar(effect, uniform, overlay_open.load(std::memory_order_relaxed) ? 1.0 : 0.0);
             break;
          case Special::overlay_active:
-            write_scalar(effect, uniform, overlay_active ? 1.0 : 0.0);
+            write_scalar(effect, uniform, overlay_active.load(std::memory_order_relaxed) ? 1.0 : 0.0);
             break;
          case Special::overlay_hovered:
-            write_scalar(effect, uniform, overlay_hovered ? 1.0 : 0.0);
+            write_scalar(effect, uniform, overlay_hovered.load(std::memory_order_relaxed) ? 1.0 : 0.0);
             break;
          case Special::screenshot:
-            write_scalar(effect, uniform, screenshot_active ? 1.0 : 0.0);
+            write_scalar(effect, uniform, screenshot_active.load(std::memory_order_relaxed) ? 1.0 : 0.0);
             break;
          case Special::buffer_ready_depth:
             // An effect that reads distance gets false when no depth could be
@@ -4272,6 +4497,25 @@ bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, 
 
 bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_errors) {
    std::lock_guard<std::recursive_mutex> lock(mutex);
+
+   // Pick up an edit made outside the engine since the preset was last read,
+   // so the save does not overwrite it with a stale model. A preset that no
+   // longer parses is left alone rather than replaced by what is in memory.
+   if (fs::exists(path) && file_write_time(path) != preset_write_time) {
+      MSEffectIni current;
+      std::string load_errors;
+
+      if (!current.load(path, &load_errors)) {
+         if (out_errors != nullptr) {
+            *out_errors = load_errors;
+         }
+
+         return false;
+      }
+
+      preset = std::move(current);
+   }
+
    std::vector<std::string> sorting;
    std::vector<std::string> enabled;
 
@@ -4289,19 +4533,14 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
       }
    }
 
-   MSEffectIni output;
+   // Start from what was loaded: sections this build does not model (unloaded
+   // effects, texture assignments, per-effect definitions) survive the save.
+   MSEffectIni output = preset;
    output.set(std::string(), "Techniques", join_list(enabled));
    output.set(std::string(), "TechniqueSorting", join_list(sorting));
 
-   // Only the non-default switches are written, so a preset that never touched
-   // them stays byte-identical.
-   if (real_depth_enabled.load(std::memory_order_relaxed)) {
-      output.set(std::string(), "PrismShadeRealDepth", "1");
-   }
-
-   if (!measured_fov_enabled.load(std::memory_order_relaxed)) {
-      output.set(std::string(), "PrismShadeMeasuredFov", "0");
-   }
+   // PrismShadeRealDepth / PrismShadeMeasuredFov are owned by the menu
+   // preferences; the preset keeps whatever the loaded file carried.
 
    for (Effect &effect : effects) {
       for (Uniform &uniform : effect.uniforms) {
@@ -4317,6 +4556,8 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
       }
    }
 
+   // The ini writes beside the target and renames over it, so a crash mid-save
+   // leaves the old preset intact.
    if (!output.save(path, out_errors)) {
       return false;
    }
@@ -4324,6 +4565,7 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
    preset = output;
    preset_path = path;
    has_preset = true;
+   preset_write_time = file_write_time(path);
 
    return true;
 }
@@ -4735,11 +4977,14 @@ void MSEffectRuntime::set_settings(MSEffectRuntimeSettings settings) {
    impl_->has_preset = !impl_->preset_path.empty() && fs::exists(impl_->preset_path);
 
    if (impl_->has_preset) {
-      impl_->preset.load(impl_->preset_path);
+      if (impl_->preset.load(impl_->preset_path)) {
+         impl_->preset_write_time = file_write_time(impl_->preset_path);
+      }
    }
 }
 
-const MSEffectRuntimeSettings &MSEffectRuntime::settings() const {
+MSEffectRuntimeSettings MSEffectRuntime::settings() const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    return impl_->settings;
 }
 
@@ -4791,6 +5036,16 @@ void MSEffectRuntime::release_frame_targets() {
    impl_->raw_depth_format = DXGI_FORMAT_UNKNOWN;
    impl_->release_distance_resources();
    impl_->backbuffer_dirty = false;
+
+   // The steady runs cache views of the presented texture; the swap chain
+   // cannot be resized while one is alive. Their history is size-keyed anyway.
+   if (impl_->steady != nullptr) {
+      impl_->steady->release_scene_references();
+      impl_->steady->trim(0);
+   }
+
+   impl_->steady_history_active = false;
+   impl_->steady_last_serial = 0;
 }
 
 bool MSEffectRuntime::effects_ready() const {
@@ -4821,21 +5076,21 @@ bool MSEffectRuntime::take_reload_request() {
 }
 
 bool MSEffectRuntime::effects_enabled() const {
-   return impl_->effects_enabled;
+   return impl_->effects_enabled.load(std::memory_order_relaxed);
 }
 
 void MSEffectRuntime::set_effects_enabled(bool enabled) {
-   impl_->effects_enabled = enabled;
+   impl_->effects_enabled.store(enabled, std::memory_order_relaxed);
 }
 
 void MSEffectRuntime::set_overlay_state(bool open, bool active, bool hovered) {
-   impl_->overlay_open = open;
-   impl_->overlay_active = active;
-   impl_->overlay_hovered = hovered;
+   impl_->overlay_open.store(open, std::memory_order_relaxed);
+   impl_->overlay_active.store(active, std::memory_order_relaxed);
+   impl_->overlay_hovered.store(hovered, std::memory_order_relaxed);
 }
 
 void MSEffectRuntime::set_screenshot_active(bool active) {
-   impl_->screenshot_active = active;
+   impl_->screenshot_active.store(active, std::memory_order_relaxed);
 }
 
 void MSEffectRuntime::set_clip_planes(float near_plane, float far_plane) {
@@ -4877,6 +5132,7 @@ bool MSEffectRuntime::measured_fov() const {
 void MSEffectRuntime::set_measured_camera(float degrees, float near_plane, float aspect) {
    if (std::isfinite(degrees) && degrees > 0.0f) {
       impl_->measured_degrees.store(degrees, std::memory_order_relaxed);
+      impl_->measured_time.store(now_seconds(), std::memory_order_relaxed);
    }
 
    if (std::isfinite(near_plane) && near_plane > 0.0f) {
@@ -4922,6 +5178,12 @@ void MSEffectRuntime::set_frame_camera(const MSEffectCamera &camera) {
    }
 
    if (!camera.valid) {
+      // A camera that disappeared must not keep patching FOV with its last
+      // angle.
+      impl_->measured_degrees.store(0.0f, std::memory_order_relaxed);
+      impl_->measured_near_plane.store(0.0f, std::memory_order_relaxed);
+      impl_->measured_aspect.store(0.0f, std::memory_order_relaxed);
+      impl_->measured_time.store(0.0, std::memory_order_relaxed);
       return;
    }
 
@@ -4930,6 +5192,7 @@ void MSEffectRuntime::set_frame_camera(const MSEffectCamera &camera) {
 
    if (std::isfinite(degrees) && degrees > 5.0f && degrees < 175.0f) {
       impl_->measured_degrees.store(degrees, std::memory_order_relaxed);
+      impl_->measured_time.store(now_seconds(), std::memory_order_relaxed);
    }
 
    if (std::isfinite(camera.near_plane) && camera.near_plane > 0.0f) {
@@ -5135,7 +5398,8 @@ bool MSEffectRuntime::set_technique_order(const uint64_t *handles, std::size_t c
    return impl_->set_technique_order(handles, count);
 }
 
-const std::filesystem::path &MSEffectRuntime::preset_path() const {
+std::filesystem::path MSEffectRuntime::preset_path() const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    return impl_->preset_path;
 }
 
@@ -5159,6 +5423,7 @@ bool MSEffectRuntime::load_preset(const fs::path &path, std::string *errors) {
    impl_->preset = std::move(loaded);
    impl_->preset_path = path;
    impl_->has_preset = true;
+   impl_->preset_write_time = file_write_time(path);
    impl_->apply_preset();
 
    return true;
@@ -5174,21 +5439,22 @@ bool MSEffectRuntime::preset_loaded() const {
 }
 
 uint32_t MSEffectRuntime::frame_width() const {
-   return impl_->width;
+   return impl_->width.load(std::memory_order_relaxed);
 }
 
 uint32_t MSEffectRuntime::frame_height() const {
-   return impl_->height;
+   return impl_->height.load(std::memory_order_relaxed);
 }
 
 uint64_t MSEffectRuntime::frames_rendered() const {
-   return impl_->frames_rendered;
+   return impl_->frames_rendered.load(std::memory_order_relaxed);
 }
 
 uint32_t MSEffectRuntime::techniques_rendered_last_frame() const {
-   return impl_->techniques_rendered_last_frame;
+   return impl_->techniques_rendered_last_frame.load(std::memory_order_relaxed);
 }
 
-const std::string &MSEffectRuntime::last_errors() const {
+std::string MSEffectRuntime::last_errors() const {
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    return impl_->errors;
 }

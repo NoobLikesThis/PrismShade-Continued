@@ -20,6 +20,7 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
+   fn GetCurrentProcess() -> *mut core::ffi::c_void;
    fn IsDebuggerPresent() -> i32;
    fn CheckRemoteDebuggerPresent(process: isize, present: *mut i32) -> i32;
 }
@@ -45,43 +46,45 @@ const WATCHERS: [&str; 16] = [
    "immunitydebugger",
 ];
 
-fn current_pid() -> isize {
-   std::process::id() as isize
-}
-
 fn debugger_attached() -> bool {
    unsafe {
       if IsDebuggerPresent() != 0 {
          return true;
       }
 
+      // These take a process handle, not a pid. An integer that is not a handle
+      // makes every call fail, and a failed call reads exactly like "clean".
+      let process = GetCurrentProcess() as isize;
+
       let mut remote = 0i32;
-      if CheckRemoteDebuggerPresent(current_pid(), &mut remote) != 0 && remote != 0 {
+      if CheckRemoteDebuggerPresent(process, &mut remote) != 0 && remote != 0 {
          return true;
       }
 
       let mut port: usize = 0;
       let mut returned = 0u32;
       let status = NtQueryInformationProcess(
-         current_pid(),
+         process,
          NT_QUERY_INFORMATION_PROCESS,
          (&mut port as *mut usize).cast(),
          std::mem::size_of::<usize>() as u32,
          &mut returned,
       );
-      if status >= 0 && port != 0 {
+      // A failed query leaves the output buffer untouched; only NTSTATUS
+      // success makes the value evidence.
+      if status == 0 && port != 0 {
          return true;
       }
 
       let mut object: isize = 0;
       let status = NtQueryInformationProcess(
-         current_pid(),
+         process,
          NT_DEBUG_OBJECT,
          (&mut object as *mut isize).cast(),
          std::mem::size_of::<isize>() as u32,
          &mut returned,
       );
-      status >= 0 && object != 0
+      status == 0 && object != 0
    }
 }
 

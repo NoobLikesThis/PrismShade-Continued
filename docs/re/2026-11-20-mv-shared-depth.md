@@ -522,6 +522,12 @@ a shader resource view). Corrected in the stub; the same constants in
 `windows/proxy/MSDxgiProxy.cpp` and `windows/loaders/MSManualMap.cpp` still carry the
 old numbering and were left alone because neither is the live path.
 
+[Corrected 2026-12-20: the off-by-one was in this reading, not the tree.
+`ID3D11DeviceContext` puts `OMSetRenderTargets` at 33, the UAV variant at 34,
+`ClearDepthStencilView` at 53 and `GenerateMips` at 54. The stub's 33/34/53 was right;
+the 32/33/52 tree this paragraph describes does not exist at `060cb4e`, and the stub now
+carries `static_assert`s anchored on slot 53.]
+
 **Verified:** the stub builds, and `prismshade_stub_self_test` - rebuilt, because the
 old binary predated the current `ManualMapArg` - passes against the new install:
 `STUB entry ok stage=5`, `record 640x360`, `consumer opened`, `trampoline probe`.

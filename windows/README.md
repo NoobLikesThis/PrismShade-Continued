@@ -2,7 +2,7 @@
 
 > **Historical record (2026-10, window-capture / ReShade-hosted port).** This file is kept
 > for history and does not describe the current build. For the current architecture at
-> `3fe34be` (2026-12-19) see
+> `060cb4e` (2026-12-20) see
 > [docs/ARCHITECTURE-2026-12-19-new-engine.md](../docs/ARCHITECTURE-2026-12-19-new-engine.md).
 >
 > Current in one paragraph: the launcher (`PrismShade.exe`) extracts the kit and arms the

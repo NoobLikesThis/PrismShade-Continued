@@ -596,7 +596,7 @@ fn open_place(app: AppHandle, place: String) -> Result<(), String> {
       "kit" => dir,
       "logs" => dir.join("logs"),
       "shaders" => dir.join("prismshade-shaders"),
-      "presets" => dir.join("prismshade-presets"),
+      "presets" => dir.join("presets"),
       _ => return Err("unknown place".to_string()),
    };
 

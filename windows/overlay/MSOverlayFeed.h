@@ -123,6 +123,10 @@ public:
    // Completion words written back to the client's bridge page.
    void set_scene_done(std::uint64_t frame) { sceneDone_.store(frame, std::memory_order_relaxed); }
    void set_scene_ready(bool ready) { sceneReady_.store(ready ? 1ULL : 0ULL, std::memory_order_relaxed); }
+   // Drops the acknowledged-scene latch.  The ack is only trusted while the
+   // engine reports the scene ready, so releasing the shared scene textures
+   // brings the overlay's own chain back until a new grade lands.
+   void clear_scene_ack() { underUiAck_.store(0, std::memory_order_relaxed); }
    // Auto-reset event pulsed when a new scene request frame lands.
    HANDLE scene_request_event() const { return sceneRequestEvent_.get(); }
    // Takes the newest unread published frame and drops older queued frames,

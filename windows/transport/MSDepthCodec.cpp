@@ -223,6 +223,12 @@ bool decode(const std::uint8_t *encoded, std::size_t size, std::uint32_t width, 
       const std::uint32_t rawSize = get_u32(at);
       const std::uint32_t bodySize = get_u32(at);
       const std::uint8_t flag = *at++;
+      // The encoder writes exactly one byte per pixel into every plane, so a
+      // stream that says anything else is refused before unpack can size an
+      // allocation from it: a 20-byte crafted header would otherwise ask for
+      // gigabytes and take the process down with bad_alloc.
+      if (rawSize != pixels) return false;
+      if (flag != kStored && flag != kPacked) return false;
       if (static_cast<std::size_t>(at - encoded) + bodySize > size) return false;
       if (flag == kPacked) {
          if (!unpack(at, bodySize, rawSize, planes[plane])) return false;

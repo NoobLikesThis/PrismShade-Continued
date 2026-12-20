@@ -1,9 +1,10 @@
 # Documentation
 
 [ARCHITECTURE-2026-12-19-new-engine.md](ARCHITECTURE-2026-12-19-new-engine.md) describes the
-current `new-engine` build at commit `3fe34be` (2026-12-19): launcher/kit extraction, the
-mapped client stub and bridge rings, colour/depth pairing, the overlay and own D3D11 FX
-engine, menu compatibility, offsets, build/give-out and diagnostics.
+current `new-engine` build at commit `060cb4e` (2026-12-20): launcher/kit extraction, the
+mapped client stub and bridge rings, colour/depth pairing, under-UI scene service, the
+overlay and own D3D11 FX engine with Steady effects and Real Distances, menu
+compatibility, offsets, build/give-out and diagnostics.
 
 Current-version references:
 
@@ -16,6 +17,10 @@ Current-version references:
 - [tools/diag/README.md](../tools/diag/README.md) - `pair-align` build/run reference
 
 [REFERENCES.md](REFERENCES.md) lists the external sources the Windows port relies on.
+
+`docs/audits/` holds dated audit working records (2026-12-20). They are untracked, not part
+of the current documentation, and state findings at the commit they were written against;
+the synthesis plan among them maps the fixes that landed.
 
 ## Architecture decision records
 

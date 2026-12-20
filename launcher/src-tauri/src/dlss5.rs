@@ -614,6 +614,24 @@ fn add_runtimes(paths: &[String]) -> Result<(), String> {
 
 // ---------------------------------------------------------------------- journal
 
+// A journal entry is a string from a JSON file in the person's profile, so it is
+// data, not a path to follow. An entry resolves only when it lands inside the
+// folder it is supposed to be in. Canonicalizing first resolves `..`, junctions
+// and symlinks, so a crafted entry cannot step outside after the check.
+fn contained(path: &Path, root: &Path) -> Option<PathBuf> {
+   let root = root.canonicalize().ok()?;
+   let resolved = match path.canonicalize() {
+      Ok(resolved) => resolved,
+      Err(_) => {
+         // The target may not exist yet (a file to restore or create), so the
+         // parent is what has to be real and contained.
+         let parent = path.parent()?.canonicalize().ok()?;
+         parent.join(path.file_name()?)
+      }
+   };
+   resolved.starts_with(&root).then_some(resolved)
+}
+
 impl Journal {
    fn load(root: &Path) -> Self {
       fs::read_to_string(journal_path(root))
@@ -629,21 +647,24 @@ impl Journal {
       }
    }
 
-   fn remember(&mut self, root: &Path, target: &Path) {
+   // Returns the canonical target once it is recorded, or None when the target
+   // is outside the kit - the caller then must not write there either.
+   fn remember(&mut self, root: &Path, kit: &Path, target: &Path) -> Option<PathBuf> {
+      let target = contained(target, kit)?;
       let target_text = target.to_string_lossy().to_string();
       if self.entries.iter().any(|entry| entry.target == target_text) {
-         return;
+         return Some(target);
       }
 
       let backup = if target.exists() {
          let folder = root.join("backup");
          if fs::create_dir_all(&folder).is_err() {
-            return;
+            return None;
          }
          let name = format!("{}-{}", self.entries.len(), target.file_name().unwrap_or_default().to_string_lossy());
          let copy = folder.join(name);
-         if fs::copy(target, &copy).is_err() {
-            return;
+         if fs::copy(&target, &copy).is_err() {
+            return None;
          }
          Some(copy.to_string_lossy().to_string())
       } else {
@@ -651,17 +672,20 @@ impl Journal {
       };
 
       self.entries.push(JournalEntry { target: target_text, backup });
+      Some(target)
    }
 }
 
-fn copy_journaled(journal: &mut Journal, root: &Path, source: &Path, target: &Path) -> Result<(), String> {
+fn copy_journaled(journal: &mut Journal, root: &Path, kit: &Path, source: &Path, target: &Path) -> Result<(), String> {
    if !source.is_file() {
       return Ok(());
    }
+   let target = journal
+      .remember(root, kit, target)
+      .ok_or_else(|| format!("refusing to write outside the kit: {}", target.display()))?;
    if let Some(parent) = target.parent() {
       fs::create_dir_all(parent).map_err(|error| error.to_string())?;
    }
-   journal.remember(root, target);
    fs::copy(source, target).map_err(|error| error.to_string())?;
    Ok(())
 }
@@ -708,11 +732,19 @@ fn edit_list_line(text: &mut String, key: &str, token: &str, present: bool) {
    *text = output;
 }
 
-fn patch_ini(journal: &mut Journal, root: &Path, path: &Path, key: &str, token: &str, present: bool) -> Result<(), String> {
-   journal.remember(root, path);
-   let mut text = fs::read_to_string(path).unwrap_or_default();
+fn patch_ini(journal: &mut Journal, root: &Path, kit: &Path, path: &Path, key: &str, token: &str, present: bool) -> Result<(), String> {
+   let path = journal
+      .remember(root, kit, path)
+      .ok_or_else(|| format!("refusing to edit outside the kit: {}", path.display()))?;
+   // "missing" and "unreadable" are not the same: writing back a default for a
+   // locked preset would wipe everything but the one edited line.
+   let mut text = match fs::read_to_string(&path) {
+      Ok(text) => text,
+      Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+      Err(error) => return Err(format!("could not read {}: {error}", path.display())),
+   };
    edit_list_line(&mut text, key, token, present);
-   fs::write(path, text).map_err(|error| error.to_string())
+   fs::write(&path, text).map_err(|error| error.to_string())
 }
 
 fn kit_preset(kit: &Path) -> PathBuf {
@@ -730,7 +762,7 @@ fn set_technique(kit: &Path, enabled: bool) -> Result<(), String> {
       return Err(format!("{} is missing", preset.display()));
    }
    let mut journal = Journal::load(&root);
-   patch_ini(&mut journal, &root, &preset, "Techniques", TECHNIQUE, enabled)?;
+   patch_ini(&mut journal, &root, kit, &preset, "Techniques", TECHNIQUE, enabled)?;
    journal.save(&root);
    Ok(())
 }
@@ -751,29 +783,31 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
    }
 
    let mut journal = Journal::load(&root);
-   copy_journaled(&mut journal, &root, &addon, &kit.join("dlss5-feed.addon64"))?;
+   copy_journaled(&mut journal, &root, kit, &addon, &kit.join("dlss5-feed.addon64"))?;
    copy_journaled(
       &mut journal,
       &root,
+      kit,
       &effect,
       &kit.join("prismshade-shaders").join("Shaders").join("DLSS5_Feed.fx"),
    )?;
 
    let neural = neural_dir(&root).join("OptiScaler.dll");
    if neural.is_file() {
-      copy_journaled(&mut journal, &root, &neural, &kit.join("winmm.dll"))?;
+      copy_journaled(&mut journal, &root, kit, &neural, &kit.join("winmm.dll"))?;
       let ini = kit.join("OptiScaler.ini");
-      journal.remember(&root, &ini);
-      // A fresh OptiScaler reads what it knows and fills the rest; these are the two
-      // keys without which the neural pass is off.
-      let _ = fs::write(
-         &ini,
-         "[DlssNr]\nEnabled=true\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
-      );
+      if let Some(ini) = journal.remember(&root, kit, &ini) {
+         // A fresh OptiScaler reads what it knows and fills the rest; these are the two
+         // keys without which the neural pass is off.
+         let _ = fs::write(
+            &ini,
+            "[DlssNr]\nEnabled=true\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
+         );
+      }
    }
 
    for runtime in RUNTIMES {
-      copy_journaled(&mut journal, &root, &files_dir(&root).join(runtime), &kit.join(runtime))?;
+      copy_journaled(&mut journal, &root, kit, &files_dir(&root).join(runtime), &kit.join(runtime))?;
    }
 
    journal.save(&root);
@@ -781,7 +815,7 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
    let exists = kit_engine_ini(kit).is_file();
    if exists {
       let mut journal = Journal::load(&root);
-      patch_ini(&mut journal, &root, &kit_engine_ini(kit), "PreprocessorDefinitions", MV_DEFINITION, true)?;
+      patch_ini(&mut journal, &root, kit, &kit_engine_ini(kit), "PreprocessorDefinitions", MV_DEFINITION, true)?;
       journal.save(&root);
    }
 
@@ -791,23 +825,37 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
 
 pub fn remove(kit: &Path) -> Result<DlssStatus, String> {
    let root = root()?;
-   let journal = Journal::load(&root);
+   remove_journal(kit, &root);
+   Ok(status(Some(kit)))
+}
+
+// Undoes what install() wrote. An entry is followed only after it resolves
+// inside the kit (a target) or root\backup (a backup): the journal is a file the
+// person's own medium-integrity processes can edit.
+fn remove_journal(kit: &Path, root: &Path) {
+   let journal = Journal::load(root);
+   let backups = root.join("backup");
 
    for entry in journal.entries.iter().rev() {
-      let target = PathBuf::from(&entry.target);
+      let Some(target) = contained(Path::new(&entry.target), kit) else {
+         eprintln!("dlss5: dropping journal entry outside the kit: {}", entry.target);
+         continue;
+      };
       match &entry.backup {
-         Some(backup) if Path::new(backup).is_file() => {
-            let _ = fs::copy(backup, &target);
-         }
-         _ => {
+         Some(backup) => match contained(Path::new(backup), &backups).filter(|path| path.is_file()) {
+            Some(backup) => {
+               let _ = fs::copy(backup, &target);
+            }
+            None => eprintln!("dlss5: dropping journal backup outside {}: {backup}", backups.display()),
+         },
+         None => {
             let _ = fs::remove_file(&target);
          }
       }
    }
 
-   let _ = fs::remove_file(journal_path(&root));
-   let _ = fs::remove_dir_all(root.join("backup"));
-   Ok(status(Some(kit)))
+   let _ = fs::remove_file(journal_path(root));
+   let _ = fs::remove_dir_all(backups);
 }
 
 pub fn set_enabled(kit: &Path, enabled: bool) -> Result<DlssStatus, String> {
@@ -1029,5 +1077,71 @@ mod tests {
       assert!(!text.contains("PreprocessorDefinitions"));
       edit_list_line(&mut text, "PreprocessorDefinitions", MV_DEFINITION, true);
       assert!(text.contains("PreprocessorDefinitions=DLSS5_MV_PROVIDER=5"));
+   }
+
+   fn scratch(name: &str) -> PathBuf {
+      let folder = std::env::temp_dir().join(format!("prismshade-dlss5-{name}-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&folder);
+      fs::create_dir_all(&folder).unwrap();
+      folder
+   }
+
+   #[test]
+   fn a_path_is_contained_only_under_its_root() {
+      let base = scratch("contained");
+      let root = base.join("root");
+      fs::create_dir_all(root.join("sub")).unwrap();
+      fs::write(root.join("sub/file.txt"), "x").unwrap();
+      fs::write(base.join("outside.txt"), "x").unwrap();
+
+      assert!(contained(&root.join("sub/file.txt"), &root).is_some());
+      // A file that does not exist yet is checked by its parent.
+      assert!(contained(&root.join("sub/new.txt"), &root).is_some());
+      assert!(contained(&base.join("outside.txt"), &root).is_none());
+      assert!(contained(&root.join("sub/../sub/file.txt"), &root).is_some());
+      assert!(contained(&root.join("..").join("outside.txt"), &root).is_none());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn a_journal_entry_outside_the_kit_is_not_followed() {
+      let base = scratch("journal");
+      let kit = base.join("kit");
+      let root = base.join("dlss5");
+      let backups = root.join("backup");
+      fs::create_dir_all(&kit).unwrap();
+      fs::create_dir_all(&backups).unwrap();
+      fs::write(kit.join("engine.ini"), "current").unwrap();
+      fs::write(kit.join("inside.ini"), "current").unwrap();
+      fs::write(backups.join("0-engine.ini.bak"), "original").unwrap();
+      let outside = base.join("outside.txt");
+      fs::write(&outside, "not ours").unwrap();
+
+      let journal = Journal {
+         entries: vec![
+            JournalEntry { target: outside.to_string_lossy().to_string(), backup: None },
+            JournalEntry {
+               target: kit.join("engine.ini").to_string_lossy().to_string(),
+               backup: Some(backups.join("0-engine.ini.bak").to_string_lossy().to_string()),
+            },
+            JournalEntry {
+               target: kit.join("inside.ini").to_string_lossy().to_string(),
+               backup: Some(base.join("not-a-backup").to_string_lossy().to_string()),
+            },
+         ],
+      };
+      journal.save(&root);
+
+      remove_journal(&kit, &root);
+
+      assert!(outside.is_file(), "a file outside the kit was deleted");
+      assert_eq!(fs::read_to_string(kit.join("engine.ini")).unwrap(), "original");
+      assert_eq!(
+         fs::read_to_string(kit.join("inside.ini")).unwrap(),
+         "current",
+         "a target whose backup is outside the backup folder was deleted"
+      );
+      assert!(!journal_path(&root).exists());
+      let _ = fs::remove_dir_all(&base);
    }
 }

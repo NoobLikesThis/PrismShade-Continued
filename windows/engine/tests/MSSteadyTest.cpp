@@ -67,6 +67,54 @@ bool create_device(ComPtr<ID3D11Device> &device, ComPtr<ID3D11DeviceContext> &co
    return SUCCEEDED(result);
 }
 
+ComPtr<IDXGISwapChain> create_swapchain(ID3D11Device *device, HWND *out_window, uint32_t size) {
+   WNDCLASSEXW window_class = {};
+   window_class.cbSize = sizeof(window_class);
+   window_class.lpfnWndProc = DefWindowProcW;
+   window_class.hInstance = GetModuleHandleW(nullptr);
+   window_class.lpszClassName = L"PrismSteadyTest";
+   RegisterClassExW(&window_class);
+
+   HWND window = CreateWindowExW(0, window_class.lpszClassName, L"steady", WS_POPUP, 0, 0,
+                                 static_cast<int>(size), static_cast<int>(size), nullptr, nullptr,
+                                 window_class.hInstance, nullptr);
+
+   if (window == nullptr) {
+      return nullptr;
+   }
+
+   *out_window = window;
+
+   ComPtr<IDXGIDevice> dxgi_device;
+   ComPtr<IDXGIAdapter> adapter;
+   ComPtr<IDXGIFactory> factory;
+
+   if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgi_device.GetAddressOf())))
+       || FAILED(dxgi_device->GetAdapter(adapter.GetAddressOf()))
+       || FAILED(adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf())))) {
+      return nullptr;
+   }
+
+   DXGI_SWAP_CHAIN_DESC description = {};
+   description.BufferCount = 1;
+   description.BufferDesc.Width = size;
+   description.BufferDesc.Height = size;
+   description.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
+   description.OutputWindow = window;
+   description.SampleDesc.Count = 1;
+   description.Windowed = TRUE;
+   description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+
+   ComPtr<IDXGISwapChain> swapchain;
+
+   if (FAILED(factory->CreateSwapChain(device, &description, swapchain.GetAddressOf()))) {
+      return nullptr;
+   }
+
+   return swapchain;
+}
+
 uint16_t float_to_half(float value) {
    uint32_t bits = 0;
    std::memcpy(&bits, &value, sizeof(bits));
@@ -279,6 +327,32 @@ ComPtr<ID3D11Texture2D> create_depth(ID3D11Device *device, uint32_t width, uint3
                          width * static_cast<UINT>(sizeof(float)));
 }
 
+// A depth-stencil buffer in the format most games actually use. The steady
+// module must map it to its packed SRV format instead of falling back to sky.
+ComPtr<ID3D11Texture2D> create_d24_depth(ID3D11Device *device, ID3D11DeviceContext *context,
+                                       uint32_t width, uint32_t height,
+                                       const std::vector<float> &depths) {
+   std::vector<uint32_t> packed(depths.size());
+
+   for (size_t index = 0; index < depths.size(); ++index) {
+      const uint32_t value = static_cast<uint32_t>(std::lround(
+         std::clamp(depths[index], 0.0f, 1.0f) * 16777215.0f));
+      packed[index] = value << 8;  // depth in the high 24 bits, stencil below
+   }
+
+   ComPtr<ID3D11Texture2D> texture = create_texture(
+      device, width, height, DXGI_FORMAT_R24G8_TYPELESS,
+      D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE, nullptr, 0);
+
+   // A depth-stencil resource does not take initial data through the desc.
+   if (texture != nullptr && context != nullptr) {
+      context->UpdateSubresource(texture.Get(), 0, nullptr, packed.data(),
+                                 width * static_cast<UINT>(sizeof(uint32_t)), 0);
+   }
+
+   return texture;
+}
+
 bool read_pixel(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *texture,
                 uint32_t x, uint32_t y, float rgba[4]) {
    D3D11_TEXTURE2D_DESC desc = {};
@@ -483,6 +557,108 @@ int main() {
             "foreground not darkened across the edge");
    }
 
+   // --- the same edge through a D24S8 depth buffer ---
+   {
+      const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const float base = 0.4f;
+      const uint32_t edge = kSize / 2;
+      std::vector<float> depths(kSize * kSize, 0.05f);
+
+      for (uint32_t y = 0; y < kSize; ++y) {
+         for (uint32_t x = 0; x < edge; ++x) {
+            depths[static_cast<size_t>(y) * kSize + x] = 0.5f;
+         }
+      }
+
+      ComPtr<ID3D11Texture2D> scene = create_scene(device.Get(), kSize, kSize, format,
+         flat(format, base, base, base, 1.0f));
+      ComPtr<ID3D11Texture2D> depth = create_d24_depth(device.Get(), context.Get(), kSize, kSize, depths);
+      check(depth != nullptr, "D24 depth texture created");
+      const std::vector<uint8_t> after_pixels = make_pixels(kSize, kSize, format,
+         [&](uint32_t x, uint32_t, float rgba[4]) {
+            const float contribution = x < edge ? 1.0f : 0.0f;
+            for (int index = 0; index < 3; ++index) {
+               rgba[index] = base + contribution * (base + MSSteadyDemodulationFloor);
+            }
+            rgba[3] = 1.0f;
+         });
+
+      check(run_frame(steady, context.Get(), 5, 12, scene.Get(), format, after_pixels,
+                      depth.Get(), nullptr), "D24 depth frame smoothed");
+
+      float background[4] = {};
+      float foreground[4] = {};
+      check(read_pixel(device.Get(), context.Get(), scene.Get(), edge + 1, kSize / 2, background),
+            "D24 background read back");
+      check(read_pixel(device.Get(), context.Get(), scene.Get(), edge - 2, kSize / 2, foreground),
+            "D24 foreground read back");
+      check(close_to(background[0], base, 0.005f), "D24 background not brightened across the edge");
+      check(close_to(foreground[0], base + (base + MSSteadyDemodulationFloor), 0.005f),
+            "D24 foreground not darkened across the edge");
+   }
+
+   // --- the internal passes must not inherit the caller's blend state ---
+   {
+      const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const float before[4] = {0.5f, 0.4f, 0.3f, 0.25f};
+      const float contribution = 0.3f;
+      float after[4] = {};
+
+      for (int index = 0; index < 3; ++index) {
+         after[index] = before[index] + contribution * (before[index] + MSSteadyDemodulationFloor);
+      }
+
+      after[3] = 0.9f;
+
+      D3D11_BLEND_DESC blend_desc = {};
+      blend_desc.RenderTarget[0].BlendEnable = TRUE;
+      blend_desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+      blend_desc.RenderTarget[0].DestBlend = D3D11_BLEND_ONE;
+      blend_desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+      blend_desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+      blend_desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+      blend_desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+      blend_desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+      ComPtr<ID3D11BlendState> caller_blend;
+      check(SUCCEEDED(device->CreateBlendState(&blend_desc, caller_blend.GetAddressOf())),
+            "caller blend state created");
+      context->OMSetBlendState(caller_blend.Get(), nullptr, 0xFFFFFFFF);
+
+      ComPtr<ID3D11Texture2D> scene = create_scene(device.Get(), kSize, kSize, format,
+         flat(format, before[0], before[1], before[2], before[3]));
+      ComPtr<ID3D11Texture2D> depth = create_depth(device.Get(), kSize, kSize, flat_depth);
+      const std::vector<uint8_t> after_pixels = make_pixels(kSize, kSize, format,
+         [&](uint32_t, uint32_t, float rgba[4]) {
+            rgba[0] = after[0];
+            rgba[1] = after[1];
+            rgba[2] = after[2];
+            rgba[3] = after[3];
+         });
+
+      // Two frames on the same run: the second writes over the first frame's
+      // scratch and history, which is where an inherited blend shows.
+      check(run_frame(steady, context.Get(), 6, 21, scene.Get(), format, after_pixels,
+                      depth.Get(), nullptr), "blended frame smoothed");
+      update_texture(context.Get(), scene.Get(),
+                     flat(format, before[0], before[1], before[2], before[3]));
+      check(run_frame(steady, context.Get(), 6, 21, scene.Get(), format, after_pixels,
+                      depth.Get(), nullptr), "second blended frame smoothed");
+
+      float pixel[4] = {};
+      check(read_centre(device.Get(), context.Get(), scene.Get(), pixel), "blended pixel read back");
+      check(close_to(pixel[0], after[0], 0.002f) && close_to(pixel[1], after[1], 0.002f)
+            && close_to(pixel[2], after[2], 0.002f),
+            "internal passes ignore the caller's blend state");
+      check(close_to(pixel[3], after[3], 0.001f), "blended frame alpha preserved");
+
+      ComPtr<ID3D11BlendState> restored_blend;
+      FLOAT factor[4] = {};
+      UINT mask = 0;
+      context->OMGetBlendState(restored_blend.GetAddressOf(), factor, &mask);
+      check(restored_blend == caller_blend, "caller blend state restored");
+      context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   }
+
    // --- temporal: history blends through the reprojection, resets drop it ---
    {
       const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -547,6 +723,124 @@ int main() {
          check(read_centre(device.Get(), context.Get(), scene.Get(), pixel),
                "format pixel read back");
          check(close_to(pixel[0], after, 0.01f), "apply pipeline rebuilt for the format");
+      }
+   }
+
+   // --- all MRT slots, the scissor rect and the rasterizer come back ---
+   {
+      const DXGI_FORMAT format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      const float before[4] = {0.5f, 0.4f, 0.3f, 0.25f};
+      const float pattern[4] = {0.3f, -0.1f, -0.3f, 0.1f};
+
+      ComPtr<ID3D11Texture2D> scene = create_scene(device.Get(), kSize, kSize, format,
+         flat(format, before[0], before[1], before[2], before[3]));
+      ComPtr<ID3D11Texture2D> depth = create_depth(device.Get(), kSize, kSize, flat_depth);
+      const std::vector<uint8_t> after_pixels = make_pixels(kSize, kSize, format,
+         [&](uint32_t x, uint32_t, float rgba[4]) {
+            const float contribution = pattern[x % 4];
+            for (int index = 0; index < 3; ++index) {
+               rgba[index] = before[index] + contribution * (before[index] + MSSteadyDemodulationFloor);
+            }
+            rgba[3] = 0.9f;
+         });
+
+      ComPtr<ID3D11RenderTargetView> scene_target;
+      ComPtr<ID3D11Texture2D> extra_textures[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT - 1];
+      ComPtr<ID3D11RenderTargetView> extra_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT - 1];
+      ID3D11RenderTargetView *targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      device->CreateRenderTargetView(scene.Get(), nullptr, scene_target.GetAddressOf());
+      targets[0] = scene_target.Get();
+
+      for (size_t index = 0; index < std::size(extra_textures); ++index) {
+         extra_textures[index] = create_texture(device.Get(), kSize, kSize, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                               D3D11_BIND_RENDER_TARGET, nullptr, 0);
+
+         if (extra_textures[index] != nullptr) {
+            device->CreateRenderTargetView(extra_textures[index].Get(), nullptr,
+                                           extra_targets[index].GetAddressOf());
+            targets[index + 1] = extra_targets[index].Get();
+         }
+      }
+
+      const D3D11_RECT scissor = {0, 0, 8, 8};
+
+      D3D11_RASTERIZER_DESC rasterizer_desc = {};
+      rasterizer_desc.FillMode = D3D11_FILL_SOLID;
+      rasterizer_desc.CullMode = D3D11_CULL_NONE;
+      rasterizer_desc.DepthClipEnable = TRUE;
+      rasterizer_desc.ScissorEnable = TRUE;
+      ComPtr<ID3D11RasterizerState> caller_rasterizer;
+      check(SUCCEEDED(device->CreateRasterizerState(&rasterizer_desc,
+                                                   caller_rasterizer.GetAddressOf())),
+            "caller rasterizer state created");
+
+      // The caller's state is what a pass left behind: begin runs first, then
+      // the pass binds, then finish saves and restores.
+      check(steady.begin(7, 31, scene.Get(), kSize, kSize, format, 4), "MRT frame begun");
+      update_texture(context.Get(), scene.Get(), after_pixels);
+      context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, targets, nullptr);
+      context->RSSetScissorRects(1, &scissor);
+      context->RSSetState(caller_rasterizer.Get());
+      check(steady.finish(7, scene.Get(), depth.Get(), nullptr), "MRT frame finished");
+
+      float pixel[4] = {};
+      check(read_centre(device.Get(), context.Get(), scene.Get(), pixel), "MRT pixel read back");
+      check(close_to(pixel[0], before[0], 0.005f), "noise averaged with MRT bound");
+      check(close_to(pixel[1], before[1], 0.005f), "apply ran outside the caller's scissor");
+
+      ID3D11RenderTargetView *restored_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      ComPtr<ID3D11DepthStencilView> restored_depth;
+      context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, restored_targets,
+                                  restored_depth.GetAddressOf());
+      bool targets_match = true;
+
+      for (size_t index = 0; index < std::size(restored_targets); ++index) {
+         targets_match = targets_match && restored_targets[index] == targets[index];
+
+         if (restored_targets[index] != nullptr) {
+            restored_targets[index]->Release();
+         }
+      }
+
+      check(targets_match, "every MRT slot restored");
+
+      UINT scissor_count = 1;
+      D3D11_RECT restored_scissor = {};
+      context->RSGetScissorRects(&scissor_count, &restored_scissor);
+      check(scissor_count == 1 && restored_scissor.left == scissor.left
+            && restored_scissor.top == scissor.top && restored_scissor.right == scissor.right
+            && restored_scissor.bottom == scissor.bottom, "scissor rect restored");
+
+      ComPtr<ID3D11RasterizerState> restored_rasterizer;
+      context->RSGetState(restored_rasterizer.GetAddressOf());
+      check(restored_rasterizer == caller_rasterizer, "rasterizer state restored");
+
+      context->RSSetState(nullptr);
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+   }
+
+   // --- a live swap chain resizes after steady let go of its views ---
+   {
+      HWND window = nullptr;
+      ComPtr<IDXGISwapChain> swapchain = create_swapchain(device.Get(), &window, kSize);
+      check(swapchain != nullptr, "swap chain created for the resize check");
+
+      if (swapchain != nullptr) {
+         ComPtr<ID3D11Texture2D> backbuffer;
+         check(SUCCEEDED(swapchain->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf()))),
+               "swap chain back buffer acquired");
+         check(steady.begin(8, 41, backbuffer.Get(), kSize, kSize, DXGI_FORMAT_R8G8B8A8_UNORM, 4),
+               "steady begun on the swap chain back buffer");
+         backbuffer.Reset();
+
+         steady.release_scene_references();
+         const HRESULT resized = swapchain->ResizeBuffers(1, kSize * 2, kSize,
+                                                        DXGI_FORMAT_R8G8B8A8_UNORM, 0);
+         check(SUCCEEDED(resized), "ResizeBuffers succeeded after release_scene_references");
+      }
+
+      if (window != nullptr) {
+         DestroyWindow(window);
       }
    }
 

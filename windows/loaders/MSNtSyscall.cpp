@@ -125,8 +125,16 @@ bool read_export_rva(const std::uint8_t *image, std::size_t size,
       std::memcpy(&nameRva, image + namesOffset + i * sizeof(DWORD), sizeof(DWORD));
       if (!in_bounds(size, nameRva, 1)) continue;
       const char *name = reinterpret_cast<const char *>(image + nameRva);
+      // The name is read up to the smaller of its terminator and the end of
+      // the file buffer: a crafted export table must not walk past it.
+      const std::size_t nameRoom = size - nameRva;
       bool matches = true;
-      for (std::size_t c = 0; c < 128; ++c) {
+      std::size_t c = 0;
+      for (; c < 128; ++c) {
+         if (c >= nameRoom) {
+            matches = false;
+            break;
+         }
          if (name[c] == '\0' || wanted[c] == '\0') {
             matches = name[c] == wanted[c];
             break;
@@ -136,6 +144,7 @@ bool read_export_rva(const std::uint8_t *image, std::size_t size,
             break;
          }
       }
+      if (c == 128) matches = false;
       if (!matches) continue;
 
       WORD ordinal = 0;
@@ -421,6 +430,22 @@ NtStatus NtSetContextThread(HANDLE thread, PCONTEXT context)
    using Function = NtStatus (NTAPI *)(HANDLE, PCONTEXT);
    const Function function = stub<Function>(Index::SetContextThread);
    return function ? function(thread, context) : kFailure;
+}
+
+// The NtCreateSection stub's syscall number, as resolved from the on-disk
+// ntdll above.  A caller that has to plant a raw syscall stub in another
+// process (the loaders) uses this instead of a number remembered from one
+// Windows build.  Headers are outside this file, so the callers declare it.
+bool create_section_ssn(std::uint32_t *ssn)
+{
+   if (ssn == nullptr || !initialize()) return false;
+   const auto *stubBytes = static_cast<const std::uint8_t *>(
+      g_stubs[static_cast<std::size_t>(Index::CreateSection)]);
+   if (stubBytes == nullptr || stubBytes[3] != 0xB8) return false;
+   std::uint32_t value = 0;
+   std::memcpy(&value, stubBytes + 4, sizeof(value));
+   *ssn = value;
+   return value != 0;
 }
 
 } // namespace prismshade::windows::nt

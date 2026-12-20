@@ -2,6 +2,7 @@
 
 #include "MSEffectIni.h"
 #include "MSEffectRuntime.h"
+#include "MSMenuModel.h"
 #include "MSWindowsHost.h"
 
 #include <wrl/client.h>
@@ -32,12 +33,57 @@ struct CompatHost {
    prism::api::effect_runtime *api_runtime = nullptr;
    std::filesystem::path config_path;
    MSEffectIni config;
+   std::filesystem::file_time_type config_modified{};
+   bool config_loaded = false;
    bool initialized = false;
 };
 
 CompatHost &host() {
    static CompatHost instance;
    return instance;
+}
+
+// PrismShade writes PrismShadeEngine.ini too (its own Settings page, a preset
+// load), so the in-memory copy is only trusted while the file has not moved.
+// Reading it again before a read or a whole-file save keeps this add-on from
+// answering from a stale snapshot or reverting the other writer.
+bool reload_config_if_changed() {
+   CompatHost &state = host();
+
+   if (state.config_path.empty()) {
+      return false;
+   }
+
+   std::error_code error;
+   std::filesystem::file_time_type modified = std::filesystem::last_write_time(state.config_path, error);
+
+   if (error) {
+      // Said once; a file that appears later is picked up by the next read.
+      if (!state.config_loaded) {
+         state.config_loaded = true;
+         std::string line = "PrismShadeEngine.ini could not be read: " + error.message();
+         prism::log::message(prism::log::level::warning, line.c_str());
+      }
+
+      return false;
+   }
+
+   if (state.config_loaded && modified == state.config_modified) {
+      return true;
+   }
+
+   std::string errors;
+   bool loaded = state.config.load(state.config_path, &errors);
+   state.config_modified = modified;
+   state.config_loaded = true;
+
+   if (!loaded) {
+      std::string line = "PrismShadeEngine.ini could not be read";
+      line += errors.empty() ? "." : ": " + errors;
+      prism::log::message(prism::log::level::warning, line.c_str());
+   }
+
+   return loaded;
 }
 
 std::mutex g_log_lock;
@@ -199,6 +245,7 @@ bool get_config_value(api::effect_runtime *, const char *section, const char *ke
       return false;
    }
 
+   reload_config_if_changed();
    std::string stored = host().config.get(section, key);
 
    return copy_string(stored, value, size);
@@ -209,6 +256,7 @@ bool get_config_value(api::effect_runtime *, const char *section, const char *ke
       return false;
    }
 
+   reload_config_if_changed();
    std::string stored = host().config.get(section, key);
 
    if (stored.empty()) {
@@ -225,6 +273,9 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
       return false;
    }
 
+   // Start from what is on disk now, so a whole-file save keeps PrismShade's
+   // own edits rather than writing them back to an older snapshot.
+   reload_config_if_changed();
    host().config.set(section, key, value);
    std::string errors;
 
@@ -236,7 +287,14 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
       host().runtime->set_skip_loading_disabled_effects(_stricmp(value, "1") == 0 || _stricmp(value, "true") == 0);
    }
 
-   return host().config.save(host().config_path, &errors);
+   bool saved = host().config.save(host().config_path, &errors);
+
+   if (saved) {
+      std::error_code error;
+      host().config_modified = std::filesystem::last_write_time(host().config_path, error);
+   }
+
+   return saved;
 }
 
 bool set_config_value(api::effect_runtime *, const char *section, const char *key, bool value) {
@@ -869,9 +927,10 @@ void attach(HWND window, ID3D11Device *device, ID3D11DeviceContext *context, MSE
    static api::effect_runtime runtime_object;
    host().api_runtime = &runtime_object;
    host().config_path = config_path;
-
-   std::string errors;
-   host().config.load(config_path, &errors);
+   host().config_loaded = false;
+   // A missing or unreadable file leaves the defaults, but it is said in the log
+   // instead of looking like a configuration that simply has no keys.
+   reload_config_if_changed();
    tell_overlay_driver_depth(!(runtime != nullptr && runtime->effects_enabled()));
 }
 
@@ -902,13 +961,20 @@ ID3D11Device *device() {
 }
 
 std::uint32_t overlay_key() {
+   reload_config_if_changed();
    std::string stored = host().config.get("INPUT", "KeyOverlay");
 
-   if (stored.empty()) {
-      return 36;
+   if (!stored.empty()) {
+      std::uint32_t key = static_cast<std::uint32_t>(std::strtoul(stored.c_str(), nullptr, 10));
+
+      if (key != 0) {
+         return key;
+      }
    }
 
-   return static_cast<std::uint32_t>(std::strtoul(stored.c_str(), nullptr, 10));
+   // One default for the add-on: the key action table's fallback.
+   return prismshade::menu::key_action_info(
+      static_cast<std::size_t>(prismshade::menu::KeyAction::overlay)).fallback.key;
 }
 
 }  // namespace compat

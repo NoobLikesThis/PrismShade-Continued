@@ -290,6 +290,9 @@ bool DesktopCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, 
    // already handed over.
    const bool imageUpdated = information.LastPresentTime.QuadPart != 0;
    const bool copied = imageUpdated && copy_client(state, resource.Get(), width, height);
+   // DXGI requires the acquired resource released before the frame; holding it
+   // across ReleaseFrame makes the next AcquireNextFrame return INVALID_CALL.
+   resource.Reset();
    state.duplication->ReleaseFrame();
    if (!copied) return false;
 

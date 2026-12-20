@@ -5,7 +5,7 @@ renderer and the effects installer work. Everything here is **not fixed**, with 
 is known about it and what it needs to be fixed properly. Nothing in this list is
 closed by being mentioned; it is a work queue, not a changelog.
 
-> **Current state note (2026-12-19, `new-engine` @ `3fe34be`).** The rest of this
+> **Current state note (2026-12-20, `new-engine` @ `060cb4e`).** The rest of this
 > file is the ReShade-era work queue (written 2026-11-22 and updated through
 > 2026-12-14), kept as history. The current build does not host or install ReShade:
 > - **Own engine and menu:** the overlay loads the own D3D11 FX engine and
@@ -48,6 +48,10 @@ closed by being mentioned; it is a work queue, not a changelog.
 >   no hardware ray tracing. See
 >   [ARCHITECTURE-2026-12-19-new-engine.md](ARCHITECTURE-2026-12-19-new-engine.md)
 >   for the current pipeline and limits.
+> - **Release blocker:** key material is still tracked in the index
+>   (`build-signing.pfx`, `tools/harden/keys/runtime.key`, `dist/harden/runtime.key`).
+>   It must be rotated and removed; `verify_repository.py` warns, and signing uses a
+>   certificate thumbprint from the user's store rather than a PFX export.
 
 Historical orientation after the 2026-12-14 performance fix pass: the live state was
 summarised in "Current after 2026-12-14 performance fix pass" below; older

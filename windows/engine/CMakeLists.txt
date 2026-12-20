@@ -5,6 +5,11 @@ cmake_minimum_required(VERSION 3.28)
 # engine can be exercised on its own while the host work continues.
 project(PrismEngine LANGUAGES CXX)
 
+# Standalone the engine owns its own testing switch; as a subdirectory the
+# parent's BUILD_TESTING is already cached and this is a no-op.  Without it a
+# release configure (BUILD_TESTING=OFF) still generated a green engine suite.
+include(CTest)
+
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -65,6 +70,8 @@ add_executable(prismfx-compile tools/MSFxCompile.cpp)
 target_link_libraries(prismfx-compile PRIVATE prismfx)
 target_compile_options(prismfx-compile PRIVATE /W4 /permissive-)
 
+if(BUILD_TESTING)
+
 add_executable(prismfx-runtime-test tests/MSRuntimeTest.cpp)
 target_link_libraries(prismfx-runtime-test PRIVATE prismfx)
 target_compile_options(prismfx-runtime-test PRIVATE /W4 /permissive-)
@@ -76,8 +83,6 @@ target_compile_options(prismfx-alignment-test PRIVATE /W4 /permissive-)
 add_executable(prismshade_steady_test tests/MSSteadyTest.cpp)
 target_link_libraries(prismshade_steady_test PRIVATE prismfx)
 target_compile_options(prismshade_steady_test PRIVATE /W4 /permissive-)
-
-enable_testing()
 
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime")
 
@@ -103,3 +108,9 @@ add_test(
 )
 
 add_test(NAME prismshade_steady COMMAND prismshade_steady_test)
+
+set_tests_properties(fx_compile_sample fx_alignment PROPERTIES TIMEOUT 60)
+set_tests_properties(fx_runtime_offscreen PROPERTIES TIMEOUT 300)
+set_tests_properties(prismshade_steady PROPERTIES TIMEOUT 120)
+
+endif()

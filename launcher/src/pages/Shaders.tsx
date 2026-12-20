@@ -45,18 +45,10 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
    }, []);
 
    const groups = useMemo(() => groupEffects(catalog), [catalog]);
-   // An effect is an .fx *file name*, counted once. The catalog lists one entry per
-   // (repository, file), so the same effect carried by three collections read as
-   // three effects - and headers, includes and textures are not effects at all.
-   const effectCount = useMemo(() => {
-      const names = new Set<string>();
-      for (const entry of catalog) {
-         if (!entry.name.toLowerCase().endsWith(".fx")) continue;
-         const file = entry.name.split("/").pop() ?? entry.name;
-         names.add(file.toLowerCase());
-      }
-      return names.size;
-   }, [catalog]);
+   // The catalog is one entry per (repository, effect file), and every entry is a
+   // distinct installable effect. Count entries, not unique file names: the old
+   // unique-name count disagreed with what "Select all" and Install acted on.
+   const effectCount = catalog.length;
    const q = query.trim().toLowerCase();
    const visibleGroups = useMemo(() => groups.map((group) => ({
       group,
