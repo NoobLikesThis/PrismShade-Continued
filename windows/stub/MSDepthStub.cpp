@@ -1860,6 +1860,9 @@ static void CALLBACK sampler_tick(PTP_CALLBACK_INSTANCE, void *, PTP_TIMER)
 
 static void arm_read_only_sampler()
 {
+   // After End closed the pool, a timer created from the stale environment
+   // fires into freed threadpool memory.
+   if (gShuttingDown != 0) return;
    if (gSamplerTimer != nullptr) return;
    gSamplerTimer = CreateThreadpoolTimer(&sampler_tick, nullptr, &gPrivateEnv);
    if (gSamplerTimer == nullptr) return;
@@ -4981,6 +4984,7 @@ static bool underui_ensure_shared(ID3D11Device *device, const UnderUiScene &scen
       colour->Release();
       return false;
    }
+
    gUnderUiGraded = graded;
    gUnderUiGradedSrv = gradedSrv;
    gUnderUiGradedValid = false;
@@ -6376,6 +6380,10 @@ bool attach_swapchain(IDXGISwapChain *swap)
    void **object = *reinterpret_cast<void ***>(swap);
    gOriginalPresent = object[kPresentSlot];
    table[kPresentSlot] = reinterpret_cast<void *>(&hook_present_colour);
+   // Hold the chain while its vptr points at the copy: teardown restores the
+   // vptr through this object, and a chain the client released in the meantime
+   // would turn that restore into a write into freed memory.
+   swap->AddRef();
    InterlockedExchangePointer(reinterpret_cast<void *volatile *>(swap), static_cast<void *>(table));
    gSwapchainTable = table;
    gSwapchainObjectTable = object;
@@ -6400,15 +6408,6 @@ static volatile LONG gFactoryTables = 0;
 static volatile LONG gFactoryHooked = 0;
 static volatile LONG gFactoryAdopted = 0;
 static volatile LONG gFactoryAttempts = 0;
-// Every factory whose vptr was flipped, with the copy we put there and the
-// original table to put back.  The copies are freed in DxCacheEnd: a factory
-// left pointing at a freed copy is the same execute fault the swapchain copy
-// had.
-constexpr unsigned kFactoryTableLimit = 8;
-static void *gFactoryObjects[kFactoryTableLimit] = {};
-static void **gFactoryOriginalTables[kFactoryTableLimit] = {};
-static void **gFactoryCopies[kFactoryTableLimit] = {};
-static unsigned gFactoryCopyCount = 0;
 
 static void publish_factory_counters()
 {
@@ -6453,28 +6452,27 @@ static bool hook_factory(void *factory)
    if (factory == nullptr) return false;
    void **object = *reinterpret_cast<void ***>(factory);
    if (object == nullptr) return false;
-   if (gFactoryCopyCount >= kFactoryTableLimit) return false;
-   void **table = copy_table(factory);
-   if (table == nullptr) return false;
    // Slots 9..13 are the factory create family across IDXGIFactory versions.
    // Each keeps its own original and counter; the passthrough forwards the call
-   // as it was, so this pass can only observe.
+   // as it was, so this pass can only observe.  The slot is patched in the live
+   // table through the delivered syscall stub - the factory object keeps its own
+   // vptr, so nothing the client can validate on the heap object changes and
+   // there is no copied table to restore or free at teardown.
    void *detours[5] = {
       reinterpret_cast<void *>(&stub_factory_slot9),
       reinterpret_cast<void *>(&stub_factory_slot10),
       reinterpret_cast<void *>(&stub_factory_slot11),
       reinterpret_cast<void *>(&stub_factory_slot12),
       reinterpret_cast<void *>(&stub_factory_slot13)};
+   bool patched = false;
    for (int i = 0; i < 5; ++i) {
-      gFactoryOriginals[i] = reinterpret_cast<StubGenericFn>(object[9 + i]);
-      table[9 + i] = detours[i];
+      void *original = nullptr;
+      if (!patch_live_slot(object, static_cast<std::size_t>(9 + i), detours[i], &original))
+         continue;
+      if (original != nullptr) gFactoryOriginals[i] = reinterpret_cast<StubGenericFn>(original);
+      patched = true;
    }
-   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(factory),
-      static_cast<void *>(table));
-   gFactoryObjects[gFactoryCopyCount] = factory;
-   gFactoryOriginalTables[gFactoryCopyCount] = object;
-   gFactoryCopies[gFactoryCopyCount] = table;
-   ++gFactoryCopyCount;
+   if (!patched) return false;
    InterlockedIncrement(&gFactoryHooked);
    return true;
 }
@@ -7142,6 +7140,7 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    if (gPrivatePool != nullptr) {
       CloseThreadpool(gPrivatePool);
       gPrivatePool = nullptr;
+      DestroyThreadpoolEnvironment(&gPrivateEnv);
    }
 
    if (gContextObjectTable != nullptr && gContext != nullptr) {
@@ -7153,25 +7152,18 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    // next Present into `call [freed page + 8*slot]`, which is an execute fault
    // on a non-module address -- the same signature as a wrecked register, from a
    // completely different cause.  Restore first, then release, exactly as the
-   // immediate context above does.
-   if (gSwapchainObject != nullptr && gSwapchainObjectTable != nullptr) {
+   // immediate context above does.  The chain holds a reference taken when its
+   // vptr was flipped, so this object cannot have been destroyed under us.
+   if (gSwapchainObject != nullptr && gSwapchainObjectTable != nullptr
+       && *reinterpret_cast<void **>(gSwapchainObject) == static_cast<void *>(gSwapchainObjectTable)) {
       InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gSwapchainObject),
          static_cast<void *>(gSwapchainObjectTable));
    }
-   // Factory tables: put each factory's own vptr back before freeing the copy,
-   // the same restore-then-release order as the two objects above.  The copy is
-   // only freed once nothing points at it.
-   for (unsigned i = 0; i < gFactoryCopyCount; ++i) {
-      if (gFactoryObjects[i] != nullptr && gFactoryOriginalTables[i] != nullptr) {
-         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gFactoryObjects[i]),
-            static_cast<void *>(gFactoryOriginalTables[i]));
-      }
-      if (gFactoryCopies[i] != nullptr) VirtualFree(gFactoryCopies[i], 0, MEM_RELEASE);
-      gFactoryObjects[i] = nullptr;
-      gFactoryOriginalTables[i] = nullptr;
-      gFactoryCopies[i] = nullptr;
+   if (gSwapchainObjectTable != nullptr && gSwapchainObject != nullptr) {
+      static_cast<IUnknown *>(gSwapchainObject)->Release();
+      gSwapchainObject = nullptr;
    }
-   gFactoryCopyCount = 0;
+   gSwapchainObjectTable = nullptr;
    for (int i = 0; i < 5; ++i) gFactoryOriginals[i] = nullptr;
 
    // The shared depth surface and the selection are used by the sampler timer,

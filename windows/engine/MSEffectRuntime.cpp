@@ -901,6 +901,16 @@ struct MSEffectRuntime::Impl {
    bool distance_attempted = false;
    std::string distance_problem;
 
+   // Under-UI scene colour conversion. The scene target is linear while the
+   // effect chain is authored for the display-referred back buffer; the flag is
+   // set by the under-UI scene render and consumed by one render() call.
+   std::atomic<bool> scene_colour_linear{false};
+   ComPtr<ID3D11VertexShader> scene_colour_vertex_shader;
+   ComPtr<ID3D11PixelShader> scene_encode_pixel_shader;
+   ComPtr<ID3D11PixelShader> scene_decode_pixel_shader;
+   bool scene_colour_ready = false;
+   bool scene_colour_attempted = false;
+
    // PrismShadeRealDepth / PrismShadeMeasuredFov and the measured camera. The
    // camera is written from the render pass while render() runs on its own
    // thread, so the numbers are atomics and the struct has its own lock.
@@ -989,6 +999,9 @@ struct MSEffectRuntime::Impl {
    void encode_depth(const DepthDecoding &decoding, EncodedDepth &entry);
    void prepare_depth_frame();
    void release_distance_resources();
+   bool ensure_scene_colour_pipeline();
+   void draw_scene_colour(ID3D11PixelShader *pixel_shader, ID3D11Texture2D *source,
+                          ID3D11ShaderResourceView *source_view);
    bool technique_reads_depth(const Effect &effect, const Technique &technique) const;
    MSEffectCamera current_camera() const;
    void release_steady();
@@ -1136,6 +1149,11 @@ void MSEffectRuntime::Impl::shutdown() {
    distance_ready = false;
    distance_attempted = false;
    distance_problem.clear();
+   scene_colour_vertex_shader.Reset();
+   scene_encode_pixel_shader.Reset();
+   scene_decode_pixel_shader.Reset();
+   scene_colour_ready = false;
+   scene_colour_attempted = false;
    stencil_texture.Reset();
    stencil_view.Reset();
    stencil_width = 0;
@@ -1864,6 +1882,11 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    // return early below: history from two frames ago must never pass for one.
    steady_serial++;
 
+   // Under-UI scene colour: the flag is set by the scene render only and is
+   // consumed here, so a later over-UI render can never inherit it.
+   const bool sceneConvertRequested =
+      scene_colour_linear.exchange(false, std::memory_order_relaxed);
+
    // One device-state check per frame: after a TDR every draw is a no-op, so
    // stop claiming the effects are loaded and let the host rebuild.
    if (new_frame_count != device_check_frame) {
@@ -1953,6 +1976,19 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    if (!ensure_frame_targets(color, depth)) {
       return;
+   }
+
+   // The under-UI scene is linear while the effect chain is display-referred.
+   // Feed the chain an sRGB-encoded copy and decode the result at the end.  The
+   // flag is only ever set by the under-UI scene render.
+   const bool sceneConvert = sceneConvertRequested
+      && (color_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+          || color_desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
+      && ensure_scene_colour_pipeline();
+
+   if (sceneConvert) {
+      draw_scene_colour(scene_encode_pixel_shader.Get(), color, color_srv.Get());
+      context->CopyResource(color_copy.Get(), color);
    }
 
    // Decide which effects read distance this frame and encode the depth they
@@ -2208,6 +2244,11 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    // stage switch). Their textures are the expensive part; drop them now.
    if (steady != nullptr) {
       steady->trim(steadySmoothing ? static_cast<uint32_t>(steady_runs.size()) : 0u);
+   }
+
+   if (sceneConvert) {
+      context->CopyResource(color_copy.Get(), color);
+      draw_scene_colour(scene_decode_pixel_shader.Get(), color, color_srv.Get());
    }
 
    frames_rendered.fetch_add(1, std::memory_order_relaxed);
@@ -3368,6 +3409,143 @@ void MSEffectRuntime::Impl::release_distance_resources() {
    // A failed compile is retried the next time distance is needed instead of
    // staying dead for the session.
    distance_attempted = false;
+}
+
+// The under-UI scene arrives in the client's linear scene encoding while every
+// effect is authored against the display-referred back buffer.  These shaders
+// apply the same sRGB transfer the hardware would through an _SRGB view, which
+// the 10-bit scene format does not have.  They are only used for the under-UI
+// scene render: the over-UI paths never set the flag.
+bool MSEffectRuntime::Impl::ensure_scene_colour_pipeline() {
+   if (scene_colour_ready) return true;
+   if (scene_colour_attempted) return false;
+
+   scene_colour_attempted = true;
+
+   constexpr char source[] = R"hlsl(
+Texture2D<float4> gSource : register(t0);
+
+struct VSOutput
+{
+    float4 position : SV_Position;
+};
+
+VSOutput FullscreenVS(uint id : SV_VertexID)
+{
+    VSOutput output;
+    output.position = float4((id == 1) ? 3.0 : -1.0, (id == 2) ? 3.0 : -1.0, 0.0, 1.0);
+    return output;
+}
+
+float3 LinearToSrgb(float3 value)
+{
+    value = saturate(value);
+    const float3 low = value * 12.92;
+    const float3 high = 1.055 * pow(max(value, 1e-8), 1.0 / 2.4) - 0.055;
+    return lerp(low, high, step(0.0031308, value));
+}
+
+float3 SrgbToLinear(float3 value)
+{
+    value = saturate(value);
+    const float3 low = value / 12.92;
+    const float3 high = pow((value + 0.055) / 1.055, 2.4);
+    return lerp(low, high, step(0.04045, value));
+}
+
+float4 EncodePS(VSOutput input) : SV_Target
+{
+    const int2 coord = int2(input.position.xy);
+    const float4 value = gSource.Load(int3(coord, 0));
+    return float4(LinearToSrgb(value.rgb), value.a);
+}
+
+float4 DecodePS(VSOutput input) : SV_Target
+{
+    const int2 coord = int2(input.position.xy);
+    const float4 value = gSource.Load(int3(coord, 0));
+    return float4(SrgbToLinear(value.rgb), value.a);
+}
+)hlsl";
+
+   const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
+   ComPtr<ID3DBlob> vertex_blob;
+   ComPtr<ID3DBlob> encode_blob;
+   ComPtr<ID3DBlob> decode_blob;
+   ComPtr<ID3DBlob> error_blob;
+
+   HRESULT result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+                              nullptr, nullptr, "FullscreenVS", "vs_5_0", flags, 0,
+                              vertex_blob.GetAddressOf(), error_blob.GetAddressOf());
+
+   if (FAILED(result) || vertex_blob == nullptr) {
+      return false;
+   }
+
+   error_blob.Reset();
+   result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+                       nullptr, nullptr, "EncodePS", "ps_5_0", flags, 0,
+                       encode_blob.GetAddressOf(), error_blob.GetAddressOf());
+
+   if (FAILED(result) || encode_blob == nullptr) {
+      return false;
+   }
+
+   error_blob.Reset();
+   result = D3DCompile(source, std::strlen(source), "prismfx_scene_colour",
+                       nullptr, nullptr, "DecodePS", "ps_5_0", flags, 0,
+                       decode_blob.GetAddressOf(), error_blob.GetAddressOf());
+
+   if (FAILED(result) || decode_blob == nullptr) {
+      return false;
+   }
+
+   if (FAILED(device->CreateVertexShader(vertex_blob->GetBufferPointer(),
+                vertex_blob->GetBufferSize(), nullptr,
+                scene_colour_vertex_shader.ReleaseAndGetAddressOf()))
+       || FAILED(device->CreatePixelShader(encode_blob->GetBufferPointer(),
+                encode_blob->GetBufferSize(), nullptr,
+                scene_encode_pixel_shader.ReleaseAndGetAddressOf()))
+       || FAILED(device->CreatePixelShader(decode_blob->GetBufferPointer(),
+                decode_blob->GetBufferSize(), nullptr,
+                scene_decode_pixel_shader.ReleaseAndGetAddressOf()))) {
+      return false;
+   }
+
+   scene_colour_ready = true;
+   return true;
+}
+
+void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
+                                              ID3D11Texture2D *source,
+                                              ID3D11ShaderResourceView *source_view) {
+   if (context == nullptr || pixel_shader == nullptr || source == nullptr
+       || source_view == nullptr || backbuffer_rtv == nullptr
+       || rasterizer_state == nullptr || scene_colour_vertex_shader == nullptr) {
+      return;
+   }
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   source->GetDesc(&desc);
+
+   D3D11_VIEWPORT viewport = {};
+   viewport.Width = static_cast<float>(desc.Width);
+   viewport.Height = static_cast<float>(desc.Height);
+   viewport.MaxDepth = 1.0f;
+
+   ID3D11RenderTargetView *target = backbuffer_rtv.Get();
+   context->OMSetRenderTargets(1, &target, nullptr);
+   context->RSSetViewports(1, &viewport);
+   context->RSSetState(rasterizer_state.Get());
+   context->IASetInputLayout(nullptr);
+   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->VSSetShader(scene_colour_vertex_shader.Get(), nullptr, 0);
+   context->PSSetShader(pixel_shader, nullptr, 0);
+   context->PSSetShaderResources(0, 1, &source_view);
+   context->Draw(3, 0);
+
+   ID3D11ShaderResourceView *none = nullptr;
+   context->PSSetShaderResources(0, 1, &none);
 }
 
 void MSEffectRuntime::Impl::encode_depth(const DepthDecoding &decoding, EncodedDepth &entry) {
@@ -5230,6 +5408,10 @@ std::string MSEffectRuntime::steady_status() const {
 void MSEffectRuntime::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
                              double delta_seconds, uint64_t frame_count) {
    impl_->render(color, depth, time_seconds, delta_seconds, frame_count);
+}
+
+void MSEffectRuntime::set_scene_colour_linear(bool linear) {
+   impl_->scene_colour_linear.store(linear, std::memory_order_relaxed);
 }
 
 std::vector<MSEffectTechniqueInfo> MSEffectRuntime::techniques() const {

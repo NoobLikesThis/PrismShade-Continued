@@ -194,6 +194,12 @@ public:
    // the engine started, `delta_seconds` the last frame's duration.
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
                double delta_seconds, uint64_t frame_count);
+   // Marks the next render as the under-UI scene: its colour is linear (HDR
+   // scene target) while effects are authored against the display-referred back
+   // buffer, so the chain is fed an sRGB-encoded copy and its result is decoded
+   // back to linear. Consumed by exactly one render call; the over-UI paths
+   // never set it.
+   void set_scene_colour_linear(bool linear);
 
    std::vector<MSEffectTechniqueInfo> techniques() const;
    bool set_technique_enabled(const std::string &technique, const std::string &effect_file, bool enabled);
