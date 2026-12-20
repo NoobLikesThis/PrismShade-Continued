@@ -693,6 +693,11 @@ struct MSEffectRuntime::Impl {
       DepthDecoding depth_decoding;
       std::string depth_problem;
       bool has_field_of_view = false;
+      // True when the effect consults RESHADE_DEPTH_LINEARIZATION_FAR_PLANE,
+      // i.e. its decode chain turns the depth value into distance. Effects
+      // that sample raw depth without linearizing (e.g. Zeal_RimLight) keep
+      // the raw depth even when Real distances is on.
+      bool linearizes_depth = false;
 
       // Per-frame decisions from prepare_depth_frame, read by the passes,
       // the specials and the constant upload.
@@ -3017,6 +3022,19 @@ void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect) {
 
    effect.depth_decoding = decoding;
    effect.depth_problem = problem;
+   effect.linearizes_depth = false;
+
+   for (const std::pair<std::string, float> &constant : effect.compiled.depth_constants) {
+      if (constant.first == "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE") {
+         effect.linearizes_depth = true;
+      }
+   }
+
+   for (const std::string &name : effect.compiled.unresolved_depth_definitions) {
+      if (name == "RESHADE_DEPTH_LINEARIZATION_FAR_PLANE") {
+         effect.linearizes_depth = true;
+      }
+   }
 }
 
 bool MSEffectRuntime::Impl::ensure_distance_pipeline() {
@@ -3310,7 +3328,8 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
          const Effect &effect = effects[index];
          const bool camera_candidate = measuring && degrees > 0.0f && effect.has_field_of_view;
 
-         if (real_depth || is_depth_of_field_effect(effect.file) || camera_candidate) {
+         if ((real_depth && effect.linearizes_depth) || is_depth_of_field_effect(effect.file)
+             || camera_candidate) {
             if (!ensure_distance_pipeline() && !distance_problem.empty()) {
                errors += "DEPTH encode: " + distance_problem + "\n";
                distance_problem.clear();
@@ -3331,7 +3350,8 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
 
       const bool takes_camera = measuring && degrees > 0.0f && distance_ready
          && effect.depth_problem.empty() && effect.has_field_of_view;
-      const bool reads_distance = real_depth || is_depth_of_field_effect(effect.file) || takes_camera;
+      const bool real_depth_effect = real_depth && effect.linearizes_depth;
+      const bool reads_distance = real_depth_effect || is_depth_of_field_effect(effect.file) || takes_camera;
 
       effect.frame_takes_camera = takes_camera;
       effect.frame_field_of_view = takes_camera ? degrees : 0.0f;
