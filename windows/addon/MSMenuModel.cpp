@@ -19,6 +19,18 @@ const std::vector<std::uint64_t> &EffectList::update(const std::string &preset,
       used_.clear();
    }
 
+   // Handles are only stable until the effects reload: drop the ones the
+   // runtime no longer lists, or a reused handle shows as enabled by itself.
+   std::unordered_set<std::uint64_t> live;
+
+   for (const TechniqueEntry &technique : techniques) {
+      live.insert(technique.id);
+   }
+
+   used_.erase(std::remove_if(used_.begin(), used_.end(), [&live](std::uint64_t id) {
+      return live.find(id) == live.end();
+   }), used_.end());
+
    std::unordered_set<std::uint64_t> used(used_.begin(), used_.end());
 
    for (const TechniqueEntry &technique : techniques) {
@@ -1028,7 +1040,12 @@ DepthSource depth_source(const char *value)
 
    std::string_view text(value);
 
-   return text == "none" ? DepthSource::none : DepthSource::unknown;
+   if (text == "none") return DepthSource::none;
+   if (text == "candidate") return DepthSource::candidate;
+   if (text == "preview") return DepthSource::preview;
+   if (text == "validated") return DepthSource::validated;
+
+   return DepthSource::unknown;
 }
 
 std::string depth_notice(DepthSource source)

@@ -10,6 +10,15 @@ This file replaces the scattered under-UI notes in
 (historical snapshot) and `2026-12-14-colour-depth-alignment.md` (colour/depth
 pairing history, not under-UI). Those files remain as history.
 
+> **Superseded (2026-12-20, `060cb4e`).** This is a snapshot at `f1675b2`, before the
+> audit fixes. Current values differ: the scene handshake is `kUnderUiScene = 0x1FA8`
+> (not `0x1F00`), `kSceneFxApi = 0x1E90` (not `0x1E80`), the heartbeat is stale after
+> 500 ms, the client waits a few milliseconds (not 40+40 ms), done is always written after servicing
+> a request, shared depth is `R32_TYPELESS` filled by `CopyResource` (a single-sample
+> source is never resolved), the camera block is handed off before the scene service,
+> and both rings have 8 slots. `docs/ARCHITECTURE-2026-12-19-new-engine.md` §3.6 is the
+> current description.
+
 ---
 
 ## 1. The one-paragraph version
@@ -525,6 +534,8 @@ stub's own comments:
   by the 2026-12-19 rotating-wrapper pairing (`3fe34be`). It does not describe
   under-UI.
 - `ARCHITECTURE-2026-12-19-new-engine.md`: ring size is now 8, not 5; it has no
-  under-UI section (this document is that section).
+  under-UI section (this document is that section). [2026-12-20: the architecture
+  document was re-baselined at `060cb4e`; it now has an under-UI section (§3.6), so
+  this note is history.]
 - `MSBridgeLayout.h` comments are authoritative for offsets; this document
   mirrors them, it does not replace them.

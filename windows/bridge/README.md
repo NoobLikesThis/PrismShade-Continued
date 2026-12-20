@@ -1,7 +1,7 @@
 # Windows bridge and client handoff
 
 This directory holds the bridge page layout and the older publisher/diagnostic
-sources. On the current `new-engine` path (`3fe34be`, 2026-12-19) the client
+sources. On the current `new-engine` path (`060cb4e`, 2026-12-20) the client
 producer is `windows/stub/MSDepthStub.cpp` (built as `graphics_cache.dll`). See
 [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)
 for the end-to-end flow.
@@ -9,7 +9,11 @@ for the end-to-end flow.
 ## Current path: shared colour and paired depth rings
 
 `MSBridgeLayout.h` is the single bridge-page offset map shared by the stub, the
-overlay and diagnostics.
+overlay and diagnostics. The page is 1 MiB (`kBridgeBytes` in
+`windows/loaders/MSManualMap.cpp`); the page identity is at `0x370` (magic
+`PSRB`, layout version 1, zero accepted as a legacy page). Bring-up bisect
+switches sit at `0x308`..`0x328`, below the identity word, because `0x380`.. are
+shared-depth record fields.
 
 - `MSDepthStub.cpp` is mapped by `prismshade-injector.exe mapdisguised` and its
   hooks are seeded/installed from outside by `patchom` (or by the stub's
@@ -17,12 +21,12 @@ overlay and diagnostics.
   host-allocated bridge page; `%TEMP%\prismshade-bridge-<pid>.txt` holds
   `bridgeBase bridgeSize swapchainObject` so the overlay and `pair-align` can
   find it without touching the client.
-- **Colour ring:** 5 slots of `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` textures.
+- **Colour ring:** 8 slots of `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX` textures.
   The stub acquires/releases key 0 only around its copy (zero timeout when
   scanning for a free slot); the overlay acquires key 0 with a bounded 6 ms wait
   and holds it until its draw has queued its sample, then releases it. Key 0 is
   a plain lock, not a cross-process handoff, so neither side waits on the other.
-- **Depth ring:** 5 plain `D3D11_RESOURCE_MISC_SHARED` single-sample textures,
+- **Depth ring:** 8 plain `D3D11_RESOURCE_MISC_SHARED` single-sample textures,
   matching the colour ring slot count. Single-sample depth is copied with
   `CopyResource`; multisampled depth is resolved by a deferred-context pixel
   shader pass into the shared slot (`resolve_msaa_depth`). The overlay opens the
@@ -44,6 +48,13 @@ overlay and diagnostics.
   and the pair publishes `kSceneViewport` (`0x1E10`); the overlay applies the
   sub-rect in its depth sampling. `kColourWant` (`0x1E38`) lets Present request
   a ring rebuild for a new shape; the OM path performs the creation.
+- **Under-UI and scene service:** `kUnderUi` (`0x1E58`) switch, `kUnderUiAck`
+  (`0x1E60`), `kUnderUiHeartbeat` (`0x1E68`, ms; older than 500 ms is stale), five
+  look floats (`0x1E70`), the scene-FX API (`0x1E90`, 16 words), the camera block
+  (`0x1F40`..`0x1FA0`) and the 8-word scene handshake (`0x1FA8`: request, done,
+  colour handle, depth handle, width, height, format, ready). The scene's shared
+  depth is `R32_TYPELESS` filled by `CopyResource`; a single-sample source is never
+  resolved.
 
 The overlay's bridge reader (`windows/overlay/MSOverlayFeed.cpp`) double-reads
 the colour identity words, GPU handoff words, paired depth handle and colour
@@ -67,7 +78,7 @@ diagnostic route and is not the current launcher path:
 - `MSSharedDepth.cpp` is the shared-depth reader used by the capture fallback.
 - `MSRingLayout.h` and `MSColourRingProtocol.h` describe the host-owned
   three-slot colour ring experiment and Present-completion helpers retained for
-  tests and old paths, not the stub's five-slot bridge rings.
+  tests and old paths, not the stub's eight-slot bridge rings.
 
 The old pipe/thumbnail path exported raw candidate pixels through
 `MSDepthPacket`, not validated geometry or GPU handles; that limitation text is

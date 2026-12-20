@@ -15,7 +15,41 @@ namespace psbridge {
 inline constexpr std::uintptr_t kFaultRecord = 0x760;   // code, rip, info0, info1, tid, count
 inline constexpr std::uintptr_t kFaultRegisters = 0x7A0; // rax..rdi, r12..r15
 inline constexpr std::uintptr_t kFaultStack = 0x800;     // top of the faulting stack
-// 0x900..0x980 is the release-name block written by the host; keep clear.
+// 0x900..0xA00 is the release-name block written by the host; keep clear.
+
+// Bring-up bisect switches.  The injector raises one from its stop-early mode
+// and the stub reads it; they used to live at 0x380/0x390/0x3A0, which are the
+// shared-depth record's own fields, so a depth publish flipped routes and the
+// park flag overwrote the published format word.
+// 0x308..0x330 is the free band between the detour slot and the capture
+// request; 0x350/0x358 are the request's own PSSetShader/clear entries.
+inline constexpr std::uintptr_t kBisectNoTrampoline = 0x308;   // no-trampoline/breakpoint route retired
+inline constexpr std::uintptr_t kBisectInlineOm = 0x310;       // write-patch the OM entry
+inline constexpr std::uintptr_t kBisectParkBeforeWrite = 0x318; // stop before flipping the entry
+inline constexpr std::uintptr_t kBisectEarlyStop = 0x320;      // stop-early stage (was 0x370)
+inline constexpr std::uintptr_t kBisectDecodePark = 0x328;     // decode-only park (was 0x378)
+
+// Page identity.  The stub, the overlay and the runtime are separate binaries
+// built at different times, so a reader must be able to tell a page written by
+// another layout from its own.  Low 32 bits are a magic, high 32 the layout
+// version; zero means a build that predates the word and is accepted as legacy.
+inline constexpr std::uintptr_t kBridgeIdentity = 0x370; // u64
+inline constexpr std::uint32_t kBridgeMagic = 0x42525350; // "PSRB"
+inline constexpr std::uint32_t kBridgeLayoutVersion = 1;
+inline constexpr std::uint64_t kBridgeIdentityValue =
+   static_cast<std::uint64_t>(kBridgeMagic)
+   | (static_cast<std::uint64_t>(kBridgeLayoutVersion) << 32);
+
+// True when the page at `base` was written by a layout this build understands.
+// Zero is a page from a build that predates the word and is accepted as legacy;
+// any other value must match exactly.
+inline bool bridge_identity_ok(std::uintptr_t base, std::size_t size)
+{
+   if (base == 0 || size < kBridgeIdentity + sizeof(std::uint64_t)) return false;
+   const std::uint64_t value =
+      *reinterpret_cast<volatile const std::uint64_t *>(base + kBridgeIdentity);
+   return value == 0 || value == kBridgeIdentityValue;
+}
 
 inline constexpr std::uintptr_t kFactoryCounters = 0xB00; // 4 x u64: tables, hooked, adopted, attempts
 inline constexpr std::uintptr_t kFactorySlots = 0xB20;    // 5 x u64: calls on factory slots 9..13
@@ -150,7 +184,9 @@ inline constexpr std::uintptr_t kUnderUiParams = 0x1E70; // 5 x f32
 // this bridge page: [0] magic 0x50534658, [1] set_device, [2] grade,
 // [3] release, [4] shutdown, [5] uses_depth, [6] ready (0 loading, 1 ready,
 // 2 failed), [7] status, [8..15] reserved.
-inline constexpr std::uintptr_t kSceneFxApi = 0x1E80; // 16 x u64
+// 0x1E90, not 0x1E80: the five under-UI params end at 0x1E84 and used to share
+// their last four bytes with this block's magic word.
+inline constexpr std::uintptr_t kSceneFxApi = 0x1E90; // 16 x u64
 inline constexpr std::uintptr_t kScenePresetPath = 0x20000; // wchar_t[520]
 inline constexpr std::uintptr_t kSceneFxError = 0x21000;    // char[512]
 inline constexpr std::size_t kScenePresetPathChars = 520;
@@ -163,7 +199,9 @@ inline constexpr std::size_t kSceneFxErrorChars = 512;
 // [2] shared colour handle, [3] shared depth handle
 // [4] width, [5] height, [6] colour DXGI format
 // [7] ready (overlay writes 1 when its engine is loaded and under-UI is on)
-inline constexpr std::uintptr_t kUnderUiScene = 0x1F00; // 8 x u64
+// 0x1FA8: the free tail of the first page after the camera block.  It sat at
+// 0x1F00, which the scene-FX block now needs for its full sixteen words.
+inline constexpr std::uintptr_t kUnderUiScene = 0x1FA8; // 8 x u64
 // Measured game camera published by the client stub for FX camera following and
 // steady-effects reprojection. 17 x f32 at kCamera: worldToView row-major 3x4
 // (12 floats), then projectionX, projectionY, nearPlane, verticalFovRadians,
@@ -182,12 +220,32 @@ inline constexpr std::uintptr_t kCameraSequence = 0x1F98; // u64: odd while writ
 inline constexpr std::uintptr_t kCameraWanted = 0x1FA0; // u64: overlay request (0/1)
 static_assert(kPairDebug + 2 * sizeof(std::uint64_t) <= kUnderUi,
    "the pair debug words overlap the under-UI switch");
-static_assert(kUnderUiParams + 5 * sizeof(float) <= 0x2000,
-   "the under-UI words run past the bridge page");
-static_assert(kSceneFxApi + 16 * sizeof(std::uint64_t) <= 0x2000,
-   "the scene module API runs past the bridge page");
-static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= kCamera,
-   "the under-UI scene handshake overlaps the camera block");
+static_assert(kUnderUi + sizeof(std::uint64_t) <= kUnderUiAck,
+   "the under-UI switch overlaps its ack");
+static_assert(kUnderUiAck + sizeof(std::uint64_t) <= kUnderUiHeartbeat,
+   "the under-UI ack overlaps the heartbeat");
+static_assert(kUnderUiHeartbeat + sizeof(std::uint64_t) <= kUnderUiParams,
+   "the under-UI heartbeat overlaps the params");
+static_assert(kUnderUiParams + 5 * sizeof(float) <= kSceneFxApi,
+   "the under-UI params overlap the scene module API");
+static_assert(kSceneFxApi + 16 * sizeof(std::uint64_t) <= kCamera,
+   "the scene module API overlaps the camera block");
+static_assert(kBisectNoTrampoline + sizeof(std::uint64_t) <= kBisectInlineOm,
+   "the bisect switches overlap each other");
+static_assert(kBisectInlineOm + sizeof(std::uint64_t) <= kBisectParkBeforeWrite,
+   "the bisect switches overlap each other");
+static_assert(kBisectParkBeforeWrite + sizeof(std::uint64_t) <= kBisectEarlyStop,
+   "the bisect switches overlap each other");
+static_assert(kBisectEarlyStop + sizeof(std::uint64_t) <= kBisectDecodePark,
+   "the bisect switches overlap each other");
+// 0x330 is BridgeCaptureOffset (MSDepthPacket.h), the start of the capture
+// request; this header does not include that one, so the bound is literal.
+static_assert(kBisectDecodePark + sizeof(std::uint64_t) <= 0x330,
+   "the bisect switches overlap the capture request");
+static_assert(kBisectParkBeforeWrite + sizeof(std::uint64_t) <= kBridgeIdentity,
+   "a bisect switch overlaps the page identity");
+static_assert(kBridgeIdentity + sizeof(std::uint64_t) <= 0x380,
+   "the page identity overlaps the shared-depth record");
 static_assert(kCamera + 17 * sizeof(float) <= kCameraValid,
    "the camera floats overlap the camera flags");
 static_assert(kCameraValid + sizeof(std::uint64_t) <= kCameraTick,
@@ -196,8 +254,10 @@ static_assert(kCameraTick + sizeof(std::uint64_t) <= kCameraSequence,
    "the camera tick overlaps its sequence");
 static_assert(kCameraSequence + sizeof(std::uint64_t) <= kCameraWanted,
    "the camera sequence overlaps the wanted flag");
-static_assert(kCameraWanted + sizeof(std::uint64_t) <= 0x2000,
-   "the camera block runs past the bridge page");
+static_assert(kCameraWanted + sizeof(std::uint64_t) <= kUnderUiScene,
+   "the camera block overlaps the under-UI scene handshake");
+static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= 0x2000,
+   "the under-UI scene handshake runs past the bridge page");
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

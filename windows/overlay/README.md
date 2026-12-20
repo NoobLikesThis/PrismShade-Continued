@@ -1,6 +1,6 @@
 # Windows PrismShade overlay host
 
-> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** On the supported path the
+> **Current version (2026-12-20, `new-engine` @ `060cb4e`).** On the supported path the
 > launcher starts the overlay; the mapped client stub (`graphics_cache.dll`) publishes
 > client colour and paired depth through the bridge page, and the overlay imports that
 > pair, hosts the own D3D11 engine (`PrismShadeEngine.dll` / kit `dxgi.dll`) and calls

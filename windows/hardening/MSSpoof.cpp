@@ -3,7 +3,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <string>
+#include <vector>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -36,9 +39,13 @@ struct Sealed {
    std::size_t length = 0;
    std::uint8_t key = 0;
 
-   constexpr Sealed(const char *text, std::size_t size, std::uint8_t mask) : length(size), key(mask)
+   // The size comes from the literal, so a string longer than the buffer is a
+   // compile error instead of an out-of-bounds read in open().
+   template <std::size_t Size>
+   constexpr Sealed(const char (&text)[Size], std::uint8_t mask) : length(Size - 1), key(mask)
    {
-      for (std::size_t at = 0; at < size && at < sizeof(data); ++at) {
+      static_assert(Size - 1 <= sizeof(data), "sealed string does not fit its buffer");
+      for (std::size_t at = 0; at < length; ++at) {
          data[at] = static_cast<char>(static_cast<std::uint8_t>(text[at]) ^ mask);
       }
    }
@@ -54,9 +61,9 @@ struct Sealed {
    }
 };
 
-constexpr Sealed kNoDebugger{"refusing to run: debugger", sizeof("refusing to run: debugger") - 1, 0x5A};
-constexpr Sealed kNoPatch{"refusing to run: image changed", sizeof("refusing to run: image changed") - 1, 0x33};
-constexpr Sealed kNoHook{"refusing to run: hooked", sizeof("refusing to run: hooked") - 1, 0x47};
+constexpr Sealed kNoDebugger{"refusing to run: debugger", 0x5A};
+constexpr Sealed kNoPatch{"refusing to run: image changed", 0x33};
+constexpr Sealed kNoHook{"refusing to run: hooked", 0x47};
 
 std::FILE *g_log = nullptr;
 
@@ -94,17 +101,22 @@ void block_dumpers()
          lower[index] = static_cast<char>(std::tolower(static_cast<unsigned char>(module[index])));
       }
       if (std::strstr(lower, "dbghelp") == nullptr) continue;
-      auto *thunks = reinterpret_cast<IMAGE_THUNK_DATA *>(base + (descriptor->FirstThunk != 0
-         ? descriptor->FirstThunk : descriptor->OriginalFirstThunk));
-      for (; thunks->u1.Function != 0; ++thunks) {
-         if (thunks->u1.Ordinal != 0) continue;
+      // Names come from the unbound table (OriginalFirstThunk); the bound table
+      // (FirstThunk) holds resolved addresses and is only where the patch lands,
+      // addressed by the same index. A module with no name table cannot be
+      // identified safely and is skipped.
+      if (descriptor->OriginalFirstThunk == 0 || descriptor->FirstThunk == 0) continue;
+      auto *names = reinterpret_cast<IMAGE_THUNK_DATA *>(base + descriptor->OriginalFirstThunk);
+      auto *thunks = reinterpret_cast<IMAGE_THUNK_DATA *>(base + descriptor->FirstThunk);
+      for (std::size_t index = 0; names[index].u1.Function != 0; ++index) {
+         if ((names[index].u1.Ordinal & IMAGE_ORDINAL_FLAG) != 0) continue;
          const auto *name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME *>(
-            base + static_cast<std::size_t>(thunks->u1.AddressOfData));
+            base + static_cast<std::size_t>(names[index].u1.AddressOfData));
          if (std::strcmp(reinterpret_cast<const char *>(name->Name), "MiniDumpWriteDump") != 0) continue;
          DWORD previous = 0;
-         if (VirtualProtect(&thunks->u1.Function, sizeof(void *), PAGE_READWRITE, &previous)) {
-            thunks->u1.Function = reinterpret_cast<ULONG_PTR>(&no_minidump);
-            VirtualProtect(&thunks->u1.Function, sizeof(void *), previous, &previous);
+         if (VirtualProtect(&thunks[index].u1.Function, sizeof(void *), PAGE_READWRITE, &previous)) {
+            thunks[index].u1.Function = reinterpret_cast<ULONG_PTR>(&no_minidump);
+            VirtualProtect(&thunks[index].u1.Function, sizeof(void *), previous, &previous);
          }
       }
    }
@@ -261,11 +273,12 @@ void clear_hardware_breakpoints()
 // The loader is done with the headers by the time this runs, so a dump taken after
 // it has no section table, no imports and no entry point to point a disassembler at.
 //
-// One entry has to survive: the TLS directory. ntdll reads it from the image headers
-// every time a thread starts, and a process whose headers are gone cannot create
-// another thread - the controller threw "resource unavailable" on its first worker
-// because of exactly that. The TLS directory goes back into the zeroed page; nothing
-// else does.
+// Two entries have to survive: the TLS directory and the exception directory. ntdll
+// reads TLS from the image headers every time a thread starts, and a process whose
+// headers are gone cannot create another thread - the controller threw "resource
+// unavailable" on its first worker because of exactly that. The exception directory
+// is what RtlLookupFunctionEntry reads to unwind, so without it a caught exception
+// becomes process death. Those two go back into the zeroed page; nothing else does.
 void erase_headers()
 {
    auto base = reinterpret_cast<unsigned char *>(GetModuleHandleW(nullptr));
@@ -302,6 +315,11 @@ void erase_headers()
       ? reinterpret_cast<IMAGE_OPTIONAL_HEADER64 *>(optional)->ImageBase
       : reinterpret_cast<IMAGE_OPTIONAL_HEADER32 *>(optional)->ImageBase;
    const IMAGE_DATA_DIRECTORY tls = directories[IMAGE_DIRECTORY_ENTRY_TLS];
+   // RtlLookupFunctionEntry reads this from the headers on every throw, so a
+   // wiped exception directory turns a caught C++ exception into process death
+   // - the controller's try starts right after apply(). Preserved beside TLS;
+   // a live throw/catch after the wipe is still the confirmation this waits on.
+   const IMAGE_DATA_DIRECTORY exception = directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
 
    SYSTEM_INFO info{};
    GetSystemInfo(&info);
@@ -338,6 +356,7 @@ void erase_headers()
    auto freshDirectories = reinterpret_cast<IMAGE_DATA_DIRECTORY *>(
       reinterpret_cast<unsigned char *>(&freshNt->OptionalHeader) + (sixtyFour ? 112 : 96));
    freshDirectories[IMAGE_DIRECTORY_ENTRY_TLS] = tls;
+   freshDirectories[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = exception;
 
    FlushInstructionCache(GetCurrentProcess(), base, page);
 
@@ -345,14 +364,50 @@ void erase_headers()
    VirtualProtect(base, page, previous, &ignored);
 }
 
+// Another user's process, a service, or a copy in another session is not this
+// person's session and is never touched.
+bool same_session(DWORD pid)
+{
+   DWORD session = 0;
+   DWORD own = 0;
+   if (!ProcessIdToSessionId(pid, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &own)) return false;
+   return session == own;
+}
+
+// True when the process's full image path sits in `kit`. The name in a snapshot
+// is only a hint: two installs of the same app share it, and only one is ours.
+bool same_kit(HANDLE process, const std::wstring &kit)
+{
+   wchar_t path[32768]{};
+   DWORD length = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
+   if (!QueryFullProcessImageNameW(process, 0, path, &length) || length == 0) return false;
+   const wchar_t *slash = wcsrchr(path, L'\\');
+   if (slash == nullptr) return false;
+   const std::wstring folder(path, static_cast<std::size_t>(slash - path));
+   return _wcsicmp(folder.c_str(), kit.c_str()) == 0;
+}
+
 // One exit for every reason, so a patcher cannot tell from the outside which check
 // fired - and so there is no single branch that says "this is the debugger test".
 // The person's app is the launcher; a refusal must take it with us rather than
-// leave a window saying the engine stopped. Only images that are ours are touched,
-// and the current process is always skipped.
+// leave a window saying the engine stopped. Only images that are ours are touched:
+// the same kit folder, the same session, and connected to this process's parent
+// chain - the current process is always skipped.
 void close_host_app()
 {
    const DWORD self = GetCurrentProcessId();
+   wchar_t own[32768]{};
+   const DWORD ownLength = GetModuleFileNameW(nullptr, own, static_cast<DWORD>(sizeof(own) / sizeof(own[0])));
+   if (ownLength == 0 || ownLength >= sizeof(own) / sizeof(own[0])) return;
+   std::wstring kit(own, ownLength);
+   const std::size_t slash = kit.find_last_of(L"\\/");
+   if (slash == std::wstring::npos) return;
+   kit.resize(slash);
+
+   struct Candidate { DWORD pid; DWORD parent; bool linked; };
+   std::vector<Candidate> candidates;
+   DWORD selfParent = 0;
+
    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
    if (snapshot == INVALID_HANDLE_VALUE) return;
 
@@ -360,17 +415,45 @@ void close_host_app()
    entry.dwSize = sizeof(entry);
    if (Process32FirstW(snapshot, &entry)) {
       do {
-         if (entry.th32ProcessID == self) continue;
+         if (entry.th32ProcessID == self) { selfParent = entry.th32ParentProcessID; continue; }
          if (_wcsicmp(entry.szExeFile, L"PrismShade.exe") != 0
             && _wcsicmp(entry.szExeFile, L"injector.exe") != 0) continue;
-         HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE, entry.th32ProcessID);
-         if (process != nullptr) {
-            TerminateProcess(process, 0);
-            CloseHandle(process);
-         }
+         if (!same_session(entry.th32ProcessID)) continue;
+         HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+         if (process == nullptr) continue;
+         const bool ours = same_kit(process, kit);
+         CloseHandle(process);
+         if (!ours) continue;
+         candidates.push_back({entry.th32ProcessID, entry.th32ParentProcessID, false});
       } while (Process32NextW(snapshot, &entry));
    }
    CloseHandle(snapshot);
+
+   // Parent link: a same-named image in the kit is ours only when it hangs off
+   // this process's own tree. Two independent copies of the app from one install
+   // do not take each other down.
+   for (bool changed = true; changed;) {
+      changed = false;
+      for (auto &candidate : candidates) {
+         if (candidate.linked) continue;
+         bool linked = candidate.parent == self || candidate.parent == selfParent;
+         for (const auto &other : candidates) {
+            if (!other.linked) continue;
+            if (candidate.parent == other.pid || other.parent == candidate.pid) { linked = true; break; }
+         }
+         if (linked) { candidate.linked = true; changed = true; }
+      }
+   }
+
+   for (const auto &candidate : candidates) {
+      if (!candidate.linked) continue;
+      HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+         FALSE, candidate.pid);
+      if (process == nullptr) continue;
+      // The pid can be reused between the snapshot and this open.
+      if (same_kit(process, kit)) TerminateProcess(process, 1);
+      CloseHandle(process);
+   }
 }
 
 [[noreturn]] void refuse(const std::string &why)
@@ -386,7 +469,8 @@ void close_host_app()
    // cannot be left half up with the engine killed underneath it.
    close_host_app();
    Sleep(300 + (GetTickCount() % 200));
-   ExitProcess(0);
+   // Nonzero: a refusal must not look like a clean exit to the launcher or CI.
+   ExitProcess(1);
 }
 
 DWORD WINAPI watchdog(void *)

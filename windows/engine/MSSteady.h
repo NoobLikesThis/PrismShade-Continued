@@ -30,8 +30,10 @@
 // Depth is reversed-Z with no far plane: a pixel at view distance z holds
 // near / z, and sky holds 0. Depth is optional; without it every pixel counts
 // as sky, so only the colour weight separates neighbours (the reference spec
-// assumes depth is present). A supplied depth texture must be viewable as
-// R32_FLOAT; one that is not reads as sky too.
+// assumes depth is present). A supplied depth texture is viewed with the SRV
+// format its own format maps to (R32_FLOAT for D32, R24_UNORM_X8_TYPELESS for
+// D24S8, R16_UNORM for D16); one that is multisampled or cannot be viewed
+// reads as sky too.
 
 // One frame of camera data for temporal reprojection. `world_to_view` is the
 // view matrix's first three rows, row-major, each row (x, y, z, translation):
@@ -110,6 +112,16 @@ public:
    // Drops every run's history: the next finish is spatial only, and temporal
    // resumes the frame after that.
    void reset();
+
+   // Drops every run's references to the presented colour texture and its
+   // views. A swap chain cannot be resized while a view of a back buffer is
+   // alive, so the host calls this before ResizeBuffers; history textures stay.
+   void release_scene_references();
+
+   // Releases the textures of runs older than the last `run_count` begins: the
+   // runs this frame did not use. A later stage or preset must not inherit
+   // their history, and the textures are the expensive part.
+   void trim(uint32_t run_count);
 
    // Starts a run. `group` is the run index inside this frame, `group_key` the
    // FNV-1a key of the run's techniques (a changed key clears that run's

@@ -120,7 +120,7 @@ public:
    void shutdown();
 
    void set_settings(MSEffectRuntimeSettings settings);
-   const MSEffectRuntimeSettings &settings() const;
+   MSEffectRuntimeSettings settings() const;
    // PrismShade's Performance Mode switch: the next effect load folds initialised
    // uniforms into constants.
    void set_performance_mode(bool enabled);
@@ -228,7 +228,7 @@ public:
    bool move_technique(uint64_t handle, uint64_t target_handle);
    bool set_technique_order(const uint64_t *handles, std::size_t count);
 
-   const std::filesystem::path &preset_path() const;
+   std::filesystem::path preset_path() const;
    bool set_preset_path(const std::filesystem::path &path, std::string *errors = nullptr);
 
    bool load_preset(const std::filesystem::path &path, std::string *errors = nullptr);
@@ -239,7 +239,7 @@ public:
    uint32_t frame_height() const;
    uint64_t frames_rendered() const;
    uint32_t techniques_rendered_last_frame() const;
-   const std::string &last_errors() const;
+   std::string last_errors() const;
 
 private:
    struct Impl;

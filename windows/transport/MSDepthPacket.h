@@ -131,6 +131,34 @@ constexpr std::size_t BridgeClearOffset = 0x200;
 constexpr std::size_t BridgeClearStepsOffset = 0x240;
 constexpr std::size_t BridgeClearAckOffset = 0x2C0;
 
+// Every block is carved out of one page by hand, so adjacency is asserted here
+// instead of trusted: a widened record is a compile error, not a silent
+// overwrite of the next feature's first word.
+static_assert(BridgeMarkerOffset + sizeof(std::uint64_t) <= BridgePayloadOffset,
+   "the detour marker overlaps the depth payload");
+static_assert(BridgeDetourOffset + sizeof(std::uint64_t) <= BridgeCaptureOffset,
+   "the detour entry overlaps the capture request");
+static_assert(BridgeCaptureOffset + 3 * sizeof(std::uint64_t) <= BridgeKeyOffset,
+   "the capture request overlaps the session key");
+static_assert(BridgeKeyOffset + sizeof(std::uint64_t) == BridgeMarkerOffset,
+   "the session key and the detour marker must stay adjacent");
+static_assert(BridgeSharedOffset + sizeof(BridgeSharedDepth) <= BridgeRelayOffset,
+   "the shared-depth record overlaps the relay record");
+static_assert(BridgeRelayOffset + sizeof(BridgeRelayImage) <= BridgeRelayStepsOffset,
+   "the relay record overlaps its steps");
+static_assert(BridgeRelayStepsOffset + BridgeRelaySteps * sizeof(BridgeRelayStep) <= BridgeRelayAckOffset,
+   "the relay steps overlap their acknowledgement");
+static_assert(BridgeRelayAckOffset + sizeof(std::uint64_t) <= BridgeRelay2Offset,
+   "the relay acknowledgement overlaps the second relay record");
+static_assert(BridgeRelay2Offset + sizeof(BridgeRelayImage) <= BridgeRelay2StepsOffset,
+   "the second relay record overlaps its steps");
+static_assert(BridgeRelay2StepsOffset + BridgeRelaySteps * sizeof(BridgeRelayStep) <= BridgeRelay2AckOffset,
+   "the second relay steps overlap their acknowledgement");
+static_assert(BridgeClearOffset + sizeof(BridgeRelayImage) <= BridgeClearStepsOffset,
+   "the clear record overlaps its steps");
+static_assert(BridgeClearStepsOffset + BridgeRelaySteps * sizeof(BridgeRelayStep) <= BridgeClearAckOffset,
+   "the clear steps overlap their acknowledgement");
+
 
 // Frame records are stored under this mask, not in the clear: a scan of the
 // client's memory finds noise where the frame record would sit.  XOR with a
@@ -171,7 +199,6 @@ inline std::uint32_t bridge_field32(std::uint32_t value, std::uint64_t key, unsi
 {
    return static_cast<std::uint32_t>(value ^ bridge_mask(key, lane));
 }
-constexpr std::size_t BridgePageBytes = 20 * 1024 * 1024;
 using DepthPacket = std::array<std::uint8_t, DepthHeaderSize>;
 DepthPacket encode_depth(const DepthHeader &header);
 bool decode_depth(const DepthPacket &packet, DepthHeader &header);

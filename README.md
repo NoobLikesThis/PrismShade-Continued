@@ -7,7 +7,7 @@ stub (`graphics_cache.dll`, target `PrismShadeDepthStub`) publishes client colou
 paired depth into shared rings through the bridge page, and the overlay imports that pair
 and presents the processed frame in a click-through window.
 
-The current architecture at commit `3fe34be` (2026-12-19) is in
+The current architecture at commit `060cb4e` (2026-12-20) is in
 [docs/ARCHITECTURE-2026-12-19-new-engine.md](docs/ARCHITECTURE-2026-12-19-new-engine.md).
 
 ## Status
@@ -24,6 +24,10 @@ The current architecture at commit `3fe34be` (2026-12-19) is in
 - Pairing: live measurement at `2d1deb0` found colour/depth offset; `3fe34be` adds
   rotating-wrapper parked-depth pairing (`pair=delayed`, guarded). No live `pair-align`
   measurement after `3fe34be` is recorded here.
+- Under-UI: the stub can grade the 3D scene before Roblox draws its UI, through a
+  cross-process scene service on the bridge page (overlay heartbeat 500 ms, ack decays
+  after 3 misses). Steady effects reproject with the measured camera; Real Distances keeps
+  raw depth for MXAO and Zeal_RimLight; MSAA depth is combined to single-sample on purpose.
 - Not loaded beside `RobloxPlayerBeta.exe` on the supported launcher path: the launcher
   does not copy `dxgi.dll` or `PrismShade.addon` into the Roblox version folder. The
   `client/` folder in this repository is an older prebuilt direct-client payload retained
@@ -63,9 +67,9 @@ On Windows 10/11 x64 with Git, Python and CMake 3.28+ plus Visual Studio C++:
 ./tools/build-spoofed.ps1
 ```
 
-`tools/msdev.ps1` currently hardcodes the `Visual Studio 17 2022` generator and a `python`
-executable on PATH. On a machine with Visual Studio 18 2026 and the `py` launcher, use the
-equivalent direct commands (and `py -3` for Python scripts):
+`tools/msdev.ps1` prefers the `py -3` launcher and picks the newest Visual Studio
+generator CMake knows (or the generator an existing cache already chose). To pin one, use
+the equivalent direct commands:
 
 ```powershell
 cmake -S windows -B out/windows-x64 -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
@@ -74,12 +78,25 @@ ctest --test-dir out/windows-x64 -C Release --output-on-failure
 py -3 tools/verify_repository.py --root .
 ```
 
-The MSVC Windows CTest set currently has 39 entries (36 from `windows/CMakeLists.txt`
-excluding the MinGW-only capture-dispatch test, plus 3 engine tests); the old 21/22 counts
-in historical docs are stale. The standalone engine build is in
+The MSVC Windows CTest set currently has 44 entries (40 from `windows/CMakeLists.txt`
+excluding the MinGW-only capture-dispatch test, plus 4 engine tests) with
+`BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=ON`; 42 with the pipe publisher
+off (`prismshade_runtime_host` and `prismshade_windows_capture_preflight_control` are
+guarded). Eight `windows_*_control` tests need an elevated shell (Win32 error 740 when
+run unelevated). The standalone engine build has 4 tests of its own. Old 21/22/39 counts in
+historical docs are stale. The engine README is
 [windows/engine/README.md](windows/engine/README.md). Binaries land in
 `out/windows-x64/artifacts/`; the test kit is `out/PrismShade-Windows-Test-x64.zip`; the
 current single-file give-out is built by `tools/build-spoofed.ps1` into `out/spoofed/`.
+
+`verify_repository.py` is green on tracked files with named warnings. CI
+(`.github/workflows/ci.yml`) runs the same shape: configure with `BUILD_TESTING=ON` and
+the pipe publisher OFF, a Release build, `ctest -LE gpu`, then `verify_repository.py`.
+
+Known release blocker: key material is still tracked (`build-signing.pfx`,
+`tools/harden/keys/runtime.key`, `dist/harden/runtime.key`). It must be rotated and
+removed from the index before a release; the verifier warns about it rather than failing.
+Signing uses a certificate thumbprint from the user's store, never a PFX export.
 
 ## Documentation
 

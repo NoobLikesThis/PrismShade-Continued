@@ -526,19 +526,31 @@ static void apply_session_settings(const std::filesystem::path &folder)
    apply(MS_WSTR(0x020a, L"PRISMSHADE_RECORD_FPS"), value(MS_STR(0x020b, "captureFps")), false);
 }
 
-static bool begin(Session &session, bool control)
+// One job per adopted session. Whether closing PrismShade closes the game with
+// it is the launcher's choice, passed in the environment; the default leaves the
+// game running. The renderer joins the same job so it cannot outlive the
+// controller, including one the controller starts automatically.
+static bool ensure_job(Session &session)
 {
-   if (!prepare(session)) return false;
+   if (session.job) return true;
    session.job.reset(CreateJobObjectW(nullptr, nullptr));
-   // Whether closing PrismShade closes the game with it. The launcher passes the
-   // person's choice in the environment; the default is to leave the game running.
    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
    const bool closeWithApp = close_with_app();
    if (closeWithApp) {
       limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
    }
-   if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) return false;
+   if (!session.job || !SetInformationJobObject(session.job.get(), JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+      session.job.reset();
+      return false;
+   }
    std::printf("JOB close-with-app=%u\n", closeWithApp ? 1u : 0u);
+   return true;
+}
+
+static bool begin(Session &session, bool control)
+{
+   if (!prepare(session)) return false;
+   if (!ensure_job(session)) return false;
    apply_session_settings(directory);
    const auto overlay = directory / OverlayExecutable;
    std::wstring command = L"\"" + overlay.wstring() + (control ? L"\" --check " : L"\" --pid ") + std::to_wstring(session.pid);
@@ -583,7 +595,14 @@ static void start_renderer(Session &session)
    }
    session.overlay.reset(process.hProcess);
    Handle thread(process.hThread);
-   std::printf("OVERLAY automatic start renderer=%lu target=%lu\n", process.dwProcessId, session.pid);
+   // Same lifetime as the begin path: the auto-started renderer joins the
+   // session job. A failed assignment leaves it running as before, but is said.
+   if (ensure_job(session) && AssignProcessToJobObject(session.job.get(), session.overlay.get())) {
+      std::printf("OVERLAY automatic start renderer=%lu target=%lu\n", process.dwProcessId, session.pid);
+   } else {
+      std::fprintf(stderr, "ERROR automatic overlay job assignment target=%lu code=%lu; renderer left running\n",
+         session.pid, GetLastError());
+   }
 }
 
 static BOOL CALLBACK close_window(HWND window, LPARAM pid)
@@ -733,13 +752,30 @@ static void serve_control(HANDLE pipe)
    }
 }
 
-static bool client_library_beside_executable(DWORD pid)
+static bool same_session(DWORD pid)
+{
+   DWORD session = 0;
+   DWORD own = 0;
+   if (!ProcessIdToSessionId(pid, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &own)) return false;
+   return session == own;
+}
+
+// The full image path, or empty when the process cannot be inspected. The name
+// in a snapshot is only a hint; decisions about a process are made on this.
+static std::wstring process_image_path(DWORD pid)
 {
    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
-   if (!process) return false;
+   if (!process) return {};
    wchar_t path[MAX_PATH * 2]{};
    DWORD size = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
-   if (!QueryFullProcessImageNameW(process.get(), 0, path, &size)) return false;
+   if (!QueryFullProcessImageNameW(process.get(), 0, path, &size)) return {};
+   return std::wstring(path, size);
+}
+
+static bool client_library_beside_executable(DWORD pid)
+{
+   const std::wstring path = process_image_path(pid);
+   if (path.empty()) return false;
    std::error_code error;
    return std::filesystem::exists(std::filesystem::path(path).parent_path() / L"RobloxPlayerBeta.dll", error);
 }
@@ -751,7 +787,19 @@ static std::vector<DWORD> roblox_processes()
    PROCESSENTRY32W entry{};
    entry.dwSize = sizeof(entry);
    if (!snapshot || !Process32FirstW(snapshot.get(), &entry)) return result;
+   const DWORD self = GetCurrentProcessId();
    do {
+      if (entry.th32ProcessID == self) continue;
+      // Another user's or another session's process is not this person's game.
+      if (!same_session(entry.th32ProcessID)) continue;
+      // The overlay is a child of this controller and lives in the kit. A
+      // process matching the client name there is ours, not the game.
+      if (entry.th32ParentProcessID == self) continue;
+      const std::wstring image = process_image_path(entry.th32ProcessID);
+      if (image.empty()) continue;
+      const std::filesystem::path file(image);
+      if (_wcsicmp(file.filename().c_str(), entry.szExeFile) != 0) continue;
+      if (_wcsicmp(file.parent_path().c_str(), directory.c_str()) == 0) continue;
       const bool renamedName = renamed_client_name(entry.szExeFile);
       const bool libraryBeside = renamedName && client_library_beside_executable(entry.th32ProcessID);
       if (roblox_client_process(entry.szExeFile, libraryBeside)) result.push_back(entry.th32ProcessID);

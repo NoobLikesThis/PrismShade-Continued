@@ -41,7 +41,9 @@ static void set_stage2(const char *tag, long a, long b)
    for (const char *q = tag; *q && used < sizeof(g_stageText) - 1; ++q) g_stageText[used++] = *q;
    for (int i = 0; i < 2; ++i) {
       const long value = i == 0 ? a : b;
-      g_stageText[used++] = ' ';
+      // Every append keeps one byte for the terminator: a long tag plus two
+      // numbers used to write the null one past the array.
+      if (used < sizeof(g_stageText) - 1) g_stageText[used++] = ' ';
       bool negative = value < 0;
       unsigned long long magnitude = negative ? static_cast<unsigned long long>(-value)
                                              : static_cast<unsigned long long>(value);
@@ -250,11 +252,17 @@ Template build_template(int &workerFactoryTypeIndex)
       const auto *snap = reinterpret_cast<const HandleSnapshot *>(buffer.data());
       const std::size_t total = entry_count(buffer);
       wchar_t name[128]{};
+      // NtQueryObject can block on some object types, so each type index is
+      // named once and every later handle of that type is recognised by it.
+      std::vector<ULONG> named;
       for (std::size_t i = 0; i < total; ++i) {
+         const ULONG type = snap->Entries[i].ObjectTypeIndex;
+         if (std::find(named.begin(), named.end(), type) != named.end()) continue;
+         named.push_back(type);
          const HANDLE value = reinterpret_cast<HANDLE>(snap->Entries[i].HandleValue);
          if (!local_type_name(value, name, 128)) continue;
          if (wcscmp(name, L"TpWorkerFactory") == 0)
-            return static_cast<int>(snap->Entries[i].ObjectTypeIndex);
+            return static_cast<int>(type);
       }
       return -1;
    };
@@ -821,17 +829,16 @@ bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
    std::size_t posted = 0;
    std::size_t ran = 0;
    NTSTATUS lastStatus = 0;
-   // A stub that does not bump the marker cannot report a dispatch, so the walk is
-   // bounded: the pool's ports are the first matched ones on this client, and past
-   // a handful of posts the risk of a stray completion landing in an unrelated
-   // component's loop outweighs the chance of finding another pool port.
-   constexpr std::size_t kMaxPostsWithoutEvidence = 4;
+   // A stub that does not bump the marker cannot report a dispatch, and a
+   // completion delivered to a port this pool does not own runs our stub in a
+   // component that never expected it.  One unproven post, then stop.
+   constexpr std::size_t kMaxPostsWithoutEvidence = 1;
    for (HANDLE port : ports) {
       if (ran == 0 && posted >= kMaxPostsWithoutEvidence) break;
       const NTSTATUS status = setIo(port,
          reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(remotePage)),
          reinterpret_cast<PVOID>(static_cast<ULONG_PTR>(argument)), 0, 0);
-      if (status < 0) { lastStatus = status; CloseHandle(port); continue; }
+      if (status < 0) { lastStatus = status; continue; }
       ++posted;
       for (int wait = 0; wait < 8 && ran == 0; ++wait) {
          Sleep(25);
@@ -842,9 +849,10 @@ bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,
             && now != marker)
             ++ran;
       }
-      CloseHandle(port);
       if (ran != 0) break;
    }
+   // Every duplicated port is closed once, including the ones the loop skipped.
+   for (HANDLE port : ports) CloseHandle(port);
    std::printf("POOL direct posted=%zu ran=%zu marker=0x%x last=0x%lx\n", posted, ran,
       static_cast<unsigned>(marker), static_cast<unsigned long>(lastStatus));
    std::fflush(stdout);

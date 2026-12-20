@@ -23,6 +23,9 @@ struct Host {
    std::wstring addon_directory;
    std::wstring config_path;
    bool started = false;
+   // A failed initialize is latched: retrying it every frame just burns the
+   // render thread and can never succeed without a device rebuild.
+   bool failed = false;
    bool addon_ready = false;
    uint32_t width = 0;
    uint32_t height = 0;
@@ -86,11 +89,22 @@ bool load_addon(const std::filesystem::path &directory) {
    host().menu_shutdown = reinterpret_cast<MenuShutdownFn>(
       GetProcAddress(host().addon, "PrismShadeMenuShutdown"));
 
-   return host().menu_init != nullptr && host().menu_render != nullptr && host().menu_shutdown != nullptr;
+   if (host().menu_init != nullptr && host().menu_render != nullptr && host().menu_shutdown != nullptr) {
+      return true;
+   }
+
+   // An incomplete addon must not stay resident with no way to use it.
+   FreeLibrary(host().addon);
+   host().addon = nullptr;
+   host().menu_init = nullptr;
+   host().menu_render = nullptr;
+   host().menu_shutdown = nullptr;
+   return false;
 }
 
 void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context, uint32_t width,
-           uint32_t height) {   if (host().started) {
+           uint32_t height) {
+   if (host().started || host().failed) {
       return;
    }
 
@@ -101,6 +115,7 @@ void start(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext 
 
    if (!host().runtime->initialize(device, context, &errors)) {
       host().runtime.reset();
+      host().failed = true;
       return;
    }
 
@@ -173,6 +188,10 @@ void runtime_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID
       return;
    }
 
+   if (host().failed) {
+      return;
+   }
+
    start(swapchain, device, context, description.Width, description.Height);
 
    if (!host().started) {
@@ -202,7 +221,7 @@ void runtime_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID
 }
 
 void runtime_effects_stop() {
-   if (!host().started) {
+   if (!host().started && !host().failed) {
       return;
    }
 
@@ -219,6 +238,9 @@ void runtime_effects_stop() {
    }
 
    host().started = false;
+   // An explicit stop is a fresh start: the next present may rebuild on a new
+   // device instead of inheriting the old failure.
+   host().failed = false;
 }
 
 }  // namespace prismshade::windows

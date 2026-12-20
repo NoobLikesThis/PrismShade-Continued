@@ -14,6 +14,8 @@
 namespace prismshade::windows {
 
 using Microsoft::WRL::ComPtr;
+// Defined in MSDepthPublisher.cpp beside the account-only pipe DACL.
+Handle create_publisher_pipe(const wchar_t *name, DWORD openMode, DWORD pipeMode, DWORD buffer);
 static Handle stopped;
 static Handle updated;
 static Handle worker;
@@ -33,11 +35,21 @@ static std::uint64_t sharedHandle = 0;
 
 static void serve(FILE *log)
 {
+   DWORD lastError = 0;
    while (WaitForSingleObject(stopped.get(), 0) != WAIT_OBJECT_0) {
-      Handle pipe(CreateNamedPipeW(color_pipe(GetCurrentProcessId()).c_str(), PIPE_ACCESS_OUTBOUND
-         | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT
-         | PIPE_REJECT_REMOTE_CLIENTS, 1, 4096, 0, 0, nullptr));
-      if (!pipe) { if (log) std::fprintf(log, "ERROR color pipe creation failed Windows error=%lu\n", GetLastError()); return; }
+      Handle pipe(create_publisher_pipe(color_pipe(GetCurrentProcessId()).c_str(),
+         PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 4096));
+      if (!pipe) {
+         // A squatter or a transient error must not end publishing for the
+         // session; back off and retry, logging only when the reason changes.
+         const DWORD error = GetLastError();
+         if (log && error != lastError)
+            std::fprintf(log, "ERROR color pipe creation failed Windows error=%lu\n", error);
+         lastError = error;
+         if (WaitForSingleObject(stopped.get(), 1000) == WAIT_OBJECT_0) break;
+         continue;
+      }
+      lastError = 0;
       if (!pipe_connect(pipe.get(), stopped.get(), 1000)) continue;
       {
          std::lock_guard<SrwMutex> guard(mailbox);
@@ -174,12 +186,28 @@ void export_color(ID3D11Device *device, ID3D11DeviceContext *context,
    }
    std::unique_lock<SrwMutex> guard(mailbox, std::try_to_lock);
    if (!guard) return;
-   const HRESULT acquired = ownership->AcquireSync(0, 0);
-   if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) shared.Reset();
+   // The key is handed back on every exit, including a copy that faults.
+   struct Keyed {
+      IDXGIKeyedMutex *mutex;
+      bool held = false;
+      ~Keyed() { if (held) mutex->ReleaseSync(1); }
+   } key{ownership.Get()};
+   const HRESULT acquired = key.mutex->AcquireSync(0, 0);
+   if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) {
+      // The previous owner died holding the key: it is ours now, but the
+      // surface is unknown.  Hand it to the consumer with the key it waits for
+      // and rebuild the surface on the next frame.
+      key.mutex->ReleaseSync(1);
+      shared.Reset();
+      return;
+   }
    if (acquired != S_OK) return;
+   key.held = true;
    context->CopyResource(shared.Get(), source);
    context->Flush();
-   if (FAILED(ownership->ReleaseSync(1))) {
+   const HRESULT released = key.mutex->ReleaseSync(1);
+   key.held = false;
+   if (FAILED(released)) {
       shared.Reset();
       return;
    }

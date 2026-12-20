@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include <d3dcompiler.h>
@@ -151,7 +152,9 @@ float4 ps_steady_over_time(float4 position : SV_Position) : SV_Target {
     if (temporal != 0) {
         float2 uv = (float2(pixel) + 0.5) / scene_size;
         float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        float3 ray = float3(ndc / current_projection, 1.0);
+        // The published view basis is right/up/back: a point in front of the
+        // camera has negative view-space z, so the ray points down -z.
+        float3 ray = float3(ndc / current_projection, -1.0);
         float3x3 current_rotation = float3x3(current_view[0].xyz, current_view[1].xyz, current_view[2].xyz);
         float3x3 previous_rotation = float3x3(previous_view[0].xyz, previous_view[1].xyz, previous_view[2].xyz);
         float3 current_translation = float3(current_view[0].w, current_view[1].w, current_view[2].w);
@@ -168,10 +171,10 @@ float4 ps_steady_over_time(float4 position : SV_Position) : SV_Target {
             previous_space = mul(previous_rotation, world) + previous_translation;
         }
 
-        float2 previous_ndc = previous_space.xy * previous_projection / max(previous_space.z, 1e-4);
+        float2 previous_ndc = previous_space.xy * previous_projection / max(-previous_space.z, 1e-4);
         float2 previous_uv = float2(previous_ndc.x * 0.5 + 0.5, 0.5 - previous_ndc.y * 0.5);
 
-        if (previous_space.z > 1e-4 && all(previous_uv >= 0.0) && all(previous_uv <= 1.0)) {
+        if (-previous_space.z > 1e-4 && all(previous_uv >= 0.0) && all(previous_uv <= 1.0)) {
             float4 history = history_tex.SampleLevel(linear_clamp, previous_uv, 0.0);
             bool matches = sky
                 ? history.a >= sky_distance * 0.99
@@ -245,6 +248,28 @@ bool apply_format_supported(DXGI_FORMAT format) {
    }
 }
 
+// The SRV format a depth texture is readable through. The same mapping
+// MSEffectRuntime uses for its depth view: a typeless depth resource cannot be
+// read directly, and D24/D32S8 need their packed view format.
+DXGI_FORMAT depth_read_format(DXGI_FORMAT format) {
+   switch (format) {
+   case DXGI_FORMAT_R32_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT:
+      return DXGI_FORMAT_R32_FLOAT;
+   case DXGI_FORMAT_R32G8X24_TYPELESS:
+   case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+      return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+   case DXGI_FORMAT_R24G8_TYPELESS:
+   case DXGI_FORMAT_D24_UNORM_S8_UINT:
+      return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+   case DXGI_FORMAT_R16_TYPELESS:
+   case DXGI_FORMAT_D16_UNORM:
+      return DXGI_FORMAT_R16_UNORM;
+   default:
+      return format;
+   }
+}
+
 // Stands in for a camera the caller did not supply. The temporal flag keeps it
 // out of the reprojection, so its only job is to keep the maths finite.
 MSSteadyCamera identity_camera() {
@@ -270,10 +295,21 @@ struct Run {
    uint32_t height = 0;
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
    MSSteadyCamera previous_camera;
+   // The serial of the last begin() that used this run; trim() drops the runs
+   // an older frame left behind.
+   uint64_t last_used = 0;
 
    ID3D11Texture2D *scene = nullptr;
    ComPtr<ID3D11ShaderResourceView> scene_view;
    ComPtr<ID3D11RenderTargetView> scene_target;
+
+   // The depth view is cached on the texture and its description: a game's
+   // depth surface keeps its pointer and format across frames.
+   ID3D11Texture2D *depth = nullptr;
+   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;
+   uint32_t depth_width = 0;
+   uint32_t depth_height = 0;
+   ComPtr<ID3D11ShaderResourceView> depth_view;
 
    ComPtr<ID3D11Texture2D> before;
    ComPtr<ID3D11ShaderResourceView> before_view;
@@ -290,10 +326,13 @@ struct Run {
 // The pipeline state the passes touch, captured and put back so the steady
 // passes are invisible to whatever was drawing before them.
 struct SavedState {
-   ComPtr<ID3D11RenderTargetView> target;
+   ComPtr<ID3D11RenderTargetView> targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
    ComPtr<ID3D11DepthStencilView> depth;
    UINT viewport_count = 0;
    D3D11_VIEWPORT viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+   UINT scissor_count = 0;
+   D3D11_RECT scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
+   ComPtr<ID3D11RasterizerState> rasterizer;
    ComPtr<ID3D11BlendState> blend;
    FLOAT blend_factor[4] = {};
    UINT sample_mask = 0;
@@ -306,10 +345,20 @@ struct SavedState {
    ComPtr<ID3D11SamplerState> samplers[2];
 
    void save(ID3D11DeviceContext *context) {
-      context->OMGetRenderTargets(1, target.ReleaseAndGetAddressOf(), depth.ReleaseAndGetAddressOf());
+      ID3D11RenderTargetView *raw_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+      context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw_targets,
+                                 depth.ReleaseAndGetAddressOf());
+
+      for (size_t index = 0; index < std::size(raw_targets); ++index) {
+         targets[index].Attach(raw_targets[index]);
+      }
 
       viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
       context->RSGetViewports(&viewport_count, viewports);
+
+      scissor_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+      context->RSGetScissorRects(&scissor_count, scissors);
+      context->RSGetState(rasterizer.ReleaseAndGetAddressOf());
 
       context->OMGetBlendState(blend.ReleaseAndGetAddressOf(), blend_factor, &sample_mask);
       context->VSGetShader(vertex_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
@@ -335,9 +384,16 @@ struct SavedState {
    }
 
    void restore(ID3D11DeviceContext *context) {
-      ID3D11RenderTargetView *raw_target = target.Get();
-      context->OMSetRenderTargets(1, &raw_target, depth.Get());
+      ID3D11RenderTargetView *raw_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
+
+      for (size_t index = 0; index < std::size(raw_targets); ++index) {
+         raw_targets[index] = targets[index].Get();
+      }
+
+      context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, raw_targets, depth.Get());
       context->RSSetViewports(viewport_count, viewports);
+      context->RSSetScissorRects(scissor_count, scissors);
+      context->RSSetState(rasterizer.Get());
       context->OMSetBlendState(blend.Get(), blend_factor, sample_mask);
       context->VSSetShader(vertex_shader.Get(), nullptr, 0);
       context->PSSetShader(pixel_shader.Get(), nullptr, 0);
@@ -384,11 +440,14 @@ struct MSSteady::Impl {
    ComPtr<ID3D11Texture2D> dummy_depth;
    ComPtr<ID3D11ShaderResourceView> dummy_depth_view;
    std::vector<Run> runs;
+   uint64_t use_serial = 0;
 
    bool fail(const std::string &message);
    bool compile(ComPtr<ID3DBlob> &bytecode, const char *entry, const char *profile);
    bool create_shared();
    void release();
+   void release_scene_references();
+   void trim(uint32_t run_count);
 
    bool begin(uint32_t group, uint64_t group_key, ID3D11Texture2D *scene, uint32_t width,
               uint32_t height, DXGI_FORMAT format, uint32_t pattern_pixels);
@@ -397,7 +456,8 @@ struct MSSteady::Impl {
 
    bool ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_FORMAT format);
    void draw(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
-             ID3D11ShaderResourceView *const views[5], const D3D11_VIEWPORT &viewport);
+             ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5],
+             const D3D11_VIEWPORT &viewport);
 };
 
 bool MSSteady::Impl::fail(const std::string &message) {
@@ -533,6 +593,7 @@ bool MSSteady::Impl::create_shared() {
 
 void MSSteady::Impl::release() {
    runs.clear();
+   use_serial = 0;
    vertex_shader.Reset();
    across_shader.Reset();
    down_shader.Reset();
@@ -547,6 +608,31 @@ void MSSteady::Impl::release() {
    kernels_ready = false;
 }
 
+void MSSteady::Impl::release_scene_references() {
+   for (Run &run : runs) {
+      run.scene = nullptr;
+      run.scene_view.Reset();
+      run.scene_target.Reset();
+      run.begun = false;
+   }
+}
+
+void MSSteady::Impl::trim(uint32_t run_count) {
+   // begin() stamps each run with an increasing serial, and the runs of this
+   // frame are the run_count most recent ones. Anything older is history of a
+   // previous preset, size or stage. Assigning a fresh Run releases its
+   // textures and views; the entry itself stays for reuse.
+   const uint64_t oldest_used = run_count == 0
+      ? use_serial + 1
+      : use_serial - std::min<uint64_t>(run_count - 1, use_serial);
+
+   for (Run &run : runs) {
+      if (run.last_used != 0 && run.last_used < oldest_used) {
+         run = Run{};
+      }
+   }
+}
+
 bool MSSteady::Impl::ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_FORMAT format) {
    if (run.before.Get() != nullptr && run.width == width && run.height == height
        && run.format == format) {
@@ -557,6 +643,14 @@ bool MSSteady::Impl::ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_
    run.has_history = false;
    run.previous_camera = MSSteadyCamera{};
    run.newest = 0;
+   run.scene = nullptr;
+   run.scene_view.Reset();
+   run.scene_target.Reset();
+   run.depth = nullptr;
+   run.depth_format = DXGI_FORMAT_UNKNOWN;
+   run.depth_width = 0;
+   run.depth_height = 0;
+   run.depth_view.Reset();
    run.before.Reset();
    run.before_view.Reset();
 
@@ -669,34 +763,41 @@ bool MSSteady::Impl::begin(uint32_t group, uint64_t group_key, ID3D11Texture2D *
 
    run.pattern_pixels = pattern_pixels;
    run.begun = false;
+   run.last_used = ++use_serial;
 
    if (!ensure_run(run, width, height, format)) {
       return false;
    }
 
-   run.scene = scene;
-   run.scene_view.Reset();
-   run.scene_target.Reset();
+   // The scene views outlive the frame - they are what keeps the back buffer
+   // alive - so they are cached on the texture instead of rebuilt every begin.
+   if (run.scene != scene || run.scene_view == nullptr || run.scene_target == nullptr) {
+      run.scene = scene;
+      run.scene_view.Reset();
+      run.scene_target.Reset();
 
-   D3D11_SHADER_RESOURCE_VIEW_DESC scene_srv_desc = {};
-   scene_srv_desc.Format = format;
-   scene_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-   scene_srv_desc.Texture2D.MostDetailedMip = 0;
-   scene_srv_desc.Texture2D.MipLevels = 1;
-   if (FAILED(device->CreateShaderResourceView(scene, &scene_srv_desc,
-                                              run.scene_view.ReleaseAndGetAddressOf()))) {
-      return fail("could not view the scene as a shader resource");
+      D3D11_SHADER_RESOURCE_VIEW_DESC scene_srv_desc = {};
+      scene_srv_desc.Format = format;
+      scene_srv_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+      scene_srv_desc.Texture2D.MostDetailedMip = 0;
+      scene_srv_desc.Texture2D.MipLevels = 1;
+      if (FAILED(device->CreateShaderResourceView(scene, &scene_srv_desc,
+                                                 run.scene_view.ReleaseAndGetAddressOf()))) {
+         return fail("could not view the scene as a shader resource");
+      }
+
+      D3D11_RENDER_TARGET_VIEW_DESC scene_rtv_desc = {};
+      scene_rtv_desc.Format = format;
+      scene_rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      scene_rtv_desc.Texture2D.MipSlice = 0;
+      if (FAILED(device->CreateRenderTargetView(scene, &scene_rtv_desc,
+                                               run.scene_target.ReleaseAndGetAddressOf()))) {
+         return fail("could not view the scene as a render target");
+      }
    }
 
-   D3D11_RENDER_TARGET_VIEW_DESC scene_rtv_desc = {};
-   scene_rtv_desc.Format = format;
-   scene_rtv_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-   scene_rtv_desc.Texture2D.MipSlice = 0;
-   if (FAILED(device->CreateRenderTargetView(scene, &scene_rtv_desc,
-                                            run.scene_target.ReleaseAndGetAddressOf()))) {
-      return fail("could not view the scene as a render target");
-   }
-
+   // CopyResource cannot read a texture that is still bound as a render target.
+   context->OMSetRenderTargets(0, nullptr, nullptr);
    context->CopyResource(run.before.Get(), scene);
 
    run.begun = true;
@@ -726,7 +827,7 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
       return fail("finish got a different scene texture");
    }
 
-   ComPtr<ID3D11ShaderResourceView> depth_view = dummy_depth_view;
+   ID3D11ShaderResourceView *depth_resource = dummy_depth_view.Get();
    uint32_t depth_width = 1;
    uint32_t depth_height = 1;
 
@@ -736,20 +837,36 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
       depth_width = depth_desc.Width;
       depth_height = depth_desc.Height;
 
-      if (FAILED(device->CreateShaderResourceView(depth, nullptr,
-                                                depth_view.ReleaseAndGetAddressOf()))) {
-         D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
-         view_desc.Format = DXGI_FORMAT_R32_FLOAT;
-         view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-         view_desc.Texture2D.MipLevels = 1;
+      // The view is cached on the texture and its description; a game's depth
+      // surface keeps both across frames.
+      if (run.depth != depth || run.depth_format != depth_desc.Format
+          || run.depth_width != depth_desc.Width || run.depth_height != depth_desc.Height) {
+         run.depth = depth;
+         run.depth_format = depth_desc.Format;
+         run.depth_width = depth_desc.Width;
+         run.depth_height = depth_desc.Height;
+         run.depth_view.Reset();
 
-         if (FAILED(device->CreateShaderResourceView(depth, &view_desc,
-                                                   depth_view.ReleaseAndGetAddressOf()))) {
-            // Documented fallback: unusable depth reads as sky.
-            depth_view = dummy_depth_view;
-            depth_width = 1;
-            depth_height = 1;
+         if (depth_desc.SampleDesc.Count == 1) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+            view_desc.Format = depth_read_format(depth_desc.Format);
+            view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view_desc.Texture2D.MipLevels = 1;
+
+            if (FAILED(device->CreateShaderResourceView(depth, &view_desc,
+                                                       run.depth_view.ReleaseAndGetAddressOf()))) {
+               device->CreateShaderResourceView(depth, nullptr,
+                                                run.depth_view.ReleaseAndGetAddressOf());
+            }
          }
+      }
+
+      if (run.depth_view != nullptr) {
+         depth_resource = run.depth_view.Get();
+      } else {
+         // Documented fallback: unusable depth reads as sky.
+         depth_width = 1;
+         depth_height = 1;
       }
    }
 
@@ -774,7 +891,7 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
    values.demodulation_floor = kDemodulationFloor;
    values.history_weight = kHistoryWeight;
    values.sky_distance = kSkyDistance;
-   values.current_near = current_valid ? camera->near_plane : 0.0f;
+   values.current_near = current_valid ? std::max(camera->near_plane, 0.0f) : 0.0f;
 
    for (int row = 0; row < 3; ++row) {
       for (int column = 0; column < 4; ++column) {
@@ -805,28 +922,25 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
    viewport.Height = static_cast<float>(run.height);
    viewport.MaxDepth = 1.0f;
 
-   ID3D11ShaderResourceView *depth_resource = depth_view.Get();
    const uint32_t next = 1u - run.newest;
 
    ID3D11ShaderResourceView *across_views[5] = {
       run.before_view.Get(), depth_resource, nullptr, nullptr, run.scene_view.Get()};
-   draw(run.scratch_target[0].Get(), across_shader.Get(), across_views, viewport);
+   draw(run.scratch_target[0].Get(), across_shader.Get(), nullptr, across_views, viewport);
 
    ID3D11ShaderResourceView *down_views[5] = {
       run.before_view.Get(), depth_resource, run.scratch_view[0].Get(), nullptr,
       run.scene_view.Get()};
-   draw(run.scratch_target[1].Get(), down_shader.Get(), down_views, viewport);
+   draw(run.scratch_target[1].Get(), down_shader.Get(), nullptr, down_views, viewport);
 
    ID3D11ShaderResourceView *time_views[5] = {
       nullptr, depth_resource, run.scratch_view[1].Get(), run.history_view[run.newest].Get(),
       nullptr};
-   draw(run.history_target[next].Get(), over_time_shader.Get(), time_views, viewport);
+   draw(run.history_target[next].Get(), over_time_shader.Get(), nullptr, time_views, viewport);
 
    ID3D11ShaderResourceView *apply_views[5] = {
       run.before_view.Get(), depth_resource, run.history_view[next].Get(), nullptr, nullptr};
-   const FLOAT blend_factor[4] = {};
-   context->OMSetBlendState(apply_blend.Get(), blend_factor, 0xFFFFFFFFu);
-   draw(run.scene_target.Get(), apply_shader.Get(), apply_views, viewport);
+   draw(run.scene_target.Get(), apply_shader.Get(), apply_blend.Get(), apply_views, viewport);
 
    saved.restore(context);
 
@@ -839,10 +953,15 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
 }
 
 void MSSteady::Impl::draw(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
-                          ID3D11ShaderResourceView *const views[5],
+                          ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5],
                           const D3D11_VIEWPORT &viewport) {
    context->OMSetRenderTargets(1, &target, nullptr);
    context->RSSetViewports(1, &viewport);
+   // The caller's rasterizer may enable scissor and clip these fullscreen
+   // passes; the default state has it off. The blend is explicit for the same
+   // reason: the wrapped effect leaves its own behind.
+   context->RSSetState(nullptr);
+   context->OMSetBlendState(blend, nullptr, 0xFFFFFFFFu);
    context->IASetInputLayout(nullptr);
    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    context->VSSetShader(vertex_shader.Get(), nullptr, 0);
@@ -907,6 +1026,14 @@ void MSSteady::reset() {
    }
 
    impl_->problem.clear();
+}
+
+void MSSteady::release_scene_references() {
+   impl_->release_scene_references();
+}
+
+void MSSteady::trim(uint32_t run_count) {
+   impl_->trim(run_count);
 }
 
 bool MSSteady::begin(uint32_t group, uint64_t group_key, ID3D11Texture2D *scene, uint32_t width,

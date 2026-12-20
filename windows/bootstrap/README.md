@@ -1,5 +1,12 @@
 # Single-EXE Windows delivery
 
+> **Historical (2026-12-20).** This describes the older C# bootstrap wrapper
+> (`tools/build-single-exe.ps1` -> `PrismShade.exe` with an embedded ZIP). The current
+> single-file give-out is built by `tools/build-spoofed.ps1` as a Tauri launcher with a
+> `.pskit` payload section; see
+> [docs/ARCHITECTURE-2026-12-19-new-engine.md](../../docs/ARCHITECTURE-2026-12-19-new-engine.md)
+> section 8. The wrapper path below still exists in the tree for the zip-based kit.
+
 `PrismShade.exe` is one downloadable program. Its embedded, checksum-verified ZIP contains
 the launcher, the ordinary window-capture kit, PrismShade, starter effects, font and notices.
 On first launch it prepares those support files under `%LOCALAPPDATA%\PrismShade\Versions`,

@@ -75,10 +75,26 @@ bool shared_depth_publish(ID3D11Device *device, ID3D11DeviceContext *context,
    // Bounded acquire.  A stale handle or a dead consumer gives a failure here
    // and the frame is dropped; the game keeps rendering either way.
    if (!ownership) return false;
-   const HRESULT acquired = ownership->AcquireSync(0, kAcquireTimeoutMilliseconds);
+   // The key is released on every exit, including a copy that faults.
+   struct Keyed {
+      IDXGIKeyedMutex *mutex;
+      bool held = false;
+      ~Keyed() { if (held) mutex->ReleaseSync(0); }
+   } key{ownership.Get()};
+   const HRESULT acquired = key.mutex->AcquireSync(0, kAcquireTimeoutMilliseconds);
+   if (acquired == static_cast<HRESULT>(WAIT_ABANDONED)) {
+      // The previous owner died holding the key, so it is ours now, but the
+      // surface contents are unknown: hand it back and rebuild next frame.
+      key.mutex->ReleaseSync(0);
+      shared.Reset();
+      return false;
+   }
    if (FAILED(acquired)) return false;
+   key.held = true;
    context->CopyResource(shared.Get(), depth);
-   ownership->ReleaseSync(0);
+   const HRESULT released = key.mutex->ReleaseSync(0);
+   key.held = false;
+   if (FAILED(released)) return false;
 
    publisher_shared_depth(handle, source.Width, source.Height,
       static_cast<std::uint32_t>(source.Format), frame);

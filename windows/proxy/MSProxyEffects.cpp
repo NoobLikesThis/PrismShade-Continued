@@ -26,8 +26,14 @@ using MenuReleaseFn = void (*)();
 using MenuUnderUiFn = bool (*)();
 
 struct Host {
-   std::unique_ptr<MSEffectRuntime> runtime;
+   // Shared: a compile detached at shutdown keeps its own reference so the
+   // runtime cannot be destroyed underneath it.
+   std::shared_ptr<MSEffectRuntime> runtime;
    IDXGISwapChain *swap = nullptr;
+   // The device and context the runtime and menu were built on, so a second
+   // init on another device can rebuild instead of keeping the old one.
+   ID3D11Device *device = nullptr;
+   ID3D11DeviceContext *context = nullptr;
    HMODULE addon = nullptr;
    MenuInitFn menu_init = nullptr;
    MenuRenderFn menu_render = nullptr;
@@ -39,8 +45,9 @@ struct Host {
    MenuUnderUiFn menu_real_depth = nullptr;
    MenuUnderUiFn menu_follow_game_camera = nullptr;
    // Set by the overlay only when the stub has acknowledged a graded scene
-   // frame; the over-UI chain runs until then.
-   bool under_ui_active = false;
+   // frame; the over-UI chain runs until then.  Written and read from different
+   // entry points, so it is atomic.
+   std::atomic<bool> under_ui_active{false};
    std::wstring addon_directory;
    std::wstring config_path;
    bool initialized = false;
@@ -50,12 +57,19 @@ struct Host {
    std::thread loader;
    std::atomic<bool> effects_ready{false};
    std::atomic<bool> loader_running{false};
+   // Only the worker holding the current generation may publish its result: a
+   // loader detached at shutdown can finish after a later session started.
+   std::atomic<std::uint64_t> loader_generation{0};
    bool loader_started = false;
    uint32_t width = 0;
    uint32_t height = 0;
    LARGE_INTEGER frequency = {};
    LARGE_INTEGER start = {};
-   LARGE_INTEGER previous = {};
+   // One per entry point: the under-UI scene service and Present can run in
+   // the same pass, and a shared counter gave the second call a zero delta.
+   LARGE_INTEGER previous_present = {};
+   LARGE_INTEGER previous_render_to = {};
+   LARGE_INTEGER previous_render_scene = {};
 };
 
 Host &host() {
@@ -177,7 +191,7 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    std::filesystem::path directory = module_directory();
    log_line("initialize: directory");
    std::filesystem::path config = pick_config(directory);
-   host().runtime = std::make_unique<MSEffectRuntime>();
+   host().runtime = std::make_shared<MSEffectRuntime>();
    std::string errors;
 
    log_line("initialize: runtime");
@@ -264,7 +278,9 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
 
    QueryPerformanceFrequency(&host().frequency);
    QueryPerformanceCounter(&host().start);
-   host().previous = host().start;
+   host().previous_present = host().start;
+   host().previous_render_to = host().start;
+   host().previous_render_scene = host().start;
    host().width = width;
    host().height = height;
    host().initialized = true;
@@ -292,6 +308,12 @@ bool start_loader(uint32_t width, uint32_t height) {
       return false;
    }
    if (host().loader.joinable()) {
+      // Never wait for a compile on the frame thread: the worker exists so the
+      // overlay keeps presenting while the library builds.  A finished worker
+      // is joined here; a running one is retried next frame.
+      if (host().loader_running.load(std::memory_order_acquire)) {
+         return false;
+      }
       host().loader.join();
    }
    host().width = width;
@@ -300,13 +322,17 @@ bool start_loader(uint32_t width, uint32_t height) {
    host().loader_running.store(true, std::memory_order_release);
    host().loader_started = true;
    host().runtime->reload();
+   const std::uint64_t generation = host().loader_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
+   // The worker owns a reference of its own: shutdown may detach it and drop
+   // the host's, and the compile still has to finish on a live runtime.
+   const std::shared_ptr<MSEffectRuntime> runtime = host().runtime;
    try {
-      host().loader = std::thread([width, height] {
+      host().loader = std::thread([runtime, width, height, generation] {
          std::string errors;
          bool loaded = false;
          try {
             log_line("engine: compiling effects");
-            loaded = host().runtime != nullptr && host().runtime->load_effects(width, height, &errors);
+            loaded = runtime != nullptr && runtime->load_effects(width, height, &errors);
             if (loaded) {
                log_line("engine: effects ready");
             } else {
@@ -319,6 +345,9 @@ bool start_loader(uint32_t width, uint32_t height) {
          }
          // Present must see a finished worker whenever effects_ready is true,
          // otherwise a pending reload or resize is skipped for a stale render.
+         if (generation != host().loader_generation.load(std::memory_order_acquire)) {
+            return;
+         }
          host().loader_running.store(false, std::memory_order_release);
          if (loaded) {
             host().effects_ready.store(true, std::memory_order_release);
@@ -350,19 +379,26 @@ bool prepare_effects(uint32_t width, uint32_t height) {
    return ready;
 }
 
-void frame_times(double &seconds, double &delta) {
+void frame_times(LARGE_INTEGER &previous, double &seconds, double &delta) {
    LARGE_INTEGER now = {};
    QueryPerformanceCounter(&now);
    delta = host().frequency.QuadPart == 0 ? 0.0
-      : static_cast<double>(now.QuadPart - host().previous.QuadPart) / host().frequency.QuadPart;
+      : static_cast<double>(now.QuadPart - previous.QuadPart) / host().frequency.QuadPart;
    seconds = host().frequency.QuadPart == 0 ? 0.0
       : static_cast<double>(now.QuadPart - host().start.QuadPart) / host().frequency.QuadPart;
-   host().previous = now;
+   previous = now;
 }
 
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context) {
    if (swapchain == nullptr || device == nullptr || context == nullptr) {
       return false;
+   }
+   // A second init on another device, context or chain cannot be served by the
+   // runtime and menu built on the old one: rebuild rather than keep the old
+   // device and draw into the new back buffer with it.
+   if (host().initialized
+       && (host().device != device || host().context != context || host().swap != swapchain)) {
+      proxy_effects_shutdown();
    }
    host().swap = swapchain;
    DXGI_SWAP_CHAIN_DESC description = {};
@@ -381,6 +417,8 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
       }
       return false;
    }
+   host().device = device;
+   host().context = context;
    if (!wasInitialized) {
       host().effects_ready.store(false, std::memory_order_release);
       host().loader_running.store(false, std::memory_order_release);
@@ -422,7 +460,7 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
 
    double seconds = 0.0;
    double delta = 0.0;
-   frame_times(seconds, delta);
+   frame_times(host().previous_present, seconds, delta);
 
    // The overlay hands the engine the depth it holds - the client's shared surface
    // when there is one. Asking the overlay for it again through its export walked a
@@ -463,7 +501,7 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
    const bool effectsReady = prepare_effects(description.Width, description.Height);
    double seconds = 0.0;
    double delta = 0.0;
-   frame_times(seconds, delta);
+   frame_times(host().previous_render_to, seconds, delta);
 
    if (effectsReady && !host().under_ui_active) {
       host().runtime->set_steady_effects(proxy_effects_steady_effects());
@@ -481,9 +519,23 @@ int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
       return 0;
    }
 
+   // The runtime grades only a target of the size its library was loaded for
+   // and returns silently otherwise.  Refusing here keeps the handshake honest:
+   // no grade, so no done word pretending one happened.
+   D3D11_TEXTURE2D_DESC sceneDesc = {};
+   static_cast<ID3D11Texture2D *>(colour)->GetDesc(&sceneDesc);
+   if (sceneDesc.Width != host().width || sceneDesc.Height != host().height) {
+      static bool loggedMismatch = false;
+      if (!loggedMismatch) {
+         loggedMismatch = true;
+         log_line("scene: size differs from the loaded effect size; not grading");
+      }
+      return 0;
+   }
+
    double seconds = 0.0;
    double delta = 0.0;
-   frame_times(seconds, delta);
+   frame_times(host().previous_render_scene, seconds, delta);
    // The under-UI scene service reaches render through here, so the camera and
    // depth switches are applied on this path too, not only at Present.
    host().runtime->set_steady_effects(proxy_effects_steady_effects());
@@ -584,7 +636,16 @@ void proxy_effects_shutdown() {
    }
 
    if (host().loader.joinable()) {
-      host().loader.join();
+      if (host().loader_running.load(std::memory_order_acquire)) {
+         // A compile can run for minutes and the runtime has no cancel.  The
+         // worker holds its own reference to the runtime, so let it finish
+         // alone instead of freezing the overlay's exit; the generation bump
+         // keeps its completion from touching a later loader's flags.
+         host().loader_generation.fetch_add(1, std::memory_order_acq_rel);
+         host().loader.detach();
+      } else {
+         host().loader.join();
+      }
    }
    host().effects_ready.store(false, std::memory_order_release);
    host().loader_running.store(false, std::memory_order_release);
@@ -611,6 +672,15 @@ void proxy_effects_shutdown() {
    host().menu_real_depth = nullptr;
    host().menu_follow_game_camera = nullptr;
    host().swap = nullptr;
+   host().device = nullptr;
+   host().context = nullptr;
+   // A re-init after an adapter change must start from the same state as a
+   // first one: a stale under-UI flag would suppress the over-UI chain.
+   host().under_ui_active.store(false, std::memory_order_relaxed);
+   host().addon_directory.clear();
+   host().config_path.clear();
+   host().width = 0;
+   host().height = 0;
    host().initialized = false;
    log_line("engine: stopped");
 }
@@ -643,16 +713,26 @@ extern "C" __declspec(dllexport) int PrismShadeRenderScene(void *colour, void *d
    return proxy_effects_render_scene(colour, depth, frame);
 }
 
-extern "C" __declspec(dllexport) int PrismShadeSceneReady() {
-   return host().initialized && host().runtime != nullptr
-      && host().effects_ready.load(std::memory_order_acquire) ? 1 : 0;
+// The scene target's size is part of ready: the runtime grades only a target
+// of the size its library was loaded for, so a request of any other size would
+// be a silent no-op behind a ready word.
+extern "C" __declspec(dllexport) int PrismShadeSceneReady(int width, int height) {
+   if (!host().initialized || host().runtime == nullptr
+       || !host().effects_ready.load(std::memory_order_acquire)) {
+      return 0;
+   }
+   if (width <= 0 || height <= 0 || host().width == 0 || host().height == 0) {
+      return 0;
+   }
+   return static_cast<std::uint32_t>(width) == host().width
+      && static_cast<std::uint32_t>(height) == host().height ? 1 : 0;
 }
 
 // The overlay sets this only after the client stub acknowledged a graded scene
 // frame, so the over-UI chain stays as the fallback until the under-UI scene
 // service is actually working.
 extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
-   host().under_ui_active = active != 0;
+   host().under_ui_active.store(active != 0, std::memory_order_relaxed);
 }
 
 // Whether anything in the engine wants the measured game camera: following the

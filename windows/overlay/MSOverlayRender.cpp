@@ -32,6 +32,35 @@ double qpc_frequency()
    }();
    return frequency;
 }
+
+// A keyed-mutex key held for the length of a copy.  Releases on every exit,
+// including a throw from the D3D calls between acquire and release.
+class KeyedMutexKey {
+public:
+   KeyedMutexKey() = default;
+   ~KeyedMutexKey() { reset(); }
+   KeyedMutexKey(const KeyedMutexKey &) = delete;
+   KeyedMutexKey &operator=(const KeyedMutexKey &) = delete;
+   // WAIT_ABANDONED still means the key is owned: the previous owner died
+   // holding it, so the surface is static and this takes it and gives it back.
+   bool acquire(IDXGIKeyedMutex *mutex, std::uint64_t key, DWORD milliseconds)
+   {
+      if (mutex == nullptr) return false;
+      const HRESULT result = mutex->AcquireSync(key, milliseconds);
+      if (result != S_OK && result != WAIT_ABANDONED) return false;
+      mutex_ = mutex;
+      return true;
+   }
+   void reset()
+   {
+      if (mutex_ != nullptr) {
+         mutex_->ReleaseSync(0);
+         mutex_ = nullptr;
+      }
+   }
+private:
+   IDXGIKeyedMutex *mutex_ = nullptr;
+};
 }
 
 OverlayRender::~OverlayRender()
@@ -46,6 +75,9 @@ OverlayRender::~OverlayRender()
    drawMenu_ = nullptr;
    releaseTargets_ = nullptr;
    release_held_colour();
+   // A held ring slot would stay locked for the client after this renderer is
+   // gone, and the key objects are about to be dropped.
+   release_ring_color();
    if (ring_ != nullptr) {
       UnmapViewOfFile(ring_);
       ring_ = nullptr;
@@ -74,7 +106,9 @@ extern "C" __declspec(dllexport) void *PrismShadeOverlayDepthView()
 // copy from before the overlay withheld the attachment, which reads as no depth.
 extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
 {
-   return gLive != nullptr && gLive->depth_shader_ready() ? 1 : 0;
+   // The contract is whether the view is the client's own shared surface, so
+   // ask about that surface and not about any depth view existing.
+   return gLive != nullptr && gLive->shared_depth_live() ? 1 : 0;
 }
 
 bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
@@ -311,7 +345,11 @@ void OverlayRender::present()
 {
    if (!swap_) return;
    try {
-      swap_->Present(0, 0);
+      // A menu-only fallback must not wait out a refresh: the next pass draws
+      // it again. Drops are counted so a stuck queue stays visible.
+      const HRESULT result = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
+      if (SUCCEEDED(result)) ++presented_;
+      else if (result == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
    } catch (...) {
    }
 }
@@ -402,9 +440,12 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    // larger than the game's client area, so this keeps the final pass and
    // PrismShade at the same size as the source (and as the paired depth target).
    const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
-   const UINT widthUsed = width;
-   const UINT heightUsed = height;
+   UINT widthUsed = width;
+   UINT heightUsed = height;
    if (output_ && widthUsed == width_ && heightUsed == height_) {
+      // Documented as the window's client height, so it moves even when the
+      // swap chain does not.
+      windowHeight_ = height;
       if (sharpenRequested != sharpenOutput_) {
          sharpenOutput_ = sharpenRequested;
          set_source_size(sourceWidth_, sourceHeight_);
@@ -424,7 +465,19 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   if (!succeeded(swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0))) return false;
+   const HRESULT resized = swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0);
+   lastResult_ = resized;
+   if (FAILED(resized)) {
+      // A fullscreen transition, or a view released one pass late, fails this
+      // with a transient error.  Only a removed or reset device ends the
+      // session: rebuild against the buffers that still exist and retry the
+      // requested size on the next pass.
+      const HRESULT reason = device_->GetDeviceRemovedReason();
+      if (resized == DXGI_ERROR_DEVICE_REMOVED || resized == DXGI_ERROR_DEVICE_RESET
+         || reason == DXGI_ERROR_DEVICE_REMOVED || reason == DXGI_ERROR_DEVICE_RESET) return false;
+      widthUsed = width_;
+      heightUsed = height_;
+   }
    Pointer<ID3D11Texture2D> backbuffer;
    if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
       || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
@@ -454,7 +507,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    width_ = widthUsed;
    height_ = heightUsed;
    windowHeight_ = height;
-   sharpenOutput_ = sharpenRequested;
+   if (widthUsed == width && heightUsed == height) sharpenOutput_ = sharpenRequested;
    clear_depth_rect();
    set_source_size(sourceWidth_, sourceHeight_);
    return true;
@@ -475,12 +528,7 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // reading a slot the producer may already be overwriting.
    release_held_colour();
    if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) {
-      color_.Reset();
-      colorView_.Reset();
-      pairedDepthTexture_.Reset();
-      pairedDepthSrv_.Reset();
-      pairedDepthWidth_ = 0;
-      pairedDepthHeight_ = 0;
+      drop_color_source();
       return false;
    }
    if (generation_ != frame.generation || session_ != frame.session) {
@@ -488,10 +536,10 @@ bool OverlayRender::import_color(const ColorFrame &color)
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};
       previousColor_.Reset();
       previousColorView_.Reset();
-      pairedDepthTexture_.Reset();
-      pairedDepthSrv_.Reset();
-      pairedDepthWidth_ = 0;
-      pairedDepthHeight_ = 0;
+      drop_color_source();
+      // A new client session is a new depth source: the old verdict says
+      // nothing about it.
+      probe_.reset();
       postFxPreviousValid_ = false;
       clear_depth_rect();
       generation_ = frame.generation;
@@ -513,16 +561,25 @@ bool OverlayRender::import_color(const ColorFrame &color)
       }
       *slot = ColourSlot{};
       const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
-      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(slot->shared.GetAddressOf())))) return false;
+      if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(slot->shared.GetAddressOf())))) {
+         drop_color_source();
+         return false;
+      }
       D3D11_TEXTURE2D_DESC descriptor{};
       slot->shared->GetDesc(&descriptor);
       const bool matches = descriptor.Width == frame.colorWidth && descriptor.Height == frame.colorHeight
          && descriptor.Format == color_format(frame.colorFormat) && descriptor.SampleDesc.Count == 1
          && descriptor.ArraySize == 1 && descriptor.MipLevels == 1
          && (descriptor.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
-      if (!matches || !succeeded(slot->shared.As(&slot->ownership))) return false;
+      if (!matches || !succeeded(slot->shared.As(&slot->ownership))) {
+         drop_color_source();
+         return false;
+      }
       if (!succeeded(device_->CreateShaderResourceView(slot->shared.Get(), nullptr,
-             slot->sharedView.GetAddressOf()))) return false;
+             slot->sharedView.GetAddressOf()))) {
+         drop_color_source();
+         return false;
+      }
       slot->handle = frame.colorHandle;
    }
    // MV's shape: the key is held from here to the end of the draw and the shared
@@ -533,15 +590,13 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // overlay.
    release_held_colour();
    lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
+   // An abandoned mutex is owned by us, not busy: the previous owner died
+   // holding it, so take the frame and give the key back at the usual place.
+   if (lastResult_ == WAIT_ABANDONED) lastResult_ = S_OK;
    if (lastResult_ != S_OK) {
       ++importBusy_;
       // Never keep sampling a surface whose key we do not hold: that is tearing.
-      color_.Reset();
-      colorView_.Reset();
-      pairedDepthTexture_.Reset();
-      pairedDepthSrv_.Reset();
-      pairedDepthWidth_ = 0;
-      pairedDepthHeight_ = 0;
+      drop_color_source();
       return false;
    }
    heldColour_ = slot->ownership;
@@ -692,6 +747,16 @@ void OverlayRender::release_held_colour()
    }
 }
 
+void OverlayRender::drop_color_source()
+{
+   color_.Reset();
+   colorView_.Reset();
+   pairedDepthTexture_.Reset();
+   pairedDepthSrv_.Reset();
+   pairedDepthWidth_ = 0;
+   pairedDepthHeight_ = 0;
+}
+
 bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
 {
    if (!frame || width == 0 || height == 0) return false;
@@ -755,6 +820,38 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
 bool OverlayRender::interpolation_safe()
 {
    if (!color_) return false;
+   // Read a crop copied on an earlier pass without waiting for it: Map on a
+   // staging texture whose copy is still in flight returns WAS_STILL_DRAWING,
+   // and the last verdict stands for this frame.  The motion gate is a quality
+   // hint, never worth stalling the pipeline for.
+   if (motionPending_) {
+      D3D11_MAPPED_SUBRESOURCE mapped{};
+      const HRESULT mappedResult = context_->Map(motionStaging_.Get(), 0, D3D11_MAP_READ,
+         D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+      if (mappedResult == DXGI_ERROR_WAS_STILL_DRAWING) return motion_ <= 1.5f;
+      motionPending_ = false;
+      if (SUCCEEDED(mappedResult)) {
+         const std::size_t rowBytes = static_cast<std::size_t>(motionWidth_) * 4;
+         motionCurrent_.resize(rowBytes * motionHeight_);
+         for (UINT y = 0; y < motionHeight_; ++y) {
+            std::memcpy(motionCurrent_.data() + rowBytes * y,
+               static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
+               rowBytes);
+         }
+         context_->Unmap(motionStaging_.Get(), 0);
+         if (haveMotion_ && previousMotion_.size() == motionCurrent_.size()) {
+            double total = 0.0;
+            for (std::size_t index = 0; index < motionCurrent_.size(); ++index) {
+               total += std::abs(static_cast<int>(motionCurrent_[index]) - static_cast<int>(previousMotion_[index]));
+            }
+            motion_ = static_cast<float>(total / static_cast<double>(motionCurrent_.size()));
+         } else {
+            motion_ = 255.0f;
+         }
+         previousMotion_.swap(motionCurrent_);
+         haveMotion_ = true;
+      }
+   }
    if (motionIndex_ == copiedIndex_) return motion_ <= 1.5f;
    motionIndex_ = copiedIndex_;
 
@@ -765,6 +862,7 @@ bool OverlayRender::interpolation_safe()
    if (!motionStaging_ || motionWidth_ != width || motionHeight_ != height
       || motionFormat_ != description.Format) {
       motionStaging_.Reset();
+      motionPending_ = false;
       D3D11_TEXTURE2D_DESC staging = description;
       staging.Width = width;
       staging.Height = height;
@@ -791,30 +889,7 @@ bool OverlayRender::interpolation_safe()
    const UINT top = (description.Height - height) / 2;
    const D3D11_BOX box{left, top, 0, left + width, top + height, 1};
    context_->CopySubresourceRegion(motionStaging_.Get(), 0, 0, 0, 0, color_.Get(), 0, &box);
-
-   D3D11_MAPPED_SUBRESOURCE mapped{};
-   if (FAILED(context_->Map(motionStaging_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) return false;
-   const std::size_t rowBytes = static_cast<std::size_t>(width) * 4;
-   motionCurrent_.resize(rowBytes * height);
-   for (UINT y = 0; y < height; ++y) {
-      std::memcpy(motionCurrent_.data() + rowBytes * y,
-         static_cast<const std::uint8_t *>(mapped.pData) + static_cast<std::size_t>(y) * mapped.RowPitch,
-         rowBytes);
-   }
-   context_->Unmap(motionStaging_.Get(), 0);
-
-   if (haveMotion_ && previousMotion_.size() == motionCurrent_.size()) {
-      double total = 0.0;
-      for (std::size_t index = 0; index < motionCurrent_.size(); ++index) {
-         total += std::abs(static_cast<int>(motionCurrent_[index]) - static_cast<int>(previousMotion_[index]));
-      }
-      motion_ = static_cast<float>(total / static_cast<double>(motionCurrent_.size()));
-   } else {
-      motion_ = 255.0f;
-   }
-
-   previousMotion_.swap(motionCurrent_);
-   haveMotion_ = true;
+   motionPending_ = true;
    return motion_ <= 1.5f;
 }
 
@@ -860,7 +935,18 @@ bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<floa
       if (!succeeded(device_->CreateTexture2D(&staging, nullptr, recordDepth_.GetAddressOf()))) return false;
    }
 
+   // The colour slot is sampled in place, so its copy runs under the slot key:
+   // without it the producer can overwrite the surface mid-copy. The depth
+   // attachment is ours and needs no key.
+   KeyedMutexKey colourKey;
+   for (auto &slot : colourSlots_) {
+      if (slot.shared.Get() == color_.Get()) {
+         if (!colourKey.acquire(slot.ownership.Get(), 0, 6)) return false;
+         break;
+      }
+   }
    context_->CopyResource(recordColor_.Get(), color_.Get());
+   colourKey.reset();
    context_->CopyResource(recordDepth_.Get(), outputDepth_.Get());
 
    D3D11_MAPPED_SUBRESOURCE mappedColor{};
@@ -878,10 +964,29 @@ bool OverlayRender::read_frame(std::vector<std::uint8_t> &bgra, std::vector<floa
    D3D11_MAPPED_SUBRESOURCE mappedDepth{};
    if (!succeeded(context_->Map(recordDepth_.Get(), 0, D3D11_MAP_READ, 0, &mappedDepth))) return false;
    depth.resize(static_cast<std::size_t>(width) * height);
+   // The depth attachment is the swapchain's shape while the colour can be the
+   // client's own: map the source rows instead of reading past them.
+   const UINT depthWidth = depthSource.Width;
+   const UINT depthHeight = depthSource.Height;
+   if (depthWidth == 0 || depthHeight == 0) {
+      context_->Unmap(recordDepth_.Get(), 0);
+      return false;
+   }
    for (UINT y = 0; y < height; ++y) {
-      std::memcpy(depth.data() + static_cast<std::size_t>(y) * width,
-         static_cast<const std::uint8_t *>(mappedDepth.pData) + static_cast<std::size_t>(y) * mappedDepth.RowPitch,
-         static_cast<std::size_t>(width) * sizeof(float));
+      const UINT sourceY = std::min(depthHeight - 1,
+         static_cast<UINT>(static_cast<std::uint64_t>(y) * depthHeight / height));
+      const auto *row = static_cast<const std::uint8_t *>(mappedDepth.pData)
+         + static_cast<std::size_t>(sourceY) * mappedDepth.RowPitch;
+      float *target = depth.data() + static_cast<std::size_t>(y) * width;
+      if (depthWidth == width) {
+         std::memcpy(target, row, static_cast<std::size_t>(width) * sizeof(float));
+      } else {
+         for (UINT x = 0; x < width; ++x) {
+            const UINT sourceX = std::min(depthWidth - 1,
+               static_cast<UINT>(static_cast<std::uint64_t>(x) * depthWidth / width));
+            std::memcpy(target + x, row + static_cast<std::size_t>(sourceX) * sizeof(float), sizeof(float));
+         }
+      }
    }
    context_->Unmap(recordDepth_.Get(), 0);
    return true;
@@ -1195,6 +1300,8 @@ bool OverlayRender::service_color_ring()
                // Invalidate the old layout before releasing anything the client
                // may still be opening.  A failed rebuild leaves the phase odd.
                if ((ring_->layoutSequence & 1U) == 0) ring_->layoutSequence += 1;
+               // The held slot is about to be destroyed: give its key back first.
+               release_ring_color();
                for (UINT slot = 0; slot < psring::kSlots; ++slot) {
                   ringTexture_[slot].Reset();
                   ringView_[slot].Reset();
@@ -1322,13 +1429,23 @@ bool OverlayRender::service_color_ring()
 bool OverlayRender::acquire_ring_color()
 {
    ringLive_ = false;
-   if (!service_color_ring()) return false;
-   const int slot = ringSlot_;
-   if (slot < 0 || !ringKey_[slot]) return false;
+   const int slot = service_color_ring() ? ringSlot_ : -1;
+   if (slot < 0 || !ringKey_[slot]) {
+      // The colour source stays whatever import_color left: a failed ring
+      // acquire must not keep the previous ring frame's scaling flags.
+      set_source_size(colorWidth_, colorHeight_);
+      return false;
+   }
    // Bounded, and a miss is a skipped frame, never a stall: the capture path is
    // already presenting behind this one.
    const HRESULT acquired = ringKey_[slot]->AcquireSync(0, 2);
-   if (!succeeded(acquired) || acquired != S_OK) return false;
+   lastResult_ = acquired;
+   // An abandoned mutex is owned, not busy: the previous owner died holding it,
+   // so the slot is static and release_ring_color() gives the key back.
+   if (acquired != S_OK && acquired != WAIT_ABANDONED) {
+      set_source_size(colorWidth_, colorHeight_);
+      return false;
+   }
    ringHeld_ = slot;
    ringLive_ = true;
    sourceWidth_ = ringWidth_;
@@ -1347,14 +1464,23 @@ void OverlayRender::release_ring_color()
 
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
+   // Every key taken for this pass is returned on every exit, including a throw
+   // from the menu or an engine entry point.
+   struct KeyScope {
+      OverlayRender *self;
+      ~KeyScope()
+      {
+         self->release_held_colour();
+         self->release_ring_color();
+      }
+   } keys{this};
    // PrismShade draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
    // Under-UI: the client stub already graded the scene below its UI, so the
    // colour imported here is final.  Keep the plain copy/resample pass for it,
-   // draw the menu, and skip the engine chain.  Frame generation still issues
-   // its extra Present, but it repeats this frame instead of cross-fading the
-   // previous one, which would ghost the moving UI.
+   // draw the menu, and skip the engine chain.  Frame generation is skipped too:
+   // it could only repeat this frame, which is a full pass for no new pixel.
    const bool underUi = under_ui_active();
    if (!blankView_) {
       D3D11_TEXTURE2D_DESC blank{};
@@ -1392,9 +1518,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // withheld: PrismShade must sample a private surface, never the client's live
    // one, which it writes at the same time.
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
-   // Keep the previous depth when a paired client depth or frame-generation
-   // hold exists; only clear when there is no depth source and nothing to keep.
-   if (!haveShared && pairedDepthSrv_ == nullptr && !(frameGeneration_ && clientColour_)) {
+   // Keep the previous depth when a paired client depth was imported; only
+   // clear when there is no depth source and nothing to keep.
+   if (!haveShared && pairedDepthSrv_ == nullptr) {
       context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    }
    // A client colour frame with no paired depth must never be drawn over the
@@ -1442,6 +1568,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Only the non-client-colour capture fallback uses the legacy shared depth.
    // A plain-shared ring has no keyed mutex, so with no ownership interface it is
    // treated as held without a key wait; a keyed surface keeps the bounded wait.
+   KeyedMutexKey sharedKey;
    bool sharedHeld = false;
    const bool sharedDepthPath = !clientPair && haveShared && sharedDepth_ != nullptr;
    if (sharedDepthPath) {
@@ -1453,10 +1580,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          // publishing late lost the key, the attachment kept the previous depth, and a
          // depth-hungry effect (MXAO) smeared the difference across the frame as
          // trailing ghosts. Still bounded: a dead producer must not stall the consumer.
-         sharedHeld = sharedDepthOwnership_->AcquireSync(0, 6) == S_OK;
+         sharedHeld = sharedKey.acquire(sharedDepthOwnership_.Get(), 0, 6);
       } else {
          sharedHeld = true;
       }
+   }
+   if (sharedDepthPath && !sharedHeld) {
+      // A missed key means the surface is being written: sample the held copy (or
+      // nothing) instead of the live view.
+      depthInput = previousDepthValid_ && previousDepthSrv_ ? previousDepthSrv_.Get() : nullptr;
    }
    bool depthCopied = false;
    if (sharedDepthPath && sharedHeld) {
@@ -1539,10 +1671,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          depthCopied = true;
       }
    }
-   if (sharedHeld && sharedDepthOwnership_) {
-      sharedDepthOwnership_->ReleaseSync(0);
-   }
-   sharedHeld = false;
+   sharedKey.reset();
    if (haveShared || depthReady || pairedDepthSrv_) {
       // Validation is diagnostic: a per-frame draw, copy and flush bought nothing
       // the effects could see. Twice a second is enough to catch a surface that
@@ -1663,6 +1792,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          // key back before running it instead of holding the slot across the
          // whole preset.
          release_held_colour();
+         // The raw pass was the last draw that sampled the ring slot: hand the
+         // key back before the engine chain and Present, not after them.
+         release_ring_color();
          context_->OMSetRenderTargets(0, nullptr, nullptr);
          // Under-UI: the client stub already graded the scene below its UI, so
          // the raw final client frame stays in postFx[current] for frame
@@ -1677,6 +1809,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          }
       } else {
          release_held_colour();
+         release_ring_color();
       }
       lastDepthCopied_ = depthCopied;
       lastDepthBands_ = 1;
@@ -1686,10 +1819,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // own paired depth, then the interpolated Present cross-fades the two
       // already-processed frames. Depth-reading effects stay aligned because
       // the chain never samples depth for a blended frame.
-      // Under-UI the composited frame is final: there is no in-between to show,
-      // so the extra Present repeats the current frame instead of blending the
-      // previous scene/UI frame, which is the ghosting.
-      lastInterpolated_ = frameGeneration_ && newColour && (underUi || havePrevious);
+      // Under-UI the composited frame is final: a repeat Present would redraw
+      // the same pixels, so it is skipped rather than paid for twice.
+      // The engine path keeps the interpolated Present even when the swapchain
+      // Present does not wait: the pacing on that path happens inside the
+      // engine's own present, not in the swapchain call.
+      lastInterpolated_ = frameGeneration_ && newColour && !underUi && havePrevious;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -1712,23 +1847,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->RSSetViewports(1, &full);
       };
       if (lastInterpolated_) {
-         // Under-UI repeats the frame: no previous-frame sample, no blend.
-         prepare_final(underUi ? 0.0f : 0.5f, !underUi);
+         prepare_final(0.5f, true);
          context_->Draw(3, 0);
-         if (underUi && drawFrame_ != nullptr) {
-            // Engine present still runs so the effect loader and menu stay
-            // alive; proxy_effects_present skips runtime->render under-UI.
-            try {
-               drawFrame_(swap_.Get(), device_.Get(), context_.Get(), nullptr,
-                  static_cast<unsigned long long>(colorSequence_));
-            } catch (...) {
-            }
-         } else {
-            draw_menu();
-         }
+         draw_menu();
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
          const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
          if (SUCCEEDED(interpolated)) ++presented_;
+         else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
       }
       prepare_final(0.0f, false);
       context_->Draw(3, 0);
@@ -1757,7 +1882,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          postFxPreviousValid_ = true;
          lastDrawnSequence_ = colorSequence_;
       }
-      release_ring_color();
       return SUCCEEDED(lastResult_);
    } else {
       postFxPreviousValid_ = false;
@@ -1774,8 +1898,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // has no matching depth (outputDepth_ still holds the previous frame), so
    // frame generation is skipped while an engine draw entry is attached or while
    // the client stub grades under its UI (the composited frame is final).
-   lastInterpolated_ = !underUi && frameGeneration_ && drawFrame_ == nullptr && newColour
-      && previousColorView_ && (clientColour_ || interpolation_safe());
+   // waitForRefresh is the caller saying the real Present will wait for the
+   // display. Without it both Presents land in one composition and only the last
+   // one is shown, so the interpolated draw would be pure waste. The motion gate
+   // now runs for client colour too: a cross-fade of a fast pan double-images
+   // just the same.
+   lastInterpolated_ = waitForRefresh && !underUi && frameGeneration_ && drawFrame_ == nullptr
+      && newColour && previousColorView_ && interpolation_safe();
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
@@ -1787,6 +1916,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
       const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
       if (SUCCEEDED(interpolated)) ++presented_;
+      else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
       context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    }
@@ -1857,6 +1987,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    } else if (underUi) {
       draw_menu();
    }
+   // The ring slot has been sampled for the last time: hand it back before the
+   // blocking Present, exactly as the colour slot is handed back above.
+   release_ring_color();
    {
       // Timing only: how long Present itself blocks, split from the shader.
       LARGE_INTEGER presentStart{};
@@ -1869,7 +2002,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    }
    if (SUCCEEDED(lastResult_)) ++presented_;
    lastDrawnSequence_ = colorSequence_;
-   release_ring_color();
    return SUCCEEDED(lastResult_);
 }
 

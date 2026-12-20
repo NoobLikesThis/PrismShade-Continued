@@ -43,6 +43,9 @@ static double drawMsSum = 0.0;
 static unsigned drawCount = 0;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
+// Frame generation is fixed for the session from the launch environment; the
+// pacer reads it from the window thread, before the renderer exists.
+static bool frameGenerationEnabled = false;
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -188,6 +191,13 @@ static double refresh_interval_seconds(HWND window)
    // Windows reports 0 or 1 for the hardware's default rate.
    const bool rateKnown = described && mode.dmDisplayFrequency > 1;
    return rateKnown ? 1.0 / static_cast<double>(mode.dmDisplayFrequency) : fallback;
+}
+
+// The pacer's share of the configured limit: frame generation presents twice
+// per draw, so a "60" limit would otherwise display about 120 fps.
+static unsigned pacer_rate(unsigned configured)
+{
+   return frameGenerationEnabled && configured > 1 ? configured / 2 : configured;
 }
 
 // Sleeps until the capture signals a frame, the scene service asks for one,
@@ -598,7 +608,9 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          pacingRate = static_cast<unsigned>((request >> 8) & 0xFFFFFF);
          const FramePacing pacing = pacingMode == OverlayPacingMatchGame ? FramePacing::match_game
             : pacingMode == OverlayPacingLimited ? FramePacing::limited : FramePacing::display;
-         pacer.configure(pacing, pacingRate);
+         // Frame generation issues two Presents per draw, so the pacer gets half
+         // the configured rate or a "60" limit would display about 120 fps.
+         pacer.configure(pacing, pacer_rate(pacingRate));
          pacingChanged = true;
       } else if (key == OverlayDriverDepth) {
          // The add-on re-states this whenever PrismShade's effect state is set. Writing
@@ -772,6 +784,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       return GetEnvironmentVariableW(MS_WSTR(0x0104, L"PRISMSHADE_FRAMEGEN"), value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
+   frameGenerationEnabled = frameGeneration;
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
    windowClass.hInstance = instance;
@@ -900,7 +913,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    UnderUiFn underUiFn = nullptr;
    using RenderSceneFn = int (*)(void *, void *, unsigned long long);
    RenderSceneFn renderSceneFn = nullptr;
-   using SceneReadyFn = int (*)();
+   using SceneReadyFn = int (*)(int, int);
    SceneReadyFn sceneReadyFn = nullptr;
    using PresetPathFn = int (*)(wchar_t *, int);
    PresetPathFn presetPathFn = nullptr;
@@ -927,6 +940,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    Microsoft::WRL::ComPtr<ID3D11Texture2D> sceneDepthTexture;
    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sceneColourMutex;
    const auto release_scene_textures = [&]() {
+      feed.clear_scene_ack();
       sceneColourMutex.Reset();
       sceneDepthTexture.Reset();
       sceneColourTexture.Reset();
@@ -1335,95 +1349,160 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             setUnderUiActiveFn(underUiEffective ? 1 : 0);
          }
 
+         // Measured camera first: the scene service below renders through the
+         // engine runtime, and it must see this pass's camera, not last pass's.
+         // The proxy says whether a camera consumer (follow-game-camera or
+         // steady effects) is active, the feed requests it from the stub and
+         // reads the published block, and the proxy hands it to the engine
+         // runtime.  A stale or invalid block is sent as valid=0 so the runtime
+         // drops the last camera instead of following a dead one.
+         {
+            const bool cameraWanted = cameraWantedFn != nullptr && cameraWantedFn() != 0;
+            feed.set_camera_wanted(cameraWanted);
+            if (setFrameCameraFn != nullptr) {
+               float worldToView[12]{};
+               float projectionX = 0.0f;
+               float projectionY = 0.0f;
+               float nearPlane = 0.0f;
+               float verticalFov = 0.0f;
+               float aspect = 0.0f;
+               if (cameraWanted
+                   && feed.camera(worldToView, &projectionX, &projectionY, &nearPlane, &verticalFov, &aspect)) {
+                  setFrameCameraFn(worldToView, projectionX, projectionY, nearPlane, verticalFov, aspect, 1);
+                  cameraInvalidSent = false;
+               } else if (!cameraInvalidSent) {
+                  setFrameCameraFn(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+                  cameraInvalidSent = true;
+               }
+            }
+         }
+
          // Cross-process under-UI scene service: the stub publishes shared
          // colour/depth textures and a request frame; this process opens them
          // on the engine device, runs the active chain, then reports done.
+         OverlayFeed::SceneRequest request{};
+         UINT swapWidth = 0;
+         UINT swapHeight = 0;
+         renderer->present_size(swapWidth, swapHeight);
+         const bool requestLive = underUiRequested && renderSceneFn != nullptr
+            && feed.scene_request(request) && request.frame != 0;
+         // The runtime grades only a target of the size its library was loaded
+         // for, which is this swap chain's size.  Claiming ready for anything
+         // else made every scene render a silent no-op that never wrote done.
+         bool requestSizeOk = true;
+         if (requestLive) {
+            requestSizeOk = request.width != 0 && request.height != 0
+               && request.width == swapWidth && request.height == swapHeight;
+            static bool sizeMismatchLogged = false;
+            if (!requestSizeOk && !sizeMismatchLogged && log != nullptr) {
+               sizeMismatchLogged = true;
+               std::fprintf(log, "UNDERUI scene size mismatch request=%ux%u swap=%ux%u\n",
+                  request.width, request.height, swapWidth, swapHeight);
+               std::fflush(log);
+            } else if (requestSizeOk) {
+               sizeMismatchLogged = false;
+            }
+         }
+         // Ready must go out before the stub sends its first request: the stub
+         // only creates the shared textures and publishes a frame once ready is
+         // set, so waiting for a request here deadlocks the handshake.  Use the
+         // swap size for the engine check until a request arrives, then validate
+         // the request's own size above.
          const bool sceneReady = underUiRequested && renderSceneFn != nullptr
-            && sceneReadyFn != nullptr && sceneReadyFn() != 0;
+            && sceneReadyFn != nullptr && swapWidth != 0 && swapHeight != 0
+            && sceneReadyFn(static_cast<int>(swapWidth), static_cast<int>(swapHeight)) != 0
+            && requestSizeOk;
          feed.set_scene_ready(sceneReady);
-         if (sceneReady) {
-            OverlayFeed::SceneRequest request{};
-            if (feed.scene_request(request) && request.frame != 0
-                && request.frame != sceneLastServicedFrame && request.colourHandle != 0) {
-               ID3D11Device *const device = renderer->engine_device();
-               if (device != nullptr) {
-                  if (request.colourHandle != sceneColourHandle) {
-                     sceneColourMutex.Reset();
-                     sceneColourTexture.Reset();
-                     sceneColourHandle = 0;
-                     Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
-                     const HANDLE token = reinterpret_cast<HANDLE>(
-                        static_cast<std::uintptr_t>(request.colourHandle));
-                     if (SUCCEEDED(device->OpenSharedResource(token,
-                            IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
-                        Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
-                        if (SUCCEEDED(opened.As(&mutex)) && mutex) {
-                           sceneColourTexture = opened;
-                           sceneColourMutex = mutex;
-                           sceneColourHandle = request.colourHandle;
-                        }
-                     }
-                  }
-                  if (request.depthHandle != sceneDepthHandle) {
-                     sceneDepthTexture.Reset();
-                     sceneDepthHandle = 0;
-                     if (request.depthHandle != 0) {
-                        Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
-                        const HANDLE token = reinterpret_cast<HANDLE>(
-                           static_cast<std::uintptr_t>(request.depthHandle));
-                        if (SUCCEEDED(device->OpenSharedResource(token,
-                               IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
-                           sceneDepthTexture = opened;
-                           sceneDepthHandle = request.depthHandle;
-                        }
-                     }
-                  }
-                  if (sceneColourTexture != nullptr && sceneColourMutex != nullptr) {
-                     const HRESULT acquired = sceneColourMutex->AcquireSync(0, 50);
-                     if (acquired == S_OK) {
-                        const int rendered = renderSceneFn(sceneColourTexture.Get(),
-                           sceneDepthTexture.Get(),
-                           static_cast<unsigned long long>(request.frame));
-                        sceneColourMutex->ReleaseSync(0);
-                        if (rendered > 0) {
-                           feed.set_scene_done(request.frame);
-                        }
+         {
+            static bool loggedSceneReady = false;
+            static bool lastSceneReady = false;
+            if (!loggedSceneReady || sceneReady != lastSceneReady) {
+               loggedSceneReady = true;
+               lastSceneReady = sceneReady;
+               if (log != nullptr) {
+                  std::fprintf(log, "UNDERUI scene ready=%u swap=%ux%u\n",
+                     sceneReady ? 1U : 0U, swapWidth, swapHeight);
+                  std::fflush(log);
+               }
+            }
+            static bool loggedFirstRequest = false;
+            if (requestLive && !loggedFirstRequest && log != nullptr) {
+               loggedFirstRequest = true;
+               std::fprintf(log, "UNDERUI scene first request frame=%llu size=%ux%u format=%u\n",
+                  static_cast<unsigned long long>(request.frame),
+                  request.width, request.height, request.format);
+               std::fflush(log);
+            }
+         }
+         if (sceneReady && request.frame != sceneLastServicedFrame && request.colourHandle != 0) {
+            ID3D11Device *const device = renderer->engine_device();
+            if (device != nullptr) {
+               if (request.colourHandle != sceneColourHandle) {
+                  sceneColourMutex.Reset();
+                  sceneColourTexture.Reset();
+                  sceneColourHandle = 0;
+                  Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
+                  const HANDLE token = reinterpret_cast<HANDLE>(
+                     static_cast<std::uintptr_t>(request.colourHandle));
+                  if (SUCCEEDED(device->OpenSharedResource(token,
+                         IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
+                     // Validate the opened surface against the request: NT
+                     // handle values are reused, so a stale texture could
+                     // otherwise be graded for ever after a scene recreation.
+                     D3D11_TEXTURE2D_DESC openedDesc{};
+                     opened->GetDesc(&openedDesc);
+                     Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+                     if (openedDesc.Width == request.width && openedDesc.Height == request.height
+                         && SUCCEEDED(opened.As(&mutex)) && mutex) {
+                        sceneColourTexture = opened;
+                        sceneColourMutex = mutex;
+                        sceneColourHandle = request.colourHandle;
                      }
                   }
                }
-               // One look per published request frame. A failed acquire or open
-               // leaves done unwritten so the stub times out and retries on the
-               // next frame instead of spinning on this one.
-               sceneLastServicedFrame = request.frame;
+               if (request.depthHandle != sceneDepthHandle) {
+                  sceneDepthTexture.Reset();
+                  sceneDepthHandle = 0;
+                  if (request.depthHandle != 0) {
+                     Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
+                     const HANDLE token = reinterpret_cast<HANDLE>(
+                        static_cast<std::uintptr_t>(request.depthHandle));
+                     if (SUCCEEDED(device->OpenSharedResource(token,
+                            IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
+                        sceneDepthTexture = opened;
+                        sceneDepthHandle = request.depthHandle;
+                     }
+                  }
+               }
+               if (sceneColourTexture != nullptr && sceneColourMutex != nullptr) {
+                  const HRESULT acquired = sceneColourMutex->AcquireSync(0, 50);
+                  // WAIT_ABANDONED: the last holder died; the surface is ours
+                  // now and still has to be released.
+                  if (acquired == S_OK || acquired == WAIT_ABANDONED) {
+                     // The engine render allocates and can throw (bad_alloc
+                     // during a reload); a key left held would stop the
+                     // client's under-UI producer for the rest of the session.
+                     struct ReleaseKey {
+                        IDXGIKeyedMutex *mutex = nullptr;
+                        ~ReleaseKey() { if (mutex != nullptr) mutex->ReleaseSync(0); }
+                     } key{sceneColourMutex.Get()};
+                     const int rendered = renderSceneFn(sceneColourTexture.Get(),
+                        sceneDepthTexture.Get(),
+                        static_cast<unsigned long long>(request.frame));
+                     // Complete the request whatever rendered: the shared colour
+                     // still holds the raw scene, so the stub's copy-back is
+                     // correct and its wait never burns its whole budget.
+                     feed.set_scene_done(request.frame);
+                     (void)rendered;
+                  }
+               }
             }
-         } else {
+            // One look per published request frame. An open or acquire that
+            // failed is retried on the next request frame, not this one.
+            sceneLastServicedFrame = request.frame;
+         } else if (!sceneReady) {
             release_scene_textures();
             sceneLastServicedFrame = 0;
-         }
-      }
-      // Measured camera: the proxy says whether a camera consumer (follow-game-
-      // camera or steady effects) is active, the feed requests it from the stub
-      // and reads the published block, and the proxy hands it to the engine
-      // runtime.  A stale or invalid block is sent as valid=0 so the runtime
-      // drops the last camera instead of following a dead one.
-      {
-         const bool cameraWanted = cameraWantedFn != nullptr && cameraWantedFn() != 0;
-         feed.set_camera_wanted(cameraWanted);
-         if (setFrameCameraFn != nullptr) {
-            float worldToView[12]{};
-            float projectionX = 0.0f;
-            float projectionY = 0.0f;
-            float nearPlane = 0.0f;
-            float verticalFov = 0.0f;
-            float aspect = 0.0f;
-            if (cameraWanted
-                && feed.camera(worldToView, &projectionX, &projectionY, &nearPlane, &verticalFov, &aspect)) {
-               setFrameCameraFn(worldToView, projectionX, projectionY, nearPlane, verticalFov, aspect, 1);
-               cameraInvalidSent = false;
-            } else if (!cameraInvalidSent) {
-               setFrameCameraFn(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0);
-               cameraInvalidSent = true;
-            }
          }
       }
       const auto previousIndex = renderer->copied_index();
@@ -1923,7 +2002,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       }
       counters.target_process = targetPid;
       if (pacingChanged) {
-         std::fprintf(log, "PACING mode=%u rate=%u\n", pacingMode, pacingRate);
+         std::fprintf(log, "PACING mode=%u rate=%u effective=%u\n", pacingMode, pacingRate,
+            pacer_rate(pacingRate));
          std::fflush(log);
          pacingChanged = false;
       }
@@ -2179,6 +2259,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (untilDue < 0.0) untilDue = 0.0;
          if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
+         // The client waits only a few milliseconds for done under under-UI:
+         // wake often enough to service a request the bridge poll has not
+         // published yet.
+         if (feed.under_ui() && untilDue > 0.004) untilDue = 0.004;
          wait_for_next_pass(feed.bridge_color_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       } else if (windowCapture) {
          const double passEnd = steady_seconds();
@@ -2186,6 +2270,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (untilDue < 0.0) untilDue = 0.0;
          if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
+         if (feed.under_ui() && untilDue > 0.004) untilDue = 0.004;
          wait_for_next_pass(capture.frame_event(), feed.scene_request_event(), paceTimer.get(), untilDue);
       }
    }

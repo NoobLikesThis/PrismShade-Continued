@@ -24,6 +24,13 @@
 
 using namespace prismshade::windows;
 
+namespace prismshade::windows {
+// Defined in MSManualMap.cpp beside the private-file primitives: %TEMP%
+// records are created with an owner-only DACL and read back through these.
+bool write_handoff_record(const std::filesystem::path &path, const void *data, std::size_t size);
+bool read_handoff_record(const std::filesystem::path &path, std::string &text);
+}
+
 
 static_assert(SnapshotErrorBadLength == static_cast<std::uint32_t>(ERROR_BAD_LENGTH));
 static_assert(SnapshotErrorPartialCopy == static_cast<std::uint32_t>(ERROR_PARTIAL_COPY));
@@ -79,9 +86,10 @@ static bool remote_call(HANDLE process, std::uintptr_t address, void *argument, 
    finished = waited == WAIT_OBJECT_0;
    if (!finished) {
       if (waited != WAIT_FAILED) SetLastError(waited == WAIT_TIMEOUT ? WAIT_TIMEOUT : ERROR_GEN_FAILURE);
-      // A routine that never returned would keep running in the target after we
-      // give up on it, so it is ended with the wait.
-      if (waited == WAIT_TIMEOUT) TerminateThread(thread.get(), 0);
+      // The call is abandoned, not killed: terminating a thread inside
+      // LoadLibrary or the CRT can leave the client's loader lock or heap held
+      // forever.  The target is treated as lost and the thread is left to
+      // finish or die with the process.
       return false;
    }
    return GetExitCodeThread(thread.get(), &result) != FALSE;
@@ -324,9 +332,16 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
          std::error_code dirError;
          std::filesystem::create_directories(tempPayload, dirError);
          tempPayload /= path.filename();
-         std::ofstream tempOutput(tempPayload, std::ios::binary | std::ios::trunc);
-         tempOutput.write(reinterpret_cast<const char *>(payload.data()),
-            static_cast<std::streamsize>(payload.size()));
+         // This file is loaded: %TEMP% is writable by every process of this
+         // user, so it is created fresh with an owner-only DACL instead of
+         // truncated into whatever sits at the path.
+         if (!write_handoff_record(tempPayload, payload.data(), payload.size())) {
+            std::error_code cleanup;
+            std::filesystem::remove(tempPayload, cleanup);
+            tempPayload.clear();
+            std::fputs("Payload staging failed: no private file\n", stderr);
+            return 1;
+         }
          localPath = tempPayload;
       }
    }
@@ -448,39 +463,59 @@ static bool section_handoff_path(DWORD pid, wchar_t *out, std::size_t outCount)
    return true;
 }
 
+static std::uint64_t process_creation(DWORD pid)
+{
+   Handle query(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+   if (!query) return 0;
+   FILETIME created{}, exited{}, kernel{}, user{};
+   if (!GetProcessTimes(query.get(), &created, &exited, &kernel, &user)) return 0;
+   std::uint64_t value = 0;
+   std::memcpy(&value, &created, sizeof(value));
+   return value;
+}
+
 static void write_section_base(DWORD pid, std::uintptr_t base)
 {
    wchar_t path[MAX_PATH]{};
    if (!section_handoff_path(pid, path, MAX_PATH)) return;
-   HANDLE out = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (out == INVALID_HANDLE_VALUE) return;
-   char text[32]{};
-   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx\n",
-      static_cast<unsigned long long>(base));
-   DWORD wrote = 0;
-   if (length > 0) WriteFile(out, text, static_cast<DWORD>(length), &wrote, nullptr);
-   CloseHandle(out);
+   char text[64]{};
+   const int length = _snprintf_s(text, sizeof(text), _TRUNCATE, "%llx %llx\n",
+      static_cast<unsigned long long>(base),
+      static_cast<unsigned long long>(process_creation(pid)));
+   if (length > 0 && !write_handoff_record(path, text, static_cast<std::size_t>(length)))
+      std::fputs("section handoff write failed\n", stderr);
 }
 
 static bool read_section_base(DWORD pid, std::uintptr_t *base)
 {
    wchar_t path[MAX_PATH]{};
    if (base == nullptr || !section_handoff_path(pid, path, MAX_PATH)) return false;
-   HANDLE in = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (in == INVALID_HANDLE_VALUE) return false;
-   char text[32]{};
-   DWORD got = 0;
-   const bool read = ReadFile(in, text, sizeof(text) - 1, &got, nullptr) != FALSE;
-   CloseHandle(in);
-   if (!read || got == 0) return false;
-   text[got] = '\0';
-   wchar_t wide[32]{};
-   MultiByteToWideChar(CP_ACP, 0, text, -1, wide, 32);
-   wchar_t *end = nullptr;
-   const unsigned long long parsed = wcstoull(wide, &end, 16);
-   if (end == wide || parsed == 0) return false;
+   std::string text;
+   if (!read_handoff_record(path, text)) {
+      std::fputs("section handoff record unreadable\n", stderr);
+      return false;
+   }
+   char *end = nullptr;
+   const unsigned long long parsed = std::strtoull(text.c_str(), &end, 16);
+   if (end == nullptr || *end == 0 || parsed == 0) return false;
+   const unsigned long long creation = std::strtoull(end, &end, 16);
+   const std::uint64_t current = process_creation(pid);
+   if (creation == 0 || current == 0 || creation != current) {
+      std::fputs("bringup: handoff belongs to another process instance\n", stderr);
+      return false;
+   }
+   // The record is only a hint: the address has to be the mapped view in that
+   // process, not a number an earlier run left behind.
+   Handle process(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid));
+   MEMORY_BASIC_INFORMATION info{};
+   if (!process
+      || VirtualQueryEx(process.get(),
+            reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(parsed)), &info,
+            sizeof(info)) != sizeof(info)
+      || info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+      std::fputs("bringup: handoff address is not mapped in the target\n", stderr);
+      return false;
+   }
    *base = static_cast<std::uintptr_t>(parsed);
    return true;
 }
@@ -879,8 +914,14 @@ int wmain(int count, wchar_t **arguments)
          std::fputs("patchom no-section-base\n", stderr);
          return 1;
       }
-      const std::size_t slotIndex = count > 4
-         ? static_cast<std::size_t>(wcstoul(arguments[4], nullptr, 10)) : 33U;
+      wchar_t *slotEnd = nullptr;
+      const unsigned long slotValue = count > 4
+         ? wcstoul(arguments[4], &slotEnd, 10) : 33UL;
+      if (count > 4 && (arguments[4][0] == L'\0' || *slotEnd != L'\0' || slotValue >= 64)) {
+         std::fputs("patchom: slot index must be 0..63\n", stderr);
+         return 2;
+      }
+      const std::size_t slotIndex = static_cast<std::size_t>(slotValue);
       const bool patched = prismshade::windows::manual_map_patch_om(
          static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]),
          slotIndex, wcscmp(arguments[1], L"restoreom") == 0);

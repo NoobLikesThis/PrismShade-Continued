@@ -40,10 +40,8 @@ param(
     # section is a readable archive instead of a PSA1 container.
     [switch]$NoEncrypt,
     # Signing is optional and needs a certificate that only the publisher can hold.
-    # Pass either a .pfx with its password, or the thumbprint of a certificate in
-    # the user's store.
-    [string]$Pfx,
-    [string]$PfxPassword,
+    # Pass the thumbprint of a certificate in the user's store; the private key never
+    # travels with the build.
     [string]$Thumbprint,
     # A folder instead of one file: loose kit beside the launcher, zipped at the end.
     # Nothing self-extracts, which is the shape antivirus heuristics dislike least.
@@ -57,6 +55,11 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $python = "python"
+$pythonArgs = @()
+if (Get-Command "py" -ErrorAction SilentlyContinue) {
+    $python = "py"
+    $pythonArgs = @("-3")
+}
 
 function Resolve-UnderRoot {
     param([string]$Path)
@@ -64,7 +67,7 @@ function Resolve-UnderRoot {
     return (Join-Path $root $Path)
 }
 
-$signingRequested = [bool]($Pfx -or $Thumbprint)
+$signingRequested = [bool]$Thumbprint
 
 function Invoke-Sign {
     param([string]$Target)
@@ -72,10 +75,7 @@ function Invoke-Sign {
     if (-not $signingRequested) { return }
 
     $arguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-        (Join-Path $root "tools/sign-spoofed.ps1"), "-Path", $Target)
-    if ($Pfx) { $arguments += @("-Pfx", $Pfx) }
-    if ($PfxPassword) { $arguments += @("-PfxPassword", $PfxPassword) }
-    if ($Thumbprint) { $arguments += @("-Thumbprint", $Thumbprint) }
+        (Join-Path $root "tools/sign-spoofed.ps1"), "-Path", $Target, "-Thumbprint", $Thumbprint)
 
     & powershell @arguments
     if ($LASTEXITCODE -ne 0) { throw "signing failed for $Target" }
@@ -91,6 +91,11 @@ $destination = Resolve-UnderRoot $Destination
 $build = Resolve-UnderRoot $Build
 $kitSource = Resolve-UnderRoot $Kit
 $launcherExe = Join-Path $kitSource "prismshade-windows-launcher.exe"
+
+# The launcher's version is the one version source for the payload and the setup;
+# the NSI receives it as a define instead of carrying its own copy.
+$version = (Get-Content (Join-Path $root "launcher/src-tauri/tauri.conf.json") -Raw | ConvertFrom-Json).version
+if (-not $version) { throw "no version in launcher/src-tauri/tauri.conf.json" }
 
 # --- the spoofed C++ images -----------------------------------------------------
 
@@ -109,7 +114,7 @@ if ($NoGuard) {
     $rng.GetBytes($keyBytes)
     $logKey = ($keyBytes | ForEach-Object { $_.ToString("x2") }) -join ""
     $rng.Dispose()
-    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DCMAKE_BUILD_TYPE=Release -DPRISMSHADE_LOG_KEY_HEX:STRING=$logKey | Out-Null
+    & cmake -S (Join-Path $root "windows") -B $build -DPRISMSHADE_SPOOF=ON -DPRISMSHADE_PROTECT=ON -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release -DPRISMSHADE_LOG_KEY_HEX:STRING=$logKey | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed" }
 
     Step "Building the overlay and the controller with the spoof hooks"
@@ -119,7 +124,7 @@ if ($NoGuard) {
     Step "Checking the protected data matches the sources"
     # A literal edited after configure would leave the binary decoding a stale value.
     $protectData = Join-Path (Resolve-Path $build) "generated/MSProtectData.h"
-    & python (Join-Path $root "tools/msprotect.py") --root $root check --output $protectData
+    & $python @pythonArgs (Join-Path $root "tools/msprotect.py") --root $root check --output $protectData
     if ($LASTEXITCODE -ne 0) { throw "msprotect data is stale; re-run the build" }
 }
 
@@ -130,8 +135,9 @@ foreach ($name in @("eurotrucks2.exe", "injector.exe")) {
     }
 }
 
-# The guard trailer is computed over the linked .text, so it goes on right after the
-# link. The images refuse to start when the file and the trailer disagree.
+# The guard trailer is computed over the final code section, so it is applied at
+# the end of the assembly (after scrub, obfuscate and signing), never here: every
+# later transform moves the trailer or changes .text.
 $protectApplied = $false
 if ($ProtectorProject) {
     if (-not (Test-Path $Protector)) { throw "no protector at $Protector" }
@@ -142,19 +148,6 @@ if ($ProtectorProject) {
         if ($LASTEXITCODE -ne 0) { throw "the protector failed for $name" }
     }
     $protectApplied = $true
-}
-
-if (-not $NoGuard -and -not $protectApplied) {
-    Step "Sealing .text with a guard checksum"
-    Push-Location $root
-    try {
-        & $python "tools/pe_guard.py" (Join-Path $spoofArtifacts "eurotrucks2.exe") (Join-Path $spoofArtifacts "injector.exe")
-        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
-    } finally {
-        Pop-Location
-    }
-} elseif ($protectApplied) {
-    Step "Guard checksum skipped: the protector owns image integrity"
 }
 
 # --- the launcher ---------------------------------------------------------------
@@ -185,9 +178,13 @@ if (-not $NoEncrypt) {
 # The key is compiled into the launcher and stays here. Two guards, because "never
 # leaves this machine" is a property of the build, not a promise: it must live under
 # out/ (ignored by git) and it must never be copied into the kit that gets zipped.
-if (-not (Test-Path (Join-Path $root "out"))) { throw "the key must live under out/" }
-if ((Resolve-Path $keyFile).Path -notlike (Join-Path $root "out") + "*") {
-    throw "the payload key is outside out/; refusing to build"
+# -NoEncrypt has no key at all, so this block must not resolve one.
+if (-not $NoEncrypt) {
+    $outRoot = [System.IO.Path]::GetFullPath((Join-Path $root "out")) + [System.IO.Path]::DirectorySeparatorChar
+    $fullKey = [System.IO.Path]::GetFullPath($keyFile)
+    if (-not $fullKey.StartsWith($outRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "the payload key is outside out/; refusing to build"
+    }
 }
 
 if (-not $SkipLauncher) {
@@ -225,6 +222,8 @@ foreach ($owned in @("PrismShade.exe", "PrismShade-Setup.exe", "PrismShade-Setup
 }
 
 $staging = Join-Path $destination "kit"
+# A failed run used to leave the previous kit here and the next package shipped it.
+if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
 # The kit takes the client stub and the proxy from the plain tree, not from the
@@ -234,12 +233,12 @@ New-Item -ItemType Directory -Force -Path $staging | Out-Null
 if (-not $NoGuard) {
     $plainBuild = Resolve-UnderRoot "out/windows-x64"
     Step "Building the plain client stub and add-on"
-    & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
+    & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
     # prismshade-injector is the depth host the launcher runs (depth.rs HOST); it
     # is a plain-tree target, not the spoofed controller, and a pack that skipped
     # it shipped every depth fix into the wrong binary.
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon prismshade-injector --parallel
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon PrismShadeDxgiProxy prismshade-injector --parallel
     if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
 }
 
@@ -266,6 +265,7 @@ $wanted = @(
 
 $normalArtifacts = Resolve-UnderRoot "out/windows-x64/artifacts"
 $normalRelease = Resolve-UnderRoot "out/windows-x64/Release"
+$missing = @()
 foreach ($name in $wanted) {
     # Binaries: fresh build output first, then the staged kit. A stale stub in the
     # staging folder used to win over the build that had just produced the right one,
@@ -303,26 +303,25 @@ foreach ($name in $wanted) {
         )
     } else {
         # The depth stub ships under a name the client already loads: the kit's
-        # graphics_cache.dll is PrismShadeDepthStub.dll. Without the alias the pack
-        # warns "missing" and the depth route has no image to map.
-        # graphics_cache.dll is the stub image whose delivery tail is measured good
-        # (docs/re/delivery-tail.md). A rebuilt stub has a different tail and hangs
-        # the client, so this one is never pulled from the build output.
-        $aliases = @()
+        # graphics_cache.dll is PrismShadeDepthStub.dll. graphics_cache.dll is the
+        # stub image whose delivery tail is measured good (docs/re/delivery-tail.md).
+        # A rebuilt stub has a different tail and hangs the client, so this one is
+        # never pulled from the build output.
         @(
             (Join-Path $normalArtifacts $name),
             (Join-Path $normalRelease $name),
             (Join-Path $kitSource $name)
-        ) + ($aliases | ForEach-Object {
-            Join-Path $normalArtifacts $_; Join-Path $normalRelease $_
-        })
+        )
     }
     $source = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
     if ($null -eq $source) {
-        Write-Warning "missing: $name"
+        $missing += $name
         continue
     }
     Copy-Item $source (Join-Path $staging $name) -Force
+}
+if ($missing.Count -gt 0) {
+    throw "the kit is incomplete; missing: $($missing -join ', ') - build the targets or stage the launcher kit"
 }
 
 # The spoofed pair replaces the plain ones in the kit.
@@ -333,11 +332,10 @@ Copy-Item (Join-Path $spoofArtifacts "injector.exe") (Join-Path $staging "inject
 foreach ($runtime in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
         "msvcp140_1.dll", "msvcp140_2.dll")) {
     $runtimePath = Join-Path $env:WINDIR "System32/$runtime"
-    if (Test-Path $runtimePath) {
-        Copy-Item $runtimePath (Join-Path $staging $runtime) -Force
-    } else {
-        Write-Warning "missing VC runtime DLL: $runtime"
+    if (-not (Test-Path $runtimePath)) {
+        throw "missing VC runtime DLL: $runtime (install the VC++ redistributable)"
     }
+    Copy-Item $runtimePath (Join-Path $staging $runtime) -Force
 }
 # The viewer carries this build's log key; it ships in the kit beside the
 # installer so a sealed log can still be read back.
@@ -373,15 +371,14 @@ if (Test-Path $shaders) {
         Write-Host "  shader library: $shaderMb MB"
     }
 } else {
-    Write-Warning "no prismshade-shaders beside the kit; the distribution will have no effect library"
+    throw "no prismshade-shaders beside the kit at $shaders; the distribution would have no effect library"
 }
 
 # The shipped PrismShadeEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
 # with the kit so the menu keeps its font.
 $fonts = Join-Path $root "windows/assets/fonts"
-if (Test-Path $fonts) {
-    Copy-Item $fonts (Join-Path $staging "fonts") -Recurse -Force
-}
+if (-not (Test-Path $fonts)) { throw "missing font assets: $fonts" }
+Copy-Item $fonts (Join-Path $staging "fonts") -Recurse -Force
 
 # License texts and third-party notices must travel with both the launcher payload
 # and the installer. The bundled FX compiler notice is required; this build carries
@@ -419,14 +416,14 @@ $images = Get-ChildItem $staging -Recurse -File | Where-Object {
 $arguments = @("tools/pe_scrub.py") + ($images | ForEach-Object { $_.FullName })
 Push-Location $root
 try {
-    & $python @arguments
+    & $python @pythonArgs @arguments
     if ($LASTEXITCODE -ne 0) { throw "pe_scrub failed" }
 
     # Names, timestamps and a junk section, chosen per build. Cosmetic to the loader,
     # expensive to a person opening the file: `.text` and `.rsrc` are the anchors
     # anyone grabs first, and a build date lines builds up for free.
     $obfuscate = @("tools/pe_obfuscate.py") + ($images | ForEach-Object { $_.FullName })
-    & $python @obfuscate
+    & $python @pythonArgs @obfuscate
     if ($LASTEXITCODE -ne 0) { throw "pe_obfuscate failed" }
 } finally {
     Pop-Location
@@ -439,12 +436,46 @@ if ($signingRequested) {
     foreach ($image in $images) { Invoke-Sign $image.FullName }
 }
 
+# The guard is the last transform on the two spoofed images: it hashes the final
+# code section, and anything after it (a signature, a rename, a junk section) would
+# move the trailer or change the bytes it covers.
+if (-not $NoGuard -and -not $protectApplied) {
+    Step "Sealing the code section with a guard checksum"
+    $guardTargets = @((Join-Path $staging "eurotrucks2.exe"), (Join-Path $staging "injector.exe"))
+    Push-Location $root
+    try {
+        & $python @pythonArgs "tools/pe_guard.py" @guardTargets
+        if ($LASTEXITCODE -ne 0) { throw "pe_guard failed" }
+        # Release gate: the trailer must be at EOF and describe the code section,
+        # which is what the runtime's arm() decides before it reports armed=yes.
+        & $python @pythonArgs "tools/pe_guard.py" --check @guardTargets
+        if ($LASTEXITCODE -ne 0) { throw "guard check failed: an image is not armed" }
+    } finally {
+        Pop-Location
+    }
+} elseif ($protectApplied) {
+    Step "Guard checksum skipped: the protector owns image integrity"
+}
+
+Step "Verifying the assembled kit"
+$kitRequired = @($wanted) + @(
+    "eurotrucks2.exe", "injector.exe",
+    "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
+    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx")
+& $python @pythonArgs (Join-Path $root "tools/verify_distribution.py") $staging `
+    --require ($kitRequired -join ",") `
+    --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa" `
+    --build-id "spoofed-$version" `
+    --manifest (Join-Path $destination "kit-manifest.json")
+if ($LASTEXITCODE -ne 0) { throw "verify_distribution failed for the assembled kit" }
+
 # --- portable: the kit as files, the launcher as itself -------------------------
 
 if ($Portable) {
     Step "Assembling the portable folder"
     # Not $portable: PowerShell variables are case-insensitive and that is the switch.
     $portableDir = Join-Path $destination "PrismShade"
+    if (Test-Path $portableDir) { Remove-Item $portableDir -Recurse -Force }
     New-Item -ItemType Directory -Force -Path $portableDir | Out-Null
     Copy-Item (Join-Path $staging "*") $portableDir -Recurse -Force
     Copy-Item $launcherExe (Join-Path $portableDir "PrismShade.exe") -Force
@@ -485,6 +516,7 @@ Copy-Item $launcherExe $exe -Force
 # The kit leaves the build encrypted: "PSA1" container, AES-256-GCM, the build id as
 # authenticated data. The .pskit section is ciphertext, not a readable zip.
 $payload = $zip
+$encrypted = $null
 if (-not $NoEncrypt) {
     $encrypted = Join-Path $destination "kit.psa"
     if (Test-Path $encrypted) { Remove-Item $encrypted -Force }
@@ -495,11 +527,11 @@ if (-not $NoEncrypt) {
 
 Push-Location $root
 try {
-    & $python "tools/pe_scrub.py" $exe
-    & $python "tools/pe_obfuscate.py" $exe
+    & $python @pythonArgs "tools/pe_scrub.py" $exe
+    & $python @pythonArgs "tools/pe_obfuscate.py" $exe
     # A section, not a blob after the image: scanners flag appended data as a
     # dropper, and 8 of 65 did exactly that on the first VirusTotal pass.
-    & $python "tools/embed_payload.py" $exe $payload "$exe.new"
+    & $python @pythonArgs "tools/embed_payload.py" $exe $payload "$exe.new"
     if ($LASTEXITCODE -ne 0) { throw "embed_payload failed" }
     Move-Item "$exe.new" $exe -Force
 } finally {
@@ -507,7 +539,7 @@ try {
 }
 
 Remove-Item $zip -Force -ErrorAction SilentlyContinue
-Remove-Item $encrypted -Force -ErrorAction SilentlyContinue
+if ($encrypted) { Remove-Item $encrypted -Force -ErrorAction SilentlyContinue }
 Remove-Item $staging -Recurse -Force
 
 # The payload section changes the outer image, so it is signed after embedding.
@@ -542,7 +574,7 @@ $scratchSetup = Join-Path $env:TEMP "PrismShade-Setup.exe"
 # an unticked section: NVIDIA owns that folder, and nobody should get 44 MB of
 # shaders they did not ask for.
 $ansel = "C:\Program Files\NVIDIA Corporation\Ansel"
-$defines = @("/DOUTFILE=$scratchSetup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art", "/DLICENSES_DIR=$licenses")
+$defines = @("/DOUTFILE=$scratchSetup", "/DSOURCE_EXE=$exe", "/DICON_FILE=$icon", "/DART_DIR=$art", "/DLICENSES_DIR=$licenses", "/DAPP_VERSION=$version")
 if (Test-Path $ansel) {
     $defines += "/DANSEL_DIR=$ansel"
 } else {

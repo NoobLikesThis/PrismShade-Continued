@@ -51,8 +51,26 @@ prismshade::menu::KeyChord overlay_chord() {
        && prismshade::menu::parse_key_chord(std::string_view(buffer, size), chord) && chord.key != 0) {
       return chord;
    }
-   chord.key = 36;   // VK_HOME
-   return chord;
+   // The same fallback the menu shows on its Keybinds card.
+   return prismshade::menu::key_action_info(
+      static_cast<std::size_t>(prismshade::menu::KeyAction::overlay)).fallback;
+}
+
+// The key code alone is not the chord: a configured Ctrl+Shift+F8 must not
+// fire on a bare F8. Modifier state is read when the key arrives, the way
+// PrismShade's own shortcut matching reads it.
+bool overlay_key_matches(UINT key) {
+   if (g_hotkey_key == 0 || key != g_hotkey_key) {
+      return false;
+   }
+
+   const UINT required = g_hotkey_modifiers & ~static_cast<UINT>(MOD_NOREPEAT);
+   UINT down = 0;
+   if ((GetKeyState(VK_CONTROL) & 0x8000) != 0) down |= MOD_CONTROL;
+   if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) down |= MOD_SHIFT;
+   if ((GetKeyState(VK_MENU) & 0x8000) != 0) down |= MOD_ALT;
+   if (((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0) down |= MOD_WIN;
+   return down == required;
 }
 
 bool menu_open() {
@@ -93,11 +111,11 @@ LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
       const bool toggle_message = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
       const bool release_message = message == WM_KEYUP || message == WM_SYSKEYUP;
 
-      if (release_message && static_cast<std::uint32_t>(wparam) == prism::compat::overlay_key()) {
+      if (release_message && static_cast<UINT>(wparam) == g_hotkey_key) {
          g_overlay_key_down = false;
       }
 
-      if (toggle_message && static_cast<std::uint32_t>(wparam) == prism::compat::overlay_key()) {
+      if (toggle_message && overlay_key_matches(static_cast<UINT>(wparam))) {
          if (!g_overlay_key_down) {
             g_overlay_key_down = true;
             toggle_menu();
@@ -187,8 +205,11 @@ void set_host_overlay_hotkey(std::uint32_t chord) {
 
 }  // namespace prismshade::menu
 
+#if defined(_DEBUG) || defined(PRISMSHADE_MENU_STATE_FILE)
 // A state file the harness can read while the overlay runs: shared for read, so
-// nothing has to hold a handle open and nothing has to guess.
+// nothing has to hold a handle open and nothing has to guess. Debug builds, or
+// a release built with PRISMSHADE_MENU_STATE_FILE, write it; a shipped release
+// leaves no file and no per-frame disk writes behind.
 static void menu_state(const char *text) {
    wchar_t folder[MAX_PATH] = {};
    if (GetTempPathW(MAX_PATH, folder) == 0) return;
@@ -200,6 +221,9 @@ static void menu_state(const char *text) {
    WriteFile(file, text, (DWORD)std::strlen(text), &written, nullptr);
    CloseHandle(file);
 }
+#else
+static void menu_state(const char *) {}
+#endif
 extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host) {
    if (host == nullptr || host->window == nullptr || host->device == nullptr || host->context == nullptr
        || host->runtime == nullptr) {
@@ -223,9 +247,20 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHos
    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
    load_fonts();
 
-   if (!ImGui_ImplWin32_Init(g_host.window) || !ImGui_ImplDX11_Init(g_host.device, g_host.context)) {
-      ImGui_ImplDX11_Shutdown();
-      ImGui_ImplWin32_Shutdown();
+   const bool win32_ready = ImGui_ImplWin32_Init(g_host.window);
+   const bool dx11_ready = win32_ready && ImGui_ImplDX11_Init(g_host.device, g_host.context);
+
+   if (!win32_ready || !dx11_ready) {
+      // Shutdown asserts and then dereferences a backend that never
+      // initialised, so only the parts that came up are torn down.
+      if (dx11_ready) {
+         ImGui_ImplDX11_Shutdown();
+      }
+
+      if (win32_ready) {
+         ImGui_ImplWin32_Shutdown();
+      }
+
       ImGui::DestroyContext();
       prism::compat::detach();
       return false;

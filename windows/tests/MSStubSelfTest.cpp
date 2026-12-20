@@ -4,6 +4,7 @@
 // manual mapper hands them over, then the depth record it leaves in the page is
 // read back the same way the external host reads it.
 
+#include "../bridge/MSBridgeLayout.h"
 #include "../loaders/MSManualMap.h"
 #include "../transport/MSDepthPacket.h"
 
@@ -11,6 +12,7 @@
 #include <dxgi.h>
 #include <windows.h>
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +20,27 @@
 #include <iostream>
 
 using prismshade::windows::BridgeSharedDepth;
+
+// ID3D11DeviceContext slots, mirrored from windows/stub/MSDepthStub.cpp (they
+// are file-local there).  One block, asserted against the clear anchor, so no
+// later edit can move one number alone - the old table was one low for the
+// whole OM family (32/33/52 instead of 33/34/53).
+namespace slots {
+constexpr std::size_t kOMSetRenderTargets = 33;
+constexpr std::size_t kOMSetRenderTargetsAndUavs = 34;
+constexpr std::size_t kClearUnorderedAccessViewFloat = 52;
+constexpr std::size_t kClearDepthStencilView = 53;
+constexpr std::size_t kOMGetRenderTargets = 89;
+// ID3D11DeviceContext1 reaches slot 131; the stub copies 160 entries.
+constexpr std::size_t kContext1LastSlot = 131;
+constexpr std::size_t kTableSlots = 160;
+static_assert(kOMSetRenderTargets == kClearDepthStencilView - 20,
+   "OMSetRenderTargets is 20 slots before ClearDepthStencilView");
+static_assert(kOMSetRenderTargetsAndUavs == kOMSetRenderTargets + 1,
+   "the UAV variant follows OMSetRenderTargets");
+static_assert(kClearDepthStencilView == 53, "ClearDepthStencilView is ID3D11DeviceContext slot 53");
+static_assert(kTableSlots > kContext1LastSlot, "the copied table covers ID3D11DeviceContext1");
+} // namespace slots
 
 static void require(bool value, const char *message)
 {
@@ -196,10 +219,10 @@ int main(int argc, char **argv)
       MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
    require(trampolinePage != nullptr, "A probe page must be allocatable");
    void **contextTable = *reinterpret_cast<void ***>(context);
-   require(contextTable != nullptr && contextTable[33] != nullptr,
+   require(contextTable != nullptr && contextTable[slots::kOMSetRenderTargets] != nullptr,
       "The context must expose OMSetRenderTargets");
    unsigned long probeStage = 0;
-   require(probe(contextTable[33], trampolinePage, 65536, &probeStage) == 1,
+   require(probe(contextTable[slots::kOMSetRenderTargets], trampolinePage, 65536, &probeStage) == 1,
       "A real OMSetRenderTargets entry must build a trampoline");
    auto *dead = static_cast<unsigned char *>(VirtualAlloc(nullptr, 4096,
       MEM_RESERVE, PAGE_NOACCESS));
@@ -208,6 +231,91 @@ int main(int argc, char **argv)
    require(probe(dead, trampolinePage, 65536, &probeStage) == 0 && probeStage == 67,
       "An unreadable entry must refuse with stage 67 instead of faulting");
    std::printf("STUB trampoline probe: real=built unreadable=refused stage=%lu\n", probeStage);
+
+   // The slot table is the contract the whole capture rests on.  The getter is
+   // the oracle for the setter: whatever slot 33 wrote, slot 89 reads back.
+   using OMSet = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+      ID3D11RenderTargetView *const *, ID3D11DepthStencilView *);
+   using OMGet = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+      ID3D11RenderTargetView **, ID3D11DepthStencilView **);
+   reinterpret_cast<OMSet>(contextTable[slots::kOMSetRenderTargets])(context, 0, nullptr,
+      depthView);
+   ID3D11RenderTargetView *readTargets[1] = {};
+   ID3D11DepthStencilView *readDepth = nullptr;
+   reinterpret_cast<OMGet>(contextTable[slots::kOMGetRenderTargets])(context, 1, readTargets,
+      &readDepth);
+   require(readDepth == depthView,
+      "OMGetRenderTargets must see the depth view OMSetRenderTargets bound");
+   if (readDepth != nullptr) readDepth->Release();
+   if (readTargets[0] != nullptr) readTargets[0]->Release();
+
+   // The stub's own clear anchor, published through the OM record export: if
+   // the stub read slot 52 (ClearUnorderedAccessViewFloat) this word would hold
+   // that entry instead, which is exactly the old one-low regression.
+   using OmRecord = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, UINT,
+      ID3D11RenderTargetView *const *, ID3D11DepthStencilView *, UINT, UINT,
+      ID3D11UnorderedAccessView *const *, const UINT *);
+   const auto omRecord = reinterpret_cast<OmRecord>(reinterpret_cast<void *>(
+      GetProcAddress(stub, "DxCacheOmRecord")));
+   require(omRecord != nullptr, "The stub must export the OM record seam");
+   const auto bridge_word = [bridge](std::uintptr_t offset) {
+      return *reinterpret_cast<volatile std::uint64_t *>(bridge + offset);
+   };
+   omRecord(context, 0, nullptr, depthView, 0, 0, nullptr, nullptr);
+   require(bridge_word(::psbridge::kOmRecordDsv)
+         == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(depthView)),
+      "The OM record seam must publish the depth view it was handed");
+   require(bridge_word(::psbridge::kOmClear)
+         == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(
+               contextTable[slots::kClearDepthStencilView])),
+      "The stub's clear anchor must be slot 53");
+   require(contextTable[slots::kClearUnorderedAccessViewFloat]
+         != contextTable[slots::kClearDepthStencilView],
+      "Slot 52 is the UAV clear, not the depth clear");
+
+   // Slot 53 really is ClearDepthStencilView: clear a depth target through the
+   // table and read the value back.
+   D3D11_TEXTURE2D_DESC clearDescription{};
+   clearDescription.Width = 64;
+   clearDescription.Height = 64;
+   clearDescription.MipLevels = 1;
+   clearDescription.ArraySize = 1;
+   clearDescription.Format = DXGI_FORMAT_R32_TYPELESS;
+   clearDescription.SampleDesc.Count = 1;
+   clearDescription.Usage = D3D11_USAGE_DEFAULT;
+   clearDescription.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+   ID3D11Texture2D *clearTexture = nullptr;
+   require(SUCCEEDED(device->CreateTexture2D(&clearDescription, nullptr, &clearTexture)),
+      "The clear depth texture must be created");
+   D3D11_DEPTH_STENCIL_VIEW_DESC clearViewDescription{};
+   clearViewDescription.Format = DXGI_FORMAT_D32_FLOAT;
+   clearViewDescription.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+   ID3D11DepthStencilView *clearView = nullptr;
+   require(SUCCEEDED(device->CreateDepthStencilView(clearTexture, &clearViewDescription,
+         &clearView)), "The clear depth view must be created");
+   D3D11_TEXTURE2D_DESC stagingDescription = clearDescription;
+   stagingDescription.Format = DXGI_FORMAT_R32_FLOAT;
+   stagingDescription.Usage = D3D11_USAGE_STAGING;
+   stagingDescription.BindFlags = 0;
+   stagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+   ID3D11Texture2D *staging = nullptr;
+   require(SUCCEEDED(device->CreateTexture2D(&stagingDescription, nullptr, &staging)),
+      "The depth readback texture must be created");
+   using ClearDepth = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *,
+      ID3D11DepthStencilView *, UINT, FLOAT, UINT8);
+   reinterpret_cast<ClearDepth>(contextTable[slots::kClearDepthStencilView])(context, clearView,
+      D3D11_CLEAR_DEPTH, 0.25f, 0);
+   context->CopyResource(staging, clearTexture);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   require(SUCCEEDED(context->Map(staging, 0, D3D11_MAP_READ, 0, &mapped)),
+      "The cleared depth must be readable");
+   const float cleared = *static_cast<const float *>(mapped.pData);
+   context->Unmap(staging, 0);
+   require(std::fabs(cleared - 0.25f) < 1e-5f,
+      "ClearDepthStencilView at slot 53 must write the requested depth");
+   std::printf("STUB slots: om=%zu/%zu clear=%zu readback=%.3f\n",
+      slots::kOMSetRenderTargets, slots::kOMSetRenderTargetsAndUavs,
+      slots::kClearDepthStencilView, static_cast<double>(cleared));
 
    std::printf("Manual-map depth stub controls passed\n");
    return 0;

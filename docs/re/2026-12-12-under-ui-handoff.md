@@ -94,7 +94,8 @@ this client; the loader patches it into the context's OM slot):
 Live-tested on build sha256
 `50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.
 
-- Colour `0x1DC0`, paired depth handle `0x1E40`; matching 5-slot rings; pair
+- Colour `0x1DC0`, paired depth handle `0x1E40`; matching rings (5 slots at this record,
+  8 at `060cb4e`); pair
   attempt once per presented frame (`attemptedPresents`). `DxCacheOmRecord`
   runs on every OM call; the pair attempt is once per presented frame, and the frame-depth predicate order is unchanged.
 - `copy_presented_colour` locks a free colour slot first, copies depth into

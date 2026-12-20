@@ -256,6 +256,11 @@ void OverlayFeed::receive_bridge()
    const std::uintptr_t kHeader = 0xB88;
    const std::size_t kWidth = 32;
    const std::size_t kHeight = 18;
+   // Under-UI polls pace the stub's 3 ms scene round trip: both the request
+   // read and the done write ride this loop, so 2 ms could not meet the wait.
+   // 0.5 ms is the compromise - responsive enough to hit the budget, half the
+   // ReadProcessMemory volume of the old 0.25 ms spin.
+   constexpr double kUnderUiPollMilliseconds = 0.5;
    std::uint64_t lastSamples = 0;
    std::uint64_t lastGpuFrame = 0;
    std::uint64_t lastColourFrame = 0;
@@ -309,6 +314,11 @@ void OverlayFeed::receive_bridge()
    bool underUiWriteLogged = false;
    ULONGLONG underUiRetryAt = 0;
    ULONGLONG lastHeartbeat = 0;
+   // First tick a poll read no ack while the scene is supposed to be graded.
+   // The stub keeps the ack sticky across late frames; only a sustained gap is
+   // a broken round trip and stands the overlay's chain back up.
+   ULONGLONG ackMissSince = 0;
+   constexpr ULONGLONG kAckGraceMilliseconds = 500;
    float writtenParams[5] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
    bool wroteParams = false;
    std::uintptr_t cachedSize = 0;
@@ -320,6 +330,19 @@ void OverlayFeed::receive_bridge()
    std::uint64_t writtenSceneReady = kSceneWriteUnknown;
    const auto forget_bridge_writer = [&]() {
       if (writeProcess != nullptr) {
+         // Tell the stub to stop before the handle goes: the switch alone
+         // would keep it grading and stalling the client until the heartbeat
+         // went stale.
+         if (wroteUnderUi && writtenUnderUiValue != 0 && writtenUnderUiBase != 0) {
+            SIZE_T wrote = 0;
+            const std::uint64_t zero = 0;
+            WriteProcessMemory(writeProcess,
+               reinterpret_cast<LPVOID>(writtenUnderUiBase + ::psbridge::kUnderUi),
+               &zero, sizeof(zero), &wrote);
+            WriteProcessMemory(writeProcess,
+               reinterpret_cast<LPVOID>(writtenUnderUiBase + ::psbridge::kUnderUiHeartbeat),
+               &zero, sizeof(zero), &wrote);
+         }
          CloseHandle(writeProcess);
          writeProcess = nullptr;
       }
@@ -330,6 +353,8 @@ void OverlayFeed::receive_bridge()
       writtenCameraWantedValue = ~0ULL;
       wroteParams = false;
       lastHeartbeat = 0;
+      underUiAck_.store(0, std::memory_order_relaxed);
+      ackMissSince = 0;
       sceneWriteBase = 0;
       writtenSceneDone = kSceneWriteUnknown;
       writtenSceneReady = kSceneWriteUnknown;
@@ -340,6 +365,8 @@ void OverlayFeed::receive_bridge()
          if (sceneReadBase != base) {
             sceneReadBase = base;
             lastSceneRequestFrame = 0;
+            underUiAck_.store(0, std::memory_order_relaxed);
+            ackMissSince = 0;
          }
          std::uint64_t scene[8]{};
          SIZE_T sceneRead = 0;
@@ -348,6 +375,12 @@ void OverlayFeed::receive_bridge()
                 scene, sizeof(scene), &sceneRead)
              && sceneRead == sizeof(scene)
              && scene[0] != lastSceneRequestFrame) {
+            if (scene[0] < lastSceneRequestFrame) {
+               // The stub restarted its request counter: whatever the old ack
+               // stood for has been torn down.
+               underUiAck_.store(0, std::memory_order_relaxed);
+               ackMissSince = 0;
+            }
             lastSceneRequestFrame = scene[0];
             SceneRequest request{};
             request.frame = scene[0];
@@ -386,6 +419,8 @@ void OverlayFeed::receive_bridge()
          sceneWriteBase = base;
          writtenSceneDone = kSceneWriteUnknown;
          writtenSceneReady = kSceneWriteUnknown;
+         ackMissSince = 0;
+         underUiAck_.store(0, std::memory_order_relaxed);
       }
       const std::uint64_t sceneDone = sceneDone_.load(std::memory_order_relaxed);
       if (sceneDone != writtenSceneDone) {
@@ -412,6 +447,20 @@ void OverlayFeed::receive_bridge()
          }
          writtenSceneReady = sceneReady;
       }
+      // The heartbeat goes in before the switch: the stub gives switch=1 with
+      // a zero beat one grace period only, so the beat must never trail it.
+      if (wanted != 0 && (lastHeartbeat == 0 || now - lastHeartbeat >= 100)) {
+         const std::uint64_t beat = static_cast<std::uint64_t>(now);
+         SIZE_T wrote = 0;
+         if (!WriteProcessMemory(writeProcess,
+                reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiHeartbeat),
+                &beat, sizeof(beat), &wrote) || wrote != sizeof(beat)) {
+            underUiRetryAt = now + 2000;
+            forget_bridge_writer();
+            return;
+         }
+         lastHeartbeat = now;
+      }
       if (!wroteUnderUi || writtenUnderUiValue != wanted) {
          SIZE_T wrote = 0;
          const std::uint64_t value = wanted;
@@ -420,8 +469,10 @@ void OverlayFeed::receive_bridge()
             wroteUnderUi = true;
             writtenUnderUiBase = base;
             writtenUnderUiValue = wanted;
-            lastHeartbeat = 0;
-            if (wanted == 0) underUiAck_.store(0, std::memory_order_relaxed);
+            if (wanted == 0) {
+               underUiAck_.store(0, std::memory_order_relaxed);
+               ackMissSince = 0;
+            }
             if (log_) {
                std::fprintf(log_, "UNDERUI bridge under_ui=%llu\n",
                   static_cast<unsigned long long>(value));
@@ -458,18 +509,6 @@ void OverlayFeed::receive_bridge()
          }
       }
       if (wanted != 0) {
-         if (lastHeartbeat == 0 || now - lastHeartbeat >= 100) {
-            const std::uint64_t beat = static_cast<std::uint64_t>(now);
-            SIZE_T wrote = 0;
-            if (!WriteProcessMemory(writeProcess,
-                   reinterpret_cast<LPVOID>(base + ::psbridge::kUnderUiHeartbeat),
-                   &beat, sizeof(beat), &wrote) || wrote != sizeof(beat)) {
-               underUiRetryAt = now + 2000;
-               forget_bridge_writer();
-               return;
-            }
-            lastHeartbeat = now;
-         }
          const float params[5] = {
             underUiParams_[0].load(std::memory_order_relaxed),
             underUiParams_[1].load(std::memory_order_relaxed),
@@ -493,16 +532,32 @@ void OverlayFeed::receive_bridge()
             for (int i = 0; i < 5; ++i) writtenParams[i] = params[i];
             wroteParams = true;
          }
-         std::uint64_t ack = 0;
-         SIZE_T got = 0;
-         if (ReadProcessMemory(writeProcess,
-                reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiAck),
-                &ack, sizeof(ack), &got) && got == sizeof(ack) && ack != 0) {
-            underUiAck_.store(1, std::memory_order_relaxed);
+         // The ack is only trusted while this side reports the scene ready and
+         // its heartbeat is current: a zero beat left by a dead overlay is not a
+         // live engagement, and a released scene has no ack to stand on.
+         if (sceneReady_.load(std::memory_order_relaxed) != 0 && lastHeartbeat != 0
+             && now - lastHeartbeat <= 500) {
+            std::uint64_t ack = 0;
+            SIZE_T got = 0;
+            if (ReadProcessMemory(writeProcess,
+                   reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiAck),
+                   &ack, sizeof(ack), &got) && got == sizeof(ack) && ack != 0) {
+               ackMissSince = 0;
+               underUiAck_.store(1, std::memory_order_relaxed);
+            } else if (ackMissSince == 0) {
+               ackMissSince = now;
+            } else if (now - ackMissSince >= kAckGraceMilliseconds) {
+               // Sustained failure without an ack is a broken round trip, not a
+               // late frame: stand down so the overlay stops suppressing its chain
+               // over a grade that is no longer arriving.
+               underUiAck_.store(0, std::memory_order_relaxed);
+            }
          } else {
+            ackMissSince = 0;
             underUiAck_.store(0, std::memory_order_relaxed);
          }
       } else {
+         ackMissSince = 0;
          underUiAck_.store(0, std::memory_order_relaxed);
       }
    };
@@ -554,7 +609,7 @@ void OverlayFeed::receive_bridge()
          // "available" forever - the thumbnail then froze on frame 1.
          const ULONGLONG pipeAt = pipeDepthMilliseconds_.load();
          if (pipeAt != 0 && GetTickCount64() - pipeAt < 2000) {
-            wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 200);
+            wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 200);
             continue;
          }
       }
@@ -908,7 +963,7 @@ void OverlayFeed::receive_bridge()
          // One millisecond so a 240 fps client is sampled every 4.17 ms window
          // with margin for timer jitter; the bridge thread must not miss a frame.
          // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
-         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 1);
+         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 1);
          continue;
       }
       std::uint64_t header[5]{};
@@ -925,7 +980,7 @@ void OverlayFeed::receive_bridge()
          // the top of the pass, and 250 ms capped the overlay at four looks a
          // second no matter what the client delivered.  Under-UI scene requests
          // share this loop, so keep the bridge responsive while it is on.
-         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 4);
+         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 4);
          continue;
       }
       lastSamples = header[4];
@@ -949,7 +1004,7 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? 0.25 : 4);
+      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 4);
    }
    if (writeProcess != nullptr) {
       if (wroteUnderUi && writtenUnderUiValue != 0) {

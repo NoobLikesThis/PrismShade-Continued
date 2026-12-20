@@ -527,6 +527,10 @@ static volatile LONG bringUpPublishersOff = 0;
 // Defined below the detour; the table repair needs them at detour entry.
 static volatile unsigned long long trampolinePage;
 static volatile unsigned long long swappedObject;
+// How Present was installed.  The vtable and atomic routes leave nothing for
+// MinHook to re-enable, so a restart must redo the install itself.
+static bool presentExternallyHooked = false;
+static bool presentVtableHooked = false;
 
 // Self-heal for a table that moved under us: the client recreates or re-points
 // its swapchain table on resize and device changes, and the moment that happens
@@ -549,12 +553,16 @@ static void ensure_object_table()
 
 static HRESULT STDMETHODCALLTYPE present(IDXGISwapChain *swap, UINT interval, UINT flags)
 {
-   ensure_object_table();
    // A detour must never run before its trampoline exists; if the Present hook
    // failed, the original call would jump to zero.
    if (!originalPresent) return DXGI_ERROR_INVALID_CALL;
    const InFlightGuard inFlightGuard;
    if (stopping.load(std::memory_order_acquire)) return forward_present(swap, interval, flags);
+   // The repair re-points the client's swapchain table, so it belongs behind the
+   // stopping check and inside the in-flight count: a call that entered before
+   // the restore but repaired after it would re-install a table that stop has
+   // already handed back.
+   ensure_object_table();
    publisher_mark_detour();
    capture_progress_stage(4100);
    if (bodyStageOverride == 1) {
@@ -779,6 +787,10 @@ static unsigned char *alloc_near(void *target)
 }
 
 static volatile LONG atomicHookFail = 0;
+// The page is carved as 0x800 + slot * 0x200: eight swapchain tables and four
+// factory tables (slots 6..9), each 64 pointers at most, plus the atomic-patch
+// trampoline at offset 0.  Anything smaller is refused rather than written past.
+constexpr unsigned long long kTrampolinePageBytes = 0x800 + 10 * 0x200;
 static volatile unsigned long long trampolinePageSize = 0;
 
 static volatile unsigned long long swapchainObject = 0;
@@ -786,7 +798,7 @@ static volatile unsigned long long swappedOriginalTable = 0;
 
 void capture_provide_trampoline(unsigned long long base, unsigned long long size)
 {
-   const bool usable = base != 0 && size >= 64;
+   const bool usable = base != 0 && size >= kTrampolinePageBytes;
    trampolinePage = usable ? base : 0;
    trampolinePageSize = usable ? size : 0;
 }
@@ -878,6 +890,10 @@ static bool vtable_hook(void *object, void *detour, void **original, unsigned sl
    if (originalTable == nullptr) return false;
    auto *copy = reinterpret_cast<void **>(
       static_cast<std::uintptr_t>(trampolinePage) + 0x800 + slotIndex * 0x200);
+   // Already hooked: the object's table is our copy.  Treating it as the
+   // original would save the detour as originalPresent and recurse on the first
+   // Present.
+   if (originalTable == copy) return false;
    auto **source = static_cast<void **>(originalTable);
    // Copy past the interface the probe knows about: a call to a slot left
    // outside the copy would jump into whatever follows the page.
@@ -901,9 +917,27 @@ static bool vtable_hook(void *object, void *detour, void **original, unsigned sl
       static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(savedPresent)));
    InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(objectTable),
       static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(copy)));
-   swappedObject = reinterpret_cast<unsigned long long>(objectTable);
-   swappedOriginalTable = reinterpret_cast<unsigned long long>(originalTable);
+   // Only the primary table is tracked for restore: the extra adopted chains
+   // keep their copy, which stays valid for the process, but must not overwrite
+   // the one swap stop has to undo.
+   if (slotIndex == 0) {
+      swappedObject = reinterpret_cast<unsigned long long>(objectTable);
+      swappedOriginalTable = reinterpret_cast<unsigned long long>(originalTable);
+   }
    return true;
+}
+
+// Undo the swap vtable_hook made.  Every failure path after it, and stop, must
+// call this: the client's swapchain must never be left pointing at a copy in a
+// page the runtime may tear down.
+static void restore_object_table()
+{
+   if (swappedObject == 0 || swappedOriginalTable == 0) return;
+   InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(
+      static_cast<std::uintptr_t>(swappedObject)),
+      static_cast<LONG64>(swappedOriginalTable));
+   swappedObject = 0;
+   swappedOriginalTable = 0;
 }
 
 // CreateSwapChain lands before the first Present on a chain that may not exist
@@ -1196,12 +1230,33 @@ DWORD capture_start()
    if (installed) {
       diag_step("step=cs-restart-publishers\n");
       if (logFile) std::fputs("STAGE restart-publishers\n", logFile);
+      // Present was installed by swapping the object's table (or by the atomic
+      // patch), not through MinHook.  Stop restored the table, so site 0 has
+      // nothing to re-enable: put Present back the same way it went in.
+      if (presentExternallyHooked) {
+         void *restartOriginal = nullptr;
+         bool reinstalled = false;
+         if (presentVtableHooked && swapchainObject != 0)
+            reinstalled = vtable_hook(
+               reinterpret_cast<void *>(static_cast<std::uintptr_t>(swapchainObject)),
+               reinterpret_cast<void *>(&present), &restartOriginal);
+         else if (hookTargets[0] != nullptr)
+            reinstalled = atomic_hook(hookTargets[0], reinterpret_cast<void *>(&present),
+               &restartOriginal);
+         if (!reinstalled) {
+            if (logFile) std::fputs("FAIL restart-present\n", logFile);
+            return ERROR_INVALID_FUNCTION;
+         }
+         std::memcpy(&originalPresent, &restartOriginal, sizeof(restartOriginal));
+      }
       if (!publisher_start() || !color_publisher_start()) {
+         restore_object_table();
          publisher_stop();
          color_publisher_stop();
          return ERROR_NOT_ENOUGH_MEMORY;
       }
-      for (std::size_t site = 0; site < active_hook_sites(hookTargets.size()); ++site)
+      for (std::size_t site = presentExternallyHooked ? 1 : 0;
+         site < active_hook_sites(hookTargets.size()); ++site)
       MH_QueueEnableHook(hookTargets[site]);
       MH_STATUS applied = MH_OK;
       {
@@ -1210,6 +1265,7 @@ DWORD capture_start()
       }
       if (logFile) std::fprintf(logFile, "STAGE restart-hooks status=%d\n", static_cast<int>(applied));
       if (applied != MH_OK) {
+         restore_object_table();
          publisher_stop();
          color_publisher_stop();
          return ERROR_INVALID_FUNCTION;
@@ -1454,6 +1510,8 @@ DWORD capture_start()
             }
             std::memcpy(&originalPresent, &atomicOriginal, sizeof(atomicOriginal));
             atomicPresent = true;
+            presentExternallyHooked = true;
+            presentVtableHooked = hookInstalled;
             for (unsigned f = 0; f < factoryCount; ++f)
                factory_hook(reinterpret_cast<void *>(static_cast<std::uintptr_t>(factoryObjects[f])), f);
             if (hookInstalled && adoptCount > 1) {
@@ -1521,14 +1579,17 @@ DWORD capture_start()
    PS_CAPTURE_STAGE(820);
    diag_step(cpub ? "step=cs-cpub-ok\n" : "step=cs-cpub-fail\n");
    if (!cpub) {
-      if (factoryHookTarget != 0 && !factoryHookCreated)
-         return 100 + static_cast<DWORD>(lastHookStatus);
-      PS_CAPTURE_STAGE(891);
+      const DWORD failure = (factoryHookTarget != 0 && !factoryHookCreated)
+         ? 100 + static_cast<DWORD>(lastHookStatus) : 73;
+      PS_CAPTURE_STAGE(failure == 73 ? 891 : 892);
+      // The swapchain table may already have been swapped: put it back before
+      // the page it points into is abandoned.
+      restore_object_table();
       publisher_stop();
       color_publisher_stop();
       MH_Uninitialize();
       if (logFile) std::fputs("FAIL hooks-or-publishers\n", logFile);
-      return 73;
+      return failure;
    }
    // An atomically patched site has no MinHook entry to enable, and queueing it
    // would make MH_ApplyQueued fail on the missing hook.
@@ -1552,6 +1613,7 @@ DWORD capture_start()
    if (applied != MH_OK) {
       PS_CAPTURE_STAGE(890);
       diag_value("mh-apply", static_cast<unsigned long long>(applied));
+      restore_object_table();
       publisher_stop();
       color_publisher_stop();
       MH_Uninitialize();
@@ -1601,21 +1663,26 @@ DWORD capture_stop()
    // blocks longer than that budget is reported as a failed cleanup.
    if (inFlight.load(std::memory_order_acquire) != 0) {
       for (int drain = 0; drain < 250 && inFlight.load(std::memory_order_acquire) != 0; ++drain) Sleep(1);
+      if (inFlight.load(std::memory_order_acquire) != 0) {
+         // A detour is still executing in the publishers or the copy page.
+         // Tearing them down now is a use-after-free in the client; leave the
+         // hooks in place and let the next stop retry.
+         if (logFile) std::fprintf(logFile, "FAIL stop-inflight drained=%ld\n", inFlight.load());
+         return ERROR_RETRY;
+      }
    }
    if (logFile) std::fprintf(logFile, "STAGE stop-inflight drained=%ld\n", inFlight.load());
    // Put the swapchain's own table back before anything tears the copy page
    // down: release of a live swapchain through a vtable that no longer exists
    // is what faulted at controller shutdown in the manual self-test.
-   if (swappedObject != 0 && swappedOriginalTable != 0) {
-      InterlockedExchange64(reinterpret_cast<volatile LONG64 *>(
-         static_cast<std::uintptr_t>(swappedObject)),
-         static_cast<LONG64>(swappedOriginalTable));
-      swappedObject = 0;
-      swappedOriginalTable = 0;
-   }
+   restore_object_table();
    if (logFile) std::fputs("STAGE stop-entry\n", logFile);
+   DWORD result = ERROR_SUCCESS;
    if (installed) {
-      for (std::size_t site = 0; site < active_hook_sites(hookTargets.size()); ++site)
+      // Site 0 has no MinHook entry when Present was installed through the
+      // object table or the atomic patch; queueing it would fail.
+      for (std::size_t site = presentExternallyHooked ? 1 : 0;
+         site < active_hook_sites(hookTargets.size()); ++site)
          MH_QueueDisableHook(hookTargets[site]);
       MH_STATUS applied = MH_OK;
       {
@@ -1623,11 +1690,14 @@ DWORD capture_stop()
          applied = MH_ApplyQueued();
       }
       if (logFile) std::fprintf(logFile, "RESULT hook-disable status=%d\n", static_cast<int>(applied));
-      if (applied != MH_OK) return ERROR_INVALID_FUNCTION;
+      // One failed disable must not wedge capture: finish the teardown and
+      // report the status afterwards.
+      if (applied != MH_OK) result = ERROR_INVALID_FUNCTION;
    }
    std::lock_guard<prismshade::windows::SrwMutex> observationGuard(observations);
    publisher_stop();
    color_publisher_stop();
+   shared_depth_release();
    running = false;
    candidates = {};
    readbacks = {};
@@ -1637,7 +1707,7 @@ DWORD capture_stop()
       logFile = nullptr;
    }
    captureLog.reset();
-   return ERROR_SUCCESS;
+   return result;
 }
 
 }

@@ -3,6 +3,8 @@ use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use sha2::{Digest, Sha256};
+
 // A single-file build: the kit's files are zipped inside the launcher's own image
 // in a read-only `.pskit` PE section (with the older appended-trailer form still
 // read as a fallback). Explorer shows one executable, the file still runs as
@@ -160,7 +162,7 @@ fn preset_store() -> Option<PathBuf> {
 // These are written by the payload and the launcher for each build and session.
 // Keeping or restoring an old copy would override the new build's settings (for
 // example, an old SkipLoadingDisabledEffects=0 coming back).
-fn is_generated_config(name: &str) -> bool {
+pub(crate) fn is_generated_config(name: &str) -> bool {
    ["prismshadeengine.ini", "prismshadeengine2.ini", "session.ini"]
       .iter()
       .any(|generated| name.eq_ignore_ascii_case(generated))
@@ -236,11 +238,23 @@ fn kit_effect_files(folder: &Path) -> std::collections::HashSet<String> {
    out
 }
 
+// Presets carried across an update live in their own folder inside the kit: the
+// kit root also holds the executables and libraries, and a person's file is not
+// allowed to land on one of those by name.
+fn presets_folder(folder: &Path) -> PathBuf {
+   folder.join("presets")
+}
+
+fn preset_file(folder: &Path, name: &str) -> Option<PathBuf> {
+   [folder.join(name), presets_folder(folder).join(name)]
+      .into_iter()
+      .find(|path| path.is_file())
+}
+
 fn preset_usable(folder: &Path, available: &std::collections::HashSet<String>, name: &str) -> bool {
-   let path = folder.join(name);
-   if !path.is_file() {
+   let Some(path) = preset_file(folder, name) else {
       return false;
-   }
+   };
    let required = preset_effect_files(&path);
    required.is_empty() || required.iter().all(|file| {
       let normalized = file.replace('\\', "/");
@@ -271,15 +285,28 @@ fn keep_presets_in(folder: &Path, store: &Path) {
    }
 }
 
+// Only presets come back, and only into their own folder: the store is a
+// user-writable directory, so an entry named dxgi.dll or injector.exe must never
+// be copied over a kit binary that the elevated launcher loads next.
 fn restore_presets_in(store: &Path, folder: &Path) {
    let Ok(entries) = fs::read_dir(store) else { return };
    for entry in entries.flatten() {
       let path = entry.path();
       let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
-      if is_generated_config(name) {
+      if !name.to_ascii_lowercase().ends_with(".ini") || is_generated_config(name) {
          continue;
       }
-      let _ = fs::copy(&path, folder.join(name));
+      // symlink_metadata, not is_file(): a link in the store would be followed
+      // to whatever it points at and copied into the kit.
+      let Ok(kind) = fs::symlink_metadata(&path) else { continue };
+      if !kind.is_file() {
+         continue;
+      }
+      let presets = presets_folder(folder);
+      if fs::create_dir_all(&presets).is_err() {
+         continue;
+      }
+      let _ = fs::copy(&path, presets.join(name));
    }
 }
 
@@ -287,6 +314,9 @@ fn keep_presets(folder: &Path) {
    let Some(store) = preset_store() else { return };
    let _ = fs::create_dir_all(&store);
    keep_presets_in(folder, &store);
+   // A preset restored last session and edited in place lives in the presets
+   // folder now, so it is read back from there too or the edit is lost.
+   keep_presets_in(&presets_folder(folder), &store);
 }
 
 fn restore_presets(folder: &Path) {
@@ -367,13 +397,19 @@ pub fn kit() -> Option<PathBuf> {
    let folder = target_folder()?;
    let stamp = folder.join(MARKER);
 
-   // Identity of the payload: its length plus a hash of the first and last
-   // 64 KB. Size alone was enough until two builds came out the same length,
-   // and a stale kit is exactly the failure this marker exists to prevent.
-   let wanted = format!("{}-{:016x}", bytes.len(), payload_signature(&bytes));
+   // Identity of the payload: its length plus its whole SHA-256. The stamp only
+   // says which payload was unpacked; the file hashes below decide whether the
+   // folder still holds it.
+   let wanted = format!("{}-{}", bytes.len(), hex(Sha256::digest(&*bytes).as_slice()));
    if kit_files_intact(&folder)
       && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
+      && kit_matches_payload(&bytes, &folder)
    {
+      protect_kit_folder(&folder);
+      // Idempotent, and it rewrites the search paths and preset path even when
+      // the folder was kept: the engine ini is the one payload file skipped by
+      // the hash check, so its dangerous keys are the launcher's, not a file's.
+      configure_engine_config(&folder);
       *guard = Some(folder.clone());
       return Some(folder);
    }
@@ -394,6 +430,11 @@ pub fn kit() -> Option<PathBuf> {
       // because the engine loads them from disk.
       match extract(&bytes, &folder) {
          Ok(()) if kit_files_intact(&folder) => {
+            if !kit_matches_payload(&bytes, &folder) {
+               last_error = "extraction wrote files that do not match the payload".to_string();
+               continue;
+            }
+            protect_kit_folder(&folder);
             let _ = fs::write(&stamp, &wanted);
             adopt_user_effects(&bytes, &folder);
             configure_engine_config(&folder);
@@ -465,7 +506,16 @@ fn configure_preset_path(text: &str, folder: &Path, store: &Path) -> String {
       .filter(|name| preset_usable(folder, &available, name))
       .or_else(|| current.filter(|name| preset_usable(folder, &available, name)))
       .unwrap_or_else(|| "PrismShadePreset.ini".to_string());
-   let replacement = format!("PresetPath=.\\{chosen}");
+   // The bundled preset sits in the kit root; one carried over from the store
+   // sits in the presets folder, and the engine has to be pointed at the real one.
+   let location = if folder.join(&chosen).is_file() {
+      chosen.clone()
+   } else if presets_folder(folder).join(&chosen).is_file() {
+      format!("presets\\{chosen}")
+   } else {
+      chosen.clone()
+   };
+   let replacement = format!("PresetPath=.\\{location}");
    let mut found = false;
    for line in &mut lines {
       let trimmed = line.trim();
@@ -507,25 +557,160 @@ pub fn extract_to(folder: &Path) -> Result<(), String> {
    extract(&bytes, folder)
 }
 
-// FNV-1a over the head and tail of the payload, plus its length. Cheap enough to
-// run on every start, and a different build changes it.
-fn payload_signature(bytes: &[u8]) -> u64 {
-   const WINDOW: usize = 64 * 1024;
-   let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+fn hex(digest: &[u8]) -> String {
+   digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 
-   let mut eat = |slice: &[u8]| {
-      for byte in slice {
-         hash ^= u64::from(*byte);
-         hash = hash.wrapping_mul(0x0100_0000_01b3);
+fn file_sha256(path: &Path) -> Option<[u8; 32]> {
+   let mut file = fs::File::open(path).ok()?;
+   let mut hasher = Sha256::new();
+   let mut buffer = [0u8; 64 * 1024];
+   loop {
+      let read = file.read(&mut buffer).ok()?;
+      if read == 0 {
+         break;
       }
+      hasher.update(&buffer[..read]);
+   }
+   let mut digest = [0u8; 32];
+   digest.copy_from_slice(hasher.finalize().as_slice());
+   Some(digest)
+}
+
+// The kit on disk is trusted only when it is the payload's own bytes. The stamp
+// is a text file in the same writable folder as the binaries, and existence
+// proves nothing: a process running as the same person can replace injector.exe
+// with the stamp untouched. Every payload file has to hash to what the
+// authenticated payload says.
+//
+// The engine ini and the presets at the kit root are skipped because the
+// launcher itself rewrites them after extraction; they are config, not code.
+fn kit_matches_payload(bytes: &[u8], folder: &Path) -> bool {
+   let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
+      return false;
    };
 
-   eat(&bytes[..bytes.len().min(WINDOW)]);
-   let tail = bytes.len().saturating_sub(WINDOW);
-   eat(&bytes[tail..]);
+   for index in 0..archive.len() {
+      let Ok(mut entry) = archive.by_index(index) else {
+         return false;
+      };
+      if entry.is_dir() {
+         continue;
+      }
+      let Some(relative) = entry.enclosed_name().and_then(|name| safe_relative(&name)) else {
+         continue;
+      };
+      let at_root = relative.components().count() == 1;
+      if at_root && relative.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case("ini")) {
+         continue;
+      }
+      // The presets folder is written by this launcher from the store; a
+      // restored preset is not a tampered file.
+      if matches!(
+         relative.components().next(),
+         Some(std::path::Component::Normal(part)) if part.eq_ignore_ascii_case("presets")
+      ) {
+         continue;
+      }
 
-   hash
+      let mut hasher = Sha256::new();
+      let mut buffer = [0u8; 64 * 1024];
+      loop {
+         let read = match entry.read(&mut buffer) {
+            Ok(read) => read,
+            Err(_) => return false,
+         };
+         if read == 0 {
+            break;
+         }
+         hasher.update(&buffer[..read]);
+      }
+      let expected = hasher.finalize();
+      let Some(actual) = file_sha256(&folder.join(relative)) else {
+         return false;
+      };
+      if actual.as_slice() != expected.as_slice() {
+         return false;
+      }
+   }
+
+   true
 }
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+   fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+}
+
+// The kit folder lives under the person's own profile, so the same person's
+// medium-integrity processes can write the binaries that this elevated process
+// is about to run. After extraction the folder belongs to Administrators and
+// SYSTEM, with read-only access for everyone else: the kit's children inherit
+// the elevated token and keep full access, and a medium process can neither
+// replace a file nor take the folder back by changing its DACL.
+#[cfg(windows)]
+fn protect_kit_folder(folder: &Path) {
+   if !crate::elevation::is_elevated() {
+      return;
+   }
+
+   // icacls by its real path, never by PATH: this process is elevated and a
+   // user-writable PATH entry would be an image plant.
+   let mut buffer = [0u16; 260];
+   let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+   if length == 0 || length >= buffer.len() {
+      return;
+   }
+   let icacls_exe = PathBuf::from(String::from_utf16_lossy(&buffer[..length])).join("icacls.exe");
+
+   let icacls = |arguments: &[&std::ffi::OsStr]| -> bool {
+      let mut command = std::process::Command::new(&icacls_exe);
+      command.args(arguments);
+      use std::os::windows::process::CommandExt;
+      command.creation_flags(0x0800_0000);
+      command.status().map(|status| status.success()).unwrap_or(false)
+   };
+
+   use std::ffi::OsStr;
+   // The owner first: an owner can always rewrite a DACL, so a DACL alone does
+   // not stop the person's own medium process. Administrators is the elevated
+   // token's owner, so the privilege to set it is already there. /T because an
+   // inherited ACE on a child that is still owned by the user is just as good
+   // as one on the folder; /C so one open file does not end the walk.
+   let owned = icacls(&[
+      folder.as_os_str(),
+      OsStr::new("/setowner"),
+      OsStr::new("*S-1-5-32-544"),
+      OsStr::new("/T"),
+      OsStr::new("/C"),
+   ]);
+   // Inheritance flags only take effect on the folder; applying them with /T
+   // directly to files strips inheritance and leaves an empty DACL, which is
+   // what made every kit binary fail with Access denied. Set the folder once,
+   // then reset the children so they inherit these ACEs.
+   let restricted = icacls(&[
+      folder.as_os_str(),
+      OsStr::new("/inheritance:r"),
+      OsStr::new("/grant:r"),
+      OsStr::new("*S-1-5-18:(OI)(CI)F"),
+      OsStr::new("*S-1-5-32-544:(OI)(CI)F"),
+      OsStr::new("*S-1-5-32-545:(OI)(CI)RX"),
+   ]);
+   let children = folder.join("*");
+   let propagated = icacls(&[
+      children.as_os_str(),
+      OsStr::new("/reset"),
+      OsStr::new("/T"),
+      OsStr::new("/C"),
+   ]);
+   if !owned || !restricted || !propagated {
+      eprintln!("kit folder could not be restricted (owner={owned}, dacl={restricted}, children={propagated})");
+   }
+}
+
+#[cfg(not(windows))]
+fn protect_kit_folder(_folder: &Path) {}
 
 // A buffer that wipes itself. The decrypted kit exists for the length of the
 // extraction call and is overwritten on every path out of it, including an error.
@@ -885,17 +1070,54 @@ mod tests {
       fs::write(store.join("PrismShadeEngine.ini"), "old config").unwrap();
       fs::write(store.join("session.ini"), "old session").unwrap();
       fs::write(store.join("PRISMSHADEENGINE2.INI"), "old config 2").unwrap();
+      // Not a preset: a store is user-writable, so anything can be in it.
+      fs::write(store.join("dxgi.dll"), "not a preset").unwrap();
+      fs::write(store.join("injector.exe"), "not a preset").unwrap();
       let fresh = base.join("fresh");
       fs::create_dir_all(&fresh).unwrap();
       fs::write(fresh.join("PrismShadeEngine.ini"), "new config").unwrap();
       fs::write(fresh.join("Session.ini"), "new session").unwrap();
+      fs::write(fresh.join("dxgi.dll"), "shipped binary").unwrap();
       restore_presets_in(&store, &fresh);
 
       assert_eq!(fs::read_to_string(fresh.join("PrismShadeEngine.ini")).unwrap(), "new config");
       assert_eq!(fs::read_to_string(fresh.join("Session.ini")).unwrap(), "new session");
       assert!(!fresh.join("PrismShadeEngine2.ini").exists());
       assert!(!fresh.join("PRISMSHADEENGINE2.INI").exists());
-      assert_eq!(fs::read_to_string(fresh.join("PrismShadePreset.ini")).unwrap(), "kit PrismShadePreset.ini");
+      // Restored presets go to their own folder, never over a kit file.
+      assert_eq!(fs::read_to_string(fresh.join("dxgi.dll")).unwrap(), "shipped binary");
+      assert!(!fresh.join("injector.exe").exists());
+      assert_eq!(fs::read_to_string(fresh.join("presets/PrismShadePreset.ini")).unwrap(), "kit PrismShadePreset.ini");
+      assert!(!fresh.join("presets/dxgi.dll").exists());
+      assert!(!fresh.join("presets/injector.exe").exists());
+      assert!(!fresh.join("PrismShadePreset.ini").exists());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn the_kit_on_disk_has_to_hash_to_the_payload() {
+      let base = std::env::temp_dir().join(format!("prismshade-hashes-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let folder = base.join("kit");
+      fs::create_dir_all(&folder).unwrap();
+
+      let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+      zip.start_file("injector.exe", zip::write::SimpleFileOptions::default()).unwrap();
+      zip.write_all(b"the injector").unwrap();
+      zip.start_file("PrismShadeEngine.ini", zip::write::SimpleFileOptions::default()).unwrap();
+      zip.write_all(b"the engine config").unwrap();
+      let bytes = zip.finish().unwrap().into_inner();
+
+      fs::write(folder.join("injector.exe"), b"the injector").unwrap();
+      // The launcher rewrites the engine ini, so it is not compared.
+      fs::write(folder.join("PrismShadeEngine.ini"), b"rewritten at start").unwrap();
+      assert!(kit_matches_payload(&bytes, &folder));
+
+      fs::write(folder.join("injector.exe"), b"someone else's injector").unwrap();
+      assert!(!kit_matches_payload(&bytes, &folder));
+
+      fs::remove_file(folder.join("injector.exe")).unwrap();
+      assert!(!kit_matches_payload(&bytes, &folder), "a missing file is not a match");
       let _ = fs::remove_dir_all(&base);
    }
 }

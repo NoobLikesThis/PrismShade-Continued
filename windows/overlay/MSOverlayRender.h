@@ -136,9 +136,9 @@ public:
    // Under-UI presentation: the client stub has already graded the 3D scene
    // below its UI, so the overlay must not run its own effect chain and must
    // not cross-fade over the composited frame.  The frame-generation extra
-   // Present still runs, repeating this frame instead of blending the previous
-   // one.  It still draws the client colour and the PrismShade menu.  Set per
-   // pass from the stub-acknowledged feed state.
+   // Present is skipped too: it could only repeat this frame, and a repeat is
+   // a full pass for no new pixel.  It still draws the client colour and the
+   // PrismShade menu.  Set per pass from the stub-acknowledged feed state.
    void set_under_ui(bool enabled) { underUi_ = enabled; }
    bool under_ui_active() const { return underUi_; }
    // The menu draws on the back buffer the overlay just composed.
@@ -234,6 +234,9 @@ public:
    // Presents issued since start-up: with frame generation on this is twice the
    // captured frame count, and it is the number the display actually sees.
    std::uint64_t presented() const { return presented_; }
+   // Interpolated Presents DXGI refused because the queue still held the
+   // previous frame: the extra draw ran and nothing was shown.
+   std::uint64_t dropped_presents() const { return droppedPresents_; }
    UINT last_depth_bands() const { return lastDepthBands_; }
    bool last_depth_copied() const { return lastDepthCopied_; }
    std::uint64_t copied_index() const { return copiedIndex_; }
@@ -356,6 +359,10 @@ private:
    }
    bool lastDepthSampled_ = false;
    void release_held_colour();
+   // Clears the current colour source and its paired depth views together.  A
+   // failure after the key is released must never leave a surface that draw()
+   // would still sample.
+   void drop_color_source();
    // One black pixel, sampled when no frame has arrived. PrismShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;
@@ -385,6 +392,8 @@ private:
    UINT motionWidth_ = 0;
    UINT motionHeight_ = 0;
    DXGI_FORMAT motionFormat_ = DXGI_FORMAT_UNKNOWN;
+   // A crop copied but not yet read: the map is retried without waiting.
+   bool motionPending_ = false;
    float motion_ = 255.0f;
    bool haveMotion_ = false;
    bool interpolation_safe();
@@ -422,6 +431,7 @@ private:
    std::uint64_t importOk_ = 0;
    std::uint64_t importBusy_ = 0;
    std::uint64_t presented_ = 0;
+   std::uint64_t droppedPresents_ = 0;
    UINT lastDepthBands_ = 0;
    bool lastDepthCopied_ = false;
    std::uint64_t generation_ = 0;

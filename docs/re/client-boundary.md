@@ -1,6 +1,6 @@
 # The client boundary — depth only, everything else outside
 
-> **Historical / superseded (current version: `new-engine` @ `3fe34be`, 2026-12-19).**
+> **Historical / superseded (current version: `new-engine` @ `060cb4e`, 2026-12-20).**
 > This document records the earlier 2026-11 client boundary, when the client carried
 > only depth and colour came from window capture. It is no longer the rule for the
 > current build. On the supported path the launcher maps the disguised stub

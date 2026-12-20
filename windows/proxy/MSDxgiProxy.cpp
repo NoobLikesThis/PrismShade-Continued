@@ -28,6 +28,15 @@
 #endif
 
 // The real entry points, resolved from the system dxgi the loader maps for us.
+
+// Defined beside the capture they gate in MSProxyDepth.cpp.  The header is not
+// part of this change, so the two entry points are declared here.
+namespace prismshade::windows {
+bool proxy_depth_format_supported(DXGI_FORMAT format);
+bool proxy_depth_drain(ID3D11DeviceContext *context);
+bool proxy_handoff_pointer(const char *text, std::uintptr_t &pointer);
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -59,9 +68,44 @@ void tracef(const char *format, ...)
    trace(buffer);
 }
 
+// Records that the client loaded the proxy.  It used to run in DllMain, where
+// CreateFileW sits under the loader lock and can deadlock against a filter
+// driver; the first export call is the earliest safe point instead.
+void trace_loaded_once()
+{
+   static std::atomic<bool> traced{false};
+   if (traced.exchange(true)) return;
+   wchar_t folder[MAX_PATH]{};
+   if (GetTempPathW(MAX_PATH, folder) == 0) return;
+   const std::wstring path = std::wstring(folder) + L"prismshade-proxy-loaded.txt";
+   HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+   if (file == INVALID_HANDLE_VALUE) return;
+   DWORD written = 0;
+   WriteFile(file, "attach\r\n", 8, &written, nullptr);
+   CloseHandle(file);
+}
+
 HMODULE gRealDxgi = nullptr;
 std::mutex gStartLock;
-std::atomic<bool> gAttached{false};
+// Attach is keyed on the object it hooked, not on a one-shot flag: a device
+// reset or a recreated swapchain has to be adopted again in the same session.
+// The lock serialises the render thread (factory and Present paths) against the
+// attach worker.
+std::mutex gAttachLock;
+IDXGISwapChain *gAttachedSwap = nullptr;   // identity only; gSwapchainObject holds the reference
+// Tables we swapped in and later put back.  Another thread can be between
+// reading an object's vptr and calling through the copy, so a table is never
+// freed at re-attach; it waits here for proxy_stop.
+constexpr std::size_t kRetiredTables = 16;
+void *gRetiredTables[kRetiredTables]{};
+std::size_t gRetiredCount = 0;
+
+// The attach worker reads the handoff file.  It is joined by proxy_stop so a
+// hook can never be installed after teardown.
+std::atomic<bool> gWorkerStop{false};
+std::mutex gWorkerLock;
+HANDLE gWorkerThread = nullptr;
 std::atomic<std::uint64_t> gFrame{0};
 std::atomic<UINT> gSwapWidth{0};
 std::atomic<UINT> gSwapHeight{0};
@@ -101,7 +145,9 @@ void *gOriginalPresent = nullptr;
 
 void **gFactoryTable = nullptr;
 void **gFactoryObjectTable = nullptr;
-void *gFactoryObject = nullptr;
+// Held, not borrowed: teardown has to restore this object's vtable, and the
+// client may have released its own reference by then.
+ComPtr<IDXGIFactory> gFactoryObject;
 void *gOriginalCreateSwapChain = nullptr;
 void *gOriginalCreateSwapChainForHwnd = nullptr;
 
@@ -162,35 +208,17 @@ void **object_table(void *object)
    return *reinterpret_cast<void ***>(object);
 }
 
-// Only formats that resolve into R32_FLOAT can be copied into the shared
-// surface; anything packed with stencil has no 32-bit target at all.
-bool resolves_to_r32(DXGI_FORMAT format)
-{
-   switch (format) {
-   case DXGI_FORMAT_R32_TYPELESS:
-   case DXGI_FORMAT_D32_FLOAT:
-   case DXGI_FORMAT_R32_FLOAT:
-   case DXGI_FORMAT_R24G8_TYPELESS:
-   case DXGI_FORMAT_D24_UNORM_S8_UINT:
-   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-   case DXGI_FORMAT_R16_TYPELESS:
-   case DXGI_FORMAT_D16_UNORM:
-   case DXGI_FORMAT_R16_UNORM:
-      return true;
-   default:
-      return false;
-   }
-}
-
 // MV's weights: an exact shape match beats a prettier format bound at another
 // resolution, and a single-sample buffer beats a multisampled one because the
-// copy is cheaper.  Zero means "not a depth candidate".
+// copy is cheaper.  Zero means "not a depth candidate".  The format gate is the
+// capture's own predicate, so the selector can never pick a surface the copy
+// would refuse.
 int depth_score(const D3D11_TEXTURE2D_DESC &description, UINT swapWidth, UINT swapHeight)
 {
    if (description.Width == 0 || description.Height == 0) return 0;
    if (description.ArraySize != 1) return 0;
    if (description.Width < 320 || description.Height < 200) return 0;
-   if (!resolves_to_r32(description.Format)) return 0;
+   if (!prismshade::windows::proxy_depth_format_supported(description.Format)) return 0;
    const bool sameShape = description.Width == swapWidth && description.Height == swapHeight;
    if (!sameShape) {
       const bool sameAspect = static_cast<unsigned long long>(description.Width) * swapHeight
@@ -223,8 +251,13 @@ void consider_depth(ID3D11DepthStencilView *view)
        && !(gCandidate == nullptr && gLastConsideredScore > 0)) return;
    D3D11_DEPTH_STENCIL_VIEW_DESC viewDescription{};
    view->GetDesc(&viewDescription);
-   if (viewDescription.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D) return;
-   if (viewDescription.Texture2D.MipSlice != 0) return;
+   // A multisampled depth view is the normal case on this client: it is scored
+   // lower rather than dropped, and the capture resolves it by shader.
+   if (viewDescription.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D) {
+      if (viewDescription.Texture2D.MipSlice != 0) return;
+   } else if (viewDescription.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2DMS) {
+      return;
+   }
    ComPtr<ID3D11Resource> resource;
    view->GetResource(resource.GetAddressOf());
    ComPtr<ID3D11Texture2D> texture;
@@ -317,7 +350,7 @@ DWORD WINAPI attach_worker(void *)
       return 0;
    }
    const std::uint64_t deadline = GetTickCount64() + 30000;
-   while (GetTickCount64() < deadline) {
+   while (!gWorkerStop.load(std::memory_order_relaxed) && GetTickCount64() < deadline) {
       wchar_t folder[MAX_PATH]{};
       if (GetTempPathW(MAX_PATH, folder) == 0) return 0;
       wchar_t path[MAX_PATH]{};
@@ -328,12 +361,13 @@ DWORD WINAPI attach_worker(void *)
       if (file != INVALID_HANDLE_VALUE) {
          char text[64]{};
          DWORD got = 0;
+         bool attached = false;
          if (ReadFile(file, text, sizeof(text) - 1, &got, nullptr) && got > 0) {
             text[got] = 0;
             tracef("worker: handoff file says %s", text);
-            const unsigned long long value = _strtoui64(text, nullptr, 16);
-            if (value != 0) {
-               auto *chain = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(value));
+            std::uintptr_t value = 0;
+            if (prismshade::windows::proxy_handoff_pointer(text, value)) {
+               auto *chain = reinterpret_cast<IDXGISwapChain *>(value);
                unsigned long long area = 0;
                __try {
                   DXGI_SWAP_CHAIN_DESC description{};
@@ -349,12 +383,15 @@ DWORD WINAPI attach_worker(void *)
                // 720p is refused rather than scored against.
                if (area >= 1280ull * 720ull && attach_swapchain(chain)) {
                   trace("worker: attached from handoff");
-                  CloseHandle(file);
-                  return 0;
+                  attached = true;
                }
             }
          }
          CloseHandle(file);
+         // Consumed once: the same file read by a later run is a stale COM
+         // pointer that may name a recycled object.
+         DeleteFileW(path);
+         if (attached) return 0;
       }
       Sleep(100);
    }
@@ -362,6 +399,15 @@ DWORD WINAPI attach_worker(void *)
    return 0;
 }
 
+// One worker per process, started on the first attach export and joined by
+// proxy_stop.  The handle stays open so the join has something to wait on.
+void start_attach_worker()
+{
+   std::lock_guard<std::mutex> lock(gWorkerLock);
+   if (gWorkerThread != nullptr) return;
+   gWorkerStop = false;
+   gWorkerThread = CreateThread(nullptr, 0, attach_worker, nullptr, 0, nullptr);
+}
 
 }   // namespace
 
@@ -376,23 +422,29 @@ bool sample_bound_depth()
    if (!depthView) return false;
    D3D11_DEPTH_STENCIL_VIEW_DESC view{};
    depthView->GetDesc(&view);
-   // Multisampled depth cannot be copied into a single-sample shared surface,
-   // and a non-zero mip slice is not the surface an effect would want.
-   if (view.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D) return false;
-   if (view.Texture2D.MipSlice != 0) return false;
+   // Multisampled depth is accepted: the capture resolves it by shader.  A
+   // non-zero mip slice is not the surface an effect would want.
+   if (view.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D) {
+      if (view.Texture2D.MipSlice != 0) return false;
+   } else if (view.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2DMS) {
+      return false;
+   }
    ComPtr<ID3D11Resource> resource;
    depthView->GetResource(resource.GetAddressOf());
    ComPtr<ID3D11Texture2D> depth;
    if (FAILED(resource.As(&depth)) || !depth) return false;
    D3D11_TEXTURE2D_DESC description{};
    depth->GetDesc(&description);
-   if (description.ArraySize != 1 || description.SampleDesc.Count != 1) return false;
+   if (description.ArraySize != 1) return false;
    // The scene surface covers the viewport; a small target here is a shadow
    // cascade or a mask, not the depth every effect should sample.
    if (description.Width < 320 || description.Height < 200) return false;
    if (description.Width > 4096 || description.Height > 4096) return false;
-   return prismshade::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(),
-      depth.Get(), gFrame.load(std::memory_order_relaxed));
+   prismshade::windows::proxy_depth_capture(gDevice.Get(), gContext.Get(), depth.Get(),
+      gFrame.load(std::memory_order_relaxed));
+   // Test seam only: it reads the queued frame synchronously.  Present never
+   // waits on a copy.
+   return prismshade::windows::proxy_depth_drain(gContext.Get());
 }
 
 // Owner module of a PSSetShader caller. GetModuleHandleExW takes the loader lock
@@ -463,6 +515,25 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       trace("present: hook entered");
    }
    const std::uint64_t frame = gFrame.fetch_add(1, std::memory_order_relaxed) + 1;
+   // A resize or an aspect change is only visible here.  The chain's own
+   // description is the live shape; the capture's exact-size guard compares
+   // against it, and a stale one would reject the real scene buffer forever.
+   if (swap != nullptr) {
+      DXGI_SWAP_CHAIN_DESC shape{};
+      if (SUCCEEDED(swap->GetDesc(&shape))) {
+         const UINT width = shape.BufferDesc.Width;
+         const UINT height = shape.BufferDesc.Height;
+         if (width != gSwapWidth.load(std::memory_order_relaxed)
+            || height != gSwapHeight.load(std::memory_order_relaxed)) {
+            gSwapWidth.store(width, std::memory_order_relaxed);
+            gSwapHeight.store(height, std::memory_order_relaxed);
+            prismshade::windows::proxy_depth_expect(width, height);
+            gCandidate.Reset();
+            gCandidateScore = 0;
+            reset_considered_depth();
+         }
+      }
+   }
    // One copy per present, on the thread that already owns the context, from the
    // surface the selector scored - not from whatever the sky pass happened to
    // bind.  A candidate that has gone unused for a second is dropped so a scene
@@ -475,6 +546,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
       if (frame - gCandidateFrame > 240) {
          gCandidate.Reset();
          gCandidateScore = 0;
+         // Let go of the surfaces and device references held for a candidate
+         // nobody renders into any more.
+         prismshade::windows::proxy_depth_close();
       } else {
          gSampleFrame = frame;
          const bool captured = prismshade::windows::proxy_depth_capture(gDevice.Get(),
@@ -486,8 +560,9 @@ HRESULT STDMETHODCALLTYPE hook_present(IDXGISwapChain *swap, UINT interval, UINT
    }
    const auto original = reinterpret_cast<PresentFn>(gOriginalPresent);
    // Effects, menu and presentation run in the overlay process through its
-   // explicit engine entry, never inside Present. The client carries depth
-   // collection only; this hook must not run GPU work on the render thread.
+   // explicit engine entry, never inside Present.  The client carries depth
+   // collection only: the one GPU touch here is the depth copy, queued and read
+   // back a frame later without ever waiting on it.
    if (original != nullptr) return original(swap, interval, flags);
    return DXGI_ERROR_INVALID_CALL;
 }
@@ -520,62 +595,117 @@ HRESULT STDMETHODCALLTYPE hook_create_swap_chain_for_hwnd(IDXGIFactory *factory,
    return result;
 }
 
-bool attach_swapchain(IDXGISwapChain *swap)
+// Keeps a swapped-in table until proxy_stop: another thread can still be
+// between reading an object's vptr and calling through the copy, so freeing it
+// at re-attach would be a use-after-free.  Past the array's end the table is
+// deliberately leaked - one page each, and only after sixteen re-attaches.
+void retire_table(void **table)
 {
-   if (swap == nullptr || overlay_process()) return false;
-   if (gAttached.exchange(true)) return true;
+   if (table == nullptr) return;
+   if (gRetiredCount < kRetiredTables) gRetiredTables[gRetiredCount++] = table;
+}
 
-   // Present first: a frame counter has to exist before the first sample.
-   if (!gSwapchainObjectTable) {
-      DXGI_SWAP_CHAIN_DESC shape{};
-      if (SUCCEEDED(swap->GetDesc(&shape))) {
-         gSwapWidth = shape.BufferDesc.Width;
-         gSwapHeight = shape.BufferDesc.Height;
-      }
-      void **table = copy_table(swap);
-      if (table == nullptr) {
-         gAttached = false;
-         return false;
-      }
-      gSwapchainObjectTable = object_table(swap);
-      gSwapchainObject = swap;
-      gOriginalPresent = gSwapchainObjectTable[kPresentSlot];
-      table[kPresentSlot] = reinterpret_cast<void *>(&hook_present);
-      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(swap), static_cast<void *>(table));
-      gSwapchainTable = table;
+bool install_present(IDXGISwapChain *swap)
+{
+   if (gSwapchainObject.Get() == swap && gSwapchainTable != nullptr) return true;
+   void **table = copy_table(swap);
+   if (table == nullptr) {
+      trace("attach: swapchain table copy failed");
+      return false;
    }
+   void **object = object_table(swap);
+   if (gSwapchainObject && gSwapchainObjectTable != nullptr) {
+      // Put the previous chain back before letting go of it; its copy is
+      // retired rather than freed.
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gSwapchainObject.Get()),
+         static_cast<void *>(gSwapchainObjectTable));
+      retire_table(gSwapchainTable);
+   }
+   gOriginalPresent = object[kPresentSlot];
+   table[kPresentSlot] = reinterpret_cast<void *>(&hook_present);
+   gSwapchainObjectTable = object;
+   gSwapchainObject = swap;
+   gSwapchainTable = table;
+   // Installed last: everything hook_present reads is written above, and the
+   // exchange is the release that publishes it.
+   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(swap), static_cast<void *>(table));
+   return true;
+}
 
-   ComPtr<ID3D11Device> device;
-   DXGI_SWAP_CHAIN_DESC chainDesc{};
-   if (SUCCEEDED(swap->GetDesc(&chainDesc))) trace("attach: chain readable");
-   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
-         reinterpret_cast<void **>(device.GetAddressOf()))) || !device) {
+bool install_context(ID3D11Device *device, ID3D11DeviceContext *context)
+{
+   if (gContext.Get() == context && gContextTable != nullptr) {
+      gDevice = device;
       return true;
    }
-   ComPtr<ID3D11DeviceContext> context;
-   device->GetImmediateContext(context.GetAddressOf());
-   if (!context) return true;
-
-   void **table = copy_table(context.Get());
-   if (table == nullptr) { trace("attach: table copy failed"); return true; }
-   void **object = object_table(context.Get());
-   tracef("attach: slots setShader=0x%llx om33=0x%llx om34=0x%llx",
-      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kSetShaderSlot])),
-      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kOMSetSlot])),
-      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(object[kOMSetUAVSlot])));
-   gOriginalSetShader = object[kSetShaderSlot];
+   void **object = object_table(context);
+   void **table = copy_table(context);
+   if (table == nullptr) {
+      trace("attach: context table copy failed");
+      return false;
+   }
+   void *originalSetShader = object[kSetShaderSlot];
+   void *originalOMSet = object[kOMSetSlot];
+   void *originalOMSetUAV = object[kOMSetUAVSlot];
    table[kSetShaderSlot] = reinterpret_cast<void *>(&hook_set_shader);
-   gOriginalOMSet = object[kOMSetSlot];
    table[kOMSetSlot] = reinterpret_cast<void *>(&hook_om_set_targets);
-   gOriginalOMSetUAV = object[kOMSetUAVSlot];
-   if (gOriginalOMSetUAV != nullptr) table[kOMSetUAVSlot] = reinterpret_cast<void *>(&hook_om_set_targets_uavs);
-   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(context.Get()), static_cast<void *>(table));
-   gContextTable = table;
-   gContextObjectTable = object;
+   if (originalOMSetUAV != nullptr) {
+      table[kOMSetUAVSlot] = reinterpret_cast<void *>(&hook_om_set_targets_uavs);
+   }
+   tracef("attach: slots setShader=0x%llx om33=0x%llx om34=0x%llx",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(originalSetShader)),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(originalOMSet)),
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(originalOMSetUAV)));
+   // State the hooks read is written before the table they are reached through;
+   // the exchange below is the release that makes it visible to the render thread.
+   gOriginalSetShader = originalSetShader;
+   gOriginalOMSet = originalOMSet;
+   gOriginalOMSetUAV = originalOMSetUAV;
+   ComPtr<ID3D11DeviceContext> previous = gContext;
+   void **previousObjectTable = gContextObjectTable;
+   void **previousTable = gContextTable;
    gDevice = device;
    gContext = context;
    gCluster.reset();
    reset_considered_depth();
+   InterlockedExchangePointer(reinterpret_cast<void *volatile *>(context), static_cast<void *>(table));
+   gContextTable = table;
+   gContextObjectTable = object;
+   if (previous && previous.Get() != context && previousObjectTable != nullptr) {
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(previous.Get()),
+         static_cast<void *>(previousObjectTable));
+      retire_table(previousTable);
+   }
+   return true;
+}
+
+bool attach_swapchain(IDXGISwapChain *swap)
+{
+   if (swap == nullptr || overlay_process()) return false;
+   std::lock_guard<std::mutex> lock(gAttachLock);
+   if (gAttachedSwap == swap && gContext != nullptr) return true;
+   DXGI_SWAP_CHAIN_DESC shape{};
+   if (SUCCEEDED(swap->GetDesc(&shape))) {
+      gSwapWidth = shape.BufferDesc.Width;
+      gSwapHeight = shape.BufferDesc.Height;
+      prismshade::windows::proxy_depth_expect(shape.BufferDesc.Width, shape.BufferDesc.Height);
+   }
+   // Present first: a frame counter has to exist before the first sample.
+   if (!install_present(swap)) return false;
+   ComPtr<ID3D11Device> device;
+   if (FAILED(swap->GetDevice(__uuidof(ID3D11Device),
+         reinterpret_cast<void **>(device.GetAddressOf()))) || !device) {
+      // Not attached: a later chain, or a later call once the device exists, is
+      // adopted instead of the session being locked out.
+      trace("attach: no d3d11 device yet");
+      return false;
+   }
+   ComPtr<ID3D11DeviceContext> context;
+   device->GetImmediateContext(context.GetAddressOf());
+   if (!context) return false;
+   if (!install_context(device.Get(), context.Get())) return false;
+   // Only now: every hook the flag promises is installed.
+   gAttachedSwap = swap;
    return true;
 }
 
@@ -619,6 +749,17 @@ bool proxy_attach_swapchain(void *swapchain)
 
 bool proxy_start(HMODULE self)
 {
+   // The appcompat shim calls SetAppCompatStringPointer on this proxy while the
+   // system dxgi is loading below; taking the lock again on the same thread
+   // throws std::system_error. Refuse the nested load instead.
+   thread_local bool starting = false;
+   if (gRealDxgi != nullptr) return true;
+   if (starting) return false;
+   starting = true;
+   struct ResetStarting {
+      bool &flag;
+      ~ResetStarting() { flag = false; }
+   } resetStarting{starting};
    std::lock_guard<std::mutex> lock(gStartLock);
 
    if (gRealDxgi != nullptr) return true;
@@ -644,19 +785,36 @@ bool proxy_start(HMODULE self)
 // a dependency, which is exactly how Roblox loads its dxgi.
 bool proxy_ready()
 {
+   trace_loaded_once();
    if (gRealDxgi != nullptr) return true;
    return proxy_start(GetModuleHandleW(nullptr));
 }
 
 void proxy_stop()
 {
-   // The factory table is swapped first and was never put back: unloading with it
-   // in place leaves the client's factory vtable pointing into freed memory.
-   if (gFactoryObjectTable != nullptr && gFactoryObject != nullptr) {
-      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gFactoryObject),
+   // The attach worker can still install hooks, so it is stopped and joined
+   // before any table is touched.
+   gWorkerStop = true;
+   HANDLE worker = nullptr;
+   {
+      std::lock_guard<std::mutex> lock(gWorkerLock);
+      worker = gWorkerThread;
+      gWorkerThread = nullptr;
+   }
+   if (worker != nullptr) {
+      WaitForSingleObject(worker, 5000);
+      CloseHandle(worker);
+   }
+
+   std::lock_guard<std::mutex> attachLock(gAttachLock);
+   // The factory table was swapped and never put back: unloading with it in
+   // place leaves the client's factory vtable pointing into freed memory.
+   if (gFactoryObjectTable != nullptr && gFactoryObject)
+   {
+      InterlockedExchangePointer(reinterpret_cast<void *volatile *>(gFactoryObject.Get()),
          static_cast<void *>(gFactoryObjectTable));
       gFactoryObjectTable = nullptr;
-      gFactoryObject = nullptr;
+      gFactoryObject.Reset();
    }
    if (gFactoryTable != nullptr) {
       VirtualFree(gFactoryTable, 0, MEM_RELEASE);
@@ -681,6 +839,13 @@ void proxy_stop()
       VirtualFree(gSwapchainTable, 0, MEM_RELEASE);
       gSwapchainTable = nullptr;
    }
+   // Copies retired by a re-attach.  Nothing frees them earlier on purpose; see
+   // retire_table.
+   for (std::size_t index = 0; index < gRetiredCount; ++index) {
+      VirtualFree(gRetiredTables[index], 0, MEM_RELEASE);
+      gRetiredTables[index] = nullptr;
+   }
+   gRetiredCount = 0;
    prismshade::windows::proxy_effects_shutdown();
    gLastConsideredView.Reset();
    gLastConsideredScore = 0;
@@ -694,7 +859,7 @@ void proxy_stop()
    gContext.Reset();
    proxy_depth_close();
    gCluster.reset();
-   gAttached = false;
+   gAttachedSwap = nullptr;
 }
 
 }
@@ -826,6 +991,66 @@ HRESULT WINAPI proxy_d3d11_create_device_and_swapchain(IDXGIAdapter *adapter, D3
    return result;
 }
 
+// ── the rest of dxgi's exports ────────────────────────────────────────────────
+// A client - or a third-party overlay in the same process - may import any name
+// the system dxgi exports, and an import this module does not export is a
+// load-time failure of that module.  Each stub below resolves the real dxgi
+// lazily, on first call, and passes the call through.
+//
+// The stub is declared with eight integer/pointer arguments whatever the real
+// signature is.  On x64 that is correct for any non-variadic callee: arguments
+// travel in the same registers (rcx, rdx, r8, r9, then the stack) and a callee
+// reads only the ones its own signature names, so extra arguments are ignored.
+// Every dxgi export takes integers, pointers or flags - none takes a float, a
+// vector or a struct by value - which is what makes the shape correct rather
+// than lucky.  A 32-bit build would corrupt the stack, because the callee's
+// stdcall cleanup disagrees with this frame, so there the stub fails the call.
+#if defined(_M_X64)
+#define PS_DXGI_FORWARD(stub, name) \
+   extern "C" std::uintptr_t WINAPI stub(std::uintptr_t a0, std::uintptr_t a1, \
+      std::uintptr_t a2, std::uintptr_t a3, std::uintptr_t a4, std::uintptr_t a5, \
+      std::uintptr_t a6, std::uintptr_t a7) \
+   { \
+      using Fn = std::uintptr_t(WINAPI *)(std::uintptr_t, std::uintptr_t, std::uintptr_t, \
+         std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t); \
+      static std::atomic<Fn> real{nullptr}; \
+      Fn function = real.load(std::memory_order_acquire); \
+      if (function == nullptr) { \
+         (void)proxy_ready(); \
+         function = real_export<Fn>(name); \
+         real.store(function, std::memory_order_release); \
+      } \
+      if (function == nullptr) return 0; \
+      return function(a0, a1, a2, a3, a4, a5, a6, a7); \
+   }
+#else
+#define PS_DXGI_FORWARD(stub, name) \
+   extern "C" std::uintptr_t WINAPI stub(std::uintptr_t, std::uintptr_t, std::uintptr_t, \
+      std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t) \
+   { \
+      (void)name; \
+      return 0; \
+   }
+#endif
+
+PS_DXGI_FORWARD(proxy_apply_compat_resolution_quirking, "ApplyCompatResolutionQuirking")
+PS_DXGI_FORWARD(proxy_compat_string, "CompatString")
+PS_DXGI_FORWARD(proxy_compat_value, "CompatValue")
+PS_DXGI_FORWARD(proxy_dxgi_dump_journal, "DXGIDumpJournal")
+PS_DXGI_FORWARD(proxy_pix_begin_capture, "PIXBeginCapture")
+PS_DXGI_FORWARD(proxy_pix_end_capture, "PIXEndCapture")
+PS_DXGI_FORWARD(proxy_pix_get_capture_state, "PIXGetCaptureState")
+PS_DXGI_FORWARD(proxy_set_app_compat_string_pointer, "SetAppCompatStringPointer")
+PS_DXGI_FORWARD(proxy_update_hmd_emulation_status, "UpdateHMDEmulationStatus")
+PS_DXGI_FORWARD(proxy_dxgid3d10_create_device, "DXGID3D10CreateDevice")
+PS_DXGI_FORWARD(proxy_dxgid3d10_create_layered_device, "DXGID3D10CreateLayeredDevice")
+PS_DXGI_FORWARD(proxy_dxgid3d10_get_layered_device_size, "DXGID3D10GetLayeredDeviceSize")
+PS_DXGI_FORWARD(proxy_dxgid3d10_register_layers, "DXGID3D10RegisterLayers")
+PS_DXGI_FORWARD(proxy_dxgi_disable_vblank_virtualization, "DXGIDisableVBlankVirtualization")
+PS_DXGI_FORWARD(proxy_dxgi_report_adapter_configuration, "DXGIReportAdapterConfiguration")
+
+#undef PS_DXGI_FORWARD
+
 // Test seam: runs one sample with whatever depth is bound right now, so the
 // shared-surface handoff can be exercised without a real sky pass.  Exported
 // only for the self-test; the client never calls it.
@@ -882,11 +1107,7 @@ __declspec(dllexport) int PrismShadeAttachSwapchain(void *swapchain)
 {
    // Started here, not in DllMain: creating a thread under the loader lock is
    // the deadlock hazard the loader documents against.
-   static HANDLE worker = nullptr;
-   if (worker == nullptr) {
-      worker = CreateThread(nullptr, 0, attach_worker, nullptr, 0, nullptr);
-      if (worker != nullptr) CloseHandle(worker);
-   }
+   start_attach_worker();
    return prismshade::windows::proxy_attach_swapchain(swapchain) ? 1 : 0;
 }
 
@@ -897,24 +1118,13 @@ __declspec(dllexport) int PrismShadeProxySampleNow()
 
 }
 
-// The loader's entry point.  Only proxy_start runs here: it touches nothing but
-// LoadLibraryW, which is safe under the loader lock, and the hooks install
-// themselves from the client's own DXGI calls afterwards.
+// The loader's entry point.  Nothing but the loader's own bookkeeping runs
+// here: the real dxgi loads on the first export call (proxy_ready), and the
+// hooks install themselves from the client's own DXGI calls afterwards.
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID)
 {
    if (reason == DLL_PROCESS_ATTACH) {
       DisableThreadLibraryCalls(module);
-      wchar_t folder[MAX_PATH] = {};
-      if (GetTempPathW(MAX_PATH, folder) != 0) {
-         std::wstring path = std::wstring(folder) + L"prismshade-proxy-loaded.txt";
-         HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                   nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-         if (file != INVALID_HANDLE_VALUE) {
-            DWORD written = 0;
-            WriteFile(file, "attach\r\n", 8, &written, nullptr);
-            CloseHandle(file);
-         }
-      }
    }
    return TRUE;
 }

@@ -25,6 +25,14 @@
 #include <vector>
 #include "../loaders/MSApiResolve.h"
 
+// Declared here, defined with the other process helpers further down (inside
+// prismshade::windows, so the declaration names the same unnamed namespace).
+namespace prismshade::windows {
+namespace {
+std::uint64_t target_creation(std::uint32_t pid);
+}
+}
+
 // The producer is mapped, and it is told which swapchain the client already has
 // through a file in %TEMP%: a remote LoadLibraryW came back with the same
 // constant code on every run and no module ever appeared, while the mapper has
@@ -39,9 +47,15 @@ static bool load_proxy_module(DWORD pid, const wchar_t *path, std::uint64_t swap
       HANDLE file = CreateFileW(attachPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
       if (file != INVALID_HANDLE_VALUE) {
-         char text[64]{};
-         const int length = std::snprintf(text, sizeof(text), "%llx",
-            static_cast<unsigned long long>(swapchain));
+         char text[96]{};
+         // Pointer, then pid and the target's creation time.  A pointer alone is
+         // ambiguous across runs - a recycled COM object sits at the same address
+         // - and the readers refuse fields that do not name the process they run
+         // in.  A reader that only knows the old format stops at the first token.
+         const int length = std::snprintf(text, sizeof(text), "%llx %lu %llx",
+            static_cast<unsigned long long>(swapchain),
+            static_cast<unsigned long>(pid),
+            static_cast<unsigned long long>(prismshade::windows::target_creation(pid)));
          DWORD wrote = 0;
          if (length > 0) WriteFile(file, text, static_cast<DWORD>(length), &wrote, nullptr);
          CloseHandle(file);

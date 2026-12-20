@@ -1,5 +1,11 @@
 # Windows frame transport contract
 
+> **Current note (2026-12-20).** The PSWF/PSDP named-pipe contract below is the legacy
+> transport still used by `PrismShadeRuntime.dll` and the capture fallback. The client stub
+> does not use it: it publishes 8-slot colour/depth rings, the under-UI block and the
+> measured camera through the bridge page (`windows/bridge/MSBridgeLayout.h`). PSWF version
+> 1 carries no camera; the bridge page does (`kCamera`).
+
 Status: metadata/raw-depth codecs and named-pipe I/O implemented. The automatic overlay
 opens shared color; shared depth resources and authoritative camera state remain future work.
 

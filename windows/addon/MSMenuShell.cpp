@@ -1491,7 +1491,8 @@ bool shell_slider_row(const char *id, const char *label, float *value, float min
    if (!editing_text) {
       float left = origin.x + width - slider_width + 6.0f * dp;
       float right = left + track_width - 12.0f * dp;
-      float progress = std::clamp((*value - minimum) / (maximum - minimum), 0.0f, 1.0f);
+      float range = maximum - minimum;
+      float progress = range > 0.0f ? std::clamp((*value - minimum) / range, 0.0f, 1.0f) : 0.0f;
       float marker = left + (right - left) * progress;
       float track = std::max(3.0f, font * 0.22f);
       draw->AddRectFilled(ImVec2(left, middle - track * 0.5f), ImVec2(right, middle + track * 0.5f),
@@ -1780,13 +1781,17 @@ bool shell_choice_row(const char *id, const char *label, const char *const *opti
 
 bool shell_combo_row(const char *id, const char *label, const char *const *items, int count, int *value)
 {
+   if (count <= 0) {
+      return false;
+   }
+
    float width = ImGui::GetContentRegionAvail().x;
    float frame = ImGui::GetFrameHeight();
    float field_width = box_width(width);
    ImVec2 origin = ImGui::GetCursorScreenPos();
    ImDrawList *draw = ImGui::GetWindowDrawList();
    bool changed = false;
-   int current = std::clamp(*value, 0, std::max(0, count - 1));
+   int current = std::clamp(*value, 0, count - 1);
 
    row_label(draw, origin, origin.x + width - field_width, frame, label);
 

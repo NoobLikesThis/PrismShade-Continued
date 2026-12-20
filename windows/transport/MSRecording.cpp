@@ -58,7 +58,10 @@ bool write_frame(std::FILE *file, const FrameRecord &frame, const std::uint8_t *
 int read_frame(std::FILE *file, FrameRecord &frame, std::vector<std::uint8_t> &encoded)
 {
    if (file == nullptr) return 0;
-   if (std::fread(&frame.index, sizeof(frame.index), 1, file) != 1) return std::feof(file) != 0 ? 0 : -1;
+   // A clean end is zero bytes at EOF.  A partial index is a record cut short,
+   // which is an error even though the read also hit EOF.
+   const std::size_t indexBytes = std::fread(&frame.index, 1, sizeof(frame.index), file);
+   if (indexBytes != sizeof(frame.index)) return indexBytes == 0 && std::feof(file) != 0 ? 0 : -1;
    if (std::fread(&frame.ptsMicroseconds, sizeof(frame.ptsMicroseconds), 1, file) != 1) return -1;
    std::uint32_t size = 0;
    if (std::fread(&size, sizeof(size), 1, file) != 1) return -1;

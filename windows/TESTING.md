@@ -1,6 +1,6 @@
 # PrismShade Windows test kit
 
-> **Current version (2026-12-19, `new-engine` @ `3fe34be`).** This file mixes current
+> **Current version (2026-12-20, `new-engine` @ `060cb4e`).** This file mixes current
 > steps with the earlier 2026-10 window-capture/legacy-host instructions; sections that
 > say "nothing is loaded into Roblox", "window capture only", "depth effects cannot work",
 > "PrismShade must be installed", "login startup", or "advanced view" are historical.
@@ -12,7 +12,7 @@
 > - The depth supervisor runs `prismshade-injector.exe mapdisguised` + `patchom` once per
 >   Roblox client. That maps the stub (`graphics_cache.dll`, target
 >   `PrismShadeDepthStub`) into Roblox and hooks the D3D11 context/Present tables. The stub
->   publishes **client colour and paired depth** into 5-slot shared rings through the
+>   publishes **client colour and paired depth** into 8-slot shared rings through the
 >   bridge page.
 > - The overlay (`overlay.exe`; spoofed kit `eurotrucks2.exe`) imports that pair, hosts
 >   the own D3D11 FX engine (`PrismShadeEngine.dll` / kit `dxgi.dll`) and
@@ -23,7 +23,7 @@
 > for the full current flow, limits and tests. Historical sections below are retained
 > for context.
 
-Build: current `new-engine` at `3fe34be` (2026-12-19). Windows 10/11 on native AMD64.
+Build: current `new-engine` at `060cb4e` (2026-12-20). Windows 10/11 on native AMD64.
 
 ## Start in three steps
 
@@ -317,9 +317,19 @@ The older `test-depth.ps1 -Control` and `-Synthetic` raw-depth diagnostics remai
 The CTest set also includes the current own-engine controls: `prismshade_stub_self`,
 `prismshade_color_ring`, `prismshade_overlay_manual`, `prismshade_proxy_self`,
 `prismshade_sky_cluster`, `menu_host_offscreen`, `proxy_host_offscreen`,
-`proxy_effects_offscreen` and the engine subproject tests (`fx_compile_sample`,
-`fx_runtime_offscreen`, `fx_alignment`). `prismshade_overlay_manual` offscreen-tests the
-paired colour/depth -> raw pass -> engine manual post-FX chain and idle reuse.
+`proxy_effects_offscreen`, the engine subproject tests (`fx_compile_sample`,
+`fx_runtime_offscreen`, `fx_alignment`, `prismshade_steady`), and the newer
+`prismshade_protect`, `prismshade_bridge_layout`, `prismshade_loader_bounds` and
+`prismshade_runtime_host` (the last only with `PRISMSHADE_ALLOW_PIPE_PUBLISHER=ON`,
+the default: capture start needs the pipe colour publisher). `prismshade_overlay_manual`
+offscreen-tests the paired
+colour/depth -> raw pass -> engine manual post-FX chain and idle reuse.
+`prismshade_loader_bounds` drives malformed PE files through the manual-map
+routes and round-trips the offsets.json OM slot numbers; `prismshade_bridge_layout`
+checks every named bridge region against its neighbours. Entries that need a real
+graphics device or an interactive desktop are labelled `gpu` (run `ctest -LE gpu`
+without one), and the two self-tests that return 3 on a GPU-less host are reported
+as skipped rather than failed.
 
 ## Windows visual checks
 
@@ -355,27 +365,41 @@ With Git, Python, CMake 3.28+ and a Windows MSVC C++/Windows SDK installation:
 ./tools/msdev.ps1 windows verify
 ```
 
-`tools/msdev.ps1` currently hardcodes the `Visual Studio 17 2022` generator and `python`
-on PATH. With Visual Studio 18 2026 and the `py` launcher the equivalent direct steps are:
+`tools/msdev.ps1` picks an installed Visual Studio generator (or an existing
+cache's) and prefers the `py -3` launcher. The equivalent direct steps are:
 
 ```powershell
-cmake -S windows -B out/windows-x64 -G "Visual Studio 18 2026" -A x64 -DBUILD_TESTING=ON
+cmake -S windows -B out/windows-x64 -DBUILD_TESTING=ON `
+   -DPRISMSHADE_HARDENED=ON -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF
 cmake --build out/windows-x64 --config Release --parallel
 ctest --test-dir out/windows-x64 -C Release --output-on-failure
 py -3 tools/verify_repository.py --root .
 ```
 
-On MSVC Windows CTest currently registers 39 entries: 36 from `windows/CMakeLists.txt`
-(the MinGW-only capture-dispatch test is not registered there) and 3 engine tests. The
-old 21/22 counts in historical notes are stale. Portable entries cover loader preflight,
-frame/depth/color packets, manual launch, session lifecycle, menu model, frame pacer,
-input shortcuts, material colors, color scale, depth codec, overlay window, process log,
-fixture shutdown, coverage and packaging; native entries cover the synthetic GPU paths,
-loader controls, capture-preparation/observation controls, window capture, the stub self
-test, color ring, overlay manual post-FX framegen, proxy/menu host offscreen controls and
-engine alignment/runtime. Cross-builds compile native controls but do not execute them.
-Return `out/windows-x64/verification.txt` and
-`out/windows-x64/Testing/Temporary/LastTest.log`.
+Add `-G "Visual Studio 18 2026" -A x64` (or the generator you have) only when
+you want to pin one. `ctest -N` prints the real entry count for your configure;
+this file no longer states a number. Every entry carries a TIMEOUT. On a machine
+without a graphics device add `-LE gpu`; `prismshade_stub_self` and
+`prismshade_proxy_self` return 3 there and CTest reports them as skipped. Eight
+`windows_*_control` entries need an elevated shell and return Win32 error 740 when run
+unelevated.
+`-DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF` matches the shipped configuration and
+`-DPRISMSHADE_HARDENED=ON` matches the release one.
+
+The engine also configures standalone, which is where `prismshade_steady` lives:
+
+```powershell
+cmake -S windows/engine -B out/engine -DBUILD_TESTING=ON
+cmake --build out/engine --config Release --parallel
+ctest --test-dir out/engine -C Release --output-on-failure
+```
+
+With `-DBUILD_TESTING=OFF` both suites are now empty rather than the engine's
+being generated anyway. The repository CI (`.github/workflows/ci.yml`) runs the
+same sequence on every push and pull request: configure, Release build, `ctest
+-LE gpu`, `verify_repository`.
+
+Portable entries cover loader preflight, frame/depth/color packets, manual launch, session lifecycle, menu model, frame pacer, input shortcuts, material colors, color scale, depth codec, overlay window, process log, fixture shutdown, protection primitives, bridge layout, coverage and packaging; native entries cover the synthetic GPU paths, loader controls, capture-preparation/observation controls, window capture, the stub self test, color ring, overlay manual post-FX framegen, loader bounds, proxy/menu host offscreen controls and engine alignment/runtime. Cross-builds compile native controls but do not execute them. Return `out/windows-x64/verification.txt` and `out/windows-x64/Testing/Temporary/LastTest.log`.
 
 ## Removed MinGW menu ABI control (historical)
 

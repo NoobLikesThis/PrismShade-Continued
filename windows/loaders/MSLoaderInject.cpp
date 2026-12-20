@@ -40,6 +40,12 @@
 #include "MSApiResolve.h"
 
 namespace prismshade::windows {
+
+// Defined in MSNtSyscall.cpp beside the resolved syscall stubs.
+namespace nt { bool create_section_ssn(std::uint32_t *ssn); }
+// Defined in MSManualMap.cpp beside the private-file primitives.
+bool write_handoff_record(const std::filesystem::path &path, const void *data, std::size_t size);
+
 namespace {
 
 constexpr int kMaxNotificationEntries = 64;
@@ -53,7 +59,7 @@ constexpr int kMaxNotificationEntries = 64;
 // behind its NtCreateSection hook; both are writes into the client's own loader
 // state, and every run that did them ended at 0xC0000005.  Kept behind a
 // switch so the two postures can be measured, default off.
-constexpr bool kMuteLoaderNotifications = true;
+constexpr bool kMuteLoaderNotifications = false;
 
 // A loader-notification entry begins with its list links; the callback pointer
 // follows.  Only the links matter here.
@@ -219,30 +225,61 @@ bool unlink_notifications(HANDLE process, std::uint64_t head, std::vector<SavedE
       && write_remote(process, head + 8, &head, sizeof(head));
 }
 
-void restore_notifications(HANDLE process, std::uint64_t head,
+bool restore_notifications(HANDLE process, std::uint64_t head,
    const std::vector<SavedEntry> &saved)
 {
+   if (saved.empty()) return true;
+   // The client keeps running while the list is unlinked.  An entry it
+   // registered or removed in that window makes the saved links stale, and
+   // writing them back would either restore a freed entry or orphan a new one.
+   // Re-read the head and every saved link first, and refuse on any mismatch.
+   std::uint64_t headForward = 0;
+   std::uint64_t headBackward = 0;
+   if (!read_remote(process, head, &headForward, sizeof(headForward))
+      || !read_remote(process, head + 8, &headBackward, sizeof(headBackward))
+      || headForward != head || headBackward != head) {
+      std::fprintf(stderr, "LOADER restore-refused head-changed\n");
+      return false;
+   }
+   for (std::size_t index = 0; index < saved.size(); ++index) {
+      SavedEntry now{};
+      if (!read_remote(process, saved[index].address, &now.forward, sizeof(now.forward))
+         || !read_remote(process, saved[index].address + 8, &now.backward,
+            sizeof(now.backward))
+         || now.forward != saved[index].forward || now.backward != saved[index].backward) {
+         std::fprintf(stderr, "LOADER restore-refused entry=%zu\n", index);
+         return false;
+      }
+   }
    for (const SavedEntry &entry : saved) {
-      write_remote(process, entry.address, &entry.forward, sizeof(entry.forward));
-      write_remote(process, entry.address + 8, &entry.backward, sizeof(entry.backward));
+      if (!write_remote(process, entry.address, &entry.forward, sizeof(entry.forward))
+         || !write_remote(process, entry.address + 8, &entry.backward,
+            sizeof(entry.backward)))
+         return false;
    }
-   if (!saved.empty()) {
-      const std::uint64_t first = saved.front().address;
-      const std::uint64_t last = saved.back().address;
-      write_remote(process, head, &first, sizeof(first));
-      write_remote(process, head + 8, &last, sizeof(last));
-   }
+   const std::uint64_t first = saved.front().address;
+   const std::uint64_t last = saved.back().address;
+   return write_remote(process, head, &first, sizeof(first))
+      && write_remote(process, head + 8, &last, sizeof(last));
 }
 
 // The client's NtCreateSection is a jump into a hook.  Rewriting the export
 // itself is visible; rewriting the hook's own body is what the reference does, so
-// the same call is copied here byte for byte.
-constexpr std::uint8_t kCleanSectionStub[11] = {
-   0x49, 0x89, 0xCA,             // mov r10, rcx
-   0xB8, 0x4A, 0x00, 0x00, 0x00, // mov eax, 4A  (NtCreateSection)
-   0x0F, 0x05,                   // syscall
-   0xC3                          // ret
-};
+// the same call is copied here byte for byte - with the syscall number resolved
+// from the on-disk ntdll instead of one remembered from a single Windows build.
+std::vector<std::uint8_t> clean_section_stub()
+{
+   std::uint32_t ssn = 0;
+   if (!nt::create_section_ssn(&ssn)) return {};
+   std::vector<std::uint8_t> stub = {
+      0x49, 0x89, 0xCA,             // mov r10, rcx
+      0xB8, 0x00, 0x00, 0x00, 0x00, // mov eax, ssn  (NtCreateSection)
+      0x0F, 0x05,                   // syscall
+      0xC3                          // ret
+   };
+   std::memcpy(stub.data() + 4, &ssn, sizeof(ssn));
+   return stub;
+}
 
 bool neutralise_section_hook(HANDLE process, std::uintptr_t ntdllBase,
    std::uint64_t &hookedAt, std::vector<std::uint8_t> &original)
@@ -272,16 +309,21 @@ bool neutralise_section_hook(HANDLE process, std::uintptr_t ntdllBase,
    }
 
    if (target == 0) return false;
-   original.assign(sizeof(kCleanSectionStub), 0);
+   const std::vector<std::uint8_t> clean = clean_section_stub();
+   if (clean.empty()) {
+      std::fprintf(stderr, "LOADER section-ssn-unresolved\n");
+      return false;
+   }
+   original.assign(clean.size(), 0);
    if (!read_remote(process, target, original.data(), original.size())) return false;
-   if (std::memcmp(original.data(), kCleanSectionStub, sizeof(kCleanSectionStub)) == 0) return true;
+   if (std::memcmp(original.data(), clean.data(), clean.size()) == 0) return true;
 
    DWORD previous = 0;
-   if (!protect_remote(process, target, sizeof(kCleanSectionStub), PAGE_EXECUTE_READWRITE, &previous))
+   if (!protect_remote(process, target, clean.size(), PAGE_EXECUTE_READWRITE, &previous))
       return false;
-   const bool written = write_remote(process, target, kCleanSectionStub, sizeof(kCleanSectionStub));
+   const bool written = write_remote(process, target, clean.data(), clean.size());
    DWORD ignored = 0;
-   protect_remote(process, target, sizeof(kCleanSectionStub), previous, &ignored);
+   protect_remote(process, target, clean.size(), previous, &ignored);
    if (written) hookedAt = target;
    return written;
 }
@@ -356,16 +398,11 @@ bool prepare_loadable_image(DWORD pid, const std::filesystem::path &source,
    }
 
    output = folder / source.filename();
-   std::ofstream file(output, std::ios::binary | std::ios::trunc);
-   if (!file) {
+   // The image is LoadLibrary'd from here, and %TEMP% is writable by every
+   // process of this user: it is written as a private file (MSManualMap.cpp)
+   // so the loader opens exactly what this process wrote.
+   if (!write_handoff_record(output, image.data(), image.size())) {
       if (stage) *stage = L"image-write";
-      return false;
-   }
-   file.write(reinterpret_cast<const char *>(image.data()),
-      static_cast<std::streamsize>(image.size()));
-   file.close();
-   if (!file) {
-      if (stage) *stage = L"image-close";
       return false;
    }
    return true;
@@ -384,6 +421,25 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
 
    std::filesystem::path imagePath;
    if (!prepare_loadable_image(pid, dllPath, imagePath, stage)) return false;
+
+   // A staged copy belongs to this call and is deleted when it ends; the file
+   // the caller passed is never touched.
+   struct StagedImage {
+      std::filesystem::path file;
+      std::filesystem::path folder;
+      ~StagedImage()
+      {
+         if (file.empty()) return;
+         std::error_code ignored;
+         if (!std::filesystem::remove(file, ignored))
+            std::fprintf(stderr, "LOADER staged-image-in-use path=%ls\n", file.c_str());
+         std::filesystem::remove(folder, ignored);
+      }
+   } staged;
+   if (imagePath != dllPath) {
+      staged.file = imagePath;
+      staged.folder = imagePath.parent_path();
+   }
 
    HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
          | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
@@ -409,8 +465,8 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
          // A mid-list read failure leaves part of the list unlinked while
          // unlink_notifications reports false.  Put the saved links back so the
          // client's own callbacks are never left partially unregistered.
-         if (!listMuted && !saved.empty()) {
-            restore_notifications(process, notificationHead, saved);
+         if (!listMuted && !saved.empty()
+             && restore_notifications(process, notificationHead, saved)) {
             saved.clear();
          }
       }
@@ -541,7 +597,9 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       if (!loaded && !seen.empty()) wrongModule = true;
    }
 
-   if (kMuteLoaderNotifications) restore_notifications(process, notificationHead, saved);
+   if (kMuteLoaderNotifications
+       && !restore_notifications(process, notificationHead, saved))
+      std::fprintf(stderr, "LOADER notifications-not-restored\n");
    if (kMuteLoaderNotifications && hookedAt != 0 && !hookBytes.empty()) {
       DWORD previous = 0;
       if (protect_remote(process, hookedAt, hookBytes.size(), PAGE_EXECUTE_READWRITE, &previous)) {
