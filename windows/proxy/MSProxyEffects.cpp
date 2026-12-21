@@ -544,8 +544,13 @@ int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
    // The under-UI scene is the client's linear scene target; the effect chain
    // is authored for the display-referred back buffer.  This is the only place
    // the runtime is told to convert, so the over-UI paths never see it.
-   host().runtime->set_scene_colour_linear(sceneDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
-      || sceneDesc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS);
+   host().runtime->set_scene_colour_linear(true);
+   static bool loggedSceneFormat = false;
+   if (!loggedSceneFormat) {
+      loggedSceneFormat = true;
+      log_line(("scene: colour-format=" + std::to_string(static_cast<unsigned>(sceneDesc.Format))
+         + " under-ui-colour=armed").c_str());
+   }
    host().runtime->render(static_cast<ID3D11Texture2D *>(colour),
       static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame);
    return static_cast<int>(host().runtime->techniques_rendered_last_frame());

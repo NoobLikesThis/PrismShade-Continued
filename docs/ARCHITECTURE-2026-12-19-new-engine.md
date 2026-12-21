@@ -271,9 +271,11 @@ grading the finished frame. The handshake lives in the bridge page:
   the five look floats (`kUnderUiParams`) and `kCameraWanted`; the stub writes
   `kUnderUiAck`.
 - The stub treats a heartbeat older than 500 ms as dead and a zero beat as never live. The
-  overlay trusts the ack only while its scene is ready and its heartbeat is current, and
-  clears the ack after 3 consecutive misses: one late frame does not flap the chain, three
-  is a broken round trip.
+  overlay trusts the ack only while its scene is ready and its heartbeat is current. The ack
+  is sticky: a round-trip timeout keeps it (the stub skips copy-back for that frame instead
+  of pasting a stale cached grade), and only structural failures - ready=0 or a shared/view
+  rebuild - clear it, so a slow chain cannot flap the overlay between under-UI and over-UI
+  grading.
 - The scene handshake is 8 words at `kUnderUiScene`: request frame, done frame, shared
   colour handle, shared depth handle, width, height, colour format, ready. The done word is
   always written after servicing a request, including a failed one, so the client never

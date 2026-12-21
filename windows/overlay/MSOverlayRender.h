@@ -139,7 +139,10 @@ public:
    // Present is skipped too: it could only repeat this frame, and a repeat is
    // a full pass for no new pixel.  It still draws the client colour and the
    // PrismShade menu.  Set per pass from the stub-acknowledged feed state.
-   void set_under_ui(bool enabled) { underUi_ = enabled; }
+   void set_under_ui(bool enabled) {
+      if (underUi_ != enabled) postFxPreviousValid_ = false;
+      underUi_ = enabled;
+   }
    bool under_ui_active() const { return underUi_; }
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);

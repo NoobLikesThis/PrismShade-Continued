@@ -4689,11 +4689,6 @@ static bool gUnderUiAckKnown = false;
 // stale ack keeps the overlay's own chain off after a rebuild.
 static volatile LONG gUnderUiReleaseGeneration = 0;
 static LONG gUnderUiAckGeneration = 0;
-// First tick a serviced frame produced no fresh grade.  A missed round trip is
-// normal at the 3 ms client wait; the ack only falls after this much sustained
-// failure, so late frames never flap the overlay back to its over-UI chain.
-static ULONGLONG gUnderUiMissSince = 0;
-static constexpr ULONGLONG kUnderUiAckGraceMilliseconds = 500;
 // First tick a zero heartbeat was seen, so an overlay that dies before its first
 // heartbeat cannot keep the feature "fresh" forever.
 static ULONGLONG gUnderUiZeroBeatSince = 0;
@@ -5055,15 +5050,16 @@ static bool underui_ensure_views(ID3D11Device *device, UnderUiScene &scene)
 
 static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t request)
 {
-   // A few milliseconds, not tens: this runs on the client's render thread while
-   // the overlay renders a whole frame, and waiting for it synchronously was a
-   // 40 ms hitch every frame.  The graded cache means a missed round trip only
-   // shows the previous grade, so giving up early is free.
+   // A few milliseconds: this runs on the client's render thread while the
+   // overlay renders a frame, so it must not be the 40 ms hitch it once was.
+   // Eight is enough for the overlay to finish a heavier chain (MXAO + steady)
+   // inside one of its loop passes; the old 3 ms missed those every frame and
+   // the cached-frame fallback then showed the previous scene.
    LARGE_INTEGER frequency{};
    if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
       LARGE_INTEGER start{};
       QueryPerformanceCounter(&start);
-      const std::uint64_t budget = static_cast<std::uint64_t>(frequency.QuadPart) * 3u / 1000u;
+      const std::uint64_t budget = static_cast<std::uint64_t>(frequency.QuadPart) * 8u / 1000u;
       for (;;) {
          // >= and not ==: the overlay may finish a later request after this
          // frame's wait already gave up, and an exact match would then never
@@ -5078,7 +5074,7 @@ static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t reque
    const ULONGLONG start = GetTickCount64();
    for (;;) {
       if (request != 0 && words[1] >= request) return true;
-      if (GetTickCount64() - start >= 3) return false;
+      if (GetTickCount64() - start >= 8) return false;
       Sleep(1);
    }
 }
@@ -5195,7 +5191,7 @@ static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std:
    if (!underui_wait_done(words, request)) return 0;
    // Same short budget as the wait: the overlay holds this key only while it
    // renders, and the cached grade is what is drawn if it is still busy.
-   if (gUnderUiColourMutex->AcquireSync(0, 2) != S_OK) return 0;
+   if (gUnderUiColourMutex->AcquireSync(0, 8) != S_OK) return 0;
    // The finished frame moves to the private cache under the key, then the key
    // goes straight back: holding it across frames only made the overlay's own
    // acquire time out.  The copy-back draw reads the cache, so a frame whose
@@ -5209,12 +5205,9 @@ static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std:
 static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *depth)
 {
    if (rtv == nullptr || depth == nullptr) return;
-   const LONG presents = present_colour_count();
-   if (presents != gUnderUiScenePresent) {
-      gUnderUiScenePresent = presents;
-      gUnderUiGradedPresent = -1;
-      gUnderUiSceneCount = 0;
-   }
+   // The per-present reset (count, graded-present claim) happens at the top of
+   // underui_om, before any bind of a new present can be graded.  Counting here
+   // only records that this present has bound a scene target.
    ++gUnderUiSceneCount;
    if (gUnderUiScene.rtv == rtv && gUnderUiScene.depthView == depth && gUnderUiHaveScene) {
       // Dynamic resolution moves the viewport while the views stay the same, so
@@ -5305,6 +5298,11 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth,
    std::uintptr_t base, std::uint64_t size, bool requested)
 {
+   // Deferred contexts only record: the keyed-mutex handshake runs immediately
+   // while copies would land in a command list, so the whole service runs on
+   // the immediate context only (same rule as the colour ring copy).
+   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return;
    if (!requested) {
       if (gUnderUiRequestedLast) {
          gUnderUiRequestedLast = false;
@@ -5319,12 +5317,20 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       gUnderUiGradedPresent = -1;
       gUnderUiSceneCount = 0;
    }
+   // Per-present state resets here, at the top of the OM path, so a depthless
+   // bind before the new frame's first scene bind can never grade the previous
+   // frame's target or allow a second grade in the same present.
+   const LONG presents = present_colour_count();
+   if (presents != gUnderUiScenePresent) {
+      gUnderUiScenePresent = presents;
+      gUnderUiGradedPresent = -1;
+      gUnderUiSceneCount = 0;
+   }
    // A release (ring rebuild, resize, view recreation) invalidates whatever the
    // last ack stood for; the ack can only be written from here.
    const LONG generation = InterlockedCompareExchange(&gUnderUiReleaseGeneration, 0, 0);
    if (generation != gUnderUiAckGeneration) {
       gUnderUiAckGeneration = generation;
-      gUnderUiMissSince = 0;
       underui_set_ack(base, size, 0);
    }
    if (is_frame_depth(depth, count, targets)) {
@@ -5332,7 +5338,13 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       return;
    }
    if (depth != nullptr || !gUnderUiHaveScene) return;
-   const LONG presents = present_colour_count();
+   // A depthless bind after at least one scene bind of this present is the
+   // scene boundary.  While fewer than two scene targets have been seen the
+   // bind must also target a display format (an unbind or an intermediate
+   // pass is not the boundary yet); once two scene binds were seen the first
+   // depthless bind - including an unbind - is the boundary, which is the rule
+   // the known-good build used.
+   if (gUnderUiSceneCount < 1) return;
    if (gUnderUiGradedPresent == presents) return;
    if (gUnderUiSceneCount < 2) {
       bool display = false;
@@ -5361,32 +5373,20 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    }
    if (!ready) {
       InterlockedExchange(&gUnderUiGradedPresent, -1);
-      gUnderUiMissSince = 0;
       underui_set_ack(base, size, 0);
       return;
    }
-   if (graded < 0) {
-      // The key was busy, so nothing was touched.  Keep the cached copy-back
-      // below: returning here leaves the scene raw for this frame, which is
-      // the one-frame flash under the UI.  One attempt per present stays -
-      // a retry after a copy-back would grade the cached image again.
-      const ULONGLONG now = GetTickCount64();
-      if (gUnderUiMissSince == 0) gUnderUiMissSince = now;
-      else if (now - gUnderUiMissSince >= kUnderUiAckGraceMilliseconds)
-         underui_set_ack(base, size, 0);
-   } else if (graded > 0) {
-      gUnderUiMissSince = 0;
+   // A timeout is not a broken round trip: the overlay may simply be busy with
+   // a heavier chain.  The ack stays sticky (as at 060cb4e) and only structural
+   // failures (ready=0, release/rebuild) clear it, so the chain cannot flap
+   // between under-UI and over-UI grading on a slow frame.
+   if (graded > 0) {
       underui_set_ack(base, size, 1);
-   } else {
-      const ULONGLONG now = GetTickCount64();
-      if (gUnderUiMissSince == 0) gUnderUiMissSince = now;
-      else if (now - gUnderUiMissSince >= kUnderUiAckGraceMilliseconds)
-         underui_set_ack(base, size, 0);
    }
-   // One copy-back per presented frame, from the cache, whether or not this
-   // frame's round trip completed.  Only while the overlay has actually stood
-   // down - otherwise its chain would grade this already-graded image again.
-   if (ready && gUnderUiGradedValid && gUnderUiAckValue != 0) {
+   // Copy back only a grade produced for this frame.  Pasting the cached
+   // previous grade over a freshly rendered scene made consecutive frames
+   // alternate between two scenes; a missed frame now stays raw instead.
+   if (graded > 0 && gUnderUiGradedValid && gUnderUiAckValue != 0) {
       __try {
          underui_copy_back(context);
       } __except (EXCEPTION_EXECUTE_HANDLER) {

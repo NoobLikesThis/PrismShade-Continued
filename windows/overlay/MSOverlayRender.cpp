@@ -1820,7 +1820,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // already-processed frames. Depth-reading effects stay aligned because
       // the chain never samples depth for a blended frame.
       // Under-UI the composited frame is final: a repeat Present would redraw
-      // the same pixels, so it is skipped rather than paid for twice.
+      // the same pixels, and blending two composites ghosts the UI, so the
+      // interpolated Present is skipped there.
       // The engine path keeps the interpolated Present even when the swapchain
       // Present does not wait: the pacing on that path happens inside the
       // engine's own present, not in the swapchain call.

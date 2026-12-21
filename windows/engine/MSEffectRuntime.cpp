@@ -908,6 +908,11 @@ struct MSEffectRuntime::Impl {
    ComPtr<ID3D11VertexShader> scene_colour_vertex_shader;
    ComPtr<ID3D11PixelShader> scene_encode_pixel_shader;
    ComPtr<ID3D11PixelShader> scene_decode_pixel_shader;
+   ComPtr<ID3D11Texture2D> scene_original;
+   ComPtr<ID3D11ShaderResourceView> scene_original_srv;
+   uint32_t scene_original_width = 0;
+   uint32_t scene_original_height = 0;
+   DXGI_FORMAT scene_original_format = DXGI_FORMAT_UNKNOWN;
    bool scene_colour_ready = false;
    bool scene_colour_attempted = false;
 
@@ -1000,8 +1005,9 @@ struct MSEffectRuntime::Impl {
    void prepare_depth_frame();
    void release_distance_resources();
    bool ensure_scene_colour_pipeline();
-   void draw_scene_colour(ID3D11PixelShader *pixel_shader, ID3D11Texture2D *source,
-                          ID3D11ShaderResourceView *source_view);
+   bool ensure_scene_original(ID3D11Texture2D *source);
+   void draw_scene_colour(ID3D11PixelShader *pixel_shader, ID3D11ShaderResourceView *source_view,
+                          ID3D11ShaderResourceView *original_view);
    bool technique_reads_depth(const Effect &effect, const Technique &technique) const;
    MSEffectCamera current_camera() const;
    void release_steady();
@@ -1152,6 +1158,11 @@ void MSEffectRuntime::Impl::shutdown() {
    scene_colour_vertex_shader.Reset();
    scene_encode_pixel_shader.Reset();
    scene_decode_pixel_shader.Reset();
+   scene_original.Reset();
+   scene_original_srv.Reset();
+   scene_original_width = 0;
+   scene_original_height = 0;
+   scene_original_format = DXGI_FORMAT_UNKNOWN;
    scene_colour_ready = false;
    scene_colour_attempted = false;
    stencil_texture.Reset();
@@ -1979,16 +1990,18 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    }
 
    // The under-UI scene is linear while the effect chain is display-referred.
-   // Feed the chain an sRGB-encoded copy and decode the result at the end.  The
-   // flag is only ever set by the under-UI scene render.
-   const bool sceneConvert = sceneConvertRequested
-      && (color_desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
-          || color_desc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS)
-      && ensure_scene_colour_pipeline();
+   // Feed the chain an sRGB-encoded copy, then move the chain's relative change
+   // back onto the original linear scene.  The flag is only ever set by the
+   // under-UI scene render, so no format guess is needed here.
+   const bool sceneConvert = sceneConvertRequested && ensure_scene_colour_pipeline();
 
-   if (sceneConvert) {
-      draw_scene_colour(scene_encode_pixel_shader.Get(), color, color_srv.Get());
+   bool sceneConverted = false;
+
+   if (sceneConvert && ensure_scene_original(color)) {
+      context->CopyResource(scene_original.Get(), color);
+      draw_scene_colour(scene_encode_pixel_shader.Get(), color_srv.Get(), nullptr);
       context->CopyResource(color_copy.Get(), color);
+      sceneConverted = true;
    }
 
    // Decide which effects read distance this frame and encode the depth they
@@ -2246,9 +2259,13 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       steady->trim(steadySmoothing ? static_cast<uint32_t>(steady_runs.size()) : 0u);
    }
 
-   if (sceneConvert) {
+   if (sceneConverted) {
+      // The last technique may still have color_copy bound as a shader resource
+      // and color bound as its target; release both before copying between them.
+      release_pass_bindings();
+      context->OMSetRenderTargets(0, nullptr, nullptr);
       context->CopyResource(color_copy.Get(), color);
-      draw_scene_colour(scene_decode_pixel_shader.Get(), color, color_srv.Get());
+      draw_scene_colour(scene_decode_pixel_shader.Get(), color_srv.Get(), scene_original_srv.Get());
    }
 
    frames_rendered.fetch_add(1, std::memory_order_relaxed);
@@ -3424,6 +3441,7 @@ bool MSEffectRuntime::Impl::ensure_scene_colour_pipeline() {
 
    constexpr char source[] = R"hlsl(
 Texture2D<float4> gSource : register(t0);
+Texture2D<float4> gOriginal : register(t1);
 
 struct VSOutput
 {
@@ -3445,26 +3463,33 @@ float3 LinearToSrgb(float3 value)
     return lerp(low, high, step(0.0031308, value));
 }
 
-float3 SrgbToLinear(float3 value)
+// The scene target is pre-composite, so it sits below the final image by the
+// game's exposure and tonemap.  This lift is the approximation of that gap; it
+// only shapes what the chain sees and cancels exactly in DecodePS.
+float3 Display(float3 linear)
 {
-    value = saturate(value);
-    const float3 low = value / 12.92;
-    const float3 high = pow((value + 0.055) / 1.055, 2.4);
-    return lerp(low, high, step(0.04045, value));
+    return LinearToSrgb(saturate(linear * 2.0));
 }
 
 float4 EncodePS(VSOutput input) : SV_Target
 {
     const int2 coord = int2(input.position.xy);
     const float4 value = gSource.Load(int3(coord, 0));
-    return float4(LinearToSrgb(value.rgb), value.a);
+    return float4(Display(value.rgb), value.a);
 }
 
 float4 DecodePS(VSOutput input) : SV_Target
 {
     const int2 coord = int2(input.position.xy);
-    const float4 value = gSource.Load(int3(coord, 0));
-    return float4(SrgbToLinear(value.rgb), value.a);
+    const float4 graded = gSource.Load(int3(coord, 0));
+    const float4 original = gOriginal.Load(int3(coord, 0));
+    // The chain ran in the display-referred encoding.  Carry its relative
+    // change back onto the scene's own linear values instead of inverting the
+    // transfer, so HDR range survives and the game's tonemap sees the same
+    // picture the effect intended.
+    const float3 displayed = Display(original.rgb);
+    const float3 ratio = graded.rgb / max(displayed, 1e-4);
+    return float4(saturate(original.rgb * min(ratio, 8.0)), original.a);
 }
 )hlsl";
 
@@ -3517,16 +3542,16 @@ float4 DecodePS(VSOutput input) : SV_Target
 }
 
 void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
-                                              ID3D11Texture2D *source,
-                                              ID3D11ShaderResourceView *source_view) {
-   if (context == nullptr || pixel_shader == nullptr || source == nullptr
-       || source_view == nullptr || backbuffer_rtv == nullptr
-       || rasterizer_state == nullptr || scene_colour_vertex_shader == nullptr) {
+                                              ID3D11ShaderResourceView *source_view,
+                                              ID3D11ShaderResourceView *original_view) {
+   if (context == nullptr || pixel_shader == nullptr || source_view == nullptr
+       || backbuffer_rtv == nullptr || rasterizer_state == nullptr
+       || scene_colour_vertex_shader == nullptr) {
       return;
    }
 
    D3D11_TEXTURE2D_DESC desc = {};
-   source->GetDesc(&desc);
+   color_source->GetDesc(&desc);
 
    D3D11_VIEWPORT viewport = {};
    viewport.Width = static_cast<float>(desc.Width);
@@ -3534,18 +3559,77 @@ void MSEffectRuntime::Impl::draw_scene_colour(ID3D11PixelShader *pixel_shader,
    viewport.MaxDepth = 1.0f;
 
    ID3D11RenderTargetView *target = backbuffer_rtv.Get();
+   ID3D11ShaderResourceView *views[2] = {source_view, original_view};
    context->OMSetRenderTargets(1, &target, nullptr);
    context->RSSetViewports(1, &viewport);
    context->RSSetState(rasterizer_state.Get());
+   context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context->OMSetDepthStencilState(nullptr, 0);
    context->IASetInputLayout(nullptr);
    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->GSSetShader(nullptr, nullptr, 0);
+   context->HSSetShader(nullptr, nullptr, 0);
+   context->DSSetShader(nullptr, nullptr, 0);
+   context->CSSetShader(nullptr, nullptr, 0);
    context->VSSetShader(scene_colour_vertex_shader.Get(), nullptr, 0);
    context->PSSetShader(pixel_shader, nullptr, 0);
-   context->PSSetShaderResources(0, 1, &source_view);
+   context->PSSetShaderResources(0, original_view != nullptr ? 2u : 1u, views);
    context->Draw(3, 0);
 
-   ID3D11ShaderResourceView *none = nullptr;
-   context->PSSetShaderResources(0, 1, &none);
+   // Unbind before the caller copies from the same texture: a source still
+   // bound as a render target has undefined copy content.
+   context->OMSetRenderTargets(0, nullptr, nullptr);
+   ID3D11ShaderResourceView *none[2] = {nullptr, nullptr};
+   context->PSSetShaderResources(0, 2, none);
+}
+
+bool MSEffectRuntime::Impl::ensure_scene_original(ID3D11Texture2D *source) {
+   if (device == nullptr || source == nullptr) return false;
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   source->GetDesc(&desc);
+
+   if (desc.SampleDesc.Count != 1) return false;
+
+   if (scene_original != nullptr && scene_original_width == desc.Width
+       && scene_original_height == desc.Height && scene_original_format == desc.Format) {
+      return scene_original_srv != nullptr;
+   }
+
+   scene_original_srv.Reset();
+   scene_original.Reset();
+   scene_original_width = 0;
+   scene_original_height = 0;
+   scene_original_format = DXGI_FORMAT_UNKNOWN;
+
+   D3D11_TEXTURE2D_DESC copy_desc = desc;
+   copy_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   copy_desc.Usage = D3D11_USAGE_DEFAULT;
+   copy_desc.CPUAccessFlags = 0;
+   copy_desc.MiscFlags = 0;
+   copy_desc.MipLevels = 1;
+   copy_desc.ArraySize = 1;
+
+   if (FAILED(device->CreateTexture2D(&copy_desc, nullptr,
+         scene_original.ReleaseAndGetAddressOf()))) {
+      return false;
+   }
+
+   D3D11_SHADER_RESOURCE_VIEW_DESC srv = {};
+   srv.Format = typed_format(copy_desc.Format);
+   srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+   srv.Texture2D.MipLevels = 1;
+
+   if (FAILED(device->CreateShaderResourceView(scene_original.Get(), &srv,
+         scene_original_srv.ReleaseAndGetAddressOf()))) {
+      scene_original.Reset();
+      return false;
+   }
+
+   scene_original_width = desc.Width;
+   scene_original_height = desc.Height;
+   scene_original_format = desc.Format;
+   return true;
 }
 
 void MSEffectRuntime::Impl::encode_depth(const DepthDecoding &decoding, EncodedDepth &entry) {

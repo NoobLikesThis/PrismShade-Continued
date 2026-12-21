@@ -1492,6 +1492,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      // Complete the request whatever rendered: the shared colour
                      // still holds the raw scene, so the stub's copy-back is
                      // correct and its wait never burns its whole budget.
+                     // Release the key first: the stub acquires it the moment
+                     // done is seen, and holding it past done made that acquire
+                     // time out and paste the previous cached grade.
+                     if (sceneColourMutex != nullptr) sceneColourMutex->ReleaseSync(0);
+                     key.mutex = nullptr;
                      feed.set_scene_done(request.frame);
                      (void)rendered;
                   }
