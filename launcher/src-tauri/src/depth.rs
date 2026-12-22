@@ -12,7 +12,10 @@ const HOST: &str = "prismshade-injector.exe";
 const STUB: &str = "graphics_cache.dll";
 // The image the stub is disguised as while it is mapped: a system DLL every
 // client already loads, so the mapping is unremarkable in the module list.
-const DISGUISE: &str = "C:\\Windows\\System32\\d3d9.dll";
+// The directory is resolved on the machine at run time; Windows is not always
+// on C:, and the 64-bit host must open the 64-bit system image.
+const DISGUISE: &str = "d3d9.dll";
+const DISGUISE_FALLBACK: &str = "dxgi.dll";
 const POLL: Duration = Duration::from_millis(500);
 // While no client is running the supervisor only has to notice one appear; a full
 // process enumeration every 500 ms forever was measurable idle load.
@@ -31,6 +34,48 @@ const RETRY_SETTLE: Duration = Duration::from_millis(3000);
 // bad host or missing stub is not hammered every poll.
 const ARM_RETRY_MIN: Duration = Duration::from_secs(5);
 const ARM_RETRY_MAX: Duration = Duration::from_secs(60);
+// A host blocked in a wait or by security software must not wedge the single
+// supervisor thread for the rest of the process lifetime.
+const HOST_TIMEOUT: Duration = Duration::from_secs(120);
+// While paused by Stop the supervisor only checks the flag, so a quick Start
+// resumes the same thread instead of racing a second one in.
+const PAUSE_POLL: Duration = Duration::from_millis(200);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+   fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+}
+
+fn choose_disguise(system_dir: &Path) -> PathBuf {
+   for name in [DISGUISE, DISGUISE_FALLBACK] {
+      let candidate = system_dir.join(name);
+      if candidate.is_file() {
+         return candidate;
+      }
+   }
+   system_dir.join(DISGUISE)
+}
+
+fn disguise_path() -> PathBuf {
+   #[cfg(windows)]
+   let system_dir = {
+      let mut buffer = [0u16; 260];
+      let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+      if length > 0 && length < buffer.len() {
+         PathBuf::from(String::from_utf16_lossy(&buffer[..length]))
+      } else {
+         std::env::var_os("SystemRoot")
+            .or_else(|| std::env::var_os("WINDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+      }
+   };
+   #[cfg(not(windows))]
+   let system_dir = PathBuf::from(r"C:\Windows\System32");
+   choose_disguise(&system_dir)
+}
 
 
 // The map writes the bridge file, so a file newer than the client is proof that
@@ -80,10 +125,13 @@ pub fn start(kit_dir: PathBuf) {
    // thread instead: same order of operations, no frozen window.
    START_REQUESTED.store(true, Ordering::SeqCst);
    set_armed(None);
+   // Clear the pause before checking for the thread: a supervisor paused by a
+   // quick Stop has not exited, and resuming it is what keeps a Stop followed
+   // immediately by Start from losing the supervisor for the rest of the app.
+   STOPPING.store(false, Ordering::SeqCst);
    if SUPERVISOR.swap(true, Ordering::SeqCst) {
       return;
    }
-   STOPPING.store(false, Ordering::SeqCst);
    let spawned = std::thread::Builder::new()
       .name("prismshade-depth".into())
       .spawn(move || supervise(&kit_dir));
@@ -94,11 +142,6 @@ pub fn start(kit_dir: PathBuf) {
 
 pub fn stop() {
    STOPPING.store(true, Ordering::SeqCst);
-}
-
-// Called by the supervisor as it leaves, so a later Start can begin again.
-fn release() {
-   SUPERVISOR.store(false, Ordering::SeqCst);
 }
 
 fn armed() -> Option<u32> {
@@ -132,15 +175,38 @@ fn roblox_pid(system: &mut sysinfo::System) -> Option<u32> {
       sysinfo::ProcessRefreshKind::nothing(),
    );
 
-   system
-      .processes()
-      .values()
-      .find(|process| {
-         let name = process.name().to_string_lossy();
-         name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
-            || name.eq_ignore_ascii_case("RobloxPlayerBeta")
-      })
-      .map(|process| process.pid().as_u32())
+   let mut renamed = Vec::new();
+   for process in system.processes().values() {
+      let name = process.name().to_string_lossy();
+      if name.eq_ignore_ascii_case("RobloxPlayerBeta.exe")
+         || name.eq_ignore_ascii_case("RobloxPlayerBeta")
+      {
+         return Some(process.pid().as_u32());
+      }
+      if name.eq_ignore_ascii_case("eurotrucks2.exe") {
+         renamed.push((process.pid(), name.into_owned()));
+      }
+   }
+   if renamed.is_empty() {
+      return None;
+   }
+   // A bootstrapper (Voidstrap-style) can rename the client to eurotrucks2.exe.
+   // It only counts when RobloxPlayerBeta.dll sits beside it, which keeps our
+   // own overlay and the real Euro Truck Simulator 2 out; the path is fetched
+   // only for the handful of processes carrying that name.
+   let targets: Vec<sysinfo::Pid> = renamed.iter().map(|(pid, _)| *pid).collect();
+   system.refresh_processes_specifics(
+      sysinfo::ProcessesToUpdate::Some(&targets),
+      false,
+      sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+   );
+   renamed.into_iter().find_map(|(pid, name)| {
+      let exe = system.process(pid)?.exe()?;
+      let beside = exe
+         .parent()
+         .is_some_and(|folder| folder.join("RobloxPlayerBeta.dll").is_file());
+      crate::processes::is_roblox_client(&name, || beside).then(|| pid.as_u32())
+   })
 }
 
 // Once a client is armed the supervisor only needs to notice that it is still
@@ -169,18 +235,53 @@ fn next_retry_delay(current: Duration, same_client: bool) -> Duration {
    }
 }
 
+fn fallback_logs() -> Option<PathBuf> {
+   std::env::var_os("LOCALAPPDATA")
+      .filter(|base| !base.is_empty())
+      .map(|base| PathBuf::from(base).join("PrismShade").join("Logs"))
+      .or_else(|| {
+         let temp = std::env::temp_dir();
+         (!temp.as_os_str().is_empty()).then(|| temp.join("PrismShade").join("Logs"))
+      })
+}
+
+fn log_dirs(kit_dir: &Path) -> Vec<PathBuf> {
+   let mut dirs = vec![kit_dir.join("logs")];
+   if let Some(fallback) = fallback_logs() {
+      if !dirs.contains(&fallback) {
+         dirs.push(fallback);
+      }
+   }
+   dirs
+}
+
+// Diagnostics must never be the reason the depth host does not run.  The kit's
+// own logs folder is preferred; a read-only portable kit falls back to the
+// per-user folder the kit docs name, and no log at all still lets the arm run.
+fn open_log(kit_dir: &Path, name: &str, append: bool) -> Option<std::fs::File> {
+   for dir in log_dirs(kit_dir) {
+      if std::fs::create_dir_all(&dir).is_err() {
+         continue;
+      }
+      let mut options = std::fs::OpenOptions::new();
+      options.create(true).write(true);
+      if append {
+         options.append(true);
+      } else {
+         options.truncate(true);
+      }
+      if let Ok(file) = options.open(dir.join(name)) {
+         return Some(file);
+      }
+   }
+   None
+}
+
 // One line per change: what the supervisor saw and what it did with it.  A depth
 // route that does nothing must leave a trace, or the next report is another guess.
 fn note(kit_dir: &Path, line: &str) {
-   let logs = kit_dir.join("logs");
-   let _ = std::fs::create_dir_all(&logs);
-
-   if let Ok(mut file) = std::fs::OpenOptions::new()
-      .create(true)
-      .append(true)
-      .open(logs.join("depth-supervisor.log"))
-   {
-      use std::io::Write;
+   use std::io::Write;
+   if let Some(mut file) = open_log(kit_dir, "depth-supervisor.log", true) {
       let _ = writeln!(file, "{line}");
    }
 }
@@ -194,7 +295,11 @@ fn supervise(kit_dir: &Path) {
    let mut retry_at: Option<Instant> = None;
    let mut retry_delay = ARM_RETRY_MIN;
 
-   while !STOPPING.load(Ordering::SeqCst) {
+   loop {
+      if STOPPING.load(Ordering::SeqCst) {
+         std::thread::sleep(PAUSE_POLL);
+         continue;
+      }
       let now = Instant::now();
       let live = match armed() {
          Some(pid) if process_alive(&mut system, pid) => Some(pid),
@@ -259,10 +364,13 @@ fn supervise(kit_dir: &Path) {
       let recently_active = hold_until.is_some_and(|deadline| now < deadline);
       std::thread::sleep(poll_delay(live.is_some(), recently_active));
    }
-   release();
 }
 
-fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<std::process::ExitStatus, String> {
+fn run_host(
+   kit_dir: &Path,
+   arguments: &[&str],
+   log: Option<&std::fs::File>,
+) -> Result<std::process::ExitStatus, String> {
    let executable = kit_dir.join(HOST);
    let mut command = Command::new(&executable);
    command
@@ -272,9 +380,13 @@ fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<s
       // nowhere to publish the route the dump reads.
       .env("PRISMSHADE_BRINGUP", "1")
       .args(arguments)
-      .stdin(Stdio::null())
-      .stdout(Stdio::from(log.try_clone().map_err(|error| error.to_string())?))
-      .stderr(Stdio::from(log.try_clone().map_err(|error| error.to_string())?));
+      .stdin(Stdio::null());
+   let redirected = |log: Option<&std::fs::File>| {
+      log.and_then(|file| file.try_clone().ok())
+         .map(Stdio::from)
+         .unwrap_or_else(Stdio::null)
+   };
+   command.stdout(redirected(log)).stderr(redirected(log));
 
    #[cfg(windows)]
    {
@@ -284,26 +396,53 @@ fn run_host(kit_dir: &Path, arguments: &[&str], log: &std::fs::File) -> Result<s
 
    let name = arguments.first().copied().unwrap_or("");
    let started = Instant::now();
-   let result = command.status();
-   let elapsed = started.elapsed();
-   let mut handle = log;
-   match result {
-      Ok(status) => {
-         use std::io::Write;
-         let _ = writeln!(handle, "host {name} elapsed={}ms status={status}", elapsed.as_millis());
-         Ok(status)
-      }
+   let mut child = match command.spawn() {
+      Ok(child) => child,
       Err(error) => {
-         use std::io::Write;
-         let _ = writeln!(handle, "host {name} elapsed={}ms error={error}", elapsed.as_millis());
+         if let Some(file) = log {
+            use std::io::Write;
+            let mut handle = file;
+            let _ = writeln!(handle, "host {name} elapsed={}ms error={error}", started.elapsed().as_millis());
+         }
          let hint = if error.raw_os_error() == Some(740) {
             " (the depth host needs administrator; the launcher must run elevated)"
          } else {
             ""
          };
-         Err(format!("could not start {HOST}: {error}{hint}"))
+         return Err(format!("could not start {HOST}: {error}{hint}"));
+      }
+   };
+   let deadline = started + HOST_TIMEOUT;
+   let result = loop {
+      match child.try_wait() {
+         Ok(Some(status)) => break Ok(status),
+         Ok(None) if Instant::now() >= deadline => {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(format!("timed out after {}s", HOST_TIMEOUT.as_secs()));
+         }
+         Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+         Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(error.to_string());
+         }
+      }
+   };
+   let elapsed = started.elapsed();
+   if let Some(file) = log {
+      use std::io::Write;
+      let mut handle = file;
+      match &result {
+         Ok(status) => {
+            let _ = writeln!(handle, "host {name} elapsed={}ms status={status}", elapsed.as_millis());
+         }
+         Err(error) => {
+            let _ = writeln!(handle, "host {name} elapsed={}ms error={error}", elapsed.as_millis());
+         }
       }
    }
+   result.map_err(|error| format!("{HOST} {name}: {error}"))
 }
 
 // The route that works on this client build: map the stub as a disguised image
@@ -321,13 +460,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       return Err(format!("{STUB} is missing from the kit folder"));
    }
 
-   let logs = kit_dir.join("logs");
-   std::fs::create_dir_all(&logs).map_err(|error| format!("could not create {}: {error}", logs.display()))?;
-   let log = std::fs::File::create(logs.join(format!("depth-{pid}.log")))
-      .map_err(|error| format!("could not write the depth log: {error}"))?;
+   // A missing or read-only logs folder is a diagnostics problem, not an arm
+   // failure: the host runs with its streams on null if no log can be opened.
+   let log = open_log(kit_dir, &format!("depth-{pid}.log"), false);
 
    let stub_text = stub.to_string_lossy().to_string();
    let pid_text = pid.to_string();
+   let disguise = disguise_path().to_string_lossy().to_string();
 
    // The map writes this file, so its presence means the client already carries a
    // stub.  Mapping again would load a second one into the same client - two
@@ -336,7 +475,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    if bridge_is_live(pid) {
       record(kit_dir, &format!("pid {pid} already carries a stub; only the slot write is left"));
    } else {
-      let status = run_host(kit_dir, &["mapdisguised", &pid_text, &stub_text, DISGUISE], &log)?;
+      let status = run_host(kit_dir, &["mapdisguised", &pid_text, &stub_text, &disguise], log.as_ref())?;
       if !status.success() {
          let message = format!("mapdisguised failed ({status}) for pid {pid}");
          record(kit_dir, &message);
@@ -346,7 +485,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       std::thread::sleep(SETTLE);
    }
 
-   let mut status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], &log)?;
+   let mut status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
    if !status.success() {
       // refs\run-final.cmd, the route measured working at 14:32: the mapper's scan
       // can still be running when the patch starts, and one such overlap faulted
@@ -354,7 +493,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // quiet and one more patch is what that script does - and it re-patches
       // only, because a second map would load a second stub.
       std::thread::sleep(RETRY_SETTLE);
-      status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], &log)?;
+      status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
    }
    if !status.success() {
       let message = format!("patchom 33 failed ({status}) for pid {pid}");
@@ -365,15 +504,22 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    set_armed(Some(pid));
    // A successful arm clears whatever the last session left behind; the UI reads
    // this file only when a session says it has no depth.
-   let _ = std::fs::remove_file(logs.join("depth.txt"));
+   clear_record(kit_dir);
    Ok(())
 }
 
 // The UI reads this file when a session says it has no depth.
 fn record(kit_dir: &Path, error: &str) {
-   let logs = kit_dir.join("logs");
-   let _ = std::fs::create_dir_all(&logs);
-   let _ = std::fs::write(logs.join("depth.txt"), format!("{error}\n"));
+   use std::io::Write;
+   if let Some(mut file) = open_log(kit_dir, "depth.txt", false) {
+      let _ = writeln!(file, "{error}");
+   }
+}
+
+fn clear_record(kit_dir: &Path) {
+   for dir in log_dirs(kit_dir) {
+      let _ = std::fs::remove_file(dir.join("depth.txt"));
+   }
 }
 
 #[cfg(test)]
@@ -404,5 +550,19 @@ mod tests {
       let capped = next_retry_delay(ARM_RETRY_MAX, true);
       assert_eq!(capped, ARM_RETRY_MAX);
       assert_eq!(next_retry_delay(ARM_RETRY_MAX, false), ARM_RETRY_MIN);
+   }
+
+   #[test]
+   fn the_disguise_uses_the_system_directory_and_falls_back_to_dxgi() {
+      let folder = std::env::temp_dir().join(format!("prismshade-disguise-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&folder);
+      std::fs::create_dir_all(&folder).unwrap();
+      // Nothing present: keep the measured name and let the host report the miss.
+      assert_eq!(choose_disguise(&folder), folder.join(DISGUISE));
+      std::fs::write(folder.join(DISGUISE_FALLBACK), b"x").unwrap();
+      assert_eq!(choose_disguise(&folder), folder.join(DISGUISE_FALLBACK));
+      std::fs::write(folder.join(DISGUISE), b"x").unwrap();
+      assert_eq!(choose_disguise(&folder), folder.join(DISGUISE));
+      let _ = std::fs::remove_dir_all(&folder);
    }
 }

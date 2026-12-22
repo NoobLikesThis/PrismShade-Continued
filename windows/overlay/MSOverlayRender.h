@@ -102,6 +102,15 @@ public:
       depthRectUV_[3] = static_cast<float>(bottom - top) / height;
       depthRectValid_ = true;
    }
+   // Resample a scene depth surface into the full-size output depth attachment
+   // using the scene viewport rect.  The under-UI scene service hands the engine
+   // the client's raw shared depth; when graphics quality renders the scene at a
+   // smaller or sub-rect size that depth must be remapped to the composite size
+   // exactly as the over-UI raw pass does.  Returns the full-size depth texture
+   // (owned by this renderer) or nullptr on failure.
+   ID3D11Texture2D *resample_scene_depth(ID3D11ShaderResourceView *colourSrv,
+      ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
+      const int rect[4]);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale

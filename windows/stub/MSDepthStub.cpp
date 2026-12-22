@@ -4668,6 +4668,10 @@ struct UnderUiScene {
    UINT height = 0;
    UINT samples = 0;
    std::uint64_t rect[4] = {0, 0, 0, 0};
+   // The depth viewport rect in depth-target pixels.  rect above is replaced by
+   // the full-size composite target when the composite bind is recorded; this
+   // one keeps the scene depth's own sub-rect for the overlay's depth resample.
+   std::uint64_t depthRect[4] = {0, 0, 0, 0};
    ID3D11DepthStencilView *depthView = nullptr;
    ID3D11Texture2D *depthTexture = nullptr;
    DXGI_FORMAT depthFormat = DXGI_FORMAT_UNKNOWN;
@@ -5194,6 +5198,10 @@ static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t b
       gUnderUiColourMutex->ReleaseSync(0);
       return false;
    }
+   // The overlay's scene worker reads the depth rect from kSceneViewport when
+   // it picks up this request, so the engine can resample a smaller or
+   // dynamic-resolution depth surface to the full composite size.
+   publish_scene_viewport_rect(base, gUnderUiScene.depthRect);
    words[2] = gUnderUiColourHandle;
    words[3] = gUnderUiDepthHandle;
    words[4] = static_cast<std::uint64_t>(gUnderUiScene.width);
@@ -5218,16 +5226,23 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
    if (gUnderUiScene.rtv == rtv && gUnderUiScene.depthView == depth && gUnderUiHaveScene) {
       // Dynamic resolution moves the viewport while the views stay the same, so
       // the rect is refreshed on every record; only the resource work is skipped.
-      std::uint64_t rect[4] = {0, 0, gUnderUiScene.width, gUnderUiScene.height};
-      scene_viewport_rect(depth, gUnderUiScene.width, gUnderUiScene.height, rect);
+      const std::uint64_t depthWidth = gUnderUiScene.depthWidth != 0
+         ? gUnderUiScene.depthWidth : gUnderUiScene.width;
+      const std::uint64_t depthHeight = gUnderUiScene.depthHeight != 0
+         ? gUnderUiScene.depthHeight : gUnderUiScene.height;
+      std::uint64_t rect[4] = {0, 0, depthWidth, depthHeight};
+      scene_viewport_rect(depth, depthWidth, depthHeight, rect);
       if (rect[2] <= rect[0] || rect[3] <= rect[1]
-          || rect[2] > gUnderUiScene.width || rect[3] > gUnderUiScene.height) {
+          || rect[2] > depthWidth || rect[3] > depthHeight) {
          rect[0] = 0;
          rect[1] = 0;
-         rect[2] = gUnderUiScene.width;
-         rect[3] = gUnderUiScene.height;
+         rect[2] = depthWidth;
+         rect[3] = depthHeight;
       }
-      for (int i = 0; i < 4; ++i) gUnderUiScene.rect[i] = rect[i];
+      for (int i = 0; i < 4; ++i) {
+         gUnderUiScene.rect[i] = rect[i];
+         gUnderUiScene.depthRect[i] = rect[i];
+      }
       return;
    }
    if (gUnderUiScene.rtv != nullptr) gUnderUiScene.rtv->Release();
@@ -5261,14 +5276,14 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
          if (desc.Width >= 640 && desc.Height >= 360 && desc.Width != desc.Height
              && viewDesc.Format != DXGI_FORMAT_UNKNOWN
              && depthTexture != nullptr && depthDesc.Width >= 640 && depthDesc.Height >= 360) {
-            std::uint64_t rect[4] = {0, 0, desc.Width, desc.Height};
-            scene_viewport_rect(depth, desc.Width, desc.Height, rect);
+            std::uint64_t rect[4] = {0, 0, depthDesc.Width, depthDesc.Height};
+            scene_viewport_rect(depth, depthDesc.Width, depthDesc.Height, rect);
             if (rect[2] <= rect[0] || rect[3] <= rect[1]
-                || rect[2] > desc.Width || rect[3] > desc.Height) {
+                || rect[2] > depthDesc.Width || rect[3] > depthDesc.Height) {
                rect[0] = 0;
                rect[1] = 0;
-               rect[2] = desc.Width;
-               rect[3] = desc.Height;
+               rect[2] = depthDesc.Width;
+               rect[3] = depthDesc.Height;
             }
             rtv->AddRef();
             depth->AddRef();
@@ -5284,6 +5299,10 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
             gUnderUiScene.rect[1] = rect[1];
             gUnderUiScene.rect[2] = rect[2];
             gUnderUiScene.rect[3] = rect[3];
+            gUnderUiScene.depthRect[0] = rect[0];
+            gUnderUiScene.depthRect[1] = rect[1];
+            gUnderUiScene.depthRect[2] = rect[2];
+            gUnderUiScene.depthRect[3] = rect[3];
             gUnderUiScene.depthView = depth;
             gUnderUiScene.depthTexture = depthTexture;
             depthTexture = nullptr;

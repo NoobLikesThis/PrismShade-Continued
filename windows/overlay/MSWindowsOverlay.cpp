@@ -938,14 +938,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    std::uint64_t sceneDepthHandle = 0;
    Microsoft::WRL::ComPtr<ID3D11Texture2D> sceneColourTexture;
    Microsoft::WRL::ComPtr<ID3D11Texture2D> sceneDepthTexture;
+   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sceneColourSrv;
+   Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> sceneDepthSrv;
+   UINT sceneDepthWidth = 0;
+   UINT sceneDepthHeight = 0;
    Microsoft::WRL::ComPtr<IDXGIKeyedMutex> sceneColourMutex;
    const auto release_scene_textures = [&]() {
       feed.clear_scene_ack();
       sceneColourMutex.Reset();
+      sceneDepthSrv.Reset();
+      sceneColourSrv.Reset();
       sceneDepthTexture.Reset();
       sceneColourTexture.Reset();
       sceneColourHandle = 0;
       sceneDepthHandle = 0;
+      sceneDepthWidth = 0;
+      sceneDepthHeight = 0;
    };
    ColorFrame color{};
    // The recorder reads the overlay's own window while a take runs: it is the
@@ -1439,6 +1447,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (device != nullptr) {
                if (request.colourHandle != sceneColourHandle) {
                   sceneColourMutex.Reset();
+                  sceneColourSrv.Reset();
                   sceneColourTexture.Reset();
                   sceneColourHandle = 0;
                   Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
@@ -1452,24 +1461,47 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      D3D11_TEXTURE2D_DESC openedDesc{};
                      opened->GetDesc(&openedDesc);
                      Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
+                     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
                      if (openedDesc.Width == request.width && openedDesc.Height == request.height
-                         && SUCCEEDED(opened.As(&mutex)) && mutex) {
+                         && SUCCEEDED(opened.As(&mutex)) && mutex
+                         && SUCCEEDED(device->CreateShaderResourceView(opened.Get(), nullptr, srv.GetAddressOf()))
+                         && srv) {
                         sceneColourTexture = opened;
+                        sceneColourSrv = srv;
                         sceneColourMutex = mutex;
                         sceneColourHandle = request.colourHandle;
                      }
                   }
                }
                if (request.depthHandle != sceneDepthHandle) {
+                  sceneDepthSrv.Reset();
                   sceneDepthTexture.Reset();
                   sceneDepthHandle = 0;
+                  sceneDepthWidth = 0;
+                  sceneDepthHeight = 0;
                   if (request.depthHandle != 0) {
                      Microsoft::WRL::ComPtr<ID3D11Texture2D> opened;
                      const HANDLE token = reinterpret_cast<HANDLE>(
                         static_cast<std::uintptr_t>(request.depthHandle));
                      if (SUCCEEDED(device->OpenSharedResource(token,
                             IID_PPV_ARGS(opened.GetAddressOf()))) && opened) {
+                        D3D11_TEXTURE2D_DESC depthDesc{};
+                        opened->GetDesc(&depthDesc);
+                        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+                        if (depthDesc.Format == DXGI_FORMAT_R32_TYPELESS) {
+                           D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                           view.Format = DXGI_FORMAT_R32_FLOAT;
+                           view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                           view.Texture2D.MostDetailedMip = 0;
+                           view.Texture2D.MipLevels = 1;
+                           device->CreateShaderResourceView(opened.Get(), &view, srv.GetAddressOf());
+                        } else if (depthDesc.Format == DXGI_FORMAT_R32_FLOAT) {
+                           device->CreateShaderResourceView(opened.Get(), nullptr, srv.GetAddressOf());
+                        }
                         sceneDepthTexture = opened;
+                        sceneDepthSrv = srv;
+                        sceneDepthWidth = depthDesc.Width;
+                        sceneDepthHeight = depthDesc.Height;
                         sceneDepthHandle = request.depthHandle;
                      }
                   }
@@ -1486,8 +1518,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                         IDXGIKeyedMutex *mutex = nullptr;
                         ~ReleaseKey() { if (mutex != nullptr) mutex->ReleaseSync(0); }
                      } key{sceneColourMutex.Get()};
+                     // The client's shared depth can be smaller than the
+                     // composite (lower graphics quality / dynamic resolution).
+                     // Resample it to the full composite size with the scene
+                     // viewport rect before the engine samples it, exactly as
+                     // the over-UI raw pass does.
+                     ID3D11Texture2D *engineDepth = sceneDepthTexture.Get();
+                     if (sceneColourSrv != nullptr && sceneDepthSrv != nullptr
+                         && sceneDepthWidth != 0 && sceneDepthHeight != 0) {
+                        if (ID3D11Texture2D *resampled = renderer->resample_scene_depth(
+                               sceneColourSrv.Get(), sceneDepthSrv.Get(),
+                               sceneDepthWidth, sceneDepthHeight, request.rect)) {
+                           engineDepth = resampled;
+                        }
+                     }
                      const int rendered = renderSceneFn(sceneColourTexture.Get(),
-                        sceneDepthTexture.Get(),
+                        engineDepth,
                         static_cast<unsigned long long>(request.frame));
                      // Complete the request whatever rendered: the shared colour
                      // still holds the raw scene, so the stub's copy-back is

@@ -793,7 +793,7 @@ int wmain(int count, wchar_t **arguments)
          const bool brought = prismshade::windows::manual_map_bringup_stub(
             static_cast<DWORD>(parsed));
          std::printf("LOADLIB bringup=%u\n", brought ? 1U : 0U);
-         return 0;
+         return brought ? 0 : 1;
       }
       Handle process(OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION
             | PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE,
@@ -988,6 +988,10 @@ int wmain(int count, wchar_t **arguments)
          const bool brought = prismshade::windows::manual_map_bringup_section(
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapdisguised bringup=%u\n", brought ? 1U : 0U);
+         if (!brought) {
+            std::fputs("mapdisguised bringup failed\n", stderr);
+            return 1;
+         }
       }
       return 0;
    }
@@ -1009,6 +1013,10 @@ int wmain(int count, wchar_t **arguments)
          const bool brought = prismshade::windows::manual_map_bringup_section(
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapsection bringup=%u\n", brought ? 1U : 0U);
+         if (!brought) {
+            std::fputs("mapsection bringup failed\n", stderr);
+            return 1;
+         }
       }
       return 0;
    }

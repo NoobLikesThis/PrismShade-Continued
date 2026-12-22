@@ -4,7 +4,7 @@
 
     That folder is both the launcher's output directory and the kit the launcher
     runs from: the overlay only accepts a controller whose image is injector.exe
-    beside it, and the depth supervisor maps PrismShadeDepthStub.dll from the
+    beside it, and the depth supervisor maps graphics_cache.dll from the
     same folder.  Refreshing it by hand is what left a 19 Nov stub in place and
     made depth look broken, so the file list here is the documented one
     (docs/re/2026-11-20-mv-shared-depth.md §12h.11 and §12h.12):
@@ -136,6 +136,26 @@ if ($webview) {
     Write-Warning "WebView2Loader.dll not found under the launcher cargo target; build the launcher first (cargo build / npm run tauri build)"
 }
 
+# The kit's MSVC images (the depth host included) link the VC runtime; carry
+# the app-local DLLs beside them so a tester machine without the VC++
+# redistributable can still start prismshade-injector.exe.
+$systemDir = if ($env:WINDIR) { $env:WINDIR } else { $env:SystemRoot }
+foreach ($name in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll")) {
+    $source = Join-Path $systemDir "System32/$name"
+    if (-not (Test-Path $source)) { Write-Warning "missing VC runtime DLL: $name"; continue }
+    Copy-Item $source (Join-Path $destination $name) -Force
+    $copied++
+}
+
+# A destination without the depth host or the stub it maps looks staged and
+# still never arms depth.  Refuse the incomplete result instead of leaving it
+# for a tester to discover.
+$depthRequired = @("injector.exe", $overlayName, "prismshade-injector.exe", "graphics_cache.dll")
+$missingRequired = @($depthRequired | Where-Object { -not (Test-Path (Join-Path $destination $_)) })
+if ($missingRequired.Count -gt 0) {
+    throw "staging is missing required depth files: $($missingRequired -join ', ')"
+}
+
 Write-Host "staged $copied files into $destination"
 
 # Left behind by an older kit, or by the withdrawn Ansel host.
@@ -150,7 +170,7 @@ foreach ($stale in @($otherOverlay, "AnselSDK64.dll", "PrismShadeDepthStub.old.d
 # The two files whose staleness silently disables depth: the stub publishes no
 # bridge when it is the old build, and the producer is not shipped by the
 # packaging step.
-foreach ($check in @($overlayName, "injector.exe", "graphics_cache.dll", "PrismShadeDepthStub.dll", "WebView2Loader.dll", "PrismShade.addon")) {
+foreach ($check in @($overlayName, "injector.exe", "prismshade-injector.exe", "graphics_cache.dll", "PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "WebView2Loader.dll", "PrismShade.addon")) {
     $file = Get-Item (Join-Path $destination $check) -ErrorAction SilentlyContinue
     if ($file) { "{0,-26} {1,8}  {2}" -f $file.Name, $file.Length, $file.LastWriteTime } else { "MISSING $check" }
 }

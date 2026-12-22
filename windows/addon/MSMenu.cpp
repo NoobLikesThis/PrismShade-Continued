@@ -2685,7 +2685,7 @@ void master_rows(effect_runtime *runtime)
    const float w_effects = shell_switch_chip_width("Effects");
    const float w_performance = shell_switch_chip_width("Performance mode");
    const float w_record = shell_switch_chip_width("Record");
-   const float w_under_ui = shell_switch_chip_width("Under UI");
+   const float w_under_ui = shell_switch_chip_width("Over UI");
    const float w_steady = shell_switch_chip_width("Steady effects");
    const float w_real_depth = shell_switch_chip_width("Real distances");
    float used = 0.0f;
@@ -2739,10 +2739,10 @@ void master_rows(effect_runtime *runtime)
    ImGui::SetItemTooltip("Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.");
 
    place(w_under_ui);
-   bool under_ui = menu.prefs.under_ui;
+   bool over_ui = menu.prefs.over_ui;
 
-   if (shell_switch_chip("##under_ui", "Under UI", &under_ui)) {
-      menu.prefs.under_ui = under_ui;
+   if (shell_switch_chip("##over_ui", "Over UI", &over_ui)) {
+      menu.prefs.over_ui = over_ui;
 
       // Written at the toggle as well as on the next frame and at shutdown, so
       // the choice survives however PrismShade is left.
@@ -2751,7 +2751,7 @@ void master_rows(effect_runtime *runtime)
       }
    }
 
-   ImGui::SetItemTooltip("Grades the 3D scene before Roblox draws its own UI, so effects stay under the UI. Off by default; "
+   ImGui::SetItemTooltip("Grades the finished image over Roblox's UI. Off by default: effects stay under the UI; "
                          "saved with window settings.");
 
    place(w_steady);
@@ -2789,7 +2789,7 @@ float home_utility_height()
    const float gap = style.ItemSpacing.x;
    const float available = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
    const float widths[6] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
-                            shell_switch_chip_width("Record"), shell_switch_chip_width("Under UI"),
+                            shell_switch_chip_width("Record"), shell_switch_chip_width("Over UI"),
                             shell_switch_chip_width("Steady effects"), shell_switch_chip_width("Real distances")};
    int rows = 1;
    float used = 0.0f;
@@ -5312,7 +5312,7 @@ bool on_set_effects_state(effect_runtime *runtime, bool)
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuUnderUiEnabled()
 {
-   return prismshade::menu::state().prefs.under_ui;
+   return !prismshade::menu::state().prefs.over_ui;
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuSteadyEffectsEnabled()

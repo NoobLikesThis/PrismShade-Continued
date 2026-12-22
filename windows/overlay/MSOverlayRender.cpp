@@ -1462,6 +1462,75 @@ void OverlayRender::release_ring_color()
    ringHeld_ = -1;
 }
 
+ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *colourSrv,
+   ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
+   const int rect[4])
+{
+   if (output_ == nullptr || outputDepthView_ == nullptr || vertex_ == nullptr
+       || pixel_ == nullptr || screenBuffer_ == nullptr || colourSrv == nullptr
+       || depthSrv == nullptr || sourceWidth == 0 || sourceHeight == 0) return nullptr;
+   int left = rect != nullptr ? rect[0] : 0;
+   int top = rect != nullptr ? rect[1] : 0;
+   int right = rect != nullptr ? rect[2] : static_cast<int>(sourceWidth);
+   int bottom = rect != nullptr ? rect[3] : static_cast<int>(sourceHeight);
+   if (right <= left || bottom <= top) {
+      left = 0;
+      top = 0;
+      right = static_cast<int>(sourceWidth);
+      bottom = static_cast<int>(sourceHeight);
+   }
+   if (left < 0) left = 0;
+   if (top < 0) top = 0;
+   if (right > static_cast<int>(sourceWidth)) right = static_cast<int>(sourceWidth);
+   if (bottom > static_cast<int>(sourceHeight)) bottom = static_cast<int>(sourceHeight);
+   if (right <= left || bottom <= top) return nullptr;
+   if (right - left == static_cast<int>(sourceWidth)
+       && bottom - top == static_cast<int>(sourceHeight)) {
+      depthRectUV_[0] = 0.0f;
+      depthRectUV_[1] = 0.0f;
+      depthRectUV_[2] = 1.0f;
+      depthRectUV_[3] = 1.0f;
+   } else {
+      depthRectUV_[0] = static_cast<float>(left) / static_cast<float>(sourceWidth);
+      depthRectUV_[1] = static_cast<float>(top) / static_cast<float>(sourceHeight);
+      depthRectUV_[2] = static_cast<float>(right - left) / static_cast<float>(sourceWidth);
+      depthRectUV_[3] = static_cast<float>(bottom - top) / static_cast<float>(sourceHeight);
+   }
+   depthRectValid_ = true;
+   ID3D11RenderTargetView *rt = output_.Get();
+   context_->OMSetRenderTargets(1, &rt, outputDepthView_.Get());
+   context_->OMSetDepthStencilState(depthState_.Get(), 0);
+   context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context_->RSSetState(nullptr);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->GSSetShader(nullptr, nullptr, 0);
+   context_->HSSetShader(nullptr, nullptr, 0);
+   context_->DSSetShader(nullptr, nullptr, 0);
+   context_->CSSetShader(nullptr, nullptr, 0);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(pixel_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *resources[] = {colourSrv, depthSrv, nullptr};
+   context_->PSSetShaderResources(0, 3, resources);
+   ID3D11SamplerState *samplers[] = {sampler_.Get(), pointSampler_.Get()};
+   context_->PSSetSamplers(0, 2, samplers);
+   ID3D11Buffer *screenBuffer = screenBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &screenBuffer);
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return nullptr;
+   const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
+      0.0f, 0.0f,
+      1.0f / static_cast<float>(sourceWidth), 1.0f / static_cast<float>(sourceHeight),
+      0.0f, 1.0f,
+      depthRectUV_[0], depthRectUV_[1], depthRectUV_[2], depthRectUV_[3]};
+   std::memcpy(mapped.pData, sizes, sizeof(sizes));
+   context_->Unmap(screenBuffer, 0);
+   const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+   context_->RSSetViewports(1, &full);
+   context_->Draw(3, 0);
+   return outputDepth_.Get();
+}
+
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
 {
    // Every key taken for this pass is returned on every exit, including a throw

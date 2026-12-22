@@ -33,6 +33,23 @@ pub fn ensure_elevated() {
 
 const SETTINGS_FILE: &str = "Settings.json";
 
+#[cfg(windows)]
+fn show_offsets_popup() {
+   use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK};
+
+   let text: Vec<u16> = "please close and press update offsets then try again <3"
+      .encode_utf16()
+      .chain(std::iter::once(0))
+      .collect();
+   let title: Vec<u16> = "PrismShade".encode_utf16().chain(std::iter::once(0)).collect();
+   unsafe {
+      MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING);
+   }
+}
+
+#[cfg(not(windows))]
+fn show_offsets_popup() {}
+
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
    app.path()
       .app_config_dir()
@@ -248,6 +265,18 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 
    if !status.injector || !status.overlay {
       return Err("The kit is incomplete. Extract the whole kit into one folder.".to_string());
+   }
+
+   // Wrong offsets are the one failure the launcher cannot repair while booting:
+   // the client has to be closed and the offsets refreshed first. Say it in a
+   // popup instead of letting the session come up broken.
+   let offsets_dir = dir.clone();
+   let offsets = tauri::async_runtime::spawn_blocking(move || offsets::status(Some(&offsets_dir)))
+      .await
+      .map_err(|error| error.to_string())?;
+   if offsets.outdated {
+      show_offsets_popup();
+      return Ok(());
    }
 
    // The scanner walks every process on the machine, so it runs off the command

@@ -72,6 +72,10 @@ public:
       std::uint32_t width = 0;
       std::uint32_t height = 0;
       std::uint32_t format = 0;
+      // Scene depth viewport rect in depth-target pixels, read beside the
+      // request so a dynamic-resolution or smaller depth surface is resampled
+      // with the same rect the over-UI raw pass uses.
+      int rect[4] = {0, 0, 0, 0};
    };
    explicit OverlayFeed(DWORD process) : process_(process) {
       underUiParams_[0].store(1.08f, std::memory_order_relaxed);

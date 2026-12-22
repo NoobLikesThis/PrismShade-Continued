@@ -80,9 +80,9 @@ struct Prefs {
    // scene/UI boundary can be found from the client itself. Off by default: it
    // writes a file per session and is only ever on while someone is looking.
    bool pass_order_log = false;
-   // Grades the 3D scene below Roblox's own UI instead of running the chain
-   // over the finished image; off keeps the chain over the composited frame.
-   bool under_ui = false;
+   // Grades the finished image over Roblox's own UI instead of the base
+   // under-UI scene path. Off by default; the menu's Over UI switch turns it on.
+   bool over_ui = false;
    // Smooths noisy depth-reading effects without changing the preset.
    bool steady_effects = false;
    // Feeds depth-reading effects linear distances instead of raw depth.

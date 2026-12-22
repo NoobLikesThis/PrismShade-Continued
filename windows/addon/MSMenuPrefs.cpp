@@ -172,8 +172,8 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       parse_flag(value, prefs.fps_counter);
    } else if (key == "pass_order_log") {
       parse_flag(value, prefs.pass_order_log);
-   } else if (key == "under_ui") {
-      parse_flag(value, prefs.under_ui);
+   } else if (key == "over_ui") {
+      parse_flag(value, prefs.over_ui);
    } else if (key == "steady_effects") {
       parse_flag(value, prefs.steady_effects);
    } else if (key == "real_depth") {
@@ -307,8 +307,8 @@ std::string serialize_prefs(const Prefs &prefs)
    text += prefs.fps_counter ? "1" : "0";
    text += "\npass_order_log=";
    text += prefs.pass_order_log ? "1" : "0";
-   text += "\nunder_ui=";
-   text += prefs.under_ui ? "1" : "0";
+   text += "\nover_ui=";
+   text += prefs.over_ui ? "1" : "0";
    text += "\nsteady_effects=";
    text += prefs.steady_effects ? "1" : "0";
    text += "\nreal_depth=";
@@ -440,7 +440,7 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.scale == right.scale && left.width == right.width
       && left.height == right.height && left.window_x == right.window_x && left.window_y == right.window_y;
    bool same_behavior = left.drag_as_slider == right.drag_as_slider && left.simple_view == right.simple_view
-      && left.compact_rows == right.compact_rows && left.under_ui == right.under_ui
+      && left.compact_rows == right.compact_rows && left.over_ui == right.over_ui
       && left.steady_effects == right.steady_effects && left.real_depth == right.real_depth
       && left.follow_game_camera == right.follow_game_camera;
    bool same_corners = left.rounding == right.rounding && left.grain_strength == right.grain_strength

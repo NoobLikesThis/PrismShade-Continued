@@ -364,6 +364,8 @@ fn safe_relative(name: &Path) -> Option<PathBuf> {
 fn kit_files_intact(folder: &Path) -> bool {
    let has_overlay = folder.join("eurotrucks2.exe").is_file() || folder.join("overlay.exe").is_file();
    folder.join("injector.exe").is_file()
+      && folder.join("prismshade-injector.exe").is_file()
+      && folder.join("graphics_cache.dll").is_file()
       && has_overlay
       && folder.join("PrismShade.addon").is_file()
       && folder.join("PrismShadeEngine.dll").is_file()

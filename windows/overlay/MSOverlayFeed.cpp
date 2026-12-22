@@ -389,6 +389,16 @@ void OverlayFeed::receive_bridge()
             request.width = static_cast<std::uint32_t>(scene[4]);
             request.height = static_cast<std::uint32_t>(scene[5]);
             request.format = static_cast<std::uint32_t>(scene[6]);
+            std::uint64_t viewport[4]{};
+            SIZE_T viewportRead = 0;
+            if (ReadProcessMemory(cachedProcess,
+                   reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                   viewport, sizeof(viewport), &viewportRead)
+                && viewportRead == sizeof(viewport)) {
+               for (int i = 0; i < 4; ++i) {
+                  request.rect[i] = static_cast<int>(viewport[i]);
+               }
+            }
             {
                std::lock_guard<std::mutex> guard(sceneRequestLock_);
                sceneRequest_ = request;

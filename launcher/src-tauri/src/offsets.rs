@@ -56,7 +56,10 @@ fn pe_identity(path: &Path) -> Option<(u64, u32)> {
    }
    let stamp = u32::from_le_bytes(header[8..12].try_into().ok()?);
    let magic = u16::from_le_bytes(header[24..26].try_into().ok()?);
-   if magic != 0x10b && magic != 0x20b {
+   // The depth host is an x64 image and maps only AMD64 clients.  PE32 (0x10b)
+   // is a different OptionalHeader layout and cannot be armed; refusing it
+   // stops a 32-bit install being reported as a build the host can handle.
+   if magic != 0x20b {
       return None;
    }
    let size = u32::from_le_bytes(header[80..84].try_into().ok()?) as u64;
@@ -279,5 +282,28 @@ mod tests {
    fn a_missing_entry_is_not_current() {
       let folder = scratch("missing");
       assert_eq!(cached_route(&folder), None);
+   }
+
+   fn write_pe(path: &Path, magic: u16, size: u32) {
+      let mut bytes = vec![0u8; 0x40 + 84];
+      bytes[0..2].copy_from_slice(b"MZ");
+      bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+      bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+      bytes[0x48..0x4c].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+      bytes[0x58..0x5a].copy_from_slice(&magic.to_le_bytes());
+      bytes[0x90..0x94].copy_from_slice(&size.to_le_bytes());
+      fs::write(path, bytes).unwrap();
+   }
+
+   #[test]
+   fn only_a_64_bit_client_is_identified() {
+      let folder = scratch("bits");
+      let x64 = folder.join("x64.exe");
+      write_pe(&x64, 0x20b, 0x9368000);
+      assert_eq!(pe_identity(&x64), Some((0x9368000, 0x1234_5678)));
+      let x86 = folder.join("x86.exe");
+      write_pe(&x86, 0x10b, 0x1000);
+      assert_eq!(pe_identity(&x86), None);
+      let _ = fs::remove_dir_all(&folder);
    }
 }

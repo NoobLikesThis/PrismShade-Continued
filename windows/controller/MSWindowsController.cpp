@@ -819,7 +819,7 @@ static void watch(DWORD fixture = 0, bool observeOnly = false)
    // No kill-on-exit job: closing PrismShade leaves the client running.
    const bool windowCapture = fixture == 0 && !hookCapture;
    std::puts(observeOnly ? "MODE Observation only: no runtime loading, capture or overlay. Login startup is unchanged."
-      : windowCapture ? "MODE Window capture: the Roblox window is captured from outside; nothing is loaded into Roblox."
+      : windowCapture ? "MODE injection, depth and colour"
       : "MODE Capture enabled: one loading attempt per Roblox session.");
    std::puts("STATUS Waiting for Roblox");
    try {

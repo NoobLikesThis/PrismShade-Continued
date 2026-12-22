@@ -251,17 +251,17 @@ static void test_prefs()
    edited.launcher_y = 0.75f;
    edited.fps_counter = true;
    edited.fps_corner = ScreenCorner::top_right;
-   edited.under_ui = true;
+   edited.over_ui = true;
    edited.frame_limit = FrameLimit::custom;
    edited.frame_rate_limit = 90;
    Prefs round_trip = parse_prefs(serialize_prefs(edited));
-   require(!defaults.under_ui, "under-UI grading starts off");
-   require(round_trip.under_ui, "the under-UI choice survives a round trip");
-   require(parse_prefs("[Interface]\nunder_ui=0\n").under_ui == false
-              && !parse_prefs(serialize_prefs(defaults)).under_ui,
-          "under_ui=0 and older files without the key read as off");
-   Prefs older_without_under_ui = parse_prefs("[Interface]\npass_order_log=0\n");
-   require(!older_without_under_ui.under_ui, "a file saved before under_ui keeps it off");
+   require(!defaults.over_ui, "under-UI grading is the base mode");
+   require(round_trip.over_ui, "the over-UI choice survives a round trip");
+   require(parse_prefs("[Interface]\nover_ui=0\n").over_ui == false
+              && !parse_prefs(serialize_prefs(defaults)).over_ui,
+          "over_ui=0 reads as under-UI and the default serializes as under-UI");
+   Prefs older_without_over_ui = parse_prefs("[Interface]\npass_order_log=0\n");
+   require(!older_without_over_ui.over_ui, "a file saved before over_ui keeps the under-UI base");
    require(!same_prefs(round_trip, defaults) && same_prefs(round_trip, edited) && same_prefs(defaults, Prefs()),
           "under-UI is part of the changed-preference check");
    require(round_trip.open_mode == OpenMode::button && round_trip.launcher_x == 0.25f && round_trip.launcher_y == 0.75f,
