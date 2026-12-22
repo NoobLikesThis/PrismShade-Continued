@@ -202,6 +202,9 @@ inline constexpr std::size_t kSceneFxErrorChars = 512;
 // 0x1FA8: the free tail of the first page after the camera block.  It sat at
 // 0x1F00, which the scene-FX block now needs for its full sixteen words.
 inline constexpr std::uintptr_t kUnderUiScene = 0x1FA8; // 8 x u64
+// Client RVA of the global VisualEngine pointer, written by the injector from
+// the offsets dump so the stub's measured-camera read follows the build.
+inline constexpr std::uintptr_t kVisualEngineRva = 0x1FE8; // u64
 // Measured game camera published by the client stub for FX camera following and
 // steady-effects reprojection. 17 x f32 at kCamera: worldToView row-major 3x4
 // (12 floats), then projectionX, projectionY, nearPlane, verticalFovRadians,
@@ -256,8 +259,10 @@ static_assert(kCameraSequence + sizeof(std::uint64_t) <= kCameraWanted,
    "the camera sequence overlaps the wanted flag");
 static_assert(kCameraWanted + sizeof(std::uint64_t) <= kUnderUiScene,
    "the camera block overlaps the under-UI scene handshake");
-static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= 0x2000,
-   "the under-UI scene handshake runs past the bridge page");
+static_assert(kUnderUiScene + 8 * sizeof(std::uint64_t) <= kVisualEngineRva,
+   "the under-UI scene handshake overlaps the VisualEngine RVA");
+static_assert(kVisualEngineRva + sizeof(std::uint64_t) <= 0x2000,
+   "the VisualEngine RVA runs past the bridge page");
 
 // Read-only sampler: host publishes a DSV vtable anchor and object candidates;
 // the payload validates them and copies depth on its own timer.

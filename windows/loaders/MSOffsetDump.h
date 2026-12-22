@@ -52,6 +52,12 @@ struct OffsetDump {
    std::uint64_t swapchainObject = 0;  // launch-specific
    std::uint64_t wrapperObject = 0;    // launch-specific
    std::uint64_t wrapperTableRva = 0;  // durable: the wrapper's table inside the client image
+
+   // Measured camera: client RVA of the global VisualEngine pointer, and the
+   // view-matrix offset inside the VisualEngine object.  Both are build-durable;
+   // the pointer value itself is launch-specific and never stored.
+   std::uint64_t visualEngineRva = 0;
+   std::uint64_t visualEngineViewMatrix = 0;
 };
 
 // Read-only discovery; writes offsets.json, offsets.h and a copy of the kit's

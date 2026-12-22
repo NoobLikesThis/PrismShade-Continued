@@ -5740,11 +5740,24 @@ static bool camera_capture(float out[17])
    const std::uintptr_t moduleBase =
       reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
    if (moduleBase == 0) return false;
+   std::uintptr_t pointerRva = gVisualEnginePointerRva;
+   {
+      std::uint64_t bridgeBase = 0;
+      std::uint64_t bridgeSize = 0;
+      if (dsv_base_size(&bridgeBase, &bridgeSize) != 0
+          && bridgeSize >= ::psbridge::kVisualEngineRva + sizeof(std::uint64_t)) {
+         const std::uint64_t delivered = *reinterpret_cast<volatile const std::uint64_t *>(
+            static_cast<std::uintptr_t>(bridgeBase) + ::psbridge::kVisualEngineRva);
+         if (delivered >= 0x1000 && delivered < 0x10000000) {
+            pointerRva = static_cast<std::uintptr_t>(delivered);
+         }
+      }
+   }
    for (int attempt = 0; attempt < 2; ++attempt) {
       std::uintptr_t visualEngine = 0;
       __try {
          visualEngine = *reinterpret_cast<const std::uintptr_t *>(
-            moduleBase + gVisualEnginePointerRva);
+            moduleBase + pointerRva);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
          visualEngine = 0;
       }
@@ -5771,7 +5784,10 @@ static bool camera_capture(float out[17])
       }
       if (attempt == 0 && !gVisualEngineScanned) {
          gVisualEngineScanned = true;
-         if (camera_discover_visual_engine_rva(moduleBase)) continue;
+         if (camera_discover_visual_engine_rva(moduleBase)) {
+            pointerRva = gVisualEnginePointerRva;
+            continue;
+         }
       }
       break;
    }

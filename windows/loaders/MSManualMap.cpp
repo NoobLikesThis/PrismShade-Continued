@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <cwchar>
 #include <cstdio>
 #include <cstdlib>
@@ -3447,6 +3448,151 @@ bool read_handoff_record(const std::filesystem::path &path, std::string &text)
    return read_private_file(path, text);
 }
 
+namespace {
+
+// The measured-camera validation the stub uses, duplicated here so the dumper
+// can identify the VisualEngine global without trusting a stale RVA.  The
+// matrix is world-to-clip; the same strict checks reject random pointers.
+bool camera_dump_finite(float value) { return std::isfinite(value); }
+
+float camera_dump_dot(const float a[3], const float b[3])
+{
+   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+float camera_dump_det(const float a[3], const float b[3], const float c[3])
+{
+   return a[0] * (b[1] * c[2] - b[2] * c[1])
+      - a[1] * (b[0] * c[2] - b[2] * c[0])
+      + a[2] * (b[0] * c[1] - b[1] * c[0]);
+}
+
+bool camera_dump_extract(const float m[16], float *fov_out)
+{
+   for (int i = 0; i < 16; ++i) {
+      if (!camera_dump_finite(m[i])) return false;
+   }
+   const float row0[3] = {m[0], m[1], m[2]};
+   const float row1[3] = {m[4], m[5], m[6]};
+   const float row3[3] = {m[12], m[13], m[14]};
+   const float len0 = std::sqrt(camera_dump_dot(row0, row0));
+   const float len1 = std::sqrt(camera_dump_dot(row1, row1));
+   const float len3 = std::sqrt(camera_dump_dot(row3, row3));
+   if (!(len0 > 0.01f && len0 < 1000.0f)) return false;
+   if (!(len1 > 0.01f && len1 < 1000.0f)) return false;
+   if (!(len3 > 0.98f && len3 < 1.02f)) return false;
+   float axis0[3], axis1[3], axis2[3];
+   for (int i = 0; i < 3; ++i) {
+      axis0[i] = row0[i] / len0;
+      axis1[i] = row1[i] / len1;
+   }
+   const float sign = camera_dump_det(axis0, axis1, row3) >= 0.0f ? 1.0f : -1.0f;
+   for (int i = 0; i < 3; ++i) axis2[i] = sign * row3[i] / len3;
+   if (!(camera_dump_det(axis0, axis1, axis2) > 0.95f)) return false;
+   const float t0 = m[3] / len0;
+   const float t1 = m[7] / len1;
+   const float t2 = sign * m[15] / len3;
+   float position[3];
+   for (int i = 0; i < 3; ++i) {
+      position[i] = -(t0 * axis0[i] + t1 * axis1[i] + t2 * axis2[i]);
+      if (!camera_dump_finite(position[i]) || position[i] < -1.0e7f || position[i] > 1.0e7f)
+         return false;
+   }
+   const float aspect = len1 / len0;
+   if (!(aspect > 0.05f && aspect < 20.0f)) return false;
+   const float fov = 2.0f * std::atan(1.0f / len1);
+   const float fovDegrees = fov * 57.2957795f;
+   if (!(fovDegrees > 5.0f && fovDegrees < 175.0f)) return false;
+   const float p22 = m[8] * axis2[0] + m[9] * axis2[1] + m[10] * axis2[2];
+   const float p23 = m[11] - p22 * t2;
+   const float nearCandidates[2] = {
+      sign < 0.0f ? p23 / p22 : -p23 / p22,
+      sign < 0.0f ? p23 / (1.0f + p22) : p23 / (1.0f - p22)
+   };
+   int nearMatches = 0;
+   for (int i = 0; i < 2; ++i) {
+      if (nearCandidates[i] > 0.0005f && nearCandidates[i] < 10.0f) ++nearMatches;
+   }
+   if (nearMatches != 1) return false;
+   const float forward[3] = {sign * axis2[0], sign * axis2[1], sign * axis2[2]};
+   const float probe[3] = {position[0] + forward[0] * 10.0f,
+      position[1] + forward[1] * 10.0f, position[2] + forward[2] * 10.0f};
+   const float w = m[12] * probe[0] + m[13] * probe[1] + m[14] * probe[2] + m[15];
+   const float x = m[0] * probe[0] + m[1] * probe[1] + m[2] * probe[2] + m[3];
+   const float y = m[4] * probe[0] + m[5] * probe[1] + m[6] * probe[2] + m[7];
+   if (!(w > 9.0f && w < 11.0f)) return false;
+   if (!(x / w > -0.2f && x / w < 0.2f)) return false;
+   if (!(y / w > -0.2f && y / w < 0.2f)) return false;
+   if (fov_out != nullptr) *fov_out = fovDegrees;
+   return true;
+}
+
+// Scans the client's writable image sections for a pointer whose object starts
+// with an in-image vtable and whose +0x1b0 matrix passes the camera check.
+bool discover_visual_engine_rva(HANDLE process, const ModuleRange &client,
+   std::uint64_t *rva_out, std::uint64_t *view_matrix_out)
+{
+   if (rva_out == nullptr) return false;
+   IMAGE_DOS_HEADER dos{};
+   if (!read_remote(process, reinterpret_cast<const void *>(client.base), &dos, sizeof(dos))
+       || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0 || dos.e_lfanew > 0x1000)
+      return false;
+   IMAGE_NT_HEADERS64 nt{};
+   if (!read_remote(process, reinterpret_cast<const void *>(client.base + dos.e_lfanew),
+          &nt, sizeof(nt))
+       || nt.Signature != IMAGE_NT_SIGNATURE
+       || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+      return false;
+   const std::uint64_t imageEnd = client.base + nt.OptionalHeader.SizeOfImage;
+   const WORD sectionCount = nt.FileHeader.NumberOfSections;
+   if (sectionCount == 0 || sectionCount > 96) return false;
+   std::vector<IMAGE_SECTION_HEADER> sections(sectionCount);
+   if (!read_remote(process,
+          reinterpret_cast<const void *>(client.base + dos.e_lfanew + sizeof(IMAGE_NT_HEADERS64)),
+          sections.data(), sections.size() * sizeof(IMAGE_SECTION_HEADER)))
+      return false;
+   constexpr std::size_t kChunkBytes = 1u << 20;
+   std::vector<std::uint8_t> chunk(kChunkBytes);
+   for (const IMAGE_SECTION_HEADER &section : sections) {
+      if ((section.Characteristics & IMAGE_SCN_MEM_WRITE) == 0
+          || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+      const std::uint64_t size = section.Misc.VirtualSize;
+      if (size < 8 || size > 64ull * 1024ull * 1024ull) continue;
+      const std::uint64_t start = client.base + section.VirtualAddress;
+      const std::uint64_t end = start + size;
+      for (std::uint64_t chunkStart = start; chunkStart < end; chunkStart += kChunkBytes) {
+         const std::size_t want = static_cast<std::size_t>(
+            std::min<std::uint64_t>(kChunkBytes, end - chunkStart));
+         if (!read_remote(process, reinterpret_cast<const void *>(chunkStart),
+                chunk.data(), want)) continue;
+         for (std::size_t offset = 0; offset + 8 <= want; offset += 8) {
+            std::uint64_t candidate = 0;
+            std::memcpy(&candidate, chunk.data() + offset, sizeof(candidate));
+            if (candidate < 0x10000 || candidate >= 0x00007FFFFFFFFFFFULL
+                || (candidate & 7) != 0) continue;
+            std::uint64_t vtable = 0;
+            if (!read_remote(process, reinterpret_cast<const void *>(candidate),
+                   &vtable, sizeof(vtable))) continue;
+            if (vtable < client.base || vtable >= imageEnd) continue;
+            float matrix[16]{};
+            if (!read_remote(process, reinterpret_cast<const void *>(candidate + 0x1b0),
+                   matrix, sizeof(matrix))) continue;
+            float fov = 0.0f;
+            if (!camera_dump_extract(matrix, &fov)) continue;
+            *rva_out = chunkStart + offset - client.base;
+            if (view_matrix_out != nullptr) *view_matrix_out = 0x1b0;
+            log("MANUALMAP dump visual-engine rva=0x%llx ptr=0x%llx fov=%.2f\n",
+               static_cast<unsigned long long>(*rva_out),
+               static_cast<unsigned long long>(candidate), fov);
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+} // namespace
+
 // The three entry points below have external linkage: the injector calls them
 // through MSOffsetDump.h.  Everything they use stays in the unnamed namespace
 // above, which is visible here for unqualified lookup.
@@ -3489,6 +3635,10 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    if (d3d11 != nullptr) {
       dump.d3d11Base = d3d11->base;
       dump.d3d11Size = d3d11->size;
+   }
+   if (!discover_visual_engine_rva(process.get(), *client, &dump.visualEngineRva,
+          &dump.visualEngineViewMatrix)) {
+      log("MANUALMAP dump visual-engine=absent\n");
    }
    // The live route, from the client's own bridge page: the slot-33 body publishes
    // the table it is called through, that table's clear entry and the entry the
@@ -3588,7 +3738,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    json += "  \"present_rva\": \"" + hex_value(dump.presentRva) + "\",\n";
    json += "  \"swapchain_object\": \"" + hex_value(dump.swapchainObject) + "\",\n";
    json += "  \"wrapper_object\": \"" + hex_value(dump.wrapperObject) + "\",\n";
-   json += "  \"wrapper_table_rva\": \"" + hex_value(dump.wrapperTableRva) + "\"\n";
+   json += "  \"wrapper_table_rva\": \"" + hex_value(dump.wrapperTableRva) + "\",\n";
+   json += "  \"visual_engine_rva\": \"" + hex_value(dump.visualEngineRva) + "\",\n";
+   json += "  \"visual_engine_view_matrix\": \"" + hex_value(dump.visualEngineViewMatrix) + "\"\n";
    json += "}\n";
    if (!write_text_file(outDirectory / L"offsets.json", json))
       return fail(L"offsets.json could not be written");
@@ -3607,6 +3759,9 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    header += "// The swapchain route: Present and the wrapper's table are build-durable.\n";
    header += "inline constexpr std::uint64_t PresentRva = " + hex_value(dump.presentRva) + ";\n";
    header += "inline constexpr std::uint64_t WrapperTableRva = " + hex_value(dump.wrapperTableRva) + ";\n";
+   header += "// Measured camera: client RVA -> VisualEngine*, and the view-matrix offset.\n";
+   header += "inline constexpr std::uint64_t VisualEngineRva = " + hex_value(dump.visualEngineRva) + ";\n";
+   header += "inline constexpr std::uint64_t VisualEngineViewMatrix = " + hex_value(dump.visualEngineViewMatrix) + ";\n";
    header += "} // namespace prismshade::offsets\n";
    if (!write_text_file(outDirectory / L"offsets.h", header))
       return fail(L"offsets.h could not be written");
@@ -3677,6 +3832,8 @@ bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstri
    if (json_hex(text, "\"swapchain_object\"", &value)) dump.swapchainObject = value;
    if (json_hex(text, "\"wrapper_object\"", &value)) dump.wrapperObject = value;
    if (json_hex(text, "\"wrapper_table_rva\"", &value)) dump.wrapperTableRva = value;
+   if (json_hex(text, "\"visual_engine_rva\"", &value)) dump.visualEngineRva = value;
+   if (json_hex(text, "\"visual_engine_view_matrix\"", &value)) dump.visualEngineViewMatrix = value;
    dump.clientSize = clientSize;
    dump.clientTimestamp = static_cast<std::uint32_t>(clientStamp);
    *out = dump;
@@ -4434,6 +4591,16 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
          } else {
             log("MANUALMAP offsets loaded=0 error=%ls\n", offsetsError.c_str());
          }
+      }
+   }
+   if (offsetsActive && loadedOffsets.visualEngineRva != 0 && argument.bridgeBase != 0) {
+      const std::uint64_t visualEngineRva = loadedOffsets.visualEngineRva;
+      if (write_remote(process,
+             reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase)
+                + ::psbridge::kVisualEngineRva),
+             &visualEngineRva, sizeof(visualEngineRva))) {
+         log("MANUALMAP visual-engine-rva delivered=0x%llx\n",
+            static_cast<unsigned long long>(visualEngineRva));
       }
    }
    // ── trampoline page ──────────────────────────────────────────────────────
@@ -6912,6 +7079,27 @@ bool manual_map_load_library(DWORD pid, const std::filesystem::path &dllPath,
    return loaded != 0;
 }
 
+// Writes the dumped VisualEngine pointer RVA into a freshly allocated bridge
+// page.  Both bring-up routes allocate their own page, so both call this before
+// the stub starts reading the camera block.
+static void deliver_visual_engine_rva(HANDLE process, std::uint8_t *bridge, DWORD pid)
+{
+   if (process == nullptr || bridge == nullptr) return;
+   wchar_t offsetsPath[MAX_PATH * 2]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_OFFSETS",
+      offsetsPath, MAX_PATH * 2);
+   if (length == 0 || length >= MAX_PATH * 2) return;
+   OffsetDump loaded{};
+   std::wstring error;
+   if (!load_offsets(std::filesystem::path(offsetsPath), &loaded, &error)) return;
+   if (!offsets_match_build(loaded, pid) || loaded.visualEngineRva == 0) return;
+   const std::uint64_t rva = loaded.visualEngineRva;
+   if (write_remote(process, bridge + ::psbridge::kVisualEngineRva, &rva, sizeof(rva))) {
+      log("MANUALMAP visual-engine-rva delivered=0x%llx\n",
+         static_cast<unsigned long long>(rva));
+   }
+}
+
 // The stub's own entry, called after any delivery that leaves a real module in the
 // client.  Shared by the cave loader and the loader route so both bring the depth
 // publisher up the same way, and both leave the bridge address where the host can
@@ -6936,6 +7124,7 @@ bool manual_map_bringup_stub(DWORD pid)
                ^ (static_cast<std::uint64_t>(pid) << 32)
                ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
             write_remote(process.get(), bridge + BridgeKeyOffset, &bridgeKey, sizeof(bridgeKey));
+            deliver_visual_engine_rva(process.get(), bridge, pid);
             ManualMapArg argument{};
             argument.structSize = sizeof(ManualMapArg);
             argument.bridgeBase = reinterpret_cast<DWORD64>(bridge);
@@ -7127,6 +7316,7 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
       ^ (static_cast<std::uint64_t>(pid) << 32)
       ^ reinterpret_cast<std::uint64_t>(bridge)) | 1;
    write_remote(process.get(), bridge + BridgeKeyOffset, &bridgeKey, sizeof(bridgeKey));
+   deliver_visual_engine_rva(process.get(), bridge, pid);
    ManualMapArg argument{};
    argument.structSize = sizeof(ManualMapArg);
    argument.bridgeBase = reinterpret_cast<DWORD64>(bridge);
