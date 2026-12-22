@@ -5401,10 +5401,11 @@ static void underui_ps_boundary(ID3D11DeviceContext *context)
    if (graded > 0) {
       underui_set_ack(base, size, 1);
    }
-   // Copy back only a grade produced for this frame.  Pasting the cached
-   // previous grade over a freshly rendered scene made consecutive frames
-   // alternate between two scenes; a missed frame now stays raw instead.
-   if (graded > 0 && gUnderUiGradedValid && gUnderUiAckValue != 0) {
+   // The pre-UI composite is cached after each successful grade.  On a missed
+   // round trip (overlay busy, menu open) copy the last graded composite rather
+   // than leaving the raw frame: the UI pass still draws on top, so the frame
+   // stays graded and only the 3D image can be one request behind.
+   if (gUnderUiGradedValid && gUnderUiAckValue != 0) {
       __try {
          underui_copy_back(context);
       } __except (EXCEPTION_EXECUTE_HANDLER) {

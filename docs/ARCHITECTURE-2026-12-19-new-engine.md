@@ -279,8 +279,9 @@ in the bridge page:
   `kUnderUiAck`.
 - The stub treats a heartbeat older than 500 ms as dead and a zero beat as never live. The
   overlay trusts the ack only while its scene is ready and its heartbeat is current. The ack
-  is sticky: a round-trip timeout keeps it (the stub skips copy-back for that frame instead
-  of pasting a stale cached grade), and only structural failures - ready=0 or a shared/view
+  is sticky: a round-trip timeout keeps it and the stub copies the last graded pre-UI
+  composite for that frame (the UI pass still draws on top, so a missed round trip cannot
+  flash a raw frame), and only structural failures - ready=0 or a shared/view
   rebuild - clear it, so a slow chain cannot flap the overlay between under-UI and over-UI
   grading.
 - The scene handshake is 8 words at `kUnderUiScene`: request frame, done frame, shared
