@@ -4704,6 +4704,12 @@ static int gUnderUiCompositePs = 0;
 static std::uintptr_t gUnderUiBridgeBase = 0;
 static std::uint64_t gUnderUiBridgeSize = 0;
 static bool gUnderUiBridgeRequested = false;
+// One request may be in flight in the overlay while the client keeps running:
+// the client never waits for the chain.  It publishes a frame when the slot is
+// free, collects the finished result from the previous request when done, and
+// always draws the last graded composite while the UI pass runs on top.
+static bool gUnderUiRequestPending = false;
+static std::uint64_t gUnderUiPendingFrame = 0;
 
 static void underui_release_views()
 {
@@ -4754,6 +4760,8 @@ static void underui_release_shared()
    gUnderUiSharedHeight = 0;
    gUnderUiSharedDepthWidth = 0;
    gUnderUiSharedDepthHeight = 0;
+   gUnderUiRequestPending = false;
+   gUnderUiPendingFrame = 0;
 }
 
 static void underui_release_pipeline()
@@ -4778,6 +4786,8 @@ static void underui_release_scene()
    gUnderUiSceneCount = 0;
    gUnderUiCompositePending = false;
    gUnderUiCompositePs = 0;
+   gUnderUiRequestPending = false;
+   gUnderUiPendingFrame = 0;
 }
 
 static void underui_release_all()
@@ -5062,37 +5072,6 @@ static bool underui_ensure_views(ID3D11Device *device, UnderUiScene &scene)
    return true;
 }
 
-static bool underui_wait_done(volatile std::uint64_t *words, std::uint64_t request)
-{
-   // A few milliseconds: this runs on the client's render thread while the
-   // overlay renders a frame, so it must not be the 40 ms hitch it once was.
-   // Eight is enough for the overlay to finish a heavier chain (MXAO + steady)
-   // inside one of its loop passes; the old 3 ms missed those every frame and
-   // the cached-frame fallback then showed the previous scene.
-   LARGE_INTEGER frequency{};
-   if (QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0) {
-      LARGE_INTEGER start{};
-      QueryPerformanceCounter(&start);
-      const std::uint64_t budget = static_cast<std::uint64_t>(frequency.QuadPart) * 8u / 1000u;
-      for (;;) {
-         // >= and not ==: the overlay may finish a later request after this
-         // frame's wait already gave up, and an exact match would then never
-         // be satisfied again - every later frame timing out in turn.
-         if (request != 0 && words[1] >= request) return true;
-         LARGE_INTEGER now{};
-         QueryPerformanceCounter(&now);
-         if (static_cast<std::uint64_t>(now.QuadPart - start.QuadPart) >= budget) return false;
-         Sleep(1);
-      }
-   }
-   const ULONGLONG start = GetTickCount64();
-   for (;;) {
-      if (request != 0 && words[1] >= request) return true;
-      if (GetTickCount64() - start >= 8) return false;
-      Sleep(1);
-   }
-}
-
 static bool underui_copy_back(ID3D11DeviceContext *context)
 {
    if (context == nullptr || gUnderUiDeferred == nullptr || gUnderUiVs == nullptr
@@ -5144,28 +5123,52 @@ static bool underui_copy_back(ID3D11DeviceContext *context)
    return recorded;
 }
 
-static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std::uint64_t size)
+// Move a finished grade from the shared surface into the private cache.  Never
+// waits: the overlay publishes done after releasing the key, and a busy key or
+// an older done word simply means the result is collected on the next present.
+static bool underui_collect_graded(ID3D11DeviceContext *context, std::uintptr_t base,
+   std::uint64_t size)
 {
-   if (context == nullptr || base == 0
+   if (!gUnderUiRequestPending || context == nullptr || base == 0
+       || size < ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)
+       || gUnderUiSharedColour == nullptr || gUnderUiColourMutex == nullptr
+       || gUnderUiGraded == nullptr)
+      return false;
+   auto *words = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUiScene);
+   if (words[1] < gUnderUiPendingFrame) return false;
+   if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return false;
+   context->CopyResource(gUnderUiGraded, gUnderUiSharedColour);
+   gUnderUiColourMutex->ReleaseSync(0);
+   gUnderUiGradedValid = true;
+   gUnderUiRequestPending = false;
+   gUnderUiPendingFrame = 0;
+   return true;
+}
+
+// Publish this frame's pre-UI composite and depth to the overlay.  Only one
+// request is in flight at a time: while the overlay is still rendering the
+// previous frame the slot stays untouched and the client keeps showing the
+// cached grade, so the client render thread never blocks on the chain.
+static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t base,
+   std::uint64_t size)
+{
+   if (gUnderUiRequestPending || context == nullptr || base == 0
        || size < ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)
        || gUnderUiScene.rtv == nullptr || gUnderUiScene.texture == nullptr
        || gUnderUiScene.depthTexture == nullptr)
-      return 0;
+      return false;
    auto *words = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUiScene);
-   if (words[7] == 0) return 0;
+   if (words[7] == 0) return false;
    ID3D11Device *device = nullptr;
    gUnderUiScene.texture->GetDevice(&device);
-   if (device == nullptr) return 0;
-   if (!underui_ensure_pipeline(device)) return 0;
-   if (!underui_ensure_shared(gUnderUiDevice, gUnderUiScene)) return 0;
-   if (!underui_ensure_views(gUnderUiDevice, gUnderUiScene)) return 0;
+   if (device == nullptr) return false;
+   if (!underui_ensure_pipeline(device)) return false;
+   if (!underui_ensure_shared(gUnderUiDevice, gUnderUiScene)) return false;
+   if (!underui_ensure_views(gUnderUiDevice, gUnderUiScene)) return false;
    if (gUnderUiColourMutex == nullptr || gUnderUiSharedColour == nullptr
        || gUnderUiSharedDepth == nullptr)
-      return 0;
-   if (!gUnderUiColourHeld) {
-      if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return -1;
-      gUnderUiColourHeld = true;
-   }
+      return false;
+   if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return false;
    if (gUnderUiScene.samples > 1
        || gUnderUiScene.format != gUnderUiSharedColourFormat) {
       context->ResolveSubresource(gUnderUiSharedColour, 0, gUnderUiScene.texture, 0,
@@ -5189,8 +5192,7 @@ static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std:
    }
    if (!depthResolved) {
       gUnderUiColourMutex->ReleaseSync(0);
-      gUnderUiColourHeld = false;
-      return 0;
+      return false;
    }
    words[2] = gUnderUiColourHandle;
    words[3] = gUnderUiDepthHandle;
@@ -5201,19 +5203,9 @@ static int underui_grade(ID3D11DeviceContext *context, std::uintptr_t base, std:
    words[0] = request;
    MemoryBarrier();
    gUnderUiColourMutex->ReleaseSync(0);
-   gUnderUiColourHeld = false;
-   if (!underui_wait_done(words, request)) return 0;
-   // Same short budget as the wait: the overlay holds this key only while it
-   // renders, and the cached grade is what is drawn if it is still busy.
-   if (gUnderUiColourMutex->AcquireSync(0, 8) != S_OK) return 0;
-   // The finished frame moves to the private cache under the key, then the key
-   // goes straight back: holding it across frames only made the overlay's own
-   // acquire time out.  The copy-back draw reads the cache, so a frame whose
-   // round trip misses can still show the last graded image.
-   context->CopyResource(gUnderUiGraded, gUnderUiSharedColour);
-   gUnderUiColourMutex->ReleaseSync(0);
-   gUnderUiGradedValid = true;
-   return 1;
+   gUnderUiRequestPending = true;
+   gUnderUiPendingFrame = request;
+   return true;
 }
 
 static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *depth)
@@ -5378,33 +5370,36 @@ static void underui_ps_boundary(ID3D11DeviceContext *context)
    const LONG presents = present_colour_count();
    if (gUnderUiGradedPresent == presents) return;
    if (InterlockedExchange(&gUnderUiGradedPresent, presents) == presents) return;
-   int graded = -1;
    bool ready = false;
+   bool collected = false;
    __try {
       if (size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
          ready = *reinterpret_cast<volatile std::uint64_t *>(
             base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
       }
-      if (ready) graded = underui_grade(context, base, size);
+      if (ready) {
+         collected = underui_collect_graded(context, base, size);
+         underui_publish_frame(context, base, size);
+      }
    } __except (EXCEPTION_EXECUTE_HANDLER) {
-      graded = -1;
+      collected = false;
    }
    if (!ready) {
       InterlockedExchange(&gUnderUiGradedPresent, -1);
       underui_set_ack(base, size, 0);
       return;
    }
-   // A timeout is not a broken round trip: the overlay may simply be busy with
-   // a heavier chain.  The ack stays sticky (as at 060cb4e) and only structural
-   // failures (ready=0, release/rebuild) clear it, so the chain cannot flap
-   // between under-UI and over-UI grading on a slow frame.
-   if (graded > 0) {
+   // The ack only comes up once a real graded result has been collected, so an
+   // ungraded first frame can never be shown with the overlay's chain disabled.
+   // A slower overlay simply leaves the cached grade in place; the ack stays
+   // sticky and only structural failures (ready=0, rebuild) clear it.
+   if (collected && gUnderUiGradedValid) {
       underui_set_ack(base, size, 1);
    }
-   // The pre-UI composite is cached after each successful grade.  On a missed
-   // round trip (overlay busy, menu open) copy the last graded composite rather
-   // than leaving the raw frame: the UI pass still draws on top, so the frame
-   // stays graded and only the 3D image can be one request behind.
+   // The pre-UI composite is cached after each completed grade.  Copy the last
+   // graded composite over this frame's raw one: the UI pass still draws on
+   // top, so the frame stays graded while the next request renders in the
+   // overlay.  The 3D image is at most one request behind.
    if (gUnderUiGradedValid && gUnderUiAckValue != 0) {
       __try {
          underui_copy_back(context);

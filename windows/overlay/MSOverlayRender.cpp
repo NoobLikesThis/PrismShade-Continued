@@ -1819,13 +1819,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // own paired depth, then the interpolated Present cross-fades the two
       // already-processed frames. Depth-reading effects stay aligned because
       // the chain never samples depth for a blended frame.
-      // Under-UI the composited frame is final: a repeat Present would redraw
-      // the same pixels, and blending two composites ghosts the UI, so the
-      // interpolated Present is skipped there.
+      // Frame generation works under-UI too: the raw client composite stays in
+      // postFx[current] (the engine chain is skipped for under-UI) and the
+      // interpolated Present cross-fades the two client frames exactly as the
+      // over-UI path does.
       // The engine path keeps the interpolated Present even when the swapchain
       // Present does not wait: the pacing on that path happens inside the
       // engine's own present, not in the swapchain call.
-      lastInterpolated_ = frameGeneration_ && newColour && !underUi && havePrevious;
+      lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
