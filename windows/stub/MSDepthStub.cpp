@@ -5528,8 +5528,13 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
 // The RVAs move with the client build.  A stale one reads junk, every value
 // below is validated, and a mismatch publishes nothing: the block stays invalid
 // rather than carrying a plausible wrong camera.
-constexpr std::uintptr_t kVisualEnginePointer = 0x8a11808;  // exe RVA -> VisualEngine*
+constexpr std::uintptr_t kVisualEnginePointer = 0x8e87878;  // exe RVA -> VisualEngine* (0.751.0.7511602)
 constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;   // 16 x f32 world-to-clip
+// The pointer RVA moves with the client build.  The constant above is the
+// current build; when it stops validating, scan the image's writable data once
+// for a pointer whose view matrix passes the same camera_extract check.
+static std::uintptr_t gVisualEnginePointerRva = kVisualEnginePointer;
+static bool gVisualEngineScanned = false;
 constexpr std::uintptr_t kMinUserAddress = 0x10000;
 constexpr std::uintptr_t kMaxUserAddress = 0x00007FFFFFFFFFFFULL;
 
@@ -5671,6 +5676,62 @@ static bool camera_extract(const float m[16], float out[17])
    return true;
 }
 
+static bool camera_readable(const void *address)
+{
+   MEMORY_BASIC_INFORMATION info{};
+   if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+   if (info.State != MEM_COMMIT) return false;
+   if ((info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+   return true;
+}
+
+// One-time scan of the image's writable data for the VisualEngine global.  The
+// object's first word is a vtable inside the image and its +0x1b0 matrix must
+// pass camera_extract, which is strict enough to make the hit unique.
+static bool camera_discover_visual_engine_rva(std::uintptr_t moduleBase)
+{
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(moduleBase);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+       || dos->e_lfanew > 0x1000) return false;
+   const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(moduleBase + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE
+       || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+   const std::uintptr_t imageEnd = moduleBase + nt->OptionalHeader.SizeOfImage;
+   const auto *sections = IMAGE_FIRST_SECTION(nt);
+   for (WORD index = 0; index < nt->FileHeader.NumberOfSections; ++index) {
+      const IMAGE_SECTION_HEADER &section = sections[index];
+      if ((section.Characteristics & IMAGE_SCN_MEM_WRITE) == 0
+          || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+      const std::uintptr_t size = section.Misc.VirtualSize;
+      if (size < 8 || size > 64u * 1024u * 1024u) continue;
+      const std::uintptr_t start = moduleBase + section.VirtualAddress;
+      const std::uintptr_t end = start + size;
+      for (std::uintptr_t address = (start + 7) & ~static_cast<std::uintptr_t>(7);
+           address + 8 <= end; address += 8) {
+         const std::uintptr_t candidate =
+            *reinterpret_cast<const volatile std::uintptr_t *>(address);
+         if (candidate < kMinUserAddress || candidate > kMaxUserAddress
+             || (candidate & 7) != 0) continue;
+         if (!camera_readable(reinterpret_cast<const void *>(candidate))) continue;
+         const std::uintptr_t vtable =
+            *reinterpret_cast<const volatile std::uintptr_t *>(candidate);
+         if (vtable < moduleBase || vtable >= imageEnd) continue;
+         if (!camera_readable(reinterpret_cast<const void *>(
+                candidate + kVisualEngineViewMatrix))) continue;
+         float vp[16];
+         const volatile float *source = reinterpret_cast<const volatile float *>(
+            candidate + kVisualEngineViewMatrix);
+         for (int i = 0; i < 16; ++i) vp[i] = source[i];
+         float out[17];
+         if (camera_extract(vp, out)) {
+            gVisualEnginePointerRva = address - moduleBase;
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
 // Reads the matrix and accepts either storage order: a row-major world-to-clip
 // validates as it is, a column-major one validates once transposed.  Anything
 // else publishes nothing.
@@ -5679,29 +5740,42 @@ static bool camera_capture(float out[17])
    const std::uintptr_t moduleBase =
       reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
    if (moduleBase == 0) return false;
-   std::uintptr_t visualEngine = 0;
-   __try {
-      visualEngine = *reinterpret_cast<const std::uintptr_t *>(
-         moduleBase + kVisualEnginePointer);
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      return false;
+   for (int attempt = 0; attempt < 2; ++attempt) {
+      std::uintptr_t visualEngine = 0;
+      __try {
+         visualEngine = *reinterpret_cast<const std::uintptr_t *>(
+            moduleBase + gVisualEnginePointerRva);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+         visualEngine = 0;
+      }
+      if (visualEngine >= kMinUserAddress && visualEngine <= kMaxUserAddress
+          && (visualEngine & 7) == 0) {
+         float vp[16];
+         bool read = false;
+         __try {
+            const volatile float *source = reinterpret_cast<const volatile float *>(
+               visualEngine + kVisualEngineViewMatrix);
+            for (int i = 0; i < 16; ++i) vp[i] = source[i];
+            read = true;
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            read = false;
+         }
+         if (read) {
+            if (camera_extract(vp, out)) return true;
+            float transposed[16];
+            for (int r = 0; r < 4; ++r)
+               for (int c = 0; c < 4; ++c)
+                  transposed[r * 4 + c] = vp[c * 4 + r];
+            if (camera_extract(transposed, out)) return true;
+         }
+      }
+      if (attempt == 0 && !gVisualEngineScanned) {
+         gVisualEngineScanned = true;
+         if (camera_discover_visual_engine_rva(moduleBase)) continue;
+      }
+      break;
    }
-   if (visualEngine < kMinUserAddress || visualEngine > kMaxUserAddress
-       || (visualEngine & 7) != 0) return false;
-   float vp[16];
-   __try {
-      const volatile float *source = reinterpret_cast<const volatile float *>(
-         visualEngine + kVisualEngineViewMatrix);
-      for (int i = 0; i < 16; ++i) vp[i] = source[i];
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      return false;
-   }
-   if (camera_extract(vp, out)) return true;
-   float transposed[16];
-   for (int r = 0; r < 4; ++r)
-      for (int c = 0; c < 4; ++c)
-         transposed[r * 4 + c] = vp[c * 4 + r];
-   return camera_extract(transposed, out);
+   return false;
 }
 
 // Publishes the camera block.  The 17 floats are bracketed by an odd sequence
