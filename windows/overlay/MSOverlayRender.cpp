@@ -1706,9 +1706,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // paired) value instead of being overwritten with the unbound sampler's zero.
    // Client colour carries its paired depth in the colour slot itself; legacy
    // shared-depth readiness must not hide a valid paired view.
-   ID3D11ShaderResourceView *depthBinding = underUi ? nullptr : (clientColour_
+   ID3D11ShaderResourceView *depthBinding = clientColour_
       ? pairedDepthSrv_.Get()
-      : (haveShared ? depthInput : (depthReady ? depthInput : nullptr)));
+      : (haveShared ? depthInput : (depthReady ? depthInput : nullptr));
    const bool keepDepth = depthCopied || depthBinding == nullptr;
    const bool sampleDepth = depthBinding != nullptr && !keepDepth;
    lastDepthSampled_ = sampleDepth;
@@ -1721,7 +1721,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // Scaling paths keep the linear shader.
    const bool pointScene = sourceWidth_ > 0 && sourceHeight_ > 0
       && sourceWidth_ == width_ && sourceHeight_ == height_ && !upscale_ && !downscale_;
-   const bool fullDepthPoint = !underUi && pointScene && clientColour_ && pairedDepthSrv_
+   const bool fullDepthPoint = pointScene && clientColour_ && pairedDepthSrv_
       && depthRectValid_
       && pairedDepthWidth_ == width_ && pairedDepthHeight_ == height_
       && depthRectUV_[0] == 0.0f && depthRectUV_[1] == 0.0f
