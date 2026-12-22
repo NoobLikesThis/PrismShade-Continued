@@ -90,8 +90,7 @@ std::mutex g_log_lock;
 
 // The driver's filter module and PrismShade's own engine are two full-screen
 // chains on the same swapchain; running both pays twice. Withhold the depth
-// attachment while PrismShade effects are on so only one chain does work; the
-// overlay re-exposes it while the Ansel page is actually open.
+// attachment while PrismShade effects are on so only one chain does work.
 void tell_overlay_driver_depth(bool expose) {
    using namespace prismshade::windows;
    const UINT message = RegisterWindowMessageW(OverlayMessage);

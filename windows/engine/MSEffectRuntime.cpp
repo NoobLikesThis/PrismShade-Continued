@@ -3077,7 +3077,8 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       // D32_FLOAT surface. Bind an SRV on it directly, the way ReShade's DEPTH
       // binding samples outputDepthSrv_ directly, instead of copying it every
       // frame into a second texture.
-      const bool can_direct = depth_desc.Format == DXGI_FORMAT_R32_TYPELESS;
+      const bool can_direct = depth_desc.Format == DXGI_FORMAT_R32_TYPELESS
+         || depth_desc.Format == DXGI_FORMAT_D32_FLOAT;
       if (can_direct) {
          if (!depth_direct || depth_srv == nullptr) {
             depth_copy.Reset();

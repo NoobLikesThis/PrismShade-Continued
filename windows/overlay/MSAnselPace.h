@@ -10,8 +10,4 @@ namespace prismshade::windows {
 // the call that patches or restores the module.
 bool pace_ansel(unsigned int refreshHz, void *selfWindow);
 
-// True while NvCamera64 is loaded in this process and the Ansel page (a visible
-// window of this process other than the overlay) is on screen.
-bool ansel_page_visible(void *selfWindow);
-
 } // namespace prismshade::windows

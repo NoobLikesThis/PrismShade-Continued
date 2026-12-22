@@ -176,8 +176,7 @@ public:
    // attachment is left unbound then, so the driver's filter module has nothing
    // to spend its depth passes on. PrismShade's effects still get the client's
    // surface through the add-on's own binding.
-   bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true,
-      bool anselActive = false);
+   bool draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth = true);
    bool check_color();
    bool check_depth();
    // The scene color at one pixel, for the capture control: BGRA bytes.
@@ -293,11 +292,6 @@ private:
    static inline ReleaseTargetsFn releaseTargets_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
-   // Typed D32_FLOAT attachment with no shader binding: the driver's Ansel
-   // depth-presence check rejects an R32_TYPELESS surface as a colour target.
-   // The sampled outputDepth_ is copied into this before each Present.
-   Pointer<ID3D11Texture2D> driverDepth_;
-   Pointer<ID3D11DepthStencilView> driverDepthView_;
    Pointer<ID3D11Texture2D> sharedDepth_;
    Pointer<ID3D11ShaderResourceView> sharedDepthSrv_;
    long sharedError_ = 0;
