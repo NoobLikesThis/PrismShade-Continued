@@ -288,8 +288,16 @@ in the bridge page:
   colour handle, shared depth handle, width, height, colour format, ready. The done word is
   always written after servicing a request, including a failed one, so the client never
   waits on a done that cannot come.
-- The client's done-wait budget is 8 ms (1 ms sleeps) and the overlay polls the request
-  every 0.25 ms; the earlier 40+40 ms sleeps are gone.
+- Under-UI grading is asynchronous: the client publishes one frame (pre-UI composite +
+  scene depth) into the keyed shared surface and never waits for the chain.  On the
+  next present it collects the finished result when the done word advances, publishes
+  again if the slot is free, and copies the cached graded composite under the UI pass.
+  The client render thread therefore never blocks on the overlay; a slow overlay simply
+  repeats the last graded composite and the ack only comes up after the first collected
+  grade.  The bridge worker still polls the request every 0.5 ms.
+- Frame generation runs in under-UI too: the manual post-FX path keeps the raw client
+  composite in its post-FX target (the engine chain is skipped) and cross-fades the two
+  client frames before presenting, with the menu drawn on top.
 - The under-UI scene colour is the display-format pre-UI composite, so the engine's
   scene colour lift (`set_scene_colour_linear`) is only enabled for a linear
   `R10G10B10A2_UNORM` target; display-format targets run display-referred like over-UI.
