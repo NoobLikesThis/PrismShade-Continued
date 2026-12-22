@@ -264,8 +264,15 @@ block and colour block do not agree.
 
 ### 3.6 Under-UI scene service
 
-The stub can grade the 3D scene before Roblox composites its UI, instead of the overlay
-grading the finished frame. The handshake lives in the bridge page:
+The stub grades the client's final pre-UI composite - after Roblox's own post chain
+(bloom, tonemap, anti-aliasing) has drawn into the display-format target and before the
+UI pass - instead of the overlay grading the finished frame. The scene bind records the
+frame depth; the depthless full-size display-format bind after the scene pass becomes
+the candidate composite, and the first `PSSetShader` after it belongs to the composite
+pass while the second is the first UI shader, where the finished composite is graded
+before any UI draw. `patchom` therefore also patches context slot 9 (`PSSetShader`)
+with `DxCachePsHook` through the same live-table write as slot 44. The handshake lives
+in the bridge page:
 
 - The overlay writes `kUnderUi`, its heartbeat (`kUnderUiHeartbeat`, `GetTickCount64` ms),
   the five look floats (`kUnderUiParams`) and `kCameraWanted`; the stub writes
@@ -280,8 +287,11 @@ grading the finished frame. The handshake lives in the bridge page:
   colour handle, shared depth handle, width, height, colour format, ready. The done word is
   always written after servicing a request, including a failed one, so the client never
   waits on a done that cannot come.
-- The client's done-wait budget is 3 ms (1 ms sleeps) and the overlay polls the request
-  every 2 ms; the earlier 40+40 ms sleeps are gone.
+- The client's done-wait budget is 8 ms (1 ms sleeps) and the overlay polls the request
+  every 0.25 ms; the earlier 40+40 ms sleeps are gone.
+- The under-UI scene colour is the display-format pre-UI composite, so the engine's
+  scene colour lift (`set_scene_colour_linear`) is only enabled for a linear
+  `R10G10B10A2_UNORM` target; display-format targets run display-referred like over-UI.
 - Shared depth is created as `R32_TYPELESS` (render target + SRV) and filled with
   `CopyResource` from the typed depth. A single-sample source is never resolved:
   `ResolveSubresource` on it is invalid and silently produced nothing.

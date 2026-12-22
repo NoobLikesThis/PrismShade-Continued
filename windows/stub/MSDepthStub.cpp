@@ -3140,6 +3140,7 @@ struct HostSeed {
    std::uint64_t swapchain;      // the client's live IDXGISwapChain object
    std::uint64_t originalPresent;// its real Present, for the colour detour to forward to
    std::uint64_t originalRsSetViewports; // slot 44, RSSetViewports
+   std::uint64_t originalPs;     // slot 9, PSSetShader
 };
 extern "C" __declspec(dllexport) HostSeed gHostSeed{};
 
@@ -4692,6 +4693,17 @@ static LONG gUnderUiAckGeneration = 0;
 // First tick a zero heartbeat was seen, so an overlay that dies before its first
 // heartbeat cannot keep the feature "fresh" forever.
 static ULONGLONG gUnderUiZeroBeatSince = 0;
+// The under-UI grade now lands on the final composite the client presents:
+// the scene bind supplies the depth, then the full-size display-format target
+// bound after the scene pass is the pre-UI composite.  The composite pass sets
+// its own pixel shader after that bind; the first PSSetShader after the bind is
+// that pass, the second is the first UI shader, which is where the finished
+// composite is graded before any UI draw reaches it.
+static bool gUnderUiCompositePending = false;
+static int gUnderUiCompositePs = 0;
+static std::uintptr_t gUnderUiBridgeBase = 0;
+static std::uint64_t gUnderUiBridgeSize = 0;
+static bool gUnderUiBridgeRequested = false;
 
 static void underui_release_views()
 {
@@ -4764,6 +4776,8 @@ static void underui_release_scene()
    gUnderUiScenePresent = -1;
    gUnderUiGradedPresent = -1;
    gUnderUiSceneCount = 0;
+   gUnderUiCompositePending = false;
+   gUnderUiCompositePs = 0;
 }
 
 static void underui_release_all()
@@ -5294,76 +5308,80 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
    if (depthTexture != nullptr) depthTexture->Release();
 }
 
-static void underui_om(ID3D11DeviceContext *context, UINT count,
-   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth,
-   std::uintptr_t base, std::uint64_t size, bool requested)
+// Replace the colour half of the recorded scene with the full-size display
+// target the client binds after its scene pass; the depth stays the scene depth
+// recorded for this present.  Only called for R8/BGRA8 targets at the depth
+// size, which is what the final pre-UI composite is drawn into.
+static bool underui_record_composite(ID3D11RenderTargetView *rtv)
 {
-   // Deferred contexts only record: the keyed-mutex handshake runs immediately
-   // while copies would land in a command list, so the whole service runs on
-   // the immediate context only (same rule as the colour ring copy).
-   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
-      return;
-   if (!requested) {
-      if (gUnderUiRequestedLast) {
-         gUnderUiRequestedLast = false;
-         underui_release_all();
-      }
-      underui_set_ack(base, size, 0);
-      return;
+   if (rtv == nullptr || !gUnderUiHaveScene || gUnderUiScene.depthTexture == nullptr
+       || gUnderUiScene.depthWidth < 640 || gUnderUiScene.depthHeight < 360)
+      return false;
+   D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+   rtv->GetDesc(&viewDesc);
+   const DXGI_FORMAT format = viewDesc.Format;
+   const bool display = (format == DXGI_FORMAT_R8G8B8A8_UNORM
+      || format == DXGI_FORMAT_B8G8R8A8_UNORM
+      || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+      || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+   if (!display) return false;
+   ID3D11Resource *resource = nullptr;
+   rtv->GetResource(&resource);
+   if (resource == nullptr) return false;
+   ID3D11Texture2D *texture = nullptr;
+   bool valid = false;
+   D3D11_TEXTURE2D_DESC desc{};
+   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
+          reinterpret_cast<void **>(&texture))) && texture != nullptr) {
+      texture->GetDesc(&desc);
+      valid = desc.Width == gUnderUiScene.depthWidth
+         && desc.Height == gUnderUiScene.depthHeight;
    }
-   if (!gUnderUiRequestedLast) {
-      gUnderUiRequestedLast = true;
-      gUnderUiScenePresent = -1;
-      gUnderUiGradedPresent = -1;
-      gUnderUiSceneCount = 0;
+   resource->Release();
+   if (!valid) {
+      if (texture != nullptr) texture->Release();
+      return false;
    }
-   // Per-present state resets here, at the top of the OM path, so a depthless
-   // bind before the new frame's first scene bind can never grade the previous
-   // frame's target or allow a second grade in the same present.
+   if (gUnderUiScene.rtv != nullptr) gUnderUiScene.rtv->Release();
+   if (gUnderUiScene.texture != nullptr) gUnderUiScene.texture->Release();
+   rtv->AddRef();
+   gUnderUiScene.rtv = rtv;
+   gUnderUiScene.texture = texture; // ownership transferred
+   gUnderUiScene.format = desc.Format;
+   gUnderUiScene.viewFormat = viewDesc.Format;
+   gUnderUiScene.width = desc.Width;
+   gUnderUiScene.height = desc.Height;
+   gUnderUiScene.samples = desc.SampleDesc.Count;
+   gUnderUiScene.rect[0] = 0;
+   gUnderUiScene.rect[1] = 0;
+   gUnderUiScene.rect[2] = desc.Width;
+   gUnderUiScene.rect[3] = desc.Height;
+   return true;
+}
+
+// Runs in the PSSetShader detour: the first shader set after the composite
+// target bind belongs to the composite pass itself; the second belongs to the
+// UI pass and executes after the composite draw has filled the target.  Grade
+// there, so Roblox's own post chain has finished and no UI has been drawn yet.
+static void underui_ps_boundary(ID3D11DeviceContext *context)
+{
+   if (!gUnderUiCompositePending || !gUnderUiBridgeRequested || context == nullptr)
+      return;
+   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return;
+   if (++gUnderUiCompositePs < 2)
+      return;
+   gUnderUiCompositePending = false;
+   const std::uintptr_t base = gUnderUiBridgeBase;
+   const std::uint64_t size = gUnderUiBridgeSize;
+   if (base == 0 || size == 0) return;
    const LONG presents = present_colour_count();
-   if (presents != gUnderUiScenePresent) {
-      gUnderUiScenePresent = presents;
-      gUnderUiGradedPresent = -1;
-      gUnderUiSceneCount = 0;
-   }
-   // A release (ring rebuild, resize, view recreation) invalidates whatever the
-   // last ack stood for; the ack can only be written from here.
-   const LONG generation = InterlockedCompareExchange(&gUnderUiReleaseGeneration, 0, 0);
-   if (generation != gUnderUiAckGeneration) {
-      gUnderUiAckGeneration = generation;
-      underui_set_ack(base, size, 0);
-   }
-   if (is_frame_depth(depth, count, targets)) {
-      underui_record_scene(targets[0], depth);
-      return;
-   }
-   if (depth != nullptr || !gUnderUiHaveScene) return;
-   // A depthless bind after at least one scene bind of this present is the
-   // scene boundary.  While fewer than two scene targets have been seen the
-   // bind must also target a display format (an unbind or an intermediate
-   // pass is not the boundary yet); once two scene binds were seen the first
-   // depthless bind - including an unbind - is the boundary, which is the rule
-   // the known-good build used.
-   if (gUnderUiSceneCount < 1) return;
    if (gUnderUiGradedPresent == presents) return;
-   if (gUnderUiSceneCount < 2) {
-      bool display = false;
-      if (count != 0 && targets != nullptr && targets[0] != nullptr) {
-         D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
-         targets[0]->GetDesc(&viewDesc);
-         const DXGI_FORMAT format = viewDesc.Format;
-         display = (format == DXGI_FORMAT_R8G8B8A8_UNORM
-            || format == DXGI_FORMAT_B8G8R8A8_UNORM
-            || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-            || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-      }
-      if (!display) return;
-   }
    if (InterlockedExchange(&gUnderUiGradedPresent, presents) == presents) return;
    int graded = -1;
    bool ready = false;
    __try {
-      if (base != 0 && size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
+      if (size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
          ready = *reinterpret_cast<volatile std::uint64_t *>(
             base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
       }
@@ -5391,6 +5409,95 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
          underui_copy_back(context);
       } __except (EXCEPTION_EXECUTE_HANDLER) {
       }
+   }
+}
+
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCachePsHook(
+   ID3D11DeviceContext *context, ID3D11PixelShader *shader,
+   ID3D11ClassInstance *const *instances, UINT count)
+{
+   if (gShuttingDown == 0) {
+      __try {
+         underui_ps_boundary(context);
+      } __except (EXCEPTION_EXECUTE_HANDLER) {
+      }
+   }
+   const auto original = reinterpret_cast<SetShaderFn>(
+      static_cast<std::uintptr_t>(gHostSeed.originalPs));
+   if (original != nullptr) original(context, shader, instances, count);
+}
+
+static void underui_om(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth,
+   std::uintptr_t base, std::uint64_t size, bool requested)
+{
+   // Deferred contexts only record: the keyed-mutex handshake runs immediately
+   // while copies would land in a command list, so the whole service runs on
+   // the immediate context only (same rule as the colour ring copy).
+   if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      return;
+   if (!requested) {
+      gUnderUiBridgeRequested = false;
+      gUnderUiCompositePending = false;
+      if (gUnderUiRequestedLast) {
+         gUnderUiRequestedLast = false;
+         underui_release_all();
+      }
+      underui_set_ack(base, size, 0);
+      return;
+   }
+   gUnderUiBridgeRequested = true;
+   gUnderUiBridgeBase = base;
+   gUnderUiBridgeSize = size;
+   if (!gUnderUiRequestedLast) {
+      gUnderUiRequestedLast = true;
+      gUnderUiScenePresent = -1;
+      gUnderUiGradedPresent = -1;
+      gUnderUiSceneCount = 0;
+      gUnderUiCompositePending = false;
+      gUnderUiCompositePs = 0;
+   }
+   // Per-present state resets here, at the top of the OM path, so a depthless
+   // bind before the new frame's first scene bind can never grade the previous
+   // frame's target or allow a second grade in the same present.
+   const LONG presents = present_colour_count();
+   if (presents != gUnderUiScenePresent) {
+      gUnderUiScenePresent = presents;
+      gUnderUiGradedPresent = -1;
+      gUnderUiSceneCount = 0;
+      gUnderUiCompositePending = false;
+      gUnderUiCompositePs = 0;
+   }
+   // A release (ring rebuild, resize, view recreation) invalidates whatever the
+   // last ack stood for; the ack can only be written from here.
+   const LONG generation = InterlockedCompareExchange(&gUnderUiReleaseGeneration, 0, 0);
+   if (generation != gUnderUiAckGeneration) {
+      gUnderUiAckGeneration = generation;
+      underui_set_ack(base, size, 0);
+   }
+   if (is_frame_depth(depth, count, targets)) {
+      gUnderUiCompositePending = false;
+      gUnderUiCompositePs = 0;
+      underui_record_scene(targets[0], depth);
+      return;
+   }
+   if (depth != nullptr || !gUnderUiHaveScene) {
+      gUnderUiCompositePending = false;
+      return;
+   }
+   // A display-format full-size depthless bind after the scene pass is the
+   // pre-UI composite target.  Any other bind clears the candidate; only the
+   // last such bind before the PS calls is the one that gets graded.
+   if (gUnderUiSceneCount < 1 || gUnderUiGradedPresent == presents) {
+      gUnderUiCompositePending = false;
+      return;
+   }
+   if (count == 1 && targets != nullptr && targets[0] != nullptr
+       && underui_record_composite(targets[0])) {
+      gUnderUiCompositePending = true;
+      gUnderUiCompositePs = 0;
+   } else {
+      gUnderUiCompositePending = false;
    }
 }
 // ---- measured camera -------------------------------------------------------

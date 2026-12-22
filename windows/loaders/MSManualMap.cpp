@@ -7894,6 +7894,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // recorded from its arguments so dynamic-resolution depth is not left in a
    // corner of a full-size target.
    const std::uint64_t localRs44 = reinterpret_cast<std::uint64_t>(table[44]);
+   // PSSetShader (slot 9): the UI boundary signal for under-UI grading.
+   const std::uint64_t localPs9 = reinterpret_cast<std::uint64_t>(table[9]);
    context->Release();
    device->Release();
    if (localSlot <= localBase || clientD3d11 == 0) {
@@ -7910,6 +7912,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::uint64_t clientClear = clientD3d11 + (localClear - localBase);
    const std::uint64_t moduleRs = localRs44 > localBase
       ? clientD3d11 + (localRs44 - localBase) : 0;
+   const std::uint64_t modulePs = localPs9 > localBase
+      ? clientD3d11 + (localPs9 - localBase) : 0;
 
    Handle process(nt::open_process(pid, PROCESS_VM_OPERATION | PROCESS_VM_READ
       | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION));
@@ -8068,6 +8072,25 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
             }
          }
       }
+      // Restore the PSSetShader slot (slot 9) when this build patched it.
+      if (modulePs != 0 && slotAddress >= slotIndex * 8) {
+         const std::uint64_t psSlot = slotAddress - slotIndex * 8 + 9 * 8;
+         std::uint64_t currentPs = 0;
+         if (read_remote(process.get(), reinterpret_cast<void *>(psSlot), &currentPs, sizeof(currentPs))
+             && currentPs != modulePs) {
+            DWORD psOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(psSlot),
+                   sizeof(modulePs), PAGE_READWRITE, &psOld)) {
+               write_remote(process.get(), reinterpret_cast<void *>(psSlot), &modulePs, sizeof(modulePs));
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(psSlot),
+                  sizeof(modulePs), psOld, &psOld);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(psSlot), sizeof(modulePs));
+               log("PATCHOM restore ps-slot=0x%llx value=0x%llx\n",
+                  static_cast<unsigned long long>(psSlot),
+                  static_cast<unsigned long long>(modulePs));
+            }
+         }
+      }
       // The Present slots are this image's too: leaving them behind would point
       // the client at a stub that a later re-arm replaces, and colour would come
       // from a dead bridge.
@@ -8076,7 +8099,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t unusedOriginal = 0;
       std::vector<std::uint64_t> presentSlots;
       if (find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCachePresentHook", presentRva)) {
-         std::uint64_t previousSeed[6]{};
+         std::uint64_t previousSeed[7]{};
          if (read_remote(process.get(), reinterpret_cast<void *>(imageBase + seedRva),
                 previousSeed, sizeof(previousSeed))) {
             previousPresent = previousSeed[4];
@@ -8112,6 +8135,9 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const bool skipRsView = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_RSVIEW", isolate, 8) != 0;
    const bool haveRsHook = !skipRsView && find_export_rva(
       laidOut.data(), laidOut.size(), nt, "DxCacheRsSetViewports", rsHookRva);
+   DWORD psHookRva = 0;
+   const bool havePsHook = find_export_rva(
+      laidOut.data(), laidOut.size(), nt, "DxCachePsHook", psHookRva);
    std::uintptr_t bridge = 0;
    DWORD bridgeBytes = 0;
    const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
@@ -8122,7 +8148,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       // A re-arm can run while the hook is already live.  If a scan found no table
       // (slot 8 is now our body), the forward address has to be carried over:
       // zeroing it under a live hook answers E_FAIL on the next Present.
-      std::uint64_t previousSeed[6]{};
+      std::uint64_t previousSeed[7]{};
       const bool haveSeed = read_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), previousSeed, sizeof(previousSeed));
       previousChain = haveSeed && previousSeed[3] != 0;
@@ -8130,9 +8156,11 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          : haveSeed ? previousSeed[4] : 0;
       const std::uint64_t rsForward = moduleRs != 0 ? moduleRs
          : haveSeed ? previousSeed[5] : 0;
-      const std::uint64_t seed[6] = { static_cast<std::uint64_t>(bridge),
+      const std::uint64_t psForward = modulePs != 0 ? modulePs
+         : haveSeed ? previousSeed[6] : 0;
+      const std::uint64_t seed[7] = { static_cast<std::uint64_t>(bridge),
          static_cast<std::uint64_t>(bridgeBytes), original,
-         haveSeed ? previousSeed[3] : 0, forward, rsForward };
+         haveSeed ? previousSeed[3] : 0, forward, rsForward, psForward };
       seedWritten = write_remote(process.get(),
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
@@ -8164,6 +8192,37 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
                   static_cast<unsigned long long>(moduleRs), rsWritten ? 1U : 0U);
             } else {
                log("PATCHOM rs-slot protect-failed err=%lu\n", GetLastError());
+            }
+         }
+      }
+   }
+   // Slot 9 (PSSetShader): the under-UI UI boundary.  Same live-table write as
+   // slot 44, only after the seed carries its forward address.
+   if (haveBridge && seedWritten && havePsHook && modulePs != 0
+       && slotAddress >= slotIndex * 8) {
+      const std::uint64_t psSlot = slotAddress - slotIndex * 8 + 9 * 8;
+      const std::uint64_t psHook = static_cast<std::uint64_t>(imageBase) + psHookRva;
+      std::uint64_t currentPs = 0;
+      if (read_remote(process.get(), reinterpret_cast<void *>(psSlot), &currentPs, sizeof(currentPs))) {
+         if (currentPs == psHook) {
+            log("PATCHOM ps-slot already-patched slot=0x%llx\n",
+               static_cast<unsigned long long>(psSlot));
+         } else {
+            DWORD psOld = 0;
+            if (VirtualProtectEx(process.get(), reinterpret_cast<void *>(psSlot),
+                   sizeof(psHook), PAGE_READWRITE, &psOld)) {
+               const bool psWritten = write_remote(process.get(),
+                  reinterpret_cast<void *>(psSlot), &psHook, sizeof(psHook));
+               DWORD psRestored = 0;
+               VirtualProtectEx(process.get(), reinterpret_cast<void *>(psSlot),
+                  sizeof(psHook), psOld, &psRestored);
+               FlushInstructionCache(process.get(), reinterpret_cast<void *>(psSlot), sizeof(psHook));
+               log("PATCHOM ps-slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
+                  static_cast<unsigned long long>(psSlot),
+                  static_cast<unsigned long long>(psHook),
+                  static_cast<unsigned long long>(modulePs), psWritten ? 1U : 0U);
+            } else {
+               log("PATCHOM ps-slot protect-failed err=%lu\n", GetLastError());
             }
          }
       }
