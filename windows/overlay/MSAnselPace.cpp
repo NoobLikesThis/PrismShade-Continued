@@ -94,6 +94,12 @@ void write_slot(ULONG_PTR *slot, ULONG_PTR value)
 
 } // namespace
 
+bool ansel_page_visible(void *selfWindow)
+{
+   if (GetModuleHandleW(L"NvCamera64.dll") == nullptr) return false;
+   return ansel_page_open(static_cast<HWND>(selfWindow));
+}
+
 bool pace_ansel(unsigned int refreshHz, void *selfWindow)
 {
    HMODULE module = GetModuleHandleW(L"NvCamera64.dll");

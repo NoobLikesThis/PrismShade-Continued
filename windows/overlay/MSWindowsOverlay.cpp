@@ -77,8 +77,10 @@ static bool pacingChanged = false;
 static UINT outputHeight = 0;
 // Whether the frame's depth attachment is offered to the driver's own
 // post-processing. PrismShade's effects and the driver's filters are both
-// full-screen chains on this swapchain, so only one of them runs at a time.
-static bool driverDepthExposed = true;
+// full-screen chains on this swapchain, so only one of them runs at a time;
+// the driver gets depth while effects are off or the Ansel page is open.
+static bool driverDepthExposed = false;
+static bool anselPageOpen = false;
 // One notice per process, not one per frame.
 static bool depthNoticeLogged = false;
 static OverlayFrameCounters counters;
@@ -1036,8 +1038,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
       }
       // Ansel's page sets its own pace; re-point its waits at the display period
-      // once a second, so it is patched as soon as the module appears.
+      // once a second, so it is patched as soon as the module appears. The page
+      // presence also gates driver depth exposure: only while the page is open
+      // may the driver chain sample depth alongside PrismShade's own chain.
       {
+         static ULONGLONG anselPageAt = 0;
+         const ULONGLONG anselPageNow = GetTickCount64();
+         if (anselPageAt == 0 || anselPageNow - anselPageAt >= 250) {
+            anselPageAt = anselPageNow;
+            const bool open = ansel_page_visible(window);
+            if (open != anselPageOpen) {
+               anselPageOpen = open;
+               if (log != nullptr) {
+                  std::fprintf(log, "ANSEL page=%s\n", open ? "open" : "closed");
+                  std::fflush(log);
+               }
+            }
+         }
          static ULONGLONG anselPaceAt = 0;
          const ULONGLONG anselNow = GetTickCount64();
          if (anselNow - anselPaceAt >= 1000) {
@@ -2056,7 +2073,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
-         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
+         const bool anselExpose = anselPageOpen;
+         const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh,
+            driverDepthExposed || anselExpose, anselExpose);
          {
             static bool ringLogged = false;
             if (renderer->color_ring_live() != ringLogged) {

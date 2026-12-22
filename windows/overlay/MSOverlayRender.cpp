@@ -461,6 +461,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
+   driverDepthView_.Reset();
+   driverDepth_.Reset();
    previousDepth_.Reset();
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
@@ -500,6 +502,20 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    depthSrv.Texture2D.MipLevels = 1;
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
+   // Typed D32_FLOAT depth for the driver's Ansel depth-presence check. A typed
+   // depth + shader-resource texture is invalid, so this one is depth-only and
+   // the sampled outputDepth_ above is copied into it before each Present.
+   {
+      D3D11_TEXTURE2D_DESC driverDescriptor{};
+      driverDescriptor.Width = widthUsed;
+      driverDescriptor.Height = heightUsed;
+      driverDescriptor.MipLevels = driverDescriptor.ArraySize = driverDescriptor.SampleDesc.Count = 1;
+      driverDescriptor.Format = DXGI_FORMAT_D32_FLOAT;
+      driverDescriptor.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+      if (!succeeded(device_->CreateTexture2D(&driverDescriptor, nullptr, driverDepth_.GetAddressOf()))
+          || !succeeded(device_->CreateDepthStencilView(driverDepth_.Get(), &depthView, driverDepthView_.GetAddressOf())))
+         return false;
+   }
    // The frame-back depth lives beside the attachment, same shape so a copy is a
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
@@ -1462,7 +1478,7 @@ void OverlayRender::release_ring_color()
    ringHeld_ = -1;
 }
 
-bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)
+bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth, bool anselActive)
 {
    // Every key taken for this pass is returned on every exit, including a throw
    // from the menu or an engine entry point.
@@ -1765,6 +1781,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    };
 
    const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+   // The driver's Ansel depth check wants a typed D32_FLOAT attachment at
+   // Present. Copy the sampled outputDepth_ into that attachment now and bind
+   // it when depth is exposed; otherwise leave the pipeline depthless.
+   auto prepare_driver_depth = [&]() {
+      ID3D11RenderTargetView *rt = output_.Get();
+      if (rt == nullptr) return;
+      context_->OMSetRenderTargets(1, &rt, nullptr);
+      if (exposeDriverDepth && driverDepth_ != nullptr && driverDepthView_ != nullptr
+          && outputDepth_ != nullptr) {
+         context_->CopyResource(driverDepth_.Get(), outputDepth_.Get());
+         context_->OMSetRenderTargets(1, &rt, driverDepthView_.Get());
+      }
+   };
 
    // Manual post-effect pipeline: run the engine chain once into postFx[current]
    // with this frame's paired depth, then let the frame-generation blend and
@@ -1829,7 +1858,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // The engine path keeps the interpolated Present even when the swapchain
       // Present does not wait: the pacing on that path happens inside the
       // engine's own present, not in the swapchain call.
-      lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
+      lastInterpolated_ = frameGeneration_ && newColour && havePrevious && !anselActive;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -1855,7 +1884,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          prepare_final(0.5f, true);
          context_->Draw(3, 0);
          draw_menu();
-         if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+         prepare_driver_depth();
          const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
          if (SUCCEEDED(interpolated)) ++presented_;
          else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
@@ -1871,7 +1900,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       } else {
          draw_menu();
       }
-      if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+      prepare_driver_depth();
       {
          LARGE_INTEGER presentStart{};
          LARGE_INTEGER presentEnd{};
@@ -1909,7 +1938,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // now runs for client colour too: a cross-fade of a fast pan double-images
    // just the same.
    lastInterpolated_ = waitForRefresh && !underUi && frameGeneration_ && drawFrame_ == nullptr
-      && newColour && previousColorView_ && interpolation_safe();
+      && newColour && previousColorView_ && interpolation_safe() && !anselActive;
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
@@ -1918,7 +1947,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       set_blend(0.5f, false, 1);
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
-      if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+      prepare_driver_depth();
       const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
       if (SUCCEEDED(interpolated)) ++presented_;
       else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
@@ -1927,44 +1956,16 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    }
 
    set_blend(0.0f, sampleDepth, 1);
-   // PrismShade's Generic Depth add-on builds its candidate list from the draws
-   // that touch a depth-stencil, and copies a candidate before clear operations
-   // or fullscreen draws.  One fullscreen triangle writing SV_Depth is invisible
-   // to that heuristic and gets copied before it ever writes, which is why depth
-   // never reached the effects.  Issue the frame as horizontal bands instead:
-   // many depth-using draws, none of them fullscreen.
-   //
-   // The bands partition the viewport, so they do not multiply fill cost. They
-   // do multiply draw submissions, viewport changes and Generic Depth callbacks,
-   // which is why they are reserved for the genuine reconstruction fallback.
+   // The own engine binds depth directly, so the old Generic Depth band trick is
+   // not needed here; one fullscreen draw writes the frame's colour and depth.
    lastDepthCopied_ = depthCopied;
-   lastDepthBands_ = 0;
-   // The bands exist for the driver's Generic Depth discovery only. While
-   // PrismShade's effects are on the attachment is withheld and the add-on binds
-   // our depth view directly, so thirty-two fullscreen draws are pure cost - and
-   // on a machine whose shared depth is rejected they ran every frame, which is
-   // the 2 FPS report. Bands are now reserved for an exposed attachment with a
-   // reconstruction and nothing better to bind.
-   if (depthCopied || haveShared || clientColour_ || depthBinding == nullptr || !exposeDriverDepth) {
-      context_->RSSetViewports(1, &full);
-      context_->Draw(3, 0);
-      lastDepthBands_ = 1;
-   } else {
-      constexpr UINT kDepthBands = 32;
-      for (UINT band = 0; band < kDepthBands; ++band) {
-         const UINT top = static_cast<UINT>((static_cast<UINT64>(band) * height_) / kDepthBands);
-         const UINT bottom = static_cast<UINT>((static_cast<UINT64>(band + 1) * height_) / kDepthBands);
-         if (bottom <= top) continue;
-         const D3D11_VIEWPORT slice{0.0f, static_cast<FLOAT>(top), static_cast<FLOAT>(width_),
-            static_cast<FLOAT>(bottom - top), 0.0f, 1.0f};
-         context_->RSSetViewports(1, &slice);
-         context_->Draw(3, 0);
-         ++lastDepthBands_;
-      }
-   }
-   // The driver only reads a depth attachment at Present; with PrismShade's effects
-   // on it is withheld here, after the shader has filled it.
-   if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+   lastDepthBands_ = 1;
+   context_->RSSetViewports(1, &full);
+   context_->Draw(3, 0);
+   // Unbind the depth attachment before the engine chain runs: it samples this
+   // frame's depth as a shader resource, and the exposed D32 copy is bound just
+   // before Present instead.
+   context_->OMSetRenderTargets(1, &output, nullptr);
    // Frame generation's other half: keep this frame's colour as the previous
    // one for the next interpolated present.  A GPU copy while the key is held;
    // no readback, so the client is never waited on.
@@ -1995,6 +1996,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The ring slot has been sampled for the last time: hand it back before the
    // blocking Present, exactly as the colour slot is handed back above.
    release_ring_color();
+   prepare_driver_depth();
    {
       // Timing only: how long Present itself blocks, split from the shader.
       LARGE_INTEGER presentStart{};

@@ -88,10 +88,10 @@ bool reload_config_if_changed() {
 
 std::mutex g_log_lock;
 
-// The depth attachment stays exposed for the driver's post-processing (Ansel
-// colour + depth): the overlay writes its paired scene depth into that
-// attachment before Present, so Ansel's depth filters keep working even while
-// PrismShade's own effects are on.
+// The driver's filter module and PrismShade's own engine are two full-screen
+// chains on the same swapchain; running both pays twice. Withhold the depth
+// attachment while PrismShade effects are on so only one chain does work; the
+// overlay re-exposes it while the Ansel page is actually open.
 void tell_overlay_driver_depth(bool expose) {
    using namespace prismshade::windows;
    const UINT message = RegisterWindowMessageW(OverlayMessage);
@@ -882,7 +882,7 @@ void effect_runtime::set_effects_state(bool enabled) {
    if (host().runtime != nullptr) {
       host().runtime->set_effects_enabled(enabled);
    }
-   tell_overlay_driver_depth(true);
+   tell_overlay_driver_depth(!enabled);
 }
 
 bool effect_runtime::open_overlay(bool, input_source) {
@@ -932,7 +932,7 @@ void attach(HWND window, ID3D11Device *device, ID3D11DeviceContext *context, MSE
    // A missing or unreadable file leaves the defaults, but it is said in the log
    // instead of looking like a configuration that simply has no keys.
    reload_config_if_changed();
-   tell_overlay_driver_depth(true);
+   tell_overlay_driver_depth(!(runtime != nullptr && runtime->effects_enabled()));
 }
 
 void detach() {
