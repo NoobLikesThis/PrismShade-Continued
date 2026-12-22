@@ -30,7 +30,7 @@ function KitStep({ onChanged, onNext }: { onChanged: () => void; onNext: () => v
          if (loadedKit.dir === null && loadedInfo.kitBeside !== null) {
             void autoApply(loadedInfo.kitBeside);
          }
-      });
+      }).catch((failure: unknown) => setProblem(String(failure)));
    }, []);
 
    async function autoApply(path: string) {
@@ -57,16 +57,17 @@ function KitStep({ onChanged, onNext }: { onChanged: () => void; onNext: () => v
       }
    }
 
-   const found = kit?.dir !== null && kit?.injector === true;
+   const found = kit?.dir != null && kit.injector === true;
 
    return (
       <>
          <h1 className="wizard__title">Find your PrismShade kit</h1>
          <p className="wizard__text">
-            The kit is the folder you extracted from the PrismShade download. It has everything needed to get started, including the menu and starter effects.
+            The kit is the folder you extracted from the PrismShade download. It has everything needed to get started,
+            including the menu and starter effects.
          </p>
          <div className={`check${found ? " check--ok" : problem !== null ? " check--bad" : ""}`}>
-            {found ? <RiCheckLine size={20} aria-hidden="true" /> : <RiFolderOpenLine size={20} aria-hidden="true" />}
+            {found ? <RiCheckLine size={19} aria-hidden="true" /> : <RiFolderOpenLine size={19} aria-hidden="true" />}
             <span>{found ? (kit?.dir ?? "") : (problem ?? "No kit folder chosen yet.")}</span>
          </div>
          <div className="wizard__actions">
@@ -96,7 +97,8 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
    const [installing, setInstalling] = useState(false);
    const [progress, setProgress] = useState<{ message: string; value: number } | null>(null);
    const [error, setError] = useState<string | null>(null);
-   const [kitReady, setKitReady] = useState(true);
+   const [kitReady, setKitReady] = useState<boolean | null>(null);
+   const [catalogLoaded, setCatalogLoaded] = useState(false);
    const installActive = useRef(false);
 
    useEffect(() => {
@@ -106,8 +108,16 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
             if (!response.ok) throw new Error("Could not load the effect catalog.");
             return response.json() as Promise<{ effects: FxEntry[] }>;
          })
-         .then((data) => setCatalog(uniqueEffects(data.effects)))
-         .catch((failure) => { if (!controller.signal.aborted) setError(String(failure)); });
+         .then((data) => {
+            setCatalog(uniqueEffects(data.effects));
+            setCatalogLoaded(true);
+         })
+         .catch((failure) => {
+            if (!controller.signal.aborted) {
+               setError(String(failure));
+               setCatalogLoaded(true);
+            }
+         });
 
       void kitStatus()
          .then((status) => {
@@ -119,7 +129,7 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
             return undefined;
          })
          .catch(() => {
-            // If shaderState fails before kit is ready, keep empty set.
+            setKitReady(false);
          });
 
       return () => controller.abort();
@@ -135,9 +145,11 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
       [catalog, installed, chosenPack],
    );
 
-   const needsDownload = kitReady && chosenPack.id !== "minimal" && chosenStats.missing.length > 0;
+   const loading = kitReady === null || !catalogLoaded;
+   const needsDownload = kitReady === true && chosenPack.id !== "minimal" && chosenStats.missing.length > 0;
 
    async function handleContinue() {
+      if (loading) return;
       if (!needsDownload) {
          onNext();
          return;
@@ -162,8 +174,11 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
          );
          setInstalled((previous) => new Set([...previous, ...response.installed]));
 
-         if (response.failed.length > 0 && response.installed.length === 0) {
-            setError(`Could not download effects (${response.failed[0].reason}). You can retry or skip for now.`);
+         if (response.failed.length > 0) {
+            const installedNote = response.installed.length > 0 ? `${response.installed.length} installed, ` : "";
+            setError(
+               `${installedNote}${response.failed.length} could not be downloaded (${response.failed[0].reason}). You can retry or skip for now.`,
+            );
          } else {
             onNext();
          }
@@ -177,14 +192,28 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
       }
    }
 
+   function moveChoice(event: React.KeyboardEvent<HTMLDivElement>) {
+      if (!["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp"].includes(event.key)) return;
+      event.preventDefault();
+      const current = CURATED_PACKS.findIndex((pack) => pack.id === chosenId);
+      const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1 : -1;
+      const next = (current + step + CURATED_PACKS.length) % CURATED_PACKS.length;
+      setChosenId(CURATED_PACKS[next].id);
+      const buttons = event.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]');
+      buttons[next]?.focus();
+   }
+
+   const percent = progress === null ? 0 : Math.round(progress.value * 100);
+
    return (
       <>
          <h1 className="wizard__title">Pick your starter effects</h1>
          <p className="wizard__text">
-            Choose a curated pack to install right now. Smaller packs compile in just a few seconds — you can always add individual effects later in Shaders.
+            Choose a curated pack to install right now. Smaller packs compile in just a few seconds — you can always add
+            individual effects later in Effects.
          </p>
 
-         <div className="pack-grid" role="radiogroup" aria-label="Starter effect packs">
+         <div className="pack-grid" role="radiogroup" aria-label="Starter effect packs" onKeyDown={moveChoice}>
             {CURATED_PACKS.map((pack) => {
                const stats = packInstallStats(catalog, installed, pack);
                const selected = pack.id === chosenId;
@@ -195,6 +224,7 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
                      type="button"
                      role="radio"
                      aria-checked={selected}
+                     tabIndex={selected ? 0 : -1}
                      disabled={installing}
                      className={`pack-card${selected ? " pack-card--active" : ""}`}
                      onClick={() => setChosenId(pack.id)}
@@ -226,13 +256,13 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
          </div>
 
          {progress !== null ? (
-            <div className="progress-bar pack-progress" role="status" aria-live="polite">
+            <div className="progress-bar pack-progress" role="progressbar" aria-label="Installing starter pack" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent}>
                <div className="progress-bar__head">
                   <span>{progress.message}</span>
-                  <span>{Math.round(progress.value * 100)}%</span>
+                  <span>{percent}%</span>
                </div>
                <div className="progress-bar__track">
-                  <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
+                  <span className="progress-bar__fill" style={{ width: `${percent}%` }} />
                </div>
             </div>
          ) : null}
@@ -250,8 +280,13 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
                   Skip for now
                </button>
             ) : null}
-            <button type="button" className="button button--primary" disabled={installing} onClick={() => void handleContinue()}>
-               {installing ? (
+            <button type="button" className="button button--primary" disabled={installing || loading} onClick={() => void handleContinue()}>
+               {loading ? (
+                  <>
+                     <span className="spinner" aria-hidden="true" />
+                     Loading…
+                  </>
+               ) : installing ? (
                   <>
                      <span className="spinner" aria-hidden="true" />
                      Installing…
@@ -278,7 +313,7 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
    const [bundled, setBundled] = useState(false);
 
    useEffect(() => {
-      void appInfo().then((info) => setBundled(info.bundledKit === true));
+      void appInfo().then((info) => setBundled(info.bundledKit === true)).catch(() => undefined);
    }, []);
 
    const steps = bundled ? BUNDLED_STEPS : FULL_STEPS;
@@ -299,16 +334,17 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
             <>
                <h1 className="wizard__title wizard__title--big">A new look for your next game.</h1>
                <p className="wizard__text">
-                  Welcome to PrismShade. We'll set up your shader effects right here so reflections, bloom and lighting are ready the first time you join a game.
+                  Welcome to PrismShade. We’ll set up your shader effects right here so reflections, bloom and lighting
+                  are ready the first time you join a game.
                </p>
                <p className="wizard__text">
                   {bundled
                      ? "Everything is bundled and ready. Next, pick a starter effect pack."
-                     : "First, let's point PrismShade at your kit folder, then pick a starter effect pack."}
+                     : "First, let’s point PrismShade at your kit folder, then pick a starter effect pack."}
                </p>
                <div className="wizard__actions">
                   <button type="button" className="button button--primary" onClick={next}>
-                     Get started <RiArrowRightLine size={16} aria-hidden="true" />
+                     Get started <RiArrowRightLine size={15} aria-hidden="true" />
                   </button>
                </div>
             </>
@@ -318,16 +354,17 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
          {step === 3 ? (
             <>
                <DrawnCheck />
-               <h1 className="wizard__title wizard__title--big">You're ready.</h1>
+               <h1 className="wizard__title wizard__title--big">You’re ready.</h1>
                <p className="wizard__text">
-                  Click <strong>Start</strong> on Home, then join any <strong>3D experience</strong> in Roblox. Shaders activate automatically once 3D rendering begins.
+                  Press <strong>Start PrismShade</strong> on Home, then join any <strong>3D experience</strong> in Roblox.
+                  Shaders activate automatically once 3D rendering begins.
                </p>
                <p className="wizard__text">
-                  Press <kbd>Home</kbd> (or <kbd>Fn</kbd> + <kbd>Left</kbd> on a Mac keyboard) in-game to open the PrismShade menu and toggle your effects.
+                  Press <kbd>Home</kbd> in-game to open the PrismShade menu and toggle your effects.
                </p>
                <div className="wizard__actions">
                   <button type="button" className="button button--primary" onClick={onDone}>
-                     Let's go
+                     Let’s go
                   </button>
                </div>
             </>

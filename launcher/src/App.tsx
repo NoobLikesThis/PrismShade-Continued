@@ -1,29 +1,38 @@
-import * as Tooltip from "@radix-ui/react-tooltip";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
+   accountName,
    getSettings,
    kitStatus,
    offsetsStatus,
+   playedGames,
+   robloxAccount,
    robloxStatus,
    saveSettings,
    sessionStatus,
+   signInRoblox,
+   signOutRoblox,
    startSession,
    SETTINGS_CHANGED,
    type KitStatus,
    type OffsetsStatus,
+   type RobloxAccount,
    type RobloxStatus,
    type SessionStatus,
    type Settings as SettingsValues,
 } from "./api";
 import { AppearanceProvider } from "./appearance";
+import type { Game } from "./games";
+import { BootSplash } from "./components/BootSplash";
+import { Logo } from "./components/Logo";
 import { Backdrop } from "./components/Shader";
 import { Sidebar, type Page } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
+import { Captures } from "./pages/Captures";
 import { Diagnostics } from "./pages/Diagnostics";
 import { Dlss } from "./pages/Dlss";
-import { Captures } from "./pages/Captures";
+import { Games } from "./pages/Games";
 import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
 import { Settings } from "./pages/Settings";
@@ -32,7 +41,11 @@ import "./snow.js";
 
 declare global {
    interface Window {
-      createSnowOverlay?: (canvas: HTMLCanvasElement) => { setEnabled(on: boolean): void; setPaused(paused: boolean): void };
+      createSnowOverlay?: (canvas: HTMLCanvasElement) => {
+         setEnabled(on: boolean): void;
+         setPaused(paused: boolean): void;
+         rescan(): void;
+      };
    }
 }
 
@@ -40,6 +53,16 @@ const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
 const ROBLOX_POLL_MS = 6000;
 const OFFSETS_POLL_MS = 6000;
+
+const PAGE_LABELS: Record<Page, string> = {
+   home: "Home",
+   games: "Games",
+   shaders: "Effects",
+   dlss: "AI Upscaling",
+   captures: "Captures",
+   diagnostics: "Diagnostics",
+   settings: "Settings",
+};
 
 const EMPTY_KIT: KitStatus = {
    dir: null,
@@ -65,16 +88,21 @@ const EMPTY_SESSION: SessionStatus = {
    reading: { stage: "idle", message: null },
 };
 
-function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T, () => void] {
+function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T, () => void, string | null] {
    const [value, setValue] = useState<T>(initial);
+   const [error, setError] = useState<string | null>(null);
    const loader = useRef(load);
 
    loader.current = load;
 
    const refresh = useCallback(() => {
-      loader.current()
-         .then(setValue)
-         .catch(() => undefined);
+      loader.current().then(
+         (next) => {
+            setValue(next);
+            setError(null);
+         },
+         (failure) => setError(String(failure)),
+      );
    }, []);
 
    useEffect(() => {
@@ -95,27 +123,110 @@ function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T,
       };
    }, [refresh, intervalMs]);
 
-   return [value, refresh];
+   return [value, refresh, error];
 }
 
 export default function App() {
    const [settings, setSettings] = useState<SettingsValues | null>(null);
-   const [page, setPage] = useState<Page>("home");
-   const [kit, refreshKit] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
-   const [session, refreshSession] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
-   const [roblox, refreshRoblox] = usePoll<RobloxStatus | null>(robloxStatus, ROBLOX_POLL_MS, null);
-   const [offsets, refreshOffsets] = usePoll(offsetsStatus, OFFSETS_POLL_MS, EMPTY_OFFSETS);
+   const settingsRef = useRef<SettingsValues | null>(null);
+   const [loadError, setLoadError] = useState<string | null>(null);
+   const [settingsError, setSettingsError] = useState<string | null>(null);
+   const [name, setName] = useState<string | null>(null);
+   const [account, setAccount] = useState<RobloxAccount | null>(null);
+   const [accountBusy, setAccountBusy] = useState(false);
+   const [accountError, setAccountError] = useState<string | null>(null);
+   const [played, setPlayed] = useState<Game[]>([]);
+   const [shaderFocus, setShaderFocus] = useState<string | null>(null);
+   const [page, setPageRaw] = useState<Page>("home");
+   const setPage = useCallback((next: Page) => {
+      setPageRaw(next);
+      if (next !== "shaders") setShaderFocus(null);
+   }, []);
+   const [kit, refreshKit, kitError] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
+   const [session, refreshSession, sessionError] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
+   const [roblox, refreshRoblox, robloxError] = usePoll<RobloxStatus | null>(robloxStatus, ROBLOX_POLL_MS, null);
+   const [offsets, refreshOffsets, offsetsError] = usePoll(offsetsStatus, OFFSETS_POLL_MS, EMPTY_OFFSETS);
    const watcherStarted = useRef(false);
+   const saveSeq = useRef(0);
+
+   settingsRef.current = settings;
+
+   const loadSettings = useCallback(() => {
+      setLoadError(null);
+      void getSettings().then(
+         (loaded) => {
+            setSettings(loaded);
+         },
+         (failure) => {
+            setLoadError(String(failure));
+         },
+      );
+   }, []);
+
+   const reloadSettings = useCallback(() => {
+      void getSettings().then(
+         (loaded) => setSettings(loaded),
+         () => undefined,
+      );
+   }, []);
+
+   const refreshPlayed = useCallback(() => {
+      void playedGames().then(
+         (result) => setPlayed(result.games),
+         () => undefined,
+      );
+   }, []);
+
+   const signIn = useCallback(async () => {
+      if (accountBusy) return;
+      setAccountBusy(true);
+      setAccountError(null);
+      try {
+         const next = await signInRoblox();
+         setAccount(next);
+         refreshPlayed();
+      } catch (failure) {
+         setAccountError(String(failure));
+      } finally {
+         setAccountBusy(false);
+      }
+   }, [accountBusy, refreshPlayed]);
+
+   const signOut = useCallback(async () => {
+      setAccountError(null);
+      try {
+         await signOutRoblox();
+         setAccount(null);
+      } catch (failure) {
+         setAccountError(String(failure));
+      }
+   }, []);
 
    useEffect(() => {
-      void getSettings().then(setSettings);
+      loadSettings();
+      void accountName().then(
+         (value) => setName(value),
+         () => setName("Player"),
+      );
+      void robloxAccount().then(
+         (value) => setAccount(value),
+         () => undefined,
+      );
+      refreshPlayed();
 
       const onChanged = (event: Event) => setSettings((event as CustomEvent<SettingsValues>).detail);
+      // Account changes only through sign-in/sign-out; focus just refreshes the
+      // local play history, whose logs change while the person is in game.
+      const onFocus = () => refreshPlayed();
 
       window.addEventListener(SETTINGS_CHANGED, onChanged);
+      window.addEventListener("focus", onFocus);
 
-      return () => window.removeEventListener(SETTINGS_CHANGED, onChanged);
-   }, []);
+      return () => {
+         window.removeEventListener(SETTINGS_CHANGED, onChanged);
+         window.removeEventListener("focus", onFocus);
+      };
+   }, [loadSettings, refreshPlayed]);
 
    useEffect(() => {
       if (settings === null) {
@@ -129,13 +240,23 @@ export default function App() {
    }, [settings]);
 
    // Snow: one canvas over the whole shell, driven by the launcher's own snow switch.
+   // Reduced motion pauses the canvas even when snow is on.
    const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void } | null>(null);
    useEffect(() => {
       const canvas = document.getElementById("snow-canvas") as HTMLCanvasElement | null;
       if (!canvas || !window.createSnowOverlay) return;
       if (!snowOverlay.current) snowOverlay.current = window.createSnowOverlay(canvas);
-      snowOverlay.current?.setEnabled(!!settings?.snow);
-   }, [settings?.snow]);
+
+      const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+      const apply = () => {
+         snowOverlay.current?.setEnabled(!!settings?.snow);
+         snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches);
+      };
+
+      apply();
+      media.addEventListener("change", apply);
+      return () => media.removeEventListener("change", apply);
+   }, [settings?.snow, settings?.animations]);
 
    const kitReady = kit.dir !== null && kit.injector && kit.overlay;
 
@@ -152,8 +273,21 @@ export default function App() {
    }, [settings, kitReady, session.running.injector, refreshSession]);
 
    const change = useCallback((next: SettingsValues) => {
+      const before = settingsRef.current;
       setSettings(next);
-      void saveSettings(next).then(setSettings);
+      const seq = ++saveSeq.current;
+
+      void saveSettings(next).then(
+         (stored) => {
+            if (seq === saveSeq.current) setSettings(stored);
+         },
+         (failure) => {
+            if (seq === saveSeq.current) {
+               setSettings(before);
+               setSettingsError(`Settings could not be saved: ${String(failure)}`);
+            }
+         },
+      );
    }, []);
 
    const refreshAll = useCallback(() => {
@@ -163,29 +297,79 @@ export default function App() {
       refreshOffsets();
    }, [refreshKit, refreshSession, refreshRoblox, refreshOffsets]);
 
-   if (settings === null) {
-      return null;
-   }
+   const kitChanged = useCallback(() => {
+      refreshAll();
+      reloadSettings();
+   }, [refreshAll, reloadSettings]);
 
-   return (
-      <AppearanceProvider settings={settings}>
-         <MotionConfig reducedMotion={settings.animations === "reduced" ? "always" : "user"}>
-            <Tooltip.Provider delayDuration={350}>
-               <div className="shell">
-                  {settings.onboarded ? <Backdrop /> : null}
-                  <canvas id="snow-canvas" style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }} />
-                  <TitleBar running={session.running.injector} stage={session.reading.stage} />
-                  <div className="shell__body">
+   // A launched game shows up in the player logs a few seconds after Roblox joins.
+   const gameLaunched = useCallback(() => {
+      refreshAll();
+      reloadSettings();
+      refreshPlayed();
+      window.setTimeout(refreshPlayed, 12000);
+   }, [refreshAll, reloadSettings, refreshPlayed]);
+
+   const statusError = kitError ?? sessionError ?? robloxError ?? offsetsError ?? null;
+   const onboardingOpen = settings !== null && !settings.onboarded;
+
+   const content = (
+      <MotionConfig reducedMotion={settings?.animations === "reduced" ? "always" : "user"}>
+         <div className="shell">
+            {settings?.onboarded ? <Backdrop /> : null}
+            <canvas
+               id="snow-canvas"
+               aria-hidden="true"
+               style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }}
+            />
+            <TitleBar
+               pageLabel={PAGE_LABELS[page]}
+               running={session.running.injector}
+               stage={session.reading.stage}
+               accountName={name}
+               account={account}
+               minimal={onboardingOpen}
+               onOpenDiagnostics={() => setPage("diagnostics")}
+               onOpenSettings={() => setPage("settings")}
+            />
+            <div className="shell__stage">
+               <AnimatePresence>
+                  {settings === null && loadError === null ? (
+                     <motion.div
+                        key="boot"
+                        className="boot-layer"
+                        initial={false}
+                        exit={{ opacity: 0 }}
+                        transition={{ duration: 0.35, ease: [0.22, 1, 0.36, 1] }}
+                     >
+                        <BootSplash />
+                     </motion.div>
+                  ) : null}
+               </AnimatePresence>
+
+               {loadError !== null ? (
+                  <div className="boot-error">
+                     <div className="boot-error__card">
+                        <Logo size={44} />
+                        <h1>PrismShade could not open</h1>
+                        <p>{loadError}</p>
+                        <button type="button" className="button button--primary" onClick={loadSettings}>
+                           Try again
+                        </button>
+                     </div>
+                  </div>
+               ) : settings === null ? null : (
+                  <div className="shell__body" inert={onboardingOpen ? true : undefined} aria-hidden={onboardingOpen ? true : undefined}>
                      <Sidebar page={page} onPage={setPage} />
                      <main className="main">
                         <AnimatePresence mode="wait" initial={false}>
                            <motion.div
                               key={page}
                               className="main__page"
-                              initial={{ opacity: 0, y: 8 }}
+                              initial={{ opacity: 0, y: 6 }}
                               animate={{ opacity: 1, y: 0 }}
                               exit={{ opacity: 0, y: -4 }}
-                              transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
                            >
                               {page === "home" ? (
                                  <Home
@@ -193,26 +377,55 @@ export default function App() {
                                     roblox={roblox}
                                     session={session}
                                     offsets={offsets}
-                                    accent={settings.accent}
+                                    settings={settings}
+                                    accountName={name}
+                                    account={account}
+                                    accountBusy={accountBusy}
+                                    accountError={accountError}
+                                    played={played}
+                                    onSignIn={signIn}
+                                    onSignOut={signOut}
                                     onAccent={(accent) => change({ ...settings, accent })}
                                     onRefresh={refreshAll}
+                                    onReloadSettings={reloadSettings}
+                                    onGameLaunched={gameLaunched}
+                                    onOpenPack={(packId) => {
+                                       setShaderFocus(packId);
+                                       setPage("shaders");
+                                    }}
                                     onNavigate={setPage}
                                     autoBootRoblox={settings.autoLaunchRoblox}
+                                    statusError={statusError}
+                                 />
+                              ) : page === "games" ? (
+                                 <Games
+                                    account={account}
+                                    accountBusy={accountBusy}
+                                    accountError={accountError}
+                                    played={played}
+                                    onSignIn={signIn}
+                                    onPlayed={gameLaunched}
+                                    onRefreshPlayed={refreshPlayed}
                                  />
                               ) : page === "shaders" ? (
-                                 <Shaders kitDir={kit.dir} />
+                                 <Shaders kitDir={kit.dir} focusPack={shaderFocus} />
                               ) : page === "dlss" ? (
                                  <Dlss kitDir={kit.dir} />
                               ) : page === "captures" ? (
                                  <Captures />
                               ) : page === "diagnostics" ? (
-                                 <Diagnostics kit={kit} session={session} />
+                                 <Diagnostics kit={kit} session={session} statusError={statusError} />
                               ) : (
                                  <Settings
                                     settings={settings}
                                     kit={kit}
+                                    account={account}
+                                    accountBusy={accountBusy}
+                                    accountError={accountError}
+                                    onSignIn={signIn}
+                                    onSignOut={signOut}
                                     onChange={change}
-                                    onKitChanged={refreshAll}
+                                    onKitChanged={kitChanged}
                                     onRestartOnboarding={() => change({ ...settings, onboarded: false })}
                                  />
                               )}
@@ -220,23 +433,35 @@ export default function App() {
                         </AnimatePresence>
                      </main>
                   </div>
-                  <AnimatePresence>
-                     {!settings.onboarded ? (
-                        <Onboarding
-                           key="onboarding"
-                           settings={settings}
-                           onChange={change}
-                           onKitChanged={refreshAll}
-                           onDone={() => {
-                              setPage("home");
-                              change({ ...settings, onboarded: true });
-                           }}
-                        />
-                     ) : null}
-                  </AnimatePresence>
+               )}
+
+               <AnimatePresence>
+                  {settings !== null && !settings.onboarded ? (
+                     <Onboarding
+                        key="onboarding"
+                        settings={settings}
+                        onChange={change}
+                        onKitChanged={kitChanged}
+                        onDone={() => {
+                           setPage("home");
+                           change({ ...settings, onboarded: true });
+                        }}
+                     />
+                  ) : null}
+               </AnimatePresence>
+            </div>
+
+            {settingsError !== null ? (
+               <div className="toast" role="alert">
+                  <span>{settingsError}</span>
+                  <button type="button" onClick={() => setSettingsError(null)}>
+                     Dismiss
+                  </button>
                </div>
-            </Tooltip.Provider>
-         </MotionConfig>
-      </AppearanceProvider>
+            ) : null}
+         </div>
+      </MotionConfig>
    );
+
+   return settings === null ? content : <AppearanceProvider settings={settings}>{content}</AppearanceProvider>;
 }

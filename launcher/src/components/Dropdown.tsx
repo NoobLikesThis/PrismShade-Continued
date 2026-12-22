@@ -21,8 +21,6 @@ export interface DropdownGroup {
 interface DropdownProps {
    value: string | null;
    label: string;
-   // Either a flat list or groups; the reference groups its lists by what the rows
-   // belong to, and so does this one.
    options?: readonly DropdownOption[];
    groups?: readonly DropdownGroup[];
    placeholder?: string;
@@ -42,6 +40,7 @@ export function Dropdown({
    const [open, setOpen] = useState(false);
    const [active, setActive] = useState(0);
    const root = useRef<HTMLDivElement | null>(null);
+   const trigger = useRef<HTMLButtonElement | null>(null);
    const id = useId();
 
    const flat: DropdownOption[] = groups.length > 0 ? groups.flatMap((group) => group.options) : [...options];
@@ -54,7 +53,11 @@ export function Dropdown({
          if (root.current !== null && !root.current.contains(event.target as Node)) setOpen(false);
       };
       const onKey = (event: KeyboardEvent) => {
-         if (event.key === "Escape") {
+         if (event.key === "Escape" || event.key === "Tab") {
+            if (event.key === "Escape") {
+               event.stopPropagation();
+               trigger.current?.focus();
+            }
             setOpen(false);
             return;
          }
@@ -69,6 +72,7 @@ export function Dropdown({
             event.preventDefault();
             onChange(flat[Math.min(active, flat.length - 1)].value);
             setOpen(false);
+            trigger.current?.focus();
          }
       };
 
@@ -89,7 +93,8 @@ export function Dropdown({
 
    const row = (option: DropdownOption, index: number) => (
       <button
-         key={option.value}
+         key={`${option.value}:${index}`}
+         id={`${id}-${index}`}
          type="button"
          role="option"
          aria-selected={option.value === value}
@@ -100,6 +105,7 @@ export function Dropdown({
          onClick={() => {
             onChange(option.value);
             setOpen(false);
+            trigger.current?.focus();
          }}
       >
          <span className="dropdown__label">{option.label}</span>
@@ -112,12 +118,14 @@ export function Dropdown({
    return (
       <div className="dropdown" ref={root}>
          <button
+            ref={trigger}
             type="button"
             className="dropdown__button"
             aria-haspopup="listbox"
             aria-expanded={open}
             aria-label={label}
             aria-controls={id}
+            aria-activedescendant={open ? `${id}-${Math.min(active, flat.length - 1)}` : undefined}
             disabled={disabled}
             onClick={openMenu}
          >

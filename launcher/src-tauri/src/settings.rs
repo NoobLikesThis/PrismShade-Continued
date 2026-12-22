@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -76,6 +77,13 @@ impl OutputScale {
 const SETTINGS_REVISION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentGame {
+   pub place_id: u64,
+   pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
    pub onboarded: bool,
@@ -103,6 +111,8 @@ pub struct Settings {
    // Press Start and Roblox boots first - through the bootstrapper when one is
    // installed, so the version and settings the person actually uses come up.
    pub auto_launch_roblox: bool,
+   // Most recent launches from the hub, newest first.
+   pub recent_games: Vec<RecentGame>,
    pub settings_revision: u32,
 }
 
@@ -110,9 +120,9 @@ impl Default for Settings {
    fn default() -> Self {
       Settings {
          onboarded: false,
-         accent: Accent::Christmas,
+         accent: Accent::Blue,
          animated_background: true,
-         snow: true,
+         snow: false,
          animations: Animations::Full,
          quality: Quality::High,
          output_scale: OutputScale::Off,
@@ -123,6 +133,7 @@ impl Default for Settings {
          auto_launch_roblox: false,
          close_roblox_with_app: false,
          roblox_target: None,
+         recent_games: Vec::new(),
          settings_revision: SETTINGS_REVISION,
       }
    }
@@ -140,6 +151,21 @@ impl Settings {
       if !usable {
          self.kit_dir = None;
       }
+
+      let mut seen = HashSet::new();
+      self.recent_games = self
+         .recent_games
+         .into_iter()
+         .filter(|game| game.place_id != 0 && seen.insert(game.place_id))
+         .map(|game| {
+            let name: String = game.name.trim().chars().take(80).collect();
+            RecentGame {
+               place_id: game.place_id,
+               name: name.trim().to_string(),
+            }
+         })
+         .take(8)
+         .collect();
 
       self
    }
@@ -278,5 +304,73 @@ mod tests {
       settings.save(&file).unwrap();
 
       assert_eq!(Settings::load(&file), settings);
+   }
+
+   #[test]
+   fn defaults_are_blue_without_snow_and_sanitized() {
+      let defaults = Settings::default();
+
+      assert_eq!(defaults.accent, Accent::Blue);
+      assert!(!defaults.snow);
+      assert!(defaults.recent_games.is_empty());
+      assert_eq!(defaults.settings_revision, SETTINGS_REVISION);
+      assert_eq!(defaults.clone().sanitized(), defaults);
+   }
+
+   #[test]
+   fn old_files_without_recent_games_load_an_empty_list() {
+      let folder = scratch("recent-legacy");
+      let file = folder.join("Settings.json");
+
+      fs::write(&file, r#"{"onboarded":true,"settingsRevision":2}"#).unwrap();
+
+      assert!(Settings::load(&file).recent_games.is_empty());
+   }
+
+   #[test]
+   fn recent_games_round_trip() {
+      let folder = scratch("recent-round-trip");
+      let file = folder.join("Settings.json");
+      let settings = Settings {
+         recent_games: vec![
+            RecentGame { place_id: 4924922222, name: "Brookhaven RP".to_string() },
+            RecentGame { place_id: 142823291, name: "Murder Mystery 2".to_string() },
+         ],
+         ..Settings::default()
+      };
+
+      settings.save(&file).unwrap();
+      let loaded = Settings::load(&file);
+
+      assert_eq!(loaded.recent_games, settings.recent_games);
+      let text = fs::read_to_string(&file).unwrap();
+      assert!(text.contains("\"recentGames\""));
+      assert!(text.contains("\"placeId\""));
+   }
+
+   #[test]
+   fn recent_games_are_trimmed_deduped_and_capped() {
+      let long = "  ".to_string() + &"a".repeat(120);
+      let mut recent = vec![
+         RecentGame { place_id: 0, name: "Dropped".to_string() },
+         RecentGame { place_id: 1, name: "  First  ".to_string() },
+         RecentGame { place_id: 2, name: long },
+         RecentGame { place_id: 1, name: "Duplicate".to_string() },
+      ];
+      for place_id in 3..=12 {
+         recent.push(RecentGame { place_id, name: format!(" Game {place_id} ") });
+      }
+      let cleaned = Settings { recent_games: recent, ..Settings::default() }.sanitized();
+
+      assert_eq!(cleaned.recent_games.len(), 8);
+      assert_eq!(cleaned.recent_games[0], RecentGame { place_id: 1, name: "First".to_string() });
+      assert_eq!(cleaned.recent_games[1], RecentGame { place_id: 2, name: "a".repeat(80) });
+      assert_eq!(cleaned.recent_games[2], RecentGame { place_id: 3, name: "Game 3".to_string() });
+      assert_eq!(cleaned.recent_games[7], RecentGame { place_id: 8, name: "Game 8".to_string() });
+      assert!(cleaned.recent_games.iter().all(|game| game.place_id != 0));
+      assert_eq!(
+         cleaned.recent_games.iter().map(|game| game.place_id).collect::<HashSet<_>>().len(),
+         8
+      );
    }
 }

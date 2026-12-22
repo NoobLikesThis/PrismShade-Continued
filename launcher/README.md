@@ -6,17 +6,42 @@ the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture p
 
 ## What it does
 
-- Home shows the state of the kit, PrismShade, the add-on, Roblox and the watcher, with one button
-  for the next step: choose the kit folder, get PrismShade, start, open the overlay.
-- Effects uses the supplied 2,049-entry JSON catalog, grouped into 62 GitHub collections.
-  Select individual effects, a collection, search matches, or the entire catalog.
+- The shell is a dark gaming hub: a top bar with live session status and the linked account, an
+  icon rail, and real sections for Home, Games, Effects, AI Upscaling, Captures, Diagnostics and
+  Settings.
+- Home is the hub: a status hero with the primary action, a **Continue playing** shelf built from
+  Roblox player logs on this PC, live Popular/Trending shelves from Roblox's public explore feed,
+  quick effect packs, and a right rail with the Roblox account card, a featured game, the setup
+  checklist and the in-game Home key hint.
+- Games lists the account's real played history first, then live explore categories with search,
+  launch-by-card and an open-by-ID/`roblox.com/games/...` link field. Launching starts or reuses
+  the PrismShade session, opens Roblox's official `roblox://placeId=` link, and records the recent
+  game.
+- **Roblox account linking:** Sign in opens Roblox's own login page in a private, isolated Tauri
+  webview (`roblox-login`, not in any capability). The `.ROBLOSECURITY` cookie is read once to
+  confirm the profile and then dropped; only `{ userId, username, displayName }` is stored in
+  `roblox-account.json` and the avatar is fetched as a PNG data URL. Sign out removes the profile.
+- **Play history:** `played_games` parses confirmed joins from the newest Roblox `*_Player_*.log`
+  files in `%LOCALAPPDATA%\Roblox\logs` (skipping crash/studio/oversized logs), merges them into
+  `%LOCALAPPDATA%\PrismShade\played-history.json` so older sessions survive log rotation, then
+  enriches the newest entries with public Roblox names, creators, player counts and icons.
+- Effects uses the supplied 2,049-entry JSON catalog, grouped into 62 GitHub collections, plus
+  quick packs. Select individual effects, a collection, search matches, or the entire catalog.
   Selections keep their source identity, including repeated filenames.
-- Diagnostics tails the newest watcher log and opens the logs folder.
-- Settings sets the accent, shader quality, animations and the kit folder, and opens the kit's
-  presets and effects folders.
-- The welcome tour finds the kit and checks PrismShade.
+- Sharpness, Frame generation, Snow, Animated background, Animations, Launcher visuals and accent
+  colour all persist through `save_settings`; the accent seed feeds the launcher, `Session.ini`
+  and the in-game menu.
+- Captures lists recordings, lets each take pick a preset, renders again at a chosen height,
+  opens/reveals the take and asks before deleting.
+- Diagnostics tails the newest overlay and controller logs with readable status lines, copies the
+  log, and opens the kit/log folders.
+- The welcome tour finds the kit, picks a starter effect pack and reaches the in-game Home key
+  step; the bundled installer build skips folder selection.
+- A short starfield boot splash shows while settings load, and a recovery card with Retry appears
+  if settings cannot be read.
 
-Depth effects cannot work on window capture, and Home says so.
+Preview extras: `?preview=ready|waiting|rendering|failed|setup|noengine|limited|onboarding` and
+`&unlinked=1` for the account link state.
 
 ## Single-EXE delivery
 

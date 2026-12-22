@@ -64,6 +64,15 @@ describe("heroFor", () => {
       expect(hero.text).toContain("window capture reservation");
       expect(hero.canStop).toBe(true);
    });
+
+   it("reports outdated offsets as a warning instead of offering Start", () => {
+      const hero = heroFor(FULL_KIT, session(false, "idle"), false, true);
+
+      expect(hero.tone).toBe("warn");
+      expect(hero.kicker).toBe("Offsets out of date");
+      expect(hero.action.kind).toBe("none");
+      expect(hero.text).toContain("Update offsets");
+   });
 });
 
 describe("stepsFor", () => {
@@ -85,5 +94,13 @@ describe("stepsFor", () => {
       const steps = stepsFor({ ...FULL_KIT, nvidia: true, engine: false }, null, session(false, "idle"));
 
       expect(steps.find((step) => step.id === "engine")?.state).toBe("wait");
+   });
+
+   it("marks the session step as a warning while offsets are outdated", () => {
+      const steps = stepsFor(FULL_KIT, { install: { client: "C:\\x.exe", launchers: [] }, running: [] }, session(false, "idle"), true);
+
+      const step = steps.find((entry) => entry.id === "session");
+      expect(step?.state).toBe("warn");
+      expect(step?.detail).toContain("Offsets");
    });
 });

@@ -15,12 +15,12 @@ export interface Appearance {
 
 // Dark mesh colours per accent, from the deepest to the brightest, for the shader backdrop.
 export const PALETTES: Record<Accent, readonly [string, string, string, string]> = {
-   christmas: ["#071710", "#133a24", "#a82433", "#0b2418"],
-   blue: ["#050b1e", "#0c2260", "#1b4fb8", "#0a1640"],
-   violet: ["#0b0720", "#241a68", "#4a37b8", "#150f40"],
-   teal: ["#031518", "#08414a", "#0f8379", "#06262c"],
-   rose: ["#16060f", "#521832", "#a02a5c", "#2a0c1b"],
-   amber: ["#150c03", "#563508", "#a96f10", "#2a1a06"],
+   christmas: ["#08110d", "#12281c", "#541822", "#07100c"],
+   blue: ["#050812", "#0b1838", "#173c8a", "#081226"],
+   violet: ["#08061a", "#1a1448", "#3b2e94", "#0f0b2c"],
+   teal: ["#031110", "#08302e", "#0f5e56", "#05201e"],
+   rose: ["#130810", "#3a1426", "#742a48", "#1e0a14"],
+   amber: ["#110b04", "#3a260c", "#75501a", "#1c1206"],
 };
 
 const AppearanceContext = createContext<Appearance>({ accent: "blue", animated: true, backdrop: true, light: false, quality: "high" });

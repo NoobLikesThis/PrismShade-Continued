@@ -1,6 +1,5 @@
 import * as Switch from "@radix-ui/react-switch";
 import * as ToggleGroup from "@radix-ui/react-toggle-group";
-import * as Tooltip from "@radix-ui/react-tooltip";
 import { motion } from "motion/react";
 import { useId } from "react";
 
@@ -57,12 +56,12 @@ export function Segmented<T extends string>({ value, label, options, onChange }:
 }
 
 export const ACCENTS: readonly { value: Accent; label: string }[] = [
-   { value: "christmas", label: "Christmas" },
    { value: "blue", label: "Blue" },
-   { value: "violet", label: "Violet" },
    { value: "teal", label: "Teal" },
    { value: "rose", label: "Rose" },
    { value: "amber", label: "Amber" },
+   { value: "violet", label: "Violet" },
+   { value: "christmas", label: "Christmas" },
 ];
 
 interface AccentPickerProps {
@@ -88,6 +87,7 @@ export function AccentPicker({ value, onChange }: AccentPickerProps) {
                value={accent.value}
                aria-label={accent.label}
                data-accent={accent.value}
+               title={accent.label}
             >
                {accent.value === value ? (
                   <motion.span
@@ -100,24 +100,5 @@ export function AccentPicker({ value, onChange }: AccentPickerProps) {
             </ToggleGroup.Item>
          ))}
       </ToggleGroup.Root>
-   );
-}
-
-interface TipProps {
-   label: string;
-   children: React.ReactElement;
-   side?: "top" | "right" | "bottom" | "left";
-}
-
-export function Tip({ label, children, side = "bottom" }: TipProps) {
-   return (
-      <Tooltip.Root delayDuration={350}>
-         <Tooltip.Trigger asChild>{children}</Tooltip.Trigger>
-         <Tooltip.Portal>
-            <Tooltip.Content className="tip" side={side} sideOffset={8}>
-               {label}
-            </Tooltip.Content>
-         </Tooltip.Portal>
-      </Tooltip.Root>
    );
 }

@@ -8,6 +8,7 @@ const SCENES = [
    { name: "setup", label: "No kit" },
    { name: "noengine", label: "No engine" },
    { name: "limited", label: "Limited engine" },
+   { name: "onboarding", label: "Tour" },
 ] as const;
 
 // Only shown in the browser preview, where there is no real app to restart.

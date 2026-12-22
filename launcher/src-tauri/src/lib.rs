@@ -1,8 +1,10 @@
+mod account_window;
 mod captures;
 mod control;
 mod depth;
 mod dlss5;
 mod elevation;
+mod games;
 #[cfg(feature = "spoof")]
 mod guard;
 mod kit;
@@ -11,6 +13,9 @@ mod offsets;
 mod payload;
 mod processes;
 mod roblox;
+mod roblox_account;
+mod roblox_activity;
+mod roblox_played;
 mod settings;
 mod shaders;
 
@@ -23,7 +28,7 @@ use crate::kit::KitStatus;
 use crate::logs::Reading;
 use crate::processes::Running;
 use crate::roblox::Install;
-use crate::settings::{Accent, Settings};
+use crate::settings::{Accent, RecentGame, Settings};
 
 /// Called before Tauri starts: the children the kit launches inherit this
 /// process token, so this is the one place elevation has to happen.
@@ -157,11 +162,145 @@ fn account_name() -> String {
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String> {
-   let clean = settings.sanitized();
+   let mut clean = settings.sanitized();
+
+   // kit_dir is owned by set_kit_dir, which writes the file directly. A UI snapshot
+   // captured before the folder picker resolved must not clear or revert it.
+   if let Ok(existing) = load_settings(&app) {
+      clean.kit_dir = existing.kit_dir;
+   }
 
    clean.save(&settings_file(&app)?)?;
 
    Ok(clean)
+}
+
+fn web_url(url: &str) -> Option<&str> {
+   let url = url.trim();
+   if url.contains('\0') {
+      return None;
+   }
+   let rest = url
+      .strip_prefix("https://")
+      .or_else(|| url.strip_prefix("http://"))?;
+   (!rest.is_empty() && !rest.starts_with('/')).then_some(url)
+}
+
+#[cfg(windows)]
+fn shell_open(target: &str) -> Result<(), String> {
+   use windows_sys::Win32::UI::Shell::ShellExecuteW;
+   use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+   let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+   let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+   let result = unsafe {
+      ShellExecuteW(
+         std::ptr::null_mut(),
+         operation.as_ptr(),
+         file.as_ptr(),
+         std::ptr::null(),
+         std::ptr::null(),
+         SW_SHOWNORMAL,
+      )
+   };
+
+   // The shell reports success as a value greater than 32.
+   if result as isize > 32 {
+      Ok(())
+   } else {
+      Err("the shell could not open that target".to_string())
+   }
+}
+
+#[cfg(not(windows))]
+fn shell_open(_target: &str) -> Result<(), String> {
+   Err("opening links only works on Windows".to_string())
+}
+
+#[tauri::command]
+async fn games_feed(force: bool) -> games::GamesFeed {
+   tauri::async_runtime::spawn_blocking(move || games::feed(force))
+      .await
+      .unwrap_or_else(|_| games::fallback_feed())
+}
+
+#[tauri::command]
+async fn roblox_account(app: AppHandle) -> Option<roblox_account::RobloxAccount> {
+   tauri::async_runtime::spawn_blocking(move || roblox_account::account(&app))
+      .await
+      .ok()
+      .flatten()
+}
+
+#[tauri::command]
+async fn sign_in_roblox(app: AppHandle) -> Result<roblox_account::RobloxAccount, String> {
+   account_window::sign_in_with_roblox(&app).await
+}
+
+#[tauri::command]
+fn sign_out_roblox(app: AppHandle) -> Result<(), String> {
+   roblox_account::sign_out(&app)
+}
+
+#[tauri::command]
+async fn played_games() -> roblox_played::RecentGames {
+   tauri::async_runtime::spawn_blocking(roblox_played::recent_games)
+      .await
+      .unwrap_or_else(|_| roblox_played::RecentGames { games: Vec::new() })
+}
+
+fn remember_recent_game(app: &AppHandle, place_id: u64, name: &str) {
+   let result = (|| -> Result<(), String> {
+      let file = settings_file(app)?;
+      let mut settings = load_settings(app)?;
+      let trimmed: String = name.trim().chars().take(80).collect();
+      let trimmed = trimmed.trim();
+      let game = RecentGame {
+         place_id,
+         name: if trimmed.is_empty() {
+            "Roblox game".to_string()
+         } else {
+            trimmed.to_string()
+         },
+      };
+
+      settings.recent_games.retain(|recent| recent.place_id != place_id);
+      settings.recent_games.insert(0, game);
+      settings.recent_games.truncate(8);
+      settings.sanitized().save(&file)
+   })();
+
+   if let Err(error) = result {
+      eprintln!("play_game: the recent game was not saved: {error}");
+   }
+}
+
+#[tauri::command]
+async fn play_game(app: AppHandle, place_id: u64, name: String) -> Result<(), String> {
+   if place_id == 0 {
+      return Err("That is not a valid Roblox game.".to_string());
+   }
+
+   let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+   if roblox::detect(&local).client.is_none() {
+      return Err("Roblox isn't installed for this account yet.".to_string());
+   }
+
+   if !begin_session(&app).await? {
+      return Err("Offsets are out of date. Close Roblox, press Update offsets, then try again.".to_string());
+   }
+
+   shell_open(&format!("roblox://placeId={place_id}")).map_err(|_| {
+      "Roblox did not accept the launch link. Open Roblox and start the game from its own page.".to_string()
+   })?;
+   remember_recent_game(&app, place_id, &name);
+   Ok(())
+}
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+   let url = web_url(&url).ok_or_else(|| "only http and https links can be opened".to_string())?;
+   shell_open(url)
 }
 
 #[tauri::command]
@@ -219,10 +358,7 @@ async fn roblox_status(app: AppHandle) -> Result<RobloxStatus, String> {
 
 #[tauri::command]
 async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
-   let dir = match payload::kit() {
-      Some(embedded) => Some(embedded),
-      None => load_settings(&app)?.kit_dir.map(PathBuf::from),
-   };
+   let dir = kit_dir(&app).ok();
 
    tauri::async_runtime::spawn_blocking(move || {
       let overlay = dir.as_deref().and_then(kit::overlay_name).unwrap_or("overlay.exe");
@@ -246,7 +382,11 @@ async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
 }
 
 #[tauri::command]
-async fn start_session(app: AppHandle) -> Result<(), String> {
+async fn start_session(app: AppHandle) -> Result<bool, String> {
+   begin_session(&app).await
+}
+
+async fn begin_session(app: &AppHandle) -> Result<bool, String> {
    // A declined UAC prompt used to leave the launcher running unelevated: the
    // overlay and the window capture work, and the depth host then fails with
    // STATUS_ACCESS_DENIED opening Roblox - a dead end that looked like a bug in
@@ -260,7 +400,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    if !elevation::is_elevated() {
       eprintln!("elevation: running without administrator; depth may be unavailable");
    }
-   let dir = kit_dir(&app)?;
+   let dir = kit_dir(app)?;
    let status = kit::inspect(Some(&dir));
 
    if !status.injector || !status.overlay {
@@ -276,7 +416,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
       .map_err(|error| error.to_string())?;
    if offsets.outdated {
       show_offsets_popup();
-      return Ok(());
+      return Ok(false);
    }
 
    // The scanner walks every process on the machine, so it runs off the command
@@ -307,7 +447,7 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
    // Both are self-healed here rather than left to Task Manager.
    clear_stale_overlays(&dir, &running);
 
-   let settings = load_settings(&app)?;
+   let settings = load_settings(app)?;
    write_session_file(&dir, &settings);
 
    // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
@@ -328,14 +468,14 @@ async fn start_session(app: AppHandle) -> Result<(), String> {
 
    if running.injector {
       open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
-      return Ok(());
+      return Ok(true);
    }
 
    let started = control::start_watcher(&dir, settings.close_roblox_with_app);
    if started.is_ok() {
       open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
    }
-   started
+   started.map(|()| true)
 }
 
 // Closes any overlay that is not this kit's own file, and any whose last session
@@ -562,9 +702,11 @@ fn capture_set_preset(path: String, preset: String) -> Result<(), String> {
 // Renders a take again through the kit's own renderer. Height 0 keeps the take's
 // size, which is what a plain re-encode is; anything else resamples into it.
 #[tauri::command]
-fn capture_render(app: AppHandle, path: String, height: u32) -> Result<String, String> {
+async fn capture_render(app: AppHandle, path: String, height: u32) -> Result<String, String> {
    let dir = kit_dir(&app)?;
-   captures::render(&dir, &path, height)
+   tauri::async_runtime::spawn_blocking(move || captures::render(&dir, &path, height))
+      .await
+      .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -618,16 +760,32 @@ fn shader_state(app: AppHandle) -> Result<Vec<String>, String> {
    Ok(shaders::list_installed(&dir))
 }
 
+fn place_folder(dir: &Path, place: &str) -> Option<PathBuf> {
+   match place {
+      "kit" => Some(dir.to_path_buf()),
+      "logs" => Some(dir.join("logs")),
+      "shaders" => Some(dir.join("prismshade-shaders")),
+      "presets" => {
+         let presets = dir.join("presets");
+         if presets.is_dir() {
+            Some(presets)
+         } else {
+            let legacy = dir.join("prismshade-presets");
+            if legacy.is_dir() {
+               Some(legacy)
+            } else {
+               Some(dir.to_path_buf())
+            }
+         }
+      }
+      _ => None,
+   }
+}
+
 #[tauri::command]
 fn open_place(app: AppHandle, place: String) -> Result<(), String> {
    let dir = kit_dir(&app)?;
-   let target = match place.as_str() {
-      "kit" => dir,
-      "logs" => dir.join("logs"),
-      "shaders" => dir.join("prismshade-shaders"),
-      "presets" => dir.join("presets"),
-      _ => return Err("unknown place".to_string()),
-   };
+   let target = place_folder(&dir, &place).ok_or_else(|| "unknown place".to_string())?;
 
    if !target.is_dir() {
       return Err(format!("{} does not exist yet.", target.display()));
@@ -755,6 +913,13 @@ pub fn run() {
          roblox_targets,
          get_settings,
          save_settings,
+         games_feed,
+         roblox_account,
+         sign_in_roblox,
+         sign_out_roblox,
+         played_games,
+         play_game,
+         open_url,
          kit_status,
          set_kit_dir,
          roblox_status,
@@ -790,4 +955,43 @@ pub fn run() {
             let _ = payload::discard();
          }
       });
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn only_http_and_https_urls_are_allowed() {
+      assert_eq!(web_url("https://github.com/example/repo"), Some("https://github.com/example/repo"));
+      assert_eq!(web_url("  http://example.com/path  "), Some("http://example.com/path"));
+      assert_eq!(web_url("http://"), None);
+      assert_eq!(web_url("https:///path"), None);
+      assert_eq!(web_url("javascript:alert(1)"), None);
+      assert_eq!(web_url("file:///C:/Windows/System32/calc.exe"), None);
+      assert_eq!(web_url("https://example.com/\0extra"), None);
+   }
+
+   #[test]
+   fn presets_place_uses_the_existing_folder_and_falls_back_to_the_kit_root() {
+      let folder = std::env::temp_dir().join(format!("prismshade-place-test-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&folder);
+      std::fs::create_dir_all(&folder).unwrap();
+
+      assert_eq!(place_folder(&folder, "presets"), Some(folder.clone()));
+      assert_eq!(place_folder(&folder, "kit"), Some(folder.clone()));
+      assert_eq!(place_folder(&folder, "logs"), Some(folder.join("logs")));
+      assert_eq!(place_folder(&folder, "shaders"), Some(folder.join("prismshade-shaders")));
+      assert_eq!(place_folder(&folder, "nope"), None);
+
+      let legacy = folder.join("prismshade-presets");
+      std::fs::create_dir_all(&legacy).unwrap();
+      assert_eq!(place_folder(&folder, "presets"), Some(legacy));
+
+      let current = folder.join("presets");
+      std::fs::create_dir_all(&current).unwrap();
+      assert_eq!(place_folder(&folder, "presets"), Some(current));
+
+      let _ = std::fs::remove_dir_all(&folder);
+   }
 }

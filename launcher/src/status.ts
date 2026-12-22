@@ -39,7 +39,7 @@ function engineMissing(kit: KitStatus): boolean {
 }
 
 // What the big card on Home says and offers, from what the launcher can see right now.
-export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false): Hero {
+export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false, offsetsOutdated = false): Hero {
    if (kit.dir === null || !kit.injector) {
       return {
          tone: "idle",
@@ -74,6 +74,17 @@ export function heroFor(kit: KitStatus, session: SessionStatus, autoBoot = false
    }
 
    const { running, reading } = session;
+
+   if (offsetsOutdated) {
+      return {
+         tone: "warn",
+         kicker: "Offsets out of date",
+         text: "Roblox updated, so the saved offsets no longer match. Press Update offsets, then start again — Roblox can stay open.",
+         action: { kind: "none", label: "Offsets out of date" },
+         canStop: running.injector,
+         energy: 0.2,
+      };
+   }
 
    if (!running.injector) {
       return {
@@ -184,7 +195,7 @@ const ADDON_TEXT: Record<KitStatus["addon"], string> = {
 };
 
 // The checklist on Home, each line with what to do when it is not done.
-export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: SessionStatus): Step[] {
+export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: SessionStatus, offsetsOutdated = false): Step[] {
    const steps: Step[] = [];
    const ready = kitReady(kit);
 
@@ -241,12 +252,14 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
    steps.push({
       id: "session",
       title: "PrismShade is running",
-      detail: running.injector
-         ? running.overlay
-            ? "PrismShade is connected to the game."
-            : "PrismShade is waiting for the game, then opens the overlay automatically."
-         : "Not started.",
-      state: running.injector ? "ok" : "wait",
+      detail: offsetsOutdated
+         ? "Offsets are out of date. Update them before starting a session."
+         : running.injector
+           ? running.overlay
+              ? "PrismShade is connected to the game."
+              : "PrismShade is waiting for the game, then opens the overlay automatically."
+           : "Not started.",
+      state: offsetsOutdated ? "warn" : running.injector ? "ok" : "wait",
       action: null,
    });
 

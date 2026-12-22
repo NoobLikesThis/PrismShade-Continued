@@ -1,14 +1,20 @@
-import { RiCheckLine, RiDownloadLine, RiExternalLinkLine, RiSearchLine, RiSparklingLine } from "@remixicon/react";
+import {
+   RiCheckLine,
+   RiDownloadLine,
+   RiExternalLinkLine,
+   RiSearchLine,
+   RiSparklingLine,
+} from "@remixicon/react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { installShaders, shaderState, type InstallResult } from "../api";
+import { installShaders, openUrl, shaderState, type InstallResult } from "../api";
 import { effectKey, effectPath, groupEffects, selectEffects, selectionState, uniqueEffects, type EffectGroup, type FxEntry } from "../effects";
 import { CURATED_PACKS, packInstallStats, type CuratedPack } from "../packs";
 
 export { effectKey, uniqueEffects } from "../effects";
 
-export function Shaders({ kitDir }: { kitDir: string | null }) {
+export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; focusPack?: string | null }) {
    const [catalog, setCatalog] = useState<FxEntry[]>([]);
    const [catalogError, setCatalogError] = useState("");
    const [query, setQuery] = useState("");
@@ -31,6 +37,14 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
          .catch((error) => { if (active) setStateError(String(error)); });
       return () => { active = false; };
    }, [kitDir]);
+
+   useEffect(() => {
+      if (focusPack === null) return;
+      const node = document.querySelector<HTMLElement>(`[data-pack="${focusPack}"]`);
+      if (node === null) return;
+      const reduced = document.documentElement.dataset.motion === "reduced" || window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      node.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+   }, [focusPack, catalog.length]);
 
    useEffect(() => {
       const controller = new AbortController();
@@ -58,6 +72,10 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
 
    function choose(entries: FxEntry[], checked: boolean) {
       setSelected((previous) => selectEffects(previous, entries, checked));
+   }
+
+   function openLink(url: string) {
+      void openUrl(url).catch((error) => setStateError(String(error)));
    }
 
    async function installEntries(picked: FxEntry[], label: string) {
@@ -99,38 +117,60 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
       await installEntries(stats.missing, pack.title);
    }
 
-   if (!kitDir) return (
-      <div className="prefs effects-page">
-         <h1 className="page-title">Find your look</h1>
-         <div className="banner banner--bad">Choose the kit folder in Settings before installing effects.</div>
-      </div>
-   );
+   if (!kitDir) {
+      return (
+         <div className="page-frame effects-page">
+            <header className="page-header">
+               <div className="page-header__text">
+                  <h1 className="page-title">Effects</h1>
+                  <p className="page-subtitle">Shape the look of every game with PrismShade’s own effect engine.</p>
+               </div>
+            </header>
+            <div className="banner banner--bad">Choose the kit folder in Settings before installing effects.</div>
+         </div>
+      );
+   }
 
    return (
-      <div className="prefs effects-page">
-         <div className="page-head">
-            <h1 className="page-title">Find your look</h1>
-            <p className="page-meta">Pick a few effects, a whole collection, or everything.</p>
-         </div>
+      <div className="page-frame effects-page">
+         <header className="page-header">
+            <div className="page-header__text">
+               <h1 className="page-title">Effects</h1>
+               <p className="page-subtitle">Pick a quick pack, or build your own list from the community library.</p>
+            </div>
+            <div className="page-header__actions">
+               <span className="pill">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
+            </div>
+         </header>
 
-         <section className="prefs__section effects-starter">
-            <h2>Ready to use</h2>
-            <p className="muted">These effects come with PrismShade. Press Home in game to try them.</p>
-            <div className="starter-effects"><span>Color grading</span><span>Sharpen</span><span>Vignette</span></div>
+         <section className="fx-section" aria-label="Built-in effects">
+            <div className="builtin-strip">
+               <span className="fx-chip">Color grading</span>
+               <span className="fx-chip">Sharpen</span>
+               <span className="fx-chip">Vignette</span>
+               <p>These come with PrismShade. Press Home in-game to try them.</p>
+            </div>
          </section>
 
-         <section className="prefs__section" aria-label="Quick shader packs">
-            <div className="effects-heading">
-               <h2>Quick packs</h2>
-               <span className="muted">Curated for fast shader compilation</span>
+         <section className="fx-section" aria-label="Quick effect packs">
+            <div className="section-head">
+               <div className="section-head__text">
+                  <h2 className="section-title">Quick packs</h2>
+                  <span className="section-meta">Curated for fast shader compilation</span>
+               </div>
             </div>
-            <p className="muted">Install just the essentials in one click instead of hundreds of unused shaders.</p>
-            <div className="pack-grid pack-grid--compact">
-               {CURATED_PACKS.filter((pack) => pack.collections.length > 0).map((pack) => {
+            <p className="fx-lede">Install just the essentials in one click instead of hundreds of unused shaders.</p>
+            <div className="pack-grid pack-grid--cols">
+               {CURATED_PACKS.map((pack) => {
+                  const builtIn = pack.collections.length === 0;
                   const stats = packInstallStats(catalog, installed, pack);
-                  const allInstalled = stats.total > 0 && stats.missing.length === 0;
+                  const allInstalled = !builtIn && stats.total > 0 && stats.missing.length === 0;
                   return (
-                     <div key={pack.id} className={`pack-card pack-card--static${allInstalled ? " pack-card--done" : ""}`}>
+                     <div
+                        key={pack.id}
+                        data-pack={pack.id}
+                        className={`pack-card pack-card--static${allInstalled || builtIn ? " pack-card--done" : ""}${focusPack === pack.id ? " pack-card--focus" : ""}`}
+                     >
                         <div className="pack-card__head">
                            <span className="pack-card__title">
                               {pack.id === "essentials" ? <RiSparklingLine size={15} aria-hidden="true" /> : null}
@@ -140,6 +180,8 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                               <span className="pack-card__badge pack-card__badge--ok">
                                  <RiCheckLine size={12} aria-hidden="true" /> Installed
                               </span>
+                           ) : builtIn ? (
+                              <span className="pack-card__badge">{pack.compileHint}</span>
                            ) : pack.badge ? (
                               <span className="pack-card__badge">{pack.badge}</span>
                            ) : null}
@@ -149,19 +191,28 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
                            {pack.highlights.map((tag) => <span key={tag}>{tag}</span>)}
                         </div>
                         <div className="pack-card__foot">
-                           <span className="muted">{pack.compileHint}</span>
-                           <button
-                              type="button"
-                              className={`button button--small${allInstalled ? "" : " button--primary"}`}
-                              disabled={installing || allInstalled || stats.missing.length === 0}
-                              onClick={() => void installPack(pack)}
-                           >
-                              {allInstalled ? (
-                                 <><RiCheckLine size={13} aria-hidden="true" /> Ready</>
-                              ) : (
-                                 <><RiDownloadLine size={13} aria-hidden="true" /> Install {stats.missing.length} files</>
-                              )}
-                           </button>
+                           {builtIn ? (
+                              <>
+                                 <span className="muted">No download needed</span>
+                                 <span className="pill pill--good"><RiCheckLine size={11} aria-hidden="true" /> Always on</span>
+                              </>
+                           ) : (
+                              <>
+                                 <span className="muted">{pack.compileHint}</span>
+                                 <button
+                                    type="button"
+                                    className={`button button--small${allInstalled ? "" : " button--primary"}`}
+                                    disabled={installing || allInstalled || stats.missing.length === 0}
+                                    onClick={() => void installPack(pack)}
+                                 >
+                                    {allInstalled ? (
+                                       <><RiCheckLine size={13} aria-hidden="true" /> Ready</>
+                                    ) : (
+                                       <><RiDownloadLine size={13} aria-hidden="true" /> Install {stats.missing.length} files</>
+                                    )}
+                                 </button>
+                              </>
+                           )}
                         </div>
                      </div>
                   );
@@ -169,60 +220,87 @@ export function Shaders({ kitDir }: { kitDir: string | null }) {
             </div>
          </section>
 
-         <section className="prefs__section" aria-label="Community effect collections">
-            <div className="effects-heading">
-               <h2>Explore collections</h2>
-               <span className="muted">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
+         <section className="fx-section" aria-label="Community effect collections">
+            <div className="section-head">
+               <div className="section-head__text">
+                  <h2 className="section-title">Explore collections</h2>
+                  <span className="section-meta">{groups.length} GitHub collections</span>
+               </div>
             </div>
-            <p className="muted">Grouped by their GitHub project. Downloaded effects keep their shared headers and textures. No separate setup.</p>
-            <p className="effects-note">Licenses and compatibility vary by project. Scene depth comes from inside the client and is on for every session, so depth-reading effects such as ambient occlusion and reflections work as they were written.</p>
+            <p className="fx-lede">
+               Grouped by their GitHub project. Downloaded effects keep their shared headers and textures, with no
+               separate setup. Licenses and compatibility vary by project. Scene depth comes from inside the client, so
+               depth-reading effects such as ambient occlusion and reflections work as they were written.
+            </p>
 
-            <div className="search">
-               <RiSearchLine size={16} aria-hidden="true" />
-               <input type="search" placeholder="Search effects or collections" aria-label="Search community effects" value={query} onChange={(event) => setQuery(event.target.value)} />
+            <div className="fx-toolbar">
+               <label className="search">
+                  <RiSearchLine size={16} aria-hidden="true" />
+                  <input
+                     type="search"
+                     placeholder="Search effects or collections"
+                     aria-label="Search community effects"
+                     value={query}
+                     onChange={(event) => setQuery(event.target.value)}
+                  />
+               </label>
             </div>
-            <fieldset className="effects-selection" disabled={installing || catalog.length === 0}>
+
+            <fieldset className="fx-selection" disabled={installing || catalog.length === 0}>
                <SelectionCheckbox label={`Select all ${effectCount.toLocaleString()} effects`} state={selectionState(selected, catalog)} onChange={(checked) => choose(catalog, checked)} />
                {q && matches.length > 0 ? <button className="button button--small" type="button" onClick={() => choose(matches, true)}>Select {matches.length.toLocaleString()} matches</button> : null}
                <button className="button button--small" type="button" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>Clear selection</button>
             </fieldset>
-            <p className="effects-selection-count" role="status">{selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}{selected.size > 200 ? " · Large selections compile much slower — Quick packs above are faster." : ""}</p>
+
+            <p className="fx-selection-count" role="status">
+               {selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}{selected.size > 200 ? " · Large selections compile much slower — Quick packs above are faster." : ""}
+            </p>
             {catalogError ? <div className="banner banner--bad" role="alert">{catalogError}</div> : null}
             {stateError ? <div className="banner banner--bad" role="alert">Could not read installed effects: {stateError}</div> : null}
             {catalog.length === 0 && !catalogError ? <p className="muted" role="status">Loading collections…</p> : null}
             {catalog.length > 0 && visibleGroups.length === 0 ? <p className="muted">No effects or collections match this search.</p> : null}
-            <fieldset className="effects-groups" disabled={installing}>
+
+            <fieldset className="fx-collections" disabled={installing}>
                {visibleGroups.map(({ group, matches }) => (
-                  <Collection key={group.id} group={group} matches={matches} query={q} selected={selected} installed={installed} choose={choose} />
+                  <Collection
+                     key={group.id}
+                     group={group}
+                     matches={matches}
+                     query={q}
+                     selected={selected}
+                     installed={installed}
+                     choose={choose}
+                     openLink={openLink}
+                  />
                ))}
             </fieldset>
-         </section>
 
-         <div className="effects-install">
-            <button type="button" className="play" disabled={selected.size === 0 || installing} onClick={() => void install()}>
-               {installing ? <span className="spinner" aria-hidden="true" /> : <RiDownloadLine size={18} aria-hidden="true" />}
-               {installing ? `Installing ${selected.size.toLocaleString()} effects…` : selected.size ? `Install ${selected.size.toLocaleString()} effect${selected.size === 1 ? "" : "s"}` : "Select effects to install"}
-            </button>
-            {progress !== null ? (
-               <div className="progress-bar" role="status" aria-live="polite">
-                  <div className="progress-bar__head">
-                     <span>{progress.message}</span>
-                     <span>{Math.round(progress.value * 100)}%</span>
+            <div className="fx-install-bar">
+               <button type="button" className="play-button" disabled={selected.size === 0 || installing} onClick={() => void install()}>
+                  {installing ? <span className="spinner" aria-hidden="true" /> : <RiDownloadLine size={16} aria-hidden="true" />}
+                  {installing ? `Installing ${selected.size.toLocaleString()} effects…` : selected.size ? `Install ${selected.size.toLocaleString()} effect${selected.size === 1 ? "" : "s"}` : "Select effects to install"}
+               </button>
+               {progress !== null ? (
+                  <div className="progress-bar" role="status" aria-live="polite">
+                     <div className="progress-bar__head">
+                        <span>{progress.message}</span>
+                        <span>{Math.round(progress.value * 100)}%</span>
+                     </div>
+                     <div className="progress-bar__track">
+                        <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
+                     </div>
                   </div>
-                  <div className="progress-bar__track">
-                     <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
-                  </div>
-               </div>
+               ) : null}
+               {result ? <span role="status">{result.installed.length} installed{result.failed.length ? ` · ${result.failed.length} failed` : ""}</span> : null}
+            </div>
+            {result?.installed.length ? <p className="fx-hint">In game, press Home and choose Reload effects to load the new files.</p> : null}
+            {result?.failed.length ? (
+               <details className="effects-errors" open>
+                  <summary>Some effects could not be installed. Your failed selections are kept for retry.</summary>
+                  <ul>{result.failed.map((failure, index) => <li key={index}>{failure.name}: {failure.reason}</li>)}</ul>
+               </details>
             ) : null}
-            {result ? <span role="status">{result.installed.length} installed{result.failed.length ? ` · ${result.failed.length} failed` : ""}</span> : null}
-         </div>
-         {result?.installed.length ? <p className="muted">In game, press Home and choose Reload effects to load the new files.</p> : null}
-         {result?.failed.length ? (
-            <details className="effects-errors" open>
-               <summary>Some effects could not be installed. Your failed selections are kept for retry.</summary>
-               <ul>{result.failed.map((failure, index) => <li key={index}>{failure.name}: {failure.reason}</li>)}</ul>
-            </details>
-         ) : null}
+         </section>
       </div>
    );
 }
@@ -233,13 +311,14 @@ function SelectionCheckbox({ label, state, onChange }: { label: string; state: "
    return <label className="effects-check"><input ref={ref} type="checkbox" checked={state === "all"} aria-checked={state === "some" ? "mixed" : state === "all"} onChange={(event) => onChange(event.target.checked)} />{label}</label>;
 }
 
-function Collection({ group, matches, query, selected, installed, choose }: {
+function Collection({ group, matches, query, selected, installed, choose, openLink }: {
    group: EffectGroup;
    matches: FxEntry[];
    query: string;
    selected: Set<string>;
    installed: Set<string>;
    choose: (entries: FxEntry[], checked: boolean) => void;
+   openLink: (url: string) => void;
 }) {
    const [expanded, setExpanded] = useState(false);
    const [limit, setLimit] = useState(60);
@@ -247,24 +326,28 @@ function Collection({ group, matches, query, selected, installed, choose }: {
    const count = group.effects.filter((entry) => selected.has(effectKey(entry))).length;
    const open = !!query || expanded;
    return (
-      <section className="prefs__card effects-group" aria-label={`${group.id} collection`}>
-         <div className="effects-group__heading">
+      <section className="fx-collection" aria-label={`${group.id} collection`}>
+         <div className="fx-collection__head">
             <SelectionCheckbox label={`Select collection ${group.id}`} state={selectionState(selected, group.effects)} onChange={(checked) => choose(group.effects, checked)} />
-            <a href={group.url} target="_blank" rel="noreferrer" className="icon-button icon-button--small" aria-label={`Open ${group.id} on GitHub`}><RiExternalLinkLine size={15} aria-hidden="true" /></a>
+            <button type="button" className="icon-button icon-button--small" aria-label={`Open ${group.id} on GitHub`} onClick={() => openLink(group.url)}>
+               <RiExternalLinkLine size={15} aria-hidden="true" />
+            </button>
          </div>
-         <button className="effects-group__expand" type="button" aria-expanded={open} onClick={() => setExpanded(!expanded)} disabled={!!query}>
+         <button className="fx-collection__expand" type="button" aria-expanded={open} onClick={() => setExpanded(!expanded)} disabled={!!query}>
             <span>{query ? `${matches.length} matching · ` : ""}{group.effects.length} effects{count ? ` · ${count} selected` : ""}</span>
             <span>{open ? "Hide effects" : "Browse effects"}</span>
          </button>
-         {open ? <div className="effects-group__list">
+         {open ? <div className="fx-collection__list">
             {matches.slice(0, limit).map((entry) => (
-               <div className="prefs__row effects-row" key={effectKey(entry)}>
+               <div className="fx-row" key={effectKey(entry)}>
                   <SelectionCheckbox label={entry.name} state={selected.has(effectKey(entry)) ? "all" : "none"} onChange={(checked) => choose([entry], checked)} />
                   {installed.has(effectPath(entry)) ? <span className="pill pill--good"><RiCheckLine size={10} aria-hidden="true" /> installed</span> : null}
-                  <a href={entry.github_url} target="_blank" rel="noreferrer" className="icon-button icon-button--small" aria-label={`Open ${entry.name} source on GitHub`}><RiExternalLinkLine size={13} aria-hidden="true" /></a>
+                  <button type="button" className="icon-button icon-button--small" aria-label={`Open ${entry.name} source on GitHub`} onClick={() => openLink(entry.github_url)}>
+                     <RiExternalLinkLine size={13} aria-hidden="true" />
+                  </button>
                </div>
             ))}
-            {matches.length > limit ? <button type="button" className="effects-show-more" onClick={() => setLimit((previous) => previous + 60)}>Show more ({matches.length - limit} remaining)</button> : null}
+            {matches.length > limit ? <button type="button" className="fx-show-more" onClick={() => setLimit((previous) => previous + 60)}>Show more ({matches.length - limit} remaining)</button> : null}
          </div> : null}
       </section>
    );

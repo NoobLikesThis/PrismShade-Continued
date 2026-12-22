@@ -1,5 +1,4 @@
 import { RiFolderOpenLine, RiResetLeftLine } from "@remixicon/react";
-import { motion } from "motion/react";
 import { useEffect, useState } from "react";
 
 import {
@@ -12,6 +11,7 @@ import {
    type AppInfo,
    type KitStatus,
    type Place,
+   type RobloxAccount,
    type RobloxTarget,
    type Quality,
    type Settings as SettingsValues,
@@ -23,6 +23,11 @@ import { Logo } from "../components/Logo";
 interface SettingsProps {
    settings: SettingsValues;
    kit: KitStatus;
+   account: RobloxAccount | null;
+   accountBusy: boolean;
+   accountError: string | null;
+   onSignIn: () => Promise<void>;
+   onSignOut: () => Promise<void>;
    onChange: (settings: SettingsValues) => void;
    onKitChanged: () => void;
    onRestartOnboarding: () => void;
@@ -39,38 +44,28 @@ const QUALITY: readonly { value: Quality; label: string }[] = [
    { value: "low", label: "Low" },
 ];
 
-const PREFS = {
-   hidden: {},
-   shown: { transition: { staggerChildren: 0.06 } },
-} as const;
-
-const SECTION = {
-   hidden: { opacity: 0, y: 14 },
-   shown: { opacity: 1, y: 0, transition: { type: "spring", stiffness: 300, damping: 32 } },
-} as const;
-
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
    return (
-      <motion.section className="prefs__section" variants={SECTION}>
-         <h2 className="prefs__heading">{title}</h2>
-         <div className="prefs__card">{children}</div>
-      </motion.section>
+      <section className="settings__section">
+         <h2 className="settings__heading">{title}</h2>
+         <div className="settings__card">{children}</div>
+      </section>
    );
 }
 
 function Row({ title, text, children }: { title: string; text?: string; children: React.ReactNode }) {
    return (
-      <div className="prefs__row">
-         <div className="prefs__label">
-            <h3 className="prefs__title">{title}</h3>
-            {text !== undefined ? <p className="prefs__text">{text}</p> : null}
+      <div className="setting-row">
+         <div className="setting-row__label">
+            <h3 className="setting-row__title">{title}</h3>
+            {text !== undefined ? <p className="setting-row__text">{text}</p> : null}
          </div>
-         <div className="prefs__control">{children}</div>
+         <div className="setting-row__control">{children}</div>
       </div>
    );
 }
 
-export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
+export function Settings({ settings, kit, account, accountBusy, accountError, onSignIn, onSignOut, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
    const [info, setInfo] = useState<AppInfo | null>(null);
    const [robloxOptions, setRobloxOptions] = useState<RobloxTarget[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
@@ -114,16 +109,19 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
    }
 
    return (
-      <motion.div className="prefs" variants={PREFS} initial="hidden" animate="shown">
-         <header className="prefs__head">
-            <h1 className="page-title">Settings</h1>
+      <div className="settings">
+         <header className="page-header">
+            <div className="page-header__text">
+               <h1 className="page-title">Settings</h1>
+               <p className="page-subtitle">Appearance, the kit, how Roblox opens and the quality options for your session.</p>
+            </div>
          </header>
 
          <Section title="Appearance">
-            <Row title="Accent colour" text="Used for buttons, highlights and the shader behind the app.">
+            <Row title="Accent colour" text="Used for buttons, highlights and the in-game menu when it follows the launcher.">
                <AccentPicker value={settings.accent} onChange={(accent) => update({ accent })} />
             </Row>
-            <Row title="Animated background" text="A slow shader behind the whole app. Turn it off to save power.">
+            <Row title="Animated background" text="A slow shader behind the whole app. Turn it off to save power while gaming.">
                <Toggle
                   label="Animated background"
                   checked={settings.animatedBackground}
@@ -145,12 +143,53 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(animations) => update({ animations })}
                />
             </Row>
-            <Row
-               title="Launcher visuals"
-               text="Balanced draws smaller shaders so the game keeps the GPU. Low turns the shaders off."
-            >
+            <Row title="Launcher visuals" text="Balanced draws smaller shaders so the game keeps the GPU. Low turns the shaders off.">
                <Segmented label="Launcher visuals" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
             </Row>
+         </Section>
+
+         <Section title="Roblox account">
+            {account !== null ? (
+               <>
+                  <div className="about-row">
+                     <span className="account-avatar" aria-hidden="true">
+                        {account.avatarUrl ? (
+                           <img src={account.avatarUrl} alt="" draggable={false} />
+                        ) : (
+                           (account.displayName || account.username).trim().charAt(0).toUpperCase()
+                        )}
+                     </span>
+                     <div className="about-row__text">
+                        <p className="about-row__name">{account.displayName || account.username}</p>
+                        <p className="about-row__meta">@{account.username} · linked with Roblox</p>
+                     </div>
+                     <span className="pill pill--good">Linked</span>
+                  </div>
+                  <Row
+                     title="Sign out"
+                     text="Removes the saved Roblox profile (public name and avatar) from this PC. Your Roblox session and game history stay untouched."
+                  >
+                     <button type="button" className="button" onClick={() => void onSignOut()}>
+                        Sign out
+                     </button>
+                  </Row>
+               </>
+            ) : (
+               <Row
+                  title="Link your Roblox account"
+                  text="Opens Roblox’s sign-in page in a separate private window. PrismShade keeps only your public Roblox name and avatar and drops the sign-in cookie after the lookup. Your password never touches PrismShade."
+               >
+                  <button type="button" className="button button--primary" disabled={accountBusy} onClick={() => void onSignIn()}>
+                     {accountBusy ? <span className="spinner" aria-hidden="true" /> : null}
+                     {accountBusy ? "Waiting for sign-in…" : "Sign in with Roblox"}
+                  </button>
+               </Row>
+            )}
+            {accountError !== null ? (
+               <p className="setting-row__problem" role="alert">
+                  {accountError}
+               </p>
+            ) : null}
          </Section>
 
          <Section title="PrismShade kit">
@@ -158,7 +197,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                 point it somewhere else is offering to break what it shipped as. */}
             {bundled ? (
                <Row title="Kit folder" text="Built in. This copy carries its own kit and unpacks it on first run, so there is nothing to choose.">
-                  <span className="pill">Built in</span>
+                  <span className="pill pill--good">Built in</span>
                </Row>
             ) : (
                <Row title="Kit folder" text={kit.dir ?? "No folder chosen yet."}>
@@ -168,7 +207,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   </button>
                </Row>
             )}
-            <Row title="Open a folder" text="Presets and effects live beside the overlay, in the kit folder.">
+            <Row title="Open a folder" text="Presets and effects live in the kit folder.">
                <button type="button" className="button" onClick={() => void open("kit")}>
                   Kit
                </button>
@@ -182,7 +221,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   Logs
                </button>
             </Row>
-            <Row title="Close Roblox with PrismShade" text="Off by default: stopping PrismShade leaves the game running. On, the game closes when PrismShade does - the way a console launcher behaves.">
+            <Row title="Close Roblox with PrismShade" text="Off by default: stopping PrismShade leaves the game running. On, the game closes when PrismShade does — the way a console launcher behaves.">
                <Toggle
                   label="Close Roblox with PrismShade"
                   checked={settings.closeRobloxWithApp}
@@ -196,7 +235,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(startWatcherWithApp) => update({ startWatcherWithApp })}
                />
             </Row>
-            <Row title="Boot Roblox with Start" text="Start boots Roblox first, through the bootstrapper it finds (Bloxstrap, Fishstrap, Froststrap, Voidstrap) so the version and settings you actually use come up, then brings PrismShade in behind it. Off by default: with it off, Start does what it always did and waits for a client you opened yourself.">
+            <Row title="Boot Roblox with Start" text="Start boots Roblox first, through the bootstrapper it finds (Bloxstrap, Fishstrap, Froststrap, Voidstrap) so the version and settings you actually use come up, then brings PrismShade in behind it.">
                <Toggle
                   label="Boot Roblox with Start"
                   checked={settings.autoLaunchRoblox}
@@ -208,7 +247,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                text={
                   robloxOptions.length === 0
                      ? "No Roblox install found for this account yet. Install Roblox or a bootstrapper and the choices appear here."
-                     : "Which Roblox Start boots, when Boot Roblox with Start is on. Only Roblox's own client and the bootstrappers installed for this account are listed, and the path is checked again at launch, so nothing else can be started from here."
+                     : "Which Roblox Start boots, when Boot Roblox with Start is on. Only Roblox’s own client and the bootstrappers installed for this account are listed, and the path is checked again at launch."
                }
             >
                <Dropdown
@@ -246,7 +285,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                 people who want only one of them. */}
             <Row
                title="Quality enhancer"
-               text="Turns on the two things that make the picture better rather than different: a 5-tap sharpen of the output at the game window's own resolution, and an interpolated frame between each real one. Each has its own control below; this switch is what turns them on together."
+               text="Turns on the two things that make the picture better rather than different: a 5-tap sharpen of the output at the game window’s own resolution, and an interpolated frame between each real one. Each has its own control below; this switch turns them on together."
             >
                <Toggle
                   label="Quality enhancer"
@@ -263,7 +302,7 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   }}
                />
             </Row>
-            <Row title="Output scale" text="Sharpens the output with a 5-tap pass at the game window's own resolution, whichever size is selected; Off disables it. 1080p and 1440p are kept for saved settings and do the same sharpening now. The swapchain stays at the game window's resolution, so nothing is rendered larger and the client pays nothing.">
+            <Row title="Output scale" text="Sharpens the output with a 5-tap pass at the game window’s own resolution, whichever size is selected; Off disables it. 1080p and 1440p are kept for saved settings and do the same sharpening now. The swapchain stays at the game window’s resolution, so the client pays nothing.">
                <Segmented
                   label="Output scale"
                   value={settings.outputScale}
@@ -297,15 +336,15 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                   onChange={(captureFps) => update({ captureFps })}
                />
             </Row>
-            {problem !== null ? <p className="prefs__problem">{problem}</p> : null}
+            {problem !== null ? <p className="setting-row__problem" role="alert">{problem}</p> : null}
          </Section>
 
          <Section title="About">
-            <div className="about">
-               <Logo size={44} />
-               <div className="about__text">
-                  <p className="about__name">PrismShade for Windows</p>
-                  <p className="muted">{info === null ? "Version" : `Version ${info.version}`}</p>
+            <div className="about-row">
+               <Logo size={46} />
+               <div className="about-row__text">
+                  <p className="about-row__name">PrismShade for Windows</p>
+                  <p className="about-row__meta">{info === null ? "Version" : `Version ${info.version}`}</p>
                </div>
             </div>
             <Row title="Welcome tour" text="Walk through the first-run setup again. Your kit and settings stay as they are.">
@@ -315,6 +354,6 @@ export function Settings({ settings, kit, onChange, onKitChanged, onRestartOnboa
                </button>
             </Row>
          </Section>
-      </motion.div>
+      </div>
    );
 }

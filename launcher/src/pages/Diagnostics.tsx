@@ -1,5 +1,4 @@
 import { RiFileCopyLine, RiFolderOpenLine } from "@remixicon/react";
-import { motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 
 import { openPlace, readLog, readOverlayLog, type KitStatus, type Place, type SessionStatus } from "../api";
@@ -7,6 +6,7 @@ import { openPlace, readLog, readOverlayLog, type KitStatus, type Place, type Se
 interface DiagnosticsProps {
    kit: KitStatus;
    session: SessionStatus;
+   statusError?: string | null;
 }
 
 const POLL_MS = 2000;
@@ -230,7 +230,7 @@ export function topError(parsed: ParsedLine[]): string | null {
    return last?.text ?? null;
 }
 
-export function Diagnostics({ kit, session }: DiagnosticsProps) {
+export function Diagnostics({ kit, session, statusError = null }: DiagnosticsProps) {
    const [lines, setLines] = useState<string[]>([]);
    const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
@@ -262,10 +262,8 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
       };
    }, []);
 
-   // The log lives in the window's own scroll pane, not the page, so the tail
-   // is followed by moving that pane - and only while the reader is already at
-   // its bottom.  Polling used to scroll on every refresh, which pulled the
-   // view down whenever someone scrolled up to read something.
+   // The log lives in the page's scroll pane, so the tail is followed by moving
+   // that pane - and only while the reader is already at its bottom.
    useEffect(() => {
       const pane = document.querySelector<HTMLElement>(".main");
 
@@ -303,9 +301,29 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
          lines.length > 0 ? "--- injector ---" : null,
          ...lines,
       ].filter(Boolean).join("\n");
-      await navigator.clipboard.writeText(all);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1400);
+      try {
+         try {
+            await navigator.clipboard.writeText(all);
+         } catch {
+            // WebView2 can deny the async clipboard API when the window lost focus;
+            // the textarea selection path still copies inside the page.
+            const area = document.createElement("textarea");
+            area.value = all;
+            area.setAttribute("readonly", "");
+            area.style.position = "fixed";
+            area.style.opacity = "0";
+            document.body.appendChild(area);
+            area.focus();
+            area.select();
+            const ok = document.execCommand("copy");
+            area.remove();
+            if (!ok) throw new Error("the clipboard is not available");
+         }
+         setCopied(true);
+         window.setTimeout(() => setCopied(false), 1400);
+      } catch (failure) {
+         setProblem(`Could not copy the log: ${String(failure)}`);
+      }
    }
 
    const parsedOverlay = parseOverlayLines(overlayLines);
@@ -316,10 +334,15 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
    const reading = session.reading;
 
    return (
-      <motion.div className="diag" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
-         <header className="page-head">
-            <h1 className="page-title">Diagnostics</h1>
-            <p className="page-meta">{kit.dir ?? "No kit folder"}</p>
+      <div className="page-frame diag">
+         <header className="page-header">
+            <div className="page-header__text">
+               <h1 className="page-title">Diagnostics</h1>
+               <p className="page-subtitle">Live controller and overlay logs, plus the folders behind this session.</p>
+            </div>
+            <div className="page-header__actions">
+               <span className="pill" title={kit.dir ?? undefined}>{kit.dir ?? "No kit folder"}</span>
+            </div>
          </header>
 
          <div className="diag__now">
@@ -341,7 +364,8 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
             </button>
          </div>
 
-         {problem !== null ? <p className="banner banner--bad">{problem}</p> : null}
+         {problem !== null ? <p className="banner banner--bad" role="alert">{problem}</p> : null}
+         {statusError !== null ? <p className="banner banner--bad" role="alert">Status check failed: {statusError}</p> : null}
          {overlayError !== null && !session.running.overlay ? (
             <p className="banner banner--bad">Overlay error: {overlayError}</p>
          ) : null}
@@ -369,6 +393,6 @@ export function Diagnostics({ kit, session }: DiagnosticsProps) {
                </p>
             ))}
          </div>
-      </motion.div>
+      </div>
    );
 }

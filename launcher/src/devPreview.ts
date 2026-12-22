@@ -1,8 +1,9 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import type { KitStatus, OffsetsStatus, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
+import type { CaptureEntry, DlssStatus, KitStatus, OffsetsStatus, RobloxAccount, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
 import { effectPath } from "./effects";
+import type { Game, GamesFeed } from "./games";
 
 const KIT: KitStatus = {
    dir: "C:\\Users\\player\\PrismShade",
@@ -21,7 +22,7 @@ const NO_KIT: KitStatus = { ...KIT, dir: null, injector: false, overlay: false, 
 let offsets: OffsetsStatus = {
    installed: "4f25c703-9368000",
    cached: "4f25c703-9368000",
-   outdated: true,
+   outdated: false,
    canUpdate: true,
 };
 
@@ -36,6 +37,90 @@ const ROBLOX: RobloxStatus = {
       ],
    },
    running: [],
+};
+
+const b = "https://tr.rbxcdn.com/180DAY-";
+const PREVIEW_GAMES: Game[] = [
+   { placeId: 127888232241302, universeId: 10774764208, name: "Anime Pixel Legends", creator: "FairsGames", playing: 1074161, rating: 93, thumbnail: `${b}20ed1e0d199285a9c1c432c94aefd72f/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 4924922222, universeId: 1686885941, name: "Brookhaven RP", creator: "Brookhaven by Voldex", playing: 549162, rating: 86, thumbnail: `${b}a72f8b3d58584246a52a6d75a6e1649d/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 107778070777162, universeId: 10563114921, name: "Steal An Egg", creator: "and Collect Rare Pets", playing: 428396, rating: 91, thumbnail: `${b}2f955d3cab2c635ab878eaa00c2fbfbb/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 142823291, universeId: 66654135, name: "Murder Mystery 2", creator: "Nikilis", playing: 396801, rating: 91, thumbnail: `${b}3ac5af325970a745b0156a5358174169/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 2753915549, universeId: 994732206, name: "Blox Fruits", creator: "Gamer Robot Inc", playing: 354750, rating: 92, thumbnail: `${b}8c9483d381a2da30608e6b1bce490bef/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 79546208627805, universeId: 7326934954, name: "99 Nights in the Forest", creator: "Grandma's Favourite Games", playing: 270333, rating: 91, thumbnail: `${b}19e3aaa1ae731446d75fee81a6a987fb/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 920587237, universeId: 383310974, name: "Adopt Me!", creator: "Uplift Games", playing: 244156, rating: 86, thumbnail: `${b}6cf4d2fa5ff7932a80d7af7550e93258/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 17625359962, universeId: 6035872082, name: "RIVALS", creator: "Nosniy Games", playing: 219984, rating: 94, thumbnail: `${b}d7e4ba905578502a60dd492fa0929186/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
+   { placeId: 111608858745844, universeId: 10779859122, name: "Thrift Off!", creator: "Thrift Alchemy", playing: 90639, rating: 94, thumbnail: `${b}34b487725100fee75319d16372b3487a/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 127962920034579, universeId: 10781882949, name: "THE BLEAK", creator: "Sime Interactive", playing: 65151, rating: 92, thumbnail: `${b}540072d3b786e1715d3477a131bebd5d/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 128516664027669, universeId: 10775691788, name: "Throw An Egg Into Space", creator: "Port Studioz", playing: 78083, rating: 96, thumbnail: `${b}d94eb88850bc3ee16122ab4cee4457a7/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 115294138309655, universeId: 10779440287, name: "GOOF [HORROR]", creator: "Idealistic Studios", playing: 50120, rating: 90, thumbnail: `${b}599d5f52c9b7326262606277047200a6/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 92528719214375, universeId: 10780320827, name: "Ragdoll Prison (MULTIPLAYER)", creator: "Ragdoll Prison Game", playing: 52188, rating: 63, thumbnail: `${b}ee351327b06e1ae20d0e0b26a13d5458/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 117141287453995, universeId: 10778937218, name: "Crash Down a Hill", creator: "ur so cool bro ur so cool xd", playing: 47633, rating: 76, thumbnail: `${b}27fdcda48b45df7f48e68dd6c03a702d/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 123104944483519, universeId: 10773898062, name: "DON'T TRUST YOUR FRIENDS [SKINWALKER]", creator: "KAJA Survivals", playing: 64713, rating: 86, thumbnail: `${b}c9cd20062c9611e961d95b125741402c/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 132831063119847, universeId: 10781957975, name: "[REPORT CARDS] Be a teacher!", creator: "Vast Studios!", playing: 36162, rating: 85, thumbnail: `${b}5bad3855be915b01747ed3040df4ddb1/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+];
+
+const trendingGames = PREVIEW_GAMES.filter((game) => game.sort === "top-trending");
+const popularGames = PREVIEW_GAMES.filter((game) => game.sort === "top-playing-now");
+
+const PREVIEW_AVATAR =
+   "data:image/svg+xml;charset=utf-8," +
+   encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="#1c46a6"/><circle cx="32" cy="25" r="12" fill="#cfe0ff"/><path d="M12 60c2-13 10-19 20-19s18 6 20 19" fill="#cfe0ff"/></svg>',
+   );
+
+const PREVIEW_ACCOUNT: RobloxAccount = {
+   userId: 26036,
+   username: "KaiPlays",
+   displayName: "Kai",
+   avatarUrl: PREVIEW_AVATAR,
+};
+
+// Recently played list as the player-log history would return it (newest first).
+const nowSeconds = Math.floor(Date.now() / 1000);
+const previewPlayed = (): Game[] =>
+   [PREVIEW_GAMES[1], PREVIEW_GAMES[4], PREVIEW_GAMES[3], PREVIEW_GAMES[8], PREVIEW_GAMES[11], PREVIEW_GAMES[6]].map((game, index) => ({
+      ...game,
+      sort: "recent",
+      lastPlayed: nowSeconds - [2 * 3600, 5 * 3600, 26 * 3600, 2 * 86400, 4 * 86400, 8 * 86400][index],
+   }));
+
+const FEED: GamesFeed = {
+   source: "live",
+   featured: trendingGames[0],
+   rows: [
+      { id: "top-playing-now", title: "Popular now", games: popularGames },
+      { id: "top-trending", title: "Trending this week", games: trendingGames },
+      {
+         id: "up-and-coming",
+         title: "Up and coming",
+         games: [PREVIEW_GAMES[8], PREVIEW_GAMES[1], PREVIEW_GAMES[2], PREVIEW_GAMES[10], PREVIEW_GAMES[13]],
+      },
+   ],
+};
+
+const CAPTURES: CaptureEntry[] = [
+   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true },
+   { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false },
+];
+
+const DLSS: DlssStatus = {
+   dir: "C:\\Users\\player\\AppData\\Local\\PrismShade\\dlss5",
+   gpuName: "NVIDIA GeForce RTX 4070",
+   gpuVendor: "NVIDIA",
+   series50: false,
+   compatible: true,
+   supportLevel: "dlss",
+   warning: null,
+   feederDownloaded: true,
+   feederVersion: "2.0.0",
+   neuralDownloaded: false,
+   runtimes: [
+      { name: "nvngx_dlss.dll", present: true, detail: "Present" },
+      { name: "nvngx_dlssnr.dll", present: false, detail: "Missing" },
+   ],
+   installed: false,
+   enabled: false,
+   missing: ["nvngx_dlssnr.dll"],
 };
 
 const DEFAULTS: Settings = {
@@ -53,18 +138,33 @@ const DEFAULTS: Settings = {
    autoLaunchRoblox: false,
    closeRobloxWithApp: false,
    robloxTarget: null,
-   settingsRevision: 0,
+   recentGames: [
+      { placeId: 4924922222, name: "Brookhaven RP" },
+      { placeId: 142823291, name: "Murder Mystery 2" },
+   ],
+   settingsRevision: 2,
 };
 
 const LOG = [
    "BUILD 2026-10-13-window-capture process=20616",
    "LOGS C:\\Users\\player\\PrismShade\\logs",
-   "MODE Window capture: one capture per Roblox session.",
+   "MODE injection, depth and colour",
    "STATUS Waiting for Roblox",
    "TARGET selected pid=26036 creation=134360466966255122 mode=window-capture",
    "STATUS Preparing window capture target=26036 creation=134360466966255122",
    "CAPTURE started cursor=excluded border=declined size=1920x1080 client=1920x1057",
    "STATUS Open overlay.exe target=26036",
+];
+
+const OVERLAY_LOG = [
+   "START mode=game target=26036",
+   "START backend=d3d11 frame-queue=1",
+   "TARGET pid=26036",
+   "CAPTURE mode=supported=1",
+   "CAPTURE started backend=wgc",
+   "PASSES 430/s",
+   "DEPTH status=7 reason=Scene depth available frame=5424 size=1920x1080",
+   "FRAME t=5657ms client=1920x1080 present=264.0fps capture=140.0fps",
 ];
 
 function messageFor(stage: Stage): string | null {
@@ -83,14 +183,20 @@ function messageFor(stage: Stage): string | null {
 export function installPreview(scene: string): void {
    mockWindows("main");
 
-   let settings: Settings = { ...DEFAULTS };
+   let settings: Settings = { ...DEFAULTS, recentGames: DEFAULTS.recentGames.map((game) => ({ ...game })) };
    let kit: KitStatus = KIT;
    let stage: Stage = "idle";
    let injector = false;
    let overlay = false;
    let roblox: RobloxStatus = ROBLOX;
+   let captures: CaptureEntry[] = CAPTURES.map((entry) => ({ ...entry }));
+   let dlss: DlssStatus = { ...DLSS, runtimes: DLSS.runtimes.map((file) => ({ ...file })), missing: [...DLSS.missing] };
+   const params = new URLSearchParams(window.location.search);
+   offsets = { ...offsets, outdated: params.has("outdated") };
+   let account: RobloxAccount | null = params.has("unlinked") ? null : PREVIEW_ACCOUNT;
+   let played: Game[] = previewPlayed();
    const installedEffects = new Set<string>();
-   let failNextEffect = new URLSearchParams(window.location.search).has("effectsFailure");
+   let failNextEffect = params.has("effectsFailure");
 
    if (scene === "setup") {
       kit = NO_KIT;
@@ -124,6 +230,56 @@ export function installPreview(scene: string): void {
    mockIPC(
       (command, payload) => {
          switch (command) {
+            case "roblox_account":
+               return account;
+            case "sign_in_roblox":
+               return new Promise((resolve) => {
+                  window.setTimeout(() => {
+                     account = PREVIEW_ACCOUNT;
+                     resolve(PREVIEW_ACCOUNT);
+                  }, 650);
+               });
+            case "sign_out_roblox":
+               account = null;
+               return null;
+            case "played_games":
+               return { games: played };
+            case "games_feed": {
+               const args = payload as { force?: boolean } | undefined;
+               return args?.force ? { ...FEED, source: "live" } : FEED;
+            }
+            case "play_game": {
+               const args = payload as { placeId: number; name: string };
+               settings = {
+                  ...settings,
+                  recentGames: [
+                     { placeId: args.placeId, name: args.name },
+                     ...settings.recentGames.filter((game) => game.placeId !== args.placeId),
+                  ].slice(0, 8),
+               };
+               const known = PREVIEW_GAMES.find((game) => game.placeId === args.placeId);
+               const playedEntry: Game = {
+                  ...(known ?? {
+                     placeId: args.placeId,
+                     universeId: 0,
+                     name: args.name,
+                     creator: "Roblox",
+                     playing: null,
+                     rating: null,
+                     thumbnail: null,
+                     sort: "recent",
+                  }),
+                  sort: "recent",
+                  lastPlayed: Math.floor(Date.now() / 1000),
+               };
+               played = [playedEntry, ...played.filter((game) => game.placeId !== args.placeId)].slice(0, 12);
+               injector = true;
+               stage = "readyForOverlay";
+               roblox = { ...ROBLOX, running: [26036] };
+               return null;
+            }
+            case "open_url":
+               return null;
             case "shader_state":
                return [...installedEffects];
             case "install_shaders": {
@@ -160,12 +316,14 @@ export function installPreview(scene: string): void {
             case "offsets_status":
                return offsets;
             case "update_offsets":
-               void emit("offsets-progress", "Roblox started, collecting offsets");
-               window.setTimeout(() => {
-                  offsets = { ...offsets, outdated: false };
-                  void emit("offsets-progress", "collected offsets");
-               }, 1600);
-               return offsets;
+               return new Promise((resolve) => {
+                  void emit("offsets-progress", "Roblox started, collecting offsets");
+                  window.setTimeout(() => {
+                     offsets = { ...offsets, outdated: false };
+                     void emit("offsets-progress", "collected offsets");
+                     resolve(offsets);
+                  }, 1500);
+               });
             case "session_status": {
                const status: SessionStatus = {
                   running: { injector, overlay, roblox: roblox.running },
@@ -181,7 +339,7 @@ export function installPreview(scene: string): void {
                   roblox = { ...ROBLOX, running: [26036] };
                   stage = "readyForOverlay";
                }, 2200);
-               return null;
+               return true;
             case "open_overlay":
                overlay = true;
                stage = "rendering";
@@ -194,7 +352,57 @@ export function installPreview(scene: string): void {
                return 2;
             case "read_log":
                return LOG;
+            case "read_overlay_log":
+               return OVERLAY_LOG;
             case "open_place":
+               return null;
+            case "captures_list":
+               return captures;
+            case "capture_presets":
+               return ["Cinematic.ini", "Clean.ini", "PrismShadePreset.ini"];
+            case "capture_set_preset": {
+               const args = payload as { path: string; preset: string };
+               captures = captures.map((entry) => (entry.path === args.path ? { ...entry, preset: args.preset || null } : entry));
+               return null;
+            }
+            case "capture_render": {
+               const args = payload as { path: string; height: number };
+               return `${args.path}\\rendered`;
+            }
+            case "capture_delete": {
+               const args = payload as { path: string };
+               captures = captures.filter((entry) => entry.path !== args.path);
+               return null;
+            }
+            case "capture_open":
+            case "capture_reveal":
+               return null;
+            case "dlss5_status":
+               return dlss;
+            case "dlss5_download":
+               dlss = { ...dlss, feederDownloaded: true };
+               return dlss;
+            case "dlss5_download_neural":
+               dlss = { ...dlss, neuralDownloaded: true, missing: dlss.missing.filter((name) => name !== "nn") };
+               return dlss;
+            case "dlss5_download_runtimes":
+               dlss = { ...dlss, runtimes: dlss.runtimes.map((file) => ({ ...file, present: true, detail: "Present" })), missing: [] };
+               return dlss;
+            case "dlss5_install":
+               dlss = { ...dlss, installed: true, enabled: true };
+               return dlss;
+            case "dlss5_remove":
+               dlss = { ...dlss, installed: false, enabled: false };
+               return dlss;
+            case "dlss5_set_enabled": {
+               const args = payload as { enabled: boolean };
+               dlss = { ...dlss, enabled: args.enabled };
+               return dlss;
+            }
+            case "dlss5_add_files":
+               dlss = { ...dlss, runtimes: dlss.runtimes.map((file) => ({ ...file, present: true, detail: "Present" })), missing: [] };
+               return dlss;
+            case "dlss5_open_folder":
                return null;
             case "plugin:dialog|open":
                return "C:\\Users\\player\\PrismShade";

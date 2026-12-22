@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 
+import type { Game, GamesFeed, RecentGame } from "./games";
+
 export type Accent = "christmas" | "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
@@ -22,6 +24,7 @@ export interface Settings {
    autoLaunchRoblox: boolean;
    closeRobloxWithApp: boolean;
    robloxTarget: string | null;
+   recentGames: RecentGame[];
    settingsRevision: number;
 }
 
@@ -112,7 +115,7 @@ export function robloxTargets(): Promise<RobloxTarget[]> {
    return invoke<RobloxTarget[]>("roblox_targets");
 }
 
-// The Windows account name, shown in the home greeting.
+// The Windows account name, shown in the hub greeting and account chip.
 export function accountName(): Promise<string> {
    return invoke<string>("account_name");
 }
@@ -146,8 +149,55 @@ export function sessionStatus(): Promise<SessionStatus> {
    return invoke<SessionStatus>("session_status");
 }
 
-export function startSession(): Promise<void> {
-   return invoke("start_session");
+// Resolves false when the boot was held back because the offsets are out of date.
+export function startSession(): Promise<boolean> {
+   return invoke<boolean>("start_session");
+}
+
+export interface RobloxAccount {
+   userId: number;
+   username: string;
+   displayName: string;
+   avatarUrl: string | null;
+}
+
+// The linked Roblox profile (public name + avatar only), or null when not linked.
+export function robloxAccount(): Promise<RobloxAccount | null> {
+   return invoke<RobloxAccount | null>("roblox_account");
+}
+
+// Opens Roblox's own login page in a private, isolated window and resolves when the
+// sign-in cookie confirms the account. Rejects on cancel/failure.
+export function signInRoblox(): Promise<RobloxAccount> {
+   return invoke<RobloxAccount>("sign_in_roblox");
+}
+
+export function signOutRoblox(): Promise<void> {
+   return invoke<void>("sign_out_roblox");
+}
+
+export interface PlayedGames {
+   games: Game[];
+}
+
+// Games that actually appear in this PC's Roblox player logs (confirmed joins), newest first.
+export function playedGames(): Promise<PlayedGames> {
+   return invoke<PlayedGames>("played_games");
+}
+
+// Real Roblox games: live explore feed, cached to disk, with offline picks as the last resort.
+// force=true bypasses the in-memory and disk caches (the Refresh button).
+export function gamesFeed(force = false): Promise<GamesFeed> {
+   return invoke<GamesFeed>("games_feed", { force });
+}
+
+// Starts or reuses the PrismShade session, joins the place through Roblox's deep link and records it as recent.
+export function playGame(placeId: number, name: string): Promise<void> {
+   return invoke<void>("play_game", { placeId, name });
+}
+
+export function openUrl(url: string): Promise<void> {
+   return invoke<void>("open_url", { url });
 }
 
 export interface CaptureEntry {

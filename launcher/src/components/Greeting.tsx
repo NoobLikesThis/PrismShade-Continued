@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
-
-import { accountName } from "../api";
-
-// The head of Home, ported from the macOS launcher: who you are, and one line of
-// what PrismShade is doing. The avatar is a monogram because the Windows side has
-// no Roblox account to pull a picture from - the reference signs in, we do not.
+interface GreetingProps {
+   name: string | null;
+   avatarUrl?: string | null;
+   subtitle?: string;
+   aside?: React.ReactNode;
+}
 
 function greeting(): string {
    const hour = new Date().getHours();
@@ -15,46 +14,27 @@ function greeting(): string {
    return "Good evening";
 }
 
-interface GreetingProps {
-   subtitle: string;
-   // Right-hand slot, which Home fills with the accent picker.
-   aside?: React.ReactNode;
-}
-
-export function Greeting({ subtitle, aside }: GreetingProps) {
-   const [name, setName] = useState<string | null>(null);
-
-   useEffect(() => {
-      let cancelled = false;
-
-      void accountName()
-         .then((value) => {
-            if (!cancelled) setName(value);
-         })
-         .catch(() => undefined);
-
-      return () => {
-         cancelled = true;
-      };
-   }, []);
-
+// The hub heading: time-of-day greeting and Windows account name, with the accent
+// picker in the trailing slot.
+export function Greeting({ name, avatarUrl = null, subtitle, aside }: GreetingProps) {
    const initial = name?.trim().charAt(0).toUpperCase() ?? null;
 
    return (
-      <header className="greeting">
-         <span className="greeting__avatar" aria-hidden="true">
-            {initial ?? <span className="greeting__avatar-mark" />}
-         </span>
-
-         <div className="greeting__text">
-            <h1 className="greeting__title">
-               {greeting()}
-               {name !== null ? `, ${name}` : ""}
-            </h1>
-            <p className="greeting__subtitle">{subtitle}</p>
+      <header className="hub-head">
+         <div className="hub-greeting">
+            <span className="hub-greeting__avatar" aria-hidden="true">
+               {avatarUrl ? <img src={avatarUrl} alt="" draggable={false} /> : (initial ?? "P")}
+            </span>
+            <div>
+               <h1 className="hub-greeting__title">
+                  {greeting()}
+                  {name !== null ? `, ${name}` : ""}
+               </h1>
+               {subtitle !== undefined ? <p className="hub-greeting__sub">{subtitle}</p> : null}
+            </div>
          </div>
 
-         {aside !== undefined ? <div className="greeting__aside">{aside}</div> : null}
+         {aside !== undefined ? aside : null}
       </header>
    );
 }
