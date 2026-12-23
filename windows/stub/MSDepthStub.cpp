@@ -5318,6 +5318,18 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
             gUnderUiScene.depthHeight = depthDesc.Height;
             gUnderUiScene.depthSamples = depthDesc.SampleDesc.Count;
             gUnderUiHaveScene = true;
+            // Drop a cached copy-back RTV that still points at the previous
+            // scene target; publish/ensure_views recreates it for this one.
+            if (gUnderUiSceneRtvTexture != gUnderUiScene.texture) {
+               if (gUnderUiSceneRtv != nullptr) {
+                  gUnderUiSceneRtv->Release();
+                  gUnderUiSceneRtv = nullptr;
+               }
+               if (gUnderUiSceneRtvTexture != nullptr) {
+                  gUnderUiSceneRtvTexture->Release();
+                  gUnderUiSceneRtvTexture = nullptr;
+               }
+            }
          }
       }
       resource->Release();
@@ -5419,7 +5431,13 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
          if (collected && gUnderUiGradedValid) underui_set_ack(base, size, 1);
          // Paint the cached grade over the scene target only after publishing
          // the raw scene, so the next grade never re-grades a graded image.
-         if (gUnderUiGradedValid && gUnderUiAckValue != 0) underui_copy_back(context);
+         if (gUnderUiGradedValid && gUnderUiAckValue != 0) {
+            if (gUnderUiDevice != nullptr && gUnderUiScene.texture != nullptr
+                && gUnderUiSceneRtvTexture != gUnderUiScene.texture) {
+               (void)underui_ensure_views(gUnderUiDevice, gUnderUiScene);
+            }
+            underui_copy_back(context);
+         }
       }
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       collected = false;

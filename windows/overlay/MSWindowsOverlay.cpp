@@ -1407,10 +1407,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fflush(log);
             }
          }
-         renderer->set_under_ui(underUiEffective);
-         if (setUnderUiActiveFn != nullptr) {
-            setUnderUiActiveFn(underUiEffective ? 1 : 0);
-         }
+         // set_under_ui / setUnderUiActive are applied after sceneReady is
+         // recomputed below, so a pass where the scene service cannot run does
+         // not also skip the overlay chain (one ungraded frame per transition).
 
          // Measured camera first: the scene service below renders through the
          // engine runtime, and it must see this pass's camera, not last pass's.
@@ -1477,13 +1476,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // Ready must go out before the stub sends its first request: the stub
          // only creates the shared textures and publishes a frame once ready is
          // set, so waiting for a request here deadlocks the handshake.  Use the
-         // swap size for the engine check until a request arrives, then validate
-         // the request's own size above.
+         // swap size for the engine check until a request arrives; a stale-size
+         // request is skipped below (requestSizeOk), never allowed to lower
+         // ready, or a resize/minimise would leave under-UI permanently off.
          const bool sceneReady = underUiRequested && renderSceneFn != nullptr
             && sceneReadyFn != nullptr && swapWidth != 0 && swapHeight != 0
-            && sceneReadyFn(static_cast<int>(swapWidth), static_cast<int>(swapHeight)) != 0
-            && requestSizeOk;
+            && sceneReadyFn(static_cast<int>(swapWidth), static_cast<int>(swapHeight)) != 0;
          feed.set_scene_ready(sceneReady);
+         const bool sceneUnderUi = feed.under_ui_active() && sceneReady;
+         renderer->set_under_ui(sceneUnderUi);
+         if (setUnderUiActiveFn != nullptr) {
+            setUnderUiActiveFn(sceneUnderUi ? 1 : 0);
+         }
          {
             static bool loggedSceneReady = false;
             static bool lastSceneReady = false;
@@ -1505,10 +1509,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fflush(log);
             }
          }
-         if (sceneReady && request.frame != sceneLastServicedFrame && request.colourHandle != 0) {
+         if (sceneReady && requestSizeOk && request.frame != sceneLastServicedFrame
+             && request.colourHandle != 0) {
             ID3D11Device *const device = renderer->engine_device();
             if (device != nullptr) {
-               if (request.colourHandle != sceneColourHandle) {
+               // NT handle values are reused across scene target recreations;
+               // reopen when the request shape no longer matches the cached
+               // surface, not only when the handle number changes.
+               bool reopenColour = request.colourHandle != sceneColourHandle
+                  || sceneColourTexture == nullptr;
+               if (!reopenColour && sceneColourTexture != nullptr) {
+                  D3D11_TEXTURE2D_DESC existing{};
+                  sceneColourTexture->GetDesc(&existing);
+                  reopenColour = existing.Width != request.width || existing.Height != request.height;
+               }
+               if (reopenColour) {
                   sceneColourMutex.Reset();
                   sceneColourSrv.Reset();
                   sceneColourTexture.Reset();
@@ -1536,7 +1551,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      }
                   }
                }
-               if (request.depthHandle != sceneDepthHandle) {
+               if (request.depthHandle != sceneDepthHandle
+                   || (request.depthHandle != 0 && sceneDepthTexture == nullptr)) {
                   sceneDepthSrv.Reset();
                   sceneDepthTexture.Reset();
                   sceneDepthHandle = 0;
