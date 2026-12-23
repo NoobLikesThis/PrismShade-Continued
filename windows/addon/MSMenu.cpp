@@ -5082,25 +5082,26 @@ bool session_snow()
    const ULONGLONG now = GetTickCount64();
    if (now - read_at < 1000) return cached;
    read_at = now;
-   cached = false;
 
+   // Keep the last answer if the launcher is mid-write: a failed read must not
+   // blink snow off for a second.
    wchar_t path[MAX_PATH]{};
    HMODULE self = nullptr;
    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
           | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-          reinterpret_cast<LPCWSTR>(&session_snow), &self) == FALSE) return false;
-   if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return false;
+          reinterpret_cast<LPCWSTR>(&session_snow), &self) == FALSE) return cached;
+   if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return cached;
    if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
    wcscat_s(path, _TRUNCATE, L"\\Session.ini");
 
    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (file == INVALID_HANDLE_VALUE) return false;
+   if (file == INVALID_HANDLE_VALUE) return cached;
    char text[512]{};
    DWORD got = 0;
    const BOOL read = ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
    CloseHandle(file);
-   if (read == FALSE) return false;
+   if (read == FALSE) return cached;
    cached = strstr(text, "snow=1") != nullptr;
    return cached;
 }
@@ -5303,7 +5304,7 @@ void snow_spawn_flake(SnowState &s, SnowFlake &flake, float width, float height,
    flake.y = spread ? snow_rand(seed * 3u + 2u) * height : -4.0f - snow_rand(seed * 3u + 2u) * 24.0f;
    flake.speed = 24.0f + snow_rand(seed * 5u + 3u) * 34.0f;
    flake.drift = 5.0f + snow_rand(seed * 7u + 4u) * 11.0f;
-   flake.radius = 0.8f + snow_rand(seed * 11u + 5u) * 1.3f;
+   flake.radius = 1.15f + snow_rand(seed * 11u + 5u) * 1.35f;
    flake.phase = snow_rand(seed * 13u + 6u) * 6.2831853f;
    flake.land_roll = snow_rand(seed * 17u + 7u);
 }
@@ -5366,7 +5367,7 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
       return a->min.y < b->min.y;
    });
 
-   const float settle = std::pow(0.994f, dt * 60.0f);
+   const float settle = std::pow(0.9975f, dt * 60.0f);
    for (SnowSurfaceState *surf : surfaces) {
       if (!surf->has_snow || surf->bins.empty()) continue;
       float previous = surf->bins[0];
@@ -5374,11 +5375,12 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
          const float next = i + 1 < surf->bins.size() ? surf->bins[i + 1] : previous;
          const float blended = (previous * 0.22f + surf->bins[i] * 0.56f + next * 0.22f) * settle;
          previous = surf->bins[i];
-         surf->bins[i] = std::min(surf->caps[i], blended < 0.04f ? 0.0f : blended);
+         surf->bins[i] = std::min(surf->caps[i], blended < 0.02f ? 0.0f : blended);
       }
    }
 
-   // Update falling flakes; they settle on the first surface top they cross.
+   // Update falling flakes; they dust the surfaces they cross and keep falling,
+   // so the field stays full instead of popping out mid-screen.
    for (SnowFlake &flake : s.flakes) {
       const float previous_y = flake.y;
       flake.y += flake.speed * dt;
@@ -5386,7 +5388,6 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
       if (flake.x < -6.0f) flake.x += size.x + 12.0f;
       else if (flake.x > size.x + 6.0f) flake.x -= size.x + 12.0f;
 
-      bool landed = false;
       if (flake.y > previous_y) {
          const float screen_x = at.x + flake.x;
          const float old_y = at.y + previous_y;
@@ -5396,17 +5397,16 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
             if (screen_x < surf->left || screen_x > surf->right) continue;
             const float rim = snow_corner_y(*surf, screen_x);
             if (old_y <= rim + 1.5f && new_y >= rim - 1.0f) {
-               if (flake.land_roll < 0.74f) {
-                  snow_deposit(*const_cast<SnowSurfaceState *>(surf), screen_x, 0.42f + flake.radius * 0.22f);
-                  landed = true;
-                  break;
+               if (flake.land_roll < 0.55f) {
+                  snow_deposit(*const_cast<SnowSurfaceState *>(surf), screen_x, 0.36f + flake.radius * 0.18f);
                }
-               flake.land_roll = snow_rand(s.spawn_counter++) * 0.5f;
+               flake.land_roll = snow_rand(s.spawn_counter++);
+               break;
             }
          }
       }
 
-      if (landed || flake.y > size.y + 6.0f) {
+      if (flake.y > size.y + 6.0f) {
          snow_spawn_flake(s, flake, size.x, size.y, false);
       }
    }
@@ -5469,8 +5469,10 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
       }
    }
 
-   ImDrawList *draw = ImGui::GetForegroundDrawList();
+   ImDrawList *draw = ImGui::GetWindowDrawList();
    draw->PushClipRect(at, ImVec2(at.x + size.x, at.y + size.y), true);
+   const ImDrawListFlags saved_flags = draw->Flags;
+   draw->Flags |= ImDrawListFlags_AntiAliasedFill;
    const bool dark = shell_current_surface().dark;
    const ImU32 fill_col = dark ? IM_COL32(232, 240, 250, 200) : IM_COL32(184, 198, 222, 190);
    const ImU32 crest_col = dark ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 236, 246, 230);
@@ -5521,6 +5523,7 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
       draw->AddCircleFilled(puff.pos, puff.radius, IM_COL32(246, 249, 255, alpha));
    }
 
+   draw->Flags = saved_flags;
    draw->PopClipRect();
 }
 }

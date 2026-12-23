@@ -182,8 +182,22 @@ fn kind_of_content_rel(rel: &str) -> Option<Kind> {
             return Some(Kind::Cursor);
          }
       }
-      if lower.starts_with("textures/ui/emotes/") && name.starts_with("wheel") {
-         return Some(Kind::Emote);
+      if lower.starts_with("textures/ui/emotes/") {
+         if name.starts_with("wheel") {
+            return Some(Kind::Emote);
+         }
+         // The in-game radial wheel uses the per-size circle textures, not
+         // Editor/Wheel.png. Highlight strips (SelectedGradient/SelectedLine)
+         // stay stock: they are non-square overlays, not the wheel background.
+         let in_wheel_size = ["textures/ui/emotes/large/", "textures/ui/emotes/small/", "textures/ui/emotes/tenfoot/"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix));
+         let wheel_background = ["circlebackground", "segmentedcircle"]
+            .iter()
+            .any(|stem| name.starts_with(&format!("{stem}.")) || name.starts_with(&format!("{stem}@")));
+         if in_wheel_size && wheel_background {
+            return Some(Kind::Emote);
+         }
       }
    }
 
@@ -548,7 +562,11 @@ mod tests {
       write(&content.join("textures/ArrowCursor.png"), b"orig-top");
       write(&content.join("textures/ui/Emotes/Editor/Large/Wheel.png"), b"orig-wheel");
       write(&content.join("textures/ui/Emotes/Editor/Small/Wheel@2x.png"), b"orig-wheel2");
+      write(&content.join("textures/ui/Emotes/EmotesIcon.png"), b"orig-emote-icon");
       write(&content.join("textures/ui/Emotes/Large/CircleBackground.png"), b"orig-circle");
+      write(&content.join("textures/ui/Emotes/Large/SelectedLine.png"), b"orig-line");
+      write(&content.join("textures/ui/Emotes/Small/SegmentedCircle@2x.png"), b"orig-segmented2");
+      write(&content.join("textures/ui/Emotes/TenFoot/SelectedGradient@3x.png"), b"orig-gradient3");
       write(&content.join("fonts/BuilderSans-Regular.otf"), b"orig-builder");
       write(&content.join("fonts/Roboto-Regular.ttf"), b"orig-roboto");
       write(&content.join("fonts/RobotoMono-Regular.ttf"), b"orig-mono");
@@ -617,7 +635,7 @@ mod tests {
    }
 
    #[test]
-   fn emote_replaces_only_wheel_textures() {
+   fn emote_replaces_in_game_wheel_backgrounds_and_editor_wheels() {
       let local = scratch("emote");
       let content = fixture(&local);
       let source = local.join("wheel.png");
@@ -626,13 +644,30 @@ mod tests {
       set_asset(&local, Kind::Emote, &source).unwrap();
       let status = status(&local);
       assert!(status.emote.applied);
-      assert_eq!(status.emote.target_files, 2);
-      assert_eq!(fs::read(content.join("textures/ui/Emotes/Editor/Large/Wheel.png")).unwrap(), png(9));
-      assert_eq!(fs::read(content.join("textures/ui/Emotes/Editor/Small/Wheel@2x.png")).unwrap(), png(9));
-      assert_eq!(fs::read(content.join("textures/ui/Emotes/Large/CircleBackground.png")).unwrap(), b"orig-circle");
+      assert_eq!(status.emote.target_files, 4);
+      for rel in [
+         "textures/ui/Emotes/Editor/Large/Wheel.png",
+         "textures/ui/Emotes/Editor/Small/Wheel@2x.png",
+         "textures/ui/Emotes/Large/CircleBackground.png",
+         "textures/ui/Emotes/Small/SegmentedCircle@2x.png",
+      ] {
+         assert_eq!(fs::read(content.join(rel)).unwrap(), png(9), "{rel}");
+      }
+      for rel in [
+         "textures/ui/Emotes/Large/SelectedLine.png",
+         "textures/ui/Emotes/TenFoot/SelectedGradient@3x.png",
+         "textures/ui/Emotes/EmotesIcon.png",
+      ] {
+         assert_ne!(fs::read(content.join(rel)).unwrap(), png(9), "{rel}");
+      }
 
       clear_asset(&local, Kind::Emote).unwrap();
       assert_eq!(fs::read(content.join("textures/ui/Emotes/Editor/Large/Wheel.png")).unwrap(), b"orig-wheel");
+      assert_eq!(fs::read(content.join("textures/ui/Emotes/Large/CircleBackground.png")).unwrap(), b"orig-circle");
+      assert_eq!(fs::read(content.join("textures/ui/Emotes/Large/SelectedLine.png")).unwrap(), b"orig-line");
+      assert_eq!(fs::read(content.join("textures/ui/Emotes/Small/SegmentedCircle@2x.png")).unwrap(), b"orig-segmented2");
+      assert_eq!(fs::read(content.join("textures/ui/Emotes/TenFoot/SelectedGradient@3x.png")).unwrap(), b"orig-gradient3");
+      assert_eq!(fs::read(content.join("textures/ui/Emotes/EmotesIcon.png")).unwrap(), b"orig-emote-icon");
       let _ = fs::remove_dir_all(&local);
    }
 
