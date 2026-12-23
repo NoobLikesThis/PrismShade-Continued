@@ -149,7 +149,7 @@
 
     function scanSurfaces(force = false) {
       const now = performance.now();
-      if (!force && now - lastScan < 1200) return;
+      if (!force && now - lastScan < 500) return;
       lastScan = now;
 
       const nodes = document.querySelectorAll(SURFACE_SELECTORS);
@@ -497,7 +497,8 @@
     }
 
     // Gently settle the heightmap so single flakes become one continuous dusting.
-    function smoothSurfaceSnow(surf) {
+    // `settle` is frame-rate corrected so the dusting depth is the same at 60 or 120 Hz.
+    function smoothSurfaceSnow(surf, settle) {
       if (!surf.store.hasSnow) return;
       const bins = surf.bins;
       const caps = surf.caps;
@@ -506,7 +507,7 @@
       let prev = bins[0];
       for (let i = 0; i < n; i++) {
         const next = i + 1 < n ? bins[i + 1] : prev;
-        const blended = (prev * 0.22 + bins[i] * 0.56 + next * 0.22) * 0.985;
+        const blended = (prev * 0.22 + bins[i] * 0.56 + next * 0.22) * settle;
         const value = Math.min(caps[i], blended < 0.04 ? 0 : blended);
         prev = bins[i];
         bins[i] = value;
@@ -573,10 +574,13 @@
       if (!enabled || paused || document.hidden) return;
       if (!focused) return;
       raf = requestAnimationFrame(step);
-      if (lastTs && now - lastTs < 30) return;
 
-      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.4, 2.5) : 1;
+      // Run on every display frame so snow caps stay glued to UI that animates at
+      // 60/120 Hz (hover lifts, shelves, page transitions) instead of stepping at
+      // a slower independent frame rate.
+      const dt = lastTs ? clamp((now - lastTs) / 16.667, 0.25, 3) : 1;
       lastTs = now;
+      const settle = Math.pow(0.985, dt * 0.55);
 
       scanSurfaces(false);
       refreshSurfaceGeometry();
@@ -686,7 +690,7 @@
 
       // 2. Settle and draw gathered snow along UI surface top edges
       for (let s = 0; s < surfaces.length; s++) {
-        smoothSurfaceSnow(surfaces[s]);
+        smoothSurfaceSnow(surfaces[s], settle);
         drawSurfaceSnow(surfaces[s]);
       }
 
@@ -792,6 +796,9 @@
     window.addEventListener('resize', scheduleResize, { passive: true });
     window.addEventListener('scroll', scheduleScan, { passive: true, capture: true });
     document.addEventListener('visibilitychange', syncLoop);
+    // New cards and page mounts should pick up snow as soon as they appear.
+    const structureObserver = new MutationObserver(scheduleScan);
+    structureObserver.observe(document.body, { childList: true, subtree: true });
 
     return {
       setEnabled(on) {
