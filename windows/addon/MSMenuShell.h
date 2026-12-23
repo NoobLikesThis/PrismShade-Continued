@@ -55,6 +55,10 @@ ImFont *shell_bold_font();
 void shell_set_display_font(ImFont *font);
 ImFont *shell_display_font();
 
+// Records a visible card/bar top edge so the in-game snow pass can rest snow
+// on it while the menu is open.
+void shell_snow_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding);
+
 ShellSurface shell_surface(const Prefs &prefs);
 
 // The surface of the scope alive now; defaults when there is none.

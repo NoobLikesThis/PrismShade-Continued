@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -3038,6 +3039,7 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
       const float box_w = ImGui::GetContentRegionAvail().x;
       const ImVec2 box_max(box_min.x + box_w, box_min.y + list_h);
       ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
+      shell_snow_surface(ImGui::GetID("##effects_box_snow"), box_min, box_max, box_r);
 
       const float inset = 4.0f * dp;
       ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
@@ -3065,6 +3067,7 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
       const float box_w = ImGui::GetContentRegionAvail().x;
       const ImVec2 box_max(box_min.x + box_w, box_min.y + inspector_h);
       ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
+      shell_snow_surface(ImGui::GetID("##inspector_box_snow"), box_min, box_max, box_r);
 
       const float inset = 4.0f * dp;
       ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
@@ -5102,29 +5105,434 @@ bool session_snow()
    return cached;
 }
 
-// Falling snow inside the menu window: a fixed field of flakes, each with its own
-// speed, size and phase, advanced from ImGui's clock so no state has to be kept.
-void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
+// In-game snow, active only while the menu window is open. Falling flakes settle
+// as a thin dusting along the top edges of the window and its cards, and the
+// cursor wipes snow off as it passes. Everything resets when Home closes the menu.
+constexpr ImGuiID kSnowOuterSurface = static_cast<ImGuiID>(0x50534E57u);
+
+struct SnowFrameSurface {
+   ImGuiID id = 0;
+   ImVec2 min{};
+   ImVec2 max{};
+   float rounding = 0.0f;
+};
+
+struct SnowSurfaceState {
+   ImGuiID id = 0;
+   ImVec2 min{};
+   ImVec2 max{};
+   float rounding = 0.0f;
+   float left = 0.0f;
+   float right = 0.0f;
+   float corner = 0.0f;
+   std::vector<float> bins;
+   std::vector<float> caps;
+   bool has_snow = false;
+};
+
+struct SnowFlake {
+   float x = 0.0f;
+   float y = 0.0f;
+   float speed = 30.0f;
+   float drift = 8.0f;
+   float radius = 1.2f;
+   float phase = 0.0f;
+   float land_roll = 0.7f;
+};
+
+struct SnowPowder {
+   ImVec2 pos{};
+   ImVec2 vel{};
+   float radius = 1.0f;
+   float life = 1.0f;
+};
+
+struct SnowState {
+   bool running = false;
+   float last_time = 0.0f;
+   ImVec2 last_mouse{-9999.0f, -9999.0f};
+   unsigned spawn_counter = 1;
+   std::vector<SnowFrameSurface> frame_surfaces;
+   std::unordered_map<ImGuiID, SnowSurfaceState> stored;
+   std::vector<SnowFlake> flakes;
+   std::vector<SnowPowder> powder;
+};
+
+SnowState &snow_state()
 {
-   const float t = static_cast<float>(ImGui::GetTime());
-   const int flakes = 110;
-   for (int i = 0; i < flakes; ++i) {
-      const float seed = static_cast<float>(i) * 12.9898f;
-      const float phase = seed - static_cast<float>(static_cast<int>(seed));
-      const float speed = 18.0f + phase * 46.0f;
-      const float drift = 6.0f + (1.0f - phase) * 14.0f;
-      const float radius = 0.9f + phase * 1.7f;
-      const float y = at.y + std::fmod(phase * size.y + t * speed, size.y);
-      const float x = at.x + std::fmod(phase * size.x + std::sin(t * 0.6f + seed) * drift, size.x);
-      const int alpha = 40 + static_cast<int>(phase * 90.0f);
-      draw->AddCircleFilled(ImVec2(x, y), radius,
-         ImGui::GetColorU32(ImVec4(1.0f, 0.94f, 0.94f, alpha / 255.0f)));
+   static SnowState state;
+   return state;
+}
+
+float snow_rand(unsigned seed)
+{
+   const float value = std::sin(static_cast<float>(seed) * 12.9898f + 4.1414f) * 43758.5453f;
+   return value - std::floor(value);
+}
+
+void snow_reset()
+{
+   SnowState &s = snow_state();
+   if (!s.running && s.stored.empty() && s.flakes.empty() && s.powder.empty() && s.frame_surfaces.empty()) {
+      return;
    }
-   (void)tint;
+   s.running = false;
+   s.last_time = 0.0f;
+   s.last_mouse = ImVec2(-9999.0f, -9999.0f);
+   s.frame_surfaces.clear();
+   s.stored.clear();
+   s.flakes.clear();
+   s.powder.clear();
 }
-}
-      void draw_simple_window(effect_runtime *runtime)
+
+void snow_begin_frame()
 {
+   snow_state().frame_surfaces.clear();
+}
+
+float snow_corner_y(const SnowSurfaceState &surf, float x)
+{
+   const float r = surf.corner;
+   if (r <= 1.0f) return surf.min.y;
+   const float dl = x - surf.min.x;
+   if (dl < r) {
+      const float dx = r - std::max(0.0f, dl);
+      return surf.min.y + (r - std::sqrt(std::max(0.0f, r * r - dx * dx)));
+   }
+   const float dr = surf.max.x - x;
+   if (dr < r) {
+      const float dx = r - std::max(0.0f, dr);
+      return surf.min.y + (r - std::sqrt(std::max(0.0f, r * r - dx * dx)));
+   }
+   return surf.min.y;
+}
+
+void snow_update_surface_shape(SnowSurfaceState &surf, float max_depth)
+{
+   const float width = surf.max.x - surf.min.x;
+   const float height = surf.max.y - surf.min.y;
+   surf.corner = std::min(surf.rounding, std::min(width * 0.4f, height * 0.5f));
+   const float inset = std::min(surf.corner * 0.32f, width * 0.12f);
+   surf.left = surf.min.x + inset;
+   surf.right = surf.max.x - inset;
+   const float span = std::max(1.0f, surf.right - surf.left);
+   const int count = std::clamp(static_cast<int>(std::ceil(span / 3.0f)), 4, 96);
+   const std::size_t wanted = static_cast<std::size_t>(count);
+
+   if (surf.bins.size() != wanted) {
+      std::vector<float> old = surf.bins;
+      surf.bins.assign(wanted, 0.0f);
+      if (!old.empty()) {
+         for (int i = 0; i < count; ++i) {
+            const std::size_t index = std::min(old.size() - 1, static_cast<std::size_t>(i) * old.size() / wanted);
+            surf.bins[static_cast<std::size_t>(i)] = old[index];
+         }
+      }
+   }
+   if (surf.caps.size() == wanted) {
+      return;
+   }
+
+   surf.caps.assign(wanted, 0.0f);
+   const float seed = snow_rand(static_cast<unsigned>(surf.id % 10007u));
+   for (int i = 0; i < count; ++i) {
+      const float u = count > 1 ? static_cast<float>(i) / static_cast<float>(count - 1) : 0.5f;
+      const float wave = std::sin(u * 3.14159265f * (2.2f + seed * 1.8f) + seed * 6.283f) * 0.28f
+         + std::sin(u * 3.14159265f * 5.7f + seed * 17.13f) * 0.17f
+         + std::cos(u * 3.14159265f * 11.3f + seed * 31.7f) * 0.09f;
+      const float edge = std::min(1.0f, std::min((static_cast<float>(i) + 0.35f) / 4.8f, (static_cast<float>(count) - 0.65f - static_cast<float>(i)) / 4.8f));
+      const float factor = std::clamp(0.95f + wave, 0.55f, 1.3f);
+      surf.caps[static_cast<std::size_t>(i)] = std::max(0.14f, max_depth * factor * edge);
+   }
+
+   if (!surf.has_snow) {
+      for (std::size_t i = 0; i < wanted; ++i) {
+         surf.bins[i] = surf.caps[i] * (0.42f + snow_rand(static_cast<unsigned>(surf.id + i * 37u)) * 0.2f);
+      }
+      surf.has_snow = true;
+   }
+}
+
+void snow_deposit(SnowSurfaceState &surf, float x, float amount)
+{
+   const std::size_t n = surf.bins.size();
+   if (n == 0) return;
+   const float span = std::max(1.0f, surf.right - surf.left);
+   const float unit = span / static_cast<float>(n);
+   const int count = static_cast<int>(n);
+   const int idx = static_cast<int>((x - surf.left) / unit);
+   if (idx < 0 || idx >= count) return;
+
+   const float soft = amount * 0.55f;
+   surf.bins[static_cast<std::size_t>(idx)] += soft;
+   if (idx > 0) surf.bins[static_cast<std::size_t>(idx - 1)] += soft * 0.55f;
+   if (idx + 1 < count) surf.bins[static_cast<std::size_t>(idx + 1)] += soft * 0.55f;
+   if (idx > 1) surf.bins[static_cast<std::size_t>(idx - 2)] += soft * 0.2f;
+   if (idx + 2 < count) surf.bins[static_cast<std::size_t>(idx + 2)] += soft * 0.2f;
+
+   const int lo = std::max(0, idx - 6);
+   const int hi = std::min(count - 1, idx + 6);
+   for (int pass = 0; pass < 2; ++pass) {
+      for (int j = lo; j <= hi; ++j) {
+         const std::size_t b = static_cast<std::size_t>(j);
+         if (surf.bins[b] > surf.caps[b]) surf.bins[b] = surf.caps[b];
+         if (j > 0) {
+            const float diff = surf.bins[b] - surf.bins[b - 1];
+            if (diff > 0.7f) {
+               const float move = (diff - 0.7f) * 0.4f;
+               surf.bins[b] -= move;
+               surf.bins[b - 1] += move;
+            }
+         }
+         if (j + 1 < count) {
+            const float diff = surf.bins[b] - surf.bins[b + 1];
+            if (diff > 0.7f) {
+               const float move = (diff - 0.7f) * 0.4f;
+               surf.bins[b] -= move;
+               surf.bins[b + 1] += move;
+            }
+         }
+      }
+   }
+}
+
+void snow_spawn_flake(SnowState &s, SnowFlake &flake, float width, float height, bool spread)
+{
+   const unsigned seed = s.spawn_counter++;
+   flake.x = snow_rand(seed * 3u + 1u) * width;
+   flake.y = spread ? snow_rand(seed * 3u + 2u) * height : -4.0f - snow_rand(seed * 3u + 2u) * 24.0f;
+   flake.speed = 24.0f + snow_rand(seed * 5u + 3u) * 34.0f;
+   flake.drift = 5.0f + snow_rand(seed * 7u + 4u) * 11.0f;
+   flake.radius = 0.8f + snow_rand(seed * 11u + 5u) * 1.3f;
+   flake.phase = snow_rand(seed * 13u + 6u) * 6.2831853f;
+   flake.land_roll = snow_rand(seed * 17u + 7u);
+}
+
+void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animations_enabled)
+{
+   SnowState &s = snow_state();
+   if (!session_snow() || !animations_enabled || size.x < 40.0f || size.y < 40.0f) {
+      snow_reset();
+      return;
+   }
+
+   const float now = static_cast<float>(ImGui::GetTime());
+   if (!s.running) {
+      s.running = true;
+      s.last_time = now;
+      s.spawn_counter = 1;
+      s.flakes.clear();
+      s.powder.clear();
+      s.stored.clear();
+      s.flakes.resize(74);
+      for (std::size_t i = 0; i < s.flakes.size(); ++i) {
+         snow_spawn_flake(s, s.flakes[i], size.x, size.y, true);
+      }
+   }
+   float dt = std::clamp(now - s.last_time, 0.0f, 0.05f);
+   if (dt <= 0.0f) dt = 0.0001f;
+   s.last_time = now;
+
+   // The menu window itself is a snow surface too.
+   s.frame_surfaces.push_back(SnowFrameSurface{kSnowOuterSurface, at, ImVec2(at.x + size.x, at.y + size.y), window_rounding});
+
+   std::unordered_set<ImGuiID> seen;
+   seen.reserve(s.frame_surfaces.size());
+   for (const SnowFrameSurface &request : s.frame_surfaces) seen.insert(request.id);
+   for (auto it = s.stored.begin(); it != s.stored.end();) {
+      if (seen.find(it->first) == seen.end()) it = s.stored.erase(it);
+      else ++it;
+   }
+
+   std::vector<SnowSurfaceState *> surfaces;
+   surfaces.reserve(s.frame_surfaces.size());
+   for (const SnowFrameSurface &request : s.frame_surfaces) {
+      auto found = s.stored.find(request.id);
+      if (found == s.stored.end()) {
+         SnowSurfaceState fresh;
+         fresh.id = request.id;
+         found = s.stored.emplace(request.id, std::move(fresh)).first;
+      }
+      SnowSurfaceState &surf = found->second;
+      surf.min = request.min;
+      surf.max = request.max;
+      surf.rounding = request.rounding;
+      const float width = surf.max.x - surf.min.x;
+      const float max_depth = width >= 260.0f ? 2.6f : width >= 120.0f ? 2.1f : 1.5f;
+      snow_update_surface_shape(surf, max_depth);
+      surfaces.push_back(&surf);
+   }
+   std::sort(surfaces.begin(), surfaces.end(), [](const SnowSurfaceState *a, const SnowSurfaceState *b) {
+      return a->min.y < b->min.y;
+   });
+
+   const float settle = std::pow(0.994f, dt * 60.0f);
+   for (SnowSurfaceState *surf : surfaces) {
+      if (!surf->has_snow || surf->bins.empty()) continue;
+      float previous = surf->bins[0];
+      for (std::size_t i = 0; i < surf->bins.size(); ++i) {
+         const float next = i + 1 < surf->bins.size() ? surf->bins[i + 1] : previous;
+         const float blended = (previous * 0.22f + surf->bins[i] * 0.56f + next * 0.22f) * settle;
+         previous = surf->bins[i];
+         surf->bins[i] = std::min(surf->caps[i], blended < 0.04f ? 0.0f : blended);
+      }
+   }
+
+   // Update falling flakes; they settle on the first surface top they cross.
+   for (SnowFlake &flake : s.flakes) {
+      const float previous_y = flake.y;
+      flake.y += flake.speed * dt;
+      flake.x += (flake.drift + std::sin(now * 0.7f + flake.phase) * 9.0f) * dt;
+      if (flake.x < -6.0f) flake.x += size.x + 12.0f;
+      else if (flake.x > size.x + 6.0f) flake.x -= size.x + 12.0f;
+
+      bool landed = false;
+      if (flake.y > previous_y) {
+         const float screen_x = at.x + flake.x;
+         const float old_y = at.y + previous_y;
+         const float new_y = at.y + flake.y;
+         for (const SnowSurfaceState *surf : surfaces) {
+            if (surf->id == kSnowOuterSurface) continue;
+            if (screen_x < surf->left || screen_x > surf->right) continue;
+            const float rim = snow_corner_y(*surf, screen_x);
+            if (old_y <= rim + 1.5f && new_y >= rim - 1.0f) {
+               if (flake.land_roll < 0.74f) {
+                  snow_deposit(*const_cast<SnowSurfaceState *>(surf), screen_x, 0.42f + flake.radius * 0.22f);
+                  landed = true;
+                  break;
+               }
+               flake.land_roll = snow_rand(s.spawn_counter++) * 0.5f;
+            }
+         }
+      }
+
+      if (landed || flake.y > size.y + 6.0f) {
+         snow_spawn_flake(s, flake, size.x, size.y, false);
+      }
+   }
+
+   // Cursor wipes dusting off nearby rims and kicks up small powder puffs.
+   ImGuiIO &io = ImGui::GetIO();
+   const ImVec2 mouse = io.MousePos;
+   const bool mouse_inside = mouse.x >= at.x && mouse.x <= at.x + size.x && mouse.y >= at.y && mouse.y <= at.y + size.y;
+   float mouse_vx = 0.0f;
+   float mouse_vy = 0.0f;
+   if (mouse_inside && s.last_mouse.x > -9000.0f) {
+      mouse_vx = (mouse.x - s.last_mouse.x) / dt;
+      mouse_vy = (mouse.y - s.last_mouse.y) / dt;
+   }
+   const float mouse_speed = std::sqrt(mouse_vx * mouse_vx + mouse_vy * mouse_vy);
+   s.last_mouse = mouse_inside ? mouse : ImVec2(-9999.0f, -9999.0f);
+   if (mouse_inside && mouse_speed > 70.0f) {
+      const float brush = 26.0f;
+      for (SnowSurfaceState *surf : surfaces) {
+         if (!surf->has_snow || surf->bins.empty()) continue;
+         if (mouse.y < surf->min.y - 8.0f || mouse.y > surf->min.y + 30.0f) continue;
+         if (mouse.x < surf->left - brush || mouse.x > surf->right + brush) continue;
+         const float span = std::max(1.0f, surf->right - surf->left);
+         const float unit = span / static_cast<float>(surf->bins.size());
+         const int lo = std::max(0, static_cast<int>((mouse.x - brush - surf->left) / unit));
+         const int hi = std::min(static_cast<int>(surf->bins.size()) - 1, static_cast<int>((mouse.x + brush - surf->left) / unit));
+         for (int i = lo; i <= hi && i >= 0; ++i) {
+            const std::size_t b = static_cast<std::size_t>(i);
+            if (surf->bins[b] <= 0.03f) continue;
+            const float bx = surf->left + (static_cast<float>(i) + 0.5f) * unit;
+            const float dx = bx - mouse.x;
+            if (std::fabs(dx) > brush) continue;
+            const float take = surf->bins[b] * std::min(1.0f, (1.0f - std::fabs(dx) / brush) * 1.3f);
+            surf->bins[b] = surf->bins[b] - take < 0.04f ? 0.0f : surf->bins[b] - take;
+            if (take > 0.05f && s.powder.size() < 90 && snow_rand(s.spawn_counter++) < 0.5f) {
+               SnowPowder puff;
+               puff.pos = ImVec2(bx, snow_corner_y(*surf, bx) + 0.5f);
+               puff.vel = ImVec2(mouse_vx * 0.12f + (snow_rand(s.spawn_counter++) - 0.5f) * 18.0f,
+                  mouse_vy * 0.08f - 8.0f - snow_rand(s.spawn_counter++) * 12.0f);
+               puff.radius = 0.8f + snow_rand(s.spawn_counter++) * 0.9f;
+               puff.life = 0.8f + snow_rand(s.spawn_counter++) * 0.25f;
+               s.powder.push_back(puff);
+            }
+         }
+      }
+   }
+
+   // Powder puffs tumble down with gravity.
+   for (std::size_t i = 0; i < s.powder.size();) {
+      SnowPowder &puff = s.powder[i];
+      puff.vel.y += 320.0f * dt;
+      puff.pos.x += puff.vel.x * dt;
+      puff.pos.y += puff.vel.y * dt;
+      puff.life -= dt * 1.3f;
+      if (puff.life <= 0.0f || puff.pos.y > at.y + size.y + 6.0f) {
+         s.powder[i] = s.powder.back();
+         s.powder.pop_back();
+      } else {
+         ++i;
+      }
+   }
+
+   ImDrawList *draw = ImGui::GetForegroundDrawList();
+   draw->PushClipRect(at, ImVec2(at.x + size.x, at.y + size.y), true);
+   const bool dark = shell_current_surface().dark;
+   const ImU32 fill_col = dark ? IM_COL32(232, 240, 250, 200) : IM_COL32(184, 198, 222, 190);
+   const ImU32 crest_col = dark ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 236, 246, 230);
+
+   // Snow dusting along registered top rims.
+   for (const SnowSurfaceState *surf : surfaces) {
+      if (!surf->has_snow || surf->bins.size() < 2) continue;
+      bool any = false;
+      for (float value : surf->bins) {
+         if (value > 0.04f) {
+            any = true;
+            break;
+         }
+      }
+      if (!any) continue;
+      const std::size_t n = surf->bins.size();
+      const float unit = std::max(1.0f, surf->right - surf->left) / static_cast<float>(n);
+      for (std::size_t i = 0; i + 1 < n; ++i) {
+         const float x0 = surf->left + static_cast<float>(i) * unit;
+         const float x1 = x0 + unit;
+         const float base0 = snow_corner_y(*surf, x0) + 0.7f;
+         const float base1 = snow_corner_y(*surf, x1) + 0.7f;
+         const float top0 = base0 - surf->bins[i];
+         const float top1 = base1 - surf->bins[i + 1];
+         const float crest_height = std::min(base0, std::min(base1, std::min(top0, top1)));
+         const float base_width = std::max(base0, base1);
+         draw->AddQuadFilled(ImVec2(x0, crest_height), ImVec2(x1, std::min(base1, top1)), ImVec2(x1, base_width), ImVec2(x0, base_width), fill_col);
+      }
+      for (std::size_t i = 0; i + 1 < n; ++i) {
+         if (surf->bins[i] <= 0.12f && surf->bins[i + 1] <= 0.12f) continue;
+         const float x0 = surf->left + static_cast<float>(i) * unit;
+         const float x1 = x0 + unit;
+         draw->AddLine(ImVec2(x0, snow_corner_y(*surf, x0) + 0.7f - surf->bins[i]),
+            ImVec2(x1, snow_corner_y(*surf, x1) + 0.7f - surf->bins[i + 1]), crest_col, 1.0f);
+      }
+   }
+
+   // Falling flakes.
+   for (const SnowFlake &flake : s.flakes) {
+      const float phase = std::clamp((flake.land_roll - 0.2f) / 0.8f, 0.0f, 1.0f);
+      const int alpha = 105 + static_cast<int>(phase * 115.0f);
+      draw->AddCircleFilled(ImVec2(at.x + flake.x, at.y + flake.y), flake.radius, IM_COL32(245, 247, 252, alpha));
+   }
+
+   // Brushed-off powder.
+   for (const SnowPowder &puff : s.powder) {
+      const int alpha = static_cast<int>(std::clamp(puff.life, 0.0f, 1.0f) * 210.0f);
+      draw->AddCircleFilled(puff.pos, puff.radius, IM_COL32(246, 249, 255, alpha));
+   }
+
+   draw->PopClipRect();
+}
+}
+
+void snow_register_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding)
+{
+   snow_state().frame_surfaces.push_back(SnowFrameSurface{id, min, max, rounding});
+}
+
+void draw_simple_window(effect_runtime *runtime)
+{
+   snow_begin_frame();
    MenuState &menu = state();
    Prefs &prefs = menu.prefs;
    ImVec2 display = ImGui::GetIO().DisplaySize;
@@ -5154,16 +5562,12 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
    ImGui::PopStyleVar();
 
    if (open) {
-      float drawn_width = ImGui::GetWindowWidth();
-// The shell paints its own rounded tonal wash and accent flare over the
-      // clear window background, then lays snow over it when the session asks.
-      {
-         ImDrawList *wash = ImGui::GetWindowDrawList();
-         const ImVec2 at = ImGui::GetWindowPos();
-         const ImVec2 size(ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
-         shell_backdrop(at, size, ImGui::GetStyle().WindowRounding);
-         if (session_snow()) draw_snow(wash, at, size, 0);
-      }
+      const ImVec2 window_at = ImGui::GetWindowPos();
+      const ImVec2 window_size(ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
+      float drawn_width = window_size.x;
+      // The shell paints its own rounded tonal wash and accent flare over the
+      // clear window background; snow is drawn above the content in one pass.
+      shell_backdrop(window_at, window_size, ImGui::GetStyle().WindowRounding);
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
       prefs.height = ImGui::GetWindowHeight();
@@ -5228,6 +5632,8 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
          prefs.window_x = moved.x;
          prefs.window_y = moved.y;
       }
+
+      snow_frame_draw(window_at, window_size, ImGui::GetStyle().WindowRounding, menu.prefs.animations_enabled);
    }
 
    ImGui::End();
@@ -5250,6 +5656,11 @@ void save_prefs_if_changed()
    }
 }
 
+}
+
+void shell_snow_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding)
+{
+   snow_register_surface(id, min, max, rounding);
 }
 
 void initialize_runtime(effect_runtime *runtime)
@@ -5455,6 +5866,8 @@ void draw_overlay(effect_runtime *runtime)
 
          if (menu.simple_open) {
             draw_simple_window(runtime);
+         } else {
+            snow_reset();
          }
 
          if (shows_launcher) {

@@ -19,6 +19,13 @@
    min-height: 0;
 }
 
+/* Backgrounded launcher: stop CSS animations until the window is back in front. */
+.shell[data-window-active="false"] *,
+.shell[data-window-active="false"] *::before,
+.shell[data-window-active="false"] *::after {
+   animation-play-state: paused !important;
+}
+
 .shell__body {
    display: block;
    height: 100%;

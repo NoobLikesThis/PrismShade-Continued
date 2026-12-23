@@ -22,7 +22,7 @@ import {
    type SessionStatus,
    type Settings as SettingsValues,
 } from "./api";
-import { AppearanceProvider } from "./appearance";
+import { AppearanceProvider, useWindowVisible, windowIsActive } from "./appearance";
 import type { Game } from "./games";
 import { BootSplash } from "./components/BootSplash";
 import { Logo } from "./components/Logo";
@@ -99,18 +99,21 @@ function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T,
    useEffect(() => {
       refresh();
 
-      // Hidden windows keep their last answer; refresh as soon as they come back.
+      // Hidden or unfocused windows keep their last answer and do no polling work;
+      // they refresh as soon as the window comes back to the foreground.
       const tick = () => {
-         if (!document.hidden) {
+         if (windowIsActive()) {
             refresh();
          }
       };
       const timer = window.setInterval(tick, intervalMs);
       document.addEventListener("visibilitychange", tick);
+      window.addEventListener("focus", tick);
 
       return () => {
          window.clearInterval(timer);
          document.removeEventListener("visibilitychange", tick);
+         window.removeEventListener("focus", tick);
       };
    }, [refresh, intervalMs]);
 
@@ -122,6 +125,7 @@ export default function App() {
    const settingsRef = useRef<SettingsValues | null>(null);
    const [loadError, setLoadError] = useState<string | null>(null);
    const [settingsError, setSettingsError] = useState<string | null>(null);
+   const windowVisible = useWindowVisible();
    const [name, setName] = useState<string | null>(null);
    const [account, setAccount] = useState<RobloxAccount | null>(null);
    const [accountBusy, setAccountBusy] = useState(false);
@@ -248,8 +252,8 @@ export default function App() {
       const media = window.matchMedia("(prefers-reduced-motion: reduce)");
       const apply = () => {
          snowOverlay.current?.setEnabled(!!settings?.snow);
-         snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches);
-         if (settings?.snow) {
+         snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches || !windowVisible);
+         if (settings?.snow && windowVisible) {
             window.setTimeout(() => snowOverlay.current?.rescan(), 60);
          }
       };
@@ -257,7 +261,7 @@ export default function App() {
       apply();
       media.addEventListener("change", apply);
       return () => media.removeEventListener("change", apply);
-   }, [settingsLoaded, settings?.snow, settings?.animations]);
+   }, [settingsLoaded, settings?.snow, settings?.animations, windowVisible]);
 
    useEffect(() => {
       if (!settings?.snow) return;
@@ -322,7 +326,7 @@ export default function App() {
 
    const content = (
       <MotionConfig reducedMotion={settings?.animations === "reduced" ? "always" : "user"}>
-         <div className="shell">
+         <div className="shell" data-window-active={windowVisible ? "true" : "false"}>
             {settings?.onboarded ? <Backdrop /> : null}
             <canvas
                ref={snowCanvasRef}

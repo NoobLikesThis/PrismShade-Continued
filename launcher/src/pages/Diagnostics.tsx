@@ -1,6 +1,8 @@
 import { RiFileCopyLine, RiFolderOpenLine } from "@remixicon/react";
 import { useEffect, useRef, useState } from "react";
 
+import { windowIsActive } from "../appearance";
+
 import {
    chooseKitFolder,
    openOverlay,
@@ -273,11 +275,19 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
 
       void load();
 
-      const timer = window.setInterval(() => void load(), POLL_MS);
+      // Backgrounded windows keep their last log lines and resume on focus.
+      const tick = () => {
+         if (windowIsActive()) void load();
+      };
+      const timer = window.setInterval(tick, POLL_MS);
+      document.addEventListener("visibilitychange", tick);
+      window.addEventListener("focus", tick);
 
       return () => {
          current = false;
          window.clearInterval(timer);
+         document.removeEventListener("visibilitychange", tick);
+         window.removeEventListener("focus", tick);
       };
    }, []);
 

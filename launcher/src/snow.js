@@ -571,8 +571,7 @@
 
     function step(now) {
       raf = 0;
-      if (!enabled || paused || document.hidden) return;
-      if (!focused) return;
+      if (!enabled || paused || document.hidden || !focused) return;
       raf = requestAnimationFrame(step);
 
       // Run on every display frame so snow caps stay glued to UI that animates at
@@ -748,15 +747,17 @@
     }
 
     function syncLoop() {
-      const shouldRun = enabled && !paused && !document.hidden;
+      const shouldRun = enabled && !paused && !document.hidden && focused;
       canvas.hidden = !shouldRun;
-      if (shouldRun && focused && !raf) {
+      if (shouldRun && !raf) {
         resize();
         lastTs = 0;
         raf = requestAnimationFrame(step);
       } else if (!shouldRun && raf) {
         cancelAnimationFrame(raf);
         raf = 0;
+        if (!enabled || paused) ctx.clearRect(0, 0, width, height);
+      } else if (!shouldRun && (!enabled || paused)) {
         ctx.clearRect(0, 0, width, height);
       }
     }
@@ -764,7 +765,7 @@
     window.addEventListener('pointermove', onPointerMove, { passive: true });
     window.addEventListener('pointerleave', onPointerLeave, { passive: true });
     window.addEventListener('blur', onPointerLeave, { passive: true });
-    window.addEventListener('blur', () => { focused = false; }, { passive: true });
+    window.addEventListener('blur', () => { focused = false; syncLoop(); }, { passive: true });
     window.addEventListener('focus', () => { focused = true; syncLoop(); }, { passive: true });
     // Coalesce scroll/resize rescans to one per animation frame: capture-phase
     // scroll fires for every scrolled ancestor and each scan forces layout.
@@ -772,23 +773,23 @@
     let resizeQueued = 0;
     let lastScrollScan = 0;
     function scheduleScan() {
-      if (scanQueued) return;
+      if (scanQueued || !enabled || paused || !focused || document.hidden) return;
       scanQueued = requestAnimationFrame(() => {
         scanQueued = 0;
         const now = performance.now();
         // Geometry is refreshed every canvas frame; only rescan the DOM
         // occasionally so new cards entering the viewport pick up a dusting.
-        if (enabled && !paused && now - lastScrollScan >= 200) {
+        if (enabled && !paused && focused && !document.hidden && now - lastScrollScan >= 200) {
           lastScrollScan = now;
           scanSurfaces(true);
         }
       });
     }
     function scheduleResize() {
-      if (!enabled || resizeQueued) return;
+      if (!enabled || resizeQueued || !focused || document.hidden) return;
       resizeQueued = requestAnimationFrame(() => {
         resizeQueued = 0;
-        if (!enabled) return;
+        if (!enabled || !focused || document.hidden) return;
         resize();
         if (!paused) scanSurfaces(true);
       });

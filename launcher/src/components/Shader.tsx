@@ -14,7 +14,7 @@ export function Backdrop() {
 
    return (
       <div className="backdrop" aria-hidden="true" data-drawn={drawn}>
-         {drawn ? (
+         {drawn && visible ? (
             <MeshGradient
                className="backdrop__shader"
                colors={[...PALETTES[accent]]}
@@ -22,7 +22,7 @@ export function Backdrop() {
                swirl={0.45}
                grainMixer={0.2}
                grainOverlay={0.1}
-               speed={animated && visible ? budget.speed : 0}
+               speed={animated ? budget.speed : 0}
                maxPixelCount={budget.maxPixelCount}
             />
          ) : null}

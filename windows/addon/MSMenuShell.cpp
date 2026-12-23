@@ -1648,9 +1648,16 @@ bool card_window_begin(const char *id, ImVec2 size, float padding_x, float paddi
    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding_x, padding_y));
 
+   const ImGuiID snow_id = ImGui::GetID(id);
    bool open = ImGui::BeginChild(id, size, flags);
    ImGui::PopStyleVar(3);
    ImGui::PopStyleColor(2);
+   if (open) {
+      const ImVec2 wpos = ImGui::GetWindowPos();
+      const float ww = ImGui::GetWindowWidth();
+      const float wh = ImGui::GetWindowHeight();
+      shell_snow_surface(snow_id, wpos, ImVec2(wpos.x + ww, wpos.y + wh), card_r);
+   }
    if (open && surface.dark) {
       const ImVec2 wpos = ImGui::GetWindowPos();
       const float ww = ImGui::GetWindowWidth();

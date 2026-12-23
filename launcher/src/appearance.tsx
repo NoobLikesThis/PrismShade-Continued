@@ -77,13 +77,19 @@ export function hasWebGl(): boolean {
    return webGlAvailable;
 }
 
+// True only while the launcher window is visible and focused. Polling, snow and
+// the ambient shader check this so a backgrounded launcher stops doing work.
+export function windowIsActive(): boolean {
+   return !document.hidden && document.hasFocus();
+}
+
 // False while the window is hidden or unfocused, so a shader stops moving when
 // nobody can see it (the game is in front, or the window is minimised).
 export function useWindowVisible(): boolean {
-   const [visible, setVisible] = useState(() => !document.hidden && document.hasFocus());
+   const [visible, setVisible] = useState(windowIsActive);
 
    useEffect(() => {
-      const update = () => setVisible(!document.hidden && document.hasFocus());
+      const update = () => setVisible(windowIsActive());
 
       document.addEventListener("visibilitychange", update);
       window.addEventListener("focus", update);
