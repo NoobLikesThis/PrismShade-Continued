@@ -274,6 +274,8 @@ int main(int argc, char **argv) {
 
    bool loaded = runtime.load_effects(kWidth, kHeight, &errors);
    check(loaded, "effects compiled and built");
+   const uint32_t full_library_files = runtime.compile_total();
+   const std::size_t full_library_techniques = runtime.technique_count();
 
    if (!errors.empty()) {
       std::printf("--- engine messages ---\n%s", errors.c_str());
@@ -699,6 +701,134 @@ int main(int argc, char **argv) {
    check(!runtime.take_reload_request(), "reload request consumed once");
    check(runtime.load_effects(kWidth, kHeight, &errors), "effects reload at the current frame size");
    check(runtime.effects_ready(), "effects ready after reload");
+
+   // --- fast startup compiles only the active preset's effect files ---
+   {
+      check(full_library_files > 1 && full_library_techniques > 1,
+            "baseline full library compiled several effects");
+
+      MSEffectRuntime fast;
+      std::string fast_errors;
+      check(fast.initialize(device.Get(), context.Get(), &fast_errors), "fast startup engine initialized");
+
+      MSEffectRuntimeSettings fast_settings;
+      fast_settings.effect_search_paths.push_back(effects_directory);
+      fast_settings.effect_search_paths.push_back(".");
+      fast_settings.texture_search_paths.push_back(effects_directory);
+      fast_settings.skip_loading_disabled_effects = true;
+      fast.set_settings(fast_settings);
+
+      check(write_text_file("fast-one.ini",
+             "Techniques=RuntimeTest@runtime.fx\n"
+             "TechniqueSorting=RuntimeTest@runtime.fx\n"
+             "[runtime.fx]\n"),
+            "single-effect fast startup preset written");
+      check(fast.load_preset("fast-one.ini", &fast_errors), "single-effect fast startup preset loaded");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "fast startup compiled the preset's single effect");
+      check(fast.effects_ready(), "fast startup library ready");
+      check(fast.compile_total() == 1, "fast startup compiled exactly one effect file");
+      check(fast.technique_count() == 1 && fast.techniques().size() == 1
+            && fast.techniques()[0].effect_file == "runtime.fx" && fast.techniques()[0].enabled,
+            "fast startup library holds only the preset's technique");
+      check(fast_errors.empty(), "fast startup single effect reported no errors");
+
+      // Adding an effect to the preset and reloading picks up its file.
+      check(write_text_file("fast-two.ini",
+             "Techniques=RuntimeTest@runtime.fx,ChainTest@chain_test.fx\n"
+             "TechniqueSorting=RuntimeTest@runtime.fx,ChainTest@chain_test.fx\n"
+             "[runtime.fx]\n"),
+            "two-effect fast startup preset written");
+      check(fast.load_preset("fast-two.ini", &fast_errors), "two-effect fast startup preset loaded");
+      fast.reload();
+      check(fast.take_reload_request(), "fast startup preset switch requested a reload");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "fast startup reloaded the newly named effects");
+      check(fast.compile_total() == 2, "fast startup reload compiled both preset effect files");
+      check(fast.technique_count() == 2, "fast startup reload holds both preset techniques");
+
+      // Empty Techniques key: zero files, empty library, no error.
+      check(write_text_file("fast-empty.ini",
+             "Techniques=\nTechniqueSorting=RuntimeTest@runtime.fx\n"),
+            "empty-Techniques fast startup preset written");
+      check(fast.load_preset("fast-empty.ini", &fast_errors), "empty-Techniques fast startup preset loaded");
+      fast.reload();
+      check(fast.take_reload_request(), "empty preset switch requested a reload");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "empty fast startup preset loaded as an empty library");
+      check(fast.effects_ready(), "empty fast startup library ready");
+      check(fast.compile_total() == 0, "empty fast startup preset compiled zero files");
+      check(fast.technique_count() == 0 && fast.techniques().empty(),
+            "empty fast startup library has no techniques");
+      check(fast_errors.empty() && fast.last_errors().empty(),
+            "empty fast startup library reported no errors");
+      fast.render(color.Get(), depth.Get(), 30.0, 1.0 / 60.0, 30);
+      check(fast.techniques_rendered_last_frame() == 0, "empty fast startup library renders nothing");
+
+      // Switching back to a populated preset still compiles its effects.
+      check(fast.load_preset("fast-one.ini", &fast_errors), "populated preset re-selected");
+      fast.reload();
+      check(fast.take_reload_request(), "re-selecting populated preset requested a reload");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "switching from empty to populated preset compiled it");
+      check(fast.technique_count() == 1 && fast.compile_total() == 1,
+            "switching preset compiles the new preset's effect file");
+
+      // Missing preset: fall back to compiling every installed file.
+      MSEffectRuntimeSettings no_preset_settings;
+      no_preset_settings.effect_search_paths.push_back(effects_directory);
+      no_preset_settings.effect_search_paths.push_back(".");
+      no_preset_settings.texture_search_paths.push_back(effects_directory);
+      no_preset_settings.skip_loading_disabled_effects = true;
+      fast.set_settings(no_preset_settings);
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "fast startup with no preset compiled the library");
+      check(fast.compile_total() == full_library_files
+            && fast.technique_count() == full_library_techniques,
+            "fast startup with no preset falls back to every effect file");
+
+      // Preset without a Techniques key: fall back too.
+      check(write_text_file("fast-no-techniques.ini",
+             "TechniqueSorting=RuntimeTest@runtime.fx\n[runtime.fx]\n"),
+            "preset without Techniques written");
+      MSEffectRuntimeSettings no_techniques_settings = no_preset_settings;
+      no_techniques_settings.preset_path = "fast-no-techniques.ini";
+      fast.set_settings(no_techniques_settings);
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors),
+            "fast startup with no Techniques key compiled the library");
+      check(fast.compile_total() == full_library_files
+            && fast.technique_count() == full_library_techniques,
+            "fast startup with no Techniques key falls back to every effect file");
+
+      // "Browse all installed": skip off compiles the full library once.
+      check(fast.load_preset("fast-empty.ini", &fast_errors), "empty preset loaded for full-library switch");
+      fast.reload();
+      check(fast.take_reload_request(), "empty preset reload requested");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors), "empty preset loaded before full switch");
+      check(fast.compile_total() == 0, "empty preset compiled zero files before full switch");
+      fast.set_skip_loading_disabled_effects(false);
+      fast.reload();
+      check(fast.take_reload_request(), "full-library switch queued one reload");
+      check(!fast.take_reload_request(), "repeated reload requests coalesce into one");
+      fast_errors.clear();
+      check(fast.load_effects(kWidth, kHeight, &fast_errors), "full-library switch compiled the library");
+      check(fast.compile_total() == full_library_files,
+            "full-library switch compiled every effect file");
+      check(fast.technique_count() == full_library_techniques,
+            "full-library switch built every installed technique");
+      check(!fast.take_reload_request(),
+            "full-library load leaves no reload pending for a second compile");
+      check(fast_errors.empty(), "full-library switch reported no errors");
+
+      fast.shutdown();
+   }
 
    runtime.shutdown();
 

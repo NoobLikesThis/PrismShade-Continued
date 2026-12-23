@@ -142,16 +142,180 @@ pub fn stop_session() -> Result<u32, String> {
 }
 
 pub fn reveal(path: &Path) -> Result<(), String> {
-   #[cfg(windows)]
-   let opener = system_tool("explorer.exe");
-   #[cfg(not(windows))]
-   let opener = std::path::PathBuf::from("open");
+   if !path.exists() {
+      return Err(format!("could not open {}: path does not exist", path.display()));
+   }
 
-   let mut command = Command::new(opener);
-   command.arg(path);
-   hide_console(&mut command);
-   command
-      .spawn()
-      .map(|_| ())
-      .map_err(|error| format!("could not open {}: {error}", path.display()))
+   #[cfg(windows)]
+   {
+      if path.is_dir() {
+         return shell_execute("explore", path, None)
+            .map_err(|error| format!("could not open Explorer at {}: {error}", path.display()));
+      }
+
+      // Explorer lives in the Windows directory, never in System32.
+      let explorer = explorer_path();
+      if !explorer.is_file() {
+         return Err(format!(
+            "could not open Explorer: {} does not exist",
+            explorer.display()
+         ));
+      }
+      return shell_execute("open", &explorer, Some(&explorer_select_argument(path)))
+         .map_err(|error| format!("could not open Explorer for {}: {error}", path.display()));
+   }
+
+   #[cfg(not(windows))]
+   {
+      let folder = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
+      let mut command = Command::new("xdg-open");
+      command.arg(folder);
+      command
+         .spawn()
+         .map(|_| ())
+         .map_err(|error| format!("could not open {}: {error}", folder.display()))
+   }
+}
+
+pub fn open_with_default(path: &Path) -> Result<(), String> {
+   if !path.exists() {
+      return Err(format!("could not open {}: path does not exist", path.display()));
+   }
+
+   #[cfg(windows)]
+   {
+      return shell_execute("open", path, None)
+         .map_err(|error| format!("could not open {}: {error}", path.display()));
+   }
+
+   #[cfg(not(windows))]
+   {
+      let mut command = Command::new("xdg-open");
+      command.arg(path);
+      command
+         .spawn()
+         .map(|_| ())
+         .map_err(|error| format!("could not open {}: {error}", path.display()))
+   }
+}
+
+// Explorer.exe ships in the Windows directory, not in System32.
+#[cfg(windows)]
+pub(crate) fn explorer_path() -> std::path::PathBuf {
+   std::env::var_os("SystemRoot")
+      .or_else(|| std::env::var_os("WINDIR"))
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+      .join("explorer.exe")
+}
+
+#[cfg(windows)]
+fn explorer_select_argument(path: &Path) -> String {
+   format!("/select,\"{}\"", path.display())
+}
+
+#[cfg(windows)]
+fn shell_execute(verb: &str, target: &Path, parameters: Option<&str>) -> Result<(), String> {
+   use std::os::windows::ffi::OsStrExt;
+   use windows_sys::Win32::UI::Shell::ShellExecuteW;
+   use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+   fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
+      text.encode_wide().chain(std::iter::once(0)).collect()
+   }
+
+   let verb = wide(std::ffi::OsStr::new(verb));
+   let target = wide(target.as_os_str());
+   let parameters = parameters.map(|text| wide(std::ffi::OsStr::new(text)));
+   let result = unsafe {
+      ShellExecuteW(
+         std::ptr::null_mut(),
+         verb.as_ptr(),
+         target.as_ptr(),
+         parameters.as_ref().map_or(std::ptr::null(), |value| value.as_ptr()),
+         std::ptr::null(),
+         SW_SHOWNORMAL,
+      )
+   };
+   let code = result as isize;
+
+   if code > 32 {
+      Ok(())
+   } else {
+      Err(shell_error(code))
+   }
+}
+
+#[cfg(windows)]
+fn shell_error(code: isize) -> String {
+   let message = match code {
+      0 => "the system is out of memory or resources",
+      2 => "the file was not found",
+      3 => "the path was not found",
+      5 => "access was denied",
+      8 => "the system is out of memory",
+      26 => "a sharing violation occurred",
+      27 => "the file association is incomplete",
+      28 => "the DDE transaction timed out",
+      29 => "the DDE transaction failed",
+      30 => "the DDE transaction is still busy",
+      31 => "there is no application associated with the file",
+      32 => "the required DLL was not found",
+      _ => "the shell reported a failure",
+   };
+   format!("Windows shell error {code}: {message}")
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn revealing_a_missing_path_reports_the_path_without_spawning() {
+      let missing = std::env::temp_dir().join(format!("prismshade-missing-reveal-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&missing);
+      let error = reveal(&missing).unwrap_err();
+      assert!(error.contains(&missing.display().to_string()), "{error}");
+      assert!(error.contains("path does not exist"), "{error}");
+
+      let error = open_with_default(&missing).unwrap_err();
+      assert!(error.contains(&missing.display().to_string()), "{error}");
+      assert!(error.contains("path does not exist"), "{error}");
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn explorer_path_is_the_windows_directory_not_system32() {
+      let explorer = explorer_path();
+      assert!(explorer.is_file(), "{} is not a file", explorer.display());
+      assert_eq!(
+         explorer.file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase),
+         Some("explorer.exe".to_string())
+      );
+      let explorer_text = explorer.to_string_lossy().to_ascii_lowercase();
+      assert!(!explorer_text.contains("\\system32\\"), "{explorer_text}");
+
+      let root = std::env::var_os("SystemRoot")
+         .or_else(|| std::env::var_os("WINDIR"))
+         .map(std::path::PathBuf::from)
+         .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+      assert_eq!(explorer, root.join("explorer.exe"));
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn select_argument_quotes_paths_with_spaces() {
+      assert_eq!(
+         explorer_select_argument(Path::new(r"C:\Users\Kai\Videos\PrismShade Captures\take-1\color.mp4")),
+         r#"/select,"C:\Users\Kai\Videos\PrismShade Captures\take-1\color.mp4""#
+      );
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn shell_error_names_the_code() {
+      let error = shell_error(5);
+      assert!(error.contains("5"), "{error}");
+      assert!(error.contains("access was denied"), "{error}");
+   }
 }

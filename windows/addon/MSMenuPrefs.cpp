@@ -432,6 +432,29 @@ bool save_prefs(const std::filesystem::path &path, const Prefs &prefs)
    return static_cast<bool>(file);
 }
 
+EffectPrefs effect_prefs(const Prefs &prefs)
+{
+   return EffectPrefs{prefs.steady_effects, prefs.real_depth, prefs.follow_game_camera};
+}
+
+void set_effect_prefs(Prefs &prefs, const EffectPrefs &values)
+{
+   prefs.steady_effects = values.steady_effects;
+   prefs.real_depth = values.real_depth;
+   prefs.follow_game_camera = values.follow_game_camera;
+}
+
+EffectPrefs effective_effect_prefs(const Prefs &prefs, bool recording)
+{
+   return recording ? EffectPrefs{} : effect_prefs(prefs);
+}
+
+bool same_effect_prefs(const EffectPrefs &left, const EffectPrefs &right)
+{
+   return left.steady_effects == right.steady_effects && left.real_depth == right.real_depth
+      && left.follow_game_camera == right.follow_game_camera;
+}
+
 bool same_prefs(const Prefs &left, const Prefs &right)
 {
    bool same_accent = left.accent[0] == right.accent[0] && left.accent[1] == right.accent[1]

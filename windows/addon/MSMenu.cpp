@@ -297,6 +297,10 @@ struct MenuState {
    // Whether a take is running. The overlay owns the files; this is the switch's
    // own state, and it is reset when a new session starts.
    bool recording = false;
+   // The effect chain state and three effect toggles paused by the take; put
+   // back when recording stops.
+   EffectPrefs recording_effect_prefs;
+   bool recording_effects_enabled = true;
    // The simple window's width as last drawn, so a readout in a left corner
    // can stay clear of it.
    float window_width = 0.0f;
@@ -2809,6 +2813,71 @@ std::string environment_value(const char *name)
    return read ? std::string(value, length) : std::string();
 }
 
+void post_record_message(bool recording)
+{
+   Keybinds &keys = state().keybinds;
+
+   if (keys.input_message != 0 && keys.game_window != nullptr) {
+      PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, recording ? 1 : 0);
+   }
+}
+
+void begin_recording(effect_runtime *runtime)
+{
+   MenuState &menu = state();
+
+   if (menu.recording) {
+      return;
+   }
+
+   // Persist the user's real preferences before anything is paused; a crash
+   // mid-take must leave the original toggles on disk, not the paused values.
+   if (save_prefs(menu.prefs_file, menu.prefs)) {
+      menu.written_prefs = menu.prefs;
+   }
+
+   menu.recording_effect_prefs = effect_prefs(menu.prefs);
+   menu.recording = true;
+
+   if (runtime != nullptr) {
+      // Flush a pending preset edit before the chain pauses so slider values
+      // are not lost while effects are off.
+      runtime->save_current_preset();
+      menu.preset_dirty = false;
+      menu.recording_effects_enabled = runtime->get_effects_state();
+      runtime->set_effects_state(false);
+   }
+
+   invalidate_frame();
+   post_record_message(true);
+}
+
+void end_recording(effect_runtime *runtime)
+{
+   MenuState &menu = state();
+
+   if (!menu.recording) {
+      return;
+   }
+
+   // Stop the overlay before restoring effects so the final recorded frames
+   // stay raw.
+   post_record_message(false);
+   menu.recording = false;
+
+   if (runtime != nullptr) {
+      runtime->set_effects_state(menu.recording_effects_enabled);
+   }
+
+   set_effect_prefs(menu.prefs, menu.recording_effect_prefs);
+
+   if (!same_prefs(menu.prefs, menu.written_prefs) && save_prefs(menu.prefs_file, menu.prefs)) {
+      menu.written_prefs = menu.prefs;
+   }
+
+   invalidate_frame();
+}
+
 // Bottom quick controls: `Run the effect chain` with Windows PrismShade toggle
 // + 5 cozy Material 3 tonal pills for 1-click access to Perf, Record, Over UI, Steady & Real distances.
 void master_rows(effect_runtime *runtime)
@@ -2819,11 +2888,13 @@ void master_rows(effect_runtime *runtime)
 
    // 1. Clean "Run the effect chain" row with the sleek Windows PrismShade toggle switch.
    bool effects_enabled = runtime->get_effects_state();
-   if (shell_toggle_row("##run_chain", "Run the effect chain", "", &effects_enabled)) {
+   if (shell_toggle_row("##run_chain", "Run the effect chain", "", &effects_enabled, !menu.recording)) {
       runtime->set_effects_state(effects_enabled);
       invalidate_frame();
    }
-   ImGui::SetItemTooltip("Master switch: turn the entire shader chain on or off.");
+   ImGui::SetItemTooltip(menu.recording
+      ? "Paused while recording; your saved effect settings return when the take ends."
+      : "Master switch: turn the entire shader chain on or off.");
 
    // 2. Five cozy tonal pill toggles (1-click access to every Windows PrismShade option!).
    const char *const labels[5] = {"Performance mode", "Record", "Over UI", "Steady", "Real distances"};
@@ -2874,13 +2945,15 @@ void master_rows(effect_runtime *runtime)
    {
       const float w = place_pill(1);
       if (shell_tonal_pill_button("##pill_rec", labels[1], menu.recording, w, true)) {
-         menu.recording = !menu.recording;
-         Keybinds &keys = menu.keybinds;
-         if (keys.input_message != 0 && keys.game_window != nullptr) {
-            PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, menu.recording ? 1 : 0);
+         if (menu.recording) {
+            end_recording(runtime);
+         } else {
+            begin_recording(runtime);
          }
       }
-      ImGui::SetItemTooltip("Record video & depth to Videos\\PrismShade Captures.");
+      ImGui::SetItemTooltip(menu.recording
+         ? "Recording raw video & depth. Effects, Steady effects, Real distances and Follow game camera are paused; your saved settings return when you stop."
+         : "Record video & depth to Videos\\PrismShade Captures. Starts with effects paused and your settings saved.");
    }
    {
       const float w = place_pill(2);
@@ -2892,19 +2965,25 @@ void master_rows(effect_runtime *runtime)
    }
    {
       const float w = place_pill(3);
-      if (shell_tonal_pill_button("##pill_steady", labels[3], menu.prefs.steady_effects, w)) {
+      const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
+      if (shell_tonal_pill_button("##pill_steady", labels[3], active.steady_effects, w) && !menu.recording) {
          menu.prefs.steady_effects = !menu.prefs.steady_effects;
          if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
       }
-      ImGui::SetItemTooltip("Smooths flickering in depth-based effects (AO, reflections).");
+      ImGui::SetItemTooltip(menu.recording
+         ? "Steady effects is paused while recording; your saved setting returns when you stop."
+         : "Smooths flickering in depth-based effects (AO, reflections).");
    }
    {
       const float w = place_pill(4);
-      if (shell_tonal_pill_button("##pill_real_dist", labels[4], menu.prefs.real_depth, w)) {
+      const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
+      if (shell_tonal_pill_button("##pill_real_dist", labels[4], active.real_depth, w) && !menu.recording) {
          menu.prefs.real_depth = !menu.prefs.real_depth;
          if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
       }
-      ImGui::SetItemTooltip("Converts raw game depth into linear real-world distances.");
+      ImGui::SetItemTooltip(menu.recording
+         ? "Real distances is paused while recording; your saved setting returns when you stop."
+         : "Converts raw game depth into linear real-world distances.");
    }
 }
 
@@ -3390,6 +3469,9 @@ void run_shortcut(effect_runtime *runtime, KeyAction action)
          toggle_window(runtime);
          break;
       case KeyAction::effects:
+         if (state().recording) {
+            break;
+         }
          keys.acting = true;
          runtime->set_effects_state(!runtime->get_effects_state());
          keys.acting = false;
@@ -4348,16 +4430,29 @@ void system_card(const SystemSnapshot &system, bool over_game)
 void effects_card()
 {
    MenuState &menu = state();
-   Prefs &prefs = menu.prefs;
+   const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
+   bool steady_effects = active.steady_effects;
+   bool real_depth = active.real_depth;
+   bool follow_game_camera = active.follow_game_camera;
+   const bool enabled = !menu.recording;
 
    shell_card_begin("##effects_card");
    shell_section("Effects");
-   shell_toggle_row("##steady_effects", "Steady effects",
-                    "Smooth noisy depth-reading effects without changing the preset", &prefs.steady_effects);
-   shell_toggle_row("##real_depth", "Real distances",
-                    "Feed depth-reading effects linear distances instead of raw depth", &prefs.real_depth);
-   shell_toggle_row("##follow_game_camera", "Follow game camera",
-                    "Match effect field of view to the game's measured camera", &prefs.follow_game_camera);
+   if (shell_toggle_row("##steady_effects", "Steady effects",
+                        "Smooth noisy depth-reading effects without changing the preset", &steady_effects, enabled)) {
+      menu.prefs.steady_effects = steady_effects;
+   }
+   if (shell_toggle_row("##real_depth", "Real distances",
+                        "Feed depth-reading effects linear distances instead of raw depth", &real_depth, enabled)) {
+      menu.prefs.real_depth = real_depth;
+   }
+   if (shell_toggle_row("##follow_game_camera", "Follow game camera",
+                        "Match effect field of view to the game's measured camera", &follow_game_camera, enabled)) {
+      menu.prefs.follow_game_camera = follow_game_camera;
+   }
+   if (menu.recording) {
+      ImGui::TextDisabled("Paused while recording. Your saved settings return when the take ends.");
+   }
    shell_card_end();
 }
 
@@ -5834,6 +5929,12 @@ void draw_overlay(effect_runtime *runtime)
    Keybinds &keys = menu.keybinds;
    bool card_hidden = keys.capturing >= 0 && ImGui::GetFrameCount() - keys.drawn_frame > 1;
 
+   // Keep the chain off for the whole take even if another path turns it on.
+   if (menu.recording && runtime->get_effects_state()) {
+      runtime->set_effects_state(false);
+      invalidate_frame();
+   }
+
    // A reload or preset change happened since the last frame: uniform handles
    // from the old load are stale, and the cache must not be trusted by any
    // drawer this frame. Cleared here, never in the middle of a draw.
@@ -5986,6 +6087,10 @@ bool on_open_overlay(effect_runtime *runtime, bool open, input_source source)
 
 bool on_set_effects_state(effect_runtime *runtime, bool)
 {
+   if (state().recording) {
+      return true;
+   }
+
    return old_key_pressed(runtime, KeyAction::effects);
 }
 
@@ -5998,15 +6103,18 @@ extern "C" __declspec(dllexport) bool PrismShadeMenuUnderUiEnabled()
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuSteadyEffectsEnabled()
 {
-   return prismshade::menu::state().prefs.steady_effects;
+   const auto &menu = prismshade::menu::state();
+   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).steady_effects;
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuRealDepthEnabled()
 {
-   return prismshade::menu::state().prefs.real_depth;
+   const auto &menu = prismshade::menu::state();
+   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).real_depth;
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuFollowGameCameraEnabled()
 {
-   return prismshade::menu::state().prefs.follow_game_camera;
+   const auto &menu = prismshade::menu::state();
+   return prismshade::menu::effective_effect_prefs(menu.prefs, menu.recording).follow_game_camera;
 }

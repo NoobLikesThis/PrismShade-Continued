@@ -1535,6 +1535,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
          preset_techniques = preset.get(std::string(), "Techniques");
       }
    }
+   // A present Techniques key is authoritative even when empty: an empty preset
+   // compiles nothing instead of falling back to the whole installed library.
+   const bool fast_startup_filtered = compile_settings.skip_loading_disabled_effects && preset_has_techniques;
 
    std::vector<fs::path> files;
    std::set<std::string> seen;
@@ -1581,8 +1584,8 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
 
    // Fast startup: compile only the effect files the active preset names. The
    // menu's "Browse all installed" clears SkipLoadingDisabledEffects and reloads
-   // the full library. An empty or unmatched preset falls back to all files.
-   if (compile_settings.skip_loading_disabled_effects && preset_has_techniques) {
+   // the full library. Missing preset or no Techniques key falls back to all files.
+   if (fast_startup_filtered) {
       std::set<std::string> wanted;
       for (const std::string &entry : split_list(preset_techniques, ',')) {
          const size_t at = entry.rfind('@');
@@ -1598,20 +1601,16 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
             wanted.insert(file);
          }
       }
-      if (!wanted.empty()) {
-         std::vector<fs::path> filteredFiles;
-         std::vector<std::string> filteredNames;
-         for (size_t index = 0; index < uniqueFiles.size(); index++) {
-            if (wanted.count(lower(uniqueNames[index])) != 0) {
-               filteredFiles.push_back(uniqueFiles[index]);
-               filteredNames.push_back(uniqueNames[index]);
-            }
-         }
-         if (!filteredFiles.empty()) {
-            uniqueFiles.swap(filteredFiles);
-            uniqueNames.swap(filteredNames);
+      std::vector<fs::path> filteredFiles;
+      std::vector<std::string> filteredNames;
+      for (size_t index = 0; index < uniqueFiles.size(); index++) {
+         if (wanted.count(lower(uniqueNames[index])) != 0) {
+            filteredFiles.push_back(uniqueFiles[index]);
+            filteredNames.push_back(uniqueNames[index]);
          }
       }
+      uniqueFiles.swap(filteredFiles);
+      uniqueNames.swap(filteredNames);
    }
 
    // Every directory under the search roots is an include path, the way a `**`
@@ -1778,7 +1777,8 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       built.push_back(std::move(effect));
    }
 
-   if (built.empty() && localErrors.empty()) {
+   // An empty fast-startup preset is a valid empty library, not a missing install.
+   if (!fast_startup_filtered && built.empty() && localErrors.empty()) {
       localErrors = "no effect files were found in the effect search paths\n";
    }
 
@@ -1816,7 +1816,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       if (out_errors != nullptr) {
          *out_errors = errors;
       }
-      return !effects.empty();
+      // Zero effects with no errors is a loaded empty library (empty fast-startup
+      // preset); real compile failures still report false.
+      return !effects.empty() || errors.empty();
    }
 }
 

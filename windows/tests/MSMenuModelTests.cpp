@@ -323,6 +323,47 @@ static void test_prefs()
    require(!load_prefs(file, loaded), "a missing file reports failure");
 }
 
+static void test_recording_effect_prefs()
+{
+   Prefs original;
+   original.steady_effects = true;
+   original.real_depth = true;
+   original.follow_game_camera = true;
+   original.over_ui = true;
+   const EffectPrefs snapshot = effect_prefs(original);
+   require(snapshot.steady_effects && snapshot.real_depth && snapshot.follow_game_camera,
+      "a recording snapshot keeps all three effect toggles");
+
+   const EffectPrefs paused = effective_effect_prefs(original, true);
+   require(!paused.steady_effects && !paused.real_depth && !paused.follow_game_camera,
+      "recording pauses steady effects, real distances and follow game camera");
+   require(original.steady_effects && original.real_depth && original.follow_game_camera,
+      "pausing while recording leaves the saved preferences untouched");
+   require(effective_effect_prefs(Prefs(), true).follow_game_camera == false,
+      "follow game camera pauses while recording even when it defaults on");
+   require(effective_effect_prefs(Prefs(), false).follow_game_camera,
+      "follow game camera defaults back on when not recording");
+
+   std::filesystem::path file = std::filesystem::temp_directory_path() / "prismshade-recording-prefs-test.ini";
+   require(save_prefs(file, original), "recording start saves the user's preferences");
+   Prefs loaded;
+   require(load_prefs(file, loaded) && loaded.steady_effects && loaded.real_depth && loaded.follow_game_camera,
+      "the saved file keeps the user's effect toggles during a take");
+   std::filesystem::remove(file);
+
+   Prefs changed = original;
+   changed.steady_effects = false;
+   changed.real_depth = false;
+   changed.follow_game_camera = false;
+   changed.over_ui = false;
+   set_effect_prefs(changed, snapshot);
+   require(same_effect_prefs(effect_prefs(changed), snapshot) && changed.over_ui == false,
+      "stopping restores only the three effect toggles from the snapshot");
+   const EffectPrefs restored = effective_effect_prefs(changed, false);
+   require(restored.steady_effects && restored.real_depth && restored.follow_game_camera,
+      "the effect path sees the restored toggles after recording stops");
+}
+
 static void test_preset_files()
 {
    std::filesystem::path folder = std::filesystem::temp_directory_path() / "prismshade-menu-presets-test";
@@ -760,6 +801,7 @@ int main()
    test_widget_plans();
    test_filter();
    test_prefs();
+   test_recording_effect_prefs();
    test_preset_files();
    test_preset_recognition();
    test_preset_import();

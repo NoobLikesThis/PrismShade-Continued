@@ -259,8 +259,11 @@ pub fn open(path: &str) -> Result<(), String> {
    }
    let folder = take_folder(path)?;
    let video = folder.join("color.mp4");
-   let target = if video.is_file() { video } else { folder };
-   crate::control::reveal(&plain_path(&target))
+   if video.is_file() {
+      crate::control::open_with_default(&plain_path(&video))
+   } else {
+      crate::control::reveal(&plain_path(&folder))
+   }
 }
 
 pub fn reveal(path: &str) -> Result<(), String> {
@@ -372,6 +375,15 @@ mod tests {
       assert!(contained_take(&root, &outside.to_string_lossy()).is_err());
       assert!(contained_take(&root, &base.join("missing").to_string_lossy()).is_err());
       let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn open_and_reveal_refuse_a_take_that_is_gone() {
+      let missing = std::env::temp_dir().join(format!("prismshade-take-missing-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&missing);
+      let path = missing.to_string_lossy();
+      assert_eq!(open(&path), Err("that take is no longer on disk".to_string()));
+      assert_eq!(reveal(&path), Err("that take is no longer on disk".to_string()));
    }
 
    #[cfg(windows)]

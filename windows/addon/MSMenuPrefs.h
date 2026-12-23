@@ -93,6 +93,21 @@ struct Prefs {
    int frame_rate_limit = 60;
 };
 
+// The three effect toggles a recording pauses so the take stays raw. They
+// live apart from Prefs so the user's saved choices are never overwritten by
+// the temporary off state.
+struct EffectPrefs {
+   bool steady_effects = false;
+   bool real_depth = false;
+   bool follow_game_camera = false;
+};
+
+EffectPrefs effect_prefs(const Prefs &prefs);
+void set_effect_prefs(Prefs &prefs, const EffectPrefs &values);
+// All off while a recording runs; the saved values otherwise.
+EffectPrefs effective_effect_prefs(const Prefs &prefs, bool recording);
+bool same_effect_prefs(const EffectPrefs &left, const EffectPrefs &right);
+
 constexpr float kMinScale = 0.75f;
 constexpr float kMaxScale = 2.0f;
 constexpr float kMinOpacity = 0.25f;
