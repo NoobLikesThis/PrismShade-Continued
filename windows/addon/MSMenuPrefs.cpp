@@ -196,6 +196,14 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       if (parse_int(value, integer)) {
          prefs.frame_rate_limit = std::clamp(integer, kMinFrameRateLimit, kMaxFrameRateLimit);
       }
+   } else if (key == "framegen_enabled") {
+      parse_flag(value, prefs.framegen_enabled);
+   } else if (key == "framegen_multiplier") {
+      if (parse_int(value, integer)) {
+         prefs.framegen_multiplier = std::clamp(integer, 2, 6);
+      }
+   } else if (key == "framegen_under_ui") {
+      parse_flag(value, prefs.framegen_under_ui);
    } else if (key == "launcher_x" || key == "launcher_y") {
       float &share = key == "launcher_x" ? prefs.launcher_x : prefs.launcher_y;
 
@@ -321,6 +329,12 @@ std::string serialize_prefs(const Prefs &prefs)
    text += std::to_string(static_cast<int>(prefs.frame_limit));
    text += "\nframe_rate_limit=";
    text += std::to_string(std::clamp(prefs.frame_rate_limit, kMinFrameRateLimit, kMaxFrameRateLimit));
+   text += "\nframegen_enabled=";
+   text += prefs.framegen_enabled ? "1" : "0";
+   text += "\nframegen_multiplier=";
+   text += std::to_string(std::clamp(prefs.framegen_multiplier, 2, 6));
+   text += "\nframegen_under_ui=";
+   text += prefs.framegen_under_ui ? "1" : "0";
    text += "\n";
 
    bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {

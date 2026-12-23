@@ -148,10 +148,12 @@ export default function App() {
    const [accountError, setAccountError] = useState<string | null>(null);
    const [played, setPlayed] = useState<Game[]>([]);
    const [shaderFocus, setShaderFocus] = useState<string | null>(null);
+   const [settingsFocus, setSettingsFocus] = useState<string | null>(null);
    const [page, setPageRaw] = useState<Page>("home");
    const setPage = useCallback((next: Page) => {
       setPageRaw(next);
       if (next !== "shaders") setShaderFocus(null);
+      if (next !== "settings") setSettingsFocus(null);
    }, []);
    const [kit, refreshKit, kitError] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
    const [session, refreshSession, sessionError] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
@@ -448,7 +450,13 @@ export default function App() {
                               ) : page === "shaders" ? (
                                  <Shaders kitDir={kit.dir} focusPack={shaderFocus} />
                               ) : page === "dlss" ? (
-                                 <Dlss kitDir={kit.dir} />
+                                 <Dlss
+                                    kitDir={kit.dir}
+                                    onOpenFrameGen={() => {
+                                       setSettingsFocus("frameGeneration");
+                                       setPage("settings");
+                                    }}
+                                 />
                               ) : page === "captures" ? (
                                  <Captures />
                               ) : page === "diagnostics" ? (
@@ -468,6 +476,8 @@ export default function App() {
                                     account={account}
                                     accountBusy={accountBusy}
                                     accountError={accountError}
+                                    focusSetting={settingsFocus}
+                                    onFocusHandled={() => setSettingsFocus(null)}
                                     onSignIn={signIn}
                                     onSignOut={signOut}
                                     onChange={change}

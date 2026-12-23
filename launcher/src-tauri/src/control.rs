@@ -80,6 +80,7 @@ pub fn open_overlay(
    kit_dir: &Path,
    output_height: u32,
    frame_generation: bool,
+   frame_generation_backend: &str,
    capture_fps: u32,
 ) -> Result<(), String> {
    let name = kit::overlay_name(kit_dir).ok_or("the kit has no overlay executable")?;
@@ -94,6 +95,19 @@ pub fn open_overlay(
       command.env_remove("PRISMSHADE_OUTPUT");
    }
    command.env("PRISMSHADE_FRAMEGEN", if frame_generation { "1" } else { "0" });
+   // Always set explicitly so the launcher choice overrides any inherited env var.
+   command.env(
+      "PRISMSHADE_FRAMEGEN_MODE",
+      if frame_generation { frame_generation_backend } else { "off" },
+   );
+   if std::env::var_os("PRISMSHADE_FRAMEGEN_DIR").is_none() {
+      if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+         let persistent = Path::new(&local_app_data).join("PrismShade").join("prismshade-framegen");
+         if persistent.is_dir() {
+            command.env("PRISMSHADE_FRAMEGEN_DIR", persistent);
+         }
+      }
+   }
    // The overlay sets the encoder's timeline from this and writes it into the take.
    command.env("PRISMSHADE_RECORD_FPS", capture_fps.to_string());
 

@@ -51,6 +51,24 @@ pub enum CaptureFps {
    OneTwenty,
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub enum FrameGenBackend {
+   Auto,
+   Dlss,
+   Fsr,
+}
+
+impl FrameGenBackend {
+   pub fn env_value(self) -> &'static str {
+      match self {
+         FrameGenBackend::Auto => "auto",
+         FrameGenBackend::Dlss => "dlss",
+         FrameGenBackend::Fsr => "fsr",
+      }
+   }
+}
+
 impl CaptureFps {
    pub fn value(self) -> u32 {
       match self {
@@ -97,8 +115,10 @@ pub struct Settings {
    pub output_scale: OutputScale,
    // 30, 60 or 120. Depth is recorded either way, at the same rate.
    pub capture_fps: CaptureFps,
-   // Present an interpolated frame before each real one. Capped at 2x.
+   // Present an interpolated frame before each real one.
    pub frame_generation: bool,
+   // Which Frame Generation backend to use when frame_generation is enabled.
+   pub frame_generation_backend: FrameGenBackend,
    pub kit_dir: Option<String>,
    pub start_watcher_with_app: bool,
    // Which Roblox to boot when auto-boot is on: a Target id from the list the
@@ -128,6 +148,7 @@ impl Default for Settings {
          output_scale: OutputScale::Off,
          capture_fps: CaptureFps::Thirty,
          frame_generation: false,
+         frame_generation_backend: FrameGenBackend::Auto,
          kit_dir: None,
          start_watcher_with_app: false,
          auto_launch_roblox: false,

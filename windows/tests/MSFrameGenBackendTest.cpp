@@ -150,14 +150,27 @@ void test_fallback_and_live_dlssg()
       require(!presenter.frame_gen_fallback_reason().empty(), "expected non-empty fallback reason");
       presenter.shutdown();
    }
+   {
+      InteropPresenter presenter;
+      std::string err;
+      const bool ok = presenter.initialize(device.Get(), context.Get(), window, 640, 360, &err,
+         FrameGenMode::Fsr31, L"C:\\nonexistent_prismshade_framegen_dir");
+      require(ok, "presenter should fall back to passthrough when FSR 3.1 DLLs are missing");
+      require(std::string(presenter.backend_name()) == "d3d12-passthrough", "expected passthrough fallback for FSR");
+      require(!presenter.frame_gen_fallback_reason().empty(), "expected non-empty FSR fallback reason");
+      presenter.shutdown();
+   }
 
    // 2. If Streamline DLLs are staged in LOCALAPPDATA\PrismShade\kit\prismshade-framegen,
    // exercise real Streamline DLSS-G + Reflex init, tagged frames, resize, and shutdown.
    wchar_t localAppData[MAX_PATH]{};
    const DWORD envLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData, MAX_PATH);
    if (envLen > 0 && envLen < MAX_PATH) {
-      const std::filesystem::path kitFg = std::filesystem::path(localAppData)
-         / L"PrismShade" / L"kit" / L"prismshade-framegen";
+      std::filesystem::path kitFg = std::filesystem::path(localAppData)
+         / L"PrismShade" / L"prismshade-framegen";
+      if (!std::filesystem::exists(kitFg / L"sl.interposer.dll")) {
+         kitFg = std::filesystem::path(localAppData) / L"PrismShade" / L"kit" / L"prismshade-framegen";
+      }
       if (std::filesystem::exists(kitFg / L"sl.interposer.dll")) {
          InteropPresenter presenter;
          std::string err;
@@ -237,6 +250,86 @@ void test_fallback_and_live_dlssg()
          std::fflush(stdout);
          presenter.shutdown();
          std::printf("  shutdown complete\n");
+         std::fflush(stdout);
+      }
+
+      // 3. Exercise real AMD FidelityFX FSR 3.1 Frame Generation on DX12
+      // (works on NVIDIA, AMD, and Intel GPUs).
+      if (std::filesystem::exists(kitFg / L"amd_fidelityfx_loader_dx12.dll")) {
+         InteropPresenter presenter;
+         std::string err;
+         const bool ok = presenter.initialize(device.Get(), context.Get(), window, 640, 360, &err,
+            FrameGenMode::Fsr31, kitFg);
+         require(ok, "presenter initialize with staged FSR 3.1 dir failed");
+         std::printf("LIVE_FSR31 backend=%s fallback=%s\n",
+            presenter.backend_name(), presenter.frame_gen_fallback_reason().c_str());
+         std::fflush(stdout);
+         require(std::string(presenter.backend_name()) == "fsr-3.1", "expected fsr-3.1 backend");
+
+         CameraHistory history;
+         for (int i = 0; i < 8; ++i) {
+            InteropPresenter::SlotView view{};
+            require(presenter.begin_frame(view), "FSR begin_frame failed");
+            const float colour[4] = {0.1f * static_cast<float>(i % 5), 0.3f, 0.5f, 1.0f};
+            const float ui[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float mv[4] = {0.002f, 0.0f, 0.0f, 0.0f};
+            const float depth[4] = {0.25f, 0.0f, 0.0f, 0.0f};
+            context->ClearRenderTargetView(view.colourRtv, colour);
+            context->ClearRenderTargetView(view.uiRtv, ui);
+            context->ClearRenderTargetView(view.mvRtv, mv);
+            context->ClearRenderTargetView(view.depthRtv, depth);
+
+            const CameraInput cam = make_camera(static_cast<float>(i) * 0.2f, 5.0f, 20.0f,
+               static_cast<float>(i) * 0.01f);
+            const MotionVectorFrame mvf = history.update(cam, true, static_cast<std::uint64_t>(i + 1),
+               static_cast<std::uint64_t>((i + 1) * 16), true);
+
+            InteropPresenter::PresentParams params{};
+            params.waitForRefresh = false;
+            params.newColour = true;
+            params.reset = mvf.reset;
+            params.hasDepth = mvf.has_depth;
+            params.mvFrame = &mvf;
+            params.currentCamera = &history.current();
+            params.previousCamera = &history.previous();
+            params.hasPreviousCamera = mvf.previous_valid;
+            require(SUCCEEDED(presenter.present(params)), "present with FSR 3.1 failed");
+         }
+         require(presenter.resize(800, 450), "resize with FSR 3.1 failed");
+         history.note_resize();
+         for (int i = 0; i < 3; ++i) {
+            InteropPresenter::SlotView view{};
+            require(presenter.begin_frame(view), "FSR begin_frame after resize failed");
+            const float colour[4] = {0.2f, 0.4f, 0.6f, 1.0f};
+            const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            context->ClearRenderTargetView(view.colourRtv, colour);
+            context->ClearRenderTargetView(view.uiRtv, zero);
+            context->ClearRenderTargetView(view.mvRtv, zero);
+            context->ClearRenderTargetView(view.depthRtv, zero);
+            const CameraInput cam = make_camera(2.0f + static_cast<float>(i) * 0.2f, 5.0f, 20.0f);
+            const MotionVectorFrame mvf = history.update(cam, true, static_cast<std::uint64_t>(20 + i),
+               static_cast<std::uint64_t>((20 + i) * 16), true);
+            InteropPresenter::PresentParams params{};
+            params.newColour = true;
+            params.reset = mvf.reset;
+            params.hasDepth = mvf.has_depth;
+            params.mvFrame = &mvf;
+            params.currentCamera = &history.current();
+            params.previousCamera = &history.previous();
+            params.hasPreviousCamera = mvf.previous_valid;
+            require(SUCCEEDED(presenter.present(params)), "FSR present after resize failed");
+         }
+         const FrameGenTelemetry t = presenter.frame_gen_telemetry();
+         std::printf("LIVE_FSR31_STATS backend=%s active=%u max_gen=%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+            t.backendName, t.active ? 1u : 0u, t.maxFramesToGenerate,
+            static_cast<unsigned long long>(t.realFrames),
+            static_cast<unsigned long long>(t.presentedFrames),
+            static_cast<unsigned long long>(t.generatedFrames),
+            t.lastStatus);
+         std::fflush(stdout);
+         require(t.lastStatus == 0, "FSR 3.1 reported non-zero error status");
+         presenter.shutdown();
+         std::printf("  FSR 3.1 shutdown complete\n");
          std::fflush(stdout);
       }
    }

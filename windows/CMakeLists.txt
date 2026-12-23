@@ -220,7 +220,9 @@ if(WIN32)
       overlay/MSInteropPresenter.cpp overlay/MSFrameGenBackend.cpp
       overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_include_directories(prismshade_overlay_render SYSTEM PRIVATE
-      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include")
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/api/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/framegeneration/include")
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 d3d12 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)

@@ -144,6 +144,7 @@ const DEFAULTS: Settings = {
    outputScale: "off",
    captureFps: "thirty",
    frameGeneration: false,
+   frameGenerationBackend: "auto",
    snow: false,
    kitDir: KIT.dir,
    startWatcherWithApp: false,

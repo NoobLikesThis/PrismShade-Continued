@@ -277,6 +277,8 @@ struct FrameStats {
    int refresh_countdown = 0;
    std::uint32_t sent_pacing = 0;
    bool pacing_sent = false;
+   std::uint32_t sent_framegen = 0;
+   bool framegen_sent = false;
 };
 
 struct MenuState {
@@ -4226,6 +4228,31 @@ void update_frame_pacing()
    stats.pacing_sent = true;
 }
 
+void update_framegen_config()
+{
+   MenuState &menu = state();
+   FrameStats &stats = menu.frame_stats;
+   const Keybinds &keys = menu.keybinds;
+
+   if (keys.game_window == nullptr || keys.input_message == 0) {
+      return;
+   }
+
+   const std::uint32_t mult = static_cast<std::uint32_t>(std::clamp(menu.prefs.framegen_multiplier, 2, 6));
+   const std::uint32_t num_gen = mult - 1u;
+   const std::uint32_t packed = (menu.prefs.framegen_enabled ? 1u : 0u)
+      | (menu.prefs.framegen_under_ui ? 2u : 0u)
+      | (num_gen << 8);
+
+   if (stats.framegen_sent && packed == stats.sent_framegen) {
+      return;
+   }
+
+   PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayFrameGenConfig, static_cast<LPARAM>(packed));
+   stats.sent_framegen = packed;
+   stats.framegen_sent = true;
+}
+
 std::string whole_number(double value)
 {
    return value < 0.0 ? std::string("--") : std::to_string(static_cast<long long>(value + 0.5));
@@ -4288,14 +4315,17 @@ void frame_rate_card()
    shell_section("Frame rate");
 
    double game_rate = stats.game.rate();
-   double overlay_rate = stats.overlay.rate();
+   double shown_rate = stats.shown.rate();
+   bool use_shown = shown_rate > 1.0;
+   double overlay_rate = use_shown ? shown_rate : stats.overlay.rate();
+   const auto &overlay_history = use_shown ? stats.shown.history() : stats.overlay.history();
    float scale = static_cast<float>(std::max({stats.refresh, game_rate, overlay_rate, 30.0}) * 1.1);
 
    for (float value : stats.game.history()) {
       scale = std::max(scale, value * 1.1f);
    }
 
-   for (float value : stats.overlay.history()) {
+   for (float value : overlay_history) {
       scale = std::max(scale, value * 1.1f);
    }
 
@@ -4305,7 +4335,7 @@ void frame_rate_card()
    shell_stat("##roblox", "Roblox", over_game ? whole_number(game_rate) : std::string("--"), "FPS", game_detail,
               stats.game.history(), scale, width);
    ImGui::SameLine(0.0f, style.ItemSpacing.x);
-   shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), stats.overlay.history(),
+   shell_stat("##overlay", "Overlay", whole_number(overlay_rate), "FPS", frame_time(overlay_rate), overlay_history,
               scale, width);
 
    shell_card_begin("##fps_card");
@@ -4456,6 +4486,61 @@ void effects_card()
    shell_card_end();
 }
 
+void frame_gen_card()
+{
+   MenuState &menu = state();
+   Prefs &prefs = menu.prefs;
+   const auto *counters = menu.frame_stats.counters;
+   const std::uint32_t backend = counters != nullptr ? counters->framegen_backend : 0u;
+   const std::uint32_t max_gen = counters != nullptr && counters->framegen_max_gen > 0
+      ? std::min(counters->framegen_max_gen, 5u) : 1u;
+
+   const char *backend_label = backend == 1u ? "NVIDIA DLSS Frame Generation"
+      : backend == 2u ? "AMD FSR 3.1 Frame Generation"
+      : "Not active (enable Frame generation in launcher Settings)";
+
+   shell_card_begin("##framegen_card");
+   shell_section("Frame generation");
+   ImGui::TextDisabled("%s", backend_label);
+
+   const bool available = backend != 0u;
+   ImGui::BeginDisabled(!available);
+
+   shell_toggle_row("##fg_enabled", "Enable frame generation",
+                    "Pause or resume generated frames live without restarting", &prefs.framegen_enabled);
+
+   static const char *const kMultipliers[] = {
+      "2x (1 generated)",
+      "3x (2 generated)",
+      "4x (3 generated)",
+      "5x (4 generated)",
+      "6x (5 generated)",
+   };
+   const int max_choices = static_cast<int>(max_gen);
+   int choice = std::clamp(prefs.framegen_multiplier - 2, 0, max_choices - 1);
+   ImGui::BeginDisabled(!prefs.framegen_enabled || max_choices <= 1);
+   if (shell_combo_row("##fg_mult", "Multiplier", kMultipliers, max_choices, &choice)) {
+      prefs.framegen_multiplier = choice + 2;
+   }
+   ImGui::EndDisabled();
+
+   shell_toggle_row("##fg_under_ui", "Use with Under-UI",
+                    "Keep frame generation active while Under-UI effects are enabled", &prefs.framegen_under_ui);
+
+   ImGui::EndDisabled();
+
+   if (available && prefs.framegen_enabled) {
+      char info[128]{};
+      const std::uint32_t target_mult = std::min(static_cast<std::uint32_t>(std::clamp(prefs.framegen_multiplier, 2, 6)),
+         max_gen + 1u);
+      _snprintf_s(info, sizeof(info), _TRUNCATE,
+         "Target: %ux (supports up to %ux on this GPU). Automatically pauses while the Home menu is open.",
+         target_mult, max_gen + 1u);
+      draw_notice_text(info, false);
+   }
+   shell_card_end();
+}
+
 void draw_performance()
 {
    MenuState &menu = state();
@@ -4476,6 +4561,7 @@ void draw_performance()
    }
 
    frame_rate_card();
+   frame_gen_card();
    effects_card();
    overlay_limit_card();
    system_card(system_stats(), over_game);
@@ -4498,7 +4584,8 @@ void draw_fps_badge()
    corner_origin(menu.prefs.fps_corner, display.x, display.y, size.x, size.y, font * kBadgeMarginFonts, top_inset, left_inset, x, y);
 
    std::string game = over_game ? whole_number(stats.game.rate()) : std::string("--");
-   shell_fps_badge(ImGui::GetForegroundDrawList(nullptr), ImVec2(x, y), game, whole_number(stats.overlay.rate()));
+   double overlay_rate = stats.shown.rate() > 1.0 ? stats.shown.rate() : stats.overlay.rate();
+   shell_fps_badge(ImGui::GetForegroundDrawList(nullptr), ImVec2(x, y), game, whole_number(overlay_rate));
 }
 
 // A small pill at the top of the game while the background compiler works,
@@ -5949,6 +6036,7 @@ void draw_overlay(effect_runtime *runtime)
    sync_keybinds(runtime);
    update_input_chord();
    update_frame_pacing();
+   update_framegen_config();
    poll_duplicate_scan();
    poll_effect_import(runtime);
 

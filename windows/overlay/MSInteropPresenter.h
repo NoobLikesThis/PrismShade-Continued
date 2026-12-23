@@ -74,6 +74,8 @@ public:
       bool reset = false;
       bool hasDepth = false;
       bool menuOpen = false;
+      bool frameGenEnabled = true;
+      std::uint32_t numFramesToGenerate = 1;
       const MotionVectorFrame *mvFrame = nullptr;
       const CameraState *currentCamera = nullptr;
       const CameraState *previousCamera = nullptr;

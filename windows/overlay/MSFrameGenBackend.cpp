@@ -1,5 +1,10 @@
 #include "MSFrameGenBackend.h"
 
+#include <ffx_api.h>
+#include <dx12/ffx_api_dx12.h>
+#include <ffx_framegeneration.h>
+#include <dx12/ffx_api_framegeneration_dx12.h>
+
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_core_api.h>
@@ -571,7 +576,8 @@ public:
       (void)api_.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *currentToken_);
       (void)api_.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *currentToken_);
 
-      const bool canGenerate = input.newColour && input.hasDepth && !input.mvDebug && !input.menuOpen
+      const bool canGenerate = input.frameGenEnabled && input.newColour && input.hasDepth
+         && !input.mvDebug && !input.menuOpen
          && input.motionVectors != nullptr && input.depth != nullptr
          && input.currentCamera != nullptr && input.currentCamera->valid
          && input.mvFrame != nullptr;
@@ -600,9 +606,12 @@ public:
          (void)api_.slSetTagForFrame(*currentToken_, viewport_, tags, 2, nullptr);
       }
 
+      const uint32_t requestedGen = input.numFramesToGenerate > 0 ? input.numFramesToGenerate : 1u;
+      const uint32_t maxGen = maxFramesToGenerate_ > 0 ? maxFramesToGenerate_ : 1u;
+      const uint32_t clampedGen = requestedGen < maxGen ? requestedGen : maxGen;
       sl::DLSSGOptions opts{};
       opts.mode = constantsValid ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
-      opts.numFramesToGenerate = 1;  // 2x Frame Generation
+      opts.numFramesToGenerate = clampedGen;
       opts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
       opts.numBackBuffers = backBufferCount_;
       opts.mvecDepthWidth = input.width;
@@ -619,6 +628,7 @@ public:
 
       if (constantsValid && optRes == sl::Result::eOk) {
          generatingThisFrame_ = true;
+         currentNumToGenerate_ = clampedGen;
          active_ = true;
          forceNoVsync = !vsyncSupported_;
          return true;
@@ -693,7 +703,7 @@ public:
       out.backendName = name();
       out.active = active_;
       out.generatingThisFrame = generatingThisFrame_;
-      out.multiplier = generatingThisFrame_ ? 2u : 1u;
+      out.multiplier = generatingThisFrame_ ? (currentNumToGenerate_ + 1u) : 1u;
       out.maxFramesToGenerate = maxFramesToGenerate_;
       out.lastStatus = lastStatus_;
       out.realFrames = realFrames_;
@@ -722,12 +732,436 @@ private:
    bool generatingThisFrame_ = false;
    bool vsyncSupported_ = false;
    std::uint32_t maxFramesToGenerate_ = 0;
+   std::uint32_t currentNumToGenerate_ = 1;
    std::uint32_t lastStatus_ = 0;
    std::uint64_t realFrames_ = 0;
    std::uint64_t presentedFrames_ = 0;
    std::uint64_t generatedFrames_ = 0;
    ID3D12Fence *inputsCompletionFence_ = nullptr;
    std::uint64_t inputsCompletionValue_ = 0;
+   std::string detail_;
+};
+
+struct FidelityFxApi {
+   HMODULE module = nullptr;
+   PfnFfxCreateContext ffxCreateContext = nullptr;
+   PfnFfxDestroyContext ffxDestroyContext = nullptr;
+   PfnFfxConfigure ffxConfigure = nullptr;
+   PfnFfxQuery ffxQuery = nullptr;
+   PfnFfxDispatch ffxDispatch = nullptr;
+
+   bool load(const std::filesystem::path &loaderPath, std::string *error)
+   {
+      unload();
+      // LOAD_WITH_ALTERED_SEARCH_PATH ensures amd_fidelityfx_loader_dx12.dll
+      // finds amd_fidelityfx_framegeneration_dx12.dll right beside it.
+      module = LoadLibraryExW(loaderPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+      if (module == nullptr) {
+         if (error != nullptr) {
+            char text[192]{};
+            std::snprintf(text, sizeof(text),
+               "LoadLibraryExW(amd_fidelityfx_loader_dx12.dll) failed error=%lu",
+               GetLastError());
+            *error = text;
+         }
+         return false;
+      }
+      auto resolve = [&](auto &fn, const char *symbol) -> bool {
+         fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(
+            reinterpret_cast<void *>(GetProcAddress(module, symbol)));
+         if (fn == nullptr && error != nullptr) {
+            *error = std::string("amd_fidelityfx_loader_dx12.dll missing export ") + symbol;
+         }
+         return fn != nullptr;
+      };
+      const bool ok = resolve(ffxCreateContext, "ffxCreateContext")
+         && resolve(ffxDestroyContext, "ffxDestroyContext")
+         && resolve(ffxConfigure, "ffxConfigure")
+         && resolve(ffxQuery, "ffxQuery")
+         && resolve(ffxDispatch, "ffxDispatch");
+      if (!ok) unload();
+      return ok;
+   }
+
+   void unload()
+   {
+      if (module != nullptr) {
+         FreeLibrary(module);
+         module = nullptr;
+      }
+      ffxCreateContext = nullptr;
+      ffxDestroyContext = nullptr;
+      ffxConfigure = nullptr;
+      ffxQuery = nullptr;
+      ffxDispatch = nullptr;
+   }
+};
+
+class Fsr31Backend final : public IFrameGenBackend {
+public:
+   explicit Fsr31Backend(std::filesystem::path pluginDirectory)
+      : pluginDir_(std::move(pluginDirectory))
+   {
+   }
+
+   ~Fsr31Backend() override { shutdown(); }
+
+   const char *name() const override { return "fsr-3.1"; }
+   bool is_frame_gen() const override { return true; }
+
+   bool initialize(IDXGIAdapter *adapter, std::string *reason) override
+   {
+      if (initialized_) return true;
+      if (adapter == nullptr) {
+         if (reason != nullptr) *reason = "missing DXGI adapter";
+         return false;
+      }
+      if (pluginDir_.empty()) pluginDir_ = default_framegen_plugin_dir();
+      const std::filesystem::path loaderPath = pluginDir_ / L"amd_fidelityfx_loader_dx12.dll";
+      const std::filesystem::path fgDllPath = pluginDir_ / L"amd_fidelityfx_framegeneration_dx12.dll";
+      std::error_code ec;
+      if (!std::filesystem::exists(loaderPath, ec) || !std::filesystem::exists(fgDllPath, ec)) {
+         if (reason != nullptr) {
+            *reason = "FidelityFX FSR 3.1 DLLs not found in " + pluginDir_.string();
+         }
+         return false;
+      }
+      std::string loadErr;
+      if (!api_.load(loaderPath, &loadErr)) {
+         if (reason != nullptr) *reason = loadErr;
+         return false;
+      }
+      QueryPerformanceFrequency(&qpcFreq_);
+      initialized_ = true;
+      detail_ = "supported";
+      return true;
+   }
+
+   bool create_device_and_swapchain(IDXGIAdapter *adapter, HWND window,
+      UINT width, UINT height, DXGI_FORMAT format, UINT backBufferCount,
+      Microsoft::WRL::ComPtr<ID3D12Device> &nativeDevice,
+      Microsoft::WRL::ComPtr<ID3D12CommandQueue> &queue,
+      Microsoft::WRL::ComPtr<IDXGISwapChain3> &swapchain,
+      std::string *error) override
+   {
+      if (!initialized_) {
+         if (error != nullptr) *error = "Fsr31Backend not initialized";
+         return false;
+      }
+      if (FAILED(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0,
+             IID_PPV_ARGS(nativeDevice.ReleaseAndGetAddressOf())))) {
+         if (error != nullptr) *error = "D3D12CreateDevice failed for FSR 3.1";
+         return false;
+      }
+      const D3D12_COMMAND_QUEUE_DESC queueDesc{
+         D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+      if (FAILED(nativeDevice->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.ReleaseAndGetAddressOf())))) {
+         if (error != nullptr) *error = "CreateCommandQueue failed for FSR 3.1";
+         return false;
+      }
+      Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+      if (!create_system_dxgi_factory2(factory, error)) {
+         return false;
+      }
+
+      DXGI_SWAP_CHAIN_DESC1 scDesc{};
+      scDesc.Width = width;
+      scDesc.Height = height;
+      scDesc.Format = format;
+      scDesc.Stereo = FALSE;
+      scDesc.SampleDesc.Count = 1;
+      scDesc.SampleDesc.Quality = 0;
+      scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      scDesc.BufferCount = backBufferCount;
+      scDesc.Scaling = DXGI_SCALING_STRETCH;
+      scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+      scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+      scDesc.Flags = 0;
+
+      ffxCreateContextDescFrameGenerationSwapChainVersionDX12 verDesc{};
+      verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION_DX12;
+      verDesc.header.pNext = nullptr;
+      verDesc.version = FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION;
+
+      IDXGISwapChain4 *rawSwapChain4 = nullptr;
+      ffxCreateContextDescFrameGenerationSwapChainForHwndDX12 scCreate{};
+      scCreate.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND_DX12;
+      scCreate.header.pNext = &verDesc.header;
+      scCreate.swapchain = &rawSwapChain4;
+      scCreate.hwnd = window;
+      scCreate.desc = &scDesc;
+      scCreate.fullscreenDesc = nullptr;
+      scCreate.dxgiFactory = factory.Get();
+      scCreate.gameQueue = queue.Get();
+
+      const ffxReturnCode_t scRes = api_.ffxCreateContext(&swapChainContext_, &scCreate.header, nullptr);
+      if (scRes != FFX_API_RETURN_OK || rawSwapChain4 == nullptr) {
+         if (error != nullptr) {
+            char text[128]{};
+            std::snprintf(text, sizeof(text), "FFX swapchain context creation failed code=%u", scRes);
+            *error = text;
+         }
+         return false;
+      }
+      swapChain4_.Attach(rawSwapChain4);
+      if (FAILED(swapChain4_.As(&swapchain))) {
+         if (error != nullptr) *error = "FFX swapchain did not expose IDXGISwapChain3";
+         return false;
+      }
+      (void)factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+
+      device_ = nativeDevice.Get();
+      queue_ = queue;
+      width_ = width;
+      height_ = height;
+      format_ = format;
+      if (!create_fg_context(error)) {
+         return false;
+      }
+      deviceReady_ = true;
+      return true;
+   }
+
+   void before_resize() override
+   {
+      if (!deviceReady_ || fgContext_ == nullptr) return;
+      configure_fg(false, 0);
+      if (swapChainContext_ != nullptr) {
+         ffxDispatchDescFrameGenerationSwapChainWaitForPresentsDX12 waitDesc{};
+         waitDesc.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WAIT_FOR_PRESENTS_DX12;
+         waitDesc.header.pNext = nullptr;
+         (void)api_.ffxDispatch(&swapChainContext_, &waitDesc.header);
+      }
+      (void)api_.ffxDestroyContext(&fgContext_, nullptr);
+      fgContext_ = nullptr;
+      active_ = false;
+      generatingThisFrame_ = false;
+   }
+
+   bool after_resize(UINT width, UINT height) override
+   {
+      if (!deviceReady_) return false;
+      width_ = width;
+      height_ = height;
+      std::string err;
+      return create_fg_context(&err);
+   }
+
+   bool prepare_present(const FrameGenFrameInput &input, bool &forceNoVsync) override
+   {
+      forceNoVsync = false;
+      generatingThisFrame_ = false;
+      if (!deviceReady_ || fgContext_ == nullptr) return false;
+
+      const bool canGenerate = input.frameGenEnabled && input.newColour && input.hasDepth
+         && !input.mvDebug && !input.menuOpen
+         && input.motionVectors != nullptr && input.depth != nullptr
+         && input.currentCamera != nullptr && input.currentCamera->valid
+         && input.mvFrame != nullptr;
+      generatingThisFrame_ = canGenerate;
+      if (canGenerate) {
+         active_ = true;
+         forceNoVsync = true;
+      }
+      // FSR 3.1 PrepareV2 records directly on the open command list in
+      // record_pre_present() with allowAsyncWorkloads=false, so inputs can
+      // return to COMMON at the end of that same command list.
+      return false;
+   }
+
+   void record_pre_present(ID3D12GraphicsCommandList *commandList, const FrameGenFrameInput &input) override
+   {
+      if (!deviceReady_ || fgContext_ == nullptr || commandList == nullptr) return;
+
+      const uint64_t id = ++frameId_;
+      if (!generatingThisFrame_) {
+         configure_fg(false, id);
+         return;
+      }
+
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      float deltaMs = 16.6667f;
+      if (lastQpc_.QuadPart != 0 && qpcFreq_.QuadPart != 0) {
+         const double elapsed = static_cast<double>(now.QuadPart - lastQpc_.QuadPart) * 1000.0
+            / static_cast<double>(qpcFreq_.QuadPart);
+         deltaMs = static_cast<float>(std::clamp(elapsed, 1.0, 100.0));
+      }
+      lastQpc_ = now;
+      lastReset_ = input.mvFrame->reset;
+
+      ffxDispatchDescFrameGenerationPrepareV2 prep{};
+      prep.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
+      prep.header.pNext = nullptr;
+      prep.frameID = id;
+      prep.flags = 0;
+      prep.commandList = commandList;
+      prep.renderSize = {input.width, input.height};
+      prep.jitterOffset = {0.0f, 0.0f};
+      // MSMotionVectors writes UV-space prevUV - currUV; FSR 3.1 multiplies by
+      // motionVectorScale to convert to pixel space.
+      prep.motionVectorScale = {static_cast<float>(input.width), static_cast<float>(input.height)};
+      prep.frameTimeDelta = deltaMs;
+      prep.reset = input.mvFrame->reset;
+      prep.cameraNear = input.currentCamera->input.near_plane;
+      prep.cameraFar = 100000.0f;
+      prep.cameraFovAngleVertical = input.currentCamera->input.vertical_fov_radians;
+      prep.viewSpaceToMetersFactor = 0.28f;
+      prep.depth = ffxApiGetResourceDX12(input.depth, FFX_API_RESOURCE_STATE_PIXEL_READ);
+      prep.motionVectors = ffxApiGetResourceDX12(input.motionVectors, FFX_API_RESOURCE_STATE_PIXEL_READ);
+      prep.cameraPosition[0] = input.currentCamera->position[0];
+      prep.cameraPosition[1] = input.currentCamera->position[1];
+      prep.cameraPosition[2] = input.currentCamera->position[2];
+      prep.cameraUp[0] = input.currentCamera->up[0];
+      prep.cameraUp[1] = input.currentCamera->up[1];
+      prep.cameraUp[2] = input.currentCamera->up[2];
+      prep.cameraRight[0] = input.currentCamera->right[0];
+      prep.cameraRight[1] = input.currentCamera->right[1];
+      prep.cameraRight[2] = input.currentCamera->right[2];
+      prep.cameraForward[0] = -input.currentCamera->back[0];
+      prep.cameraForward[1] = -input.currentCamera->back[1];
+      prep.cameraForward[2] = -input.currentCamera->back[2];
+
+      const ffxReturnCode_t prepRes = api_.ffxDispatch(&fgContext_, &prep.header);
+      lastStatus_ = prepRes;
+      configure_fg(prepRes == FFX_API_RETURN_OK, id);
+   }
+
+   void after_present(HRESULT presentResult) override
+   {
+      if (!SUCCEEDED(presentResult)) return;
+      ++realFrames_;
+      ++presentedFrames_;
+   }
+
+   void shutdown() override
+   {
+      if (deviceReady_) {
+         before_resize();
+         deviceReady_ = false;
+      }
+      // Release our swapchain ref before destroying the FFX swapchain context
+      // so the proxy swapchain can cleanly join its present thread.
+      swapChain4_.Reset();
+      if (swapChainContext_ != nullptr) {
+         (void)api_.ffxDestroyContext(&swapChainContext_, nullptr);
+         swapChainContext_ = nullptr;
+      }
+      queue_.Reset();
+      device_ = nullptr;
+      api_.unload();
+      initialized_ = false;
+      active_ = false;
+      generatingThisFrame_ = false;
+   }
+
+   FrameGenTelemetry telemetry() const override
+   {
+      FrameGenTelemetry out{};
+      out.backendName = name();
+      out.active = active_;
+      out.generatingThisFrame = generatingThisFrame_;
+      out.multiplier = generatingThisFrame_ ? 2u : 1u;
+      out.maxFramesToGenerate = 1u;
+      out.lastStatus = lastStatus_;
+      out.realFrames = realFrames_;
+      out.presentedFrames = presentedFrames_ + generatedFrames_;
+      out.generatedFrames = generatedFrames_;
+      out.detail = detail_;
+      return out;
+   }
+
+private:
+   static ffxReturnCode_t frame_gen_dispatch_callback(ffxDispatchDescFrameGeneration *params, void *userCtx)
+   {
+      auto *self = static_cast<Fsr31Backend *>(userCtx);
+      if (self == nullptr || params == nullptr || self->fgContext_ == nullptr) {
+         return FFX_API_RETURN_ERROR_PARAMETER;
+      }
+      params->reset = self->lastReset_;
+      params->backbufferTransferFunction = FFX_API_BACKBUFFER_TRANSFER_FUNCTION_SRGB;
+      params->minMaxLuminance[0] = 0.0f;
+      params->minMaxLuminance[1] = 1000.0f;
+      const ffxReturnCode_t res = self->api_.ffxDispatch(&self->fgContext_, &params->header);
+      self->lastStatus_ = res;
+      if (res == FFX_API_RETURN_OK && params->numGeneratedFrames > 0) {
+         self->generatedFrames_ += params->numGeneratedFrames;
+      }
+      return res;
+   }
+
+   bool create_fg_context(std::string *error)
+   {
+      if (device_ == nullptr) return false;
+      ffxCreateBackendDX12Desc backendDesc{};
+      backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+      backendDesc.header.pNext = nullptr;
+      backendDesc.device = device_;
+
+      ffxCreateContextDescFrameGeneration fgCreate{};
+      fgCreate.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION;
+      fgCreate.header.pNext = &backendDesc.header;
+      fgCreate.flags = FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
+         | FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
+         | FFX_FRAMEGENERATION_ENABLE_DEPTH_INFINITE;
+      fgCreate.displaySize = {width_, height_};
+      fgCreate.maxRenderSize = {width_, height_};
+      fgCreate.backBufferFormat = ffxApiGetSurfaceFormatDX12(format_);
+
+      const ffxReturnCode_t fgRes = api_.ffxCreateContext(&fgContext_, &fgCreate.header, nullptr);
+      if (fgRes != FFX_API_RETURN_OK || fgContext_ == nullptr) {
+         if (error != nullptr) {
+            char text[128]{};
+            std::snprintf(text, sizeof(text), "FFX FrameGeneration context creation failed code=%u", fgRes);
+            *error = text;
+         }
+         return false;
+      }
+      return true;
+   }
+
+   void configure_fg(bool enabled, uint64_t frameId)
+   {
+      if (fgContext_ == nullptr || !swapChain4_) return;
+      ffxConfigureDescFrameGeneration cfg{};
+      cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
+      cfg.header.pNext = nullptr;
+      cfg.swapChain = swapChain4_.Get();
+      cfg.presentCallback = nullptr;
+      cfg.presentCallbackUserContext = nullptr;
+      cfg.frameGenerationCallback = enabled ? &Fsr31Backend::frame_gen_dispatch_callback : nullptr;
+      cfg.frameGenerationCallbackUserContext = enabled ? this : nullptr;
+      cfg.frameGenerationEnabled = enabled;
+      cfg.allowAsyncWorkloads = false;
+      cfg.flags = 0;
+      cfg.onlyPresentGenerated = false;
+      cfg.generationRect = {0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)};
+      cfg.frameID = frameId;
+      (void)api_.ffxConfigure(&fgContext_, &cfg.header);
+   }
+
+   std::filesystem::path pluginDir_;
+   FidelityFxApi api_{};
+   ID3D12Device *device_ = nullptr;
+   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+   Microsoft::WRL::ComPtr<IDXGISwapChain4> swapChain4_;
+   ffxContext swapChainContext_ = nullptr;
+   ffxContext fgContext_ = nullptr;
+   UINT width_ = 0;
+   UINT height_ = 0;
+   DXGI_FORMAT format_ = DXGI_FORMAT_R8G8B8A8_UNORM;
+   uint64_t frameId_ = 0;
+   LARGE_INTEGER qpcFreq_{};
+   LARGE_INTEGER lastQpc_{};
+   bool initialized_ = false;
+   bool deviceReady_ = false;
+   bool active_ = false;
+   bool generatingThisFrame_ = false;
+   bool lastReset_ = true;
+   std::uint32_t lastStatus_ = 0;
+   std::uint64_t realFrames_ = 0;
+   std::uint64_t presentedFrames_ = 0;
+   std::uint64_t generatedFrames_ = 0;
    std::string detail_;
 };
 
@@ -828,7 +1262,22 @@ std::filesystem::path default_framegen_plugin_dir()
    const DWORD exeLen = GetModuleFileNameW(nullptr, exePath,
       static_cast<DWORD>(std::size(exePath)));
    if (exeLen > 0 && exeLen < std::size(exePath)) {
-      return std::filesystem::path(exePath).parent_path() / L"prismshade-framegen";
+      const std::filesystem::path beside = std::filesystem::path(exePath).parent_path() / L"prismshade-framegen";
+      std::error_code ec;
+      if (std::filesystem::is_directory(beside, ec)) {
+         return beside;
+      }
+      wchar_t localAppData[MAX_PATH * 2]{};
+      const DWORD localLen = GetEnvironmentVariableW(L"LOCALAPPDATA", localAppData,
+         static_cast<DWORD>(std::size(localAppData)));
+      if (localLen > 0 && localLen < std::size(localAppData)) {
+         const std::filesystem::path persistent =
+            std::filesystem::path(localAppData) / L"PrismShade" / L"prismshade-framegen";
+         if (std::filesystem::is_directory(persistent, ec)) {
+            return persistent;
+         }
+      }
+      return beside;
    }
    return std::filesystem::path(L"prismshade-framegen");
 }
@@ -841,6 +1290,11 @@ std::unique_ptr<IFrameGenBackend> create_passthrough_backend()
 std::unique_ptr<IFrameGenBackend> create_dlssg_backend(const std::filesystem::path &pluginDirectory)
 {
    return std::make_unique<DlssGBackend>(pluginDirectory);
+}
+
+std::unique_ptr<IFrameGenBackend> create_fsr31_backend(const std::filesystem::path &pluginDirectory)
+{
+   return std::make_unique<Fsr31Backend>(pluginDirectory);
 }
 
 }  // namespace prismshade::windows

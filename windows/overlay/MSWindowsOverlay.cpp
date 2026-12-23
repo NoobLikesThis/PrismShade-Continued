@@ -46,6 +46,9 @@ static DWORD targetPid = 0;
 // Frame generation is fixed for the session from the launch environment; the
 // pacer reads it from the window thread, before the renderer exists.
 static bool frameGenerationEnabled = false;
+static bool liveFrameGenEnabled = true;
+static std::uint32_t liveFrameGenNumToGenerate = 1;
+static bool liveFrameGenAllowUnderUi = true;
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -717,6 +720,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          return static_cast<LRESULT>(sceneDepthStatus);
       } else if (key == OverlayCounters) {
          return reinterpret_cast<LRESULT>(&counters);
+      } else if (key == OverlayFrameGenConfig) {
+         const std::uint32_t packed = static_cast<std::uint32_t>(data);
+         liveFrameGenEnabled = (packed & 1u) != 0;
+         liveFrameGenAllowUnderUi = (packed & 2u) != 0;
+         const std::uint32_t numGen = (packed >> 8) & 0xFFu;
+         liveFrameGenNumToGenerate = std::clamp(numGen > 0 ? numGen : 1u, 1u, 5u);
       }
       return 0;
    }
@@ -2292,6 +2301,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
          renderer->set_menu_open(menuActive);
+         renderer->set_framegen_live_config(liveFrameGenEnabled, liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
@@ -2343,7 +2353,29 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             renderer->present();
             continue;
          }
-         counters.presented_frames = renderer->presented();
+         std::uint64_t presentedFrames = renderer->presented();
+         if (renderer->interop_active()) {
+            const FrameGenTelemetry fgt = renderer->frame_gen_telemetry();
+            if (fgt.presentedFrames > presentedFrames) {
+               presentedFrames = fgt.presentedFrames;
+            }
+            if (fgt.backendName != nullptr && std::strcmp(fgt.backendName, "dlss-g") == 0) {
+               counters.framegen_backend = 1;
+            } else if (fgt.backendName != nullptr && std::strcmp(fgt.backendName, "fsr-3.1") == 0) {
+               counters.framegen_backend = 2;
+            } else {
+               counters.framegen_backend = 0;
+            }
+            counters.framegen_max_gen = fgt.maxFramesToGenerate;
+            counters.framegen_multiplier = fgt.multiplier;
+            counters.framegen_generating = fgt.generatingThisFrame ? 1u : 0u;
+         } else {
+            counters.framegen_backend = 0;
+            counters.framegen_max_gen = 0;
+            counters.framegen_multiplier = 1;
+            counters.framegen_generating = 0;
+         }
+         counters.presented_frames = presentedFrames;
          // Recording reads the frame back to the CPU, so it runs at 30 a second:
          // the video is 30 fps and the sidecar carries the same frames, which keeps
          // the pairing exact and the cost predictable.

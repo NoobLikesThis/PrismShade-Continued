@@ -39,6 +39,12 @@ public:
    void set_motion_vectors_enabled(bool enabled) { motionVectorsEnabled_ = enabled; }
    void set_mv_debug(bool enabled);
    void set_menu_open(bool open) { menuOpen_ = open; }
+   void set_framegen_live_config(bool enabled, std::uint32_t numFramesToGenerate, bool allowUnderUi)
+   {
+      frameGenLiveEnabled_ = enabled;
+      frameGenNumToGenerate_ = numFramesToGenerate > 0 ? numFramesToGenerate : 1u;
+      frameGenAllowUnderUi_ = allowUnderUi;
+   }
    void set_camera(const float world_to_view[12], float projection_x, float projection_y,
       float near_plane, float vertical_fov_radians, float aspect, bool valid);
    const MotionVectorFrame &motion_vector_frame() const { return mvFrame_; }
@@ -329,6 +335,9 @@ private:
    bool motionVectorsEnabled_ = false;
    bool mvDebug_ = false;
    bool menuOpen_ = false;
+   bool frameGenLiveEnabled_ = true;
+   std::uint32_t frameGenNumToGenerate_ = 1;
+   bool frameGenAllowUnderUi_ = true;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;

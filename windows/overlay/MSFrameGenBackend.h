@@ -53,6 +53,8 @@ struct FrameGenFrameInput {
    bool hasDepth = false;
    bool mvDebug = false;
    bool menuOpen = false;
+   bool frameGenEnabled = true;
+   std::uint32_t numFramesToGenerate = 1;
    const MotionVectorFrame *mvFrame = nullptr;
    const CameraState *currentCamera = nullptr;
    const CameraState *previousCamera = nullptr;
@@ -90,8 +92,11 @@ public:
       std::string *error) = 0;
    virtual void before_resize() = 0;
    virtual bool after_resize(UINT width, UINT height) = 0;
-   // Called after the pre-present composite command list is submitted and before
-   // IDXGISwapChain::Present(). Returns true if the backend will read tagged
+   // Optional hook called while the pre-present D3D12 command list is still open
+   // (after the composite draw, with shared inputs in PIXEL_SHADER_RESOURCE).
+   // Used by FSR 3.1 to record ffxDispatchDescFrameGenerationPrepareV2.
+   virtual void record_pre_present(ID3D12GraphicsCommandList *, const FrameGenFrameInput &) {}
+   // Called before recording end-of-list barriers and IDXGISwapChain::Present(). Returns true if the backend will read tagged
    // shared resources during Present() (so D3D12 keeps them in PSR state until
    // post-present).
    virtual bool prepare_present(const FrameGenFrameInput &input, bool &forceNoVsync) = 0;
@@ -112,6 +117,7 @@ public:
 
 std::unique_ptr<IFrameGenBackend> create_passthrough_backend();
 std::unique_ptr<IFrameGenBackend> create_dlssg_backend(const std::filesystem::path &pluginDirectory = {});
+std::unique_ptr<IFrameGenBackend> create_fsr31_backend(const std::filesystem::path &pluginDirectory = {});
 
 // Resolves the default external directory containing Streamline / FidelityFX
 // runtime DLLs: PRISMSHADE_FRAMEGEN_DIR, then <exe_dir>\prismshade-framegen.

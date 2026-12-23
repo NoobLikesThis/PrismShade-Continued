@@ -162,7 +162,23 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       return true;
    };
 
-   if (mode == FrameGenMode::Auto || mode == FrameGenMode::DlssG) {
+   if (mode == FrameGenMode::Auto) {
+      std::string dlssReason;
+      if (!try_backend(create_dlssg_backend(pluginDirectory), &dlssReason)) {
+         std::string fsrReason;
+         if (!try_backend(create_fsr31_backend(pluginDirectory), &fsrReason)) {
+            fallbackReason_ = "dlss: " + dlssReason + "; fsr: " + fsrReason;
+            std::string passError;
+            if (!try_backend(create_passthrough_backend(), &passError)) {
+               fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
+               shutdown();
+               return report();
+            }
+         } else {
+            fallbackReason_ = "dlss unavailable (" + dlssReason + "); using fsr-3.1";
+         }
+      }
+   } else if (mode == FrameGenMode::DlssG) {
       if (!try_backend(create_dlssg_backend(pluginDirectory), &fallbackReason_)) {
          std::string passError;
          if (!try_backend(create_passthrough_backend(), &passError)) {
@@ -171,10 +187,16 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
             return report();
          }
       }
-   } else {
-      if (mode == FrameGenMode::Fsr31) {
-         fallbackReason_ = "FSR 3.1 backend not yet integrated (Slice 4); using passthrough";
+   } else if (mode == FrameGenMode::Fsr31) {
+      if (!try_backend(create_fsr31_backend(pluginDirectory), &fallbackReason_)) {
+         std::string passError;
+         if (!try_backend(create_passthrough_backend(), &passError)) {
+            fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
+            shutdown();
+            return report();
+         }
       }
+   } else {
       std::string passError;
       if (!try_backend(create_passthrough_backend(), &passError)) {
          fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
@@ -253,9 +275,10 @@ void InteropPresenter::shutdown()
    release_ring();
    release_pipeline();
    release_swapchain();
-   // Disable FG features and release Streamline proxy swapchain/queue while
-   // sl.interposer.dll is still loaded, then call slShutdown() before releasing
-   // the native D3D12 device.
+   // Disable FG features and release swapchain/queue while the backend DLL is
+   // still loaded (Fsr31Backend holds its own queue ref until its swapchain
+   // context is destroyed; DlssGBackend needs proxy queue/swapchain released
+   // before slShutdown + FreeLibrary).
    if (backend_) backend_->before_resize();
    swap_.Reset();
    queue_.Reset();
@@ -691,22 +714,24 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    // so we know whether tagged shared resources must remain in PSR across Present().
    bool forceNoVsync = false;
    bool keepResourcesInPsrAcrossPresent = false;
+   FrameGenFrameInput fgInput{};
+   fgInput.colour = slot.colour.Get();
+   fgInput.ui = slot.ui.Get();
+   fgInput.motionVectors = slot.mv.Get();
+   fgInput.depth = slot.depth.Get();
+   fgInput.width = width_;
+   fgInput.height = height_;
+   fgInput.newColour = params.newColour;
+   fgInput.hasDepth = params.hasDepth;
+   fgInput.mvDebug = mvDebug_;
+   fgInput.menuOpen = params.menuOpen;
+   fgInput.frameGenEnabled = params.frameGenEnabled;
+   fgInput.numFramesToGenerate = params.numFramesToGenerate;
+   fgInput.mvFrame = params.mvFrame;
+   fgInput.currentCamera = params.currentCamera;
+   fgInput.previousCamera = params.previousCamera;
+   fgInput.hasPreviousCamera = params.hasPreviousCamera;
    if (backend_) {
-      FrameGenFrameInput fgInput{};
-      fgInput.colour = slot.colour.Get();
-      fgInput.ui = slot.ui.Get();
-      fgInput.motionVectors = slot.mv.Get();
-      fgInput.depth = slot.depth.Get();
-      fgInput.width = width_;
-      fgInput.height = height_;
-      fgInput.newColour = params.newColour;
-      fgInput.hasDepth = params.hasDepth;
-      fgInput.mvDebug = mvDebug_;
-      fgInput.menuOpen = params.menuOpen;
-      fgInput.mvFrame = params.mvFrame;
-      fgInput.currentCamera = params.currentCamera;
-      fgInput.previousCamera = params.previousCamera;
-      fgInput.hasPreviousCamera = params.hasPreviousCamera;
       keepResourcesInPsrAcrossPresent = backend_->prepare_present(fgInput, forceNoVsync);
    }
 
@@ -750,6 +775,10 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    list->RSSetScissorRects(1, &scissor);
    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    list->DrawInstanced(3, 1, 0, 0);
+
+   if (backend_) {
+      backend_->record_pre_present(list, fgInput);
+   }
 
    if (keepResourcesInPsrAcrossPresent) {
       D3D12_RESOURCE_BARRIER bbPresent = transition_barrier(

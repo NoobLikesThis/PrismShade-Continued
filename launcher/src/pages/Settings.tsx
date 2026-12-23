@@ -1,5 +1,5 @@
 import { RiFolderOpenLine, RiResetLeftLine } from "@remixicon/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import {
    appInfo,
@@ -9,6 +9,7 @@ import {
    setKitDir,
    type Animations,
    type AppInfo,
+   type FrameGenBackend,
    type KitStatus,
    type Place,
    type RobloxAccount,
@@ -28,6 +29,8 @@ interface SettingsProps {
    account: RobloxAccount | null;
    accountBusy: boolean;
    accountError: string | null;
+   focusSetting?: string | null;
+   onFocusHandled?: () => void;
    onSignIn: () => Promise<void>;
    onSignOut: () => Promise<void>;
    onChange: (settings: SettingsValues) => void;
@@ -44,6 +47,12 @@ const QUALITY: readonly { value: Quality; label: string }[] = [
    { value: "high", label: "High" },
    { value: "balanced", label: "Balanced" },
    { value: "low", label: "Low" },
+];
+
+const FRAMEGEN_BACKENDS: readonly { value: FrameGenBackend; label: string }[] = [
+   { value: "auto", label: "Auto" },
+   { value: "dlss", label: "DLSS" },
+   { value: "fsr", label: "FSR 3.1" },
 ];
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
@@ -67,10 +76,14 @@ function Row({ title, text, children }: { title: string; text?: string; children
    );
 }
 
-export function Settings({ settings, kit, account, accountBusy, accountError, onSignIn, onSignOut, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
+export function Settings({ settings, kit, account, accountBusy, accountError, focusSetting, onFocusHandled, onSignIn, onSignOut, onChange, onKitChanged, onRestartOnboarding }: SettingsProps) {
    const [info, setInfo] = useState<AppInfo | null>(null);
    const [robloxOptions, setRobloxOptions] = useState<RobloxTarget[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
+   const [flashFrameGen, setFlashFrameGen] = useState(false);
+   const frameGenRef = useRef<HTMLDivElement | null>(null);
+   const focusHandledRef = useRef(onFocusHandled);
+   focusHandledRef.current = onFocusHandled;
 
    useEffect(() => {
       appInfo()
@@ -80,6 +93,22 @@ export function Settings({ settings, kit, account, accountBusy, accountError, on
          .then(setRobloxOptions)
          .catch(() => setRobloxOptions([]));
    }, []);
+
+   useEffect(() => {
+      if (focusSetting !== "frameGeneration") return;
+      const raf = window.requestAnimationFrame(() => {
+         frameGenRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+      setFlashFrameGen(true);
+      const timer = window.setTimeout(() => {
+         setFlashFrameGen(false);
+         focusHandledRef.current?.();
+      }, 1150);
+      return () => {
+         window.cancelAnimationFrame(raf);
+         window.clearTimeout(timer);
+      };
+   }, [focusSetting]);
 
    const update = (change: Partial<SettingsValues>) => onChange({ ...settings, ...change });
    const bundled = info?.bundledKit ?? false;
@@ -312,13 +341,29 @@ export function Settings({ settings, kit, account, accountBusy, accountError, on
                   onChange={(outputScale) => update({ outputScale })}
                />
             </Row>
-            <Row title="Frame generation" text="Presents an interpolated frame before each real one, so the display sees two per captured frame. Capped at 2x: it blends the previous frame in, which smooths panning and shows a double image on fast motion. Costs one frame of latency by construction.">
-               <Toggle
-                  label="Frame generation"
-                  checked={settings.frameGeneration}
-                  onChange={(frameGeneration) => update({ frameGeneration })}
-               />
-            </Row>
+            <div ref={frameGenRef} className={flashFrameGen ? "setting-group setting-group--flash" : "setting-group"}>
+               <Row
+                  title="Frame generation"
+                  text="Generates intermediate frames on the D3D12 bridge using NVIDIA DLSS Frame Generation (RTX 40/50) or AMD FSR 3.1 (cross-GPU). Automatically pauses while the Home menu is open and falls back cleanly if a backend is unavailable."
+               >
+                  <Toggle
+                     label="Frame generation"
+                     checked={settings.frameGeneration}
+                     onChange={(frameGeneration) => update({ frameGeneration })}
+                  />
+               </Row>
+               <Row
+                  title="Frame generation backend"
+                  text="Pick which engine runs when Frame generation is on. Auto uses DLSS on supported RTX 40/50 cards and falls back to AMD FSR 3.1 on other GPUs; pick DLSS or FSR 3.1 to test a specific backend directly."
+               >
+                  <Segmented
+                     label="Frame generation backend"
+                     value={settings.frameGenerationBackend}
+                     options={FRAMEGEN_BACKENDS}
+                     onChange={(frameGenerationBackend) => update({ frameGenerationBackend })}
+                  />
+               </Row>
+            </div>
             <Row
                title="Capture frame rate"
                text="The rate takes are written at. Depth is recorded at the same rate either way, and every frame carries both. 60 is twice the colour video of 30, and 120 is twice that again: a 120 fps take at 1080p can run past 1 GB a minute on a detailed scene, so pick it when you have the disk and the scene cares."

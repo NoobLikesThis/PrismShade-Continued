@@ -1,5 +1,6 @@
 import {
    RiAlertLine,
+   RiArrowRightLine,
    RiCheckLine,
    RiDownloadLine,
    RiExternalLinkLine,
@@ -27,7 +28,7 @@ import {
 // DLSS 5 in this product is a pipeline, not a switch: a feeder add-on, an effect,
 // a neural consumer and two NVIDIA runtimes. The page says which pieces are here,
 // fetches the redistributable ones, and installs into the kit behind a journal.
-export function Dlss({ kitDir }: { kitDir: string | null }) {
+export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpenFrameGen?: () => void }) {
    const [status, setStatus] = useState<DlssStatus | null>(null);
    const [busy, setBusy] = useState("");
    const [message, setMessage] = useState("");
@@ -180,6 +181,26 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
          </section>
 
          <div className="upscale__grid">
+            {onOpenFrameGen !== undefined ? (
+               <section className="upscale-card upscale-card--wide" aria-label="DLSS Framegen">
+                  <div className="upscale-card__head">
+                     <h2 className="upscale-card__title">DLSS Framegen</h2>
+                     <span className="pill pill--accent">DLSS-G &amp; FSR 3.1</span>
+                  </div>
+                  <p className="upscale-card__text">
+                     Generate extra frames between real renders with <strong>NVIDIA DLSS Frame Generation</strong> on
+                     RTX 40/50 cards or <strong>AMD FSR 3.1</strong> on any GPU. Toggle it on or switch between Auto,
+                     DLSS, and FSR 3.1 in Settings.
+                  </p>
+                  <div className="dlss-actions">
+                     <button className="button button--primary" type="button" onClick={onOpenFrameGen}>
+                        Open Frame generation settings
+                        <RiArrowRightLine size={15} aria-hidden="true" />
+                     </button>
+                  </div>
+               </section>
+            ) : null}
+
             <section className="upscale-card" aria-label="DLSS 5 feeder">
                <div className="upscale-card__head">
                   <h2 className="upscale-card__title">DLSS 5 feeder</h2>

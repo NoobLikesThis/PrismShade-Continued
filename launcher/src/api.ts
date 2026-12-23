@@ -9,6 +9,7 @@ export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
 export type OutputScale = "off" | "p1080" | "p1440";
 export type CaptureFps = "thirty" | "sixty" | "oneTwenty";
+export type FrameGenBackend = "auto" | "dlss" | "fsr";
 export interface Settings {
    onboarded: boolean;
    accent: Accent;
@@ -19,6 +20,7 @@ export interface Settings {
    outputScale: OutputScale;
    captureFps: CaptureFps;
    frameGeneration: boolean;
+   frameGenerationBackend: FrameGenBackend;
    kitDir: string | null;
    startWatcherWithApp: boolean;
    autoLaunchRoblox: boolean;

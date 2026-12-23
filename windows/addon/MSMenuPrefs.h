@@ -91,6 +91,10 @@ struct Prefs {
    bool follow_game_camera = true;
    FrameLimit frame_limit = FrameLimit::display;
    int frame_rate_limit = 60;
+   // Live D3D12 bridge Frame Generation controls (DLSS-G / FSR 3.1).
+   bool framegen_enabled = true;
+   int framegen_multiplier = 2;
+   bool framegen_under_ui = true;
 };
 
 // The three effect toggles a recording pauses so the take stays raw. They

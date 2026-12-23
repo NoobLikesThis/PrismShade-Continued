@@ -1893,9 +1893,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       params.newColour = newColour;
       params.reset = mvFrame_.reset;
       params.hasDepth = mvFrame_.has_depth;
-      // The bridge has no separate under-UI input; menuOpen is the backend's
-      // frame-generation gate, and under-UI must not generate.
-      params.menuOpen = menuOpen_ || underUi;
+      // Pause FG while the interactive Home menu is open; allow during Under-UI
+      // when configured by the user.
+      params.menuOpen = menuOpen_ || (underUi && !frameGenAllowUnderUi_);
+      params.frameGenEnabled = frameGenLiveEnabled_;
+      params.numFramesToGenerate = frameGenNumToGenerate_;
       params.mvFrame = &mvFrame_;
       params.currentCamera = &cameraHistory_.current();
       params.previousCamera = &cameraHistory_.previous();

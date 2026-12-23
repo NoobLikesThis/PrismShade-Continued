@@ -546,15 +546,16 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
 
    let output_height = settings.output_scale.height();
    let capture_fps = settings.capture_fps.value();
+   let frame_generation_backend = settings.frame_generation_backend.env_value();
 
    if running.injector {
-      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting, session);
+      open_overlay_soon(dir, output_height, settings.frame_generation, frame_generation_backend, capture_fps, booting, session);
       return Ok(true);
    }
 
    let started = control::start_watcher(&dir, settings.close_roblox_with_app);
    if started.is_ok() {
-      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting, session);
+      open_overlay_soon(dir, output_height, settings.frame_generation, frame_generation_backend, capture_fps, booting, session);
    }
    started.map(|()| true)
 }
@@ -651,10 +652,16 @@ fn write_session_file(dir: &std::path::Path, settings: &Settings) {
       Accent::Rose => "E9A0A0",
       Accent::Amber => "E8B063",
    };
+   let frame_generation_mode = if settings.frame_generation {
+      settings.frame_generation_backend.env_value()
+   } else {
+      "off"
+   };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\ncaptureFps={}\naccent={}\nsnow={}\n",
+      "outputHeight={}\nframeGeneration={}\nframeGenerationMode={}\ncaptureFps={}\naccent={}\nsnow={}\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
+      frame_generation_mode,
       settings.capture_fps.value(),
       accent,
       u8::from(settings.snow),
@@ -669,6 +676,7 @@ fn open_overlay_soon(
    dir: PathBuf,
    output_height: u32,
    frame_generation: bool,
+   frame_generation_backend: &'static str,
    capture_fps: u32,
    wait_for_client: bool,
    session: u64,
@@ -716,7 +724,7 @@ fn open_overlay_soon(
       if SESSION_EPOCH.load(Ordering::SeqCst) != session {
          return;
       }
-      if let Err(error) = control::open_overlay(&dir, output_height, frame_generation, capture_fps) {
+      if let Err(error) = control::open_overlay(&dir, output_height, frame_generation, frame_generation_backend, capture_fps) {
          std::eprintln!("{error}");
       }
    });
@@ -767,6 +775,7 @@ fn open_overlay(app: AppHandle) -> Result<(), String> {
       &kit_dir(&app)?,
       settings.output_scale.height(),
       settings.frame_generation,
+      settings.frame_generation_backend.env_value(),
       settings.capture_fps.value(),
    )
 }

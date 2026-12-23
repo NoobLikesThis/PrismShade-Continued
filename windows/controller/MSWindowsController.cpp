@@ -491,6 +491,7 @@ static void apply_session_settings(const std::filesystem::path &folder)
       // previous session's numbers cannot leak into this one.
       SetEnvironmentVariableW(MS_WSTR(0x020c, L"PRISMSHADE_OUTPUT"), nullptr);
       SetEnvironmentVariableW(MS_WSTR(0x020d, L"PRISMSHADE_FRAMEGEN"), nullptr);
+      SetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN_MODE", nullptr);
       SetEnvironmentVariableW(MS_WSTR(0x020e, L"PRISMSHADE_RECORD_FPS"), nullptr);
       return;
    }
@@ -524,6 +525,7 @@ static void apply_session_settings(const std::filesystem::path &folder)
 
    apply(MS_WSTR(0x0206, L"PRISMSHADE_OUTPUT"), value(MS_STR(0x0207, "outputHeight")), false);
    apply(MS_WSTR(0x0208, L"PRISMSHADE_FRAMEGEN"), value(MS_STR(0x0209, "frameGeneration")), true);
+   apply(L"PRISMSHADE_FRAMEGEN_MODE", value("frameGenerationMode"), true);
    apply(MS_WSTR(0x020a, L"PRISMSHADE_RECORD_FPS"), value(MS_STR(0x020b, "captureFps")), false);
 }
 
