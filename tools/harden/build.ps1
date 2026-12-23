@@ -41,7 +41,7 @@ if (-not (Test-Path (Join-Path $build 'CMakeCache.txt'))) {
 # DLLs and the depth host are not shipped, so they are built but not scrubbed).
 $targets = @('PrismShadeRuntime', 'injector', 'overlay', 'PrismShadeAddon',
              'PrismShadeLoaderControl', 'PrismShadeLoaderReject', 'prismshade-injector',
-             'prismshade-depth-host', 'PrismShadeDepthStub')
+             'prismshade-depth-host', 'PrismShadeDepthStub', 'prismshade-render')
 & cmake --build $build --config $Configuration --target @targets
 if ($LASTEXITCODE -ne 0) { throw 'build failed' }
 
@@ -53,6 +53,8 @@ $shipped = @(
     'PrismShade.addon',
     # The launcher runs the depth host itself, so it belongs in the kit.
     'prismshade-injector.exe',
+    # The offline renderer the Captures page runs from the kit.
+    'prismshade-render.exe',
     # The producer the external host maps into the client for real depth.
     'PrismShadeDepthStub.dll'
 ) | ForEach-Object { Join-Path $artifacts $_ }

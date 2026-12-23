@@ -610,6 +610,18 @@ if(BUILD_TESTING)
    target_compile_features(prismshade_color_scale_tests PRIVATE cxx_std_17)
    prismshade_windows_warnings(prismshade_color_scale_tests)
    add_test(NAME prismshade_color_scale COMMAND prismshade_color_scale_tests)
+   if(WIN32)
+      # Offline renderer path regression: a real Recorder take under a folder
+      # with spaces and non-ASCII characters, rendered by plain path and then
+      # by \\?\ verbatim path into the same default rendered folder.
+      add_executable(prismshade_render_path_tests tests/MSRenderPathTests.cpp overlay/MSRecorder.cpp)
+      target_compile_features(prismshade_render_path_tests PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_render_path_tests PRIVATE prismshade_windows_transport
+         mfplat mfreadwrite mfuuid ole32)
+      prismshade_windows_warnings(prismshade_render_path_tests)
+      add_test(NAME prismshade_render_paths COMMAND prismshade_render_path_tests $<TARGET_FILE:prismshade-render>)
+      set_tests_properties(prismshade_render_paths PROPERTIES TIMEOUT 120)
+   endif()
    # The recording depth codec: portable, no client needed, so it runs everywhere
    # this tree builds.
    add_executable(prismshade_depth_codec_tests tests/MSDepthCodecTests.cpp)

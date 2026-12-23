@@ -368,6 +368,7 @@ fn kit_files_intact(folder: &Path) -> bool {
    let has_overlay = folder.join("eurotrucks2.exe").is_file() || folder.join("overlay.exe").is_file();
    folder.join("injector.exe").is_file()
       && folder.join("prismshade-injector.exe").is_file()
+      && folder.join("prismshade-render.exe").is_file()
       && folder.join("graphics_cache.dll").is_file()
       && has_overlay
       && folder.join("PrismShade.addon").is_file()
@@ -1197,6 +1198,25 @@ mod tests {
 
       fs::remove_file(folder.join("injector.exe")).unwrap();
       assert!(!kit_matches_payload(&bytes, &folder), "a missing file is not a match");
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn a_kit_without_the_renderer_is_not_intact() {
+      let base = std::env::temp_dir().join(format!("prismshade-kit-intact-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let folder = base.join("kit");
+      fs::create_dir_all(&folder).unwrap();
+      for name in [
+         "eurotrucks2.exe", "injector.exe", "prismshade-injector.exe", "prismshade-render.exe",
+         "graphics_cache.dll", "PrismShade.addon", "PrismShadeEngine.dll", "dxgi.dll",
+      ] {
+         fs::write(folder.join(name), name).unwrap();
+      }
+      assert!(kit_files_intact(&folder));
+
+      fs::remove_file(folder.join("prismshade-render.exe")).unwrap();
+      assert!(!kit_files_intact(&folder), "a kit without the renderer cannot open Captures");
       let _ = fs::remove_dir_all(&base);
    }
 }

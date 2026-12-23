@@ -630,8 +630,12 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
             if (!recorder.active()) {
                wchar_t folder[MAX_PATH]{};
                wchar_t captures[MAX_PATH]{};
-               if (GetEnvironmentVariableW(L"USERPROFILE", folder, MAX_PATH) > 0) {
-                  _snwprintf_s(captures, MAX_PATH, _TRUNCATE, L"%ls\\Videos\\PrismShade Captures", folder);
+               const DWORD folderLength = GetEnvironmentVariableW(L"USERPROFILE", folder, MAX_PATH);
+               // A truncated path would create a folder under a bogus name and
+               // record somewhere the Captures page never lists.
+               const bool haveFolder = folderLength > 0 && folderLength < MAX_PATH
+                  && _snwprintf_s(captures, MAX_PATH, _TRUNCATE, L"%ls\\Videos\\PrismShade Captures", folder) > 0;
+               if (haveFolder) {
                   std::filesystem::path take = captures;
                   SYSTEMTIME stamp{};
                   GetLocalTime(&stamp);
@@ -667,6 +671,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                   } else {
                      std::fprintf(g_crashLog, "RECORD start failed reason=%s\n", problem.c_str());
                   }
+               } else if (g_crashLog != nullptr) {
+                  std::fputs("RECORD start failed reason=the capture folder is unavailable\n", g_crashLog);
                }
             }
          } else if (recorder.active()) {

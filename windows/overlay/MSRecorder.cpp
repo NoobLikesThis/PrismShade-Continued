@@ -42,6 +42,20 @@ std::int64_t now_microseconds()
    return counter.QuadPart * 1'000'000 / frequency;
 }
 
+// Media Foundation's URL sinks read a verbatim prefix as a UNC authority and fail
+// with ERROR_BAD_NETPATH. Strip it at the URL boundary only; filesystem calls keep
+// the original path so long paths and non-ASCII names still work.
+std::wstring media_url(const std::filesystem::path &path)
+{
+   std::wstring url = path.native();
+   if (url.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+      url.replace(0, 8, L"\\\\");
+   } else if (url.rfind(L"\\\\?\\", 0) == 0) {
+      url.erase(0, 4);
+   }
+   return url;
+}
+
 // Median of a 2x2 block: the sidecar is half resolution, and a median keeps an edge
 // from being averaged into a step.
 float median4(float a, float b, float c, float d)
@@ -94,7 +108,8 @@ struct Recorder::Video {
          return false;
       }
       attributes->SetUINT32(MF_SINK_WRITER_DISABLE_THROTTLING, TRUE);
-      const HRESULT created = MFCreateSinkWriterFromURL(file.c_str(), nullptr, attributes, &writer);
+      const std::wstring url = media_url(file);
+      const HRESULT created = MFCreateSinkWriterFromURL(url.c_str(), nullptr, attributes, &writer);
       attributes->Release();
       if (FAILED(created) || writer == nullptr) {
          problem = "the video writer could not be created";
@@ -208,7 +223,7 @@ bool Recorder::start(const std::filesystem::path &folder, std::uint32_t colourWi
 
    depth_ = nullptr;
    const std::filesystem::path depthFile = folder_ / "depth.bin";
-   if (fopen_s(&depth_, depthFile.string().c_str(), "wb") != 0 || depth_ == nullptr) {
+   if (_wfopen_s(&depth_, depthFile.c_str(), L"wb") != 0 || depth_ == nullptr) {
       depth_ = nullptr;
       problem = "depth.bin could not be opened";
       return false;

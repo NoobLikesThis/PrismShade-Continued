@@ -78,9 +78,10 @@ try {
       if ($Action -eq "launcher") {
          $kitFiles = @(
             "injector.exe", "PrismShadeRuntime.dll",
-            "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
+            "prismshade-render.exe", "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
             "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon",
-            "PrismShadeEngine.dll", "PrismShadeDepthStub.dll", "graphics_cache.dll", "PrismShadeProducer.dll"
+            "PrismShadeEngine.dll", "PrismShadeDepthStub.dll", "graphics_cache.dll", "PrismShadeProducer.dll",
+            "dxgi.dll"
          )
          # The overlay's file name is a build option; the artifacts folder says
          # which one this build used.

@@ -13,7 +13,7 @@ from package_windows import check_x64_image
 
 REQUIRED = (
    "PrismShade.exe", "overlay.exe", "injector.exe", "PrismShade.addon",
-   "PrismShadeRuntime.dll", "prismshade-injector.exe", "prismshade-depth.exe",
+   "PrismShadeRuntime.dll", "prismshade-render.exe", "prismshade-injector.exe", "prismshade-depth.exe",
    "prismshade-depth-host.exe", "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll",
    "dxgi.dll", "PrismShadeEngine.dll", "graphics_cache.dll", "PrismShadeProducer.dll",
    "WebView2Loader.dll", "vcruntime140.dll", "vcruntime140_1.dll",

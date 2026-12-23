@@ -22,7 +22,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <cwchar>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -56,6 +58,35 @@ struct Options {
    std::uint32_t fps = 0;   // 0: the take's own rate, read from take.json
 };
 
+// Paths reach the console through Rust's stdout capture, so keep every byte UTF-8
+// instead of the ANSI code page a narrow argv would have produced.
+std::string utf8(const std::wstring &text)
+{
+   if (text.empty()) return {};
+
+   const int length = static_cast<int>(text.size());
+   const int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), length, nullptr, 0, nullptr, nullptr);
+   if (needed <= 0) return {};
+
+   std::string out(static_cast<std::size_t>(needed), '\0');
+   if (WideCharToMultiByte(CP_UTF8, 0, text.data(), length, out.data(), needed, nullptr, nullptr) <= 0) return {};
+   return out;
+}
+
+// Media Foundation's URL source and sink treat a verbatim prefix as a UNC
+// authority and fail with ERROR_BAD_NETPATH. Strip it only at the MF boundary so
+// the filesystem calls keep long-path support.
+std::wstring media_url(const std::filesystem::path &path)
+{
+   std::wstring url = path.native();
+   if (url.rfind(L"\\\\?\\UNC\\", 0) == 0) {
+      url.replace(0, 8, L"\\\\");
+   } else if (url.rfind(L"\\\\?\\", 0) == 0) {
+      url.erase(0, 4);
+   }
+   return url;
+}
+
 void usage()
 {
    std::printf("prismshade-render <take folder> [--height N] [--out FOLDER]\n");
@@ -64,29 +95,29 @@ void usage()
    std::printf("  --fps N       write at this rate (default: the take's own)\n");
 }
 
-bool parse(int argc, char **argv, Options &options)
+bool parse(int argc, wchar_t **argv, Options &options)
 {
    for (int at = 1; at < argc; ++at) {
-      const std::string arg = argv[at];
+      const std::wstring arg = argv[at];
 
-      if (arg == "--help" || arg == "-h") {
+      if (arg == L"--help" || arg == L"-h") {
          usage();
          return false;
       }
-      if (arg == "--height" && at + 1 < argc) {
-         options.height = static_cast<std::uint32_t>(std::strtoul(argv[++at], nullptr, 10));
+      if (arg == L"--height" && at + 1 < argc) {
+         options.height = static_cast<std::uint32_t>(std::wcstoul(argv[++at], nullptr, 10));
          continue;
       }
-      if (arg == "--out" && at + 1 < argc) {
+      if (arg == L"--out" && at + 1 < argc) {
          options.out = std::filesystem::path(argv[++at]);
          continue;
       }
-      if (arg == "--fps" && at + 1 < argc) {
-         options.fps = static_cast<std::uint32_t>(std::strtoul(argv[++at], nullptr, 10));
+      if (arg == L"--fps" && at + 1 < argc) {
+         options.fps = static_cast<std::uint32_t>(std::wcstoul(argv[++at], nullptr, 10));
          continue;
       }
-      if (!arg.empty() && arg[0] == '-') {
-         std::printf("unknown option: %s\n", arg.c_str());
+      if (!arg.empty() && arg[0] == L'-') {
+         std::printf("unknown option: %s\n", utf8(arg).c_str());
          return false;
       }
       if (options.take.empty()) {
@@ -112,7 +143,7 @@ bool parse(int argc, char **argv, Options &options)
 std::string read_take_file(const std::filesystem::path &take)
 {
    std::FILE *file = nullptr;
-   if (fopen_s(&file, (take / "take.json").string().c_str(), "rb") != 0 || file == nullptr) return {};
+   if (_wfopen_s(&file, (take / "take.json").c_str(), L"rb") != 0 || file == nullptr) return {};
 
    std::string text;
    char buffer[512];
@@ -188,7 +219,8 @@ struct Decoder {
          return false;
       }
       attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
-      const HRESULT created = MFCreateSourceReaderFromURL(file.c_str(), attributes, &reader);
+      const std::wstring url = media_url(file);
+      const HRESULT created = MFCreateSourceReaderFromURL(url.c_str(), attributes, &reader);
       attributes->Release();
       if (FAILED(created) || reader == nullptr) {
          char detail[128];
@@ -310,13 +342,14 @@ void expand_depth(const float *source, std::uint32_t sourceWidth, std::uint32_t 
 
 std::string describe(const std::filesystem::path &path)
 {
-   return path.string();
+   return utf8(path.native());
 }
 
 } // namespace
 
-int main(int argc, char **argv)
+int wmain(int argc, wchar_t **argv)
 {
+   (void)SetConsoleOutputCP(CP_UTF8);
    Options options;
    if (!parse(argc, argv, options)) return 1;
 
@@ -335,7 +368,7 @@ int main(int argc, char **argv)
    }
 
    std::FILE *depthFile = nullptr;
-   if (fopen_s(&depthFile, depthPath.string().c_str(), "rb") != 0 || depthFile == nullptr) {
+   if (_wfopen_s(&depthFile, depthPath.c_str(), L"rb") != 0 || depthFile == nullptr) {
       std::printf("this take has no depth sidecar: %s\n", describe(depthPath).c_str());
       return 2;
    }
@@ -448,11 +481,11 @@ int main(int argc, char **argv)
 
    // What the render was, so the page and a later pass both know.
    std::FILE *report = nullptr;
-   if (fopen_s(&report, (options.out / "render.json").string().c_str(), "wb") == 0 && report != nullptr) {
+   if (_wfopen_s(&report, (options.out / "render.json").c_str(), L"wb") == 0 && report != nullptr) {
       std::fprintf(report,
          "{\n  \"source\": \"%s\",\n  \"preset\": \"%s\",\n  \"width\": %u,\n  \"height\": %u,\n  \"frames\": %llu,\n"
          "  \"video\": \"%s\",\n  \"seconds\": %.1f\n}\n",
-         options.take.filename().string().c_str(), preset.c_str(), targetWidth, targetHeight,
+         describe(options.take.filename()).c_str(), preset.c_str(), targetWidth, targetHeight,
          static_cast<unsigned long long>(frames), recorder.videoState().c_str(), seconds);
       std::fclose(report);
    }

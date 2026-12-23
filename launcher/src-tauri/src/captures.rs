@@ -210,9 +210,12 @@ pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String>
    }
 
    let canonical = take_folder(path)?;
+   if !canonical.join("color.mp4").is_file() {
+      return Err("this take has no color.mp4 to render".into());
+   }
 
    let mut command = std::process::Command::new(&exe);
-   command.current_dir(kit_dir).arg(&canonical);
+   command.current_dir(kit_dir).arg(plain_path(&canonical));
    if height != 0 {
       command.arg("--height").arg(height.to_string());
    }
@@ -234,8 +237,9 @@ pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String>
    Ok(canonical.join("rendered").to_string_lossy().to_string())
 }
 
-// Explorer does not accept the verbatim `\\?\` prefix canonicalize returns.
-fn explorer_path(path: &Path) -> PathBuf {
+// Explorer and the renderer's Media Foundation URL reader do not accept the
+// verbatim `\\?\` prefix canonicalize returns.
+fn plain_path(path: &Path) -> PathBuf {
    #[cfg(windows)]
    if let Some(text) = path.to_str() {
       if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
@@ -256,7 +260,7 @@ pub fn open(path: &str) -> Result<(), String> {
    let folder = take_folder(path)?;
    let video = folder.join("color.mp4");
    let target = if video.is_file() { video } else { folder };
-   crate::control::reveal(&explorer_path(&target))
+   crate::control::reveal(&plain_path(&target))
 }
 
 pub fn reveal(path: &str) -> Result<(), String> {
@@ -265,7 +269,7 @@ pub fn reveal(path: &str) -> Result<(), String> {
       return Err("that take is no longer on disk".into());
    }
    let folder = take_folder(path)?;
-   crate::control::reveal(&explorer_path(&folder))
+   crate::control::reveal(&plain_path(&folder))
 }
 
 // Only inside the captures folder: a path from the page is data, and a delete is
@@ -368,6 +372,23 @@ mod tests {
       assert!(contained_take(&root, &outside.to_string_lossy()).is_err());
       assert!(contained_take(&root, &base.join("missing").to_string_lossy()).is_err());
       let _ = fs::remove_dir_all(&base);
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn plain_path_strips_verbatim_prefixes() {
+      assert_eq!(
+         plain_path(Path::new(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")),
+         PathBuf::from(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")
+      );
+      assert_eq!(
+         plain_path(Path::new(r"\\?\C:\Users\Kai\Videos\PrismShade Captures\take-1")),
+         PathBuf::from(r"C:\Users\Kai\Videos\PrismShade Captures\take-1")
+      );
+      assert_eq!(
+         plain_path(Path::new(r"\\?\UNC\server\share\take-1")),
+         PathBuf::from(r"\\server\share\take-1")
+      );
    }
 
    #[test]

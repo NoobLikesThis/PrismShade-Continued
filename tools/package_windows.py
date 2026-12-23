@@ -33,11 +33,10 @@ def package_windows(root, build):
       "prismshade-injector.exe", "prismshade-depth.exe", "prismshade-depth-host.exe",
       "PrismShadeLoaderControl.dll", "PrismShadeLoaderReject.dll", "PrismShade.addon",
       "PrismShadeEngine.dll")
-   # The stub the depth supervisor maps, and the producer the mapper delivers.
-   # Both are built under other names (graphics_cache.dll) or beside the
-   # artifacts folder, so a name-driven copy missed them and a kit shipped
-   # without a working stub reads as "depth refuses to work".
-   for extra in ("PrismShadeDepthStub.dll", "PrismShadeProducer.dll"):
+   # The stub the depth supervisor maps, the producer the mapper delivers and
+   # the offline renderer the Captures page runs. They are optional in fixture
+   # kits; a real build produces all three in the artifacts folder.
+   for extra in ("PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "prismshade-render.exe"):
       if (build / extra).is_file():
          names = names + (extra,)
    for name in names:

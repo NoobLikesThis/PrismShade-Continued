@@ -226,20 +226,22 @@ $staging = Join-Path $destination "kit"
 if (Test-Path $staging) { Remove-Item $staging -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
-# The kit takes the client stub and the proxy from the plain tree, not from the
-# spoof build.  A packaging run that does not rebuild that tree silently ships the
-# last stub it produced - which is how the host half of the colour ring went out
-# without the client half.
+# The kit takes the client stub, proxy and renderer from the plain tree, not from
+# the spoof build.  A packaging run that does not rebuild that tree silently
+# ships the last stub it produced - which is how the host half of the colour ring
+# went out without the client half, and a stale renderer would keep the
+# Captures page's path bug alive.
 if (-not $NoGuard) {
     $plainBuild = Resolve-UnderRoot "out/windows-x64"
-    Step "Building the plain client stub and add-on"
+    Step "Building the plain client stub, add-on and renderer"
     & cmake -S (Join-Path $root "windows") -B $plainBuild -DPRISMSHADE_SPOOF=OFF -DPRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF -DCMAKE_BUILD_TYPE=Release | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "cmake configure failed for the plain tree" }
     # prismshade-injector is the depth host the launcher runs (depth.rs HOST); it
     # is a plain-tree target, not the spoofed controller, and a pack that skipped
-    # it shipped every depth fix into the wrong binary.
-    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon PrismShadeDxgiProxy prismshade-injector --parallel
-    if ($LASTEXITCODE -ne 0) { throw "the plain depth stub build failed" }
+    # it shipped every depth fix into the wrong binary. prismshade-render is the
+    # offline renderer the Captures page runs and is copied from the same artifacts.
+    & cmake --build $plainBuild --config Release --target PrismShadeDepthStub PrismShadeAddon PrismShadeDxgiProxy prismshade-injector prismshade-render --parallel
+    if ($LASTEXITCODE -ne 0) { throw "the plain kit build failed" }
 }
 
 # Files that make a kit work, and nothing that only helped us build it.

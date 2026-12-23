@@ -45,6 +45,7 @@ KIT_FILES=(
    "injector.exe"
    "overlay.exe"
    "PrismShadeRuntime.dll"
+   "prismshade-render.exe"
    "prismshade-injector.exe"
    "prismshade-depth.exe"
    "prismshade-depth-host.exe"
@@ -68,7 +69,7 @@ cmake -S "$ROOT/windows" -B "$OUT/mingw-check" \
    -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
    -DPRISMSHADE_WINDOWS_OVERLAY_NAME=overlay.exe -DPRISMSHADE_BUILD_ID="$BUILD_ID"
 cmake --build "$OUT/mingw-check" --parallel 4 --target \
-   injector overlay PrismShadeRuntime prismshade-injector prismshade-depth \
+   injector overlay PrismShadeRuntime prismshade-render prismshade-injector prismshade-depth \
    prismshade-depth-host PrismShadeLoaderControl PrismShadeLoaderReject PrismShadeAddon PrismShadeDxgiProxy \
    PrismShadeDepthStub PrismShadeProducer
 ctest --test-dir "$OUT/mingw-check" -R '^prismshade_windows_capture_dispatch$' --output-on-failure

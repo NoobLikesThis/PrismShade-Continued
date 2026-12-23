@@ -170,7 +170,7 @@ foreach ($stale in @($otherOverlay, "AnselSDK64.dll", "PrismShadeDepthStub.old.d
 # The two files whose staleness silently disables depth: the stub publishes no
 # bridge when it is the old build, and the producer is not shipped by the
 # packaging step.
-foreach ($check in @($overlayName, "injector.exe", "prismshade-injector.exe", "graphics_cache.dll", "PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "WebView2Loader.dll", "PrismShade.addon")) {
+foreach ($check in @($overlayName, "injector.exe", "prismshade-injector.exe", "prismshade-render.exe", "graphics_cache.dll", "PrismShadeDepthStub.dll", "PrismShadeProducer.dll", "WebView2Loader.dll", "PrismShade.addon")) {
     $file = Get-Item (Join-Path $destination $check) -ErrorAction SilentlyContinue
     if ($file) { "{0,-26} {1,8}  {2}" -f $file.Name, $file.Length, $file.LastWriteTime } else { "MISSING $check" }
 }

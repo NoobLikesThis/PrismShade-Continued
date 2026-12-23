@@ -24,7 +24,7 @@ function caption(capture: CaptureEntry): string {
    const parts = [`${capture.frames} frames`, `${capture.fps} fps`, formatBytes(capture.bytes)];
    if (!capture.hasVideo) parts.push("depth only");
    if (!capture.complete) parts.push("unfinished");
-   return parts.join(" · ");
+   return parts.join(" | ");
 }
 
 export function Captures() {
@@ -32,13 +32,19 @@ export function Captures() {
    const [presets, setPresets] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
    const [rendering, setRendering] = useState<string | null>(null);
+   const [deleting, setDeleting] = useState<string | null>(null);
+   const [refreshing, setRefreshing] = useState(false);
    const [confirming, setConfirming] = useState<string | null>(null);
    // What a render resamples to. 0 keeps the take's own size.
    const [height, setHeight] = useState(0);
    const renderingRef = useRef(false);
    const deletingRef = useRef(false);
+   const refreshingRef = useRef(false);
 
    const refresh = useCallback(async () => {
+      if (refreshingRef.current) return;
+      refreshingRef.current = true;
+      setRefreshing(true);
       try {
          const [nextCaptures, nextPresets] = await Promise.all([capturesList(), capturePresets()]);
          setCaptures(nextCaptures);
@@ -46,6 +52,9 @@ export function Captures() {
          setProblem(null);
       } catch (failure) {
          setProblem(String(failure));
+      } finally {
+         refreshingRef.current = false;
+         setRefreshing(false);
       }
    }, []);
 
@@ -55,8 +64,9 @@ export function Captures() {
 
    const remove = useCallback(
       async (capture: CaptureEntry) => {
-         if (deletingRef.current) return;
+         if (deletingRef.current || renderingRef.current || refreshingRef.current) return;
          deletingRef.current = true;
+         setDeleting(capture.path);
          setProblem(null);
          try {
             await captureDelete(capture.path);
@@ -66,6 +76,7 @@ export function Captures() {
             setProblem(String(failure));
          } finally {
             deletingRef.current = false;
+            setDeleting(null);
          }
       },
       [refresh],
@@ -73,7 +84,7 @@ export function Captures() {
 
    const render = useCallback(
       async (capture: CaptureEntry) => {
-         if (renderingRef.current) return;
+         if (renderingRef.current || deletingRef.current || refreshingRef.current) return;
          renderingRef.current = true;
          setProblem(null);
          setRendering(capture.path);
@@ -136,7 +147,7 @@ export function Captures() {
                      label="Render height"
                      value={String(height)}
                      options={[
-                        { value: "0", label: "Take’s size" },
+                        { value: "0", label: "Take's size" },
                         { value: "1080", label: "1080p" },
                         { value: "1440", label: "1440p" },
                         { value: "2160", label: "2160p" },
@@ -144,7 +155,12 @@ export function Captures() {
                      onChange={(next) => setHeight(Number(next))}
                   />
                </label>
-               <button type="button" className="button" onClick={() => void refresh()}>
+               <button
+                  type="button"
+                  className="button"
+                  disabled={refreshing || rendering !== null || deleting !== null}
+                  onClick={() => void refresh()}
+               >
                   <RiRefreshLine size={14} aria-hidden="true" />
                   Refresh
                </button>
@@ -153,7 +169,7 @@ export function Captures() {
 
          {problem !== null ? (
             <p className="banner banner--bad" role="alert">
-               {problem}
+               <span style={{ minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{problem}</span>
             </p>
          ) : null}
 
@@ -162,7 +178,7 @@ export function Captures() {
                <span className="captures-empty__icon" aria-hidden="true">
                   <span className="spinner spinner--lg" />
                </span>
-               <p className="muted">Reading the captures folder…</p>
+               <p className="muted">Reading the captures folder...</p>
             </div>
          ) : captures.length === 0 ? (
             <div className="captures-empty">
@@ -197,6 +213,7 @@ export function Captures() {
                               label={`Preset for ${capture.name}`}
                               value={capture.preset ?? ""}
                               placeholder="No preset"
+                              disabled={rendering !== null || deleting !== null || refreshing}
                               options={[
                                  { value: "", label: "No preset" },
                                  ...presets.map((name) => ({ value: name, label: name })),
@@ -207,27 +224,47 @@ export function Captures() {
                               <button
                                  type="button"
                                  className="button button--small"
-                                 disabled={!capture.hasVideo || rendering !== null}
+                                 disabled={!capture.hasVideo || rendering !== null || deleting !== null || refreshing}
                                  title="Renders the take again into a folder beside it"
                                  onClick={() => void render(capture)}
                               >
                                  {busy ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={12} aria-hidden="true" />}
-                                 {busy ? "Rendering…" : "Render"}
+                                 {busy ? "Rendering..." : "Render"}
                               </button>
-                              <button type="button" className="button button--small" disabled={busy} onClick={() => void open(() => captureOpen(capture.path))}>
+                              <button
+                                 type="button"
+                                 className="button button--small"
+                                 disabled={busy || deleting !== null}
+                                 onClick={() => void open(() => captureOpen(capture.path))}
+                              >
                                  Open
                               </button>
-                              <button type="button" className="button button--small" disabled={busy} onClick={() => void open(() => captureReveal(capture.path))}>
+                              <button
+                                 type="button"
+                                 className="button button--small"
+                                 disabled={busy || deleting !== null}
+                                 onClick={() => void open(() => captureReveal(capture.path))}
+                              >
                                  <RiFolderOpenLine size={13} aria-hidden="true" />
                                  Folder
                               </button>
                               {isConfirming ? (
                                  <span className="capture-card__confirm" role="group" aria-label={`Confirm deleting ${capture.name}`}>
-                                    <button type="button" className="button button--danger button--small" onClick={() => void remove(capture)}>
+                                    <button
+                                       type="button"
+                                       className="button button--danger button--small"
+                                       disabled={rendering !== null || deleting !== null || refreshing}
+                                       onClick={() => void remove(capture)}
+                                    >
                                        <RiDeleteBin6Line size={13} aria-hidden="true" />
                                        Delete take
                                     </button>
-                                    <button type="button" className="button button--ghost button--small" onClick={() => setConfirming(null)}>
+                                    <button
+                                       type="button"
+                                       className="button button--ghost button--small"
+                                       disabled={deleting !== null}
+                                       onClick={() => setConfirming(null)}
+                                    >
                                        Cancel
                                     </button>
                                  </span>
@@ -235,9 +272,9 @@ export function Captures() {
                                  <button
                                     type="button"
                                     className="button button--ghost button--small capture-card__delete"
-                                    disabled={busy}
+                                    disabled={rendering !== null || deleting !== null || refreshing}
                                     onClick={() => setConfirming(capture.path)}
-                                    title="Delete this take’s folder"
+                                    title="Delete this take's folder"
                                  >
                                     <RiDeleteBin6Line size={13} aria-hidden="true" />
                                     Delete
