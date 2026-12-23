@@ -437,7 +437,12 @@ async fn start_session(app: AppHandle) -> Result<bool, String> {
    begin_session(&app, None).await
 }
 
+// One session start at a time: two clicks (or a game launch beside a Start) used
+// to run end_foreign_session concurrently and kill each other's controller.
+static SESSION_START: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
 async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool, String> {
+   let _starting = SESSION_START.lock().await;
    // A declined UAC prompt used to leave the launcher running unelevated: the
    // overlay and the window capture work, and the depth host then fails with
    // STATUS_ACCESS_DENIED opening Roblox - a dead end that looked like a bug in
@@ -483,7 +488,7 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
    let scanning = dir.clone();
    let running = tauri::async_runtime::spawn_blocking(move || {
       let _ = scanning;
-      processes::snapshot(&overlay_name)
+      processes::fresh(&overlay_name)
    })
    .await
    .map_err(|error| error.to_string())?;
@@ -679,7 +684,7 @@ fn open_overlay_soon(
          }
       }
 
-      if processes::snapshot(name).overlay {
+      if processes::fresh(name).overlay {
          return;
       }
       if let Err(error) = control::open_overlay(&dir, output_height, frame_generation, capture_fps) {

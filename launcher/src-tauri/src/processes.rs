@@ -115,6 +115,18 @@ pub fn snapshot(overlay_name: &str) -> Running {
    snapshot_fresh(overlay_name)
 }
 
+/// Takes a new snapshot and replaces the cached one. Session start uses this after
+/// killing an old controller so a cached "injector running" cannot skip the new one.
+pub fn fresh(overlay_name: &str) -> Running {
+   note_request();
+   remember_overlay_name(overlay_name);
+   let running = snapshot_fresh(overlay_name);
+   if let Ok(mut latest) = LATEST.lock() {
+      *latest = Some(running.clone());
+   }
+   running
+}
+
 fn snapshot_fresh(overlay_name: &str) -> Running {
    let mut system = System::new_with_specifics(RefreshKind::nothing());
 
@@ -284,5 +296,18 @@ mod tests {
       assert!(!remember_overlay_name("overlay.exe"));
       assert!(remember_overlay_name("eurotrucks2.exe"));
       assert_eq!(current_overlay_name(), "eurotrucks2.exe");
+
+      let stale = Running {
+         injector: true,
+         overlay: true,
+         overlay_path: None,
+         overlay_pids: vec![999_999],
+         roblox: vec![],
+      };
+      *LATEST.lock().unwrap() = Some(stale.clone());
+      let now = fresh("eurotrucks2.exe");
+      assert_ne!(now, stale);
+      assert!(!now.overlay_pids.contains(&999_999));
+      assert_eq!(LATEST.lock().unwrap().as_ref(), Some(&now));
    }
 }
