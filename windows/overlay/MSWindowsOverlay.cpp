@@ -262,9 +262,20 @@ public:
                } else {
                   if (failedSince == 0) {
                      failedSince = GetTickCount64();
-                     std::fprintf(log, "CONTROL disconnected error=%lu\n", GetLastError());
+                     std::fprintf(log, "CONTROL disconnected error=%lu (retrying while controller lives)\n",
+                        GetLastError());
+                     std::fflush(log);
                   }
-                  if (GetTickCount64() - failedSince > 3000) { failure_ = GetLastError(); quit_ = true; break; }
+                  // The controller's single-instance control pipe can be busy
+                  // for a moment (another overlay attaching, the launcher
+                  // polling). The controller process handle is the liveness
+                  // signal: never tear down a live overlay because a pipe
+                  // exchange timed out; retry until it answers or it exits.
+                  if (WaitForSingleObject(controller_.get(), 0) == WAIT_OBJECT_0) {
+                     failure_ = GetLastError();
+                     quit_ = true;
+                     break;
+                  }
                }
                if (WaitForSingleObject(stopped_.get(), 500) == WAIT_OBJECT_0) break;
             }
