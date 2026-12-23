@@ -28,21 +28,26 @@ float4 ps(float4 position : SV_Position) : SV_Target {
    float4 overlay = ui.Load(int3(pixel, 0));
    float3 finalColour = colour;
    if (flags.x > 0.5f) {
-      // PRISMSHADE_MV_DEBUG visualization. R/G = flow (0.5 neutral; +X right,
-      // +Y down: prevUV - currUV, amplified), B = depth indicator (0.25 sky,
-      // brighter as depth nears 1; black when no valid paired depth), and a
-      // magenta wash when the frame is a camera/resize/missing-data reset.
+      // PRISMSHADE_MV_DEBUG visualization:
+      // - Stationary (mv == 0): clean dark blue depth tint (no green wash).
+      // - Motion: +X = Red, -X = Cyan, +Y = Green, -Y = Yellow (amplified).
+      // - Reset: Magenta tint.
       float2 mv = motion.Load(int3(pixel, 0));
       if (!(mv.x == mv.x) || !(mv.y == mv.y) || abs(mv.x) > 16.0f || abs(mv.y) > 16.0f) {
          mv = float2(0.0f, 0.0f);
       }
       float depth = depthTex.Load(int3(pixel, 0));
       if (!(depth == depth) || abs(depth) > 1000.0f) depth = 0.0f;
-      float2 flow = saturate(mv * flags.w + 0.5f);
-      float depthTint = flags.z > 0.5f ? lerp(0.25f, 0.65f, saturate(depth)) : 0.0f;
-      float3 vis = float3(flow.x, flow.y, depthTint);
+      float2 scaled = clamp(mv * flags.w, -1.0f, 1.0f);
+      float3 flowColor = float3(0.0f, 0.0f, 0.0f);
+      flowColor += max(scaled.x, 0.0f) * float3(1.0f, 0.15f, 0.15f);
+      flowColor += max(-scaled.x, 0.0f) * float3(0.1f, 0.85f, 1.0f);
+      flowColor += max(scaled.y, 0.0f) * float3(0.15f, 1.0f, 0.15f);
+      flowColor += max(-scaled.y, 0.0f) * float3(1.0f, 0.9f, 0.1f);
+      float depthTint = flags.z > 0.5f ? lerp(0.05f, 0.45f, saturate(depth * 4.0f)) : 0.0f;
+      float3 vis = saturate(float3(0.0f, 0.0f, depthTint) + flowColor);
       if (flags.y > 0.5f) vis = float3(1.0f, 0.0f, 1.0f);
-      finalColour = lerp(colour, vis, 0.82f);
+      finalColour = lerp(colour * 0.25f, vis, 0.82f);
    }
    // The UI target is premultiplied by ImGui's source-alpha blend into a
    // transparent cleared texture, so the standard over operator applies. The
@@ -658,15 +663,19 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    if (FAILED(resetList)) return resetList;
    ID3D12GraphicsCommandList *list = slot.list.Get();
 
-   D3D12_RESOURCE_BARRIER before[3] = {
+   D3D12_RESOURCE_BARRIER before[5] = {
       transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
       transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+      transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+      transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
       transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_PRESENT,
          D3D12_RESOURCE_STATE_RENDER_TARGET),
    };
-   list->ResourceBarrier(3, before);
+   list->ResourceBarrier(5, before);
 
    ID3D12DescriptorHeap *heaps[] = {srvHeap_.Get()};
    list->SetDescriptorHeaps(1, heaps);
@@ -695,15 +704,19 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    list->DrawInstanced(3, 1, 0, 0);
 
-   D3D12_RESOURCE_BARRIER after[3] = {
+   D3D12_RESOURCE_BARRIER after[5] = {
       transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
          D3D12_RESOURCE_STATE_PRESENT),
       transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
          D3D12_RESOURCE_STATE_COMMON),
       transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
          D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
    };
-   list->ResourceBarrier(3, after);
+   list->ResourceBarrier(5, after);
    const HRESULT closed = list->Close();
    if (FAILED(closed)) return closed;
 

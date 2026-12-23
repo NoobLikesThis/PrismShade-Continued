@@ -1246,19 +1246,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fflush(log);
          }
          const bool bridgeAllow = hostEngine && !preview && !check && bridge_requested();
-         // Flip-model presentation flickers/black-frames on a layered window
-         // under DWM; strip WS_EX_LAYERED for the bridge and restore it below
-         // if the D3D11 bitblt fallback takes over.
-         if (bridgeAllow) (void)set_overlay_layered(window, false);
+         // Keep WS_EX_LAYERED on by default so Windows' native cross-process
+         // click-through (WS_EX_LAYERED | WS_EX_TRANSPARENT) works for raw
+         // input, mouse capture, and camera drag. Set PRISMSHADE_BRIDGE_LAYERED=0
+         // to opt into non-layered forwarded input for driver diagnostics.
+         const bool bridgeLayered = [] {
+            wchar_t value[16]{};
+            const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_BRIDGE_LAYERED", value,
+               static_cast<DWORD>(std::size(value)));
+            return !(length == 1 && value[0] == L'0');
+         }();
+         if (bridgeAllow && !bridgeLayered) (void)set_overlay_layered(window, false);
          if (!renderer->initialize(window, adapter, bridgeAllow) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
             break;
          }
-         bridgeWindowMode = bridgeAllow && renderer->interop_active();
+         bridgeWindowMode = bridgeAllow && !bridgeLayered && renderer->interop_active();
          if (!renderer->interop_active()) {
-            if (bridgeAllow) (void)set_overlay_layered(window, true);
+            if (bridgeAllow && !bridgeLayered) (void)set_overlay_layered(window, true);
             if (bridgeAllow && log) {
                std::fprintf(log, "BRIDGE fallback=d3d11 error=%s\n", renderer->bridge_error());
             }
@@ -1267,7 +1274,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             UINT bridgeHeight = 0;
             renderer->present_size(bridgeWidth, bridgeHeight);
             std::fprintf(log, "BRIDGE active backend=%s size=%ux%u layered=%u input=%s\n",
-               renderer->presenter_backend(), bridgeWidth, bridgeHeight, 0U,
+               renderer->presenter_backend(), bridgeWidth, bridgeHeight, bridgeLayered ? 1U : 0U,
                bridgeWindowMode ? "forwarded" : "layered");
          }
          if (hostEngine && engineModule != nullptr) {
@@ -2418,6 +2425,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   static_cast<unsigned long long>(mvd.last_gap_ms),
                   mvd.last_translation, mvd.last_rotation_deg, mvd.last_fov_step_deg,
                   mvd.identity_max_error, mvd.identity_center, mvd.identity_top, mvd.identity_sky);
+               std::fprintf(log, "DEPTHSTATUS value=%u validated=%u shared=%u\n",
+                  static_cast<unsigned>(sceneDepthStatus), renderer->depth_validated() ? 1U : 0U,
+                  renderer->shared_depth_live() ? 1U : 0U);
             }
             std::fflush(log);
          }
