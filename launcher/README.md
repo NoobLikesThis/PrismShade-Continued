@@ -21,6 +21,11 @@ the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture p
   webview (`roblox-login`, not in any capability). The `.ROBLOSECURITY` cookie is read once to
   confirm the profile and then dropped; only `{ userId, username, displayName }` is stored in
   `roblox-account.json` and the avatar is fetched as a PNG data URL. Sign out removes the profile.
+- **In-game customisation:** Settings lets you import a custom cursor PNG, a custom emote-wheel PNG
+  and a custom `.ttf`/`.otf` font. Files are kept in `%LOCALAPPDATA%\PrismShade\customization`,
+  originals are backed up per Roblox version, and the replacements are applied to every installed
+  Roblox content folder on import, launcher start and session start. **Restore default** puts the
+  originals back.
 - **Play history:** `played_games` parses confirmed joins from the newest Roblox `*_Player_*.log`
   files in `%LOCALAPPDATA%\Roblox\logs` (skipping crash/studio/oversized logs), merges them into
   `%LOCALAPPDATA%\PrismShade\played-history.json` so older sessions survive log rotation, then
