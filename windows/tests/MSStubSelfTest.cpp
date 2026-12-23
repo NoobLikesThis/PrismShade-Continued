@@ -258,6 +258,11 @@ int main(int argc, char **argv)
    const auto omRecord = reinterpret_cast<OmRecord>(reinterpret_cast<void *>(
       GetProcAddress(stub, "DxCacheOmRecord")));
    require(omRecord != nullptr, "The stub must export the OM record seam");
+   using PsHook = void(STDMETHODCALLTYPE *)(ID3D11DeviceContext *, ID3D11PixelShader *,
+      ID3D11ClassInstance *const *, UINT);
+   const auto psHook = reinterpret_cast<PsHook>(reinterpret_cast<void *>(
+      GetProcAddress(stub, "DxCachePsHook")));
+   require(psHook != nullptr, "The stub must export the PSSetShader boundary seam");
    const auto bridge_word = [bridge](std::uintptr_t offset) {
       return *reinterpret_cast<volatile std::uint64_t *>(bridge + offset);
    };
@@ -384,10 +389,19 @@ int main(int argc, char **argv)
       sceneWords[7] = 1;   // overlay reports ready
       bind(sceneRtv, sceneDsv);
       bind(postRtv, nullptr);
-      require(sceneWords[0] == 1, "Under-UI must publish its first scene request");
+      require(sceneWords[0] == 0,
+         "A depthless composite bind alone must not publish before the boundary");
+      psHook(context, nullptr, nullptr, 0);   // composite pass shader
+      require(sceneWords[0] == 0,
+         "The first shader after the composite bind is the composite pass");
+      // The UI pass re-binds the same target before setting its shader; the
+      // candidate must survive without restarting the shader count.
+      bind(postRtv, nullptr);
+      psHook(context, nullptr, nullptr, 0);   // first UI shader
+      require(sceneWords[0] == 1, "Under-UI must publish the pre-UI composite request");
       require(sceneWords[4] == 640 && sceneWords[5] == 360
-            && sceneWords[6] == DXGI_FORMAT_R10G10B10A2_UNORM,
-         "The under-UI request must describe the scene colour");
+            && sceneWords[6] == DXGI_FORMAT_R8G8B8A8_UNORM,
+         "The under-UI request must describe the pre-UI display composite");
 
       // The pending-slot abandonment paths (ready=0, shape change, timeout) are
       // covered by the under-UI handshake assertions in the overlay test lane;
