@@ -94,10 +94,13 @@ bool InteropPresenter::wait_cpu(ID3D12Fence *fence, std::uint64_t value)
 }
 
 bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *context,
-   HWND window, UINT width, UINT height, std::string *error)
+   HWND window, UINT width, UINT height, std::string *error, FrameGenMode mode,
+   const std::filesystem::path &pluginDirectory)
 {
    if (active_) return true;
    error_.clear();
+   fallbackReason_.clear();
+   requestedMode_ = mode;
    if (error != nullptr) error->clear();
    auto report = [&]() {
       if (error != nullptr) *error = error_;
@@ -137,11 +140,47 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       shutdown();
       return report();
    }
-   if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
-          IID_PPV_ARGS(device12_.GetAddressOf())))) {
-      fail("D3D12 feature level 12_0 device unavailable on the overlay adapter");
-      shutdown();
-      return report();
+
+   auto try_backend = [&](std::unique_ptr<IFrameGenBackend> candidate, std::string *why) -> bool {
+      if (!candidate) return false;
+      std::string initReason;
+      if (!candidate->initialize(adapter.Get(), &initReason)) {
+         if (why != nullptr) *why = initReason;
+         return false;
+      }
+      std::string devError;
+      if (!candidate->create_device_and_swapchain(adapter.Get(), window_, width_, height_,
+             kFormat, kBackBuffers, device12_, queue_, swap_, &devError)) {
+         candidate->shutdown();
+         swap_.Reset();
+         queue_.Reset();
+         device12_.Reset();
+         if (why != nullptr) *why = devError;
+         return false;
+      }
+      backend_ = std::move(candidate);
+      return true;
+   };
+
+   if (mode == FrameGenMode::Auto || mode == FrameGenMode::DlssG) {
+      if (!try_backend(create_dlssg_backend(pluginDirectory), &fallbackReason_)) {
+         std::string passError;
+         if (!try_backend(create_passthrough_backend(), &passError)) {
+            fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
+            shutdown();
+            return report();
+         }
+      }
+   } else {
+      if (mode == FrameGenMode::Fsr31) {
+         fallbackReason_ = "FSR 3.1 backend not yet integrated (Slice 4); using passthrough";
+      }
+      std::string passError;
+      if (!try_backend(create_passthrough_backend(), &passError)) {
+         fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
+         shutdown();
+         return report();
+      }
    }
 
    const DXGI_FORMAT ringFormats[] = {kFormat, kDepthFormat, kMotionFormat};
@@ -165,13 +204,6 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       }
    }
 
-   const D3D12_COMMAND_QUEUE_DESC queueDesc{
-      D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
-   if (FAILED(device12_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue_.GetAddressOf())))) {
-      fail("D3D12 command queue creation failed");
-      shutdown();
-      return report();
-   }
    event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
    if (event_ == nullptr) {
       fail("fence event creation failed");
@@ -187,7 +219,7 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       shutdown();
       return report();
    }
-   if (!create_swapchain()) {
+   if (!create_backbuffer_views()) {
       shutdown();
       return report();
    }
@@ -197,6 +229,17 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
    }
    active_ = true;
    return true;
+}
+
+const char *InteropPresenter::backend_name() const
+{
+   return backend_ ? backend_->name() : "d3d12-passthrough";
+}
+
+FrameGenTelemetry InteropPresenter::frame_gen_telemetry() const
+{
+   if (backend_) return backend_->telemetry();
+   return FrameGenTelemetry{};
 }
 
 void InteropPresenter::shutdown()
@@ -210,10 +253,19 @@ void InteropPresenter::shutdown()
    release_ring();
    release_pipeline();
    release_swapchain();
+   // Disable FG features and release Streamline proxy swapchain/queue while
+   // sl.interposer.dll is still loaded, then call slShutdown() before releasing
+   // the native D3D12 device.
+   if (backend_) backend_->before_resize();
    swap_.Reset();
    queue_.Reset();
+   if (backend_) {
+      backend_->shutdown();
+      backend_.reset();
+   }
    idleFence_.Reset();
    idleValue_ = 0;
+   backbufferFence_.fill(0);
    if (event_ != nullptr) {
       CloseHandle(event_);
       event_ = nullptr;
@@ -341,41 +393,8 @@ void InteropPresenter::release_pipeline()
    srvSize_ = 0;
 }
 
-bool InteropPresenter::create_swapchain()
+bool InteropPresenter::create_backbuffer_views()
 {
-   Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
-   if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())))) {
-      return fail("CreateDXGIFactory2 failed");
-   }
-   DXGI_SWAP_CHAIN_DESC1 description{};
-   description.Width = width_;
-   description.Height = height_;
-   description.Format = kFormat;
-   description.Stereo = FALSE;
-   description.SampleDesc.Count = 1;
-   description.SampleDesc.Quality = 0;
-   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   description.BufferCount = kBackBuffers;
-   description.Scaling = DXGI_SCALING_STRETCH;
-   description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-   description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-   description.Flags = 0;
-   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap1;
-   const HRESULT created = factory->CreateSwapChainForHwnd(queue_.Get(), window_,
-      &description, nullptr, nullptr, swap1.GetAddressOf());
-   if (FAILED(created)) {
-      char text[96]{};
-      std::snprintf(text, sizeof(text), "flip-model swapchain creation failed HRESULT=0x%08lx",
-         static_cast<unsigned long>(created));
-      return fail(text);
-   }
-   if (FAILED(swap1.As(&swap_))) return fail("IDXGISwapChain3 unavailable");
-   factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
-   Microsoft::WRL::ComPtr<IDXGISwapChain2> swap2;
-   if (SUCCEEDED(swap_.As(&swap2))) {
-      (void)swap2->SetMaximumFrameLatency(2);
-   }
-
    D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
    rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
    rtvHeapDesc.NumDescriptors = kBackBuffers;
@@ -487,11 +506,16 @@ bool InteropPresenter::create_ring()
       if (FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
              IID_PPV_ARGS(slot.allocator.ReleaseAndGetAddressOf())))
           || FAILED(device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-             slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.ReleaseAndGetAddressOf())))) {
+             slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.ReleaseAndGetAddressOf())))
+          || FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+             IID_PPV_ARGS(slot.postAllocator.ReleaseAndGetAddressOf())))
+          || FAILED(device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+             slot.postAllocator.Get(), nullptr, IID_PPV_ARGS(slot.postList.ReleaseAndGetAddressOf())))) {
          return fail("D3D12 command allocator creation failed");
       }
       const HRESULT closed = slot.list->Close();
-      if (FAILED(closed)) return fail("D3D12 command list close failed");
+      const HRESULT postClosed = slot.postList->Close();
+      if (FAILED(closed) || FAILED(postClosed)) return fail("D3D12 command list close failed");
       slot.counter = 0;
       slot.submitted = 0;
    }
@@ -503,6 +527,8 @@ bool InteropPresenter::create_ring()
 void InteropPresenter::release_ring()
 {
    for (Slot &slot : slots_) {
+      slot.postList.Reset();
+      slot.postAllocator.Reset();
       slot.list.Reset();
       slot.allocator.Reset();
       slot.d11Done11.Reset();
@@ -553,8 +579,10 @@ bool InteropPresenter::resize(UINT width, UINT height)
       fail("drain failed before resize");
       return false;
    }
+   if (backend_) backend_->before_resize();
    currentSlot_ = -1;
    nextSlot_ = 0;
+   backbufferFence_.fill(0);
    release_ring();
    release_swapchain();
    const HRESULT resized = swap_->ResizeBuffers(kBackBuffers, width, height, kFormat, 0);
@@ -569,28 +597,16 @@ bool InteropPresenter::resize(UINT width, UINT height)
    width_ = width;
    height_ = height;
 
-   D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
-   rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-   rtvHeapDesc.NumDescriptors = kBackBuffers;
-   rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-   rtvHeapDesc.NodeMask = 0;
-   if (FAILED(device12_->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(rtvHeap_.GetAddressOf())))) {
-      fail("RTV heap recreation failed");
+   if (!create_backbuffer_views()) {
       shutdown();
       return false;
    }
-   rtvSize_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
-   for (UINT index = 0; index < kBackBuffers; ++index) {
-      if (FAILED(swap_->GetBuffer(index, IID_PPV_ARGS(backbuffers_[index].GetAddressOf())))) {
-         fail("swapchain backbuffer unavailable after resize");
-         shutdown();
-         return false;
-      }
-      device12_->CreateRenderTargetView(backbuffers_[index].Get(), nullptr, rtv);
-      rtv.ptr += rtvSize_;
-   }
    if (!create_ring()) {
+      shutdown();
+      return false;
+   }
+   if (backend_ && !backend_->after_resize(width_, height_)) {
+      fail("frame-generation backend resize failed");
       shutdown();
       return false;
    }
@@ -624,6 +640,15 @@ bool InteropPresenter::begin_frame(SlotView &view)
 
 HRESULT InteropPresenter::present(bool waitForRefresh, bool reset, bool hasDepth)
 {
+   PresentParams params{};
+   params.waitForRefresh = waitForRefresh;
+   params.reset = reset;
+   params.hasDepth = hasDepth;
+   return present(params);
+}
+
+HRESULT InteropPresenter::present(const PresentParams &params)
+{
    if (!active_ || currentSlot_ < 0) return E_FAIL;
    const std::size_t index = static_cast<std::size_t>(currentSlot_);
    currentSlot_ = -1;
@@ -636,11 +661,10 @@ HRESULT InteropPresenter::present(bool waitForRefresh, bool reset, bool hasDepth
    }
    slot.counter = value;
    context_->Flush();
-   return present_slot(slot, index, waitForRefresh, reset, hasDepth);
+   return present_slot(slot, index, params);
 }
 
-HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh,
-   bool reset, bool hasDepth)
+HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const PresentParams &params)
 {
    if (!wait_cpu(idleFence_.Get(), slot.submitted)) {
       fail("D3D12 previous frame did not complete");
@@ -663,6 +687,29 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    if (FAILED(resetList)) return resetList;
    ID3D12GraphicsCommandList *list = slot.list.Get();
 
+   // Prepare the frame-generation backend before recording end-of-list barriers
+   // so we know whether tagged shared resources must remain in PSR across Present().
+   bool forceNoVsync = false;
+   bool keepResourcesInPsrAcrossPresent = false;
+   if (backend_) {
+      FrameGenFrameInput fgInput{};
+      fgInput.colour = slot.colour.Get();
+      fgInput.ui = slot.ui.Get();
+      fgInput.motionVectors = slot.mv.Get();
+      fgInput.depth = slot.depth.Get();
+      fgInput.width = width_;
+      fgInput.height = height_;
+      fgInput.newColour = params.newColour;
+      fgInput.hasDepth = params.hasDepth;
+      fgInput.mvDebug = mvDebug_;
+      fgInput.menuOpen = params.menuOpen;
+      fgInput.mvFrame = params.mvFrame;
+      fgInput.currentCamera = params.currentCamera;
+      fgInput.previousCamera = params.previousCamera;
+      fgInput.hasPreviousCamera = params.hasPreviousCamera;
+      keepResourcesInPsrAcrossPresent = backend_->prepare_present(fgInput, forceNoVsync);
+   }
+
    D3D12_RESOURCE_BARRIER before[5] = {
       transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -683,8 +730,8 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
    table.ptr += static_cast<UINT64>(slotIndex * 4) * srvSize_;
    list->SetGraphicsRootDescriptorTable(0, table);
-   const float flags[4] = {mvDebug_ ? 1.0f : 0.0f, reset ? 1.0f : 0.0f,
-      hasDepth ? 1.0f : 0.0f, 10.0f};
+   const float flags[4] = {mvDebug_ ? 1.0f : 0.0f, params.reset ? 1.0f : 0.0f,
+      params.hasDepth ? 1.0f : 0.0f, 10.0f};
    list->SetGraphicsRoot32BitConstants(1, 4, flags, 0);
 
    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
@@ -704,26 +751,66 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
    list->DrawInstanced(3, 1, 0, 0);
 
-   D3D12_RESOURCE_BARRIER after[5] = {
-      transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
-         D3D12_RESOURCE_STATE_PRESENT),
-      transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_COMMON),
-      transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_COMMON),
-      transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_COMMON),
-      transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
-         D3D12_RESOURCE_STATE_COMMON),
-   };
-   list->ResourceBarrier(5, after);
+   if (keepResourcesInPsrAcrossPresent) {
+      D3D12_RESOURCE_BARRIER bbPresent = transition_barrier(
+         backbuffers_[backbufferIndex].Get(),
+         D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
+      list->ResourceBarrier(1, &bbPresent);
+   } else {
+      D3D12_RESOURCE_BARRIER after[5] = {
+         transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PRESENT),
+         transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+      };
+      list->ResourceBarrier(5, after);
+   }
    const HRESULT closed = list->Close();
    if (FAILED(closed)) return closed;
 
    queue_->Wait(slot.d11Done.Get(), slot.counter);
    ID3D12CommandList *lists[] = {list};
    queue_->ExecuteCommandLists(1, lists);
-   const HRESULT presented = swap_->Present(waitForRefresh ? 1 : 0, 0);
+   const UINT syncInterval = (!forceNoVsync && params.waitForRefresh) ? 1u : 0u;
+   const HRESULT presented = swap_->Present(syncInterval, 0);
+   if (backend_) backend_->after_present(presented);
+
+   if (keepResourcesInPsrAcrossPresent) {
+      // Wait on Streamline's inputsProcessingCompletionFence (if provided) so
+      // DLSS-G's async OFA/compute queue finishes reading tagged depth/MV
+      // resources before we transition them back to COMMON and release the
+      // ring slot to D3D11.
+      ID3D12Fence *inputsFence = nullptr;
+      std::uint64_t inputsValue = 0;
+      if (backend_ && backend_->inputs_completion_fence(inputsFence, inputsValue)) {
+         (void)queue_->Wait(inputsFence, inputsValue);
+      }
+      if (SUCCEEDED(slot.postAllocator->Reset())
+          && SUCCEEDED(slot.postList->Reset(slot.postAllocator.Get(), nullptr))) {
+         D3D12_RESOURCE_BARRIER postAfter[4] = {
+            transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_COMMON),
+            transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_COMMON),
+            transition_barrier(slot.mv.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_COMMON),
+            transition_barrier(slot.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+               D3D12_RESOURCE_STATE_COMMON),
+         };
+         slot.postList->ResourceBarrier(4, postAfter);
+         if (SUCCEEDED(slot.postList->Close())) {
+            ID3D12CommandList *postLists[] = {slot.postList.Get()};
+            queue_->ExecuteCommandLists(1, postLists);
+         }
+      }
+   }
+
    const HRESULT fenceSignal = queue_->Signal(slot.d12Done.Get(), slot.counter);
    const std::uint64_t idle = ++idleValue_;
    const HRESULT idleSignal = queue_->Signal(idleFence_.Get(), idle);

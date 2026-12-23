@@ -21,3 +21,6 @@ soak-final.log
 .msprotect.seed
 launcher/src-tauri/target/
 graphify-out/
+# External frame-generation runtime DLLs (NVIDIA Streamline / AMD FidelityFX) - never committed.
+prismshade-framegen/
+

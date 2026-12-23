@@ -4718,6 +4718,12 @@ static ULONGLONG gUnderUiZeroBeatSince = 0;
 // always draws the last graded scene before Roblox's post chain and UI run.
 static bool gUnderUiRequestPending = false;
 static std::uint64_t gUnderUiPendingFrame = 0;
+// When the single in-flight request was published; lets a dropped overlay
+// service reply expire instead of wedging the slot for the session.
+static ULONGLONG gUnderUiPendingSince = 0;
+// A request older than this with ready still set is abandoned and the next
+// frame republishes: the overlay keyed-mutex handshake bounds every other wait.
+static constexpr ULONGLONG kUnderUiPendingTimeoutMilliseconds = 1000;
 
 static void underui_release_views()
 {
@@ -4770,6 +4776,7 @@ static void underui_release_shared()
    gUnderUiSharedDepthHeight = 0;
    gUnderUiRequestPending = false;
    gUnderUiPendingFrame = 0;
+   gUnderUiPendingSince = 0;
 }
 
 static void underui_release_pipeline()
@@ -4794,6 +4801,7 @@ static void underui_release_scene()
    gUnderUiSceneCount = 0;
    gUnderUiRequestPending = false;
    gUnderUiPendingFrame = 0;
+   gUnderUiPendingSince = 0;
 }
 
 static void underui_release_all()
@@ -5220,6 +5228,7 @@ static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t b
    gUnderUiColourHeld = false;
    gUnderUiRequestPending = true;
    gUnderUiPendingFrame = request;
+   gUnderUiPendingSince = GetTickCount64();
    return true;
 }
 
@@ -5318,6 +5327,18 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
             gUnderUiScene.depthHeight = depthDesc.Height;
             gUnderUiScene.depthSamples = depthDesc.SampleDesc.Count;
             gUnderUiHaveScene = true;
+            // A resize or scene target recreation changes the shape of the
+            // shared pair; abandon a request published for the old shape so the
+            // new frame can publish instead of waiting for a reply it cannot use.
+            if (gUnderUiRequestPending && gUnderUiSharedColour != nullptr
+                && (gUnderUiSharedWidth != gUnderUiScene.width
+                    || gUnderUiSharedHeight != gUnderUiScene.height
+                    || gUnderUiSharedDepthWidth != gUnderUiScene.depthWidth
+                    || gUnderUiSharedDepthHeight != gUnderUiScene.depthHeight)) {
+               gUnderUiRequestPending = false;
+               gUnderUiPendingFrame = 0;
+               gUnderUiPendingSince = 0;
+            }
             // Drop a cached copy-back RTV that still points at the previous
             // scene target; publish/ensure_views recreates it for this one.
             if (gUnderUiSceneRtvTexture != gUnderUiScene.texture) {
@@ -5426,6 +5447,15 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
             base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
       }
       if (ready) {
+         if (gUnderUiRequestPending && gUnderUiPendingSince != 0
+             && GetTickCount64() - gUnderUiPendingSince > kUnderUiPendingTimeoutMilliseconds) {
+            // The overlay stopped answering a request (dropped acquire or a
+            // missed service) while still advertising ready.  Expire the slot
+            // so this frame can publish instead of starving the scene service.
+            gUnderUiRequestPending = false;
+            gUnderUiPendingFrame = 0;
+            gUnderUiPendingSince = 0;
+         }
          collected = underui_collect_graded(context, base, size);
          underui_publish_frame(context, base, size);
          if (collected && gUnderUiGradedValid) underui_set_ack(base, size, 1);
@@ -5451,6 +5481,11 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    if (!ready) {
       InterlockedExchange(&gUnderUiGradedPresent, -1);
       underui_set_ack(base, size, 0);
+      // Abandon a request the overlay cannot collect/service; otherwise a
+      // ready=0 / resize transition leaves the single slot pending forever.
+      gUnderUiRequestPending = false;
+      gUnderUiPendingFrame = 0;
+      gUnderUiPendingSince = 0;
    }
 }
 // ---- measured camera -------------------------------------------------------

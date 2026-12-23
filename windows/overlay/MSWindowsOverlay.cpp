@@ -829,6 +829,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       return GetEnvironmentVariableW(MS_WSTR(0x0104, L"PRISMSHADE_FRAMEGEN"), value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
+   const FrameGenMode frameGenMode = [&] {
+      wchar_t value[32]{};
+      const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_FRAMEGEN_MODE", value,
+         static_cast<DWORD>(std::size(value)));
+      if (length > 0 && length < std::size(value)) {
+         return parse_framegen_mode(value);
+      }
+      return frameGeneration ? FrameGenMode::Auto : FrameGenMode::Off;
+   }();
+   const bool frameGenRequested = frameGeneration || frameGenMode != FrameGenMode::Off;
    const bool mvDebug = [] {
       wchar_t value[8]{};
       return GetEnvironmentVariableW(L"PRISMSHADE_MV_DEBUG", value,
@@ -1257,7 +1267,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             return !(length == 1 && value[0] == L'0');
          }();
          if (bridgeAllow && !bridgeLayered) (void)set_overlay_layered(window, false);
-         if (!renderer->initialize(window, adapter, bridgeAllow) || (preview && !renderer->preview())) {
+         if (!renderer->initialize(window, adapter, bridgeAllow, frameGenMode) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
@@ -1273,9 +1283,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             UINT bridgeWidth = 0;
             UINT bridgeHeight = 0;
             renderer->present_size(bridgeWidth, bridgeHeight);
-            std::fprintf(log, "BRIDGE active backend=%s size=%ux%u layered=%u input=%s\n",
-               renderer->presenter_backend(), bridgeWidth, bridgeHeight, bridgeLayered ? 1U : 0U,
-               bridgeWindowMode ? "forwarded" : "layered");
+            const char *fgFallback = renderer->frame_gen_fallback_reason();
+            std::fprintf(log, "BRIDGE active backend=%s mode=%s size=%ux%u layered=%u input=%s%s%s\n",
+               renderer->presenter_backend(), framegen_mode_name(frameGenMode),
+               bridgeWidth, bridgeHeight, bridgeLayered ? 1U : 0U,
+               bridgeWindowMode ? "forwarded" : "layered",
+               (fgFallback != nullptr && fgFallback[0] != '\0') ? " fg-fallback=" : "",
+               (fgFallback != nullptr && fgFallback[0] != '\0') ? fgFallback : "");
          }
          if (hostEngine && engineModule != nullptr) {
             using InitFn = int (*)(void *, void *, void *);
@@ -1379,7 +1393,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // legacy flag off there until a frame-generation backend drives it.
          const bool legacyFrameGeneration = frameGeneration && !renderer->interop_active();
          frameGenerationEnabled = legacyFrameGeneration;
-         const bool motionVectorsEnabled = renderer->interop_active() && (frameGeneration || mvDebug);
+         const bool motionVectorsEnabled = renderer->interop_active() && (frameGenRequested || mvDebug);
          renderer->set_motion_vectors_enabled(motionVectorsEnabled);
          renderer->set_mv_debug(mvDebug && renderer->interop_active());
          if (log) {
@@ -1462,7 +1476,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // Frame generation / MV debug need the measured camera every frame
             // regardless of the menu's follow-camera and steady-effect prefs.
             const bool cameraWanted = (cameraWantedFn != nullptr && cameraWantedFn() != 0)
-               || (renderer->interop_active() && (frameGeneration || mvDebug));
+               || (renderer->interop_active() && (frameGenRequested || mvDebug));
             feed.set_camera_wanted(cameraWanted);
             float worldToView[12]{};
             float projectionX = 0.0f;
@@ -1523,7 +1537,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             && sceneReadyFn != nullptr && swapWidth != 0 && swapHeight != 0
             && sceneReadyFn(static_cast<int>(swapWidth), static_cast<int>(swapHeight)) != 0;
          feed.set_scene_ready(sceneReady);
-         const bool sceneUnderUi = feed.under_ui_active() && sceneReady;
+         // Do not suppress the overlay's own chain while the scene request is
+         // skipped (size mismatch): skipped service + skipped chain turns into
+         // a frozen raw frame for as long as the mismatch lasts.
+         const bool sceneUnderUi = feed.under_ui_active() && sceneReady && requestSizeOk;
          renderer->set_under_ui(sceneUnderUi);
          if (setUnderUiActiveFn != nullptr) {
             setUnderUiActiveFn(sceneUnderUi ? 1 : 0);
@@ -1554,15 +1571,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             ID3D11Device *const device = renderer->engine_device();
             if (device != nullptr) {
                // NT handle values are reused across scene target recreations;
-               // reopen when the request shape no longer matches the cached
-               // surface, not only when the handle number changes.
+               // reopen when the request shape (including format) no longer
+               // matches the cached surface, not only when the handle changes.
                bool reopenColour = request.colourHandle != sceneColourHandle
                   || sceneColourTexture == nullptr;
                if (!reopenColour && sceneColourTexture != nullptr) {
                   D3D11_TEXTURE2D_DESC existing{};
                   sceneColourTexture->GetDesc(&existing);
-                  reopenColour = existing.Width != request.width || existing.Height != request.height;
+                  reopenColour = existing.Width != request.width || existing.Height != request.height
+                     || (request.format != 0
+                        && existing.Format != static_cast<DXGI_FORMAT>(request.format));
                }
+               bool reopenedColour = false;
                if (reopenColour) {
                   sceneColourMutex.Reset();
                   sceneColourSrv.Reset();
@@ -1581,6 +1601,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      Microsoft::WRL::ComPtr<IDXGIKeyedMutex> mutex;
                      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
                      if (openedDesc.Width == request.width && openedDesc.Height == request.height
+                         && (request.format == 0
+                            || openedDesc.Format == static_cast<DXGI_FORMAT>(request.format))
                          && SUCCEEDED(opened.As(&mutex)) && mutex
                          && SUCCEEDED(device->CreateShaderResourceView(opened.Get(), nullptr, srv.GetAddressOf()))
                          && srv) {
@@ -1588,11 +1610,41 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                         sceneColourSrv = srv;
                         sceneColourMutex = mutex;
                         sceneColourHandle = request.colourHandle;
+                        reopenedColour = true;
+                     } else if (log != nullptr) {
+                        static bool loggedColourReject = false;
+                        if (!loggedColourReject) {
+                           loggedColourReject = true;
+                           std::fprintf(log,
+                              "UNDERUI scene colour rejected desc=%ux%u format=%u request=%ux%u format=%u\n",
+                              openedDesc.Width, openedDesc.Height,
+                              static_cast<unsigned>(openedDesc.Format), request.width, request.height,
+                              request.format);
+                           std::fflush(log);
+                        }
+                     }
+                  } else if (log != nullptr) {
+                     static bool loggedOpenFail = false;
+                     if (!loggedOpenFail) {
+                        loggedOpenFail = true;
+                        std::fprintf(log, "UNDERUI scene colour open failed handle=0x%llx\n",
+                           static_cast<unsigned long long>(request.colourHandle));
+                        std::fflush(log);
                      }
                   }
                }
+               if (reopenedColour) {
+                  // The shared colour/depth pair is rebuilt together; drop the
+                  // cached depth so a reused handle number cannot keep an old pair.
+                  sceneDepthSrv.Reset();
+                  sceneDepthTexture.Reset();
+                  sceneDepthHandle = 0;
+                  sceneDepthWidth = 0;
+                  sceneDepthHeight = 0;
+               }
                if (request.depthHandle != sceneDepthHandle
-                   || (request.depthHandle != 0 && sceneDepthTexture == nullptr)) {
+                   || (request.depthHandle != 0
+                      && (sceneDepthTexture == nullptr || sceneDepthSrv == nullptr))) {
                   sceneDepthSrv.Reset();
                   sceneDepthTexture.Reset();
                   sceneDepthHandle = 0;
@@ -1663,13 +1715,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      if (sceneColourMutex != nullptr) sceneColourMutex->ReleaseSync(0);
                      key.mutex = nullptr;
                      feed.set_scene_done(request.frame);
+                     sceneLastServicedFrame = request.frame;
+                     static bool loggedFirstService = false;
+                     if (!loggedFirstService && log != nullptr) {
+                        loggedFirstService = true;
+                        std::fprintf(log, "UNDERUI scene first serviced frame=%llu rendered=%d\n",
+                           static_cast<unsigned long long>(request.frame), rendered);
+                        std::fflush(log);
+                     }
                      (void)rendered;
+                  } else if (log != nullptr) {
+                     static bool loggedAcquireFail = false;
+                     if (!loggedAcquireFail) {
+                        loggedAcquireFail = true;
+                        std::fprintf(log, "UNDERUI scene key acquire failed HRESULT=0x%08lx frame=%llu\n",
+                           static_cast<unsigned long>(acquired),
+                           static_cast<unsigned long long>(request.frame));
+                        std::fflush(log);
+                     }
                   }
                }
             }
-            // One look per published request frame. An open or acquire that
-            // failed is retried on the next request frame, not this one.
-            sceneLastServicedFrame = request.frame;
+            // A request that could not be opened or acquired stays
+            // unserviced and is retried on the next loop pass instead of being
+            // marked serviced with no done word (which wedged the stub).
          } else if (!sceneReady) {
             release_scene_textures();
             sceneLastServicedFrame = 0;
@@ -2222,6 +2291,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // client rect, swapchain, DPI, monitor. F11 changes the first two.
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
+         renderer->set_menu_open(menuActive);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
@@ -2406,7 +2476,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   "no_depth=%llu no_camera=%llu gap=%llu teleport=%llu angle=%llu fov=%llu "
                   "valid=%llu cam_missing=%llu depth_missing=%llu last_seq=%llu dt=%llums "
                   "dist=%.3f angle=%.3f fov=%.3f id_err=%.6g id_center=%.6g id_top=%.6g id_sky=%.6g\n",
-                  (frameGeneration || mvDebug) ? 1U : 0U, mvDebug ? 1U : 0U,
+                  (frameGenRequested || mvDebug) ? 1U : 0U, mvDebug ? 1U : 0U,
                   renderer->under_ui_active() ? 1U : 0U,
                   static_cast<unsigned long long>(mvd.frames),
                   static_cast<unsigned long long>(mvd.resets),
@@ -2425,9 +2495,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   static_cast<unsigned long long>(mvd.last_gap_ms),
                   mvd.last_translation, mvd.last_rotation_deg, mvd.last_fov_step_deg,
                   mvd.identity_max_error, mvd.identity_center, mvd.identity_top, mvd.identity_sky);
-               std::fprintf(log, "DEPTHSTATUS value=%u validated=%u shared=%u\n",
-                  static_cast<unsigned>(sceneDepthStatus), renderer->depth_validated() ? 1U : 0U,
-                  renderer->shared_depth_live() ? 1U : 0U);
+                std::fprintf(log, "DEPTHSTATUS value=%u validated=%u shared=%u\n",
+                   static_cast<unsigned>(sceneDepthStatus), renderer->depth_validated() ? 1U : 0U,
+                   renderer->shared_depth_live() ? 1U : 0U);
+                const FrameGenTelemetry fgt = renderer->frame_gen_telemetry();
+                std::fprintf(log,
+                   "FG backend=%s mode=%s active=%u gen_now=%u mult=%ux max_gen=%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+                   fgt.backendName, framegen_mode_name(frameGenMode),
+                   fgt.active ? 1U : 0U, fgt.generatingThisFrame ? 1U : 0U,
+                   fgt.multiplier, fgt.maxFramesToGenerate,
+                   static_cast<unsigned long long>(fgt.realFrames),
+                   static_cast<unsigned long long>(fgt.presentedFrames),
+                   static_cast<unsigned long long>(fgt.generatedFrames),
+                   fgt.lastStatus);
             }
             std::fflush(log);
          }

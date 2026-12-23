@@ -246,7 +246,9 @@ fn presets_folder(folder: &Path) -> PathBuf {
 }
 
 fn preset_file(folder: &Path, name: &str) -> Option<PathBuf> {
-   [folder.join(name), presets_folder(folder).join(name)]
+   // The restored copy of a preset from the store is the person's current look;
+   // the bundled default of the same name in the kit root must not shadow it.
+   [presets_folder(folder).join(name), folder.join(name)]
       .into_iter()
       .find(|path| path.is_file())
 }
@@ -512,12 +514,12 @@ fn configure_preset_path(text: &str, folder: &Path, store: &Path) -> String {
       .filter(|name| preset_usable(folder, &available, name))
       .or_else(|| current.filter(|name| preset_usable(folder, &available, name)))
       .unwrap_or_else(|| "PrismShadePreset.ini".to_string());
-   // The bundled preset sits in the kit root; one carried over from the store
-   // sits in the presets folder, and the engine has to be pointed at the real one.
-   let location = if folder.join(&chosen).is_file() {
-      chosen.clone()
-   } else if presets_folder(folder).join(&chosen).is_file() {
+   // A preset carried over from the store lives in the presets folder and is
+   // the current copy when both exist; the bundled default sits in the kit root.
+   let location = if presets_folder(folder).join(&chosen).is_file() {
       format!("presets\\{chosen}")
+   } else if folder.join(&chosen).is_file() {
+      chosen.clone()
    } else {
       chosen.clone()
    };
@@ -1171,6 +1173,38 @@ mod tests {
       assert_eq!(fs::read_to_string(store.join("preset-path.txt")).unwrap().trim(), "Look.ini");
       assert!(store.join("Look.INI").is_file());
       assert!(!store.join("PrismShadeEngine.ini").exists());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn restored_store_preset_beats_the_bundled_default_of_the_same_name() {
+      let base = std::env::temp_dir().join(format!("prismshade-preset-shadow-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let folder = base.join("kit");
+      let store = base.join("store");
+      fs::create_dir_all(folder.join("presets")).unwrap();
+      fs::create_dir_all(folder.join("prismshade-shaders").join("Shaders")).unwrap();
+      fs::create_dir_all(&store).unwrap();
+      fs::write(folder.join("prismshade-shaders").join("Shaders").join("PrismShadeColor.fx"), "fx").unwrap();
+      // Bundled default ships with an empty Techniques list; the restored look enables effects.
+      fs::write(folder.join("PrismShadePreset.ini"), "Techniques=\nTechniqueSorting=\n").unwrap();
+      fs::write(
+         folder.join("presets").join("PrismShadePreset.ini"),
+         "Techniques=PrismShade_Color@PrismShadeColor.fx\nTechniqueSorting=\n",
+      )
+      .unwrap();
+      fs::write(store.join("preset-path.txt"), "PrismShadePreset.ini\n").unwrap();
+
+      let text = "[GENERAL]\nPresetPath=.\\PrismShadePreset.ini\n";
+      let updated = configure_preset_path(text, &folder, &store);
+      let lines: Vec<&str> = updated.lines().collect();
+      assert!(lines.contains(&r"PresetPath=.\presets\PrismShadePreset.ini"), "{updated}");
+      assert_eq!(configure_preset_path(&updated, &folder, &store), updated);
+
+      // A fresh install with no restored copy keeps pointing at the bundled preset.
+      fs::remove_file(folder.join("presets").join("PrismShadePreset.ini")).unwrap();
+      let fresh = configure_preset_path(text, &folder, &store);
+      assert!(fresh.lines().any(|line| line == r"PresetPath=.\PrismShadePreset.ini"), "{fresh}");
       let _ = fs::remove_dir_all(&base);
    }
 

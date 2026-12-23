@@ -193,7 +193,8 @@ extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
    return gLive != nullptr && gLive->shared_depth_live() ? 1 : 0;
 }
 
-bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInterop)
+bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInterop,
+   FrameGenMode frameGenMode)
 {
    Pointer<IDXGIFactory1> factory;
    if (!succeeded(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
@@ -251,7 +252,8 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInt
    // takes over untouched.
    if (allowInterop) {
       auto presenter = std::make_unique<InteropPresenter>();
-      if (presenter->initialize(device_.Get(), context_.Get(), window, width_, height_, &bridgeError_)) {
+      if (presenter->initialize(device_.Get(), context_.Get(), window, width_, height_,
+             &bridgeError_, frameGenMode)) {
          presenter->set_mv_debug(mvDebug_);
          presenter_ = std::move(presenter);
       } else {
@@ -448,6 +450,18 @@ const char *OverlayRender::presenter_backend() const
 const char *OverlayRender::bridge_error() const
 {
    return bridgeError_.c_str();
+}
+
+FrameGenTelemetry OverlayRender::frame_gen_telemetry() const
+{
+   if (interop_active()) return presenter_->frame_gen_telemetry();
+   return FrameGenTelemetry{};
+}
+
+const char *OverlayRender::frame_gen_fallback_reason() const
+{
+   if (interop_active()) return presenter_->frame_gen_fallback_reason().c_str();
+   return "";
 }
 
 void OverlayRender::set_mv_debug(bool enabled)
@@ -693,7 +707,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
    UINT widthUsed = width;
    UINT heightUsed = height;
-   if ((output_ || interop_active()) && widthUsed == width_ && heightUsed == height_) {
+   if ((output_ || interop_active()) && outputDepth_ != nullptr && sceneScratchRtv_ != nullptr
+       && widthUsed == width_ && heightUsed == height_) {
       // Documented as the window's client height, so it moves even when the
       // swap chain does not.
       windowHeight_ = height;
@@ -720,6 +735,8 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
+   sceneScratchRtv_.Reset();
+   sceneScratch_.Reset();
    previousDepth_.Reset();
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
@@ -771,6 +788,22 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    depthSrv.Texture2D.MipLevels = 1;
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
+   // resample_scene_depth writes colour + SV_Depth; give it a private colour
+   // target so it never touches a presented/interop slot.
+   {
+      D3D11_TEXTURE2D_DESC scratch{};
+      scratch.Width = widthUsed;
+      scratch.Height = heightUsed;
+      scratch.MipLevels = 1;
+      scratch.ArraySize = 1;
+      scratch.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      scratch.SampleDesc.Count = 1;
+      scratch.Usage = D3D11_USAGE_DEFAULT;
+      scratch.BindFlags = D3D11_BIND_RENDER_TARGET;
+      if (!succeeded(device_->CreateTexture2D(&scratch, nullptr, sceneScratch_.GetAddressOf()))
+         || !succeeded(device_->CreateRenderTargetView(sceneScratch_.Get(), nullptr,
+            sceneScratchRtv_.GetAddressOf()))) return false;
+   }
    // The frame-back depth lives beside the attachment, same shape so a copy is a
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
@@ -1750,7 +1783,7 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
    const int rect[4])
 {
-   if (output_ == nullptr || outputDepthView_ == nullptr || vertex_ == nullptr
+   if (sceneScratchRtv_ == nullptr || outputDepthView_ == nullptr || vertex_ == nullptr
        || pixel_ == nullptr || screenBuffer_ == nullptr || colourSrv == nullptr
        || depthSrv == nullptr || sourceWidth == 0 || sourceHeight == 0) return nullptr;
    int left = rect != nullptr ? rect[0] : 0;
@@ -1768,20 +1801,29 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    if (right > static_cast<int>(sourceWidth)) right = static_cast<int>(sourceWidth);
    if (bottom > static_cast<int>(sourceHeight)) bottom = static_cast<int>(sourceHeight);
    if (right <= left || bottom <= top) return nullptr;
+   float rectUV[4];
    if (right - left == static_cast<int>(sourceWidth)
        && bottom - top == static_cast<int>(sourceHeight)) {
-      depthRectUV_[0] = 0.0f;
-      depthRectUV_[1] = 0.0f;
-      depthRectUV_[2] = 1.0f;
-      depthRectUV_[3] = 1.0f;
+      rectUV[0] = 0.0f;
+      rectUV[1] = 0.0f;
+      rectUV[2] = 1.0f;
+      rectUV[3] = 1.0f;
    } else {
-      depthRectUV_[0] = static_cast<float>(left) / static_cast<float>(sourceWidth);
-      depthRectUV_[1] = static_cast<float>(top) / static_cast<float>(sourceHeight);
-      depthRectUV_[2] = static_cast<float>(right - left) / static_cast<float>(sourceWidth);
-      depthRectUV_[3] = static_cast<float>(bottom - top) / static_cast<float>(sourceHeight);
+      rectUV[0] = static_cast<float>(left) / static_cast<float>(sourceWidth);
+      rectUV[1] = static_cast<float>(top) / static_cast<float>(sourceHeight);
+      rectUV[2] = static_cast<float>(right - left) / static_cast<float>(sourceWidth);
+      rectUV[3] = static_cast<float>(bottom - top) / static_cast<float>(sourceHeight);
    }
-   depthRectValid_ = true;
-   ID3D11RenderTargetView *rt = output_.Get();
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return nullptr;
+   const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
+      0.0f, 0.0f,
+      1.0f / static_cast<float>(sourceWidth), 1.0f / static_cast<float>(sourceHeight),
+      0.0f, 1.0f,
+      rectUV[0], rectUV[1], rectUV[2], rectUV[3]};
+   std::memcpy(mapped.pData, sizes, sizeof(sizes));
+   context_->Unmap(screenBuffer_.Get(), 0);
+   ID3D11RenderTargetView *rt = sceneScratchRtv_.Get();
    context_->OMSetRenderTargets(1, &rt, outputDepthView_.Get());
    context_->OMSetDepthStencilState(depthState_.Get(), 0);
    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
@@ -1800,18 +1842,12 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    context_->PSSetSamplers(0, 2, samplers);
    ID3D11Buffer *screenBuffer = screenBuffer_.Get();
    context_->PSSetConstantBuffers(0, 1, &screenBuffer);
-   D3D11_MAPPED_SUBRESOURCE mapped{};
-   if (FAILED(context_->Map(screenBuffer, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return nullptr;
-   const float sizes[12] = {static_cast<float>(width_), static_cast<float>(height_),
-      0.0f, 0.0f,
-      1.0f / static_cast<float>(sourceWidth), 1.0f / static_cast<float>(sourceHeight),
-      0.0f, 1.0f,
-      depthRectUV_[0], depthRectUV_[1], depthRectUV_[2], depthRectUV_[3]};
-   std::memcpy(mapped.pData, sizes, sizeof(sizes));
-   context_->Unmap(screenBuffer, 0);
    const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
    context_->RSSetViewports(1, &full);
    context_->Draw(3, 0);
+   context_->OMSetRenderTargets(0, nullptr, nullptr);
+   ID3D11ShaderResourceView *none[3] = {nullptr, nullptr, nullptr};
+   context_->PSSetShaderResources(0, 3, none);
    return outputDepth_.Get();
 }
 
@@ -1834,6 +1870,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
    const bool newColour = colorSequence_ != lastDrawnSequence_;
+   // Under-UI: the client stub already graded the scene below its UI, so the
+   // colour imported here is final.  Keep the plain copy/resample pass for it,
+   // draw the menu, and skip the engine chain.  In the D3D12 bridge, frame
+   // generation is disabled too (via menuOpen below): the client composite is
+   // async-graded and the graded scene can lag a frame behind the depth/camera
+   // motion vectors, so DLSS-G over it warps/flickers composite frames.
+   const bool underUi = under_ui_active();
    if (interop && motionVectorsEnabled_) {
       // Camera history advances only on a genuinely new client frame; duplicate
       // or paused draws reuse the previous frame's reset flag and matrices.
@@ -1845,18 +1888,25 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
       QueryPerformanceCounter(&presentStart);
-      lastResult_ = presenter_->present(waitForRefresh, mvFrame_.reset, mvFrame_.has_depth);
+      InteropPresenter::PresentParams params{};
+      params.waitForRefresh = waitForRefresh;
+      params.newColour = newColour;
+      params.reset = mvFrame_.reset;
+      params.hasDepth = mvFrame_.has_depth;
+      // The bridge has no separate under-UI input; menuOpen is the backend's
+      // frame-generation gate, and under-UI must not generate.
+      params.menuOpen = menuOpen_ || underUi;
+      params.mvFrame = &mvFrame_;
+      params.currentCamera = &cameraHistory_.current();
+      params.previousCamera = &cameraHistory_.previous();
+      params.hasPreviousCamera = mvFrame_.previous_valid;
+      lastResult_ = presenter_->present(params);
       QueryPerformanceCounter(&presentEnd);
       presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
          / qpc_frequency();
       if (SUCCEEDED(lastResult_)) ++presented_;
       interopPending_ = false;
    };
-   // Under-UI: the client stub already graded the scene below its UI, so the
-   // colour imported here is final.  Keep the plain copy/resample pass for it,
-   // draw the menu, and skip the engine chain.  Frame generation is skipped too:
-   // it could only repeat this frame, which is a full pass for no new pixel.
-   const bool underUi = under_ui_active();
    if (!blankView_) {
       D3D11_TEXTURE2D_DESC blank{};
       blank.Width = blank.Height = 1;
@@ -2174,9 +2224,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          release_ring_color();
          context_->OMSetRenderTargets(0, nullptr, nullptr);
          // Under-UI: the client stub already graded the scene below its UI, so
-         // the raw final client frame stays in postFx[current] for frame
-         // generation; only the engine's chain is skipped.
-         if (!underUi) {
+         // the raw final client frame stays in postFx[current]. In bridge mode
+         // we still call drawFrameTo_ so proxy_effects_render_to pumps
+         // prepare_effects() (reload / "Show all FX" / resize recompiles) while
+         // skipping runtime->render internally when under_ui_active is set.
+         if (!underUi || interop) {
             try {
                drawFrameTo_(postFxTexture_[current].Get(),
                   engineDepthReady ? outputDepth_.Get() : nullptr,

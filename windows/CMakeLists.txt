@@ -217,7 +217,10 @@ if(WIN32)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
-      overlay/MSInteropPresenter.cpp overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
+      overlay/MSInteropPresenter.cpp overlay/MSFrameGenBackend.cpp
+      overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
+   target_include_directories(prismshade_overlay_render SYSTEM PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include")
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 d3d12 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)
@@ -589,6 +592,16 @@ endif()
       prismshade_windows_warnings(prismshade_motion_vectors_test)
       add_test(NAME prismshade_motion_vectors COMMAND prismshade_motion_vectors_test)
       set_tests_properties(prismshade_motion_vectors PROPERTIES TIMEOUT 15)
+      # Slice 3: FrameGenMode parsing, Streamline sl::Constants matrix/scale
+      # conversion, missing-DLL fallback, and live DLSS-G bring-up when staged.
+      add_executable(prismshade_framegen_backend_test tests/MSFrameGenBackendTest.cpp)
+      target_compile_features(prismshade_framegen_backend_test PRIVATE cxx_std_17)
+      target_include_directories(prismshade_framegen_backend_test SYSTEM PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include")
+      target_link_libraries(prismshade_framegen_backend_test PRIVATE prismshade_overlay_render)
+      prismshade_windows_warnings(prismshade_framegen_backend_test)
+      add_test(NAME prismshade_framegen_backend COMMAND prismshade_framegen_backend_test)
+      set_tests_properties(prismshade_framegen_backend PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
       # Malformed-PE controls for the manual map: header bounds, the viewSize
       # clamps, the import walk, and the dump -> load round trip of the OM slots.
       add_executable(prismshade_loader_bounds_tests tests/MSLoaderBoundsTests.cpp

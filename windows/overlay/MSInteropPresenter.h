@@ -7,6 +7,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 
+#include "MSFrameGenBackend.h"
+
 #include <windows.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -16,6 +18,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace prismshade::windows {
@@ -43,7 +46,9 @@ public:
    // WS_EX_TRANSPARENT): a flip-model swapchain still presents on it and the
    // layered style keeps cross-process mouse passthrough working.
    bool initialize(ID3D11Device *device, ID3D11DeviceContext *context, HWND window,
-      UINT width, UINT height, std::string *error);
+      UINT width, UINT height, std::string *error,
+      FrameGenMode mode = FrameGenMode::Off,
+      const std::filesystem::path &pluginDirectory = {});
    void shutdown();
    bool active() const { return active_; }
    bool resize(UINT width, UINT height);
@@ -63,16 +68,32 @@ public:
    // Waits (GPU side) until D3D12 has released the next ring slot, then hands
    // back the D3D11 targets the overlay renders the frame into.
    bool begin_frame(SlotView &view);
-   // Signals D3D11 finished the slot, records the passthrough composite, presents
-   // and releases the slot back to D3D11 on the D3D12 completion fence.
-   // `reset`/`hasDepth` feed PRISMSHADE_MV_DEBUG's visualization.
+   struct PresentParams {
+      bool waitForRefresh = false;
+      bool newColour = false;
+      bool reset = false;
+      bool hasDepth = false;
+      bool menuOpen = false;
+      const MotionVectorFrame *mvFrame = nullptr;
+      const CameraState *currentCamera = nullptr;
+      const CameraState *previousCamera = nullptr;
+      bool hasPreviousCamera = false;
+   };
+   // Signals D3D11 finished the slot, records the composite, feeds the active
+   // frame-generation backend (if any), presents, and releases the slot back
+   // to D3D11 on the D3D12 completion fence.
+   HRESULT present(const PresentParams &params);
    HRESULT present(bool waitForRefresh, bool reset = false, bool hasDepth = false);
    void set_mv_debug(bool enabled) { mvDebug_ = enabled; }
    bool mv_debug() const { return mvDebug_; }
 
    UINT width() const { return width_; }
    UINT height() const { return height_; }
-   const char *backend_name() const { return "d3d12-passthrough"; }
+   const char *backend_name() const;
+   FrameGenMode requested_mode() const { return requestedMode_; }
+   bool frame_gen_backend_active() const { return backend_ && backend_->is_frame_gen(); }
+   FrameGenTelemetry frame_gen_telemetry() const;
+   const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
    const std::string &error() const { return error_; }
 
 private:
@@ -97,19 +118,20 @@ private:
       Microsoft::WRL::ComPtr<ID3D11Fence> d12Done11;
       Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> postAllocator;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> postList;
       std::uint64_t counter = 0;
       std::uint64_t submitted = 0;
    };
 
-   bool create_swapchain();
+   bool create_backbuffer_views();
    void release_swapchain();
    bool create_pipeline();
    void release_pipeline();
    bool create_ring();
    void release_ring();
    bool wait_cpu(ID3D12Fence *fence, std::uint64_t value);
-   HRESULT present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh,
-      bool reset, bool hasDepth);
+   HRESULT present_slot(Slot &slot, std::size_t slotIndex, const PresentParams &params);
    bool fail(const std::string &message);
 
    std::array<Slot, kSlots> slots_{};
@@ -140,6 +162,9 @@ private:
    UINT height_ = 0;
    bool mvDebug_ = false;
    bool active_ = false;
+   FrameGenMode requestedMode_ = FrameGenMode::Off;
+   std::unique_ptr<IFrameGenBackend> backend_;
+   std::string fallbackReason_;
    std::string error_;
 };
 

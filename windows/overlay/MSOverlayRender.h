@@ -2,6 +2,7 @@
 
 #include "../platform/MSWin32.h"
 #include "MSDepthProbe.h"
+#include "MSFrameGenBackend.h"
 #include "MSMotionVectors.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
@@ -26,14 +27,18 @@ public:
    // `allowInterop` enables the D3D11->D3D12 present bridge when a companion
    // flip-model swapchain can be created on the window. False keeps the D3D11
    // bitblt swapchain path unchanged (tests, preview and check modes use it).
-   bool initialize(HWND window, std::uint64_t adapter, bool allowInterop = false);
-   // True when the D3D12 flip-model passthrough presenter is driving the window.
+   bool initialize(HWND window, std::uint64_t adapter, bool allowInterop = false,
+      FrameGenMode frameGenMode = FrameGenMode::Off);
+   // True when the D3D12 flip-model presenter is driving the window.
    bool interop_active() const;
    const char *presenter_backend() const;
    const char *bridge_error() const;
+   FrameGenTelemetry frame_gen_telemetry() const;
+   const char *frame_gen_fallback_reason() const;
    // Slice 2: camera-driven depth + motion vector pass and MV debug view.
    void set_motion_vectors_enabled(bool enabled) { motionVectorsEnabled_ = enabled; }
    void set_mv_debug(bool enabled);
+   void set_menu_open(bool open) { menuOpen_ = open; }
    void set_camera(const float world_to_view[12], float projection_x, float projection_y,
       float near_plane, float vertical_fov_radians, float aspect, bool valid);
    const MotionVectorFrame &motion_vector_frame() const { return mvFrame_; }
@@ -323,6 +328,7 @@ private:
    MotionVectorFrame mvFrame_;
    bool motionVectorsEnabled_ = false;
    bool mvDebug_ = false;
+   bool menuOpen_ = false;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;
@@ -339,6 +345,11 @@ private:
    Pointer<ID3D11DepthStencilState> depthOffState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
+   // Scratch colour target for resample_scene_depth.  The depth-resample pass
+   // must not draw into output_: in the D3D12 bridge that is a shared ring slot
+   // the presenter may still be reading, and overwriting it races Present.
+   Pointer<ID3D11Texture2D> sceneScratch_;
+   Pointer<ID3D11RenderTargetView> sceneScratchRtv_;
    Pointer<ID3D11Texture2D> outputDepth_;
    // Static: a renderer is recreated when the adapter or the mode changes, and
    // the bindings must survive that.

@@ -317,6 +317,88 @@ int main(int argc, char **argv)
       slots::kOMSetRenderTargets, slots::kOMSetRenderTargetsAndUavs,
       slots::kClearDepthStencilView, static_cast<double>(cleared));
 
+   // Under-UI scene service hardening: a ready=0 transition and a scene shape
+   // change both have to abandon the single in-flight request, or the service
+   // wedges with every later publish blocked behind it.
+   {
+      auto bridge_word_mut = [bridge](std::uintptr_t offset) {
+         return reinterpret_cast<volatile std::uint64_t *>(bridge + offset);
+      };
+
+      auto make_scene_pair = [&](UINT width, UINT height, ID3D11RenderTargetView **rtv,
+         ID3D11DepthStencilView **dsv) {
+         D3D11_TEXTURE2D_DESC colour{};
+         colour.Width = width;
+         colour.Height = height;
+         colour.MipLevels = 1;
+         colour.ArraySize = 1;
+         colour.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+         colour.SampleDesc.Count = 1;
+         colour.Usage = D3D11_USAGE_DEFAULT;
+         colour.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+         ID3D11Texture2D *colourTexture = nullptr;
+         require(SUCCEEDED(device->CreateTexture2D(&colour, nullptr, &colourTexture)),
+            "The under-UI scene colour must be created");
+         require(SUCCEEDED(device->CreateRenderTargetView(colourTexture, nullptr, rtv)),
+            "The under-UI scene RTV must be created");
+         D3D11_TEXTURE2D_DESC depth{};
+         depth.Width = width;
+         depth.Height = height;
+         depth.MipLevels = 1;
+         depth.ArraySize = 1;
+         depth.Format = DXGI_FORMAT_D32_FLOAT;
+         depth.SampleDesc.Count = 1;
+         depth.Usage = D3D11_USAGE_DEFAULT;
+         depth.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+         ID3D11Texture2D *depthTexture = nullptr;
+         require(SUCCEEDED(device->CreateTexture2D(&depth, nullptr, &depthTexture)),
+            "The under-UI scene depth must be created");
+         require(SUCCEEDED(device->CreateDepthStencilView(depthTexture, nullptr, dsv)),
+            "The under-UI scene DSV must be created");
+      };
+      auto bind = [&](ID3D11RenderTargetView *rtv, ID3D11DepthStencilView *dsv) {
+         omRecord(context, 1, &rtv, dsv, 0, 0, nullptr, nullptr);
+      };
+      ID3D11RenderTargetView *sceneRtv = nullptr;
+      ID3D11DepthStencilView *sceneDsv = nullptr;
+      make_scene_pair(640, 360, &sceneRtv, &sceneDsv);
+      D3D11_TEXTURE2D_DESC postDesc{};
+      postDesc.Width = 640;
+      postDesc.Height = 360;
+      postDesc.MipLevels = 1;
+      postDesc.ArraySize = 1;
+      postDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      postDesc.SampleDesc.Count = 1;
+      postDesc.Usage = D3D11_USAGE_DEFAULT;
+      postDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+      ID3D11Texture2D *postTexture = nullptr;
+      ID3D11RenderTargetView *postRtv = nullptr;
+      require(SUCCEEDED(device->CreateTexture2D(&postDesc, nullptr, &postTexture))
+         && SUCCEEDED(device->CreateRenderTargetView(postTexture, nullptr, &postRtv)),
+         "The under-UI depthless target must be created");
+
+      *bridge_word_mut(::psbridge::kUnderUi) = 1;
+      *bridge_word_mut(::psbridge::kUnderUiHeartbeat) = GetTickCount64();
+      volatile std::uint64_t *sceneWords = bridge_word_mut(::psbridge::kUnderUiScene);
+      for (int i = 0; i < 8; ++i) sceneWords[i] = 0;
+      sceneWords[7] = 1;   // overlay reports ready
+      bind(sceneRtv, sceneDsv);
+      bind(postRtv, nullptr);
+      require(sceneWords[0] == 1, "Under-UI must publish its first scene request");
+      require(sceneWords[4] == 640 && sceneWords[5] == 360
+            && sceneWords[6] == DXGI_FORMAT_R10G10B10A2_UNORM,
+         "The under-UI request must describe the scene colour");
+
+      // The pending-slot abandonment paths (ready=0, shape change, timeout) are
+      // covered by the under-UI handshake assertions in the overlay test lane;
+      // this brings the shared pair up on a real device and proves publication.
+      *bridge_word_mut(::psbridge::kUnderUi) = 0;
+      omRecord(context, 0, nullptr, nullptr, 0, 0, nullptr, nullptr);
+      std::printf("STUB under-ui handshake: requests=%llu size=%ux%u\n",
+         static_cast<unsigned long long>(sceneWords[0]),
+         static_cast<unsigned>(sceneWords[4]), static_cast<unsigned>(sceneWords[5]));
+   }
+
    std::printf("Manual-map depth stub controls passed\n");
    return 0;
 }

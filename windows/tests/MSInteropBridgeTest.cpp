@@ -16,9 +16,12 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using prismshade::windows::InteropPresenter;
@@ -142,6 +145,68 @@ int main()
          require(renderer.interop_active(), "OverlayRender did not activate the bridge");
          renderer.set_motion_vectors_enabled(true);
          require(renderer.resize(kWidth, kHeight, 0), "OverlayRender resize failed");
+         {
+            // The under-UI scene service calls resample_scene_depth before the
+            // overlay's own draw.  It must work on a fresh interop renderer and
+            // write into a private scratch target, never the presented slot.
+            ID3D11Device *overlayDevice = renderer.engine_device();
+            ID3D11DeviceContext *overlayContext = renderer.engine_context();
+            require(overlayDevice != nullptr && overlayContext != nullptr,
+               "overlay engine device unavailable");
+            D3D11_TEXTURE2D_DESC colourDesc{};
+            colourDesc.Width = kWidth;
+            colourDesc.Height = kHeight;
+            colourDesc.MipLevels = 1;
+            colourDesc.ArraySize = 1;
+            colourDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            colourDesc.SampleDesc.Count = 1;
+            colourDesc.Usage = D3D11_USAGE_DEFAULT;
+            colourDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            ComPtr<ID3D11Texture2D> colour;
+            ComPtr<ID3D11ShaderResourceView> colourView;
+            require(SUCCEEDED(overlayDevice->CreateTexture2D(&colourDesc, nullptr, colour.GetAddressOf()))
+               && SUCCEEDED(overlayDevice->CreateShaderResourceView(colour.Get(), nullptr, colourView.GetAddressOf())),
+               "resample colour source creation failed");
+
+            D3D11_TEXTURE2D_DESC depthDesc = colourDesc;
+            depthDesc.Format = DXGI_FORMAT_R32_FLOAT;
+            const std::vector<float> depthValues(static_cast<std::size_t>(kWidth) * kHeight, 0.35f);
+            D3D11_SUBRESOURCE_DATA depthData{};
+            depthData.pSysMem = depthValues.data();
+            depthData.SysMemPitch = kWidth * sizeof(float);
+            ComPtr<ID3D11Texture2D> depth;
+            ComPtr<ID3D11ShaderResourceView> depthView;
+            require(SUCCEEDED(overlayDevice->CreateTexture2D(&depthDesc, &depthData, depth.GetAddressOf()))
+               && SUCCEEDED(overlayDevice->CreateShaderResourceView(depth.Get(), nullptr, depthView.GetAddressOf())),
+               "resample depth source creation failed");
+
+            ID3D11Texture2D *resampled = renderer.resample_scene_depth(colourView.Get(),
+               depthView.Get(), kWidth, kHeight, nullptr);
+            require(resampled != nullptr, "resample_scene_depth returned no target");
+
+            D3D11_TEXTURE2D_DESC stagingDesc{};
+            stagingDesc.Width = kWidth;
+            stagingDesc.Height = kHeight;
+            stagingDesc.MipLevels = 1;
+            stagingDesc.ArraySize = 1;
+            stagingDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+            stagingDesc.SampleDesc.Count = 1;
+            stagingDesc.Usage = D3D11_USAGE_STAGING;
+            stagingDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> staging;
+            require(SUCCEEDED(overlayDevice->CreateTexture2D(&stagingDesc, nullptr, staging.GetAddressOf())),
+               "resample staging creation failed");
+            overlayContext->CopyResource(staging.Get(), resampled);
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            require(SUCCEEDED(overlayContext->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)),
+               "resample staging map failed");
+            const auto *row = static_cast<const unsigned char *>(mapped.pData)
+               + static_cast<std::size_t>(kHeight / 2) * mapped.RowPitch;
+            float sampled = 0.0f;
+            std::memcpy(&sampled, row + (kWidth / 2) * sizeof(float), sizeof(sampled));
+            overlayContext->Unmap(staging.Get(), 0);
+            require(std::fabs(sampled - 0.35f) < 0.02f, "resample_scene_depth lost the depth value");
+         }
          require(renderer.draw(false, true, true), "OverlayRender first draw failed");
          require(renderer.motion_vector_frame().reset, "first MV frame must reset");
          require(SUCCEEDED(renderer.last_result()), "OverlayRender first Present failed");
