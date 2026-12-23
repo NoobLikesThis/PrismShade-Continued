@@ -119,6 +119,7 @@ export function CustomAssets() {
          setStatus(await setCustomAsset(kind, path));
       } catch (failure) {
          setProblem(String(failure));
+         setStatus(await customizationStatus().catch(() => null));
       } finally {
          setBusy(null);
       }
@@ -132,6 +133,7 @@ export function CustomAssets() {
          setStatus(await clearCustomAsset(kind));
       } catch (failure) {
          setProblem(String(failure));
+         setStatus(await customizationStatus().catch(() => null));
       } finally {
          setBusy(null);
       }
@@ -145,6 +147,7 @@ export function CustomAssets() {
          setStatus(await applyCustomizations());
       } catch (failure) {
          setProblem(String(failure));
+         setStatus(await customizationStatus().catch(() => null));
       } finally {
          setBusy(null);
       }
