@@ -1081,6 +1081,25 @@ void seal_logs_at_exit()
    log_sealer().seal(prismshade::windows::fallback_logs(), true);
 }
 
+// The controller ships with the PrismShade icon as resource 1. Both console and
+// status/tray surfaces ask for it explicitly so AllocConsole does not fall back
+// to the generic console icon.
+HICON brand_icon(HINSTANCE instance, int width, int height)
+{
+   HICON icon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON,
+      width, height, LR_DEFAULTCOLOR | LR_SHARED));
+   return icon ? icon : LoadIconW(instance, MAKEINTRESOURCEW(1));
+}
+
+void apply_brand_icon(HWND window, HINSTANCE instance)
+{
+   if (!window) return;
+   const HICON big = brand_icon(instance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
+   const HICON small = brand_icon(instance, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+   if (big) SendMessageW(window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(big));
+   if (small) SendMessageW(window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(small));
+}
+
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
@@ -1138,6 +1157,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       MessageBoxW(nullptr, L"Live console could not start. See the injector log.", L"PrismShade", MB_OK | MB_ICONERROR);
       return 1;
    }
+   apply_brand_icon(GetConsoleWindow(), instance);
    std::printf("LOGS %s\nKeep this console open.\n", utf8_path(logDirectory).c_str());
    int count = 0;
    wchar_t **arguments = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -1342,10 +1362,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    windowClass.lpfnWndProc = status_proc;
    windowClass.hInstance = instance;
    windowClass.lpszClassName = ControllerWindowClass;
+   windowClass.hIcon = brand_icon(instance, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON));
    RegisterClassW(&windowClass);
    statusWindow = CreateWindowW(windowClass.lpszClassName, L"PrismShade", WS_OVERLAPPED,
       0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
    if (!statusWindow) return 1;
+   apply_brand_icon(statusWindow, instance);
    SetPropW(statusWindow, L"PrismShadeConsole", GetConsoleWindow());
    if (!SetConsoleCtrlHandler(console_control, TRUE)) {
       std::fprintf(stderr, "ERROR console control registration error=%lu\n", GetLastError());
@@ -1362,7 +1384,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    tray.uID = 1;
    tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
    tray.uCallbackMessage = WM_APP + 1;
-   tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+   tray.hIcon = brand_icon(instance, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON));
+   if (!tray.hIcon) tray.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
    wcsncpy_s(tray.szTip, L"PrismShade: watching for Roblox", _TRUNCATE);
    Shell_NotifyIconW(NIM_ADD, &tray);
    if (install) notice(L"Keep the injector console open. Start Roblox, then open the overlay executable.");

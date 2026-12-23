@@ -177,7 +177,7 @@ if(WIN32)
    if(MSVC)
       target_link_options(prismshade-injector-unelevated PRIVATE "/MANIFESTUAC:level='asInvoker'")
    endif()
-   add_executable(injector WIN32 controller/MSWindowsController.cpp platform/MSLogCrypto.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp)
+   add_executable(injector WIN32 controller/MSWindowsController.cpp platform/MSLogCrypto.cpp loaders/MSWindowsInjector.cpp loaders/MSManualMap.cpp loaders/MSTpDispatch.cpp loaders/MSLoaderInject.cpp loaders/MSNtSyscall.cpp external/MSExternalReader.cpp external/MSDepthRaster.cpp external/MSExternalDepth.cpp external/MSExternalScene.cpp proxy/MSProxyDepth.cpp "${CMAKE_BINARY_DIR}/generated/MSControllerIcon.rc")
 
    # Bring-up comparison probe: maps the runtime with the external mapper.
    # The probe needs the reference mapper, which is not part of this tree.  Build
@@ -425,6 +425,8 @@ endif()
    # The vendored ImGui headers are system includes so first-party strict
    # warnings do not apply to upstream code.
    configure_file(addon/MSAddonVersion.rc.in "${CMAKE_BINARY_DIR}/generated/MSAddonVersion.rc" @ONLY)
+   set(PRISMSHADE_BRAND_ICON "${CMAKE_CURRENT_SOURCE_DIR}/assets/prismshade.ico")
+   configure_file(controller/MSControllerIcon.rc.in "${CMAKE_BINARY_DIR}/generated/MSControllerIcon.rc" @ONLY)
 
    add_library(prismshade_imgui STATIC
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/imgui-docking/imgui.cpp"

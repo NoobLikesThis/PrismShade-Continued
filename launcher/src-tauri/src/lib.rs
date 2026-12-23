@@ -959,6 +959,45 @@ pub fn start_guard() {
    guard::start();
 }
 
+// Tauri's window setter only fills the small icon slot; Alt+Tab and the taskbar
+// also read ICON_BIG. Load resource 1 (the exe's embedded app icon) into both.
+#[cfg(windows)]
+fn apply_brand_window_icons<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+   use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+   use windows_sys::Win32::UI::WindowsAndMessaging::{
+      GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_DEFAULTCOLOR,
+      SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+   };
+
+   let Ok(hwnd) = window.hwnd() else { return };
+   let raw = hwnd.0 as *mut core::ffi::c_void;
+   unsafe {
+      let module = GetModuleHandleW(std::ptr::null());
+      let big = LoadImageW(
+         module,
+         1 as *const u16,
+         IMAGE_ICON,
+         GetSystemMetrics(SM_CXICON),
+         GetSystemMetrics(SM_CYICON),
+         LR_DEFAULTCOLOR,
+      );
+      let small = LoadImageW(
+         module,
+         1 as *const u16,
+         IMAGE_ICON,
+         GetSystemMetrics(SM_CXSMICON),
+         GetSystemMetrics(SM_CYSMICON),
+         LR_DEFAULTCOLOR,
+      );
+      if !big.is_null() {
+         SendMessageW(raw, WM_SETICON, ICON_BIG as usize, big as isize);
+      }
+      if !small.is_null() {
+         SendMessageW(raw, WM_SETICON, ICON_SMALL as usize, small as isize);
+      }
+   }
+}
+
 pub fn run() {
    tauri::Builder::default()
       // The depth supervisor starts with the app, not with a session action. With
@@ -967,6 +1006,10 @@ pub fn run() {
       .setup(|app| {
          if let Ok(dir) = kit_dir(&app.handle()) {
             depth::start(dir);
+         }
+         #[cfg(windows)]
+         if let Some(window) = app.get_webview_window("main") {
+            apply_brand_window_icons(&window);
          }
          let local = local_app_data();
          tauri::async_runtime::spawn_blocking(move || {
@@ -1061,6 +1104,15 @@ mod tests {
       assert_eq!(launch_plan(None, true, false), RobloxLaunch::Bare);
       assert_eq!(launch_plan(None, true, true), RobloxLaunch::Skip);
       assert_eq!(launch_plan(None, false, false), RobloxLaunch::Skip);
+      assert_eq!(launch_plan(None, false, true), RobloxLaunch::Skip);
+      for auto_launch in [false, true] {
+         for roblox_running in [false, true] {
+            assert!(!matches!(
+               launch_plan(None, auto_launch, roblox_running),
+               RobloxLaunch::Place(_)
+            ));
+         }
+      }
    }
 
    #[test]

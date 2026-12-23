@@ -269,7 +269,6 @@ export function Home({
    const showAccountBanner = account === null && !hideAccountBanner;
    const backdropUrl = heroArtworkFor(featuredGame) ?? previewFallback;
    const heroNeedsFix = offsetsOutdated || !kitReady;
-   const launchingFeatured = featuredGame !== null && launcher.busyPlaceId === featuredGame.placeId;
 
    return (
       <div className="cinema-home">
@@ -350,47 +349,15 @@ export function Home({
                   </p>
 
                   <div className="cinema-hero__actions">
-                     {offsetsOutdated ? (
-                        <button
-                           type="button"
-                           className="cinema-btn cinema-btn--accent"
-                           disabled={offsetsBusy || busy}
-                           onClick={() => void refreshOffsets()}
-                        >
-                           {offsetsBusy ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={16} aria-hidden="true" />}
-                           {offsetsBusy ? "Updating…" : "Update offsets"}
-                        </button>
-                     ) : !kitReady ? (
-                        <button
-                           type="button"
-                           className="cinema-btn cinema-btn--accent"
-                           disabled={busy || hero.action.kind === "none"}
-                           onClick={() => void run(hero.action)}
-                        >
-                           {busy ? <span className="spinner" aria-hidden="true" /> : <RiArrowRightLine size={16} aria-hidden="true" />}
-                           {busy ? "Working…" : hero.action.label}
-                        </button>
-                     ) : featuredGame ? (
-                        <button
-                           type="button"
-                           className="cinema-btn cinema-btn--accent"
-                           disabled={launchingFeatured || launcher.busyPlaceId !== null}
-                           onClick={() => launcher.launch(featuredGame)}
-                        >
-                           {launchingFeatured ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={16} aria-hidden="true" />}
-                           {launchingFeatured ? "Launching…" : fromHistory ? "Launch" : "Play"}
-                        </button>
-                     ) : (
-                        <button
-                           type="button"
-                           className="cinema-btn cinema-btn--accent"
-                           disabled={pending || busy}
-                           onClick={() => void run(hero.action)}
-                        >
-                           {busy || pending ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={16} aria-hidden="true" />}
-                           {busy ? "Working…" : hero.action.label}
-                        </button>
-                     )}
+                     <button
+                        type="button"
+                        className="cinema-btn cinema-btn--accent"
+                        disabled={pending || busy || hero.action.kind === "none"}
+                        onClick={() => void run(hero.action)}
+                     >
+                        {busy || pending ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={16} aria-hidden="true" />}
+                        {busy ? "Working…" : hero.action.label}
+                     </button>
 
                      {hero.canStop ? (
                         <button
@@ -411,6 +378,16 @@ export function Home({
                            Browse Effects
                         </button>
                      )}
+
+                     <button
+                        type="button"
+                        className="cinema-btn cinema-btn--glass"
+                        disabled={offsetsBusy || busy}
+                        onClick={() => void refreshOffsets()}
+                     >
+                        {offsetsBusy ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={15} aria-hidden="true" />}
+                        {offsetsBusy ? "Updating…" : "Update offsets"}
+                     </button>
                   </div>
 
                   {offsetsBusy || offsetsOutdated ? (
