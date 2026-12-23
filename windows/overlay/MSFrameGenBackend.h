@@ -14,6 +14,7 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -122,5 +123,12 @@ std::unique_ptr<IFrameGenBackend> create_fsr31_backend(const std::filesystem::pa
 // Resolves the default external directory containing Streamline / FidelityFX
 // runtime DLLs: PRISMSHADE_FRAMEGEN_DIR, then <exe_dir>\prismshade-framegen.
 std::filesystem::path default_framegen_plugin_dir();
+
+// Locates the single `shouldInterpolate` focus-gate branch in a Streamline
+// sl.dlss_g.dll image (call [rax+0x18]; test al,al; jne). Returns the offset of
+// the 0F 85 opcode pair so the runtime can redirect the gate to the focused
+// path for the click-through overlay. Exposed for the unit test.
+bool find_dlssg_focus_gate_patch_offset(const std::uint8_t *image, std::size_t imageSize,
+   std::size_t *branchOffset);
 
 }  // namespace prismshade::windows

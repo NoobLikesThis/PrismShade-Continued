@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 using Microsoft::WRL::ComPtr;
 using namespace prismshade::windows;
@@ -110,6 +111,33 @@ void test_streamline_constants()
    require(c.reset == sl::Boolean::eFalse, "reset must be eFalse when valid previous exists");
    require(near_eq(c.cameraFwd.x, 0.0f) && near_eq(c.cameraFwd.y, 0.0f) && near_eq(c.cameraFwd.z, -1.0f),
       "cameraFwd must be -back");
+}
+
+void test_dlssg_focus_patch_pattern()
+{
+   const std::uint8_t pattern[] = {
+      0x48, 0x8b, 0x01, 0xff, 0x50, 0x18, 0x84, 0xc0, 0x0f, 0x85};
+   std::vector<std::uint8_t> image(0x140, 0x90);
+   const std::size_t at = 0x20;
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + at);
+   std::size_t branch = 0;
+   require(find_dlssg_focus_gate_patch_offset(image.data(), image.size(), &branch),
+      "the dlss_g focus gate pattern must be found");
+   require(branch == at + 8, "the dlss_g focus branch must point at the JNE opcode");
+   require(image[branch] == 0x0f && image[branch + 1] == 0x85,
+      "the located dlss_g branch must be the JNE pair");
+
+   require(!find_dlssg_focus_gate_patch_offset(image.data(), 12, &branch),
+      "a short image must not match the dlss_g focus gate");
+   image[branch] = 0x90;
+   image[branch + 1] = 0xe9;
+   require(!find_dlssg_focus_gate_patch_offset(image.data(), image.size(), &branch),
+      "a patched dlss_g branch must not match the original pattern");
+
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + at);
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + 0x80);
+   require(!find_dlssg_focus_gate_patch_offset(image.data(), image.size(), &branch),
+      "multiple dlss_g focus gate matches must fail closed");
 }
 
 LRESULT CALLBACK test_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -344,6 +372,7 @@ int main()
    try {
       test_mode_parsing();
       test_streamline_constants();
+      test_dlssg_focus_patch_pattern();
       test_fallback_and_live_dlssg();
       std::printf("framegen backend test passed\n");
       return 0;

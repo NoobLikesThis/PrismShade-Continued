@@ -355,6 +355,91 @@ struct StreamlineApi {
    }
 };
 
+constexpr std::uint8_t kDlssGFocusGatePattern[] = {
+   0x48, 0x8b, 0x01, 0xff, 0x50, 0x18, 0x84, 0xc0, 0x0f, 0x85};
+constexpr std::uint8_t kDlssGFocusGatePatchedPattern[] = {
+   0x48, 0x8b, 0x01, 0xff, 0x50, 0x18, 0x84, 0xc0, 0x90, 0xe9};
+
+std::size_t count_pattern(const std::uint8_t *image, std::size_t imageSize,
+   const std::uint8_t *pattern, std::size_t patternSize, std::size_t *offset)
+{
+   std::size_t found = 0;
+   std::size_t count = 0;
+   if (image == nullptr || imageSize < patternSize) return 0;
+   for (std::size_t at = 0; at + patternSize <= imageSize; ++at) {
+      if (std::memcmp(image + at, pattern, patternSize) != 0) continue;
+      found = at;
+      if (++count > 1) return count;
+      at += patternSize - 1;
+   }
+   if (offset != nullptr) *offset = found;
+   return count;
+}
+
+// sl.dlss_g's `shouldInterpolate` calls the Streamline keyboard API's
+// focus query and returns false when the foreground window does not belong to
+// this process or its parent. The overlay is a click-through layered window
+// above Roblox, so Roblox owns the foreground and DLSS-G silently runs the
+// bypass path (copies the frame, generates zero). Patch only that plugin's
+// focus branch to take the focused path. The pattern is tied to one plugin
+// build; a mismatch fails closed instead of guessing at code bytes.
+bool apply_dlssg_focus_patch(std::string *error)
+{
+   HMODULE module = GetModuleHandleW(L"sl.dlss_g.dll");
+   if (module == nullptr) {
+      if (error != nullptr) *error = "sl.dlss_g.dll is not loaded";
+      return false;
+   }
+   const auto *base = reinterpret_cast<const std::uint8_t *>(module);
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+       || dos->e_lfanew > 0x100000) {
+      if (error != nullptr) *error = "sl.dlss_g.dll has no valid DOS header";
+      return false;
+   }
+   const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE
+       || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+      if (error != nullptr) *error = "sl.dlss_g.dll is not a PE32+ image";
+      return false;
+   }
+   const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+   if (imageSize < 0x1000 || imageSize > 128u * 1024u * 1024u) {
+      if (error != nullptr) *error = "sl.dlss_g.dll image size is out of range";
+      return false;
+   }
+
+   std::size_t offset = 0;
+   if (count_pattern(base, imageSize, kDlssGFocusGatePatchedPattern,
+          sizeof(kDlssGFocusGatePatchedPattern), &offset) == 1) {
+      return true;   // already patched in this loaded plugin
+   }
+   if (!find_dlssg_focus_gate_patch_offset(base, imageSize, &offset)) {
+      if (error != nullptr) {
+         *error = "sl.dlss_g.dll focus-gate pattern was not found exactly once";
+      }
+      return false;
+   }
+   std::uint8_t *branch = const_cast<std::uint8_t *>(base + offset);
+   if (branch[0] != 0x0f || branch[1] != 0x85) {
+      if (error != nullptr) *error = "sl.dlss_g.dll focus branch bytes changed";
+      return false;
+   }
+   DWORD previous = 0;
+   if (!VirtualProtect(branch, 2, PAGE_EXECUTE_READWRITE, &previous)) {
+      if (error != nullptr) {
+         *error = "VirtualProtect failed on sl.dlss_g.dll focus branch";
+      }
+      return false;
+   }
+   branch[0] = 0x90;   // nop
+   branch[1] = 0xe9;   // jmp rel32, same displacement as the original jne
+   DWORD restored = 0;
+   (void)VirtualProtect(branch, 2, previous, &restored);
+   FlushInstructionCache(GetCurrentProcess(), branch, 2);
+   return true;
+}
+
 class DlssGBackend final : public IFrameGenBackend {
 public:
    explicit DlssGBackend(std::filesystem::path pluginDirectory)
@@ -494,6 +579,15 @@ public:
 
       if (!api_.resolve_feature_functions(error)) {
          return false;
+      }
+      {
+         std::string focusError;
+         if (!apply_dlssg_focus_patch(&focusError)) {
+            if (error != nullptr) {
+               *error = "DLSS-G focus gate bypass failed: " + focusError;
+            }
+            return false;
+         }
       }
 
       const D3D12_COMMAND_QUEUE_DESC queueDesc{
@@ -1166,6 +1260,19 @@ private:
 };
 
 }  // namespace
+
+bool find_dlssg_focus_gate_patch_offset(const std::uint8_t *image, std::size_t imageSize,
+   std::size_t *branchOffset)
+{
+   if (branchOffset == nullptr) return false;
+   std::size_t at = 0;
+   if (count_pattern(image, imageSize, kDlssGFocusGatePattern,
+          sizeof(kDlssGFocusGatePattern), &at) != 1) {
+      return false;
+   }
+   *branchOffset = at + 8;
+   return true;
+}
 
 FrameGenMode parse_framegen_mode(const wchar_t *value)
 {
