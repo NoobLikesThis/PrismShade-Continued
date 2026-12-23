@@ -169,7 +169,7 @@ fn collect(
       }
    }
 
-   Err("Roblox started but the depth host never armed, so there was no route to collect.".to_string())
+   Err("prismshade-injector.exe could not dump the route; try Update offsets again.".to_string())
 }
 
 // Starts the client the way the Start menu does: visible, in the user's session.

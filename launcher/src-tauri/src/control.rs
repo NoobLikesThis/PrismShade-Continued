@@ -6,6 +6,45 @@ use crate::kit;
 #[cfg(windows)]
 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
+// Resolve a Windows system tool by its real System32 path, never through the
+// elevated process's path search where the executable folder comes first.
+#[cfg(windows)]
+pub(crate) fn system_directory() -> std::path::PathBuf {
+   #[link(name = "kernel32")]
+   extern "system" {
+      fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+   }
+
+   let mut buffer = [0u16; 260];
+   let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+   if length > 0 && length < buffer.len() {
+      return std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length]));
+   }
+   std::env::var_os("SystemRoot")
+      .or_else(|| std::env::var_os("WINDIR"))
+      .map(std::path::PathBuf::from)
+      .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+      .join("System32")
+}
+
+#[cfg(not(windows))]
+pub(crate) fn system_directory() -> std::path::PathBuf {
+   std::path::PathBuf::from(r"C:\Windows\System32")
+}
+
+pub(crate) fn system_tool(name: &str) -> std::path::PathBuf {
+   system_directory().join(name)
+}
+
+#[cfg(windows)]
+pub(crate) fn hide_console(command: &mut Command) {
+   use std::os::windows::process::CommandExt;
+   command.creation_flags(0x0800_0000);
+}
+
+#[cfg(not(windows))]
+pub(crate) fn hide_console(_command: &mut Command) {}
+
 // The kit's watcher keeps its live console open, as it does when it is double-clicked.
 // Depth is armed by the launcher's own supervisor for every session, so the watcher
 // no longer carries a switch for it: a session without depth is not a session this
@@ -104,21 +143,15 @@ pub fn stop_session() -> Result<u32, String> {
 
 pub fn reveal(path: &Path) -> Result<(), String> {
    #[cfg(windows)]
-   let opener = "explorer";
+   let opener = system_tool("explorer.exe");
    #[cfg(not(windows))]
-   let opener = "open";
+   let opener = std::path::PathBuf::from("open");
 
-   Command::new(opener)
-      .arg(path)
+   let mut command = Command::new(opener);
+   command.arg(path);
+   hide_console(&mut command);
+   command
       .spawn()
       .map(|_| ())
       .map_err(|error| format!("could not open {}: {error}", path.display()))
-}
-
-pub fn open_page(url: &str) -> Result<(), String> {
-   if !url.starts_with("https://") {
-      return Err("only https pages can be opened".to_string());
-   }
-
-   reveal(Path::new(url))
 }

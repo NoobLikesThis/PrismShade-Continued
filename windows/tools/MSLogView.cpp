@@ -80,10 +80,27 @@ void save(HWND window)
    if (path.empty()) return;
    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
       FILE_ATTRIBUTE_NORMAL, nullptr);
-   if (file == INVALID_HANDLE_VALUE) return;
-   DWORD written = 0;
-   WriteFile(file, gPlain.data(), static_cast<DWORD>(gPlain.size()), &written, nullptr);
+   if (file == INVALID_HANDLE_VALUE) {
+      MessageBoxW(window, L"Could not open the file for writing.", L"PrismShade LogView", MB_OK | MB_ICONWARNING);
+      return;
+   }
+   const char *data = gPlain.data();
+   std::size_t remaining = gPlain.size();
+   bool wrote = true;
+   while (remaining != 0) {
+      const DWORD chunk = static_cast<DWORD>(remaining > 0x10000000u ? 0x10000000u : remaining);
+      DWORD written = 0;
+      if (!WriteFile(file, data, chunk, &written, nullptr) || written == 0) {
+         wrote = false;
+         break;
+      }
+      data += written;
+      remaining -= written;
+   }
    CloseHandle(file);
+   if (!wrote) {
+      MessageBoxW(window, L"The log was not fully saved.", L"PrismShade LogView", MB_OK | MB_ICONWARNING);
+   }
 }
 
 LRESULT CALLBACK proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -101,8 +118,10 @@ LRESULT CALLBACK proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
          return 0;
       }
       case WM_SIZE: {
-         if (gText != nullptr) {
-            MoveWindow(gText, 8, 44, LOWORD(lparam) - 16, HIWORD(lparam) - 52, TRUE);
+         const int width = LOWORD(lparam);
+         const int height = HIWORD(lparam);
+         if (gText != nullptr && width > 16 && height > 52) {
+            MoveWindow(gText, 8, 44, width - 16, height - 52, TRUE);
          }
          return 0;
       }
@@ -139,6 +158,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       if (ok) {
          std::ofstream out(command[3], std::ios::binary | std::ios::trunc);
          if (out) out.write(text.data(), static_cast<std::streamsize>(text.size()));
+         if (!out) {
+            LocalFree(command);
+            return 2;
+         }
       }
       LocalFree(command);
       return ok ? 0 : 2;

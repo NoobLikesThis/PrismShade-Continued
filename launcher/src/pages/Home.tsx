@@ -33,7 +33,7 @@ import {
 import previewFallback from "../assets/shader-preview.jpg";
 import { GameCardSkeleton } from "../components/GameCard";
 import { GameRow } from "../components/GameRow";
-import type { Page } from "../components/Sidebar";
+import type { Page } from "../page";
 import { heroArtworkFor, recentGameCards, useGameLauncher, useGamesFeed, withoutGames, type Game } from "../games";
 import { CURATED_PACKS } from "../packs";
 import { heroFor, type Action } from "../status";
@@ -124,6 +124,7 @@ export function Home({
 
    const shelfRef = useRef<HTMLDivElement>(null);
    const [shelfEdges, setShelfEdges] = useState({ left: false, right: false });
+   const acting = useRef(false);
 
    const launcher = useGameLauncher(onGameLaunched);
    const { feed, loading: feedLoading, refresh: refreshFeed } = useGamesFeed();
@@ -175,10 +176,9 @@ export function Home({
    const measureShelf = useCallback(() => {
       const node = shelfRef.current;
       if (!node) return;
-      setShelfEdges({
-         left: node.scrollLeft > 2,
-         right: node.scrollLeft + node.clientWidth < node.scrollWidth - 2,
-      });
+      const left = node.scrollLeft > 2;
+      const right = node.scrollLeft + node.clientWidth < node.scrollWidth - 2;
+      setShelfEdges((previous) => (previous.left === left && previous.right === right ? previous : { left, right }));
    }, []);
 
    useEffect(() => {
@@ -202,6 +202,8 @@ export function Home({
    }
 
    async function run(action: Action) {
+      if (acting.current) return;
+      acting.current = true;
       setProblem(null);
       setBusy(true);
 
@@ -223,12 +225,15 @@ export function Home({
       } catch (failure) {
          setProblem(String(failure));
       } finally {
+         acting.current = false;
          setBusy(false);
          onRefresh();
       }
    }
 
    async function stop() {
+      if (acting.current) return;
+      acting.current = true;
       setProblem(null);
       setBusy(true);
       try {
@@ -236,12 +241,15 @@ export function Home({
       } catch (failure) {
          setProblem(String(failure));
       } finally {
+         acting.current = false;
          setBusy(false);
          onRefresh();
       }
    }
 
    async function refreshOffsets() {
+      if (acting.current) return;
+      acting.current = true;
       setProblem(null);
       setOffsetsBusy(true);
       setOffsetsNote(null);
@@ -250,6 +258,7 @@ export function Home({
       } catch (failure) {
          setProblem(String(failure));
       } finally {
+         acting.current = false;
          setOffsetsBusy(false);
          setOffsetsNote(null);
          onRefresh();
@@ -352,7 +361,7 @@ export function Home({
                      <button
                         type="button"
                         className="cinema-btn cinema-btn--accent"
-                        disabled={pending || busy || hero.action.kind === "none"}
+                        disabled={pending || busy || offsetsBusy || hero.action.kind === "none"}
                         onClick={() => void run(hero.action)}
                      >
                         {busy || pending ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={16} aria-hidden="true" />}
@@ -363,7 +372,7 @@ export function Home({
                         <button
                            type="button"
                            className="cinema-btn cinema-btn--glass"
-                           disabled={busy}
+                           disabled={busy || offsetsBusy}
                            onClick={() => void stop()}
                         >
                            <RiStopFill size={13} aria-hidden="true" />

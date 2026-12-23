@@ -46,49 +46,6 @@ export function toCss({ r, g, b }: Rgb, alpha = 1): string {
    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
-const cache = new Map<string, Promise<Rgb>>();
-
-// Reads a picture from the page's own origin or the asset protocol, so the canvas stays clean.
-export function colourOfImage(url: string): Promise<Rgb> {
-   const known = cache.get(url);
-
-   if (known) {
-      return known;
-   }
-
-   const pending = new Promise<Rgb>((resolve) => {
-      const image = new Image();
-
-      image.onload = () => {
-         try {
-            const canvas = document.createElement("canvas");
-            const size = 32;
-
-            canvas.width = size;
-            canvas.height = size;
-
-            const context = canvas.getContext("2d", { willReadFrequently: true });
-
-            if (context === null) {
-               resolve(FALLBACK);
-               return;
-            }
-
-            context.drawImage(image, 0, 0, size, size);
-            resolve(dominantColour(context.getImageData(0, 0, size, size).data));
-         } catch {
-            resolve(FALLBACK);
-         }
-      };
-      image.onerror = () => resolve(FALLBACK);
-      image.src = url;
-   });
-
-   cache.set(url, pending);
-
-   return pending;
-}
-
 // A stable colour for a game with no icon, from its name.
 export function colourFromName(name: string): Rgb {
    let hash = 0;

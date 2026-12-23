@@ -884,7 +884,13 @@ int wmain(int count, wchar_t **arguments)
          std::fputs("setmode no-bridge\n", stderr);
          return 1;
       }
-      const std::uint64_t mode = wcstoull(arguments[3], nullptr, 10);
+      if (bridgeBytes < 0x16F0 + sizeof(std::uint64_t)) {
+         std::fputs("setmode bridge-too-small\n", stderr);
+         return 1;
+      }
+      wchar_t *modeEnd = nullptr;
+      const std::uint64_t mode = wcstoull(arguments[3], &modeEnd, 10);
+      if (arguments[3][0] == L'\0' || modeEnd == nullptr || *modeEnd != L'\0') return 2;
       HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_WRITE,
          FALSE, static_cast<DWORD>(parsed));
       if (process == nullptr) { std::fputs("setmode open-failed\n", stderr); return 1; }

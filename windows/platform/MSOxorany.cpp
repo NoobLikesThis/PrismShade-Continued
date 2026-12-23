@@ -1,4 +1,4 @@
-#include "Oxorany.h"
+#include "MSOxorany.h"
 
 size_t& _lxy_oxor_any_::X() {
 	static size_t x = 0;

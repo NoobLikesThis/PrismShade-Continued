@@ -731,7 +731,8 @@ void effect_runtime::reset_uniform_value(effect_uniform_variable variable) {
 bool effect_runtime::get_annotation_bool_from_uniform_variable(effect_uniform_variable variable,
                                                                 const char *name, bool *values,
                                                                 std::size_t count) {
-   const MSEffectAnnotationView *annotation = find_annotation(uniform_annotations(variable.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = uniform_annotations(variable.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    if (annotation == nullptr || values == nullptr) {
       return false;
@@ -748,7 +749,8 @@ bool effect_runtime::get_annotation_bool_from_uniform_variable(effect_uniform_va
 bool effect_runtime::get_annotation_float_from_uniform_variable(effect_uniform_variable variable,
                                                                  const char *name, float *values,
                                                                  std::size_t count) {
-   const MSEffectAnnotationView *annotation = find_annotation(uniform_annotations(variable.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = uniform_annotations(variable.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    if (annotation == nullptr || values == nullptr) {
       return false;
@@ -765,7 +767,8 @@ bool effect_runtime::get_annotation_float_from_uniform_variable(effect_uniform_v
 bool effect_runtime::get_annotation_int_from_uniform_variable(effect_uniform_variable variable,
                                                                const char *name, std::int32_t *values,
                                                                std::size_t count) {
-   const MSEffectAnnotationView *annotation = find_annotation(uniform_annotations(variable.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = uniform_annotations(variable.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    if (annotation == nullptr || values == nullptr) {
       return false;
@@ -781,7 +784,8 @@ bool effect_runtime::get_annotation_int_from_uniform_variable(effect_uniform_var
 bool effect_runtime::get_annotation_uint_from_uniform_variable(effect_uniform_variable variable,
                                                                 const char *name, std::uint32_t *values,
                                                                 std::size_t count) {
-   const MSEffectAnnotationView *annotation = find_annotation(uniform_annotations(variable.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = uniform_annotations(variable.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    if (annotation == nullptr || values == nullptr) {
       return false;
@@ -797,14 +801,16 @@ bool effect_runtime::get_annotation_uint_from_uniform_variable(effect_uniform_va
 bool effect_runtime::get_annotation_string_from_uniform_variable(effect_uniform_variable variable,
                                                                   const char *name, char *value,
                                                                   std::size_t *size) {
-   const MSEffectAnnotationView *annotation = find_annotation(uniform_annotations(variable.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = uniform_annotations(variable.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    return annotation != nullptr && copy_string(annotation->text, value, size);
 }
 
 bool effect_runtime::get_annotation_bool_from_technique(effect_technique technique, const char *name,
                                                          bool *values, std::size_t count) {
-   const MSEffectAnnotationView *annotation = find_annotation(technique_annotations(technique.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = technique_annotations(technique.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    if (annotation == nullptr || values == nullptr) {
       return false;
@@ -820,7 +826,8 @@ bool effect_runtime::get_annotation_bool_from_technique(effect_technique techniq
 
 bool effect_runtime::get_annotation_string_from_technique(effect_technique technique, const char *name,
                                                            char *value, std::size_t *size) {
-   const MSEffectAnnotationView *annotation = find_annotation(technique_annotations(technique.handle), name);
+   const std::vector<MSEffectAnnotationView> annotations = technique_annotations(technique.handle);
+   const MSEffectAnnotationView *annotation = find_annotation(annotations, name);
 
    return annotation != nullptr && copy_string(annotation->text, value, size);
 }

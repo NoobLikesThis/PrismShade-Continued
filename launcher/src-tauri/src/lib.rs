@@ -21,6 +21,7 @@ mod settings;
 mod shaders;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
@@ -440,6 +441,9 @@ async fn start_session(app: AppHandle) -> Result<bool, String> {
 // One session start at a time: two clicks (or a game launch beside a Start) used
 // to run end_foreign_session concurrently and kill each other's controller.
 static SESSION_START: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+// Bumped whenever a session starts or stops; a pending open_overlay_soon thread
+// from an older session gives up instead of opening an overlay after Stop.
+static SESSION_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool, String> {
    let _starting = SESSION_START.lock().await;
@@ -478,30 +482,32 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
    // The scanner walks every process on the machine, so it runs off the command
    // thread; the window keeps drawing while the session comes up.
    let overlay_name = status.overlay_name.clone().unwrap_or_else(|| "overlay.exe".to_string());
+   let session = SESSION_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
    // A session from another install - the old Program Files build, an older kit -
    // is still drawing its own menu and its own depth feed over the game, and it is
    // elevated, so nothing in this session can close it politely. The launcher is
    // elevated too, and Start is a clean start: the images go by name before the
    // snapshot, or a click on Start reports "already running" and leaves the stale
    // session on screen.
-   end_foreign_session(&overlay_name);
    let scanning = dir.clone();
    let running = tauri::async_runtime::spawn_blocking(move || {
-      let _ = scanning;
-      processes::fresh(&overlay_name)
+      let running = end_foreign_session(&overlay_name);
+      // The overlay reads depth from the host on the window-capture path, so the
+      // supervisor starts before the early return below.  It used to start after
+      // the watcher, which meant a controller that was already running - the
+      // normal case when the console is left open between sessions - skipped it
+      // entirely and every session came up with no depth host at all.
+      // An overlay from an older install, or one whose engine never loaded, keeps the
+      // launcher from opening this one - and Home then talks to a process with no menu.
+      // Both are self-healed here rather than left to Task Manager.
+      clear_stale_overlays(&scanning, &running);
+      running
    })
    .await
    .map_err(|error| error.to_string())?;
-
-   // The overlay reads depth from the host on the window-capture path, so the
-   // supervisor starts before the early return below.  It used to start after
-   // the watcher, which meant a controller that was already running - the
-   // normal case when the console is left open between sessions - skipped it
-   // entirely and every session came up with no depth host at all.
-   // An overlay from an older install, or one whose engine never loaded, keeps the
-   // launcher from opening this one - and Home then talks to a process with no menu.
-   // Both are self-healed here rather than left to Task Manager.
-   clear_stale_overlays(&dir, &running);
+   if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+      return Err("The session start was stopped.".to_string());
+   }
 
    let settings = load_settings(app)?;
    write_session_file(&dir, &settings);
@@ -511,7 +517,11 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
    // leaving a half session behind. A game launch opens only the place deep link
    // instead of booting the client bare and then racing it with a second process.
    let local = local_app_data();
-   customization::apply_all(&local);
+   let customizing = local.clone();
+   let _ = tauri::async_runtime::spawn_blocking(move || customization::apply_all(&customizing)).await;
+   if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+      return Err("The session start was stopped.".to_string());
+   }
    let mut booting = false;
    let roblox_running = !running.roblox.is_empty();
    match launch_plan(join_place, settings.auto_launch_roblox, roblox_running) {
@@ -529,46 +539,56 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
       RobloxLaunch::Skip => {}
    }
 
+   if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+      return Err("The session start was stopped.".to_string());
+   }
    depth::start(dir.clone());
 
    let output_height = settings.output_scale.height();
    let capture_fps = settings.capture_fps.value();
 
    if running.injector {
-      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
+      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting, session);
       return Ok(true);
    }
 
    let started = control::start_watcher(&dir, settings.close_roblox_with_app);
    if started.is_ok() {
-      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting);
+      open_overlay_soon(dir, output_height, settings.frame_generation, capture_fps, booting, session);
    }
    started.map(|()| true)
+}
+
+fn taskkill(arguments: &[&str]) {
+   let mut command = std::process::Command::new(control::system_tool("taskkill.exe"));
+   command.args(arguments);
+   control::hide_console(&mut command);
+   let _ = command.status();
+}
+
+// Ends any overlay and controller that is not this session's. Only PrismShade's
+// own processes are killed: overlay and injector pids come from the marker-checked
+// process snapshot, because eurotrucks2.exe and injector.exe are shared names.
+fn end_foreign_session(overlay_name: &str) -> Running {
+   let before = processes::fresh(overlay_name);
+   let mut pids = before.overlay_pids;
+   pids.extend(before.injector_pids);
+   pids.sort_unstable();
+   pids.dedup();
+   for pid in pids {
+      let pid = pid.to_string();
+      taskkill(&["/F", "/T", "/PID", &pid]);
+   }
+   // The one-shot depth host has its own image name.
+   taskkill(&["/F", "/IM", "prismshade-injector.exe"]);
+   std::thread::sleep(std::time::Duration::from_millis(700));
+   processes::fresh(overlay_name)
 }
 
 // Closes any overlay that is not this kit's own file, and any whose last session
 // could not load the engine. WM_CLOSE first, because it lets the process clean up; a
 // process that does not answer within two seconds is ended, because a hung overlay
 // would otherwise block every session after it.
-// Ends any overlay and controller that is not this session's, by image name. The
-// old install's overlay is elevated and holds the Home key and the depth feed, so
-// a new session would never be the one on screen; Task Manager should not be the
-// only way out of that.
-fn end_foreign_session(overlay_name: &str) {
-   for image in [overlay_name, "injector.exe", "prismshade-injector.exe"] {
-      let mut command = std::process::Command::new("taskkill");
-      command.args(["/F", "/IM", image]);
-      #[cfg(windows)]
-      {
-         use std::os::windows::process::CommandExt;
-         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-         command.creation_flags(CREATE_NO_WINDOW);
-      }
-      let _ = command.status();
-   }
-   std::thread::sleep(std::time::Duration::from_millis(700));
-}
-
 fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
    if !running.overlay {
       return;
@@ -593,17 +613,10 @@ fn clear_stale_overlays(kit_dir: &std::path::Path, running: &Running) {
    let _ = control::stop_session();
    std::thread::sleep(std::time::Duration::from_millis(1200));
 
-   let survivors = processes::snapshot(kit::overlay_name(kit_dir).unwrap_or("overlay.exe"));
+   let survivors = processes::fresh(kit::overlay_name(kit_dir).unwrap_or("overlay.exe"));
    for pid in survivors.overlay_pids {
-      let mut command = std::process::Command::new("taskkill");
-      command.args(["/PID", &pid.to_string(), "/F", "/T"]);
-      #[cfg(windows)]
-      {
-         use std::os::windows::process::CommandExt;
-         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-         command.creation_flags(CREATE_NO_WINDOW);
-      }
-      let _ = command.status();
+      let pid = pid.to_string();
+      taskkill(&["/PID", &pid, "/F", "/T"]);
    }
 
    std::thread::sleep(std::time::Duration::from_millis(400));
@@ -658,16 +671,26 @@ fn open_overlay_soon(
    frame_generation: bool,
    capture_fps: u32,
    wait_for_client: bool,
+   session: u64,
 ) {
    std::thread::spawn(move || {
       std::thread::sleep(std::time::Duration::from_millis(2500));
+      if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+         return;
+      }
       let name = kit::overlay_name(&dir).unwrap_or("overlay.exe");
 
       if wait_for_client {
+         // Make sure the background refresher is running for the boot wait's
+         // cached watching() reads.
+         let _ = processes::snapshot(&name);
          let deadline = std::time::Instant::now() + CLIENT_BOOT_TIMEOUT;
          let mut seen_injector = false;
 
          while std::time::Instant::now() < deadline {
+            if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+               return;
+            }
             let state = processes::watching();
 
             if state.injector {
@@ -684,7 +707,13 @@ fn open_overlay_soon(
          }
       }
 
+      if SESSION_EPOCH.load(Ordering::SeqCst) != session {
+         return;
+      }
       if processes::fresh(name).overlay {
+         return;
+      }
+      if SESSION_EPOCH.load(Ordering::SeqCst) != session {
          return;
       }
       if let Err(error) = control::open_overlay(&dir, output_height, frame_generation, capture_fps) {
@@ -722,14 +751,13 @@ async fn update_offsets(app: AppHandle) -> Result<offsets::OffsetsStatus, String
          let _ = window.emit("offsets-progress", message);
       })
    })
-   .await
-   .map_err(|error| error.to_string())?;
+   .await;
 
    if let Some(main) = &main {
       let _ = main.set_always_on_top(false);
    }
 
-   result
+   result.map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -745,6 +773,7 @@ fn open_overlay(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn stop_session() -> Result<u32, String> {
+   SESSION_EPOCH.fetch_add(1, Ordering::SeqCst);
    depth::stop();
    control::stop_session()
 }
@@ -869,9 +898,13 @@ fn open_place(app: AppHandle, place: String) -> Result<(), String> {
 
 // `PrismShade.exe --extract-kit <folder>`: write the payload out and stop. Used by
 // the spoofed build's smoke test, and by anyone who wants the kit as files.
-pub fn extract_kit_argument(args: &[String]) -> Option<Result<(), String>> {
-   let at = args.iter().position(|arg| arg == "--extract-kit")?;
-   let folder = args.get(at + 1)?;
+pub fn extract_kit_argument(args: &[std::ffi::OsString]) -> Option<Result<(), String>> {
+   let at = args
+      .iter()
+      .position(|arg| arg.as_os_str() == std::ffi::OsStr::new("--extract-kit"))?;
+   let Some(folder) = args.get(at + 1) else {
+      return Some(Err("--extract-kit needs a folder to extract into".to_string()));
+   };
    let target = std::path::Path::new(folder);
 
    Some(payload::extract_to(target).and_then(|()| {
@@ -1147,5 +1180,14 @@ mod tests {
       assert_eq!(place_folder(&folder, "presets"), Some(current));
 
       let _ = std::fs::remove_dir_all(&folder);
+   }
+
+   #[test]
+   fn extract_kit_without_a_folder_is_an_error() {
+      let missing = vec![std::ffi::OsString::from("--extract-kit")];
+      assert!(matches!(extract_kit_argument(&missing), Some(Err(_))));
+
+      let unrelated = vec![std::ffi::OsString::from("--watch")];
+      assert!(extract_kit_argument(&unrelated).is_none());
    }
 }

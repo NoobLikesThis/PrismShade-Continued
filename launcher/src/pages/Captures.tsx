@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { RiDeleteBin6Line, RiFolderOpenLine, RiMovie2Line, RiPlayFill, RiRefreshLine } from "@remixicon/react";
 
 import { captureDelete, captureOpen, capturePresets, captureRender, captureReveal, captureSetPreset, capturesList, type CaptureEntry } from "../api";
@@ -35,6 +35,8 @@ export function Captures() {
    const [confirming, setConfirming] = useState<string | null>(null);
    // What a render resamples to. 0 keeps the take's own size.
    const [height, setHeight] = useState(0);
+   const renderingRef = useRef(false);
+   const deletingRef = useRef(false);
 
    const refresh = useCallback(async () => {
       try {
@@ -53,6 +55,8 @@ export function Captures() {
 
    const remove = useCallback(
       async (capture: CaptureEntry) => {
+         if (deletingRef.current) return;
+         deletingRef.current = true;
          setProblem(null);
          try {
             await captureDelete(capture.path);
@@ -60,6 +64,8 @@ export function Captures() {
             await refresh();
          } catch (failure) {
             setProblem(String(failure));
+         } finally {
+            deletingRef.current = false;
          }
       },
       [refresh],
@@ -67,6 +73,8 @@ export function Captures() {
 
    const render = useCallback(
       async (capture: CaptureEntry) => {
+         if (renderingRef.current) return;
+         renderingRef.current = true;
          setProblem(null);
          setRendering(capture.path);
 
@@ -79,6 +87,7 @@ export function Captures() {
          } catch (failure) {
             setProblem(String(failure));
          } finally {
+            renderingRef.current = false;
             setRendering(null);
          }
       },

@@ -159,6 +159,7 @@ export function parsePlaceInput(input: string): number | null {
 // Module cache: switching between Home and Games does not refetch the feed.
 let cachedFeed: GamesFeed | null = null;
 let cachedAt = 0;
+let feedRequest = 0;
 const FEED_TTL_MS = 5 * 60 * 1000;
 
 export function useGamesFeed() {
@@ -175,9 +176,12 @@ export function useGamesFeed() {
       }
 
       if (force || cachedFeed === null) setLoading(true);
+      const request = ++feedRequest;
 
       try {
          const next = await gamesFeed(force);
+         // A slower earlier request must not overwrite a newer feed or its cache.
+         if (request !== feedRequest) return;
          cachedFeed = next;
          cachedAt = Date.now();
          if (active.current) {
@@ -185,9 +189,9 @@ export function useGamesFeed() {
             setError(null);
          }
       } catch (failure) {
-         if (active.current) setError(String(failure));
+         if (request === feedRequest && active.current) setError(String(failure));
       } finally {
-         if (active.current) setLoading(false);
+         if (request === feedRequest && active.current) setLoading(false);
       }
    }, []);
 
@@ -213,6 +217,7 @@ export function useGameLauncher(onLaunched: () => void) {
    const [busyPlaceId, setBusyPlaceId] = useState<number | null>(null);
    const [problem, setProblem] = useState<string | null>(null);
    const active = useRef(true);
+   const busy = useRef(false);
 
    useEffect(() => {
       active.current = true;
@@ -223,7 +228,8 @@ export function useGameLauncher(onLaunched: () => void) {
 
    const launchPlace = useCallback(
       async (placeId: number, name: string) => {
-         if (busyPlaceId !== null) return false;
+         if (busy.current) return false;
+         busy.current = true;
          setBusyPlaceId(placeId);
          setProblem(null);
 
@@ -235,13 +241,14 @@ export function useGameLauncher(onLaunched: () => void) {
             if (active.current) setProblem(String(failure));
             return false;
          } finally {
+            busy.current = false;
             if (active.current) setBusyPlaceId(null);
          }
       },
-      [busyPlaceId, onLaunched],
+      [onLaunched],
    );
 
    const launch = useCallback((game: Game) => launchPlace(game.placeId, game.name), [launchPlace]);
 
-   return { busyPlaceId, problem, launch, launchPlace, clearProblem: () => setProblem(null) };
+   return { busyPlaceId, problem, launch, launchPlace };
 }

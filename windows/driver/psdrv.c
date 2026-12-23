@@ -107,8 +107,6 @@ static NTSTATUS psd_free(PSD_REQUEST *request)
    return status;
 }
 
-static NTSTATUS psd_dispatch_ioctl(PDEVICE_OBJECT device, PIRP irp)
-{
 // The device takes a pid and an address from user mode.  Without a caller gate
 // it is a loadable read/write primitive for anything that can open it.
 static BOOLEAN psd_caller_is_elevated(void)

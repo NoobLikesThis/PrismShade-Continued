@@ -13,7 +13,7 @@ import type { RobloxAccount } from "../api";
 import type { Chip } from "../status";
 import { Avatar } from "./Avatar";
 import { Logo } from "./Logo";
-import type { Page } from "./Sidebar";
+import type { Page } from "../page";
 
 async function act(command: "minimize" | "toggleMaximize" | "close") {
    try {

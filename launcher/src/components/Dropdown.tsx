@@ -97,6 +97,7 @@ export function Dropdown({
          id={`${id}-${index}`}
          type="button"
          role="option"
+         tabIndex={-1}
          aria-selected={option.value === value}
          className={
             option.value === value ? "dropdown__option is-selected" : index === active ? "dropdown__option is-active" : "dropdown__option"
@@ -125,7 +126,7 @@ export function Dropdown({
             aria-expanded={open}
             aria-label={label}
             aria-controls={id}
-            aria-activedescendant={open ? `${id}-${Math.min(active, flat.length - 1)}` : undefined}
+            aria-activedescendant={open && flat.length > 0 ? `${id}-${Math.min(active, flat.length - 1)}` : undefined}
             disabled={disabled}
             onClick={openMenu}
          >

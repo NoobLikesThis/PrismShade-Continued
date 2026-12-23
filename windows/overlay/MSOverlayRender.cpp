@@ -760,11 +760,20 @@ void OverlayRender::drop_color_source()
 bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, UINT width, UINT height)
 {
    if (!frame || width == 0 || height == 0) return false;
-   clientColour_ = false;
    D3D11_TEXTURE2D_DESC source{};
    frame->GetDesc(&source);
    const bool inside = left < source.Width && top < source.Height && width <= source.Width - left && height <= source.Height - top;
    if (!inside) return false;
+   // Capture colour replaces client colour: give any key the last import took
+   // back, and drop the paired depth views a client-colour frame owned.
+   release_held_colour();
+   clientColour_ = false;
+   if (pairedDepthTexture_ || pairedDepthSrv_) {
+      pairedDepthTexture_.Reset();
+      pairedDepthSrv_.Reset();
+      pairedDepthWidth_ = 0;
+      pairedDepthHeight_ = 0;
+   }
    D3D11_TEXTURE2D_DESC descriptor{};
    if (color_) color_->GetDesc(&descriptor);
    const bool matches = color_ && descriptor.Width == width && descriptor.Height == height && descriptor.Format == source.Format;
@@ -1054,8 +1063,12 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
 {
    // Candidate is the host raster; DepthBytes is a take of the client's own
    // depth buffer, copied out and uploaded here.  Both arrive as R32 floats.
+   // A header-only/zero-payload take has no pixels to resample: both words are
+   // zero for a rejected shape (samples != 1 or zero dimension), so requiring a
+   // non-zero payload keeps the resample below from reading an empty vector.
+   const std::size_t expected = depth_payload_bytes(header);
    if ((header.reason != DepthReason::Candidate && header.reason != DepthReason::DepthBytes)
-      || depth_payload_bytes(header) != pixels.size() * sizeof(float)) return false;
+      || expected == 0 || expected != pixels.size() * sizeof(float)) return false;
    if (!color_) return false;
    D3D11_TEXTURE2D_DESC colorDesc{};
    color_->GetDesc(&colorDesc);
@@ -1589,7 +1602,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    const bool haveShared = depthReady && sharedDepthSrv_ != nullptr;
    // Keep the previous depth when a paired client depth was imported; only
    // clear when there is no depth source and nothing to keep.
-   if (!haveShared && pairedDepthSrv_ == nullptr) {
+   if (!haveShared && pairedDepthSrv_ == nullptr && !clientColour_) {
       context_->ClearDepthStencilView(outputDepthView_.Get(), D3D11_CLEAR_DEPTH, 1, 0);
    }
    // A client colour frame with no paired depth must never be drawn over the

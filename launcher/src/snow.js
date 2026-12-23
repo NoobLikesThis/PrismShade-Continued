@@ -786,10 +786,10 @@
       });
     }
     function scheduleResize() {
-      if (!enabled || resizeQueued || !focused || document.hidden) return;
+      if (!enabled || paused || resizeQueued || !focused || document.hidden) return;
       resizeQueued = requestAnimationFrame(() => {
         resizeQueued = 0;
-        if (!enabled || !focused || document.hidden) return;
+        if (!enabled || paused || !focused || document.hidden) return;
         resize();
         if (!paused) scanSurfaces(true);
       });

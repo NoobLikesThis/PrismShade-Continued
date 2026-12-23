@@ -1,23 +1,25 @@
+import { memo, useMemo } from "react";
 import { MeshGradient } from "@paper-design/shaders-react";
 
-import { PALETTES, shaderBudget, useAppearance, useWindowVisible } from "../appearance";
+import { PALETTES, hasWebGl, shaderBudget, useAppearance, useWindowVisible } from "../appearance";
 
 const BACKDROP_SPEED = 0.1;
 
 // Ambient layer behind the shell, driven by Settings -> Animated background.
 // Kept dark and quiet so cards and game art carry the colour.
-export function Backdrop() {
+export const Backdrop = memo(function Backdrop() {
    const { accent, animated, backdrop, light } = useAppearance();
-   const budget = shaderBudget(light, 900_000, BACKDROP_SPEED);
+   const budget = useMemo(() => shaderBudget(light, 900_000, BACKDROP_SPEED), [light]);
+   const colours = useMemo(() => [...PALETTES[accent]], [accent]);
    const visible = useWindowVisible();
-   const drawn = backdrop && hasWebGlSafe();
+   const drawn = backdrop && hasWebGl();
 
    return (
       <div className="backdrop" aria-hidden="true" data-drawn={drawn}>
          {drawn && visible ? (
             <MeshGradient
                className="backdrop__shader"
-               colors={[...PALETTES[accent]]}
+               colors={colours}
                distortion={0.9}
                swirl={0.45}
                grainMixer={0.2}
@@ -29,13 +31,4 @@ export function Backdrop() {
          <div className="backdrop__veil" />
       </div>
    );
-}
-
-function hasWebGlSafe(): boolean {
-   try {
-      const canvas = document.createElement("canvas");
-      return canvas.getContext("webgl2") !== null || canvas.getContext("webgl") !== null;
-   } catch {
-      return false;
-   }
-}
+});

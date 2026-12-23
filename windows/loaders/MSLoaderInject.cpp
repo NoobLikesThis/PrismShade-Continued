@@ -441,16 +441,14 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       staged.folder = imagePath.parent_path();
    }
 
-   HANDLE process = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
+   Handle processHandle(OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE
          | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_DUP_HANDLE,
-      FALSE, pid);
-   if (!process) return fail(L"open-process");
+      FALSE, pid));
+   if (!processHandle) return fail(L"open-process");
+   const HANDLE process = processHandle.get();
 
    const std::uintptr_t ntdllBase = remote_module_base(pid, L"ntdll.dll");
-   if (ntdllBase == 0) {
-      CloseHandle(process);
-      return fail(L"ntdll");
-   }
+   if (ntdllBase == 0) return fail(L"ntdll");
 
    std::vector<SavedEntry> saved;
    std::uint64_t notificationHead = 0;
@@ -484,27 +482,14 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       kernel32Base ? remote_export(process, kernel32Base, "GetLastError") : 0;
    if (loadLibrary == 0 || getLastError == 0) {
       if (listMuted) restore_notifications(process, notificationHead, saved);
-      CloseHandle(process);
       return fail(L"LoadLibraryA");
    }
 
    const std::string narrow = imagePath.string();
-   auto *stubPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
-      MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-   auto *pathPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
-      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-   auto *fakePage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
-      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-   auto *resultPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
-      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-   if (stubPage == nullptr || pathPage == nullptr || fakePage == nullptr || resultPage == nullptr) {
-      if (listMuted) restore_notifications(process, notificationHead, saved);
-      CloseHandle(process);
-      return fail(L"allocate");
-   }
-
-   // Every page below is committed inside the client.  The guard releases them
-   // on each return path, including the failures that used to leak all four.
+   if (narrow.size() + 1 > 0x1000) return fail(L"image-path-too-long");
+   // Every page below is committed inside the client.  Each allocation is
+   // guarded as it lands, so a partial failure frees the earlier pages instead
+   // of leaking all four; the guards also run before processHandle closes.
    struct PageGuard {
       HANDLE process = nullptr;
       void *page = nullptr;
@@ -512,8 +497,23 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       {
          if (page != nullptr && process != nullptr) VirtualFreeEx(process, page, 0, MEM_RELEASE);
       }
-   } guardStub{process, stubPage}, guardPath{process, pathPage},
-     guardFake{process, fakePage}, guardResult{process, resultPage};
+   };
+   auto *stubPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+   PageGuard guardStub{process, stubPage};
+   auto *pathPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   PageGuard guardPath{process, pathPage};
+   auto *fakePage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   PageGuard guardFake{process, fakePage};
+   auto *resultPage = static_cast<std::uint8_t *>(VirtualAllocEx(process, nullptr, 0x1000,
+      MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+   PageGuard guardResult{process, resultPage};
+   if (stubPage == nullptr || pathPage == nullptr || fakePage == nullptr || resultPage == nullptr) {
+      if (listMuted) restore_notifications(process, notificationHead, saved);
+      return fail(L"allocate");
+   }
 
    // The pool calls the planted function with a context of its own choosing in
    // RCX, so LoadLibraryA cannot be the callback itself -- the first attempt did
@@ -621,7 +621,6 @@ bool loader_inject(DWORD pid, const std::filesystem::path &dllPath, std::wstring
       remoteMagic == 0x4D525350U ? 1U : 0U,
       static_cast<unsigned long long>(loaded));
 
-   CloseHandle(process);
    if (!posted) {
       const char *detail = dispatch_stage();
       std::fprintf(stderr, "LOADER dispatch-stage=%s\n", detail);

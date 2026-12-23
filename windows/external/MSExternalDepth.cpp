@@ -872,8 +872,8 @@ bool deliver_producer(std::uint32_t target)
       perform_flip(target, 0);
       Sleep(1500);
       report_hit_handle(hit, "-later");
-      if (hit != nullptr) CloseHandle(hit);
    }
+   if (hit != nullptr) CloseHandle(hit);
    std::free(proxy);
    return delivered;
 }
@@ -987,20 +987,6 @@ bool map_stub(std::uint32_t target)
 // producers, which is what pid 34748 had when it died at 21:35.  A client gets
 // exactly one map attempt, ever; a relaunch is a new process.
 constexpr unsigned kStubMapAttempts = 1;
-
-// The internal producer is the half that takes the client down, so it is armed
-// explicitly: a `depth-stub.off` file beside this host leaves the map out of
-// the session and the external route runs exactly as it does without the stub.
-// Deleting that file arms the map for the next launch.
-bool stub_armed()
-{
-   wchar_t path[MAX_PATH]{};
-   if (GetModuleFileNameW(nullptr, path, MAX_PATH) == 0) return true;
-   std::filesystem::path beside(path);
-   beside = beside.parent_path() / L"depth-stub.off";
-   std::error_code missing;
-   return !std::filesystem::is_regular_file(beside, missing);
-}
 
 }
 

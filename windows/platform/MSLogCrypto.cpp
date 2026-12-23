@@ -44,7 +44,6 @@ std::mutex &seal_mutex()
 
 bool key_bytes(unsigned char key[kKeyBytes])
 {
-   static_assert(sizeof(kKeyHex) - 1 == 0 || true, "key is a compile-time string");
    if (sizeof(kKeyHex) - 1 != kKeyBytes * 2) return false;
    for (std::size_t index = 0; index < kKeyBytes; ++index) {
       const auto nibble = [](char digit) -> int {
@@ -250,6 +249,9 @@ bool decrypt_file(const std::filesystem::path &source, std::string &text)
       if (plain.empty()) continue;
       const unsigned char pad = plain.back();
       if (pad == 0 || pad > 16 || pad > plain.size()) return false;
+      for (std::size_t index = plain.size() - pad; index < plain.size(); ++index) {
+         if (plain[index] != pad) return false;
+      }
       plain.resize(plain.size() - pad);
       text.append(reinterpret_cast<const char *>(plain.data()), plain.size());
    }
@@ -344,7 +346,7 @@ unsigned LogSealer::seal(const std::filesystem::path &folder, bool truncate)
          appended = true;
       }
       if (appended) ++sealedFiles;
-      if (truncate && complete && size > 0) {
+      if (truncate && complete) {
          if (clear_plaintext(source)) offsets_.erase(key);
       }
    }

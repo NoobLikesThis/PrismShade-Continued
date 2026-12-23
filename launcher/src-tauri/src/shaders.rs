@@ -360,7 +360,6 @@ fn fetch_effect(
 ) -> Result<Vec<Downloaded>, String> {
    let mut local: BTreeMap<String, Downloaded> = BTreeMap::new();
    let mut seen: BTreeSet<String> = BTreeSet::new();
-   let mut texture_names: BTreeSet<String> = BTreeSet::new();
    let mut queue: VecDeque<(PathBuf, Option<Vec<u8>>)> = VecDeque::new();
    queue.push_back((source.path.clone(), None));
 
@@ -396,7 +395,6 @@ fn fetch_effect(
       }
 
       for texture in extract_texture_refs(&text) {
-         if !texture_names.insert(texture.to_ascii_lowercase()) { continue; }
          let candidates = candidate_paths(&path, &texture, true);
          if candidates.iter().any(|candidate| {
             let key = file_key("Textures", candidate);
@@ -478,8 +476,12 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
       let mut installed_sources: Vec<Source> = Vec::new();
       let mut failed: Vec<FailedShader> = Vec::new();
       if let Some((_, first)) = effects.first() {
-         for license in probe_licenses(&agent, first) {
-            namespace_files.insert(license.key(), license);
+         // Licences already written for this collection stay on disk; probing
+         // again only spends four requests on a resumed collection.
+         if !licenses_present(&effects_root(kit_dir).join("Licenses/Community"), &namespace) {
+            for license in probe_licenses(&agent, first) {
+               namespace_files.insert(license.key(), license);
+            }
          }
       }
       for (name, source) in effects {
@@ -534,8 +536,16 @@ pub fn install(kit_dir: &Path, shaders: &[ShaderToInstall], progress: Option<&dy
 fn effects_root(kit_dir: &Path) -> PathBuf {
    match std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
       Some(profile) => profile.join("PrismShade").join("user-effects"),
-      None => kit_dir.join("prismshade-shaders/Shaders"),
+      None => kit_dir.join("prismshade-shaders"),
    }
+}
+
+fn licenses_present(root: &Path, namespace: &Path) -> bool {
+   let Ok(entries) = fs::read_dir(root.join(namespace)) else { return false; };
+   entries.flatten().any(|entry| {
+      let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+      ["license", "licence", "copying", "copyright", "notice", "authors"].iter().any(|prefix| name.starts_with(prefix))
+   })
 }
 
 // Where a selected effect lives once installed. write_package puts every selected
@@ -858,5 +868,19 @@ mod collection_tests {
       let mlut = candidate_paths(Path::new("Shaders/35mm Color lightroom MLUT.fx"), "35mm Color lightroom MLUT.png", true);
       assert!(mlut.contains(&PathBuf::from("Textures/35mm Color lightroom MLUT.png")));
       assert_eq!(normalize_join(Path::new("Shaders"), "../../escape.fxh"), None);
+   }
+
+   #[test]
+   fn a_collection_whose_licence_is_already_on_disk_is_not_probed_again() {
+      let dir = std::env::temp_dir().join(format!("prismshade-licences-{}", std::process::id()));
+      let namespace = Path::new("owner/repo/main");
+      let _ = fs::remove_dir_all(&dir);
+      assert!(!licenses_present(&dir, namespace));
+      fs::create_dir_all(dir.join(namespace)).unwrap();
+      fs::write(dir.join(namespace).join("PrismShade-source.json"), "{}").unwrap();
+      assert!(!licenses_present(&dir, namespace), "provenance alone is not a licence");
+      fs::write(dir.join(namespace).join("LICENSE"), "text").unwrap();
+      assert!(licenses_present(&dir, namespace));
+      fs::remove_dir_all(&dir).unwrap();
    }
 }

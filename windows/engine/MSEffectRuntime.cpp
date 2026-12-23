@@ -1481,7 +1481,10 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
 
    settings = loaded;
    preset_path = loaded.preset_path;
-   has_preset = !preset_path.empty() && fs::exists(preset_path);
+   {
+      std::error_code exists_code;
+      has_preset = !preset_path.empty() && fs::exists(preset_path, exists_code) && !exists_code;
+   }
 
    if (has_preset) {
       std::string preset_errors;
@@ -4379,11 +4382,13 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
             }
             break;
          case Special::random: {
-            int minimum = annotation_int(uniform.info.annotations, "min", 0);
-            int maximum = annotation_int(uniform.info.annotations, "max", RAND_MAX);
-            int span = std::abs(maximum - minimum) + 1;
-            int value = span <= 0 ? 0 : minimum + (std::rand() % span);
-            write_scalar(effect, uniform, value);
+            const std::int64_t minimum = annotation_int(uniform.info.annotations, "min", 0);
+            const std::int64_t maximum = annotation_int(uniform.info.annotations, "max", RAND_MAX);
+            const std::int64_t low = std::min(minimum, maximum);
+            const std::int64_t high = std::max(minimum, maximum);
+            const std::int64_t span = high - low + 1;
+            const std::int64_t value = low + static_cast<std::int64_t>(std::rand()) % span;
+            write_scalar(effect, uniform, static_cast<double>(value));
             break;
          }
          case Special::ping_pong: {
@@ -4763,7 +4768,8 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
    // Pick up an edit made outside the engine since the preset was last read,
    // so the save does not overwrite it with a stale model. A preset that no
    // longer parses is left alone rather than replaced by what is in memory.
-   if (fs::exists(path) && file_write_time(path) != preset_write_time) {
+   std::error_code exists_code;
+   if (fs::exists(path, exists_code) && !exists_code && file_write_time(path) != preset_write_time) {
       MSEffectIni current;
       std::string load_errors;
 
@@ -4805,6 +4811,18 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
    // preferences; the preset keeps whatever the loaded file carried.
 
    for (Effect &effect : effects) {
+      // Keep the section spelling the loaded preset already used for this file,
+      // so a case difference does not make a second section that sorts ahead of
+      // the updated one on the next load.
+      std::string effect_section = effect.file;
+
+      for (const std::string &candidate : output.sections()) {
+         if (lower(candidate) == lower(effect.file)) {
+            effect_section = candidate;
+            break;
+         }
+      }
+
       for (Uniform &uniform : effect.uniforms) {
          if (uniform.special != Special::none && uniform.special != Special::unknown) {
             continue;
@@ -4813,7 +4831,7 @@ bool MSEffectRuntime::Impl::save_preset(const fs::path &path, std::string *out_e
          std::string value = format_uniform(effect, uniform);
 
          if (!value.empty()) {
-            output.set(effect.file, uniform.info.name, value);
+            output.set(effect_section, uniform.info.name, value);
          }
       }
    }
@@ -5236,7 +5254,11 @@ void MSEffectRuntime::set_settings(MSEffectRuntimeSettings settings) {
    std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
    impl_->settings = std::move(settings);
    impl_->preset_path = impl_->settings.preset_path;
-   impl_->has_preset = !impl_->preset_path.empty() && fs::exists(impl_->preset_path);
+   {
+      std::error_code exists_code;
+      impl_->has_preset = !impl_->preset_path.empty()
+         && fs::exists(impl_->preset_path, exists_code) && !exists_code;
+   }
 
    if (impl_->has_preset) {
       if (impl_->preset.load(impl_->preset_path)) {
@@ -5592,13 +5614,13 @@ bool MSEffectRuntime::set_uniform_bytes(uint64_t handle, const void *data, std::
 
    MSEffectRuntime::Impl::Effect &effect = impl_->effects[effect_index];
    MSEffectRuntime::Impl::Uniform &uniform = effect.uniforms[uniform_index];
-   std::size_t copy = std::min(bytes, static_cast<std::size_t>(uniform.info.size));
 
-   if (uniform.info.offset + copy > effect.uniform_data.size()) {
+   if (bytes > uniform.info.size
+       || uniform.info.offset + bytes > effect.uniform_data.size()) {
       return false;
    }
 
-   std::memcpy(effect.uniform_data.data() + uniform.info.offset, data, copy);
+   std::memcpy(effect.uniform_data.data() + uniform.info.offset, data, bytes);
 
    return true;
 }

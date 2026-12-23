@@ -571,8 +571,11 @@ fn fetch_live() -> Result<GamesFeed, String> {
    }
 
    let ids = unique_universe_ids(&rows);
-   let details = fetch_details(&agent, &ids);
-   let urls = fetch_thumbnail_urls(&agent, &ids);
+   let (details, urls) = std::thread::scope(|scope| {
+      let details = scope.spawn(|| fetch_details(&agent, &ids));
+      let urls = fetch_thumbnail_urls(&agent, &ids);
+      (details.join().unwrap_or_default(), urls)
+   });
    let tasks: Vec<(u64, String)> = urls.into_iter().collect();
    let thumbnails = download_thumbnails(&tasks);
 

@@ -118,10 +118,6 @@ public:
       underUiParams_[3].store(params.sharpness, std::memory_order_relaxed);
       underUiParams_[4].store(params.vignette, std::memory_order_relaxed);
    }
-   void set_scene_preset_path(const std::wstring &path) {
-      std::lock_guard<std::mutex> lock(scenePathLock_);
-      scenePresetPath_ = path;
-   }
    // Latest cross-process under-UI scene request read from the bridge page.
    bool scene_request(SceneRequest &out) const;
    // Completion words written back to the client's bridge page.
@@ -209,8 +205,6 @@ private:
    Handle sceneDoneEvent_;
    std::atomic<std::uint64_t> sceneDone_{0};
    std::atomic<std::uint64_t> sceneReady_{0};
-   std::mutex scenePathLock_;
-   std::wstring scenePresetPath_;
    std::atomic<ULONGLONG> pipeDepthMilliseconds_{0};
    FILE *log_ = nullptr;
 };

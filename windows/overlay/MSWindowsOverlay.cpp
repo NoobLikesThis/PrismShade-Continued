@@ -1123,8 +1123,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // which is invisible at 60 and two client frames at 120.  Abandon capture
       // the moment the client's own surface arrives.
       if (windowCapture && clientColour) {
-         std::fprintf(log, "CAPTURE released: client colour live\
-");
+         std::fputs("CAPTURE released: client colour live\n", log);
          std::fflush(log);
          windowCapture = false;
          colorFeedWanted = true;
@@ -1314,17 +1313,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // stub's ack; only an acknowledged stub lets the overlay drop its own
       // chain, so an old or failing stub keeps the over-UI path.
       {
-         if (presetPathFn != nullptr) {
-            static ULONGLONG presetPathAt = 0;
-            const ULONGLONG now = GetTickCount64();
-            if (presetPathAt == 0 || now - presetPathAt >= 500) {
-               presetPathAt = now;
-               wchar_t path[::psbridge::kScenePresetPathChars]{};
-               if (presetPathFn(path, static_cast<int>(::psbridge::kScenePresetPathChars)) > 0) {
-                  feed.set_scene_preset_path(path);
-               }
-            }
-         }
          const bool underUiRequested = underUiFn != nullptr && underUiFn() != 0;
          if (underUiRequested) {
             static ULONGLONG lookReadAt = 0;

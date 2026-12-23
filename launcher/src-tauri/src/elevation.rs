@@ -37,11 +37,7 @@ pub fn is_elevated() -> bool {
    unsafe { IsUserAnAdmin() != 0 }
 }
 
-/// Whether the signed-in user could elevate at all. A standard account that
-/// answers the prompt with another admin's credentials ends up running as that
-/// account while the game runs as this one - the account mismatch that refused
-/// every session. For those users there is no prompt to show: run as they are.
-/// Declared here rather than through windows-sys so no crate feature changes.
+// Declared here rather than through windows-sys so no crate feature changes.
 #[link(name = "advapi32")]
 extern "system" {
    fn AllocateAndInitializeSid(
@@ -93,6 +89,10 @@ fn token_is_admin(token: *mut core::ffi::c_void) -> bool {
    result != 0 && member != 0
 }
 
+/// Whether the signed-in user could elevate at all. A standard account that
+/// answers the prompt with another admin's credentials ends up running as that
+/// account while the game runs as this one - the account mismatch that refused
+/// every session. For those users there is no prompt to show: run as they are.
 fn can_elevate() -> bool {
    // The filtered token of an admin account carries BUILTIN\Administrators as a
    // deny-only group, so CheckTokenMembership on it answers false and the runas

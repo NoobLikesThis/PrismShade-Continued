@@ -356,8 +356,9 @@ export function installPreview(scene: string): void {
             }
             case "install_shaders": {
                const entries = (payload as { toInstall: ShaderToInstall[] }).toInstall;
-               const failed = failNextEffect ? [{ name: entries[0].name, reason: "Preview download failure" }] : [];
-               const installed = entries.slice(failNextEffect ? 1 : 0).map((entry) => effectPath({ name: entry.name, github_url: entry.githubUrl }));
+               const first = entries[0];
+               const failed = failNextEffect && first ? [{ name: first.name, reason: "Preview download failure" }] : [];
+               const installed = entries.slice(failNextEffect && first ? 1 : 0).map((entry) => effectPath({ name: entry.name, github_url: entry.githubUrl }));
                installed.forEach((path) => installedEffects.add(path));
                failNextEffect = false;
                return { installed, failed };
@@ -455,7 +456,7 @@ export function installPreview(scene: string): void {
                dlss = { ...dlss, feederDownloaded: true };
                return dlss;
             case "dlss5_download_neural":
-               dlss = { ...dlss, neuralDownloaded: true, missing: dlss.missing.filter((name) => name !== "nn") };
+               dlss = { ...dlss, neuralDownloaded: true, missing: dlss.missing.filter((name) => name !== "nvngx_dlssnr.dll") };
                return dlss;
             case "dlss5_download_runtimes":
                dlss = { ...dlss, runtimes: dlss.runtimes.map((file) => ({ ...file, present: true, detail: "Present" })), missing: [] };

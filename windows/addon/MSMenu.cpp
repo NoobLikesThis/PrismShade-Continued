@@ -720,6 +720,15 @@ const std::vector<UniformView> &cached_uniforms(effect_runtime *runtime, const s
    return inserted.first->second.uniforms;
 }
 
+// Arrays are listed by the runtime but not drawn by the drawer; they must not
+// make an effect look editable when its drawer would come up empty.
+bool has_editable_settings(const std::vector<UniformView> &uniforms)
+{
+   return std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
+      return !uniform.is_special && !uniform.annotations.hidden && uniform.array_length <= 1;
+   });
+}
+
 std::size_t component_count(const UniformView &uniform)
 {
    return std::min<std::size_t>(static_cast<std::size_t>(uniform.rows) * uniform.columns, kMaxComponents);
@@ -1446,7 +1455,8 @@ void import_effects(effect_runtime *runtime, const std::vector<fs::path> &files)
       }
 
       const fs::path target = folder / source.filename();
-      if (fs::exists(target)) {
+      std::error_code exists_error;
+      if (fs::exists(target, exists_error) && !exists_error) {
          present++;
          continue;
       }
@@ -2049,9 +2059,7 @@ void effect_menu(effect_runtime *runtime, const FrameData &frame, const Techniqu
    }
 
    const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
-   bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
-      return !uniform.is_special && !uniform.annotations.hidden;
-   });
+   bool has_settings = has_editable_settings(uniforms);
 
    // A second step, since a reset cannot be undone.
    if (ImGui::BeginMenu("Reset settings", has_settings)) {
@@ -2150,9 +2158,7 @@ void draw_effect_settings_drawer(effect_runtime *runtime, const TechniqueView &t
    } else {
       effects_drawn.insert(technique.effect_name);
       const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
-      bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
-         return !uniform.is_special && !uniform.annotations.hidden;
-      });
+      bool has_settings = has_editable_settings(uniforms);
 
       if (has_settings) {
          draw_effect_uniforms(runtime, uniforms);
@@ -2285,6 +2291,9 @@ bool skip_loading_disabled_effects(effect_runtime *runtime);
 void effect_list(effect_runtime *runtime, const FrameData &frame, bool master_detail)
 {
    MenuState &menu = state();
+   // The pointers are into this frame's cached techniques; the list can return
+   // before filling them, so a previous frame's rows must not survive here.
+   menu.effect_rows.clear();
    const bool active_only = menu.effect_filter == 0;
    const bool show_all = menu.effect_filter == 2;
    menu.show_all = show_all;
@@ -2973,9 +2982,7 @@ void draw_effect_inspector(effect_runtime *runtime, const FrameData &frame)
       ImGui::PopTextWrapPos();
    } else {
       const std::vector<UniformView> &uniforms = cached_uniforms(runtime, selected->effect_name);
-      bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
-         return !uniform.is_special && !uniform.annotations.hidden;
-      });
+      bool has_settings = has_editable_settings(uniforms);
       if (has_settings) {
          ImGui::PushID(selected->effect_name.c_str());
          ImGui::PushItemWidth(std::max(120.0f * dp, ImGui::GetContentRegionAvail().x * 0.52f));
@@ -3822,14 +3829,23 @@ void change_presets_folder(effect_runtime *runtime, const std::string &text)
 {
    MenuState &menu = state();
    Notice &notice = menu.folders_notice;
-   fs::path target = fs::u8path(text);
-   fs::path current = fs::u8path(current_preset_path(runtime));
-   std::error_code error;
-   std::string contents;
-
    if (text.empty()) {
       return;
    }
+
+   fs::path target;
+   fs::path current;
+
+   try {
+      target = fs::u8path(text);
+      current = fs::u8path(current_preset_path(runtime));
+   } catch (const std::exception &) {
+      show_notice(notice, "That is not a valid folder path.", true);
+      return;
+   }
+
+   std::error_code error;
+   std::string contents;
 
    bool is_preset_file = fs::is_regular_file(target, error) && read_preset(target, contents) == PresetCheck::ok;
 
@@ -5590,6 +5606,9 @@ void draw_simple_window(effect_runtime *runtime)
       const ULONGLONG cachedNow = GetTickCount64();
       if (!cachedValid || menu.frame_dirty || cachedNow - cachedAt >= 150) {
          cached = read_frame(runtime);
+         // Every row pointer in effect_rows pointed into the replaced frame's
+         // techniques vector.
+         menu.effect_rows.clear();
          cachedAt = cachedNow;
          cachedValid = true;
          menu.frame_dirty = false;
@@ -5838,13 +5857,24 @@ void draw_overlay(effect_runtime *runtime)
 
    // Frame-rate history and the depth status message only feed a visible
    // PrismShade window or the FPS badge; skip them while everything is closed.
+   static bool was_visible = false;
+
    if (ui_visible) {
+      if (!was_visible) {
+         menu.frame_stats.overlay.reset();
+         menu.frame_stats.game.reset();
+         menu.frame_stats.shown.reset();
+      }
+
+      was_visible = true;
       track_frames(runtime);
       if (keys.game_window != nullptr && keys.input_message != 0) {
          LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
          bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
          if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
       }
+   } else {
+      was_visible = false;
    }
    run_changed_shortcuts(runtime);
    couple_view_and_input(runtime);

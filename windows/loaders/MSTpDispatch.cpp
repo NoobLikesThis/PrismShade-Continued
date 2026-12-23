@@ -478,7 +478,11 @@ void probe_worker_factories(DWORD pid)
       | PROCESS_VM_READ, FALSE, pid);
    if (process == nullptr) { std::printf("POOL open-failed pid=%lu", pid); std::puts(""); return; }
    std::vector<std::uint8_t> handleBuffer;
-   if (!query_handles(process, handleBuffer)) { std::puts("POOL no-handles"); return; }
+   if (!query_handles(process, handleBuffer)) {
+      std::puts("POOL no-handles");
+      CloseHandle(process);
+      return;
+   }
    const auto *snapshot = reinterpret_cast<const HandleSnapshot *>(handleBuffer.data());
    const std::size_t count = entry_count(handleBuffer);
    HANDLE probe = CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1);
@@ -495,7 +499,11 @@ void probe_worker_factories(DWORD pid)
    std::printf("POOL ports=%zu\n", ports.size());
    const auto queryFactory =
       nt_api<NtQueryInformationWorkerFactoryFn>("NtQueryInformationWorkerFactory");
-   if (!queryFactory) { std::puts("POOL no-api"); return; }
+   if (!queryFactory) {
+      std::puts("POOL no-api");
+      CloseHandle(process);
+      return;
+   }
    for (std::size_t i = 0; i < count; ++i) {
       if (static_cast<int>(snapshot->Entries[i].ObjectTypeIndex) != factoryType) continue;
       // WORKER_FACTORY_QUERY_INFORMATION (0x0008) is the right the query needs;
@@ -580,6 +588,7 @@ void probe_worker_factories(DWORD pid)
       }
       CloseHandle(factory);
    }
+   CloseHandle(process);
 }
 // TP_DIRECT as the pool worker reads it: a TP_TASK header (callbacks pointer, NUMA
 // fields, list entry), then the lock, the completion list, and the callback at
@@ -660,56 +669,6 @@ static bool local_callbacks_template(std::uint64_t &callbacks)
    CloseThreadpoolIo(io);
    CloseHandle(file);
    return found;
-}
-
-bool find_pool_callbacks_template(HANDLE process, std::uint64_t &callbacks)
-{
-   MEMORY_BASIC_INFORMATION info{};
-   std::uintptr_t cursor = 0x10000;
-   // Bounded: the first 2 GB of committed private RW space is where pool
-   // assets live on every build measured, and the scan stops at the first hit.
-   const std::uintptr_t ceiling = 0x80000000;
-   std::vector<std::uint8_t> buffer(0x40);
-   while (cursor < ceiling) {
-      if (VirtualQueryEx(process, reinterpret_cast<LPCVOID>(cursor), &info,
-             sizeof(info)) != sizeof(info)) break;
-      const std::uintptr_t next = reinterpret_cast<std::uintptr_t>(info.BaseAddress)
-         + info.RegionSize;
-      const bool readable = info.State == MEM_COMMIT
-         && (info.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) != 0
-         && (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0
-         && info.Type == MEM_PRIVATE;
-      if (readable && info.RegionSize >= kTpDirectSize) {
-         std::uintptr_t at = reinterpret_cast<std::uintptr_t>(info.BaseAddress);
-         const std::uintptr_t end = next - kTpDirectSize;
-         for (; at < end; at += 8) {
-            SIZE_T got = 0;
-            if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(at),
-                   buffer.data(), 0x40, &got) || got != 0x40) break;
-            const auto q = [&](std::size_t offset) {
-               std::uint64_t value = 0;
-               std::memcpy(&value, buffer.data() + offset, sizeof(value));
-               return value;
-            };
-            const std::uint64_t taskCallbacks = q(0x00);
-            const std::uint64_t lock = q(0x20);
-            const std::uint64_t infoFlink = q(0x28);
-            const std::uint64_t infoBlink = q(0x30);
-            const std::uint64_t callback = q(0x38);
-            if (tp_in_module_range(taskCallbacks) && lock == 0
-                && tp_in_module_range(callback)
-                && ((infoFlink == at + 0x28 && infoBlink == at + 0x28)
-                   || (tp_in_module_range(infoFlink)
-                      && tp_in_module_range(infoBlink)))) {
-               callbacks = taskCallbacks;
-               return true;
-            }
-         }
-      }
-      if (next <= cursor) break;
-      cursor = next;
-   }
-   return false;
 }
 
 bool dispatch_via_direct_tp(HANDLE process, DWORD pid, void *stub,

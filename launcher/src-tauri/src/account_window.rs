@@ -59,9 +59,10 @@ pub async fn sign_in_with_roblox(app: &AppHandle) -> Result<RobloxAccount, Strin
    let mut retry_at = Instant::now();
 
    loop {
-      tauri::async_runtime::spawn_blocking(|| std::thread::sleep(POLL_INTERVAL))
-         .await
-         .map_err(|error| error.to_string())?;
+      if let Err(error) = tauri::async_runtime::spawn_blocking(|| std::thread::sleep(POLL_INTERVAL)).await {
+         close_login_window(app);
+         return Err(error.to_string());
+      }
 
       let Some(window) = app.get_webview_window(LOGIN_LABEL) else {
          return Err("Sign-in was closed before it finished.".to_string());
@@ -82,9 +83,17 @@ pub async fn sign_in_with_roblox(app: &AppHandle) -> Result<RobloxAccount, Strin
       }
       last_tried = Some(value.clone());
 
-      let lookup = tauri::async_runtime::spawn_blocking(move || roblox_account::lookup_authenticated_profile(&value))
-         .await
-         .map_err(|error| error.to_string())?;
+      let lookup = match tauri::async_runtime::spawn_blocking(move || {
+         roblox_account::lookup_authenticated_profile(&value)
+      })
+      .await
+      {
+         Ok(lookup) => lookup,
+         Err(error) => {
+            close_login_window(app);
+            return Err(error.to_string());
+         }
+      };
 
       match lookup {
          ProfileLookup::Ok { user_id, username, display_name } => {

@@ -27,7 +27,7 @@ import type { Game } from "./games";
 import { BootSplash } from "./components/BootSplash";
 import { Logo } from "./components/Logo";
 import { Backdrop } from "./components/Shader";
-import type { Page } from "./components/Sidebar";
+import type { Page } from "./page";
 import { TitleBar } from "./components/TitleBar";
 import { Captures } from "./pages/Captures";
 import { Diagnostics } from "./pages/Diagnostics";
@@ -79,20 +79,34 @@ const EMPTY_SESSION: SessionStatus = {
    reading: { stage: "idle", message: null },
 };
 
+function sameJson(a: unknown, b: unknown): boolean {
+   if (a === b) return true;
+   try {
+      return JSON.stringify(a) === JSON.stringify(b);
+   } catch {
+      return false;
+   }
+}
+
 function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T, () => void, string | null] {
    const [value, setValue] = useState<T>(initial);
    const [error, setError] = useState<string | null>(null);
    const loader = useRef(load);
+   const requestSeq = useRef(0);
 
    loader.current = load;
 
    const refresh = useCallback(() => {
+      const request = ++requestSeq.current;
       loader.current().then(
          (next) => {
-            setValue(next);
+            if (request !== requestSeq.current) return;
+            setValue((previous) => (sameJson(previous, next) ? previous : next));
             setError(null);
          },
-         (failure) => setError(String(failure)),
+         (failure) => {
+            if (request === requestSeq.current) setError(String(failure));
+         },
       );
    }, []);
 
@@ -111,6 +125,7 @@ function usePoll<T>(load: () => Promise<T>, intervalMs: number, initial: T): [T,
       window.addEventListener("focus", tick);
 
       return () => {
+         requestSeq.current += 1;
          window.clearInterval(timer);
          document.removeEventListener("visibilitychange", tick);
          window.removeEventListener("focus", tick);
@@ -129,6 +144,7 @@ export default function App() {
    const [name, setName] = useState<string | null>(null);
    const [account, setAccount] = useState<RobloxAccount | null>(null);
    const [accountBusy, setAccountBusy] = useState(false);
+   const accountBusyRef = useRef(false);
    const [accountError, setAccountError] = useState<string | null>(null);
    const [played, setPlayed] = useState<Game[]>([]);
    const [shaderFocus, setShaderFocus] = useState<string | null>(null);
@@ -173,7 +189,8 @@ export default function App() {
    }, []);
 
    const signIn = useCallback(async () => {
-      if (accountBusy) return;
+      if (accountBusyRef.current) return;
+      accountBusyRef.current = true;
       setAccountBusy(true);
       setAccountError(null);
       try {
@@ -183,9 +200,10 @@ export default function App() {
       } catch (failure) {
          setAccountError(String(failure));
       } finally {
+         accountBusyRef.current = false;
          setAccountBusy(false);
       }
-   }, [accountBusy, refreshPlayed]);
+   }, [refreshPlayed]);
 
    const signOut = useCallback(async () => {
       setAccountError(null);
@@ -250,17 +268,22 @@ export default function App() {
       }
 
       const media = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let rescanTimer = 0;
       const apply = () => {
          snowOverlay.current?.setEnabled(!!settings?.snow);
          snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches || !windowVisible);
+         window.clearTimeout(rescanTimer);
          if (settings?.snow && windowVisible) {
-            window.setTimeout(() => snowOverlay.current?.rescan(), 60);
+            rescanTimer = window.setTimeout(() => snowOverlay.current?.rescan(), 60);
          }
       };
 
       apply();
       media.addEventListener("change", apply);
-      return () => media.removeEventListener("change", apply);
+      return () => {
+         window.clearTimeout(rescanTimer);
+         media.removeEventListener("change", apply);
+      };
    }, [settingsLoaded, settings?.snow, settings?.animations, windowVisible]);
 
    useEffect(() => {
@@ -285,15 +308,21 @@ export default function App() {
 
    const change = useCallback((next: SettingsValues) => {
       const before = settingsRef.current;
+      settingsRef.current = next;
       setSettings(next);
       const seq = ++saveSeq.current;
 
       void saveSettings(next).then(
          (stored) => {
-            if (seq === saveSeq.current) setSettings(stored);
+            if (seq === saveSeq.current) {
+               settingsRef.current = stored;
+               setSettings(stored);
+               setSettingsError(null);
+            }
          },
          (failure) => {
             if (seq === saveSeq.current) {
+               settingsRef.current = before;
                setSettings(before);
                setSettingsError(`Settings could not be saved: ${String(failure)}`);
             }

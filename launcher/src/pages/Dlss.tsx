@@ -7,7 +7,7 @@ import {
    RiRefreshLine,
    RiSparklingLine,
 } from "@remixicon/react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
    chooseRuntimeFiles,
@@ -32,11 +32,16 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
    const [busy, setBusy] = useState("");
    const [message, setMessage] = useState("");
    const [error, setError] = useState("");
+   const busyRef = useRef(false);
 
    const load = useCallback(() => {
-      void dlss5Status(kitDir)
-         .then(setStatus)
-         .catch((reason) => setError(String(reason)));
+      void dlss5Status(kitDir).then(
+         (next) => {
+            setStatus(next);
+            setError("");
+         },
+         (reason) => setError(String(reason)),
+      );
    }, [kitDir]);
 
    useEffect(() => {
@@ -44,7 +49,8 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
    }, [load]);
 
    async function run(label: string, action: () => Promise<DlssStatus>, done: string) {
-      if (busy) return;
+      if (busyRef.current) return;
+      busyRef.current = true;
       setBusy(label);
       setError("");
       setMessage("");
@@ -54,15 +60,31 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
       } catch (reason) {
          setError(String(reason));
       } finally {
+         busyRef.current = false;
          setBusy("");
       }
    }
 
    async function addFiles() {
-      const paths = await chooseRuntimeFiles();
+      if (busyRef.current) return;
+      let paths: string[];
+      try {
+         paths = await chooseRuntimeFiles();
+      } catch (reason) {
+         setError(String(reason));
+         return;
+      }
 
       if (paths.length === 0) return;
       await run("Adding runtime files", () => dlss5AddFiles(paths, kitDir), "Runtime files added.");
+   }
+
+   async function openFolder() {
+      try {
+         await dlss5OpenFolder();
+      } catch (reason) {
+         setError(String(reason));
+      }
    }
 
    if (status === null) {
@@ -75,7 +97,13 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                </div>
             </header>
             {error ? (
-               <div className="banner banner--bad" role="alert">{error}</div>
+               <>
+                  <div className="banner banner--bad" role="alert">{error}</div>
+                  <button type="button" className="button" onClick={load}>
+                     <RiRefreshLine size={14} aria-hidden="true" />
+                     Try again
+                  </button>
+               </>
             ) : (
                <p className="muted" role="status">Reading the install…</p>
             )}
@@ -192,7 +220,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
                      </>
                   ) : null}
 
-                  <button className="button button--ghost" type="button" onClick={() => void dlss5OpenFolder()}>
+                  <button className="button button--ghost" type="button" onClick={() => void openFolder()}>
                      <RiFolderOpenLine size={15} aria-hidden="true" />
                      Open downloads
                   </button>
@@ -290,7 +318,7 @@ export function Dlss({ kitDir }: { kitDir: string | null }) {
          ) : null}
 
          <div className="dlss-links">
-            <button className="link" type="button" onClick={() => void dlss5OpenFolder()}>
+            <button className="link" type="button" onClick={() => void openFolder()}>
                {status.dir}
             </button>
             <button

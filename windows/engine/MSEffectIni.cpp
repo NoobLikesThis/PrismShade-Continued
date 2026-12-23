@@ -36,7 +36,15 @@ bool MSEffectIni::load(const std::filesystem::path &path, std::string *errors) {
    std::ostringstream contents;
    contents << stream.rdbuf();
 
-   return parse(contents.str());
+   if (!parse(contents.str())) {
+      if (errors != nullptr) {
+         *errors = "malformed line in '" + path.string() + "'";
+      }
+
+      return false;
+   }
+
+   return true;
 }
 
 bool MSEffectIni::save(const std::filesystem::path &path, std::string *errors) const {

@@ -95,13 +95,39 @@ std::string file_token(std::string name) {
    return name;
 }
 
-void write_file(const std::filesystem::path &path, const std::string &bytes) {
-   std::ofstream stream(path, std::ios::binary);
+bool parse_dimension(const char *text, uint32_t &value) {
+   if (text == nullptr || text[0] == '\0' || text[0] == '-') {
+      return false;
+   }
 
-   stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+   char *end = nullptr;
+   const unsigned long parsed = std::strtoul(text, &end, 10);
+   const bool whole_text = end != text && end != nullptr && *end == '\0';
+   const bool in_range = parsed >= 1 && parsed <= 65536;
+
+   if (!whole_text || !in_range) {
+      return false;
+   }
+
+   value = static_cast<uint32_t>(parsed);
+   return true;
 }
 
-void report(const MSEffectCompileResult &result, const std::filesystem::path &out) {
+bool write_file(const std::filesystem::path &path, const std::string &bytes) {
+   std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+
+   if (!stream) {
+      return false;
+   }
+
+   stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+
+   return static_cast<bool>(stream);
+}
+
+bool report(const MSEffectCompileResult &result, const std::filesystem::path &out) {
+   bool written = true;
+
    for (const std::pair<std::string, std::string> &definition : result.used_definitions) {
       std::printf("definition: %s=%s\n", definition.first.c_str(), definition.second.c_str());
    }
@@ -151,16 +177,31 @@ void report(const MSEffectCompileResult &result, const std::filesystem::path &ou
                   entry.second.bytecode.size());
 
       if (!out.empty()) {
-         std::filesystem::create_directories(out);
+         std::error_code error;
+         std::filesystem::create_directories(out, error);
+
+         if (error) {
+            std::fprintf(stderr, "could not create output directory: %s\n", error.message().c_str());
+            written = false;
+            continue;
+         }
+
          std::string token = file_token(entry.first);
 
-         write_file(out / (token + ".dxbc"), entry.second.bytecode);
+         if (!write_file(out / (token + ".dxbc"), entry.second.bytecode)) {
+            std::fprintf(stderr, "could not write %s\n", (out / (token + ".dxbc")).string().c_str());
+            written = false;
+         }
 
-         if (!entry.second.assembly.empty()) {
-            write_file(out / (token + ".asm"), entry.second.assembly);
+         if (!entry.second.assembly.empty()
+             && !write_file(out / (token + ".asm"), entry.second.assembly)) {
+            std::fprintf(stderr, "could not write %s\n", (out / (token + ".asm")).string().c_str());
+            written = false;
          }
       }
    }
+
+   return written;
 }
 
 }  // namespace
@@ -180,9 +221,15 @@ int main(int argc, char **argv) {
       std::string argument = argv[index];
 
       if (argument == "--width" && index + 1 < argc) {
-         request.buffer_width = static_cast<uint32_t>(std::strtoul(argv[++index], nullptr, 10));
+         if (!parse_dimension(argv[++index], request.buffer_width)) {
+            std::fprintf(stderr, "invalid --width (expected 1..65536)\n");
+            return 1;
+         }
       } else if (argument == "--height" && index + 1 < argc) {
-         request.buffer_height = static_cast<uint32_t>(std::strtoul(argv[++index], nullptr, 10));
+         if (!parse_dimension(argv[++index], request.buffer_height)) {
+            std::fprintf(stderr, "invalid --height (expected 1..65536)\n");
+            return 1;
+         }
       } else if (argument == "--include" && index + 1 < argc) {
          request.include_paths.emplace_back(argv[++index]);
       } else if (argument == "--define" && index + 1 < argc) {
@@ -240,7 +287,9 @@ int main(int argc, char **argv) {
          std::printf("included: %s\n", included.string().c_str());
       }
 
-      report(result, output_directory);
+      if (!report(result, output_directory)) {
+         return 1;
+      }
    }
 
    return 0;

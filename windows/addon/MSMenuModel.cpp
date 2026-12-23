@@ -840,6 +840,13 @@ void RateMeter::sample(double now, std::uint64_t total)
    }
 }
 
+void RateMeter::reset()
+{
+   readings_.clear();
+   history_.clear();
+   next_history_ = -1.0;
+}
+
 double RateMeter::rate() const
 {
    constexpr double kMinimumSpan = 0.25;

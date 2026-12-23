@@ -617,19 +617,25 @@ fn add_runtimes(paths: &[String]) -> Result<(), String> {
 // A journal entry is a string from a JSON file in the person's profile, so it is
 // data, not a path to follow. An entry resolves only when it lands inside the
 // folder it is supposed to be in. Canonicalizing first resolves `..`, junctions
-// and symlinks, so a crafted entry cannot step outside after the check.
+// and symlinks, so a crafted entry cannot step outside after the check. A target
+// whose parent folders do not exist yet resolves against its nearest existing
+// ancestor plus the remaining plain components.
 fn contained(path: &Path, root: &Path) -> Option<PathBuf> {
    let root = root.canonicalize().ok()?;
-   let resolved = match path.canonicalize() {
-      Ok(resolved) => resolved,
-      Err(_) => {
-         // The target may not exist yet (a file to restore or create), so the
-         // parent is what has to be real and contained.
-         let parent = path.parent()?.canonicalize().ok()?;
-         parent.join(path.file_name()?)
+   let mut current = path.to_path_buf();
+   let mut tail: Vec<std::ffi::OsString> = Vec::new();
+   loop {
+      if let Ok(resolved) = current.canonicalize() {
+         let mut resolved = resolved;
+         for part in tail.iter().rev() {
+            resolved.push(part);
+         }
+         return resolved.starts_with(&root).then_some(resolved);
       }
-   };
-   resolved.starts_with(&root).then_some(resolved)
+      let name = current.file_name()?.to_os_string();
+      tail.push(name);
+      current = current.parent()?.to_path_buf();
+   }
 }
 
 impl Journal {
@@ -672,6 +678,9 @@ impl Journal {
       };
 
       self.entries.push(JournalEntry { target: target_text, backup });
+      // Saved before the caller writes: a failed or interrupted install still
+      // leaves a journal that Remove can roll back.
+      self.save(root);
       Some(target)
    }
 }
@@ -796,14 +805,16 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
    if neural.is_file() {
       copy_journaled(&mut journal, &root, kit, &neural, &kit.join("winmm.dll"))?;
       let ini = kit.join("OptiScaler.ini");
-      if let Some(ini) = journal.remember(&root, kit, &ini) {
-         // A fresh OptiScaler reads what it knows and fills the rest; these are the two
-         // keys without which the neural pass is off.
-         let _ = fs::write(
-            &ini,
-            "[DlssNr]\nEnabled=true\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
-         );
-      }
+      let ini = journal
+         .remember(&root, kit, &ini)
+         .ok_or_else(|| format!("refusing to write outside the kit: {}", ini.display()))?;
+      // A fresh OptiScaler reads what it knows and fills the rest; these are the two
+      // keys without which the neural pass is off.
+      fs::write(
+         &ini,
+         "[DlssNr]\nEnabled=true\n\n[Upscalers]\nDx12Upscaler=dlss\n\n[ProcessFilter]\nTargetProcessName=auto\n",
+      )
+      .map_err(|error| format!("could not write {}: {error}", ini.display()))?;
    }
 
    for runtime in RUNTIMES {
@@ -825,16 +836,17 @@ pub fn install(kit: &Path) -> Result<DlssStatus, String> {
 
 pub fn remove(kit: &Path) -> Result<DlssStatus, String> {
    let root = root()?;
-   remove_journal(kit, &root);
+   remove_journal(kit, &root)?;
    Ok(status(Some(kit)))
 }
 
 // Undoes what install() wrote. An entry is followed only after it resolves
 // inside the kit (a target) or root\backup (a backup): the journal is a file the
 // person's own medium-integrity processes can edit.
-fn remove_journal(kit: &Path, root: &Path) {
+fn remove_journal(kit: &Path, root: &Path) -> Result<(), String> {
    let journal = Journal::load(root);
    let backups = root.join("backup");
+   let mut failures = Vec::new();
 
    for entry in journal.entries.iter().rev() {
       let Some(target) = contained(Path::new(&entry.target), kit) else {
@@ -844,18 +856,34 @@ fn remove_journal(kit: &Path, root: &Path) {
       match &entry.backup {
          Some(backup) => match contained(Path::new(backup), &backups).filter(|path| path.is_file()) {
             Some(backup) => {
-               let _ = fs::copy(backup, &target);
+               if let Err(error) = fs::copy(&backup, &target) {
+                  failures.push(format!("{}: {error}", target.display()));
+               }
             }
             None => eprintln!("dlss5: dropping journal backup outside {}: {backup}", backups.display()),
          },
          None => {
-            let _ = fs::remove_file(&target);
+            if let Err(error) = fs::remove_file(&target) {
+               if error.kind() != std::io::ErrorKind::NotFound {
+                  failures.push(format!("{}: {error}", target.display()));
+               }
+            }
          }
       }
    }
 
-   let _ = fs::remove_file(journal_path(root));
-   let _ = fs::remove_dir_all(backups);
+   if failures.is_empty() {
+      let _ = fs::remove_file(journal_path(root));
+      let _ = fs::remove_dir_all(backups);
+      Ok(())
+   } else {
+      // Keep the journal and backups so Remove can be pressed again once the
+      // file is released; reporting success here would pretend the kit is clean.
+      Err(format!(
+         "could not restore {} ({}); close anything holding the kit and press Remove again",
+         failures[0], failures.len()
+      ))
+   }
 }
 
 pub fn set_enabled(kit: &Path, enabled: bool) -> Result<DlssStatus, String> {
@@ -1097,9 +1125,12 @@ mod tests {
       assert!(contained(&root.join("sub/file.txt"), &root).is_some());
       // A file that does not exist yet is checked by its parent.
       assert!(contained(&root.join("sub/new.txt"), &root).is_some());
+      // Missing intermediate folders are plain components under the root.
+      assert!(contained(&root.join("deep/er/new.txt"), &root).is_some());
       assert!(contained(&base.join("outside.txt"), &root).is_none());
       assert!(contained(&root.join("sub/../sub/file.txt"), &root).is_some());
       assert!(contained(&root.join("..").join("outside.txt"), &root).is_none());
+      assert!(contained(&root.join("deep/../../outside.txt"), &root).is_none());
       let _ = fs::remove_dir_all(&base);
    }
 
@@ -1132,7 +1163,7 @@ mod tests {
       };
       journal.save(&root);
 
-      remove_journal(&kit, &root);
+      remove_journal(&kit, &root).unwrap();
 
       assert!(outside.is_file(), "a file outside the kit was deleted");
       assert_eq!(fs::read_to_string(kit.join("engine.ini")).unwrap(), "original");
@@ -1141,6 +1172,36 @@ mod tests {
          "current",
          "a target whose backup is outside the backup folder was deleted"
       );
+      assert!(!journal_path(&root).exists());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn a_recorded_change_is_in_the_journal_before_the_write_and_a_blocked_restore_keeps_it() {
+      let base = scratch("journal-durable");
+      let kit = base.join("kit");
+      let root = base.join("dlss5");
+      fs::create_dir_all(&kit).unwrap();
+      fs::write(kit.join("engine.ini"), "original").unwrap();
+
+      let mut journal = Journal::load(&root);
+      let target = journal.remember(&root, &kit, &kit.join("engine.ini")).unwrap();
+      fs::write(&target, "changed").unwrap();
+
+      let saved = Journal::load(&root);
+      assert_eq!(saved.entries.len(), 1);
+      assert_eq!(fs::read_to_string(&kit.join("engine.ini")).unwrap(), "changed");
+
+      // A target that cannot be overwritten keeps the journal so Remove can retry.
+      fs::remove_file(kit.join("engine.ini")).unwrap();
+      fs::create_dir_all(kit.join("engine.ini")).unwrap();
+      assert!(remove_journal(&kit, &root).is_err());
+      assert!(journal_path(&root).exists());
+      assert!(kit.join("engine.ini").is_dir());
+
+      fs::remove_dir_all(kit.join("engine.ini")).unwrap();
+      remove_journal(&kit, &root).unwrap();
+      assert_eq!(fs::read_to_string(kit.join("engine.ini")).unwrap(), "original");
       assert!(!journal_path(&root).exists());
       let _ = fs::remove_dir_all(&base);
    }

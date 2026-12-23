@@ -374,6 +374,10 @@ public:
 
    void sample(double now, std::uint64_t total);
 
+   // Drops every sample and the history graph, for a meter whose caller was
+   // hidden for a while; the next sample starts a fresh window.
+   void reset();
+
    // Negative until the samples span a quarter of a second.
    double rate() const;
 

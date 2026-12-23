@@ -5,6 +5,7 @@
 #include "MSEffectCompiler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -209,6 +210,9 @@ void compile_into(const MSEffectCompileRequest &request, MSEffectCompileResult &
    bool preprocessed = preprocessor.append_file(request.source_file);
 
    append_error(result.errors, preprocessor.errors());
+   if (!preprocessed && result.errors.empty()) {
+      append_error(result.errors, "error: could not open '" + request.source_file.string() + "'");
+   }
    result.included_files = preprocessor.included_files();
    std::sort(result.included_files.begin(), result.included_files.end());
 
@@ -330,16 +334,51 @@ MSEffectCompileResult ms_effect_compile(const MSEffectCompileRequest &request) {
 namespace {
 
 constexpr size_t kCompilerStackBytes = 64u * 1024u * 1024u;
+constexpr DWORD kCompilerTimeoutMs = 30000;
 
+// The request lives in the heap job instead of on the caller's stack: a
+// timed-out worker may still be reading it after the caller returns. The
+// worker holds a reference to this module until it exits, so an abandoned
+// thread cannot execute unmapped code if the host unloads the engine.
 struct StackJob {
-   const MSEffectCompileRequest *request;
-   MSEffectCompileResult *result;
+   MSEffectCompileRequest request;
+   MSEffectCompileResult result;
+   std::atomic<int> state{0};  // 0 running, 1 finished, 2 abandoned
+   HMODULE module = nullptr;
 };
 
 unsigned __stdcall run_stack_job(void *argument) {
    StackJob *job = static_cast<StackJob *>(argument);
 
-   *job->result = ms_effect_compile(*job->request);
+   try {
+      job->result = ms_effect_compile(job->request);
+   } catch (const std::bad_alloc &) {
+      job->result = MSEffectCompileResult{};
+      job->result.success = false;
+      job->result.errors = "error: ran out of memory while compiling the effect\n";
+   } catch (const std::exception &failure) {
+      job->result = MSEffectCompileResult{};
+      job->result.success = false;
+      job->result.errors = std::string("error: internal compiler error: ") + failure.what() + "\n";
+   } catch (...) {
+      job->result = MSEffectCompileResult{};
+      job->result.success = false;
+      job->result.errors = "error: internal compiler error\n";
+   }
+
+   int running = 0;
+
+   if (!job->state.compare_exchange_strong(running, 1, std::memory_order_acq_rel)) {
+      // The caller timed out and abandoned the job; reclaim it and exit through
+      // the module reference taken before the thread was started. Exiting here
+      // never returns into code a host could unload after the last reference.
+      HMODULE module = job->module;
+      delete job;
+
+      if (module != nullptr) {
+         FreeLibraryAndExitThread(module, 0);
+      }
+   }
 
    return 0;
 }
@@ -347,23 +386,75 @@ unsigned __stdcall run_stack_job(void *argument) {
 }  // namespace
 
 MSEffectCompileResult ms_effect_compile_on_large_stack(const MSEffectCompileRequest &request) {
-   MSEffectCompileResult result;
-   StackJob job = {&request, &result};
+   MSEffectCompileResult timeout_result;
+
+   std::unique_ptr<StackJob> job;
+   try {
+      job = std::make_unique<StackJob>();
+      job->request = request;
+   } catch (const std::bad_alloc &) {
+      timeout_result.errors = "error: ran out of memory while preparing the compiler job\n";
+      return timeout_result;
+   }
+
+   HMODULE module = nullptr;
+   bool referenced = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                                        reinterpret_cast<LPCWSTR>(&run_stack_job), &module) != FALSE;
+   job->module = referenced ? module : nullptr;
+
    // _beginthreadex reserves the stack and commits pages as they are used, so
    // the 64 MiB costs address space, not memory.
    uintptr_t thread = _beginthreadex(nullptr, static_cast<unsigned>(kCompilerStackBytes), run_stack_job,
-                                     &job, 0, nullptr);
+                                     job.get(), 0, nullptr);
 
    if (thread == 0) {
-      result.errors = "error: could not start a compiler thread\n";
+      if (job->module != nullptr) {
+         FreeLibrary(job->module);
+      }
+      timeout_result.errors = "error: could not start a compiler thread\n";
+
+      return timeout_result;
+   }
+
+   HANDLE handle = reinterpret_cast<HANDLE>(thread);
+   const DWORD wait = WaitForSingleObject(handle, kCompilerTimeoutMs);
+   StackJob *raw = job.release();
+
+   if (wait == WAIT_OBJECT_0) {
+      CloseHandle(handle);
+      HMODULE job_module = raw->module;
+      MSEffectCompileResult result = std::move(raw->result);
+      delete raw;
+      if (job_module != nullptr) {
+         FreeLibrary(job_module);
+      }
+      return result;
+   }
+
+   // The worker publishes state 1 immediately before returning. If it already
+   // did, the job is ours to read and delete; if it is still running, state 2
+   // tells the worker to delete it when (if) it finishes.
+   const int previous = raw->state.exchange(2, std::memory_order_acq_rel);
+
+   if (previous == 1) {
+      // The worker has finished its work and is only returning from the thread
+      // entry point; let it leave our code before releasing the module.
+      WaitForSingleObject(handle, INFINITE);
+      CloseHandle(handle);
+      HMODULE job_module = raw->module;
+      MSEffectCompileResult result = std::move(raw->result);
+      delete raw;
+
+      if (job_module != nullptr) {
+         FreeLibrary(job_module);
+      }
 
       return result;
    }
 
-   WaitForSingleObject(reinterpret_cast<HANDLE>(thread), INFINITE);
-   CloseHandle(reinterpret_cast<HANDLE>(thread));
-
-   return result;
+   CloseHandle(handle);
+   timeout_result.errors = "error: the effect compiler timed out\n";
+   return timeout_result;
 }
 
 bool ms_effect_pass_renders_to(const reshadefx::pass &pass, const std::string &texture_name) {

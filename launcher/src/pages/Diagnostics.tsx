@@ -251,27 +251,38 @@ export function topError(parsed: ParsedLine[]): string | null {
    return last?.text ?? null;
 }
 
+// A fresh install has no logs until a session runs once; those are not errors.
+function isExpectedLogAbsent(reason: unknown): boolean {
+   const text = String(reason);
+   return text.includes("no injector log yet") || text.includes("no overlay log yet") || text.includes("Choose the kit folder first.");
+}
+
 export function Diagnostics({ kit, roblox, session, offsets, statusError = null, onRefresh, onKitChanged }: DiagnosticsProps) {
    const [lines, setLines] = useState<string[]>([]);
    const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
+   const [loadError, setLoadError] = useState<string | null>(null);
    const [copied, setCopied] = useState(false);
    const follow = useRef(true);
+   const loadSeq = useRef(0);
+   const copiedTimer = useRef(0);
 
    useEffect(() => {
       let current = true;
 
-      const load = () =>
-         Promise.all([
-            readLog(LINES).catch(() => [] as string[]),
-            readOverlayLog(LINES).catch(() => [] as string[]),
-         ]).then(([next, overlay]) => {
-            if (current) {
-               setLines(next);
-               setOverlayLines(overlay);
-               setProblem(null);
-            }
-         }).catch((failure: unknown) => current && setProblem(String(failure)));
+      const load = () => {
+         const request = ++loadSeq.current;
+         void Promise.allSettled([readLog(LINES), readOverlayLog(LINES)]).then(([injector, overlay]) => {
+            if (!current || request !== loadSeq.current) return;
+            setLines(injector.status === "fulfilled" ? injector.value : []);
+            setOverlayLines(overlay.status === "fulfilled" ? overlay.value : []);
+            const failure =
+               [injector, overlay]
+                  .filter((result): result is PromiseRejectedResult => result.status === "rejected" && !isExpectedLogAbsent(result.reason))
+                  .map((result) => String(result.reason))[0] ?? null;
+            setLoadError(failure);
+         });
+      };
 
       void load();
 
@@ -285,11 +296,14 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
 
       return () => {
          current = false;
+         loadSeq.current += 1;
          window.clearInterval(timer);
          document.removeEventListener("visibilitychange", tick);
          window.removeEventListener("focus", tick);
       };
    }, []);
+
+   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
    // The log lives in the page's scroll pane, so the tail is followed by moving
    // that pane - and only while the reader is already at its bottom.
@@ -297,7 +311,7 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
       const pane = document.querySelector<HTMLElement>(".main");
 
       if (pane !== null && follow.current) pane.scrollTop = pane.scrollHeight;
-   }, [lines]);
+   }, [lines, overlayLines]);
 
    useEffect(() => {
       const pane = document.querySelector<HTMLElement>(".main");
@@ -371,7 +385,8 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
             if (!ok) throw new Error("the clipboard is not available");
          }
          setCopied(true);
-         window.setTimeout(() => setCopied(false), 1400);
+         window.clearTimeout(copiedTimer.current);
+         copiedTimer.current = window.setTimeout(() => setCopied(false), 1400);
       } catch (failure) {
          setProblem(`Could not copy the log: ${String(failure)}`);
       }
@@ -428,6 +443,7 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
          </div>
 
          {problem !== null ? <p className="banner banner--bad" role="alert">{problem}</p> : null}
+         {loadError !== null ? <p className="banner banner--bad" role="alert">Could not read logs: {loadError}</p> : null}
          {statusError !== null ? <p className="banner banner--bad" role="alert">Status check failed: {statusError}</p> : null}
          {overlayError !== null && !session.running.overlay ? (
             <p className="banner banner--bad">Overlay error: {overlayError}</p>

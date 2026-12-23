@@ -8,6 +8,8 @@
 //   depth_test.fx    the supplied depth buffer as the DEPTH semantic
 
 #include "MSEffectRuntime.h"
+#include "MSEffectIni.h"
+#include "MSImage.h"
 
 #include <wrl/client.h>
 
@@ -602,6 +604,14 @@ int main(int argc, char **argv) {
       check(find_uniform(runtime, "fov_test.fx", "VERTICAL_FOV", fov_handle), "FOV uniform found");
       check(runtime.get_uniform_bytes(fov_handle, &stored, sizeof(stored)) && stored == 70.0f,
             "the uniform store keeps the author's value");
+      {
+         const std::uint32_t oversized[2] = {1u, 2u};
+         check(!runtime.set_uniform_bytes(fov_handle, oversized, sizeof(oversized)),
+               "a uniform write larger than the uniform is refused");
+         float after = 0.0f;
+         check(runtime.get_uniform_bytes(fov_handle, &after, sizeof(after)) && after == 70.0f,
+               "the refused uniform write left the stored value alone");
+      }
 
       runtime.set_measured_fov(false);
       context->ClearRenderTargetView(color_view.Get(), clear_color);
@@ -691,6 +701,45 @@ int main(int argc, char **argv) {
    check(runtime.effects_ready(), "effects ready after reload");
 
    runtime.shutdown();
+
+   // --- malformed INI and image limits ---
+   {
+      std::ofstream malformed("malformed.ini", std::ios::binary | std::ios::trunc);
+      malformed << "[missing close\n";
+      malformed.close();
+      MSEffectIni ini;
+      std::string ini_errors;
+      check(!ini.load("malformed.ini", &ini_errors) && !ini_errors.empty(),
+            "a malformed preset line fails with a diagnostic");
+      std::error_code ignored;
+      std::filesystem::remove("malformed.ini", ignored);
+
+      const std::filesystem::path unicode_name = std::filesystem::path(L"caf\u00e9-image.ppm");
+      {
+         std::ofstream image(unicode_name, std::ios::binary | std::ios::trunc);
+         image << "P6\n2 2\n255\n" << std::string(12, '\x7f');
+      }
+      std::vector<uint8_t> pixels;
+      std::string image_errors;
+      int image_width = 0;
+      int image_height = 0;
+      check(ms_load_image_rgba8(unicode_name, image_width, image_height, pixels, &image_errors)
+            && image_width == 2 && image_height == 2 && pixels.size() == 16,
+            "a texture loads through a non-ASCII path");
+      std::filesystem::remove(unicode_name, ignored);
+
+      const std::filesystem::path huge_name = "huge-header.ppm";
+      {
+         std::ofstream image(huge_name, std::ios::binary | std::ios::trunc);
+         image << "P6\n20000 10\n255\n";
+      }
+      pixels.clear();
+      image_errors.clear();
+      check(!ms_load_image_rgba8(huge_name, image_width, image_height, pixels, &image_errors)
+            && pixels.empty() && !image_errors.empty(),
+            "an oversized image header is refused before decoding");
+      std::filesystem::remove(huge_name, ignored);
+   }
 
    if (argc >= 3) {
       MSEffectRuntime shipped;

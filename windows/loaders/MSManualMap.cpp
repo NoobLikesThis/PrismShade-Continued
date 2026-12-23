@@ -1032,7 +1032,8 @@ bool headers_in_file(const std::vector<std::uint8_t> &image, const IMAGE_NT_HEAD
       return false;
    const auto *candidate = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(image.data() + ntOffset);
    if (candidate->Signature != IMAGE_NT_SIGNATURE
-      || candidate->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
+      || candidate->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64
+      || candidate->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
       return false;
    const std::size_t sectionTable = ntOffset + sizeof(IMAGE_NT_HEADERS64);
    if (static_cast<std::size_t>(candidate->FileHeader.NumberOfSections)
@@ -1757,8 +1758,13 @@ bool install_tls(HANDLE process, DWORD pid, std::uint64_t remoteBase,
    IMAGE_TLS_DIRECTORY64 tls{};
    std::memcpy(&tls, image.data() + dir.VirtualAddress, sizeof(tls));
 
+   // The image vector is already relocated onto remoteBase, so the TLS
+   // directory's VAs name the remote image; resolve against remoteBase first.
+   // The preferred-base form stays as a fallback for a directory whose fields
+   // had no relocation entries.
    const std::uint64_t preferred = nt.OptionalHeader.ImageBase;
-   const auto rva_of = [preferred](std::uint64_t address) -> std::uint64_t {
+   const auto rva_of = [preferred, remoteBase, imageBytes = image.size()](std::uint64_t address) -> std::uint64_t {
+      if (address >= remoteBase && address - remoteBase < imageBytes) return address - remoteBase;
       return address >= preferred ? address - preferred : ~0ull;
    };
    std::size_t templateSize = 0;
@@ -1861,12 +1867,16 @@ bool install_tls(HANDLE process, DWORD pid, std::uint64_t remoteBase,
          MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
       if (block == nullptr) continue;
       if (templateSize != 0
-         && !write_remote(process, block, image.data() + templateRva, templateSize))
+         && !write_remote(process, block, image.data() + templateRva, templateSize)) {
+         VirtualFreeEx(process, block, 0, MEM_RELEASE);
          continue;
+      }
       const std::uint64_t value = reinterpret_cast<std::uint64_t>(block);
       if (write_remote(process, reinterpret_cast<void *>(static_cast<std::uintptr_t>(at)),
              &value, sizeof(value)))
          ++installed;
+      else
+         VirtualFreeEx(process, block, 0, MEM_RELEASE);
    }
    log("MANUALMAP tls index=%lu block=0x%llx threads=%zu installed=%zu\n",
       static_cast<unsigned long>(index),
@@ -1921,7 +1931,9 @@ bool remote_export_address(DWORD pid, const wchar_t *module, const char *name, D
    if (!ReadProcessMemory(process.get(), reinterpret_cast<LPCVOID>(base), head, sizeof(head), &got)
       || got < 0x100) return false;
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(head);
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0xF00) return false;
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+       || static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > sizeof(head))
+      return false;
    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(head + dos->e_lfanew);
    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
    const DWORD exportRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
@@ -2751,12 +2763,15 @@ static void log_thread_rips(HANDLE process, const wchar_t *when)
 static DWORD64 remote_image_size(HANDLE process, DWORD64 base, DWORD64 fallback)
 {
    if (process == nullptr || base == 0) return fallback;
-   std::uint8_t headers[0x200]{};
+   std::uint8_t headers[0x400]{};
    SIZE_T got = 0;
    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base), headers, sizeof(headers), &got)
        || got != sizeof(headers)) return fallback;
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(headers);
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1F0) return fallback;
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE
+       || dos->e_lfanew <= 0
+       || static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > sizeof(headers))
+      return fallback;
    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(headers + dos->e_lfanew);
    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage < 0x10000) return fallback;
    return nt->OptionalHeader.SizeOfImage;
@@ -3281,13 +3296,14 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
       // PE identity against ours before trusting a translated RVA.
       Handle reader(OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
       const std::uintptr_t remoteDxgi = remote_module_base(pid, L"dxgi.dll");
-      std::uint8_t remotePe[0x200]{};
+      std::uint8_t remotePe[0x400]{};
       SIZE_T got = 0;
       if (reader && remoteDxgi && ReadProcessMemory(reader.get(),
              reinterpret_cast<LPCVOID>(remoteDxgi), remotePe, sizeof(remotePe), &got)
           && got == sizeof(remotePe)) {
          const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(remotePe);
-         const auto *remoteNt = (dos->e_lfanew > 0 && dos->e_lfanew < 0x1F0)
+         const auto *remoteNt = (dos->e_lfanew > 0
+            && static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= sizeof(remotePe))
             ? reinterpret_cast<const IMAGE_NT_HEADERS64 *>(remotePe + dos->e_lfanew) : nullptr;
          unsigned long remoteStamp = 0, localStamp = 0, remoteSize = 0, localSize = 0;
          if (remoteNt && remoteNt->Signature == IMAGE_NT_SIGNATURE) {
@@ -3310,7 +3326,9 @@ bool resolve_remote_hook_targets(DWORD pid, DWORD64 out[5])
                if (systemFile && ReadFile(systemFile.get(), headers, sizeof(headers),
                       &headerBytes, nullptr) && headerBytes > 0x200) {
                   const auto *systemDos = reinterpret_cast<const IMAGE_DOS_HEADER *>(headers);
-                  const auto *systemNt = (systemDos->e_lfanew > 0 && systemDos->e_lfanew < 0x3F0)
+                  const auto *systemNt = (systemDos->e_lfanew > 0
+                     && static_cast<std::size_t>(systemDos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64)
+                        <= sizeof(headers))
                      ? reinterpret_cast<const IMAGE_NT_HEADERS64 *>(
                         headers + systemDos->e_lfanew)
                      : nullptr;
@@ -3362,12 +3380,14 @@ bool image_identity(HANDLE process, DWORD64 base, std::uint32_t *stamp,
    std::uint32_t *imageSize)
 {
    if (process == nullptr || base == 0) return false;
-   std::uint8_t headers[0x200]{};
+   std::uint8_t headers[0x400]{};
    SIZE_T got = 0;
    if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(base)),
           headers, sizeof(headers), &got) || got != sizeof(headers)) return false;
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(headers);
-   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1F0)
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE
+       || dos->e_lfanew <= 0
+       || static_cast<std::size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) > sizeof(headers))
       return false;
    const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(headers + dos->e_lfanew);
    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
@@ -7149,9 +7169,15 @@ bool manual_map_bringup_stub(DWORD pid)
                      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(bridge)));
                } else {
                   log("MANUALMAP loadlib bring-up no-export\n");
+                  VirtualFreeEx(process.get(), bridge, 0, MEM_RELEASE);
+                  VirtualFreeEx(process.get(), argPage, 0, MEM_RELEASE);
+                  return false;
                }
             } else {
                log("MANUALMAP loadlib bring-up arg-write-failed\n");
+               VirtualFreeEx(process.get(), bridge, 0, MEM_RELEASE);
+               VirtualFreeEx(process.get(), argPage, 0, MEM_RELEASE);
+               return false;
             }
             // The host resolves the bridge through this file: the mapper's own
             // table only exists in the process that did the map.
@@ -7162,6 +7188,8 @@ bool manual_map_bringup_stub(DWORD pid)
             log("MANUALMAP loadlib bring-up refused chain=%u bridge=%p arg=%p\n",
                haveChain ? 1U : 0U, reinterpret_cast<void *>(bridge),
                reinterpret_cast<void *>(argPage));
+            if (bridge != nullptr) VirtualFreeEx(process.get(), bridge, 0, MEM_RELEASE);
+            if (argPage != nullptr) VirtualFreeEx(process.get(), argPage, 0, MEM_RELEASE);
             return false;
          }
          return true;
@@ -7547,6 +7575,18 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
       log("DISGUISE map-failed status=0x%x\n", static_cast<unsigned>(status));
       return false;
    }
+   // Any refusal below must hand the borrowed view back: a failed map that
+   // leaves the host image mapped in the client leaks the view for the session.
+   struct MappedView {
+      HANDLE process = nullptr;
+      void *base = nullptr;
+      bool keep = false;
+      MappedView(HANDLE processValue, void *baseValue) : process(processValue), base(baseValue) {}
+      ~MappedView()
+      {
+         if (!keep && process != nullptr && base != nullptr) nt::NtUnmapViewOfSection(process, base);
+      }
+   } mappedView(process.get(), base);
 
    std::ifstream stub(stubPath, std::ios::binary);
    if (!stub) { log("DISGUISE stub-open-failed\n"); return false; }
@@ -7605,7 +7645,9 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
       const DWORD size = sec.Misc.VirtualSize != 0
          ? sec.Misc.VirtualSize : sec.SizeOfRawData;
       if (size == 0) continue;
-      if (sec.VirtualAddress >= viewSize || size > viewSize - sec.VirtualAddress) {
+      if (sec.VirtualAddress >= nt.OptionalHeader.SizeOfImage
+         || size > nt.OptionalHeader.SizeOfImage - sec.VirtualAddress
+         || sec.VirtualAddress >= viewSize || size > viewSize - sec.VirtualAddress) {
          log("DISGUISE section-out-of-view index=%u va=0x%lx size=0x%lx view=0x%llx\n",
             static_cast<unsigned>(index), static_cast<unsigned long>(sec.VirtualAddress),
             static_cast<unsigned long>(size),
@@ -7634,6 +7676,7 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
          log("DISGUISE header-protect-failed err=%lu\n", GetLastError());
    }
    *outBase = reinterpret_cast<std::uintptr_t>(base);
+   mappedView.keep = true;
    log("DISGUISE base=0x%llx host=%ls image=0x%x\n",
       static_cast<unsigned long long>(mapped), hostPath.c_str(),
       static_cast<unsigned>(nt.OptionalHeader.SizeOfImage));
@@ -7708,7 +7751,7 @@ static DWORD64 probe_local_present_rva()
       // proxy beside the injector) and the offset would be read against the
       // wrong file in the client.
       if (present != nullptr && owning_module(present) == dxgi) {
-         std::uint8_t headers[0x200]{};
+         std::uint8_t headers[0x400]{};
          SIZE_T loaded = 0;
          if (ReadProcessMemory(GetCurrentProcess(), dxgi, headers, sizeof(headers), &loaded)
              && loaded == sizeof(headers)) {

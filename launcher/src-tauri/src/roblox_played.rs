@@ -43,9 +43,23 @@ static FAILED_LOOKUPS: Mutex<Vec<(u64, Instant)>> = Mutex::new(Vec::new());
 static RECENT_CACHE: Mutex<Option<(Instant, RecentGames)>> = Mutex::new(None);
 // Successful metadata (and thumbnails) per universe, kept across page loads.
 static META_CACHE: OnceLock<Mutex<HashMap<u64, CachedMeta>>> = OnceLock::new();
+// Parsed visits per player log, keyed by path and invalidated by size/mtime so
+// an unchanged log is not read and parsed again on every refresh.
+static LOG_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedLog>>> = OnceLock::new();
 
 fn meta_cache() -> &'static Mutex<HashMap<u64, CachedMeta>> {
    META_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[derive(Clone)]
+struct CachedLog {
+   len: u64,
+   modified: Option<SystemTime>,
+   visits: Vec<Visit>,
+}
+
+fn log_cache() -> &'static Mutex<HashMap<PathBuf, CachedLog>> {
+   LOG_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -411,14 +425,30 @@ fn player_logs(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn visits_in_logs(folder: &Path) -> Vec<Visit> {
+   let paths = player_logs(folder);
    let mut visits = Vec::new();
 
-   for path in player_logs(folder) {
-      let Ok(bytes) = fs::read(&path) else {
-         continue;
-      };
+   {
+      let mut cache = log_cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+      cache.retain(|path, _| paths.contains(path));
 
-      visits.extend(visits_in(&String::from_utf8_lossy(&bytes)));
+      for path in &paths {
+         let Ok(metadata) = fs::metadata(path) else { continue };
+         let len = metadata.len();
+         let modified = metadata.modified().ok();
+
+         if let Some(cached) = cache.get(path) {
+            if cached.len == len && cached.modified == modified {
+               visits.extend(cached.visits.iter().cloned());
+               continue;
+            }
+         }
+
+         let Ok(bytes) = fs::read(path) else { continue };
+         let parsed = visits_in(&String::from_utf8_lossy(&bytes));
+         visits.extend(parsed.iter().cloned());
+         cache.insert(path.clone(), CachedLog { len, modified, visits: parsed });
+      }
    }
 
    visits
@@ -786,6 +816,29 @@ mod tests {
       assert_eq!(history.games.len(), 1);
       assert_eq!(history.games[0].place_id, 100);
       assert!(!folder.join("history.json.partial").exists());
+      let _ = fs::remove_dir_all(&folder);
+   }
+
+   #[test]
+   fn an_unchanged_log_is_reused_and_an_appended_one_is_reread() {
+      let folder = scratch("log-cache");
+      let logs = folder.join("logs");
+      let lines: Vec<&str> = SESSION.lines().collect();
+      fs::create_dir_all(&logs).unwrap();
+      let path = logs.join("0.740_Player_a_last.log");
+      fs::write(&path, lines[..4].join("\n")).unwrap();
+
+      assert_eq!(visits_in_logs(&logs).len(), 1);
+      assert_eq!(visits_in_logs(&logs).len(), 1, "the cached parse gives the same visits");
+
+      let mut grown = lines[..4].join("\n");
+      grown.push('\n');
+      grown.push_str(&lines[8..].join("\n"));
+      fs::write(&path, grown).unwrap();
+
+      let visits = visits_in_logs(&logs);
+      assert_eq!(visits.len(), 2);
+      assert_eq!(visits[1].game.place_id, 200);
       let _ = fs::remove_dir_all(&folder);
    }
 

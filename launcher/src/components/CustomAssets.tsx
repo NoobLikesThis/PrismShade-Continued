@@ -103,6 +103,10 @@ export function CustomAssets() {
       };
    }, [fontPreview]);
 
+   function reloadStatus() {
+      void customizationStatus().then(setStatus, () => undefined);
+   }
+
    async function choose(kind: CustomAssetKind) {
       if (busy !== null) return;
       setProblem(null);
@@ -119,7 +123,7 @@ export function CustomAssets() {
          setStatus(await setCustomAsset(kind, path));
       } catch (failure) {
          setProblem(String(failure));
-         setStatus(await customizationStatus().catch(() => null));
+         reloadStatus();
       } finally {
          setBusy(null);
       }
@@ -133,7 +137,7 @@ export function CustomAssets() {
          setStatus(await clearCustomAsset(kind));
       } catch (failure) {
          setProblem(String(failure));
-         setStatus(await customizationStatus().catch(() => null));
+         reloadStatus();
       } finally {
          setBusy(null);
       }
@@ -147,7 +151,7 @@ export function CustomAssets() {
          setStatus(await applyCustomizations());
       } catch (failure) {
          setProblem(String(failure));
-         setStatus(await customizationStatus().catch(() => null));
+         reloadStatus();
       } finally {
          setBusy(null);
       }

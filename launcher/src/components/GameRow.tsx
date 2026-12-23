@@ -23,10 +23,9 @@ export function GameRow({ title, meta, games, onPlay, busyPlaceId = null, blocke
    const measure = useCallback(() => {
       const node = scroller.current;
       if (node === null) return;
-      setEdges({
-         left: node.scrollLeft > 2,
-         right: node.scrollLeft + node.clientWidth < node.scrollWidth - 2,
-      });
+      const left = node.scrollLeft > 2;
+      const right = node.scrollLeft + node.clientWidth < node.scrollWidth - 2;
+      setEdges((previous) => (previous.left === left && previous.right === right ? previous : { left, right }));
    }, []);
 
    useEffect(() => {

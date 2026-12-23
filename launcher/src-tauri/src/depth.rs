@@ -4,9 +4,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
 // The host binary and the stub image it maps.  Both live in the kit folder.
 const HOST: &str = "prismshade-injector.exe";
 const STUB: &str = "graphics_cache.dll";
@@ -41,10 +38,8 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(120);
 // resumes the same thread instead of racing a second one in.
 const PAUSE_POLL: Duration = Duration::from_millis(200);
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-   fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
+fn disguise_path() -> PathBuf {
+   choose_disguise(&crate::control::system_directory())
 }
 
 fn choose_disguise(system_dir: &Path) -> PathBuf {
@@ -55,26 +50,6 @@ fn choose_disguise(system_dir: &Path) -> PathBuf {
       }
    }
    system_dir.join(DISGUISE)
-}
-
-fn disguise_path() -> PathBuf {
-   #[cfg(windows)]
-   let system_dir = {
-      let mut buffer = [0u16; 260];
-      let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-      if length > 0 && length < buffer.len() {
-         PathBuf::from(String::from_utf16_lossy(&buffer[..length]))
-      } else {
-         std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("System32")
-      }
-   };
-   #[cfg(not(windows))]
-   let system_dir = PathBuf::from(r"C:\Windows\System32");
-   choose_disguise(&system_dir)
 }
 
 
@@ -310,6 +285,12 @@ fn supervise(kit_dir: &Path) {
          None => roblox_pid(&mut system),
       };
       let requested = START_REQUESTED.swap(false, Ordering::SeqCst);
+      if requested {
+         // A manual Start re-arms now instead of waiting out the previous failure's backoff.
+         retry_pid = None;
+         retry_at = None;
+         retry_delay = ARM_RETRY_MIN;
+      }
       if live.is_some() || requested {
          hold_until = Some(now + ACTIVE_HOLD);
       }
@@ -326,6 +307,13 @@ fn supervise(kit_dir: &Path) {
       match live {
          Some(pid) => {
             if armed() != Some(pid) {
+               if retry_pid.is_some_and(|failed| failed != pid) {
+                  // A different client than the one that failed: its old backoff must
+                  // not delay arming this one.
+                  retry_pid = None;
+                  retry_at = None;
+                  retry_delay = ARM_RETRY_MIN;
+               }
                let waiting = retry_at.is_some_and(|deadline| now < deadline);
                if !waiting {
                   // The stub rebinds its shared depth ring when the client changes
@@ -338,6 +326,12 @@ fn supervise(kit_dir: &Path) {
                         retry_pid = None;
                         retry_at = None;
                         retry_delay = ARM_RETRY_MIN;
+                     }
+                     Err(error) if STOPPING.load(Ordering::SeqCst) => {
+                        retry_pid = None;
+                        retry_at = None;
+                        retry_delay = ARM_RETRY_MIN;
+                        note(kit_dir, &format!("supervisor: arm stopped: {error}"));
                      }
                      Err(error) => {
                         record(kit_dir, &error);
@@ -381,18 +375,13 @@ fn run_host(
       .env("PRISMSHADE_BRINGUP", "1")
       .args(arguments)
       .stdin(Stdio::null());
+   crate::control::hide_console(&mut command);
    let redirected = |log: Option<&std::fs::File>| {
       log.and_then(|file| file.try_clone().ok())
          .map(Stdio::from)
          .unwrap_or_else(Stdio::null)
    };
    command.stdout(redirected(log)).stderr(redirected(log));
-
-   #[cfg(windows)]
-   {
-      use std::os::windows::process::CommandExt;
-      command.creation_flags(CREATE_NO_WINDOW);
-   }
 
    let name = arguments.first().copied().unwrap_or("");
    let started = Instant::now();
@@ -416,6 +405,11 @@ fn run_host(
    let result = loop {
       match child.try_wait() {
          Ok(Some(status)) => break Ok(status),
+         Ok(None) if STOPPING.load(Ordering::SeqCst) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err("stopped".to_string());
+         }
          Ok(None) if Instant::now() >= deadline => {
             let _ = child.kill();
             let _ = child.wait();
@@ -445,12 +439,19 @@ fn run_host(
    result.map_err(|error| format!("{HOST} {name}: {error}"))
 }
 
+fn stopped() -> bool {
+   STOPPING.load(Ordering::SeqCst)
+}
+
 // The route that works on this client build: map the stub as a disguised image
 // (a section map, which survives), then write the stub's body address into the
 // immediate context's slot 33 from outside.  No code page of the client's is
 // touched; the client's own ClearDepthStencilView keeps being called through the
 // forwarder the slot holds.
 fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
+   if stopped() {
+      return Err("stopped".to_string());
+   }
    let executable = kit_dir.join(HOST);
    if !executable.is_file() {
       return Err(format!("{HOST} is missing from the kit folder"));
@@ -482,7 +483,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
          return Err(message);
       }
 
+      if stopped() {
+         return Err("stopped".to_string());
+      }
       std::thread::sleep(SETTLE);
+      if stopped() {
+         return Err("stopped".to_string());
+      }
    }
 
    let mut status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
@@ -492,7 +499,13 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       // the injector (0xC0000005) while the client survived.  Three seconds of
       // quiet and one more patch is what that script does - and it re-patches
       // only, because a second map would load a second stub.
+      if stopped() {
+         return Err("stopped".to_string());
+      }
       std::thread::sleep(RETRY_SETTLE);
+      if stopped() {
+         return Err("stopped".to_string());
+      }
       status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
    }
    if !status.success() {

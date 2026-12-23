@@ -106,9 +106,13 @@ Adapter main_adapter()
       return chosen;
    }
 
-   IDXGIAdapter1 *adapter = nullptr;
+   for (UINT index = 0;; index++) {
+      IDXGIAdapter1 *adapter = nullptr;
 
-   for (UINT index = 0; factory->EnumAdapters1(index, &adapter) != DXGI_ERROR_NOT_FOUND; index++) {
+      if (FAILED(factory->EnumAdapters1(index, &adapter)) || adapter == nullptr) {
+         break;
+      }
+
       DXGI_ADAPTER_DESC1 description{};
       bool described = SUCCEEDED(adapter->GetDesc1(&description));
       bool is_software = (description.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;

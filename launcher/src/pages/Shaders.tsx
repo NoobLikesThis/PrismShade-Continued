@@ -25,6 +25,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
    const [progress, setProgress] = useState<{ message: string; value: number } | null>(null);
    const [result, setResult] = useState<InstallResult | null>(null);
    const [stateError, setStateError] = useState("");
+   const [linkError, setLinkError] = useState("");
    const installActive = useRef(false);
 
    useEffect(() => {
@@ -33,6 +34,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
       setSelected(new Set());
       setResult(null);
       setStateError("");
+      setLinkError("");
       if (kitDir) void shaderState()
          .then((names) => { if (active) setInstalled(new Set(names)); })
          .catch((error) => { if (active) setStateError(String(error)); });
@@ -69,14 +71,15 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
       group,
       matches: group.id.toLowerCase().includes(q) ? group.effects : group.effects.filter((entry) => entry.name.toLowerCase().includes(q)),
    })).filter(({ matches }) => matches.length > 0), [groups, q]);
-   const matches = visibleGroups.flatMap(({ matches }) => matches);
+   const matches = useMemo(() => visibleGroups.flatMap(({ matches }) => matches), [visibleGroups]);
 
    function choose(entries: FxEntry[], checked: boolean) {
       setSelected((previous) => selectEffects(previous, entries, checked));
    }
 
    function openLink(url: string) {
-      void openUrl(url).catch((error) => setStateError(String(error)));
+      setLinkError("");
+      void openUrl(url).catch((error) => setLinkError(String(error)));
    }
 
    async function installEntries(picked: FxEntry[], label: string) {
@@ -86,8 +89,10 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
       setResult(null);
       setProgress({ message: `Preparing ${label}…`, value: 0.02 });
       let unlisten: UnlistenFn | undefined;
+      let finished = false;
       try {
          unlisten = await listen<{ collection: string; index: number; total: number }>("shader-install-progress", ({ payload }) => {
+            if (finished) return;
             setProgress({
                message: payload.total > 0 ? `${payload.collection} · ${payload.index} of ${payload.total} collections` : payload.collection,
                value: payload.total > 0 ? payload.index / payload.total : 0.03,
@@ -101,6 +106,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
       } catch (error) {
          setResult({ installed: [], failed: [{ name: label, reason: String(error) }] });
       } finally {
+         finished = true;
          unlisten?.();
          setProgress(null);
          setInstalling(false);
@@ -257,6 +263,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
             </p>
             {catalogError ? <div className="banner banner--bad" role="alert">{catalogError}</div> : null}
             {stateError ? <div className="banner banner--bad" role="alert">Could not read installed effects: {stateError}</div> : null}
+            {linkError ? <div className="banner banner--bad" role="alert">{linkError}</div> : null}
             {catalog.length === 0 && !catalogError ? <p className="muted" role="status">Loading collections…</p> : null}
             {catalog.length > 0 && visibleGroups.length === 0 ? <p className="muted">No effects or collections match this search.</p> : null}
 

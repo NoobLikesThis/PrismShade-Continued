@@ -3721,6 +3721,15 @@ static void release_msaa_views()
    release_msaa_srv();
 }
 
+static void release_msaa_device()
+{
+   if (gMsaaVs != nullptr) { gMsaaVs->Release(); gMsaaVs = nullptr; }
+   if (gMsaaPs != nullptr) { gMsaaPs->Release(); gMsaaPs = nullptr; }
+   if (gMsaaRaster != nullptr) { gMsaaRaster->Release(); gMsaaRaster = nullptr; }
+   if (gMsaaDeferred != nullptr) { gMsaaDeferred->Release(); gMsaaDeferred = nullptr; }
+   if (gMsaaDevice != nullptr) { gMsaaDevice->Release(); gMsaaDevice = nullptr; }
+}
+
 static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *source,
    ID3D11RenderTargetView *output, UINT width, UINT height)
 {
@@ -3730,11 +3739,7 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    if (device == nullptr) return false;
    if (gMsaaDevice != device) {
       release_msaa_views();
-      if (gMsaaVs != nullptr) { gMsaaVs->Release(); gMsaaVs = nullptr; }
-      if (gMsaaPs != nullptr) { gMsaaPs->Release(); gMsaaPs = nullptr; }
-      if (gMsaaRaster != nullptr) { gMsaaRaster->Release(); gMsaaRaster = nullptr; }
-      if (gMsaaDeferred != nullptr) { gMsaaDeferred->Release(); gMsaaDeferred = nullptr; }
-      if (gMsaaDevice != nullptr) gMsaaDevice->Release();
+      release_msaa_device();
       gMsaaDevice = device;
       device->CreateVertexShader(g_msaaVsBytes, sizeof(g_msaaVsBytes), nullptr, &gMsaaVs);
       device->CreatePixelShader(g_msaaPsBytes, sizeof(g_msaaPsBytes), nullptr, &gMsaaPs);
@@ -3749,7 +3754,13 @@ static bool resolve_msaa_depth(ID3D11DeviceContext *context, ID3D11Texture2D *so
    } else {
       device->Release();
    }
-   if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDeferred == nullptr) return false;
+   if (gMsaaVs == nullptr || gMsaaPs == nullptr || gMsaaDeferred == nullptr) {
+      // Leave nothing cached so the next frame retries instead of staying
+      // disabled on this device for the rest of the session.
+      release_msaa_views();
+      release_msaa_device();
+      return false;
+   }
 
    if (gMsaaSrvSource != source) {
       release_msaa_srv();
@@ -5141,8 +5152,10 @@ static bool underui_collect_graded(ID3D11DeviceContext *context, std::uintptr_t 
    auto *words = reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kUnderUiScene);
    if (words[1] < gUnderUiPendingFrame) return false;
    if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return false;
+   gUnderUiColourHeld = true;
    context->CopyResource(gUnderUiGraded, gUnderUiSharedColour);
    gUnderUiColourMutex->ReleaseSync(0);
+   gUnderUiColourHeld = false;
    gUnderUiGradedValid = true;
    gUnderUiRequestPending = false;
    gUnderUiPendingFrame = 0;
@@ -5173,6 +5186,7 @@ static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t b
        || gUnderUiSharedDepth == nullptr)
       return false;
    if (gUnderUiColourMutex->AcquireSync(0, 0) != S_OK) return false;
+   gUnderUiColourHeld = true;
    if (gUnderUiScene.samples > 1
        || gUnderUiScene.format != gUnderUiSharedColourFormat) {
       context->ResolveSubresource(gUnderUiSharedColour, 0, gUnderUiScene.texture, 0,
@@ -5196,6 +5210,7 @@ static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t b
    }
    if (!depthResolved) {
       gUnderUiColourMutex->ReleaseSync(0);
+      gUnderUiColourHeld = false;
       return false;
    }
    // The overlay's scene worker reads the depth rect from kSceneViewport when
@@ -5211,6 +5226,7 @@ static bool underui_publish_frame(ID3D11DeviceContext *context, std::uintptr_t b
    words[0] = request;
    MemoryBarrier();
    gUnderUiColourMutex->ReleaseSync(0);
+   gUnderUiColourHeld = false;
    gUnderUiRequestPending = true;
    gUnderUiPendingFrame = request;
    return true;
@@ -5402,6 +5418,12 @@ static void underui_ps_boundary(ID3D11DeviceContext *context)
       }
    } __except (EXCEPTION_EXECUTE_HANDLER) {
       collected = false;
+      // A fault after the key was taken must not leave the client's shared
+      // colour locked for the rest of the session: hand it back here.
+      if (gUnderUiColourHeld && gUnderUiColourMutex != nullptr) {
+         gUnderUiColourMutex->ReleaseSync(0);
+         gUnderUiColourHeld = false;
+      }
    }
    if (!ready) {
       InterlockedExchange(&gUnderUiGradedPresent, -1);
@@ -7450,10 +7472,25 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    gViewportLastRight = 0;
    gViewportLastBottom = 0;
    release_msaa_views();
+   release_msaa_device();
    if (gScannedView != nullptr) {
       gScannedView->Release();
       gScannedView = nullptr;
    }
+   if (gThumbStaging != nullptr) {
+      gThumbStaging->Release();
+      gThumbStaging = nullptr;
+   }
+   gThumbWidth = 0;
+   gThumbHeight = 0;
+   gThumbFormat = DXGI_FORMAT_UNKNOWN;
+   if (gProbeStaging != nullptr) {
+      gProbeStaging->Release();
+      gProbeStaging = nullptr;
+   }
+   gProbeWidth = 0;
+   gProbeHeight = 0;
+   gProbeFormat = DXGI_FORMAT_UNKNOWN;
    for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
       if (gGpuSharedRtv[i] != nullptr) {
          gGpuSharedRtv[i]->Release();

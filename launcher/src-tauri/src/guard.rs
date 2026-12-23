@@ -8,7 +8,7 @@
 use std::thread;
 use std::time::Duration;
 
-use sysinfo::{Pid, ProcessesToUpdate, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
 const NT_QUERY_INFORMATION_PROCESS: u32 = 7; // ProcessDebugPort
 const NT_DEBUG_OBJECT: u32 = 30; // ProcessDebugObjectHandle
@@ -92,7 +92,9 @@ fn debugger_attached() -> bool {
 // check costs one snapshot rather than a walk through the toolhelp API.
 fn started_by_a_watcher() -> bool {
    let mut system = System::new_with_specifics(RefreshKind::nothing());
-   system.refresh_processes(ProcessesToUpdate::All, true);
+   // Names and parents come from the process snapshot itself; asking for memory,
+   // CPU, disk and image paths opens every process on the machine at startup.
+   system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
    let Some(me) = system.process(Pid::from_u32(std::process::id())) else {
       return false;

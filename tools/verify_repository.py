@@ -438,10 +438,13 @@ def main() -> int:
    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
    arguments = parser.parse_args()
    root = arguments.root.resolve()
-   files = repository_files(root)
+   tracked = repository_files(root)
+   # A tracked file can be deleted in the working tree before the deletion is
+   # staged; the content checks below only read files that still exist.
+   files = [relative for relative in tracked if (root / relative).is_file()]
    errors: list[str] = []
 
-   errors.extend(verify_tracked_outputs(files))
+   errors.extend(verify_tracked_outputs(tracked))
    errors.extend(verify_markdown_links(root, files))
    errors.extend(verify_cmake_sources(root, files))
    errors.extend(verify_shader_root(root, files))

@@ -321,10 +321,10 @@ fn backup_for(local: &Path, store: &Path, target: &Path) -> Option<PathBuf> {
 }
 
 fn write_target(local: &Path, store: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
-   if let Ok(existing) = fs::read(target) {
-      if existing == bytes {
-         return Ok(());
-      }
+   if fs::metadata(target).is_ok_and(|metadata| metadata.len() == bytes.len() as u64)
+      && fs::read(target).is_ok_and(|existing| existing == bytes)
+   {
+      return Ok(());
    }
 
    let backup = backup_for(local, store, target).ok_or_else(|| format!("{} is outside this account's Roblox folder.", target.display()))?;
@@ -426,7 +426,8 @@ fn status_for(store: &Path, kind: Kind, contents: &[PathBuf], meta: &Meta) -> As
       for target in collect_targets(kind, content) {
          target_files += 1;
          if let Some(bytes) = &bytes {
-            if fs::read(&target).ok().as_deref() == Some(bytes.as_slice()) {
+            let same_length = fs::metadata(&target).is_ok_and(|metadata| metadata.len() == bytes.len() as u64);
+            if same_length && fs::read(&target).ok().as_deref() == Some(bytes.as_slice()) {
                applied_files += 1;
             }
          }
@@ -486,10 +487,20 @@ pub fn set_asset(local: &Path, kind: Kind, source: &Path) -> Result<(), String> 
    let (bytes, extension) = validate_asset(kind, source)?;
    let store = store_root(local);
    fs::create_dir_all(&store).map_err(|error| format!("Could not create the customisation folder: {error}"))?;
-   remove_stored(&store, kind)?;
 
    let destination = store.join(format!("{}.{extension}", kind.name()));
    fs::write(&destination, bytes).map_err(|error| format!("Could not save the {}: {error}", kind.label()))?;
+   // Remove the other saved extension only after the new file is in place, so a
+   // failed write leaves the previously working asset untouched.
+   for stale in ["png", "ttf", "otf"] {
+      if stale == extension {
+         continue;
+      }
+      let path = store.join(format!("{}.{stale}", kind.name()));
+      if path.is_file() {
+         fs::remove_file(&path).map_err(|error| format!("Could not remove {}: {error}", path.display()))?;
+      }
+   }
 
    let mut meta = read_meta(&store);
    *meta.slot(kind) = source

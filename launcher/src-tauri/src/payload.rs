@@ -54,7 +54,7 @@ fn open_container(blob: Vec<u8>) -> Option<Vec<u8>> {
    use aes_gcm::{Aes256Gcm, Nonce};
 
    let length = u16::from_be_bytes([blob[4], blob[5]]) as usize;
-   let version_end = 6 + length.checked_sub(0)?;
+   let version_end = 6 + length;
    if length == 0 || version_end + NONCE_LEN + TAG_LEN > blob.len() {
       return None;
    }
@@ -267,10 +267,10 @@ fn keep_presets_in(folder: &Path, store: &Path) {
    let Ok(entries) = fs::read_dir(folder) else { return };
    for entry in entries.flatten() {
       let path = entry.path();
-      if path.extension().and_then(|value| value.to_str()) != Some("ini") {
+      let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
+      if !path.extension().and_then(|value| value.to_str()).is_some_and(|extension| extension.eq_ignore_ascii_case("ini")) {
          continue;
       }
-      let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
       if let Ok(text) = fs::read_to_string(&path) {
          if name.eq_ignore_ascii_case("PrismShadeEngine.ini") {
             if let Some(preset) = preset_path_value(&text) {
@@ -334,14 +334,17 @@ pub fn discard() -> bool {
       return true;
    }
    keep_presets(&folder);
-   let _ = fs::remove_dir_all(&folder);
-   if !folder.exists() {
-      return true;
-   }
    // The overlay's process can hold a file for a moment after the stop is sent;
-   // one bounded retry removes the rest rather than leaving binaries behind.
-   std::thread::sleep(std::time::Duration::from_millis(250));
-   let _ = fs::remove_dir_all(&folder);
+   // a short bounded retry removes the rest rather than leaving binaries behind.
+   for attempt in 0..5u8 {
+      if attempt > 0 {
+         std::thread::sleep(std::time::Duration::from_millis(200));
+      }
+      let _ = fs::remove_dir_all(&folder);
+      if !folder.exists() {
+         return true;
+      }
+   }
    !folder.exists()
 }
 
@@ -554,7 +557,7 @@ fn configure_engine_config(folder: &Path) {
 // never uses this; it is the escape hatch for a person who wants the kit loose, and
 // the build's own smoke test.
 pub fn extract_to(folder: &Path) -> Result<(), String> {
-   let bytes = payload_bytes().ok_or("this build carries no kit")?;
+   let bytes = Wiped(payload_bytes().ok_or("this build carries no kit")?);
    fs::create_dir_all(folder).map_err(|error| error.to_string())?;
    extract(&bytes, folder)
 }
@@ -639,12 +642,6 @@ fn kit_matches_payload(bytes: &[u8], folder: &Path) -> bool {
    true
 }
 
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-   fn GetSystemDirectoryW(buffer: *mut u16, length: u32) -> u32;
-}
-
 // The kit folder lives under the person's own profile, so the same person's
 // medium-integrity processes can write the binaries that this elevated process
 // is about to run. After extraction the folder belongs to Administrators and
@@ -659,18 +656,12 @@ fn protect_kit_folder(folder: &Path) {
 
    // icacls by its real path, never by PATH: this process is elevated and a
    // user-writable PATH entry would be an image plant.
-   let mut buffer = [0u16; 260];
-   let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-   if length == 0 || length >= buffer.len() {
-      return;
-   }
-   let icacls_exe = PathBuf::from(String::from_utf16_lossy(&buffer[..length])).join("icacls.exe");
+   let icacls_exe = crate::control::system_tool("icacls.exe");
 
    let icacls = |arguments: &[&std::ffi::OsStr]| -> bool {
       let mut command = std::process::Command::new(&icacls_exe);
       command.args(arguments);
-      use std::os::windows::process::CommandExt;
-      command.creation_flags(0x0800_0000);
+      crate::control::hide_console(&mut command);
       command.status().map(|status| status.success()).unwrap_or(false)
    };
 
@@ -747,14 +738,17 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
       return;
    };
 
+   // Compare paths under the library root, not bare file names: a person's own
+   // Common.fxh in a community folder is theirs even if the payload ships one.
    let mut shipped: std::collections::HashSet<String> = std::collections::HashSet::new();
    for index in 0..archive.len() {
       let Ok(entry) = archive.by_index(index) else {
          continue;
       };
       if let Some(name) = entry.enclosed_name() {
-         if let Some(file) = name.file_name() {
-            shipped.insert(file.to_string_lossy().to_ascii_lowercase());
+         let layout = normalized_layout(&name);
+         if let Some(relative) = layout.strip_prefix("prismshade-shaders/") {
+            shipped.insert(relative.to_string());
          }
       }
    }
@@ -765,14 +759,26 @@ fn adopt_user_effects(bytes: &[u8], kit: &Path) {
    let keep = profile.join("PrismShade").join("user-effects");
    let pending = profile.join("PrismShade").join("pending-effects");
 
-   for root in [kit.join("prismshade-shaders"), pending.clone()] {
-      harvest(&shipped, &root, &keep);
+   let _ = harvest(&shipped, &kit.join("prismshade-shaders"), &keep);
+   let pending_harvested = harvest(&shipped, &pending, &keep);
+
+   // Whatever was staged successfully has been adopted; keep a failed staging
+   // copy so the next launch can retry instead of losing the person's files.
+   if pending_harvested {
+      let _ = fs::remove_dir_all(&pending);
    }
 
-   // Whatever was staged has been adopted; a copy left behind would be re-read forever.
-   let _ = fs::remove_dir_all(&pending);
-
    discard_mirror_copies(&keep);
+}
+
+fn normalized_layout(path: &Path) -> String {
+   path.components()
+      .filter_map(|component| match component {
+         std::path::Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+         _ => None,
+      })
+      .collect::<Vec<_>>()
+      .join("/")
 }
 
 // One build shipped with the mirror inside the kit, and the upgrade adopted it as if
@@ -832,7 +838,7 @@ fn discard_mirror_copies(keep: &Path) {
 // folder is what the installer stages before it deletes an old kit, and reading it here
 // means an upgrade can be completed without starting the window first.
 pub fn adopt_pending() -> Result<(), String> {
-   let Some(bytes) = payload_bytes() else {
+   let Some(bytes) = payload_bytes().map(Wiped) else {
       return Ok(());
    };
    let Some(folder) = target_folder() else {
@@ -845,15 +851,27 @@ pub fn adopt_pending() -> Result<(), String> {
 // Walks one library root and moves every file the payload did not ship into the
 // person's folder, keeping its relative place: `Shaders/Community/x.fx` arrives as
 // `user-effects/Shaders/Community/x.fx`, which is the layout the installer writes.
-fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path) {
+// Returns false when an entry could not be adopted, so the caller keeps its source.
+fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path) -> bool {
    let mut stack = vec![root.to_path_buf()];
+   let mut complete = true;
    while let Some(directory) = stack.pop() {
-      let Ok(entries) = fs::read_dir(&directory) else {
-         continue;
+      let entries = match fs::read_dir(&directory) {
+         Ok(entries) => entries,
+         Err(_) if directory == root => continue,
+         Err(_) => {
+            complete = false;
+            continue;
+         }
       };
-      for entry in entries.filter_map(Result::ok) {
+      for entry in entries {
+         let Ok(entry) = entry else {
+            complete = false;
+            continue;
+         };
          let path = entry.path();
          let Ok(kind) = entry.file_type() else {
+            complete = false;
             continue;
          };
          if kind.is_dir() {
@@ -864,19 +882,17 @@ fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path
             continue;
          }
 
-         let name = path.file_name().map(|value| value.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-         if shipped.contains(&name) {
-            continue;
-         }
-
          let Ok(relative) = path.strip_prefix(root) else {
             continue;
          };
+         let layout = normalized_layout(relative);
+         if shipped.contains(&layout) {
+            continue;
+         }
 
          // The controller's own mirror lives inside the kit. It is not someone's work:
          // adopting it doubled the library on every upgrade, and the next session
          // mirrored it again, one folder deeper each time.
-         let layout = relative.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
          if layout.starts_with("shaders/user/") || layout.starts_with("shaders/imported/")
             || layout.starts_with("textures/user/") {
             continue;
@@ -888,12 +904,16 @@ fn harvest(shipped: &std::collections::HashSet<String>, root: &Path, keep: &Path
          }
          if let Some(parent) = target.parent() {
             if fs::create_dir_all(parent).is_err() {
+               complete = false;
                continue;
             }
          }
-         let _ = fs::rename(&path, &target);
+         if fs::rename(&path, &target).is_err() {
+            complete = false;
+         }
       }
    }
+   complete
 }
 
 fn extract(bytes: &[u8], folder: &Path) -> Result<(), String> {
@@ -968,8 +988,8 @@ mod tests {
       fs::write(from.join("Textures/User/example/lut.png"), "mirror").unwrap();
 
       let shipped: std::collections::HashSet<String> =
-         ["prismshadecolor.fx".to_string()].into_iter().collect();
-      harvest(&shipped, &from, &keep);
+         ["shaders/prismshadecolor.fx".to_string()].into_iter().collect();
+      assert!(harvest(&shipped, &from, &keep));
 
       assert!(keep.join("Shaders/Community/example/Custom.fx").is_file());
       assert!(keep.join("Textures/example/lut.png").is_file());
@@ -980,6 +1000,44 @@ mod tests {
       assert!(!keep.join("Shaders/Imported").exists());
       assert!(!keep.join("Textures/User").exists());
       assert!(from.join("Shaders/User/Community/example/Custom.fx").is_file());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn harvest_compares_paths_not_just_file_names() {
+      let base = std::env::temp_dir().join(format!("prismshade-harvest-paths-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let from = base.join("pending-effects");
+      let keep = base.join("user-effects");
+      fs::create_dir_all(from.join("Shaders/Community/example")).unwrap();
+      fs::write(from.join("Shaders/Common.fxh"), "shipped header").unwrap();
+      fs::write(from.join("Shaders/Community/example/Common.fxh"), "the person's own header").unwrap();
+
+      let shipped: std::collections::HashSet<String> =
+         ["shaders/common.fxh".to_string()].into_iter().collect();
+      assert!(harvest(&shipped, &from, &keep));
+
+      assert!(!keep.join("Shaders/Common.fxh").exists());
+      assert!(keep.join("Shaders/Community/example/Common.fxh").is_file());
+      assert!(!from.join("Shaders/Community/example/Common.fxh").exists());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn harvest_reports_a_file_it_could_not_move() {
+      let base = std::env::temp_dir().join(format!("prismshade-harvest-blocked-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let from = base.join("pending-effects");
+      let keep = base.join("user-effects");
+      fs::create_dir_all(from.join("Shaders/Community")).unwrap();
+      fs::write(from.join("Shaders/Community/blocked.fx"), "the person's own").unwrap();
+      // A file where the destination directory has to be makes the move fail.
+      fs::create_dir_all(keep.join("Shaders")).unwrap();
+      fs::write(keep.join("Shaders/Community"), "blocking file").unwrap();
+
+      let empty = std::collections::HashSet::new();
+      assert!(!harvest(&empty, &from, &keep));
+      assert!(from.join("Shaders/Community/blocked.fx").is_file());
       let _ = fs::remove_dir_all(&base);
    }
 
@@ -1053,7 +1111,7 @@ mod tests {
       fs::create_dir_all(&kit).unwrap();
       fs::create_dir_all(&store).unwrap();
 
-      for name in ["PrismShadeEngine.ini", "PrismShadeEngine2.ini", "Session.ini", "PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini"] {
+      for name in ["PrismShadeEngine.ini", "PrismShadeEngine2.ini", "Session.ini", "PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
          fs::write(kit.join(name), format!("kit {name}")).unwrap();
       }
       fs::write(kit.join("Shaders.fx"), "not a preset").unwrap();
@@ -1063,7 +1121,7 @@ mod tests {
       assert!(!store.join("PrismShadeEngine2.ini").exists());
       assert!(!store.join("Session.ini").exists());
       assert!(!store.join("Shaders.fx").exists());
-      for name in ["PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini"] {
+      for name in ["PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
          assert!(store.join(name).is_file(), "{name}");
       }
 
@@ -1093,6 +1151,25 @@ mod tests {
       assert!(!fresh.join("presets/dxgi.dll").exists());
       assert!(!fresh.join("presets/injector.exe").exists());
       assert!(!fresh.join("PrismShadePreset.ini").exists());
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn keeping_presets_saves_the_engine_preset_path_and_uppercase_ini() {
+      let base = std::env::temp_dir().join(format!("prismshade-presets-path-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let kit = base.join("kit");
+      let store = base.join("store");
+      fs::create_dir_all(&kit).unwrap();
+      fs::create_dir_all(&store).unwrap();
+      fs::write(kit.join("PrismShadeEngine.ini"), "[GENERAL]\nPresetPath=.\\presets\\Look.ini\n").unwrap();
+      fs::write(kit.join("Look.INI"), "preset").unwrap();
+
+      keep_presets_in(&kit, &store);
+
+      assert_eq!(fs::read_to_string(store.join("preset-path.txt")).unwrap().trim(), "Look.ini");
+      assert!(store.join("Look.INI").is_file());
+      assert!(!store.join("PrismShadeEngine.ini").exists());
       let _ = fs::remove_dir_all(&base);
    }
 

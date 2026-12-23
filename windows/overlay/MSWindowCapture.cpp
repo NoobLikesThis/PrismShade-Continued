@@ -368,7 +368,8 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    stop();
    State &state = *state_;
    state.window = window;
-   auto fail = [&state](HRESULT result) {
+   auto fail = [this, &state](HRESULT result) {
+      stop();
       state.lastResult = result;
       return false;
    };

@@ -46,16 +46,20 @@ Completion finish(HANDLE pipe, Operation &operation, HANDLE stop, DWORD timeout,
 
 bool pipe_connect(HANDLE pipe, HANDLE stop, DWORD timeoutMilliseconds)
 {
-   Operation operation;
-   operation.event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-   if (!operation.event) return false;
-   operation.overlapped.hEvent = operation.event;
-   if (ConnectNamedPipe(pipe, &operation.overlapped)) return true;
+   // Heap-owned so an abandoned cancellation is leaked instead of freed while
+   // the driver still owns its OVERLAPPED; same rule as pipe_transfer below.
+   auto operation = std::make_unique<Operation>();
+   operation->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+   if (!operation->event) return false;
+   operation->overlapped.hEvent = operation->event;
+   if (ConnectNamedPipe(pipe, &operation->overlapped)) return true;
    const DWORD error = GetLastError();
    if (error == ERROR_PIPE_CONNECTED) return true;
    if (error != ERROR_IO_PENDING) return false;
    DWORD completed = 0;
-   return finish(pipe, operation, stop, timeoutMilliseconds, completed) == Completion::Done;
+   const Completion completion = finish(pipe, *operation, stop, timeoutMilliseconds, completed);
+   if (completion == Completion::Abandoned) operation.release();
+   return completion == Completion::Done;
 }
 
 bool pipe_transfer(HANDLE pipe, void *bytes, DWORD size, bool write, HANDLE stop, DWORD timeoutMilliseconds)

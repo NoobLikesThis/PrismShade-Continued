@@ -7,6 +7,8 @@ use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System, Update
 #[serde(rename_all = "camelCase")]
 pub struct Running {
    pub injector: bool,
+   /// Every running controller, so only PrismShade-owned injectors are ended.
+   pub injector_pids: Vec<u32>,
    pub overlay: bool,
    /// Where the running overlay lives. A second copy - an older install, a stale
    /// extraction - is what makes a session appear to do nothing: the launcher sees
@@ -33,8 +35,8 @@ pub fn is_roblox_client(name: &str, beside_library: impl FnOnce() -> bool) -> bo
 /// price on a fixed beat and every caller reads the last answer.
 const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_millis(900);
 
-/// The last snapshot, and who is refreshing it.
-static LATEST: std::sync::Mutex<Option<Running>> = std::sync::Mutex::new(None);
+/// The last snapshot and the overlay name it was taken for.
+static LATEST: std::sync::Mutex<Option<(String, Running)>> = std::sync::Mutex::new(None);
 static REFRESHER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 // Read by the refresher on every cycle. The first caller can pass the fallback
 // "overlay.exe" before the kit reports its spoofed name (eurotrucks2.exe);
@@ -50,7 +52,7 @@ fn current_overlay_name() -> String {
 
 fn remember_overlay_name(overlay_name: &str) -> bool {
    let mut name = OVERLAY_NAME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-   if *name == overlay_name {
+   if name.eq_ignore_ascii_case(overlay_name) {
       return false;
    }
    *name = overlay_name.to_string();
@@ -81,9 +83,9 @@ fn refresher() {
    std::thread::spawn(move || loop {
       let name = current_overlay_name();
       let fresh = snapshot_fresh(&name);
-      if current_overlay_name() == name {
-         if let Ok(mut latest) = LATEST.lock() {
-            *latest = Some(fresh);
+      if let Ok(mut latest) = LATEST.lock() {
+         if current_overlay_name() == name {
+            *latest = Some((name, fresh));
          }
       }
       std::thread::sleep(if idle_for_long() {
@@ -106,8 +108,10 @@ pub fn snapshot(overlay_name: &str) -> Running {
    REFRESHER.get_or_init(refresher);
 
    if let Ok(latest) = LATEST.lock() {
-      if let Some(running) = latest.as_ref() {
-         return running.clone();
+      if let Some((name, running)) = latest.as_ref() {
+         if name.eq_ignore_ascii_case(overlay_name) {
+            return running.clone();
+         }
       }
    }
 
@@ -122,7 +126,7 @@ pub fn fresh(overlay_name: &str) -> Running {
    remember_overlay_name(overlay_name);
    let running = snapshot_fresh(overlay_name);
    if let Ok(mut latest) = LATEST.lock() {
-      *latest = Some(running.clone());
+      *latest = Some((overlay_name.to_string(), running.clone()));
    }
    running
 }
@@ -136,21 +140,16 @@ fn snapshot_fresh(overlay_name: &str) -> Running {
    // then the path for the handful of processes whose name is in question.
    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
 
-   struct Named {
-      pid: sysinfo::Pid,
-      name: String,
-   }
-
-   let mut named: Vec<Named> = system
+   let doubted: Vec<sysinfo::Pid> = system
       .processes()
       .values()
-      .map(|process| Named { pid: process.pid(), name: process.name().to_string_lossy().to_string() })
-      .collect();
-
-   let doubted: Vec<sysinfo::Pid> = named
-      .iter()
-      .filter(|entry| same_name(&entry.name, overlay_name) || same_name(&entry.name, "eurotrucks2.exe"))
-      .map(|entry| entry.pid)
+      .filter(|process| {
+         let name = process.name().to_string_lossy();
+         same_name(&name, overlay_name)
+            || same_name(&name, "eurotrucks2.exe")
+            || same_name(&name, "injector.exe")
+      })
+      .map(|process| process.pid())
       .collect();
 
    if !doubted.is_empty() {
@@ -163,33 +162,42 @@ fn snapshot_fresh(overlay_name: &str) -> Running {
 
    let mut running = Running {
       injector: false,
+      injector_pids: Vec::new(),
       overlay: false,
       overlay_path: None,
       overlay_pids: Vec::new(),
       roblox: Vec::new(),
    };
 
-   for entry in named.drain(..) {
-      let beside = system.process(entry.pid).and_then(|process| {
-         process.exe().map(Path::to_path_buf)
-      });
+   for process in system.processes().values() {
+      let name = process.name().to_string_lossy();
+      let exe = process.exe();
+      let pid = process.pid().as_u32();
 
-      if same_name(&entry.name, "injector.exe") {
-         running.injector = true;
-      } else if same_name(&entry.name, overlay_name)
-         && !is_roblox_client(&entry.name, || beside_library(beside.as_deref()))
+      if same_name(&name, "injector.exe") {
+         // injector.exe is also a common name for unrelated modding tools; only
+         // the controller in a PrismShade kit counts as this session's watcher.
+         if carries_prismshade_kit(exe) {
+            running.injector = true;
+            running.injector_pids.push(pid);
+         }
+      } else if same_name(&name, overlay_name)
+         && !is_roblox_client(&name, || beside_library(exe))
+         && (!same_name(&name, "eurotrucks2.exe") || carries_prismshade_kit(exe))
       {
          running.overlay = true;
          if running.overlay_path.is_none() {
-            running.overlay_path = beside.clone();
+            running.overlay_path = exe.map(Path::to_path_buf);
          }
-         running.overlay_pids.push(entry.pid.as_u32());
-      } else if is_roblox_client(&entry.name, || beside_library(beside.as_deref())) {
-         running.roblox.push(entry.pid.as_u32());
+         running.overlay_pids.push(pid);
+      } else if is_roblox_client(&name, || beside_library(exe)) {
+         running.roblox.push(pid);
       }
    }
 
    running.roblox.sort_unstable();
+   running.injector_pids.sort_unstable();
+   running.overlay_pids.sort_unstable();
 
    running
 }
@@ -197,6 +205,26 @@ fn snapshot_fresh(overlay_name: &str) -> Running {
 fn beside_library(exe: Option<&Path>) -> bool {
    exe.and_then(Path::parent)
       .is_some_and(|folder| folder.join("RobloxPlayerBeta.dll").is_file())
+}
+
+// The spoofed overlay shares its image name with the real Euro Truck Simulator 2.
+// A kit folder carries at least one of these beside its binaries, which a game
+// installation never does; the same markers keep an unrelated injector.exe from
+// being taken for the kit's controller.
+fn carries_prismshade_kit(exe: Option<&Path>) -> bool {
+   exe.and_then(Path::parent).is_some_and(|folder| {
+      [
+         "PrismShade.addon",
+         "PrismShadeEngine.dll",
+         "PrismShade.ini",
+         "PrismShadeEngine.ini",
+         "PrismShadePreset.ini",
+         "PrismShadeRuntime.dll",
+         "prismshade-injector.exe",
+      ]
+      .iter()
+      .any(|marker| folder.join(marker).is_file())
+   })
 }
 
 // Name-only process state for the auto-boot wait: the full snapshot also resolves
@@ -209,11 +237,14 @@ pub struct Watching {
 
 pub fn watching() -> Watching {
    note_request();
+   let current = current_overlay_name();
    // The refresher already knows both answers, so the boot wait reads them instead
    // of walking the process list once a second of its own.
    if let Ok(latest) = LATEST.lock() {
-      if let Some(running) = latest.as_ref() {
-         return Watching { client: !running.roblox.is_empty(), injector: running.injector };
+      if let Some((name, running)) = latest.as_ref() {
+         if name.eq_ignore_ascii_case(&current) {
+            return Watching { client: !running.roblox.is_empty(), injector: running.injector };
+         }
       }
    }
 
@@ -299,15 +330,37 @@ mod tests {
 
       let stale = Running {
          injector: true,
+         injector_pids: vec![],
          overlay: true,
          overlay_path: None,
          overlay_pids: vec![999_999],
          roblox: vec![],
       };
-      *LATEST.lock().unwrap() = Some(stale.clone());
+      *LATEST.lock().unwrap() = Some(("overlay.exe".to_string(), stale.clone()));
       let now = fresh("eurotrucks2.exe");
       assert_ne!(now, stale);
       assert!(!now.overlay_pids.contains(&999_999));
-      assert_eq!(LATEST.lock().unwrap().as_ref(), Some(&now));
+      {
+         let latest = LATEST.lock().unwrap();
+         let (name, running) = latest.as_ref().unwrap();
+         assert_eq!(name, "eurotrucks2.exe");
+         assert_eq!(running, &now);
+      }
+   }
+
+   #[test]
+   fn a_shared_image_name_only_counts_with_kit_files_beside_it() {
+      let folder = std::env::temp_dir().join(format!("prismshade-kit-marker-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&folder);
+      std::fs::create_dir_all(&folder).unwrap();
+      let exe = folder.join("eurotrucks2.exe");
+      std::fs::write(&exe, b"x").unwrap();
+
+      assert!(!carries_prismshade_kit(Some(&exe)));
+      assert!(!carries_prismshade_kit(None));
+
+      std::fs::write(folder.join("PrismShade.addon"), b"x").unwrap();
+      assert!(carries_prismshade_kit(Some(&exe)));
+      let _ = std::fs::remove_dir_all(&folder);
    }
 }

@@ -125,7 +125,10 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
             const ok = status.dir !== null;
             setKitReady(ok);
             if (ok) {
-               return shaderState().then((names) => setInstalled(new Set(names)));
+               return shaderState().then(
+                  (names) => setInstalled(new Set(names)),
+                  () => setInstalled(new Set()),
+               );
             }
             return undefined;
          })

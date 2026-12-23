@@ -375,9 +375,10 @@ static bool identify(Session &session, DWORD pid)
    // into the client, so an account mismatch is not a reason to refuse the
    // session there - it only blocked an overlay that had nothing to inject.
    // Injection modes still refuse: shared surfaces must not cross accounts.
-   if (!same_account(session.target.get()) && !hookCapture) {
+   const bool sameAccount = same_account(session.target.get());
+   if (!sameAccount && !hookCapture) {
       std::fprintf(stderr, "STATUS account mismatch target=%lu; window capture only\n", session.pid);
-   } else if (!same_account(session.target.get())) {
+   } else if (!sameAccount) {
       // The usual reason is elevation with another administrator's credentials:
       // the token then belongs to that account while the game belongs to the
       // signed-in one, and every injected surface would cross accounts. Name both
@@ -629,11 +630,7 @@ static void finish(Session &session)
       // exits; nothing here holds a writable handle to it.
       std::printf("STOP capture left resident target=%lu\n", session.pid);
    } else if (session.started && WaitForSingleObject(session.target.get(), 0) != WAIT_OBJECT_0) {
-      // Stop through the same delivery path that loaded the runtime: a
-      // manually mapped image is absent from the loader module list, so the
-      // ordinary loader stop cannot find it.
-      const bool stoppedOk = hookCapture ? run_manual_entry(session.pid, session.creation, false)
-                                         : run_entry(session.pid, session.creation, false);
+      const bool stoppedOk = run_entry(session.pid, session.creation, false);
       if (!stoppedOk)
          std::fprintf(stderr, "ERROR capture stop failed target=%lu; see loader output\n", session.pid);
    }
@@ -701,7 +698,13 @@ static void close_registered(ProcessIdentity renderer)
 static void serve_control(HANDLE pipe)
 {
    while (WaitForSingleObject(controlStopped.get(), 0) != WAIT_OBJECT_0) {
-      if (!pipe_connect(pipe, controlStopped.get(), 500)) continue;
+      // A client that connects and closes before the pending connect completes
+      // leaves the instance in ERROR_NO_DATA; reset it before waiting again.
+      if (!pipe_connect(pipe, controlStopped.get(), 500)) {
+         if (WaitForSingleObject(controlStopped.get(), 0) == WAIT_OBJECT_0) break;
+         DisconnectNamedPipe(pipe);
+         continue;
+      }
       ControlMessage request{};
       if (control_request(pipe, request, directory / OverlayExecutable, controlStopped.get())) {
          ControlMessage response{};
@@ -772,14 +775,6 @@ static std::wstring process_image_path(DWORD pid)
    return std::wstring(path, size);
 }
 
-static bool client_library_beside_executable(DWORD pid)
-{
-   const std::wstring path = process_image_path(pid);
-   if (path.empty()) return false;
-   std::error_code error;
-   return std::filesystem::exists(std::filesystem::path(path).parent_path() / L"RobloxPlayerBeta.dll", error);
-}
-
 static std::vector<DWORD> roblox_processes()
 {
    std::vector<DWORD> result;
@@ -790,6 +785,10 @@ static std::vector<DWORD> roblox_processes()
    const DWORD self = GetCurrentProcessId();
    do {
       if (entry.th32ProcessID == self) continue;
+      // Match the two accepted names before opening a handle: the snapshot
+      // names every process on the machine, and only these two can qualify.
+      const bool renamedName = renamed_client_name(entry.szExeFile);
+      if (!standard_client_name(entry.szExeFile) && !renamedName) continue;
       // Another user's or another session's process is not this person's game.
       if (!same_session(entry.th32ProcessID)) continue;
       // The overlay is a child of this controller and lives in the kit. A
@@ -800,8 +799,9 @@ static std::vector<DWORD> roblox_processes()
       const std::filesystem::path file(image);
       if (_wcsicmp(file.filename().c_str(), entry.szExeFile) != 0) continue;
       if (_wcsicmp(file.parent_path().c_str(), directory.c_str()) == 0) continue;
-      const bool renamedName = renamed_client_name(entry.szExeFile);
-      const bool libraryBeside = renamedName && client_library_beside_executable(entry.th32ProcessID);
+      std::error_code missing;
+      const bool libraryBeside = renamedName
+         && std::filesystem::exists(file.parent_path() / L"RobloxPlayerBeta.dll", missing);
       if (roblox_client_process(entry.szExeFile, libraryBeside)) result.push_back(entry.th32ProcessID);
    } while (Process32NextW(snapshot.get(), &entry));
    return result;
