@@ -1,4 +1,5 @@
 #include "MSMenuTheme.h"
+#include "MSMenuShell.h"
 
 #include <algorithm>
 
@@ -70,13 +71,15 @@ ImVec4 material_color(std::uint32_t argb)
       static_cast<float>((argb >> 8) & 255) / 255.0f, static_cast<float>(argb & 255) / 255.0f, 1.0f);
 }
 
-// The three dark themes are one Material scheme at three depths: charcoal
-// keeps it, midnight sinks a step, black two.
+// The three dark themes preserve genuine Material 3 HCT surface chroma:
+// charcoal stays rich & warm/tinted like the Expressive reference, midnight
+// sinks deeper, and black approaches OLED obsidian. Light stays untouched.
 float tone_depth(Tone tone)
 {
    switch (tone) {
-      case Tone::midnight: return 0.3f;
-      case Tone::black: return 0.55f;
+      case Tone::charcoal: return 0.14f;
+      case Tone::midnight: return 0.42f;
+      case Tone::black: return 0.76f;
       default: return 0.0f;
    }
 }
@@ -148,11 +151,11 @@ void theme_colors(const Prefs &prefs, ImVec4 *colors)
    colors[ImGuiCol_SliderGrab] = accent;
    colors[ImGuiCol_SliderGrabActive] = accent;
    colors[ImGuiCol_Button] = material_color(role.secondary_container);
-   colors[ImGuiCol_ButtonHovered] = layer(role.secondary_container, kMSStateHover);
-   colors[ImGuiCol_ButtonActive] = layer(role.secondary_container, kMSStatePressed);
+   colors[ImGuiCol_ButtonHovered] = layer(role.secondary_container, kMSStateHover * 1.3f);
+   colors[ImGuiCol_ButtonActive] = layer(role.secondary_container, kMSStatePressed * 1.3f);
    colors[ImGuiCol_Header] = material_color(role.secondary_container);
-   colors[ImGuiCol_HeaderHovered] = layer(role.surface_container, kMSStateHover);
-   colors[ImGuiCol_HeaderActive] = layer(role.surface_container, kMSStatePressed);
+   colors[ImGuiCol_HeaderHovered] = layer(role.surface_container_high, kMSStateHover);
+   colors[ImGuiCol_HeaderActive] = layer(role.surface_container_high, kMSStatePressed);
    colors[ImGuiCol_Separator] = material_color(role.outline_variant);
    colors[ImGuiCol_SeparatorHovered] = accent;
    colors[ImGuiCol_SeparatorActive] = accent;
@@ -196,9 +199,9 @@ ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
    palette_.text = material_color(role.on_surface);
    palette_.text_disabled = material_color(role.on_surface_variant);
    palette_.accent = material_color(role.primary);
-   palette_.success = dark ? ImVec4(0.4f, 0.85f, 0.55f, 1.0f) : ImVec4(0.07f, 0.5f, 0.27f, 1.0f);
-   palette_.warning = dark ? ImVec4(1.0f, 0.78f, 0.4f, 1.0f) : ImVec4(0.62f, 0.38f, 0.0f, 1.0f);
-   palette_.danger = material_color(role.error);
+   palette_.success = dark ? ImVec4(0.373f, 0.878f, 0.651f, 1.0f) : ImVec4(0.07f, 0.5f, 0.27f, 1.0f);
+   palette_.warning = dark ? ImVec4(0.949f, 0.761f, 0.361f, 1.0f) : ImVec4(0.62f, 0.38f, 0.0f, 1.0f);
+   palette_.danger = dark ? ImVec4(1.0f, 0.490f, 0.490f, 1.0f) : material_color(role.error);
    previous_ = g_active_palette;
    g_active_palette = &palette_;
    ImVec4 colors[ImGuiCol_COUNT];
@@ -206,21 +209,21 @@ ThemeScope::ThemeScope(const Prefs &prefs) : palette_(kDefaultPalette)
    for (int i = 0; i < ImGuiCol_COUNT; ++i) ImGui::PushStyleColor(i, colors[i]);
    pushed_colors_ = ImGuiCol_COUNT;
    const float dp = ImGui::GetFontSize() / 16.0f;
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 28.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 22.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(16.0f * dp, 10.0f * dp));
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 12.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(12.0f * dp, 7.5f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 11.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * dp, 12.0f * dp));
-   ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(8.0f * dp, 4.0f * dp));
-   ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 24.0f * dp);
-   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(8.0f * dp, 8.5f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_ItemInnerSpacing, ImVec2(6.0f * dp, 4.0f * dp));
+   ImGui::PushStyleVar(ImGuiStyleVar_IndentSpacing, 18.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 4.5f * dp);
    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarRounding, 3.0f * dp);
-   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 16.0f * dp);
-   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 16.0f * dp);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 16.0f * dp * prefs.rounding);
-   ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.0f);
-   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 16.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize, 14.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_GrabRounding, 14.0f * dp);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 14.0f * dp * prefs.rounding);
+   ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.0f);
+   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 18.0f * dp * prefs.rounding);
    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 0.0f);
    pushed_vars_ = 16;
 }
@@ -234,9 +237,23 @@ ThemeScope::~ThemeScope()
 
 bool material_button(const char *label, const ImVec2 &size)
 {
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, ImGui::GetFontSize() * 1.25f);
-   const bool pressed = ImGui::Button(label, size);
-   ImGui::PopStyleVar();
+   const ImVec2 pad = ImGui::GetStyle().FramePadding;
+   const ImVec2 text_sz = ImGui::CalcTextSize(label, nullptr, true);
+   const float w = size.x > 0.0f ? size.x : (text_sz.x + pad.x * 2.0f);
+   const float h = size.y > 0.0f ? size.y : ImGui::GetFrameHeight();
+   const ImVec2 origin = ImGui::GetCursorScreenPos();
+   const ShellSurface surface = shell_current_surface();
+   shell_gradient_fill(ImGui::GetWindowDrawList(), origin, ImVec2(origin.x + w, origin.y + h),
+                       surface.button, h * 0.5f, 0, true, 0.30f);
+
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.5f);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+   ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+   ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(surface.on_button.x, surface.on_button.y, surface.on_button.z, kMSStateHover));
+   ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(surface.on_button.x, surface.on_button.y, surface.on_button.z, kMSStatePressed));
+   const bool pressed = ImGui::Button(label, ImVec2(w, h));
+   ImGui::PopStyleColor(3);
+   ImGui::PopStyleVar(2);
    return pressed;
 }
 

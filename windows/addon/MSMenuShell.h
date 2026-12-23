@@ -34,6 +34,10 @@ struct ShellSurface {
    ImVec4 on_button;
    ImVec4 accent;
    ImVec4 on_accent;
+   ImVec4 accent_fill;
+   ImVec4 on_accent_fill;
+   ImVec4 tertiary;
+   ImVec4 recess;
    ImVec4 primary_container;
    ImVec4 on_primary_container;
    ImVec4 error;
@@ -46,11 +50,25 @@ struct ShellSurface {
 
 void shell_set_grain_texture(ImTextureID texture);
 void shell_grain(ImVec2 origin, ImVec2 size);
+void shell_set_bold_font(ImFont *font);
+ImFont *shell_bold_font();
+void shell_set_display_font(ImFont *font);
+ImFont *shell_display_font();
 
 ShellSurface shell_surface(const Prefs &prefs);
 
 // The surface of the scope alive now; defaults when there is none.
 ShellSurface shell_current_surface();
+
+// Smooth anti-aliased vertex-shaded gradients for every Material 3 block fill.
+void shell_gradient_rect(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, const ImVec4 &col_start, const ImVec4 &col_end,
+                         float rounding, ImDrawFlags flags = 0, bool diagonal = false);
+void shell_gradient_fill(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, const ImVec4 &base,
+                         float rounding, ImDrawFlags flags = 0, bool diagonal = true, float strength = 0.28f);
+void shell_gradient_accent(ImDrawList *draw, ImVec2 pmin, ImVec2 pmax, const ImVec4 &accent,
+                           float rounding, ImDrawFlags flags = 0, float alpha = 1.0f);
+void shell_gradient_circle(ImDrawList *draw, ImVec2 centre, float radius, const ImVec4 &base,
+                           int segments = 24, float strength = 0.28f);
 
 // Pushes the shell's colors over PrismShade's style for the span it lives in.
 // Create it before the window begins, since the window's own background is
@@ -91,14 +109,32 @@ void shell_logo_mark(ImDrawList *draw, ImVec2 centre, float half, const ImVec4 &
 // The brand block at the top of the pane: the mark, the name and a caption.
 void shell_brand();
 
+// Ultra-clean top bar used in both narrow vertical blade (380px) and wide Master-Detail (>=680px).
+// In narrow mode shows [Logo] [Effects | Perf | Settings] [i] [x].
+// In wide mode shows [Logo] PrismShade [Effects | Perf | Settings | About] ... [● 6 active] [x].
 struct ShellBarAction {
    bool close = false;
    bool dragging = false;
+   int selected_tab = -1;
 };
 
-// The title bar across the top: the mark and name at the left, the close
-// button at the right. Dragging the rest of it moves the window.
-ShellBarAction shell_title_bar(const char *title);
+float shell_header_bar_height();
+ShellBarAction shell_header_bar(const char *title, const char *const *labels, int count, int selected,
+                                const EngineStatus &status, const std::string &status_tooltip,
+                                bool compact_blade);
+
+// Ultra-slim 28px pinned bottom status footer (`Engine on · Scene depth` / `Advanced ›`).
+struct ShellFooterAction {
+   bool open_editor = false;
+   bool open_depth_help = false;
+};
+float shell_footer_bar_height();
+ShellFooterAction shell_footer_bar(const EngineStatus &status, const char *depth_label, bool depth_ready,
+                                   const char *depth_tooltip);
+
+// Wide-tracked uppercase editorial micro-eyebrow (10px, 0.14em tracking).
+void shell_eyebrow(const char *text, const ImVec4 &dot_color, const char *right_status = nullptr,
+                   const ImVec4 *right_dot = nullptr);
 
 // The navigation pane: begin it, add its items, its foot, and end it. An item
 // returns true when pressed; the chosen one carries a tonal pill.
@@ -152,11 +188,20 @@ float shell_banner_height();
 ShellBanner shell_banner(const char *id, const char *text, const char *action_label, const ImVec4 &tone, bool pulsing,
                          const char *tooltip);
 
-// A compact label + mini switch chip for the Home utility bar. A click
-// anywhere on the chip flips the value. Returns true when it flips.
+// Two-pane Material 3 Expressive navigation rail & shell helpers.
+void shell_brand_clean();
+bool shell_close_button_overlay(ImVec2 top_right_origin);
+void shell_status_card(const EngineStatus &status, const char *depth_label, bool depth_ready,
+                       const char *depth_tooltip, bool *clicked_depth = nullptr);
+void shell_splitter_bar();
+bool shell_tonal_pill_button(const char *id, const char *label, bool active, float width = 0.0f,
+                             bool danger_tone = false);
+float shell_tonal_pill_width(const char *label);
+
+// Legacy switch chip width/height kept for callers if needed.
 float shell_switch_chip_width(const char *label);
 float shell_switch_chip_height();
-bool shell_switch_chip(const char *id, const char *label, bool *value);
+bool shell_switch_chip(const char *id, const char *label, bool *value, float width = 0.0f);
 
 // A pill toggle on its own. Returns true when it flips.
 ImVec2 shell_toggle_size();
@@ -168,9 +213,14 @@ bool shell_toggle(const char *id, bool *value, bool enabled = true);
 // open. The name button is left as the last item, so drag and drop and context
 // menus attach to the row and not to its toggle. A row that is not `listed`
 // draws in the secondary color.
+// Borderless hairline-separated effect row rendered directly on the obsidian glass surface.
+// In Master-Detail wide mode, `master_detail` makes clicking the row select it for the
+// right-hand Inspector instead of expanding inline; `selected` highlights the inspected row.
 float shell_list_row_height();
 bool shell_list_row(const char *label, const char *source, bool *enabled, bool listed,
-                    bool *removed = nullptr, bool force_collapse = false);
+                    bool *removed = nullptr, bool force_collapse = false,
+                    bool depth_warning = false, float explicit_width = 0.0f,
+                    bool master_detail = false, bool selected = false, bool *clicked_select = nullptr);
 
 // Compact segmented filter pills (e.g. Active / Preset / All). Returns the
 // chosen index.

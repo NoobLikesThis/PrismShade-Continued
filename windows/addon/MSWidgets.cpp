@@ -3,6 +3,7 @@
 // See third_party/reshadefx/LICENSE.md.
 
 #include "MSWidgets.h"
+#include "MSMenuShell.h"
 #include "MSMenuTheme.h"
 
 #include <algorithm>
@@ -184,17 +185,32 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
       }
 
       ImGui::SetNextItemWidth(component_width);
+      {
+         const ImVec2 box_min = ImGui::GetCursorScreenPos();
+         const float box_h = ImGui::GetFrameHeight();
+         const ImVec2 box_max(box_min.x + component_width, box_min.y + box_h);
+         const ShellSurface surface = shell_current_surface();
+         shell_gradient_fill(ImGui::GetWindowDrawList(), box_min, box_max, surface.recess,
+                             ImGui::GetStyle().FrameRounding, 0, false, 0.28f);
+      }
 
       if (drag) {
+         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
+         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
          changed |= ImGui::DragScalar("##value", data_type, value + component, static_cast<float>(step), &minimum,
                                       &maximum, format);
+         ImGui::PopStyleColor(3);
       } else {
          // Keep ImGui's input, navigation and Ctrl-click editing, but place
          // the position marker in the lower padding, clear of the number.
+         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
+         ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
          ImGui::PushStyleColor(ImGuiCol_SliderGrab, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          changed |= ImGui::SliderScalar("##value", data_type, value + component, &minimum, &maximum, format);
-         ImGui::PopStyleColor(2);
+         ImGui::PopStyleColor(5);
 
          bool editing_text = ImGui::IsItemActive() && ImGui::GetIO().KeyCtrl;
          double range = static_cast<double>(maximum) - static_cast<double>(minimum);
@@ -202,18 +218,29 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
          if (!editing_text && range > 0.0) {
             ImVec2 start = ImGui::GetItemRectMin();
             ImVec2 end = ImGui::GetItemRectMax();
-            float inset = std::max(6.0f, ImGui::GetStyle().FrameRounding);
+            float rounding = ImGui::GetStyle().FrameRounding;
+            float inset = std::max(6.0f, rounding * 0.75f);
             float progress = static_cast<float>(std::clamp((static_cast<double>(value[component]) - static_cast<double>(minimum)) / range, 0.0, 1.0));
             float left = start.x + inset;
             float right = std::max(left, end.x - inset);
             float marker = left + (right - left) * progress;
-            float y = end.y - 4.0f;
+            float fill_x = start.x + (end.x - start.x) * progress;
+            float y = end.y - 3.5f;
             ImDrawList *draw = ImGui::GetWindowDrawList();
+
+            // Lush accent-to-tertiary gradient wash across the active proportion of the slider box.
+            if (fill_x > start.x + 2.0f) {
+               const float wash_a = ImGui::IsItemHovered() || ImGui::IsItemActive() ? 0.28f : 0.20f;
+               draw->PushClipRect(start, ImVec2(fill_x, end.y), true);
+               shell_gradient_accent(draw, start, end, palette().accent, rounding, 0, wash_a);
+               draw->PopClipRect();
+            }
+
             ImVec4 rail = palette().text;
             rail.w = 0.12f;
-            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(right, y + 1.0f), ImGui::GetColorU32(rail), 1.0f);
-            draw->AddRectFilled(ImVec2(left, y - 1.0f), ImVec2(marker, y + 1.0f), ImGui::GetColorU32(palette().accent), 1.0f);
-            draw->AddCircleFilled(ImVec2(marker, y), 2.5f, ImGui::GetColorU32(palette().accent));
+            draw->AddRectFilled(ImVec2(left, y - 1.25f), ImVec2(right, y + 1.25f), ImGui::GetColorU32(rail), 1.25f);
+            shell_gradient_accent(draw, ImVec2(left, y - 1.25f), ImVec2(marker, y + 1.25f), palette().accent, 1.25f);
+            shell_gradient_circle(draw, ImVec2(marker, y), 3.0f, palette().accent, 14, 0.24f);
          }
       }
 
@@ -306,24 +333,68 @@ bool search_input_box(char *filter, int filter_size, float width)
 {
    bool changed = false;
    bool show_clear_button = filter[0] != '\0';
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
 
    if (width == 0.0f) {
       width = ImGui::GetContentRegionAvail().x;
    }
 
-   float clear_width = show_clear_button ? ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.x : 0.0f;
+   const float frame_h = ImGui::GetFrameHeight();
+   const float clear_width = show_clear_button ? frame_h + ImGui::GetStyle().ItemSpacing.x : 0.0f;
+   const float box_w = std::max(font * 4.0f, width - clear_width);
+   const ImVec2 pad = ImGui::GetStyle().FramePadding;
 
-   ImGui::SetNextItemWidth(width - clear_width);
+   const ShellSurface surface = shell_current_surface();
+   {
+      const ImVec2 smin = ImGui::GetCursorScreenPos();
+      shell_gradient_fill(ImGui::GetWindowDrawList(), smin, ImVec2(smin.x + box_w, smin.y + frame_h),
+                          surface.recess, frame_h * 0.5f, 0, false, 0.28f);
+   }
+   ImGui::SetNextItemWidth(box_w);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, frame_h * 0.5f);
+   ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(font * 1.90f, pad.y));
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+   ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
 
-   if (ImGui::InputTextWithHint("##filter", "Search effects...", filter, static_cast<std::size_t>(filter_size),
+   if (ImGui::InputTextWithHint("##filter", "Search", filter, static_cast<std::size_t>(filter_size),
                                 ImGuiInputTextFlags_AutoSelectAll)) {
       changed = true;
+   }
+
+   const ImVec2 rmin = ImGui::GetItemRectMin();
+   const ImVec2 rmax = ImGui::GetItemRectMax();
+   const bool active = ImGui::IsItemActive();
+
+   ImGui::PopStyleColor();
+   ImGui::PopStyleVar(3);
+
+   if (surface.dark && rmax.x - rmin.x > frame_h) {
+      ImGui::GetWindowDrawList()->AddLine(ImVec2(rmin.x + frame_h * 0.5f, rmin.y + 1.0f),
+                                          ImVec2(rmax.x - frame_h * 0.5f, rmin.y + 1.0f),
+                                          ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 1.0f, 0.08f)), 1.0f);
+   }
+   if (active) {
+      ImVec4 focus = palette().accent;
+      focus.w = 0.55f;
+      ImGui::GetWindowDrawList()->AddRect(rmin, rmax, ImGui::GetColorU32(focus), frame_h * 0.5f, 0, 1.25f);
+   }
+
+   // Minimal vector magnifying glass inside the left pill shoulder.
+   {
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+      const ImVec2 c(rmin.x + font * 0.95f, (rmin.y + rmax.y) * 0.5f - 0.5f * dp);
+      const float r = font * 0.28f;
+      const ImU32 ink = ImGui::GetColorU32(active ? palette().accent : palette().text_disabled);
+      draw->AddCircle(c, r, ink, 16, std::max(1.3f, 1.4f * dp));
+      draw->AddLine(ImVec2(c.x + r * 0.72f, c.y + r * 0.72f), ImVec2(c.x + r * 1.38f, c.y + r * 1.38f),
+                    ink, std::max(1.4f, 1.5f * dp));
    }
 
    if (show_clear_button) {
       ImGui::SameLine();
 
-      if (material_button(MS_ICON_CANCEL "##clear_filter", ImVec2(ImGui::GetFrameHeight(), 0.0f))) {
+      if (material_button(MS_ICON_CANCEL "##clear_filter", ImVec2(frame_h, 0.0f))) {
          filter[0] = '\0';
          changed = true;
       }

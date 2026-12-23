@@ -64,8 +64,8 @@ ImVec4 with_alpha(const ImVec4 &color, float alpha)
 }
 
 constexpr float kSettingsWidgetShare = 0.55f;
-constexpr float kWindowShare = 0.36f;
-constexpr float kWindowMinimumFonts = 24.0f;
+constexpr float kWindowShare = 0.56f;
+constexpr float kWindowMinimumFonts = 23.5f;
 constexpr float kContentPaddingFonts = 1.6f;
 constexpr float kWindowMinimumWidth = 360.0f;
 constexpr double kPresetSaveDelaySeconds = 1.0;
@@ -319,6 +319,8 @@ struct MenuState {
    double preset_dirty_since = 0.0;
    // The technique whose row is being dragged, zero when none.
    std::uint64_t dragging = 0;
+   // The technique selected for the wide Master-Detail Effect Inspector.
+   std::uint64_t inspected_effect = 0;
    // The list is virtualized while every row is collapsed; an open settings
    // panel gives the row a variable height and the full list is drawn instead.
    bool effects_expanded = false;
@@ -1081,40 +1083,6 @@ void draw_effect_uniforms(effect_runtime *runtime, const std::vector<UniformView
    }
 }
 
-void preset_picker(effect_runtime *runtime, float width)
-{
-   MenuState &menu = state();
-   fs::path current = fs::u8path(current_preset_path(runtime));
-   std::string name = current.empty() ? std::string("(no preset)") : current.stem().u8string();
-
-   ImGui::SetNextItemWidth(width);
-
-   if (!ImGui::BeginCombo("##preset", name.c_str(), ImGuiComboFlags_HeightLarge)) {
-      ImGui::SetItemTooltip("The preset: which effects are on and their values.");
-      return;
-   }
-
-   if (ImGui::IsWindowAppearing()) {
-      menu.preset_files = preset_files(current.parent_path());
-   }
-
-   if (menu.preset_files.empty()) {
-      ImGui::TextDisabled("No presets in %s", current.parent_path().u8string().c_str());
-   }
-
-   for (const fs::path &file : menu.preset_files) {
-      bool is_current = file == current;
-
-      if (ImGui::Selectable(file.stem().u8string().c_str(), is_current)) {
-         runtime->set_current_preset_path(file.u8string().c_str());
-         invalidate_preset_path();
-         menu.preset_dirty = false;
-      }
-   }
-
-   ImGui::EndCombo();
-}
-
 // The preset before or after the current one in its folder, wrapping round.
 void step_preset(effect_runtime *runtime, int direction)
 {
@@ -1723,8 +1691,6 @@ void import_notice()
    }
 }
 
-void show_advanced_view(effect_runtime *runtime);
-
 // The overflow menu beside the preset picker: the less-used actions live here
 // so Home keeps one slim toolbar.
 void preset_menu_popup(effect_runtime *runtime, float menu_width)
@@ -1744,12 +1710,6 @@ void preset_menu_popup(effect_runtime *runtime, float menu_width)
 
    ImGui::EndDisabled();
    ImGui::SetItemTooltip("Copy your own .fx or .fxh files into the shaders folder and reload the chain.");
-
-   if (material_button("Chain options", ImVec2(menu_width, 0.0f))) {
-      show_advanced_view(runtime);
-   }
-
-   ImGui::SetItemTooltip("PrismShade's advanced view for this chain.");
 
    shell_divider();
 
@@ -1798,44 +1758,170 @@ void preset_menu_popup(effect_runtime *runtime, float menu_width)
    }
 }
 
-// The slim top toolbar: preset arrows, picker and the overflow menu.
-void preset_row(effect_runtime *runtime)
+// Formats raw preset filenames cleanly for display (`PrismShadePreset` -> `PrismShade Preset`).
+std::string pretty_preset_name(const std::string &raw)
 {
-   ImGuiStyle &style = ImGui::GetStyle();
-   float font = ImGui::GetFontSize();
-   float button = ImGui::GetFrameHeight();
-   float gap = style.ItemInnerSpacing.x;
-   float width = ImGui::GetContentRegionAvail().x;
-   const float more_width = ImGui::CalcTextSize("More").x + style.FramePadding.x * 2.0f;
-   const float picker_width = std::max(font * 3.0f, width - button * 2.0f - more_width - gap * 3.0f);
+   if (raw.empty()) return "Default Preset";
+   std::string out;
+   out.reserve(raw.size() + 6);
+   for (std::size_t i = 0; i < raw.size(); ++i) {
+      const char ch = raw[i];
+      if (ch == '_' || ch == '-') {
+         if (!out.empty() && out.back() != ' ') out.push_back(' ');
+         continue;
+      }
+      const bool is_upper = ch >= 'A' && ch <= 'Z';
+      if (is_upper && !out.empty() && out.back() != ' ') {
+         const char prev = raw[i - 1];
+         const bool prev_lower = prev >= 'a' && prev <= 'z';
+         const bool prev_digit = prev >= '0' && prev <= '9';
+         const bool next_lower = (i + 1 < raw.size()) && raw[i + 1] >= 'a' && raw[i + 1] <= 'z';
+         const bool prev_upper = prev >= 'A' && prev <= 'Z';
+         if (prev_lower || prev_digit || (prev_upper && next_lower)) {
+            out.push_back(' ');
+         }
+      }
+      out.push_back(ch);
+   }
+   // Keep the PrismShade brand name intact (`PrismShadePreset` -> `PrismShade Preset`).
+   for (std::size_t pos = 0; (pos = out.find("Prism Shade", pos)) != std::string::npos; ) {
+      out.replace(pos, 11, "PrismShade");
+      pos += 10;
+   }
+   return out;
+}
 
-   if (shell_arrow_button("##previous_preset", ImGuiDir_Left, ImVec2(button, button))) {
+bool is_depth_effect(const TechniqueView &t)
+{
+   auto contains_ci = [](const std::string &haystack, const char *needle) {
+      if (haystack.empty()) return false;
+      std::string low = haystack;
+      for (char &c : low) {
+         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+      }
+      return low.find(needle) != std::string::npos;
+   };
+   static const char *const kDepthHints[] = {
+      "ssr", "mxao", "ssao", "hbao", "rtgi", "dof", "depth", "fog", "mist",
+      "ambient occlusion", "screen space reflection", "depth of field"
+   };
+   for (const char *hint : kDepthHints) {
+      if (contains_ci(t.name, hint) || contains_ci(t.label, hint)
+          || contains_ci(t.effect_name, hint) || contains_ci(t.tooltip, hint)) {
+         return true;
+      }
+   }
+   return false;
+}
+
+// Cozy Material 3 Expressive preset row: `<` `>` circular tonal buttons,
+// rounded preset picker pill (`PrismShade Preset ⌄`), and `+` tools button.
+void preset_row(effect_runtime *runtime, const FrameData &, bool)
+{
+   MenuState &menu = state();
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
+   const float avail_w = ImGui::GetContentRegionAvail().x;
+   const float ctrl_h = 32.0f * dp;
+   const float gap = 7.0f * dp;
+   const ShellSurface surface = shell_current_surface();
+   ImDrawList *draw = ImGui::GetWindowDrawList();
+
+   const fs::path current = fs::u8path(current_preset_path(runtime));
+   const std::string name = current.empty() ? std::string("Choose a preset")
+                                            : pretty_preset_name(current.stem().u8string());
+   const ImVec2 origin = ImGui::GetCursorScreenPos();
+
+   // 1. `<` and `>` circular tonal steppers.
+   if (shell_arrow_button("##previous_preset", ImGuiDir_Left, ImVec2(ctrl_h, ctrl_h))) {
       step_preset(runtime, -1);
    }
-
    ImGui::SetItemTooltip("Previous preset");
-   ImGui::SameLine(0.0f, gap);
 
-   if (shell_arrow_button("##next_preset", ImGuiDir_Right, ImVec2(button, button))) {
+   ImGui::SameLine(0.0f, gap);
+   if (shell_arrow_button("##next_preset", ImGuiDir_Right, ImVec2(ctrl_h, ctrl_h))) {
       step_preset(runtime, 1);
    }
-
    ImGui::SetItemTooltip("Next preset");
-   ImGui::SameLine(0.0f, gap);
 
-   preset_picker(runtime, picker_width);
+   // 2. Pill-rounded Preset picker dropdown.
+   const float plus_w = ctrl_h;
+   const float picker_w = std::max(100.0f * dp, avail_w - ctrl_h * 2.0f - plus_w - gap * 3.0f);
    ImGui::SameLine(0.0f, gap);
+   const ImVec2 pmin = ImGui::GetCursorScreenPos();
+   const ImVec2 pmax(pmin.x + picker_w, pmin.y + ctrl_h);
+   if (ImGui::InvisibleButton("##preset_hero", ImVec2(picker_w, ctrl_h), ImGuiButtonFlags_EnableNav)) {
+      ImGui::OpenPopup("##preset_picker_popup");
+   }
+   const bool hovered = ImGui::IsItemHovered();
+   const bool open = ImGui::IsPopupOpen("##preset_picker_popup");
+   if (hovered) {
+      ImGui::SetTooltip("Switch preset");
+   }
+   const float pr = std::clamp(11.0f * dp * surface.rounding, 0.0f, ctrl_h * 0.5f);
+   shell_gradient_fill(draw, pmin, pmax, hovered || open ? surface.card_high : surface.recess, pr, 0, false, 0.26f);
 
-   if (material_button("More", ImVec2(more_width, button))) {
-      ImGui::OpenPopup("##preset_more");
+   // Subtle right chevron cap matching the reference's cohesive dropdown.
+   const float cap_w = 30.0f * dp;
+   const ImVec2 cmin(pmax.x - cap_w, pmin.y);
+   shell_gradient_fill(draw, cmin, pmax, surface.button, pr, ImDrawFlags_RoundCornersRight, true, 0.30f);
+   const ImVec2 cc(cmin.x + cap_w * 0.5f, pmin.y + ctrl_h * 0.5f);
+   const float cr = 3.8f * dp;
+   const ImVec2 tri[3] = {ImVec2(cc.x - cr * 1.15f, cc.y - cr * 0.55f), ImVec2(cc.x + cr * 1.15f, cc.y - cr * 0.55f),
+                          ImVec2(cc.x, cc.y + cr * 0.75f)};
+   draw->AddConvexPolyFilled(tri, 3, ImGui::GetColorU32(surface.on_button));
+
+   draw->PushClipRect(ImVec2(pmin.x + 12.0f * dp, pmin.y), ImVec2(cmin.x - 6.0f * dp, pmax.y), true);
+   draw->AddText(shell_bold_font(), 13.8f * dp, ImVec2(pmin.x + 12.0f * dp, pmin.y + (ctrl_h - 13.8f * dp) * 0.5f),
+                 ImGui::GetColorU32(surface.text), name.c_str());
+   draw->PopClipRect();
+
+   if (ImGui::BeginPopup("##preset_picker_popup")) {
+      if (ImGui::IsWindowAppearing()) {
+         menu.preset_files = preset_files(current.parent_path());
+      }
+      if (menu.preset_files.empty()) {
+         ImGui::TextDisabled("No presets in %s", current.parent_path().u8string().c_str());
+      }
+      for (const fs::path &file : menu.preset_files) {
+         bool is_current = file == current;
+         std::string pretty = pretty_preset_name(file.stem().u8string());
+         if (ImGui::Selectable(pretty.c_str(), is_current)) {
+            runtime->set_current_preset_path(file.u8string().c_str());
+            invalidate_preset_path();
+            menu.preset_dirty = false;
+         }
+      }
+      ImGui::EndPopup();
    }
 
-   ImGui::SetItemTooltip("Import, export, reload and PrismShade chain options.");
+   // 3. Circular tonal `+` button (opens Preset tools: Import, Export, Import .fx, Reload).
+   ImGui::SameLine(0.0f, gap);
+   const ImVec2 bmin = ImGui::GetCursorScreenPos();
+   const ImVec2 bmax(bmin.x + plus_w, bmin.y + ctrl_h);
+   if (ImGui::InvisibleButton("##preset_plus", ImVec2(plus_w, ctrl_h), ImGuiButtonFlags_EnableNav)) {
+      ImGui::OpenPopup("##preset_more");
+   }
+   const bool phov = ImGui::IsItemHovered();
+   const bool pheld = ImGui::IsItemActive();
+   const ImVec2 pc((bmin.x + bmax.x) * 0.5f, (bmin.y + bmax.y) * 0.5f);
+   shell_gradient_circle(draw, pc, ctrl_h * 0.5f, surface.button, 24, 0.30f);
+   if (phov || pheld) {
+      draw->AddCircleFilled(pc, ctrl_h * 0.5f,
+                            ImGui::GetColorU32(with_alpha(surface.on_button, pheld ? kMSStatePressed : kMSStateHover)), 24);
+   }
+   const float arm = 4.6f * dp;
+   const ImU32 pink = ImGui::GetColorU32(surface.on_button);
+   draw->AddLine(ImVec2(pc.x - arm, pc.y), ImVec2(pc.x + arm, pc.y), pink, 1.7f * dp);
+   draw->AddLine(ImVec2(pc.x, pc.y - arm), ImVec2(pc.x, pc.y + arm), pink, 1.7f * dp);
+   ImGui::SetItemTooltip("Preset tools: Import presets, Export, Import .fx, Reload");
 
    if (ImGui::BeginPopup("##preset_more")) {
       preset_menu_popup(runtime, font * 15.0f);
       ImGui::EndPopup();
    }
+
+   (void)origin;
 }
 
 // Places `moved` where `target` is in PrismShade's render order, which the
@@ -2038,17 +2124,54 @@ void effect_menu(effect_runtime *runtime, const FrameData &frame, const Techniqu
 
 bool performance_mode(effect_runtime *runtime);
 
+void draw_effect_settings_drawer(effect_runtime *runtime, const TechniqueView &technique,
+                                 std::unordered_set<std::string> &effects_drawn)
+{
+   bool drawn_above = effects_drawn.find(technique.effect_name) != effects_drawn.end();
+
+   shell_settings_begin();
+
+   if (!technique.effect_name.empty()) {
+      ImGui::TextDisabled("Shader file: %s", technique.effect_name.c_str());
+      ImGui::Spacing();
+   }
+
+   if (drawn_above) {
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("Its settings are above, with the rest of %s.", technique.effect_name.c_str());
+      ImGui::PopTextWrapPos();
+   } else if (performance_mode(runtime)) {
+      effects_drawn.insert(technique.effect_name);
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("Performance mode has built these settings into the effect at their saved values. Turn it off "
+                          "at the bottom of this page to change them.");
+      ImGui::PopTextWrapPos();
+   } else {
+      effects_drawn.insert(technique.effect_name);
+      const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
+      bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
+         return !uniform.is_special && !uniform.annotations.hidden;
+      });
+
+      if (has_settings) {
+         draw_effect_uniforms(runtime, uniforms);
+      } else {
+         ImGui::TextDisabled("This effect has no settings.");
+      }
+   }
+
+   shell_settings_end();
+}
+
 // `has_twin` when PrismShade loaded the same file name from another folder too,
 // so another row carries the same file and technique name.
 bool effect_row(effect_runtime *runtime, const FrameData &frame, const TechniqueView &technique, bool has_twin,
-                bool listed, bool show_settings, std::unordered_set<std::string> &effects_drawn)
+                bool listed, bool show_settings, std::unordered_set<std::string> &effects_drawn,
+                float explicit_width = 0.0f, bool master_detail = false)
 {
    MenuState &menu = state();
    std::uint64_t id = technique.handle.handle;
 
-   // By file and name rather than position, so a row keeps its open state
-   // and its drag while it moves, and two effects' same-named techniques
-   // stay apart. Twins add their handle, which holds until effects reload.
    ImGui::PushID(technique.effect_name.c_str());
    ImGui::PushID(technique.name.c_str());
 
@@ -2059,13 +2182,24 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
    ImVec2 row_start = ImGui::GetCursorScreenPos();
    bool enabled = technique.enabled;
    bool removed = false;
+   bool clicked_select = false;
+   const bool depth_ready = menu.depth == DepthSource::validated || menu.depth == DepthSource::candidate;
+   const bool depth_warning = !depth_ready && enabled && is_depth_effect(technique);
+   const bool selected = master_detail && menu.inspected_effect == id;
 
    bool open = shell_list_row(technique.label.c_str(), technique.effect_name.c_str(), &enabled, listed,
-                              listed ? &removed : nullptr, menu.collapse_requested);
+                              listed ? &removed : nullptr, menu.collapse_requested, depth_warning, explicit_width,
+                              master_detail, selected, &clicked_select);
+   if (clicked_select) {
+      menu.inspected_effect = id;
+   }
    if (enabled != technique.enabled) {
       runtime->set_technique_state(technique.handle, enabled);
       mark_preset_dirty();
       invalidate_frame();
+      if (master_detail) {
+         menu.inspected_effect = id;
+      }
    }
    if (removed) {
       remove_effects(runtime, {&technique});
@@ -2080,6 +2214,13 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
          ImGui::Spacing();
       }
 
+      if (depth_warning) {
+         ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
+         ImGui::TextUnformatted("Scene depth is unavailable — this effect won't be visible until depth is active.");
+         ImGui::PopStyleColor();
+         ImGui::Spacing();
+      }
+
       ImGui::TextDisabled("%s", technique.effect_name.c_str());
 
       if (has_twin) {
@@ -2090,9 +2231,6 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       ImGui::EndTooltip();
    }
 
-   // Dragging the name moves the effect as the pointer passes other rows, as
-   // PrismShade's own list does. A drag never opens or closes the row. Only the
-   // preset's effects move: the All view keeps PrismShade's order for the rest.
    if (listed && ImGui::BeginDragDropSource(ImGuiDragDropFlags_SourceNoHoldToOpenOthers)) {
       ImGui::SetDragDropPayload(kEffectPayload, &id, sizeof(id), ImGuiCond_Once);
       menu.dragging = id;
@@ -2127,38 +2265,8 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
       ImGui::EndPopup();
    }
 
-   if (open && show_settings) {
-      bool drawn_above = effects_drawn.find(technique.effect_name) != effects_drawn.end();
-
-      shell_settings_begin();
-
-      if (drawn_above) {
-         ImGui::PushTextWrapPos();
-         ImGui::TextDisabled("Its settings are above, with the rest of %s.", technique.effect_name.c_str());
-         ImGui::PopTextWrapPos();
-      } else if (performance_mode(runtime)) {
-         // Performance mode compiles the settings in as constants, so PrismShade
-         // has no variables left to list.
-         effects_drawn.insert(technique.effect_name);
-         ImGui::PushTextWrapPos();
-         ImGui::TextDisabled("Performance mode has built these settings into the effect at their saved values. Turn it off "
-                             "at the bottom of this page to change them.");
-         ImGui::PopTextWrapPos();
-      } else {
-         effects_drawn.insert(technique.effect_name);
-         const std::vector<UniformView> &uniforms = cached_uniforms(runtime, technique.effect_name);
-         bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
-            return !uniform.is_special && !uniform.annotations.hidden;
-         });
-
-         if (has_settings) {
-            draw_effect_uniforms(runtime, uniforms);
-         } else {
-            ImGui::TextDisabled("This effect has no settings.");
-         }
-      }
-
-      shell_settings_end();
+   if (open && show_settings && !master_detail) {
+      draw_effect_settings_drawer(runtime, technique, effects_drawn);
    }
 
    if (has_twin) {
@@ -2173,7 +2281,7 @@ bool effect_row(effect_runtime *runtime, const FrameData &frame, const Technique
 
 bool skip_loading_disabled_effects(effect_runtime *runtime);
 
-void effect_list(effect_runtime *runtime, const FrameData &frame)
+void effect_list(effect_runtime *runtime, const FrameData &frame, bool master_detail)
 {
    MenuState &menu = state();
    const bool active_only = menu.effect_filter == 0;
@@ -2244,34 +2352,50 @@ void effect_list(effect_runtime *runtime, const FrameData &frame)
       rows.push_back(&technique);
    }
 
+   // Ensure a valid default effect is selected for the Master-Detail Inspector.
+   if (master_detail && !rows.empty()) {
+      bool valid = false;
+      for (const TechniqueView *t : rows) {
+         if (t->handle.handle == menu.inspected_effect) {
+            valid = true;
+            break;
+         }
+      }
+      if (!valid) {
+         menu.inspected_effect = rows.front()->handle.handle;
+         for (const TechniqueView *t : rows) {
+            if (t->enabled) {
+               menu.inspected_effect = t->handle.handle;
+               break;
+            }
+         }
+      }
+   }
+
    auto draw_row = [&](std::size_t index, bool show_settings) {
       const TechniqueView &technique = *rows[index];
       bool listed = frame.listed_handles.find(technique.handle.handle) != frame.listed_handles.end();
-      return effect_row(runtime, frame, technique, technique.copies > 1, listed, show_settings, effects_drawn);
+      return effect_row(runtime, frame, technique, technique.copies > 1, listed, show_settings, effects_drawn,
+                        0.0f, master_detail);
    };
 
-   // Draw directly for normal-sized lists so clicking to expand/collapse a row
-   // responds immediately on the first click without a clipper mode jump.
+   // Clean single-column hairline-separated list rendered directly on the obsidian glass!
    const bool use_clipper = !menu.effects_expanded && rows.size() > 120;
    if (!use_clipper) {
       bool any_open = false;
-
       for (std::size_t index = 0; index < rows.size(); index++) {
-         any_open = draw_row(index, true) || any_open;
+         any_open = draw_row(index, !master_detail) || any_open;
       }
-
       menu.effects_expanded = any_open;
    } else {
       bool any_open = false;
       ImGuiListClipper clipper;
-      clipper.Begin(static_cast<int>(rows.size()), shell_list_row_height() + ImGui::GetStyle().ItemSpacing.y);
-
+      clipper.Begin(static_cast<int>(rows.size()), shell_list_row_height());
       while (clipper.Step()) {
          for (int index = clipper.DisplayStart; index < clipper.DisplayEnd; index++) {
-            any_open = draw_row(static_cast<std::size_t>(index), true) || any_open;
+            any_open = draw_row(static_cast<std::size_t>(index), !master_detail) || any_open;
          }
       }
-
       menu.effects_expanded = any_open;
    }
    menu.collapse_requested = false;
@@ -2675,211 +2799,290 @@ std::string environment_value(const char *name)
    return read ? std::string(value, length) : std::string();
 }
 
-// The compact bottom utility bar: every effect, performance mode, record and
-// under-UI grading.
+// Bottom quick controls: `Run the effect chain` with Windows PrismShade toggle
+// + 5 cozy Material 3 tonal pills for 1-click access to Perf, Record, Over UI, Steady & Real distances.
 void master_rows(effect_runtime *runtime)
 {
-   ImGuiStyle &style = ImGui::GetStyle();
-   const float gap = style.ItemSpacing.x;
-   const float available = ImGui::GetContentRegionAvail().x;
-   const float w_effects = shell_switch_chip_width("Effects");
-   const float w_performance = shell_switch_chip_width("Performance mode");
-   const float w_record = shell_switch_chip_width("Record");
-   const float w_under_ui = shell_switch_chip_width("Over UI");
-   const float w_steady = shell_switch_chip_width("Steady effects");
-   const float w_real_depth = shell_switch_chip_width("Real distances");
-   float used = 0.0f;
+   MenuState &menu = state();
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
 
-   auto place = [&](float width) {
-      if (used > 0.0f) {
-         if (used + gap + width <= available) {
-            ImGui::SameLine(0.0f, gap);
-            used += gap + width;
-         } else {
-            used = width;
-         }
-      } else {
-         used = width;
-      }
-   };
-
-   place(w_effects);
+   // 1. Clean "Run the effect chain" row with the sleek Windows PrismShade toggle switch.
    bool effects_enabled = runtime->get_effects_state();
-
-   if (shell_switch_chip("##effects_on", "Effects", &effects_enabled)) {
+   if (shell_toggle_row("##run_chain", "Run the effect chain", "", &effects_enabled)) {
       runtime->set_effects_state(effects_enabled);
       invalidate_frame();
    }
+   ImGui::SetItemTooltip("Master switch: turn the entire shader chain on or off.");
 
-   ImGui::SetItemTooltip("Turn every effect on or off.");
-
-   place(w_performance);
-   bool performance = performance_mode(runtime);
-
-   if (shell_switch_chip("##performance_mode", "Performance mode", &performance)) {
-      set_performance_mode(runtime, performance);
+   // 2. Five cozy tonal pill toggles (1-click access to every Windows PrismShade option!).
+   const char *const labels[5] = {"Performance mode", "Record", "Over UI", "Steady", "Real distances"};
+   const float gap_x = 6.0f * dp;
+   float min_w[5] = {};
+   float sum_w = 0.0f;
+   for (int i = 0; i < 5; ++i) {
+      min_w[i] = shell_tonal_pill_width(labels[i]);
+      sum_w += min_w[i];
    }
 
-   ImGui::SetItemTooltip("Compiles every effect with its saved settings built in, so effects run faster. Settings cannot "
-                         "change until it is off again. Switching saves the preset and reloads every effect.");
+   const bool single_row = (sum_w + gap_x * 4.0f) <= avail_w;
+   // When wrapping into 2 rows on narrow screens, expand each row evenly across full width.
+   float pill_w[5] = {};
+   bool break_before[5] = {};
+   if (single_row) {
+      const float extra = (avail_w - (sum_w + gap_x * 4.0f)) / 5.0f;
+      for (int i = 0; i < 5; ++i) pill_w[i] = min_w[i] + extra;
+   } else {
+      int split = 3;
+      const float r1_3 = min_w[0] + min_w[1] + min_w[2] + gap_x * 2.0f;
+      if (r1_3 > avail_w) split = 2;
+      break_before[split] = true;
+      float s0 = 0.0f, s1 = 0.0f;
+      for (int i = 0; i < split; ++i) s0 += min_w[i];
+      for (int i = split; i < 5; ++i) s1 += min_w[i];
+      const float e0 = std::max(0.0f, avail_w - s0 - gap_x * static_cast<float>(split - 1)) / static_cast<float>(split);
+      const float e1 = std::max(0.0f, avail_w - s1 - gap_x * static_cast<float>(5 - split - 1)) / static_cast<float>(5 - split);
+      for (int i = 0; i < split; ++i) pill_w[i] = std::min(avail_w, min_w[i] + e0);
+      for (int i = split; i < 5; ++i) pill_w[i] = std::min(avail_w, min_w[i] + e1);
+   }
 
-   place(w_record);
-   MenuState &menu = state();
-   bool recording = menu.recording;
-
-   if (shell_switch_chip("##record", "Record", &recording)) {
-      menu.recording = recording;
-      Keybinds &keys = menu.keybinds;
-
-      if (keys.input_message != 0 && keys.game_window != nullptr) {
-         PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, recording ? 1 : 0);
+   auto place_pill = [&](int i) -> float {
+      if (i > 0 && !break_before[i]) {
+         ImGui::SameLine(0.0f, gap_x);
       }
-   }
+      return pill_w[i];
+   };
 
-   ImGui::SetItemTooltip("Writes colour.mp4 and depth.bin into Videos\\PrismShade Captures, one folder per take.");
-
-   place(w_under_ui);
-   bool over_ui = menu.prefs.over_ui;
-
-   if (shell_switch_chip("##over_ui", "Over UI", &over_ui)) {
-      menu.prefs.over_ui = over_ui;
-
-      // Written at the toggle as well as on the next frame and at shutdown, so
-      // the choice survives however PrismShade is left.
-      if (save_prefs(menu.prefs_file, menu.prefs)) {
-         menu.written_prefs = menu.prefs;
+   {
+      const float w = place_pill(0);
+      bool perf = performance_mode(runtime);
+      if (shell_tonal_pill_button("##pill_perf", labels[0], perf, w)) {
+         set_performance_mode(runtime, !perf);
       }
+      ImGui::SetItemTooltip("Locks shader values for faster FPS. Turn off to tweak sliders.");
    }
-
-   ImGui::SetItemTooltip("Grades the finished image over Roblox's UI. Off by default: effects stay under the UI; "
-                         "saved with window settings.");
-
-   place(w_steady);
-   bool steady_effects = menu.prefs.steady_effects;
-
-   if (shell_switch_chip("##steady_effects", "Steady effects", &steady_effects)) {
-      menu.prefs.steady_effects = steady_effects;
-
-      if (save_prefs(menu.prefs_file, menu.prefs)) {
-         menu.written_prefs = menu.prefs;
+   {
+      const float w = place_pill(1);
+      if (shell_tonal_pill_button("##pill_rec", labels[1], menu.recording, w, true)) {
+         menu.recording = !menu.recording;
+         Keybinds &keys = menu.keybinds;
+         if (keys.input_message != 0 && keys.game_window != nullptr) {
+            PostMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayRecord, menu.recording ? 1 : 0);
+         }
       }
+      ImGui::SetItemTooltip("Record video & depth to Videos\\PrismShade Captures.");
    }
-
-   ImGui::SetItemTooltip("Smooths noisy depth-reading effects without changing the preset.");
-
-   place(w_real_depth);
-   bool real_depth = menu.prefs.real_depth;
-
-   if (shell_switch_chip("##real_depth", "Real distances", &real_depth)) {
-      menu.prefs.real_depth = real_depth;
-
-      if (save_prefs(menu.prefs_file, menu.prefs)) {
-         menu.written_prefs = menu.prefs;
+   {
+      const float w = place_pill(2);
+      if (shell_tonal_pill_button("##pill_over_ui", labels[2], menu.prefs.over_ui, w)) {
+         menu.prefs.over_ui = !menu.prefs.over_ui;
+         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
       }
+      ImGui::SetItemTooltip("Apply shaders over Roblox's HUD (off keeps menus crisp).");
    }
-
-   ImGui::SetItemTooltip("Feeds depth-reading effects linear distances instead of raw depth.");
+   {
+      const float w = place_pill(3);
+      if (shell_tonal_pill_button("##pill_steady", labels[3], menu.prefs.steady_effects, w)) {
+         menu.prefs.steady_effects = !menu.prefs.steady_effects;
+         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
+      }
+      ImGui::SetItemTooltip("Smooths flickering in depth-based effects (AO, reflections).");
+   }
+   {
+      const float w = place_pill(4);
+      if (shell_tonal_pill_button("##pill_real_dist", labels[4], menu.prefs.real_depth, w)) {
+         menu.prefs.real_depth = !menu.prefs.real_depth;
+         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
+      }
+      ImGui::SetItemTooltip("Converts raw game depth into linear real-world distances.");
+   }
 }
 
-// How much room the utility chips need under the list, including the gap the
-// list leaves after itself. Mirrors master_rows' wrapping.
 float home_utility_height()
 {
-   ImGuiStyle &style = ImGui::GetStyle();
-   const float gap = style.ItemSpacing.x;
-   const float available = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
-   const float widths[6] = {shell_switch_chip_width("Effects"), shell_switch_chip_width("Performance mode"),
-                            shell_switch_chip_width("Record"), shell_switch_chip_width("Over UI"),
-                            shell_switch_chip_width("Steady effects"), shell_switch_chip_width("Real distances")};
-   int rows = 1;
-   float used = 0.0f;
-
-   for (float width : widths) {
-      if (used > 0.0f && used + gap + width <= available) {
-         used += gap + width;
-      } else {
-         if (used > 0.0f) {
-            rows++;
-         }
-
-         used = width;
-      }
-   }
-
-   return static_cast<float>(rows) * (shell_switch_chip_height() + style.ItemSpacing.y);
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const float gap_x = 6.0f * dp;
+   const char *const labels[5] = {"Performance mode", "Record", "Over UI", "Steady", "Real distances"};
+   float sum_w = 0.0f;
+   for (int i = 0; i < 5; ++i) sum_w += shell_tonal_pill_width(labels[i]);
+   const float sp = ImGui::GetStyle().ItemSpacing.y;
+   const int pill_rows = (sum_w + gap_x * 4.0f) <= avail_w ? 1 : 2;
+   return shell_toggle_row_height(false) + sp + static_cast<float>(pill_rows) * 30.0f * dp
+        + static_cast<float>(pill_rows - 1) * sp + 12.0f * dp;
 }
 
-// Transient lines under the top bar; each draws only while it has something
-// to say, so the zone is usually empty.
-void draw_home_notices(effect_runtime *runtime)
+// Inline Settings Inspector pane sitting cleanly underneath the Effect Chain box
+// (matching the reference's vertical split, always live and editable!).
+void draw_effect_inspector(effect_runtime *runtime, const FrameData &frame)
 {
-   import_notice();
-   draw_notice(state().export_notice);
+   MenuState &menu = state();
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const ShellSurface surface = shell_current_surface();
 
-   if (!state().effect_import_notice.empty()
-       && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds) {
-      draw_notice_text(state().effect_import_notice.c_str(), false);
+   const TechniqueView *selected = nullptr;
+   auto found = frame.index_by_handle.find(menu.inspected_effect);
+   if (found != frame.index_by_handle.end()) {
+      selected = &frame.techniques[found->second];
+   } else if (!menu.effect_rows.empty()) {
+      selected = menu.effect_rows.front();
+      menu.inspected_effect = selected->handle.handle;
    }
 
-   removal_notice(runtime);
+   if (selected == nullptr) {
+      ImGui::PushStyleColor(ImGuiCol_Text, surface.text_secondary);
+      ImGui::TextUnformatted("Select an effect to edit its settings.");
+      ImGui::PopStyleColor();
+      return;
+   }
+
+   const bool depth_ready = menu.depth == DepthSource::validated || menu.depth == DepthSource::candidate;
+   const bool depth_warn = !depth_ready && selected->enabled && is_depth_effect(*selected);
+
+   // Compact header inside the Inspector box: effect name + quiet filename + Reset button.
+   {
+      const float avail_w = ImGui::GetContentRegionAvail().x;
+      const ImVec2 h_origin = ImGui::GetCursorScreenPos();
+      const float title_px = 15.0f * dp;
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+
+      draw->AddText(shell_bold_font(), title_px, h_origin, ImGui::GetColorU32(surface.text), selected->label.c_str());
+      const float name_w = shell_bold_font()->CalcTextSizeA(title_px, FLT_MAX, 0.0f, selected->label.c_str()).x;
+      if (!selected->effect_name.empty()) {
+         draw->AddText(ImGui::GetFont(), 11.8f * dp,
+                       ImVec2(h_origin.x + name_w + 10.0f * dp, h_origin.y + 2.5f * dp),
+                       ImGui::GetColorU32(with_alpha(surface.text_secondary, 0.72f)),
+                       selected->effect_name.c_str());
+      }
+      ImGui::Dummy(ImVec2(avail_w, title_px + 5.0f * dp));
+   }
+
+   if (depth_warn) {
+      ImGui::PushStyleColor(ImGuiCol_Text, palette().warning);
+      ImGui::PushTextWrapPos();
+      ImGui::TextUnformatted("Scene depth unavailable — this effect won't be visible until depth is active.");
+      ImGui::PopTextWrapPos();
+      ImGui::PopStyleColor();
+      ImGui::Spacing();
+   }
+
+   if (performance_mode(runtime)) {
+      ImGui::PushTextWrapPos();
+      ImGui::TextDisabled("Performance mode is on. Turn off Performance mode below to adjust sliders.");
+      ImGui::PopTextWrapPos();
+   } else {
+      const std::vector<UniformView> &uniforms = cached_uniforms(runtime, selected->effect_name);
+      bool has_settings = std::any_of(uniforms.begin(), uniforms.end(), [](const UniformView &uniform) {
+         return !uniform.is_special && !uniform.annotations.hidden;
+      });
+      if (has_settings) {
+         ImGui::PushID(selected->effect_name.c_str());
+         ImGui::PushItemWidth(std::max(120.0f * dp, ImGui::GetContentRegionAvail().x * 0.52f));
+         draw_effect_uniforms(runtime, uniforms);
+         ImGui::PopItemWidth();
+         ImGui::PopID();
+      } else {
+         ImGui::TextDisabled("This effect has no adjustable parameters.");
+      }
+   }
 }
 
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
-   float font = ImGui::GetFontSize();
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const ShellSurface surface = shell_current_surface();
 
-   // The slim top toolbar: preset controls and the overflow menu.
-   shell_bar_begin("##home_top_bar");
-   preset_row(runtime);
-   shell_bar_end();
-
-   // Status zone: duplicates, import/export/effect notices and removal undo.
+   preset_row(runtime, frame, false);
    duplicates_card(runtime, frame);
-   draw_home_notices(runtime);
+   {
+      const bool effect_notice = !state().effect_import_notice.empty()
+         && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds;
+      if (state().preset_import.picking || notice_showing(state().preset_import.notice)) {
+         import_notice();
+      }
+      if (notice_showing(state().export_notice)) {
+         draw_notice(state().export_notice);
+      }
+      if (effect_notice) {
+         draw_notice_text(state().effect_import_notice.c_str(), false);
+      }
+   }
 
    if (skip_loading_disabled_effects(runtime)) {
       ShellBanner library = shell_banner("##library_banner", "Fast startup active (preset effects only)", "Browse all installed",
                                          palette().accent, false,
                                          "Only this preset's effects are loaded so startup stays fast. Click to load every installed effect.");
-
-      if (library.action) {
-         load_installed_effect_library(runtime);
-      }
-
-      ImGui::SetItemTooltip("Loads every effect installed in the shader folders, not only this preset's, and reloads the chain.");
+      if (library.action) load_installed_effect_library(runtime);
    } else if (frame.techniques.size() > 40) {
       ShellBanner fast = shell_banner("##fast_startup_banner", "Full library loaded (slower startup)", "Enable fast startup",
                                       palette().accent, false,
                                       "Done picking effects? Enable fast startup so future launches compile only your preset's effects in ~1-2s.");
-
-      if (fast.action) {
-         restore_fast_startup(runtime);
-      }
-
-      ImGui::SetItemTooltip("Sets SkipLoadingDisabledEffects=1 so only active preset effects compile on startup.");
+      if (fast.action) restore_fast_startup(runtime);
    }
 
    search_row(runtime, frame);
 
-   float bottom = home_utility_height();
+   // Split middle workspace cleanly into:
+   // [ Top: Rounded Effect Chain List ] + [ Accent Splitter ] + [ Bottom: Live Settings Inspector ]
+   const float bottom_h = home_utility_height();
+   const float splitter_h = 18.0f * dp;
+   const float middle_avail = std::max(140.0f * dp, ImGui::GetContentRegionAvail().y - bottom_h - splitter_h);
+   const float list_h = std::max(84.0f * dp, std::floor(middle_avail * 0.58f));
+   const float inspector_h = std::max(64.0f * dp, middle_avail - list_h);
+   const float box_r = std::clamp(16.0f * dp * surface.rounding, 0.0f, 20.0f * dp);
+   const ImVec4 box_border = with_alpha(surface.outline, surface.dark ? 0.65f : 0.45f);
 
-   ShellSurface panel = shell_current_surface();
-   float panel_rounding = std::clamp(16.0f * (font / 16.0f) * panel.rounding, 0.0f, font * 1.4f);
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(font * 0.45f, font * 0.35f));
-   ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, panel_rounding);
-   ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
-   ImGui::PushStyleColor(ImGuiCol_ChildBg, panel.card);
-   ImGui::PushStyleColor(ImGuiCol_Border, with_alpha(panel.outline, 0.35f));
-   bool open = ImGui::BeginChild("##effects", ImVec2(0.0f, -bottom),
-                                 ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
-   ImGui::PopStyleColor(2);
-   ImGui::PopStyleVar(3);
+   // 1. Effect Chain List box (clean rounded 1px outline matching the reference, with inset scroll viewport).
+   {
+      const ImVec2 box_min = ImGui::GetCursorScreenPos();
+      const float box_w = ImGui::GetContentRegionAvail().x;
+      const ImVec2 box_max(box_min.x + box_w, box_min.y + list_h);
+      ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
 
-   if (open) {
-      effect_list(runtime, frame);
+      const float inset = 4.0f * dp;
+      ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * dp, 4.0f * dp));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+      if (ImGui::BeginChild("##effects", ImVec2(std::max(1.0f, box_w - inset * 2.0f), std::max(1.0f, list_h - inset * 2.0f)),
+                            ImGuiChildFlags_AlwaysUseWindowPadding)) {
+         effect_list(runtime, frame, true);
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleColor();
+      ImGui::PopStyleVar(3);
+      ImGui::SetCursorScreenPos(ImVec2(box_min.x, box_max.y));
+      ImGui::Dummy(ImVec2(box_w, 0.0f));
    }
 
-   ImGui::EndChild();
+   // 2. Accent-tinted horizontal splitter bar.
+   shell_splitter_bar();
+
+   // 3. Live Effect Settings Inspector box (matching rounded 1px outline, inset scroll viewport).
+   {
+      const ImVec2 box_min = ImGui::GetCursorScreenPos();
+      const float box_w = ImGui::GetContentRegionAvail().x;
+      const ImVec2 box_max(box_min.x + box_w, box_min.y + inspector_h);
+      ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
+
+      const float inset = 4.0f * dp;
+      ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dp, 7.0f * dp));
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+      ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+      if (ImGui::BeginChild("##inspector_box", ImVec2(std::max(1.0f, box_w - inset * 2.0f), std::max(1.0f, inspector_h - inset * 2.0f)),
+                            ImGuiChildFlags_AlwaysUseWindowPadding)) {
+         draw_effect_inspector(runtime, frame);
+      }
+      ImGui::EndChild();
+      ImGui::PopStyleColor();
+      ImGui::PopStyleVar(2);
+      ImGui::SetCursorScreenPos(ImVec2(box_min.x, box_max.y));
+      ImGui::Dummy(ImVec2(box_w, 0.0f));
+   }
+
+   // 4. Bottom Windows PrismShade quick toggles (`Run the effect chain` + 5 tonal pills).
    master_rows(runtime);
 }
 
@@ -4227,7 +4430,7 @@ void draw_about()
       float mark = font * 2.8f;
       ImVec2 origin = ImGui::GetCursorScreenPos();
       ImDrawList *draw = ImGui::GetWindowDrawList();
-      shell_logo_mark(draw, ImVec2(origin.x + mark * 0.5f, origin.y + mark * 0.5f), mark * 0.5f, surface.accent, surface.on_accent);
+      shell_logo_mark(draw, ImVec2(origin.x + mark * 0.5f, origin.y + mark * 0.5f), mark * 0.5f, surface.accent_fill, surface.on_accent_fill);
 
       const float text_x = origin.x + mark + font * 0.8f;
       const float title_size = font * 1.6f;
@@ -4235,7 +4438,7 @@ void draw_about()
       const float total = title_size + font * 0.12f + caption;
       const float top = origin.y + (mark - total) * 0.5f;
       draw->PushClipRect(ImVec2(text_x, origin.y), ImVec2(origin.x + width, origin.y + mark), true);
-      draw->AddText(ImGui::GetFont(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
+      draw->AddText(shell_bold_font(), title_size, ImVec2(text_x, top), ImGui::GetColorU32(surface.text), "PrismShade");
       draw->AddText(ImGui::GetFont(), caption, ImVec2(text_x, top + title_size + font * 0.12f),
                     ImGui::GetColorU32(surface.text_secondary), "In-game overlay");
       draw->PopClipRect();
@@ -4250,9 +4453,8 @@ void draw_about()
 
    shell_card_begin("##about_body");
    ImGui::PushTextWrapPos();
-   ImGui::TextUnformatted("The simple view lists the effects the current preset uses and the effects PrismShade has loaded. "
-                          "Switching, editing and presets use the PrismShade engine; the other pages "
-                          "are the advanced view.");
+   ImGui::TextUnformatted("Manage your shader chain, tweak effect parameters in real time, and switch presets "
+                          "directly inside the PrismShade engine.");
    ImGui::Spacing();
    ImGui::TextUnformatted("Built on the PrismShade D3D11 engine, Dear ImGui by Omar Cornut (MIT) and MinHook "
                           "by Tsuda Kageyu (BSD-2-Clause). Their licenses are beside the kit.");
@@ -4572,28 +4774,16 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
    } else {
       shell_status(status, depth_caption());
    }
-
-   ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.18f));
-   if (shell_link_button("Editor")) {
-      show_advanced_view(runtime);
-   }
-
-   ImGui::SetItemTooltip("Open the advanced view");
 }
 
-// The one line under a page title. Wrapped disabled text, indented to the page
-// content edge, so it never competes with the title.
+// The one line under a page title. Wrapped disabled text, aligned cleanly with the title.
 void draw_page_description(const char *text)
 {
-   // Line the description up with the title text beside its accent bar.
-   const float indent = ImGui::GetFontSize() * 0.77f;
-   ImGui::Indent(indent);
    ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
    ImGui::PushTextWrapPos();
    ImGui::TextUnformatted(text);
    ImGui::PopTextWrapPos();
    ImGui::PopStyleColor();
-   ImGui::Unindent(indent);
    ImGui::Spacing();
 }
 
@@ -4668,11 +4858,13 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    const std::vector<PageEntry> pages = page_entries();
    const PageEntry &entry = pages[page_index(menu.page)];
 
-   const ImVec2 titleOrigin = ImGui::GetCursorScreenPos();
-   const float titleRight = titleOrigin.x + ImGui::GetContentRegionAvail().x;
-   shell_page_title(entry.title);
-   draw_depth_pill(titleOrigin, titleRight);
-   draw_page_description(entry.description);
+   // Every page leads cleanly with its bold Expressive title & 1-line description (just like the reference!).
+   const char *heading = menu.page == Page::home ? "Home" : entry.title;
+   const char *subtitle = menu.page == Page::home
+      ? "Your effect chain: switch effects on, reorder them and edit their settings."
+      : entry.description;
+   shell_page_title(heading);
+   draw_page_description(subtitle);
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
@@ -4687,88 +4879,120 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    }
 }
 
-// The wide layout: the pane at the left, the page beside it.
-void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
+// Two-pane Material 3 Expressive layout matching the reference:
+// Left warm tonal navigation rail (brand, Home/Performance/Settings, bottom About + Status card)
+// and right workspace pane.
+void draw_two_pane(effect_runtime *runtime, const FrameData &frame, bool *request_close, bool *request_drag)
 {
    MenuState &menu = state();
-   float font = ImGui::GetFontSize();
-   float padding = font * kContentPaddingFonts;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
+   const std::vector<PageEntry> pages = page_entries();
+   const EngineStatus status = frame_status(runtime, frame);
+   const DepthSource depth = state().depth;
+   const bool depth_ready = depth == DepthSource::validated || depth == DepthSource::candidate;
+   const char *depth_label = depth_ready ? "Scene depth" : "No depth";
+   std::string depth_tip = depth_notice(depth);
+   if (!status.tooltip.empty()) depth_tip = status.tooltip + "\n" + depth_tip;
 
+   // 1. Left warm tonal navigation rail (ZERO Built-in effects section!).
    shell_pane_begin();
+   {
+      const ImVec2 brand_pos = ImGui::GetCursorScreenPos();
+      shell_brand_clean();
+      // Drag the brand header to move the floating overlay.
+      const ImVec2 after_brand = ImGui::GetCursorScreenPos();
+      ImGui::SetCursorScreenPos(brand_pos);
+      ImGui::InvisibleButton("##drag_brand", ImVec2(ImGui::GetContentRegionAvail().x, after_brand.y - brand_pos.y));
+      if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+         *request_drag = true;
+      }
+      ImGui::SetCursorScreenPos(after_brand);
+      ImGui::Dummy(ImVec2(0.0f, 8.0f * dp));
 
-   // The mark, the name and the caption: the same shape the launcher and the
-   // title bar draw, so the surfaces identify the app the same way.
-   shell_brand();
-   ImGui::Dummy(ImVec2(0.0f, font * 0.6f));
+      // Top nav group: Home, Performance, (DLSS 5 if installed), Settings.
+      for (const PageEntry &entry : pages) {
+         if (entry.page == Page::about) continue;
+         const char *rail_label = entry.page == Page::home ? "Home" : entry.label;
+         if (shell_nav_item(rail_label, menu.page == entry.page)) {
+            menu.page = entry.page;
+         }
+      }
 
-   for (const PageEntry &entry : page_entries()) {
-      if (shell_nav_item(entry.label, menu.page == entry.page)) {
-         menu.page = entry.page;
+      // Pin About and Status card cleanly at the bottom of the left rail.
+      const float sp = ImGui::GetStyle().ItemSpacing.y;
+      const float nav_h = font * 2.60f;
+      const float foot_block_h = nav_h + 56.0f * dp + sp * 2.0f + 6.0f * dp;
+      const float avail_y = ImGui::GetContentRegionAvail().y;
+      if (avail_y > foot_block_h + sp) {
+         ImGui::Dummy(ImVec2(0.0f, avail_y - foot_block_h - sp));
+      }
+
+      if (shell_nav_item("About", menu.page == Page::about)) {
+         menu.page = Page::about;
+      }
+
+      bool clicked_depth = false;
+      shell_status_card(status, depth_label, depth_ready, depth_tip.c_str(), &clicked_depth);
+      if (clicked_depth) {
+         menu.page = Page::performance;
       }
    }
-
-   // The status chip and the way to PrismShade's editor sit at the foot of the
-   // pane. Account for ItemSpacing between status, spacer and Editor button so
-   // Editor never clips against the rounded bottom edge.
-   const float spacing_y = ImGui::GetStyle().ItemSpacing.y;
-   const float foot = shell_status_height(true) + spacing_y + font * 0.18f + spacing_y + ImGui::GetFrameHeight() + font * 0.5f;
-   const float pane_padding_y = font * 0.65f;
-   const ImVec2 cursor = ImGui::GetCursorScreenPos();
-   const float pane_bottom = ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - pane_padding_y;
-   const float foot_top = pane_bottom - foot;
-   if (foot_top > cursor.y) {
-      ImGui::SetCursorScreenPos(ImVec2(cursor.x, foot_top));
-   }
-   draw_status_foot(runtime, frame);
-
    shell_pane_end();
+
    ImGui::SameLine(0.0f, 0.0f);
 
+   // 2. Right workspace pane with top-right close button & drag strip.
    bool page_scrolls_itself = menu.page == Page::home;
    ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                                                      : ImGuiWindowFlags_None;
 
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding * 0.5f));
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dp, 18.0f * dp));
    bool open = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
    ImGui::PopStyleVar();
 
    if (open) {
+      // Invisible top drag bar across the top margin of the workspace.
+      const ImVec2 win_pos = ImGui::GetWindowPos();
+      const float win_w = ImGui::GetWindowWidth();
+      const ImVec2 saved = ImGui::GetCursorScreenPos();
+      ImGui::SetCursorScreenPos(ImVec2(win_pos.x, win_pos.y));
+      ImGui::SetNextItemAllowOverlap();
+      ImGui::InvisibleButton("##drag_right_top", ImVec2(std::max(1.0f, win_w - 50.0f * dp), 46.0f * dp));
+      if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+         *request_drag = true;
+      }
+      ImGui::SetCursorScreenPos(saved);
+
+      if (shell_close_button_overlay(ImVec2(win_pos.x + win_w - 16.0f * dp, win_pos.y + 16.0f * dp))) {
+         *request_close = true;
+      }
+
       draw_page(runtime, frame);
    }
 
    ImGui::EndChild();
 }
 
-// The narrow layout: a pivot of the pages across the top, the status under
-// the page.
-void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
+// Compact single-column fallback for very narrow windows (< ~540px).
+void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
 {
    MenuState &menu = state();
-   float font = ImGui::GetFontSize();
-   float padding = font * 1.0f;
-   const std::vector<PageEntry> pages = page_entries();
-   std::vector<const char *> labels;
-   labels.reserve(pages.size());
-   for (const PageEntry &entry : pages) {
-      labels.push_back(entry.label);
-   }
-
-   int pressed = shell_pivot(labels.data(), static_cast<int>(labels.size()), page_index(menu.page));
-
-   if (pressed >= 0) {
-      menu.page = pages[pressed].page;
-   }
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float pad_x = 16.0f * dp;
+   const float pad_y = 6.0f * dp;
+   const DepthSource depth = state().depth;
+   const bool depth_ready = depth == DepthSource::validated || depth == DepthSource::candidate;
+   const float footer_h = shell_footer_bar_height();
+   const float content_h = std::max(1.0f, ImGui::GetWindowPos().y + ImGui::GetWindowHeight()
+                                          - ImGui::GetCursorScreenPos().y - footer_h);
 
    bool page_scrolls_itself = menu.page == Page::home;
    ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                                                      : ImGuiWindowFlags_None;
-   // The child ends a spacing short of its nominal height, so leave room for
-   // that gap and the foot stays inside the window.
-   const float foot_content = shell_status_height(true) + font * 0.35f;
-   const float foot = foot_content + ImGui::GetStyle().ItemSpacing.y;
 
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(padding, padding * 0.5f));
-   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, -foot), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad_x, pad_y));
+   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, content_h), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
    ImGui::PopStyleVar();
 
    if (open) {
@@ -4777,26 +5001,16 @@ void draw_with_pivot(effect_runtime *runtime, const FrameData &frame)
 
    ImGui::EndChild();
 
-   ImVec2 origin = ImGui::GetCursorScreenPos();
-   float width = ImGui::GetWindowWidth();
-   EngineStatus status = frame_status(runtime, frame);
-   std::string notice = depth_notice(state().depth);
-
-   status.tooltip = status.tooltip.empty() ? notice : status.tooltip + "\n" + notice;
-
-   const float link_width = ImGui::CalcTextSize("Editor").x + font * 0.6f;
-   const float chip_width = std::max(font * 4.0f, width - padding * 2.0f - link_width - font * 0.4f);
-   const float chip_height = shell_status_height(true);
-   ImGui::SetCursorScreenPos(ImVec2(origin.x + padding, origin.y + font * 0.12f));
-   shell_status(status, "", chip_width);
-   ImGui::SetCursorScreenPos(ImVec2(origin.x + width - padding - link_width,
-                                    origin.y + font * 0.12f + (chip_height - font * 1.7f) * 0.5f));
-
-   if (shell_link_button("Editor")) {
-      show_advanced_view(runtime);
+   const EngineStatus status = frame_status(runtime, frame);
+   const char *depth_label = depth_ready ? "Scene depth" : "No depth";
+   std::string depth_tip = depth_notice(depth);
+   if (!status.tooltip.empty()) {
+      depth_tip = status.tooltip + "\n" + depth_tip;
    }
-
-   ImGui::SetItemTooltip("Open the advanced view");
+   const ShellFooterAction foot = shell_footer_bar(status, depth_label, depth_ready, depth_tip.c_str());
+   if (foot.open_depth_help) {
+      menu.page = Page::performance;
+   }
 }
 
 FrameData read_frame(effect_runtime *runtime)
@@ -4917,7 +5131,7 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
    // Escape that ends a capture this frame must not also close the window.
    bool was_capturing = menu.keybinds.capturing >= 0;
    float font = ImGui::GetFontSize();
-   float default_width = std::min(font * 44.0f, std::max(display.x * kWindowShare, font * kWindowMinimumFonts));
+   float default_width = std::min(font * 48.0f, std::max(display.x * kWindowShare, font * kWindowMinimumFonts));
    float width = prefs.width > 0.0f ? prefs.width : default_width;
    float height = prefs.height > 0.0f ? prefs.height : std::min(display.y * 0.72f, font * 34.0f);
    MenuBounds bounds = fit_menu_window(display.x, display.y, width, height, prefs.window_x, prefs.window_y);
@@ -4957,19 +5171,6 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
       prefs.window_y = bounds.y;
 
       shell_window_shadow(ImGui::GetWindowPos(), ImGui::GetWindowSize());
-      ShellBarAction action = shell_title_bar("PrismShade");
-
-      if (action.close) {
-         menu.simple_open = false;
-      }
-
-      if (action.dragging) {
-         ImVec2 delta = ImGui::GetIO().MouseDelta;
-         MenuBounds moved = fit_menu_window(display.x, display.y, prefs.width, prefs.height,
-                                             prefs.window_x + delta.x, prefs.window_y + delta.y);
-         prefs.window_x = moved.x;
-         prefs.window_y = moved.y;
-      }
 
       // The list of ~1000 techniques, with their names copied and their state
       // queried, is not something to rebuild sixty times a second. It is read at
@@ -4988,10 +5189,44 @@ void draw_snow(ImDrawList *draw, ImVec2 at, ImVec2 size, ImU32 tint)
       }
       FrameData &frame = cached;
 
-      if (shell_wide(drawn_width)) {
-         draw_with_pane(runtime, frame);
+      const bool two_pane = shell_wide(drawn_width);
+      bool request_close = false;
+      bool request_drag = false;
+
+      if (two_pane) {
+         draw_two_pane(runtime, frame, &request_close, &request_drag);
       } else {
-         draw_with_pivot(runtime, frame);
+         const EngineStatus status = frame_status(runtime, frame);
+         std::string tip = depth_notice(state().depth);
+         if (!status.tooltip.empty()) tip = status.tooltip + "\n" + tip;
+
+         const std::vector<PageEntry> pages = page_entries();
+         std::vector<const char *> labels;
+         labels.reserve(pages.size());
+         for (const PageEntry &entry : pages) {
+            labels.push_back(entry.page == Page::home ? "Home" : entry.label);
+         }
+
+         ShellBarAction action = shell_header_bar("PrismShade", labels.data(), static_cast<int>(labels.size()),
+                                                  page_index(menu.page), status, tip, true);
+         if (action.selected_tab >= 0 && action.selected_tab < static_cast<int>(pages.size())) {
+            menu.page = pages[static_cast<std::size_t>(action.selected_tab)].page;
+         }
+         request_close = action.close;
+         request_drag = action.dragging;
+         draw_with_pane(runtime, frame);
+      }
+
+      if (request_close) {
+         menu.simple_open = false;
+      }
+
+      if (request_drag) {
+         ImVec2 delta = ImGui::GetIO().MouseDelta;
+         MenuBounds moved = fit_menu_window(display.x, display.y, prefs.width, prefs.height,
+                                             prefs.window_x + delta.x, prefs.window_y + delta.y);
+         prefs.window_x = moved.x;
+         prefs.window_y = moved.y;
       }
    }
 

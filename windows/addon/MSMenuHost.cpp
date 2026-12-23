@@ -2,6 +2,7 @@
 
 #include "MSMenu.h"
 #include "MSMenuModel.h"
+#include "MSMenuShell.h"
 #include "MSCompat.h"
 
 #include "imgui.h"
@@ -150,10 +151,14 @@ LRESULT CALLBACK menu_window_proc(HWND window, UINT message, WPARAM wparam, LPAR
 void load_fonts() {
    ImGuiIO &io = ImGui::GetIO();
    const char *path = "C:\\Windows\\Fonts\\segoeui.ttf";
+   const char *bold_path = "C:\\Windows\\Fonts\\seguisb.ttf";
    ImFont *base = nullptr;
 
    if (std::filesystem::exists(path)) {
-      base = io.Fonts->AddFontFromFileTTF(path, 15.0f);
+      ImFontConfig base_cfg;
+      base_cfg.OversampleH = 2;
+      base_cfg.OversampleV = 2;
+      base = io.Fonts->AddFontFromFileTTF(path, 15.5f, &base_cfg);
    }
 
    if (base == nullptr) {
@@ -173,6 +178,26 @@ void load_fonts() {
          io.Fonts->AddFontFromFileTTF(icons.string().c_str(), 15.0f, &config);
       }
    }
+
+   ImFont *bold = nullptr;
+   if (std::filesystem::exists(bold_path)) {
+      ImFontConfig bold_cfg;
+      bold_cfg.OversampleH = 2;
+      bold_cfg.OversampleV = 2;
+      bold = io.Fonts->AddFontFromFileTTF(bold_path, 15.5f, &bold_cfg);
+   }
+   prismshade::menu::shell_set_bold_font(bold != nullptr ? bold : base);
+
+   const char *display_path = "C:\\Windows\\Fonts\\segoeuib.ttf";
+   const char *display_src = std::filesystem::exists(display_path) ? display_path : bold_path;
+   ImFont *display = nullptr;
+   if (std::filesystem::exists(display_src)) {
+      ImFontConfig disp_cfg;
+      disp_cfg.OversampleH = 2;
+      disp_cfg.OversampleV = 2;
+      display = io.Fonts->AddFontFromFileTTF(display_src, 24.0f, &disp_cfg);
+   }
+   prismshade::menu::shell_set_display_font(display != nullptr ? display : (bold != nullptr ? bold : base));
 }
 
 }  // namespace
