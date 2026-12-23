@@ -63,6 +63,13 @@ public:
          postFxPreviousValid_ = false;
       }
    }
+   // Display period from the overlay's monitor, used to skip the interpolated
+   // present when the client already runs too close to the refresh rate for a
+   // second frame to fit. Zero leaves the gate off (tests and unknown displays).
+   void set_display_refresh(double seconds)
+   {
+      displayRefreshMs_ = seconds > 0.0 ? seconds * 1000.0 : 0.0;
+   }
    // The scene viewport the client rendered the 3D depth into, in depth-target
    // pixels (dynamic resolution: top-left sub-rect of a full-size target).
    // A zero or out-of-range rect keeps the last valid mapping for the current
@@ -437,6 +444,7 @@ private:
    double presentCallMs_ = 0.0;
    // Smoothed client frame interval, from successful colour imports.
    double sourceIntervalMs_ = 0.0;
+   double displayRefreshMs_ = 0.0;
    unsigned long long lastImportTick_ = 0;
    bool lastInterpolated_ = false;
    std::uint64_t importCalls_ = 0;

@@ -1,6 +1,7 @@
 #include "MSOverlayRender.h"
 
 #include <d3dcompiler.h>
+#include <dwmapi.h>
 #include <algorithm>
 #include <cstdlib>
 #include <cmath>
@@ -1908,7 +1909,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // The engine path keeps the interpolated Present even when the swapchain
       // Present does not wait: the pacing on that path happens inside the
       // engine's own present, not in the swapchain call.
-      lastInterpolated_ = frameGeneration_ && newColour && havePrevious;
+      // A bitblt swapchain has no present queue: two back-to-back Presents
+      // overwrite the same redirection surface before DWM samples it, so the
+      // interpolated frame was never displayed. Only interpolate when half the
+      // client interval still fits a display refresh, and wait for one
+      // composition between the interpolated and real Present.
+      const bool refreshHeadroom = displayRefreshMs_ <= 0.0 || sourceIntervalMs_ <= 0.0
+         || sourceIntervalMs_ >= displayRefreshMs_ * 1.9;
+      lastInterpolated_ = frameGeneration_ && newColour && havePrevious && refreshHeadroom;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -1935,9 +1943,16 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          context_->Draw(3, 0);
          draw_menu();
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-         const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-         if (SUCCEEDED(interpolated)) ++presented_;
-         else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
+         const HRESULT interpolated = swap_->Present(0, 0);
+         if (SUCCEEDED(interpolated)) {
+            ++presented_;
+            // Let DWM compose the interpolated copy before the real frame
+            // replaces the redirection surface. This is the separation a
+            // bitblt swapchain does not provide on its own.
+            (void)DwmFlush();
+         } else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) {
+            ++droppedPresents_;
+         }
       }
       prepare_final(0.0f, false);
       context_->Draw(3, 0);
@@ -1987,8 +2002,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // one is shown, so the interpolated draw would be pure waste. The motion gate
    // now runs for client colour too: a cross-fade of a fast pan double-images
    // just the same.
-   lastInterpolated_ = waitForRefresh && !underUi && frameGeneration_ && drawFrame_ == nullptr
-      && newColour && previousColorView_ && interpolation_safe();
+   const bool refreshHeadroom = displayRefreshMs_ <= 0.0 || sourceIntervalMs_ <= 0.0
+      || sourceIntervalMs_ >= displayRefreshMs_ * 1.9;
+   lastInterpolated_ = !underUi && frameGeneration_ && drawFrame_ == nullptr
+      && newColour && previousColorView_ && interpolation_safe() && refreshHeadroom;
    if (lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
@@ -1998,9 +2015,13 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       context_->RSSetViewports(1, &full);
       context_->Draw(3, 0);
       if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-      const HRESULT interpolated = swap_->Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-      if (SUCCEEDED(interpolated)) ++presented_;
-      else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) ++droppedPresents_;
+      const HRESULT interpolated = swap_->Present(0, 0);
+      if (SUCCEEDED(interpolated)) {
+         ++presented_;
+         (void)DwmFlush();
+      } else if (interpolated == DXGI_ERROR_WAS_STILL_DRAWING) {
+         ++droppedPresents_;
+      }
       context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
       context_->OMSetDepthStencilState(keepDepth ? depthKeepState_.Get() : depthState_.Get(), 0);
    }

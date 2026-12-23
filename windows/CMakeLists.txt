@@ -219,7 +219,7 @@ if(WIN32)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
       overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
-      d3d11 dxgi d3dcompiler)
+      d3d11 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)
    # The offline renderer: a take back through the chain without the game. Its own
    # process, because the overlay is a Present hook - decode, resample, encode is

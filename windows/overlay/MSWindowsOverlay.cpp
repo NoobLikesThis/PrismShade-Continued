@@ -1118,7 +1118,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          if (begin_window_capture()) {
             windowCapture = true;
             colorFeedWanted = false;
-            pacer.set_refresh_interval(refresh_interval_seconds(window));
+            const double interval = refresh_interval_seconds(window);
+            pacer.set_refresh_interval(interval);
+            if (renderer) renderer->set_display_refresh(interval);
          }
       }
       // The client's own colour, copied into a shared surface by the depth stub.
@@ -1296,6 +1298,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                std::fprintf(log, "OUTPUT upscale=%u framegen=%u\n", outputHeight, frameGeneration ? 1U : 0U);
             }
             renderer->set_frame_generation(frameGeneration);
+            renderer->set_display_refresh(refresh_interval_seconds(window));
             std::fflush(log);
          }
          if (preview) ShowWindow(window, SW_SHOW);
@@ -1899,6 +1902,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             refreshCheckedAt = now;
             const double interval = refresh_interval_seconds(targetWindow);
             pacer.set_refresh_interval(interval);
+            if (renderer) renderer->set_display_refresh(interval);
             const bool intervalChanged = std::fabs(interval - loggedRefreshInterval) > 1e-6;
             if (intervalChanged) {
                loggedRefreshInterval = interval;
