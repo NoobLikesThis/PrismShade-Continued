@@ -276,6 +276,29 @@ fn remember_recent_game(app: &AppHandle, place_id: u64, name: &str) {
    }
 }
 
+fn place_link(place_id: u64) -> String {
+   format!("roblox://experiences/start?placeId={place_id}")
+}
+
+// One Roblox launch per session start: a bare auto-boot beside a place deep link
+// starts two clients at once, and the deep link loses the single-instance handoff
+// while the first is still loading, leaving Roblox on its home screen.
+#[derive(Debug, PartialEq, Eq)]
+enum RobloxLaunch {
+   Place(String),
+   Bare,
+   Skip,
+}
+
+fn launch_plan(join_place: Option<u64>, auto_launch: bool, roblox_running: bool) -> RobloxLaunch {
+   match (join_place, roblox_running) {
+      (Some(place_id), _) => RobloxLaunch::Place(place_link(place_id)),
+      (None, true) => RobloxLaunch::Skip,
+      (None, false) if auto_launch => RobloxLaunch::Bare,
+      (None, false) => RobloxLaunch::Skip,
+   }
+}
+
 #[tauri::command]
 async fn play_game(app: AppHandle, place_id: u64, name: String) -> Result<(), String> {
    if place_id == 0 {
@@ -287,13 +310,10 @@ async fn play_game(app: AppHandle, place_id: u64, name: String) -> Result<(), St
       return Err("Roblox isn't installed for this account yet.".to_string());
    }
 
-   if !begin_session(&app).await? {
+   if !begin_session(&app, Some(place_id)).await? {
       return Err("Offsets are out of date. Close Roblox, press Update offsets, then try again.".to_string());
    }
 
-   shell_open(&format!("roblox://placeId={place_id}")).map_err(|_| {
-      "Roblox did not accept the launch link. Open Roblox and start the game from its own page.".to_string()
-   })?;
    remember_recent_game(&app, place_id, &name);
    Ok(())
 }
@@ -414,10 +434,10 @@ async fn session_status(app: AppHandle) -> Result<SessionStatus, String> {
 
 #[tauri::command]
 async fn start_session(app: AppHandle) -> Result<bool, String> {
-   begin_session(&app).await
+   begin_session(&app, None).await
 }
 
-async fn begin_session(app: &AppHandle) -> Result<bool, String> {
+async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool, String> {
    // A declined UAC prompt used to leave the launcher running unelevated: the
    // overlay and the window capture work, and the depth host then fails with
    // STATUS_ACCESS_DENIED opening Roblox - a dead end that looked like a bug in
@@ -483,14 +503,25 @@ async fn begin_session(app: &AppHandle) -> Result<bool, String> {
 
    // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
    // of ours is started, so a machine with no Roblox reports why instead of
-   // leaving a half session behind.
+   // leaving a half session behind. A game launch opens only the place deep link
+   // instead of booting the client bare and then racing it with a second process.
    let local = local_app_data();
    customization::apply_all(&local);
    let mut booting = false;
-   if settings.auto_launch_roblox && running.roblox.is_empty() {
-      let through = roblox::launch(&local, settings.roblox_target.as_deref())?;
-      booting = true;
-      std::eprintln!("auto-boot: Roblox started through {through}");
+   let roblox_running = !running.roblox.is_empty();
+   match launch_plan(join_place, settings.auto_launch_roblox, roblox_running) {
+      RobloxLaunch::Place(link) => {
+         shell_open(&link).map_err(|_| {
+            "Roblox did not accept the launch link. Open Roblox and start the game from its own page.".to_string()
+         })?;
+         booting = !roblox_running;
+      }
+      RobloxLaunch::Bare => {
+         let through = roblox::launch(&local, settings.roblox_target.as_deref())?;
+         booting = true;
+         std::eprintln!("auto-boot: Roblox started through {through}");
+      }
+      RobloxLaunch::Skip => {}
    }
 
    depth::start(dir.clone());
@@ -1006,6 +1037,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn a_game_launch_uses_the_official_place_deep_link_once() {
+      assert_eq!(place_link(142823291), "roblox://experiences/start?placeId=142823291");
+      assert_eq!(
+         launch_plan(Some(142823291), true, false),
+         RobloxLaunch::Place("roblox://experiences/start?placeId=142823291".to_string())
+      );
+      assert_eq!(
+         launch_plan(Some(142823291), false, true),
+         RobloxLaunch::Place("roblox://experiences/start?placeId=142823291".to_string())
+      );
+   }
+
+   #[test]
+   fn only_the_plain_session_start_auto_boots_roblox() {
+      assert_eq!(launch_plan(None, true, false), RobloxLaunch::Bare);
+      assert_eq!(launch_plan(None, true, true), RobloxLaunch::Skip);
+      assert_eq!(launch_plan(None, false, false), RobloxLaunch::Skip);
+   }
 
    #[test]
    fn only_http_and_https_urls_are_allowed() {

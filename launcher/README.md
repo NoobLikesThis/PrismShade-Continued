@@ -15,7 +15,7 @@ the overlay, PrismShade and `PrismShade.addon`. It adds nothing to the capture p
   checklist and the in-game Home key hint.
 - Games lists the account's real played history first, then live explore categories with search,
   launch-by-card and an open-by-ID/`roblox.com/games/...` link field. Launching starts or reuses
-  the PrismShade session, opens Roblox's official `roblox://placeId=` link, and records the recent
+  the PrismShade session, opens Roblox's official `roblox://experiences/start?placeId=` deep link, and records the recent
   game.
 - **Roblox account linking:** Sign in opens Roblox's own login page in a private, isolated Tauri
   webview (`roblox-login`, not in any capability). The `.ROBLOSECURITY` cookie is read once to

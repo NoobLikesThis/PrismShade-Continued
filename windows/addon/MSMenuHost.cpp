@@ -40,6 +40,7 @@ HWND g_hotkey_window = nullptr;
 UINT g_hotkey_key = 0;
 UINT g_hotkey_modifiers = 0;
 bool g_hotkey_registered = false;
+ULONGLONG g_hotkey_retry_at = 0;
 
 ComPtr<ID3D11Texture2D> g_backbuffer_source;
 ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
@@ -216,6 +217,7 @@ void set_host_overlay_hotkey(std::uint32_t chord) {
       UnregisterHotKey(g_hotkey_window, kOverlayHotkeyId);
    }
    g_hotkey_registered = false;
+   g_hotkey_retry_at = 0;
    g_hotkey_window = window;
    g_hotkey_key = key;
    g_hotkey_modifiers = modifiers;
@@ -226,6 +228,24 @@ void set_host_overlay_hotkey(std::uint32_t chord) {
    prism::log::message(prism::log::level::info, g_hotkey_registered
       ? "PrismShade menu: overlay key registered as a hotkey."
       : "PrismShade menu: the overlay hotkey could not be registered.");
+}
+
+// Another process may hold the chord briefly (a second launcher, a preview
+// host, another overlay instance). Keep trying once a second so the key comes
+// back as soon as the conflict goes away instead of staying dead for the session.
+void retry_hotkey_registration() {
+   if (g_hotkey_registered || g_hotkey_window == nullptr || g_hotkey_key == 0) {
+      return;
+   }
+   const ULONGLONG now = GetTickCount64();
+   if (g_hotkey_retry_at != 0 && now - g_hotkey_retry_at < 1000) {
+      return;
+   }
+   g_hotkey_retry_at = now;
+   if (RegisterHotKey(g_hotkey_window, kOverlayHotkeyId, g_hotkey_modifiers, g_hotkey_key) != FALSE) {
+      g_hotkey_registered = true;
+      prism::log::message(prism::log::level::info, "PrismShade menu: overlay key registered as a hotkey after retry.");
+   }
 }
 
 }  // namespace prismshade::menu
@@ -356,6 +376,8 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
    }
 
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
+
+   prismshade::menu::retry_hotkey_registration();
 
    if (backbuffer != g_backbuffer_source.Get() || g_backbuffer_view == nullptr) {
       g_backbuffer_source = backbuffer;
