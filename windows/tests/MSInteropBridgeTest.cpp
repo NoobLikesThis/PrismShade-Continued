@@ -44,10 +44,16 @@ void render_slot(ID3D11DeviceContext *context, const InteropPresenter::SlotView 
 {
    require(view.colour != nullptr && view.colourRtv != nullptr, "colour target unavailable");
    require(view.ui != nullptr && view.uiRtv != nullptr, "UI target unavailable");
+   require(view.mv != nullptr && view.mvRtv != nullptr, "motion vector target unavailable");
+   require(view.depth != nullptr && view.depthRtv != nullptr, "depth target unavailable");
    const float colour[4] = {0.2f + 0.05f * seed, 0.4f, 0.6f, 1.0f};
    const float ui[4] = {0.25f, 0.125f, 0.0f, 0.5f};
+   const float motion[4] = {0.001f * seed, -0.001f * seed, 0.0f, 0.0f};
+   const float depth[4] = {0.25f, 0.0f, 0.0f, 0.0f};
    context->ClearRenderTargetView(view.colourRtv, colour);
    context->ClearRenderTargetView(view.uiRtv, ui);
+   context->ClearRenderTargetView(view.mvRtv, motion);
+   context->ClearRenderTargetView(view.depthRtv, depth);
 }
 
 }  // namespace
@@ -134,12 +140,16 @@ int main()
             throw std::runtime_error("OverlayRender initialize failed");
          }
          require(renderer.interop_active(), "OverlayRender did not activate the bridge");
+         renderer.set_motion_vectors_enabled(true);
          require(renderer.resize(kWidth, kHeight, 0), "OverlayRender resize failed");
          require(renderer.draw(false, true, true), "OverlayRender first draw failed");
+         require(renderer.motion_vector_frame().reset, "first MV frame must reset");
          require(SUCCEEDED(renderer.last_result()), "OverlayRender first Present failed");
          require(renderer.presented() >= 1, "OverlayRender did not present");
+         renderer.set_mv_debug(true);
          require(renderer.resize(160, 90, 0), "OverlayRender second resize failed");
          require(renderer.draw(false, true, true), "OverlayRender second draw failed");
+         require(renderer.motion_vector_frame().reset, "first MV frame after resize must reset");
          require(SUCCEEDED(renderer.last_result()), "OverlayRender second Present failed");
          UINT presentedWidth = 0;
          UINT presentedHeight = 0;

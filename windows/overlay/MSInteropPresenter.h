@@ -31,6 +31,8 @@ public:
    static constexpr std::size_t kSlots = 3;
    static constexpr UINT kBackBuffers = 3;
    static constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+   static constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_R32_FLOAT;
+   static constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT;
 
    InteropPresenter();
    ~InteropPresenter();
@@ -53,13 +55,20 @@ public:
       ID3D11RenderTargetView *colourRtv = nullptr;
       ID3D11Texture2D *ui = nullptr;
       ID3D11RenderTargetView *uiRtv = nullptr;
+      ID3D11Texture2D *mv = nullptr;
+      ID3D11RenderTargetView *mvRtv = nullptr;
+      ID3D11Texture2D *depth = nullptr;
+      ID3D11RenderTargetView *depthRtv = nullptr;
    };
    // Waits (GPU side) until D3D12 has released the next ring slot, then hands
    // back the D3D11 targets the overlay renders the frame into.
    bool begin_frame(SlotView &view);
    // Signals D3D11 finished the slot, records the passthrough composite, presents
    // and releases the slot back to D3D11 on the D3D12 completion fence.
-   HRESULT present(bool waitForRefresh);
+   // `reset`/`hasDepth` feed PRISMSHADE_MV_DEBUG's visualization.
+   HRESULT present(bool waitForRefresh, bool reset = false, bool hasDepth = false);
+   void set_mv_debug(bool enabled) { mvDebug_ = enabled; }
+   bool mv_debug() const { return mvDebug_; }
 
    UINT width() const { return width_; }
    UINT height() const { return height_; }
@@ -70,10 +79,16 @@ private:
    struct Slot {
       Microsoft::WRL::ComPtr<ID3D12Resource> colour;
       Microsoft::WRL::ComPtr<ID3D12Resource> ui;
+      Microsoft::WRL::ComPtr<ID3D12Resource> mv;
+      Microsoft::WRL::ComPtr<ID3D12Resource> depth;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> ui11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> mv11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> depth11;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> colourRtv;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> uiRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> mvRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthRtv;
       // D3D11 signals d11Done; D3D12 waits on it before sampling.
       Microsoft::WRL::ComPtr<ID3D12Fence> d11Done;
       Microsoft::WRL::ComPtr<ID3D11Fence> d11Done11;
@@ -93,7 +108,8 @@ private:
    bool create_ring();
    void release_ring();
    bool wait_cpu(ID3D12Fence *fence, std::uint64_t value);
-   HRESULT present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh);
+   HRESULT present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh,
+      bool reset, bool hasDepth);
    bool fail(const std::string &message);
 
    std::array<Slot, kSlots> slots_{};
@@ -121,6 +137,7 @@ private:
    HWND window_ = nullptr;
    UINT width_ = 0;
    UINT height_ = 0;
+   bool mvDebug_ = false;
    bool active_ = false;
    std::string error_;
 };

@@ -2,6 +2,7 @@
 
 #include "../platform/MSWin32.h"
 #include "MSDepthProbe.h"
+#include "MSMotionVectors.h"
 #include "../transport/MSColorPacket.h"
 #include "../transport/MSDepthPacket.h"
 #include "../bridge/MSRingLayout.h"
@@ -30,6 +31,12 @@ public:
    bool interop_active() const;
    const char *presenter_backend() const;
    const char *bridge_error() const;
+   // Slice 2: camera-driven depth + motion vector pass and MV debug view.
+   void set_motion_vectors_enabled(bool enabled) { motionVectorsEnabled_ = enabled; }
+   void set_mv_debug(bool enabled);
+   void set_camera(const float world_to_view[12], float projection_x, float projection_y,
+      float near_plane, float vertical_fov_radians, float aspect, bool valid);
+   const MotionVectorFrame &motion_vector_frame() const { return mvFrame_; }
    // `renderHeight` is the height the swap chain renders at. When it is larger
    // than the window, Present scales the result down to the window.
    bool resize(UINT width, UINT height, UINT renderHeight = 0);
@@ -288,6 +295,7 @@ private:
    void reset_postfx_targets();
    void draw_menu_to_ui();
    void begin_interop_frame();
+   void render_motion_vectors();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -302,6 +310,15 @@ private:
    Pointer<ID3D11Texture2D> uiTarget_;
    Pointer<ID3D11RenderTargetView> uiTargetView_;
    bool interopPending_ = false;
+   Pointer<ID3D11RenderTargetView> mvTargetView_;
+   Pointer<ID3D11RenderTargetView> depthTargetView_;
+   Pointer<ID3D11PixelShader> mvPixel_;
+   Pointer<ID3D11Buffer> mvBuffer_;
+   CameraHistory cameraHistory_;
+   CameraInput cameraInput_;
+   MotionVectorFrame mvFrame_;
+   bool motionVectorsEnabled_ = false;
+   bool mvDebug_ = false;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;

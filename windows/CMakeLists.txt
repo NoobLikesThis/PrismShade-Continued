@@ -217,7 +217,7 @@ if(WIN32)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
-      overlay/MSInteropPresenter.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
+      overlay/MSInteropPresenter.cpp overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 d3d12 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)
@@ -581,6 +581,14 @@ endif()
       add_test(NAME prismshade_interop_bridge COMMAND prismshade_interop_bridge_test)
       set_tests_properties(prismshade_interop_bridge PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
          SKIP_RETURN_CODE 3 LABELS gpu)
+      # Slice 2 CPU math: camera reprojection (reversed-Z infinite far, skybox
+      # rotational rays) and camera history reset rules.
+      add_executable(prismshade_motion_vectors_test tests/MSMotionVectorsTest.cpp)
+      target_compile_features(prismshade_motion_vectors_test PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_motion_vectors_test PRIVATE prismshade_overlay_render)
+      prismshade_windows_warnings(prismshade_motion_vectors_test)
+      add_test(NAME prismshade_motion_vectors COMMAND prismshade_motion_vectors_test)
+      set_tests_properties(prismshade_motion_vectors PROPERTIES TIMEOUT 15)
       # Malformed-PE controls for the manual map: header bounds, the viewSize
       # clamps, the import walk, and the dump -> load round trip of the OM slots.
       add_executable(prismshade_loader_bounds_tests tests/MSLoaderBoundsTests.cpp

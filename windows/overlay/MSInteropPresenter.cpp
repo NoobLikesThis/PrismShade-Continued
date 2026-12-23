@@ -12,6 +12,12 @@ namespace {
 const char *kCompositeSource = R"(
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> ui : register(t1);
+Texture2D<float2> motion : register(t2);
+Texture2D<float> depthTex : register(t3);
+cbuffer Flags : register(b0) {
+   // x = MV debug mode, y = camera reset, z = valid paired depth, w = flow amplify.
+   float4 flags;
+};
 float4 vs(uint id : SV_VertexID) : SV_Position {
    float2 uv = float2((id << 1) & 2, id & 2);
    return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
@@ -19,6 +25,19 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float4 ps(float4 position : SV_Position) : SV_Target {
    int2 pixel = int2(position.xy);
    float3 colour = scene.Load(int3(pixel, 0)).rgb;
+   if (flags.x > 0.5f) {
+      // PRISMSHADE_MV_DEBUG visualization. R/G = flow (0.5 neutral; +X right,
+      // +Y down: prevUV - currUV, amplified), B = depth indicator (0.25 sky,
+      // brighter as depth nears 1; black when no valid paired depth), and a
+      // magenta wash when the frame is a camera/resize/missing-data reset.
+      float2 mv = motion.Load(int3(pixel, 0));
+      float depth = depthTex.Load(int3(pixel, 0));
+      float2 flow = saturate(mv * flags.w + 0.5f);
+      float depthTint = flags.z > 0.5f ? lerp(0.25f, 0.65f, saturate(depth)) : 0.0f;
+      float3 vis = float3(flow.x, flow.y, depthTint);
+      if (flags.y > 0.5f) vis = float3(1.0f, 0.0f, 1.0f);
+      return float4(lerp(colour, vis, 0.82f), 1.0f);
+   }
    float4 overlay = ui.Load(int3(pixel, 0));
    // The UI target is premultiplied by ImGui's source-alpha blend into a
    // transparent cleared texture, so the standard over operator applies.
@@ -114,22 +133,25 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       return report();
    }
 
-   D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
-   formatSupport.Format = kFormat;
-   if (FAILED(device12_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport,
-          sizeof(formatSupport)))
-       || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0
-       || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) == 0) {
-      fail("R8G8B8A8_UNORM is not shareable on this adapter");
-      shutdown();
-      return report();
-   }
-   UINT d3d11Support = 0;
-   if (FAILED(device->CheckFormatSupport(kFormat, &d3d11Support))
-       || (d3d11Support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0) {
-      fail("R8G8B8A8_UNORM render target unavailable on the D3D11 device");
-      shutdown();
-      return report();
+   const DXGI_FORMAT ringFormats[] = {kFormat, kDepthFormat, kMotionFormat};
+   for (const DXGI_FORMAT format : ringFormats) {
+      D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
+      formatSupport.Format = format;
+      if (FAILED(device12_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport,
+             sizeof(formatSupport)))
+          || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0
+          || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) == 0) {
+         fail("shared ring format is not supported on the D3D12 adapter");
+         shutdown();
+         return report();
+      }
+      UINT d3d11Support = 0;
+      if (FAILED(device->CheckFormatSupport(format, &d3d11Support))
+          || (d3d11Support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0) {
+         fail("shared ring format is not renderable on the D3D11 device");
+         shutdown();
+         return report();
+      }
    }
 
    const D3D12_COMMAND_QUEUE_DESC queueDesc{
@@ -211,7 +233,7 @@ bool InteropPresenter::create_pipeline()
 
    D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
    srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-   srvHeapDesc.NumDescriptors = static_cast<UINT>(kSlots * 2);
+   srvHeapDesc.NumDescriptors = static_cast<UINT>(kSlots * 4);
    srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
    srvHeapDesc.NodeMask = 0;
    if (FAILED(device12_->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(srvHeap_.GetAddressOf())))) {
@@ -221,18 +243,23 @@ bool InteropPresenter::create_pipeline()
 
    D3D12_DESCRIPTOR_RANGE range{};
    range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-   range.NumDescriptors = 2;
+   range.NumDescriptors = 4;  // t0 scene, t1 UI, t2 motion vectors, t3 depth
    range.BaseShaderRegister = 0;
    range.RegisterSpace = 0;
    range.OffsetInDescriptorsFromTableStart = 0;
-   D3D12_ROOT_PARAMETER parameter{};
-   parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-   parameter.DescriptorTable.NumDescriptorRanges = 1;
-   parameter.DescriptorTable.pDescriptorRanges = &range;
-   parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+   D3D12_ROOT_PARAMETER parameters[2]{};
+   parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+   parameters[0].DescriptorTable.NumDescriptorRanges = 1;
+   parameters[0].DescriptorTable.pDescriptorRanges = &range;
+   parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+   parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+   parameters[1].Constants.ShaderRegister = 0;
+   parameters[1].Constants.RegisterSpace = 0;
+   parameters[1].Constants.Num32BitValues = 4;
+   parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
    D3D12_ROOT_SIGNATURE_DESC signatureDesc{};
-   signatureDesc.NumParameters = 1;
-   signatureDesc.pParameters = &parameter;
+   signatureDesc.NumParameters = 2;
+   signatureDesc.pParameters = parameters;
    signatureDesc.NumStaticSamplers = 0;
    signatureDesc.pStaticSamplers = nullptr;
    signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
@@ -374,35 +401,25 @@ bool InteropPresenter::create_ring()
    heapProps.CreationNodeMask = 1;
    heapProps.VisibleNodeMask = 1;
 
-   D3D12_RESOURCE_DESC resourceDesc{};
-   resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-   resourceDesc.Alignment = 0;
-   resourceDesc.Width = width_;
-   resourceDesc.Height = height_;
-   resourceDesc.DepthOrArraySize = 1;
-   resourceDesc.MipLevels = 1;
-   resourceDesc.Format = kFormat;
-   resourceDesc.SampleDesc.Count = 1;
-   resourceDesc.SampleDesc.Quality = 0;
-   resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-   resourceDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-      | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-
-   D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-   srv.Format = kFormat;
-   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-   srv.Texture2D.MostDetailedMip = 0;
-   srv.Texture2D.MipLevels = 1;
-   srv.Texture2D.PlaneSlice = 0;
-   srv.Texture2D.ResourceMinLODClamp = 0.0f;
-
    for (std::size_t index = 0; index < kSlots; ++index) {
       Slot &slot = slots_[index];
       auto create_target = [&](Microsoft::WRL::ComPtr<ID3D12Resource> &resource,
                                Microsoft::WRL::ComPtr<ID3D11Texture2D> &texture,
                                Microsoft::WRL::ComPtr<ID3D11RenderTargetView> &view,
-                               UINT descriptorIndex) -> bool {
+                               DXGI_FORMAT format, UINT descriptorIndex) -> bool {
+         D3D12_RESOURCE_DESC resourceDesc{};
+         resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+         resourceDesc.Alignment = 0;
+         resourceDesc.Width = width_;
+         resourceDesc.Height = height_;
+         resourceDesc.DepthOrArraySize = 1;
+         resourceDesc.MipLevels = 1;
+         resourceDesc.Format = format;
+         resourceDesc.SampleDesc.Count = 1;
+         resourceDesc.SampleDesc.Quality = 0;
+         resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+         resourceDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+            | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
          if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_SHARED,
                 &resourceDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
                 IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())))) {
@@ -419,15 +436,24 @@ bool InteropPresenter::create_ring()
          if (FAILED(opened)) return false;
          if (FAILED(device_->CreateRenderTargetView(texture.Get(), nullptr,
                 view.ReleaseAndGetAddressOf()))) return false;
+         D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+         srv.Format = format;
+         srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+         srv.Texture2D.MostDetailedMip = 0;
+         srv.Texture2D.MipLevels = 1;
+         srv.Texture2D.PlaneSlice = 0;
+         srv.Texture2D.ResourceMinLODClamp = 0.0f;
          D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = srvHeap_->GetCPUDescriptorHandleForHeapStart();
          srvHandle.ptr += static_cast<SIZE_T>(descriptorIndex) * srvSize_;
          device12_->CreateShaderResourceView(resource.Get(), &srv, srvHandle);
          return true;
       };
-      if (!create_target(slot.colour, slot.colour11, slot.colourRtv,
-             static_cast<UINT>(index * 2))
-          || !create_target(slot.ui, slot.ui11, slot.uiRtv,
-             static_cast<UINT>(index * 2 + 1))) {
+      const UINT base = static_cast<UINT>(index * 4);
+      if (!create_target(slot.colour, slot.colour11, slot.colourRtv, kFormat, base)
+          || !create_target(slot.ui, slot.ui11, slot.uiRtv, kFormat, base + 1)
+          || !create_target(slot.mv, slot.mv11, slot.mvRtv, kMotionFormat, base + 2)
+          || !create_target(slot.depth, slot.depth11, slot.depthRtv, kDepthFormat, base + 3)) {
          return fail("shared ring texture creation failed");
       }
 
@@ -474,10 +500,16 @@ void InteropPresenter::release_ring()
       slot.d12Done.Reset();
       slot.colourRtv.Reset();
       slot.uiRtv.Reset();
+      slot.mvRtv.Reset();
+      slot.depthRtv.Reset();
       slot.colour11.Reset();
       slot.ui11.Reset();
+      slot.mv11.Reset();
+      slot.depth11.Reset();
       slot.colour.Reset();
       slot.ui.Reset();
+      slot.mv.Reset();
+      slot.depth.Reset();
       slot.counter = 0;
       slot.submitted = 0;
    }
@@ -572,10 +604,14 @@ bool InteropPresenter::begin_frame(SlotView &view)
    view.colourRtv = slot.colourRtv.Get();
    view.ui = slot.ui11.Get();
    view.uiRtv = slot.uiRtv.Get();
+   view.mv = slot.mv11.Get();
+   view.mvRtv = slot.mvRtv.Get();
+   view.depth = slot.depth11.Get();
+   view.depthRtv = slot.depthRtv.Get();
    return true;
 }
 
-HRESULT InteropPresenter::present(bool waitForRefresh)
+HRESULT InteropPresenter::present(bool waitForRefresh, bool reset, bool hasDepth)
 {
    if (!active_ || currentSlot_ < 0) return E_FAIL;
    const std::size_t index = static_cast<std::size_t>(currentSlot_);
@@ -589,10 +625,11 @@ HRESULT InteropPresenter::present(bool waitForRefresh)
    }
    slot.counter = value;
    context_->Flush();
-   return present_slot(slot, index, waitForRefresh);
+   return present_slot(slot, index, waitForRefresh, reset, hasDepth);
 }
 
-HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh)
+HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh,
+   bool reset, bool hasDepth)
 {
    if (!wait_cpu(idleFence_.Get(), slot.submitted)) {
       fail("D3D12 previous frame did not complete");
@@ -624,8 +661,11 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    list->SetDescriptorHeaps(1, heaps);
    list->SetGraphicsRootSignature(root_.Get());
    D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
-   table.ptr += static_cast<UINT64>(slotIndex * 2) * srvSize_;
+   table.ptr += static_cast<UINT64>(slotIndex * 4) * srvSize_;
    list->SetGraphicsRootDescriptorTable(0, table);
+   const float flags[4] = {mvDebug_ ? 1.0f : 0.0f, reset ? 1.0f : 0.0f,
+      hasDepth ? 1.0f : 0.0f, 10.0f};
+   list->SetGraphicsRoot32BitConstants(1, 4, flags, 0);
 
    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
    rtv.ptr += static_cast<SIZE_T>(backbufferIndex) * rtvSize_;

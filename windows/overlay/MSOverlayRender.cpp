@@ -25,6 +25,65 @@ static DXGI_FORMAT color_format(TextureFormat format)
 namespace {
 OverlayRender *gLive = nullptr;
 
+// Camera reprojection into screen-space motion vectors (slice 2).
+// Convention: prevUV - currUV in D3D UV space (+X right, +Y down), matching
+// MSMotionVectors.h's CPU mirror. Depth is reversed-Z infinite far (near = 1,
+// sky = 0); sky unprojects the far ray at ndc.z = 0 through the current
+// inverse view-projection and reprojects the resulting direction with the
+// previous view-projection (no translation). Camera-only vectors cover static
+// geometry and camera turns; moving objects rely on the backend's optical flow.
+const char *kMotionVectorSource = R"(
+Texture2D<float> depthTexture : register(t0);
+cbuffer MotionVectors : register(b0) {
+   // Rows of current invViewProj, then previous viewProj (row-major).
+   float4 currentInv0;
+   float4 currentInv1;
+   float4 currentInv2;
+   float4 currentInv3;
+   float4 previousVP0;
+   float4 previousVP1;
+   float4 previousVP2;
+   float4 previousVP3;
+   // x = width, y = height, z = has paired depth, w = camera reset.
+   float4 params;
+};
+struct V { float4 position : SV_Position; };
+V vs(uint id : SV_VertexID) {
+   V output;
+   float2 uv = float2((id << 1) & 2, id & 2);
+   output.position = float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+   return output;
+}
+struct P { float2 motion : SV_Target0; float depth : SV_Target1; };
+P ps(V input) {
+   P output;
+   int2 pixel = int2(input.position.xy);
+   float depth = params.z > 0.5 ? depthTexture.Load(int3(pixel, 0)) : 0.0;
+   output.depth = depth;
+   output.motion = float2(0, 0);
+   if (params.w > 0.5 || params.z < 0.5) return output;
+   float2 uv = (float2(pixel) + 0.5) / float2(params.x, params.y);
+   float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+   float4x4 invVP = float4x4(currentInv0, currentInv1, currentInv2, currentInv3);
+   float4x4 prevVP = float4x4(previousVP0, previousVP1, previousVP2, previousVP3);
+   float4 world;
+   if (depth <= 1e-6) {
+      float4 direction = mul(invVP, float4(ndc, 0.0, 1.0));
+      world = float4(direction.xyz, 0.0);
+   } else {
+      float4 homogeneous = mul(invVP, float4(ndc, depth, 1.0));
+      world = float4(homogeneous.xyz / homogeneous.w, 1.0);
+   }
+   float4 prevClip = mul(prevVP, world);
+   if (prevClip.w > 1e-6) {
+      float2 prevNdc = prevClip.xy / prevClip.w;
+      float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+      output.motion = prevUv - uv;
+   }
+   return output;
+}
+)";
+
 double qpc_frequency()
 {
    static const double frequency = [] {
@@ -73,7 +132,10 @@ OverlayRender::~OverlayRender()
    output_.Reset();
    uiTargetView_.Reset();
    uiTarget_.Reset();
+   mvTargetView_.Reset();
+   depthTargetView_.Reset();
    interopPending_ = false;
+   if (presenter_) presenter_->shutdown();
    presenter_.reset();
    // The addon is unloaded with the engine; never keep pointers into it or into
    // an engine instance that has been shut down across a renderer recreate.
@@ -179,6 +241,7 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInt
    if (allowInterop) {
       auto presenter = std::make_unique<InteropPresenter>();
       if (presenter->initialize(device_.Get(), context_.Get(), window, width_, height_, &bridgeError_)) {
+         presenter->set_mv_debug(mvDebug_);
          presenter_ = std::move(presenter);
       } else {
          bridgeError_ = presenter->error();
@@ -303,6 +366,7 @@ P ps(V input) {
    Pointer<ID3DBlob> pixelPointCode;
    Pointer<ID3DBlob> pixelPointDepthCode;
    Pointer<ID3DBlob> pixelFinalCode;
+   Pointer<ID3DBlob> mvPixelCode;
    Pointer<ID3DBlob> errors;
    const D3D_SHADER_MACRO pointMacros[] = {{"SCENE_POINT", "1"}, {nullptr, nullptr}};
    const D3D_SHADER_MACRO pointDepthMacros[] = {
@@ -318,12 +382,16 @@ P ps(V input) {
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
          D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", finalMacros, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
+         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+      || !succeeded(D3DCompile(kMotionVectorSource, std::strlen(kMotionVectorSource), "PrismShade motion vectors",
+         nullptr, nullptr, "ps", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+         mvPixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
    if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelPointCode->GetBufferPointer(), pixelPointCode->GetBufferSize(), nullptr, pixelPoint_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelPointDepthCode->GetBufferPointer(), pixelPointDepthCode->GetBufferSize(), nullptr, pixelPointDepth_.GetAddressOf()))
-      || !succeeded(device_->CreatePixelShader(pixelFinalCode->GetBufferPointer(), pixelFinalCode->GetBufferSize(), nullptr, pixelFinal_.GetAddressOf()))) return false;
+      || !succeeded(device_->CreatePixelShader(pixelFinalCode->GetBufferPointer(), pixelFinalCode->GetBufferSize(), nullptr, pixelFinal_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(mvPixelCode->GetBufferPointer(), mvPixelCode->GetBufferSize(), nullptr, mvPixel_.GetAddressOf()))) return false;
    D3D11_SAMPLER_DESC sampler{};
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
@@ -337,6 +405,12 @@ P ps(V input) {
    screen.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
    if (!succeeded(device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()))) return false;
+   D3D11_BUFFER_DESC motion{};
+   motion.ByteWidth = sizeof(float) * 36;  // 4+4 matrix rows + params
+   motion.Usage = D3D11_USAGE_DYNAMIC;
+   motion.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+   motion.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+   if (!succeeded(device_->CreateBuffer(&motion, nullptr, mvBuffer_.GetAddressOf()))) return false;
    D3D11_DEPTH_STENCIL_DESC depth{};
    depth.DepthEnable = TRUE;
    depth.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -365,6 +439,27 @@ const char *OverlayRender::bridge_error() const
    return bridgeError_.c_str();
 }
 
+void OverlayRender::set_mv_debug(bool enabled)
+{
+   mvDebug_ = enabled;
+   if (presenter_) presenter_->set_mv_debug(enabled);
+}
+
+void OverlayRender::set_camera(const float world_to_view[12], float projection_x,
+   float projection_y, float near_plane, float vertical_fov_radians, float aspect, bool valid)
+{
+   cameraInput_ = CameraInput{};
+   cameraInput_.valid = valid && world_to_view != nullptr;
+   if (cameraInput_.valid) {
+      std::memcpy(cameraInput_.world_to_view, world_to_view, sizeof(cameraInput_.world_to_view));
+   }
+   cameraInput_.projection_x = projection_x;
+   cameraInput_.projection_y = projection_y;
+   cameraInput_.near_plane = near_plane;
+   cameraInput_.vertical_fov_radians = vertical_fov_radians;
+   cameraInput_.aspect = aspect;
+}
+
 void OverlayRender::begin_interop_frame()
 {
    if (!interop_active() || interopPending_) return;
@@ -376,7 +471,57 @@ void OverlayRender::begin_interop_frame()
    output_ = view.colourRtv;
    uiTarget_ = view.ui;
    uiTargetView_ = view.uiRtv;
+   mvTargetView_ = view.mvRtv;
+   depthTargetView_ = view.depthRtv;
    interopPending_ = true;
+}
+
+void OverlayRender::render_motion_vectors()
+{
+   if (!interop_active() || !motionVectorsEnabled_) return;
+   if (!mvTargetView_ || !depthTargetView_) return;
+   const float zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+   if (mvPixel_ == nullptr || mvBuffer_ == nullptr || outputDepthSrv_ == nullptr || vertex_ == nullptr) {
+      context_->ClearRenderTargetView(mvTargetView_.Get(), zero);
+      context_->ClearRenderTargetView(depthTargetView_.Get(), zero);
+      return;
+   }
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
+   float values[36]{};
+   std::memcpy(values, mvFrame_.current_inv_view_proj, sizeof(mvFrame_.current_inv_view_proj));
+   std::memcpy(values + 16, mvFrame_.previous_view_proj, sizeof(mvFrame_.previous_view_proj));
+   values[32] = static_cast<float>(width_);
+   values[33] = static_cast<float>(height_);
+   values[34] = mvFrame_.has_depth ? 1.0f : 0.0f;
+   values[35] = mvFrame_.reset ? 1.0f : 0.0f;
+   std::memcpy(mapped.pData, values, sizeof(values));
+   context_->Unmap(mvBuffer_.Get(), 0);
+
+   ID3D11RenderTargetView *targets[2] = {mvTargetView_.Get(), depthTargetView_.Get()};
+   context_->OMSetRenderTargets(2, targets, nullptr);
+   context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
+   context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context_->RSSetState(nullptr);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->GSSetShader(nullptr, nullptr, 0);
+   context_->HSSetShader(nullptr, nullptr, 0);
+   context_->DSSetShader(nullptr, nullptr, 0);
+   context_->CSSetShader(nullptr, nullptr, 0);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(mvPixel_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *depthSrv = outputDepthSrv_.Get();
+   context_->PSSetShaderResources(0, 1, &depthSrv);
+   ID3D11Buffer *constant = mvBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &constant);
+   const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+   context_->RSSetViewports(1, &full);
+   context_->Draw(3, 0);
+   ID3D11RenderTargetView *none[2] = {nullptr, nullptr};
+   context_->OMSetRenderTargets(2, none, nullptr);
+   ID3D11ShaderResourceView *noResource = nullptr;
+   context_->PSSetShaderResources(0, 1, &noResource);
 }
 
 void OverlayRender::draw_menu_to_ui()
@@ -418,7 +563,7 @@ void OverlayRender::present()
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
       QueryPerformanceCounter(&presentStart);
-      lastResult_ = presenter_->present(false);
+      lastResult_ = presenter_->present(false, mvFrame_.reset, mvFrame_.has_depth);
       QueryPerformanceCounter(&presentEnd);
       presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
          / qpc_frequency();
@@ -547,12 +692,20 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
       }
       return true;
    }
+   // A resize invalidates the previous camera/MV frame: the first frame after
+   // it must reset history rather than reproject across the size change.
+   cameraHistory_.reset();
+   mvFrame_ = MotionVectorFrame{};
    // The engine runtime and the addon cache views of back-buffer 0; DXGI refuses
-   // ResizeBuffers while any of them is alive. Release them before the swap chain.
+   // ResizeBuffers while any of them are alive. Release them before the swap chain.
    if (releaseTargets_ != nullptr) releaseTargets_();
    reset_postfx_targets();
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
+   uiTargetView_.Reset();
+   uiTarget_.Reset();
+   mvTargetView_.Reset();
+   depthTargetView_.Reset();
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
@@ -1669,11 +1822,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // PrismShade draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
+   const bool newColour = colorSequence_ != lastDrawnSequence_;
+   if (interop && motionVectorsEnabled_) {
+      // Camera history advances only on a genuinely new client frame; duplicate
+      // or paused draws reuse the previous frame's reset flag and matrices.
+      mvFrame_ = cameraHistory_.update(cameraInput_, newColour, colorSequence_,
+         static_cast<std::uint64_t>(GetTickCount64()),
+         clientColour_ && pairedDepthSrv_ != nullptr);
+   }
    auto present_interop = [&]() {
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
       QueryPerformanceCounter(&presentStart);
-      lastResult_ = presenter_->present(waitForRefresh);
+      lastResult_ = presenter_->present(waitForRefresh, mvFrame_.reset, mvFrame_.has_depth);
       QueryPerformanceCounter(&presentEnd);
       presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
          / qpc_frequency();
@@ -1979,7 +2140,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    if (manualMode) {
       const int current = postFxCurrent_;
       const int previous = 1 - current;
-      const bool newColour = colorSequence_ != lastDrawnSequence_;
       const bool reuseLatest = !newColour && postFxPreviousValid_;
       // The engine treats the passed render target as its input back buffer (it
       // copies that resource into its effect colour target first), so the raw
@@ -2085,6 +2245,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (interop) {
          draw_menu_to_ui();
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+         render_motion_vectors();
          present_interop();
          if (!reuseLatest) {
             postFxCurrent_ = previous;
@@ -2128,7 +2289,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // display refresh: the request is 240 fps on a 120 fps client and higher
    // refresh displays take the full stream.  An idle/menu draw of a frame that
    // was already presented is not duplicated.
-   const bool newColour = colorSequence_ != lastDrawnSequence_;
    // The own engine's chain and menu need depth from the same frame as the
    // colour. The interpolated frame is a 50/50 cross-fade of two frames and
    // has no matching depth (outputDepth_ still holds the previous frame), so
@@ -2238,6 +2398,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // blocking Present, exactly as the colour slot is handed back above.
    release_ring_color();
    if (interop) {
+      render_motion_vectors();
       present_interop();
    } else {
       // Timing only: how long Present itself blocks, split from the shader.

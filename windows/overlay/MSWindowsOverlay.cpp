@@ -803,6 +803,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       return GetEnvironmentVariableW(MS_WSTR(0x0104, L"PRISMSHADE_FRAMEGEN"), value,
          static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
    }();
+   const bool mvDebug = [] {
+      wchar_t value[8]{};
+      return GetEnvironmentVariableW(L"PRISMSHADE_MV_DEBUG", value,
+         static_cast<DWORD>(sizeof(value) / sizeof(value[0]))) > 0 && value[0] != L'0';
+   }();
    frameGenerationEnabled = frameGeneration;
    WNDCLASSW windowClass{};
    windowClass.lpfnWndProc = window_proc;
@@ -1334,6 +1339,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // legacy flag off there until a frame-generation backend drives it.
          const bool legacyFrameGeneration = frameGeneration && !renderer->interop_active();
          frameGenerationEnabled = legacyFrameGeneration;
+         const bool motionVectorsEnabled = renderer->interop_active() && (frameGeneration || mvDebug);
+         renderer->set_motion_vectors_enabled(motionVectorsEnabled);
+         renderer->set_mv_debug(mvDebug && renderer->interop_active());
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "2" : "default");
@@ -1342,6 +1350,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // out before each real one.
             if (outputHeight != 0 || frameGeneration) {
                std::fprintf(log, "OUTPUT upscale=%u framegen=%u\n", outputHeight, frameGeneration ? 1U : 0U);
+            }
+            if (renderer->interop_active()) {
+               std::fprintf(log, "MOTIONVECTORS enabled=%u debug=%u\n",
+                  motionVectorsEnabled ? 1U : 0U, mvDebug ? 1U : 0U);
             }
             renderer->set_frame_generation(legacyFrameGeneration);
             renderer->set_display_refresh(refresh_interval_seconds(window));
@@ -1408,23 +1420,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // runtime.  A stale or invalid block is sent as valid=0 so the runtime
          // drops the last camera instead of following a dead one.
          {
-            const bool cameraWanted = cameraWantedFn != nullptr && cameraWantedFn() != 0;
+            // Frame generation / MV debug need the measured camera every frame
+            // regardless of the menu's follow-camera and steady-effect prefs.
+            const bool cameraWanted = (cameraWantedFn != nullptr && cameraWantedFn() != 0)
+               || (renderer->interop_active() && (frameGeneration || mvDebug));
             feed.set_camera_wanted(cameraWanted);
+            float worldToView[12]{};
+            float projectionX = 0.0f;
+            float projectionY = 0.0f;
+            float nearPlane = 0.0f;
+            float verticalFov = 0.0f;
+            float aspect = 0.0f;
+            const bool cameraValid = cameraWanted
+               && feed.camera(worldToView, &projectionX, &projectionY, &nearPlane, &verticalFov, &aspect);
             if (setFrameCameraFn != nullptr) {
-               float worldToView[12]{};
-               float projectionX = 0.0f;
-               float projectionY = 0.0f;
-               float nearPlane = 0.0f;
-               float verticalFov = 0.0f;
-               float aspect = 0.0f;
-               if (cameraWanted
-                   && feed.camera(worldToView, &projectionX, &projectionY, &nearPlane, &verticalFov, &aspect)) {
+               if (cameraValid) {
                   setFrameCameraFn(worldToView, projectionX, projectionY, nearPlane, verticalFov, aspect, 1);
                   cameraInvalidSent = false;
                } else if (!cameraInvalidSent) {
                   setFrameCameraFn(nullptr, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0);
                   cameraInvalidSent = true;
                }
+            }
+            if (renderer->interop_active()) {
+               renderer->set_camera(worldToView, projectionX, projectionY, nearPlane, verticalFov, aspect,
+                  cameraValid);
             }
          }
 
