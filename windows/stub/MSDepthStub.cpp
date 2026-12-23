@@ -4628,7 +4628,11 @@ static void sample_depth_thumb(ID3D11DeviceContext *context,
 // ---- under-UI scene service -----------------------------------------------
 // Resolves the 3D scene colour and depth into shared surfaces at the
 // scene/UI boundary and asks the overlay's engine to grade them, then copies
-// the graded colour back into the client's scene target before UI draws.
+// the graded colour back into the recorded scene target before Roblox runs
+// its post chain and draws UI.  The display/UI target (swapchain backbuffer,
+// pre-UI composite) is never written: copying a pre-UI frame over it from a
+// PSSetShader boundary erased the UI whenever the UI pass bound a shader
+// before or after its draws.
 // Bridge layout: ::psbridge::kUnderUiScene, 8 x u64. Off by default: no
 // resources exist until the switch is on, and turning it off releases them.
 // Everything rides the existing OM slot patch; no other hook is installed.
@@ -4679,9 +4683,9 @@ struct UnderUiScene {
    UINT height = 0;
    UINT samples = 0;
    std::uint64_t rect[4] = {0, 0, 0, 0};
-   // The depth viewport rect in depth-target pixels.  rect above is replaced by
-   // the full-size composite target when the composite bind is recorded; this
-   // one keeps the scene depth's own sub-rect for the overlay's depth resample.
+   // The viewport rect in depth-target pixels.  The copy-back and the overlay's
+   // depth resample use this sub-rect (dynamic resolution); the colour and depth
+   // textures themselves stay full size.
    std::uint64_t depthRect[4] = {0, 0, 0, 0};
    ID3D11DepthStencilView *depthView = nullptr;
    ID3D11Texture2D *depthTexture = nullptr;
@@ -4708,21 +4712,10 @@ static LONG gUnderUiAckGeneration = 0;
 // First tick a zero heartbeat was seen, so an overlay that dies before its first
 // heartbeat cannot keep the feature "fresh" forever.
 static ULONGLONG gUnderUiZeroBeatSince = 0;
-// The under-UI grade now lands on the final composite the client presents:
-// the scene bind supplies the depth, then the full-size display-format target
-// bound after the scene pass is the pre-UI composite.  The composite pass sets
-// its own pixel shader after that bind; the first PSSetShader after the bind is
-// that pass, the second is the first UI shader, which is where the finished
-// composite is graded before any UI draw reaches it.
-static bool gUnderUiCompositePending = false;
-static int gUnderUiCompositePs = 0;
-static std::uintptr_t gUnderUiBridgeBase = 0;
-static std::uint64_t gUnderUiBridgeSize = 0;
-static bool gUnderUiBridgeRequested = false;
 // One request may be in flight in the overlay while the client keeps running:
 // the client never waits for the chain.  It publishes a frame when the slot is
 // free, collects the finished result from the previous request when done, and
-// always draws the last graded composite while the UI pass runs on top.
+// always draws the last graded scene before Roblox's post chain and UI run.
 static bool gUnderUiRequestPending = false;
 static std::uint64_t gUnderUiPendingFrame = 0;
 
@@ -4799,8 +4792,6 @@ static void underui_release_scene()
    gUnderUiScenePresent = -1;
    gUnderUiGradedPresent = -1;
    gUnderUiSceneCount = 0;
-   gUnderUiCompositePending = false;
-   gUnderUiCompositePs = 0;
    gUnderUiRequestPending = false;
    gUnderUiPendingFrame = 0;
 }
@@ -5162,7 +5153,7 @@ static bool underui_collect_graded(ID3D11DeviceContext *context, std::uintptr_t 
    return true;
 }
 
-// Publish this frame's pre-UI composite and depth to the overlay.  Only one
+// Publish this frame's scene colour and depth to the overlay.  Only one
 // request is in flight at a time: while the overlay is still rendering the
 // previous frame the slot stays untouched and the client keeps showing the
 // cached grade, so the client render thread never blocks on the chain.
@@ -5335,130 +5326,15 @@ static void underui_record_scene(ID3D11RenderTargetView *rtv, ID3D11DepthStencil
    if (depthTexture != nullptr) depthTexture->Release();
 }
 
-// Replace the colour half of the recorded scene with the full-size display
-// target the client binds after its scene pass; the depth stays the scene depth
-// recorded for this present.  Only called for R8/BGRA8 targets at the depth
-// size, which is what the final pre-UI composite is drawn into.
-static bool underui_record_composite(ID3D11RenderTargetView *rtv)
-{
-   if (rtv == nullptr || !gUnderUiHaveScene || gUnderUiScene.depthTexture == nullptr
-       || gUnderUiScene.depthWidth < 640 || gUnderUiScene.depthHeight < 360)
-      return false;
-   D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
-   rtv->GetDesc(&viewDesc);
-   const DXGI_FORMAT format = viewDesc.Format;
-   const bool display = (format == DXGI_FORMAT_R8G8B8A8_UNORM
-      || format == DXGI_FORMAT_B8G8R8A8_UNORM
-      || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-      || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
-   if (!display) return false;
-   ID3D11Resource *resource = nullptr;
-   rtv->GetResource(&resource);
-   if (resource == nullptr) return false;
-   ID3D11Texture2D *texture = nullptr;
-   bool valid = false;
-   D3D11_TEXTURE2D_DESC desc{};
-   if (SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D),
-          reinterpret_cast<void **>(&texture))) && texture != nullptr) {
-      texture->GetDesc(&desc);
-      valid = desc.Width == gUnderUiScene.depthWidth
-         && desc.Height == gUnderUiScene.depthHeight;
-   }
-   resource->Release();
-   if (!valid) {
-      if (texture != nullptr) texture->Release();
-      return false;
-   }
-   if (gUnderUiScene.rtv != nullptr) gUnderUiScene.rtv->Release();
-   if (gUnderUiScene.texture != nullptr) gUnderUiScene.texture->Release();
-   rtv->AddRef();
-   gUnderUiScene.rtv = rtv;
-   gUnderUiScene.texture = texture; // ownership transferred
-   gUnderUiScene.format = desc.Format;
-   gUnderUiScene.viewFormat = viewDesc.Format;
-   gUnderUiScene.width = desc.Width;
-   gUnderUiScene.height = desc.Height;
-   gUnderUiScene.samples = desc.SampleDesc.Count;
-   gUnderUiScene.rect[0] = 0;
-   gUnderUiScene.rect[1] = 0;
-   gUnderUiScene.rect[2] = desc.Width;
-   gUnderUiScene.rect[3] = desc.Height;
-   return true;
-}
-
-// Runs in the PSSetShader detour: the first shader set after the composite
-// target bind belongs to the composite pass itself; the second belongs to the
-// UI pass and executes after the composite draw has filled the target.  Grade
-// there, so Roblox's own post chain has finished and no UI has been drawn yet.
-static void underui_ps_boundary(ID3D11DeviceContext *context)
-{
-   if (!gUnderUiCompositePending || !gUnderUiBridgeRequested || context == nullptr)
-      return;
-   if (context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
-      return;
-   if (++gUnderUiCompositePs < 2)
-      return;
-   gUnderUiCompositePending = false;
-   const std::uintptr_t base = gUnderUiBridgeBase;
-   const std::uint64_t size = gUnderUiBridgeSize;
-   if (base == 0 || size == 0) return;
-   const LONG presents = present_colour_count();
-   if (gUnderUiGradedPresent == presents) return;
-   if (InterlockedExchange(&gUnderUiGradedPresent, presents) == presents) return;
-   bool ready = false;
-   bool collected = false;
-   __try {
-      if (size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
-         ready = *reinterpret_cast<volatile std::uint64_t *>(
-            base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
-      }
-      if (ready) {
-         collected = underui_collect_graded(context, base, size);
-         underui_publish_frame(context, base, size);
-      }
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
-      collected = false;
-      // A fault after the key was taken must not leave the client's shared
-      // colour locked for the rest of the session: hand it back here.
-      if (gUnderUiColourHeld && gUnderUiColourMutex != nullptr) {
-         gUnderUiColourMutex->ReleaseSync(0);
-         gUnderUiColourHeld = false;
-      }
-   }
-   if (!ready) {
-      InterlockedExchange(&gUnderUiGradedPresent, -1);
-      underui_set_ack(base, size, 0);
-      return;
-   }
-   // The ack only comes up once a real graded result has been collected, so an
-   // ungraded first frame can never be shown with the overlay's chain disabled.
-   // A slower overlay simply leaves the cached grade in place; the ack stays
-   // sticky and only structural failures (ready=0, rebuild) clear it.
-   if (collected && gUnderUiGradedValid) {
-      underui_set_ack(base, size, 1);
-   }
-   // The pre-UI composite is cached after each completed grade.  Copy the last
-   // graded composite over this frame's raw one: the UI pass still draws on
-   // top, so the frame stays graded while the next request renders in the
-   // overlay.  The 3D image is at most one request behind.
-   if (gUnderUiGradedValid && gUnderUiAckValue != 0) {
-      __try {
-         underui_copy_back(context);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-      }
-   }
-}
-
+// patchom still patches slot 9 with this export, so it stays a pure forward.
+// The under-UI service no longer grades from a shader bind: a shader bind is
+// not a reliable UI boundary.  When the UI pass sets its shader before its
+// draws, or re-binds it between batches, the bind fires inside or after the UI
+// pass and a copy-back there overwrites the already-drawn interface.
 extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCachePsHook(
    ID3D11DeviceContext *context, ID3D11PixelShader *shader,
    ID3D11ClassInstance *const *instances, UINT count)
 {
-   if (gShuttingDown == 0) {
-      __try {
-         underui_ps_boundary(context);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-      }
-   }
    const auto original = reinterpret_cast<SetShaderFn>(
       static_cast<std::uintptr_t>(gHostSeed.originalPs));
    if (original != nullptr) original(context, shader, instances, count);
@@ -5474,8 +5350,6 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    if (context == nullptr || context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
       return;
    if (!requested) {
-      gUnderUiBridgeRequested = false;
-      gUnderUiCompositePending = false;
       if (gUnderUiRequestedLast) {
          gUnderUiRequestedLast = false;
          underui_release_all();
@@ -5483,16 +5357,11 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       underui_set_ack(base, size, 0);
       return;
    }
-   gUnderUiBridgeRequested = true;
-   gUnderUiBridgeBase = base;
-   gUnderUiBridgeSize = size;
    if (!gUnderUiRequestedLast) {
       gUnderUiRequestedLast = true;
       gUnderUiScenePresent = -1;
       gUnderUiGradedPresent = -1;
       gUnderUiSceneCount = 0;
-      gUnderUiCompositePending = false;
-      gUnderUiCompositePs = 0;
    }
    // Per-present state resets here, at the top of the OM path, so a depthless
    // bind before the new frame's first scene bind can never grade the previous
@@ -5502,8 +5371,6 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       gUnderUiScenePresent = presents;
       gUnderUiGradedPresent = -1;
       gUnderUiSceneCount = 0;
-      gUnderUiCompositePending = false;
-      gUnderUiCompositePs = 0;
    }
    // A release (ring rebuild, resize, view recreation) invalidates whatever the
    // last ack stood for; the ack can only be written from here.
@@ -5513,28 +5380,59 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
       underui_set_ack(base, size, 0);
    }
    if (is_frame_depth(depth, count, targets)) {
-      gUnderUiCompositePending = false;
-      gUnderUiCompositePs = 0;
       underui_record_scene(targets[0], depth);
       return;
    }
-   if (depth != nullptr || !gUnderUiHaveScene) {
-      gUnderUiCompositePending = false;
-      return;
+   if (depth != nullptr || !gUnderUiHaveScene) return;
+   // The first depthless bind after the scene pass is the scene/UI boundary.
+   // The grade is written back into the recorded scene colour target (never
+   // the display/UI target): Roblox's post chain and UI are composited from
+   // it afterwards, so the interface is drawn on top of the graded scene and
+   // cannot be erased by a copy-back that lands mid-UI.
+   if (gUnderUiSceneCount < 1 || gUnderUiGradedPresent == presents) return;
+   // While fewer than two scene targets have been seen the bind must target a
+   // display format: an earlier intermediate pass or unbind is not the boundary.
+   if (gUnderUiSceneCount < 2) {
+      bool display = false;
+      if (count != 0 && targets != nullptr && targets[0] != nullptr) {
+         D3D11_RENDER_TARGET_VIEW_DESC viewDesc{};
+         targets[0]->GetDesc(&viewDesc);
+         const DXGI_FORMAT format = viewDesc.Format;
+         display = (format == DXGI_FORMAT_R8G8B8A8_UNORM
+            || format == DXGI_FORMAT_B8G8R8A8_UNORM
+            || format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            || format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB);
+      }
+      if (!display) return;
    }
-   // A display-format full-size depthless bind after the scene pass is the
-   // pre-UI composite target.  Any other bind clears the candidate; only the
-   // last such bind before the PS calls is the one that gets graded.
-   if (gUnderUiSceneCount < 1 || gUnderUiGradedPresent == presents) {
-      gUnderUiCompositePending = false;
-      return;
+   if (InterlockedExchange(&gUnderUiGradedPresent, presents) == presents) return;
+   bool ready = false;
+   bool collected = false;
+   __try {
+      if (base != 0 && size >= ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) {
+         ready = *reinterpret_cast<volatile std::uint64_t *>(
+            base + ::psbridge::kUnderUiScene + 7 * sizeof(std::uint64_t)) != 0;
+      }
+      if (ready) {
+         collected = underui_collect_graded(context, base, size);
+         underui_publish_frame(context, base, size);
+         if (collected && gUnderUiGradedValid) underui_set_ack(base, size, 1);
+         // Paint the cached grade over the scene target only after publishing
+         // the raw scene, so the next grade never re-grades a graded image.
+         if (gUnderUiGradedValid && gUnderUiAckValue != 0) underui_copy_back(context);
+      }
+   } __except (EXCEPTION_EXECUTE_HANDLER) {
+      collected = false;
+      // A fault after the key was taken must not leave the client's shared
+      // colour locked for the rest of the session: hand it back here.
+      if (gUnderUiColourHeld && gUnderUiColourMutex != nullptr) {
+         gUnderUiColourMutex->ReleaseSync(0);
+         gUnderUiColourHeld = false;
+      }
    }
-   if (count == 1 && targets != nullptr && targets[0] != nullptr
-       && underui_record_composite(targets[0])) {
-      gUnderUiCompositePending = true;
-      gUnderUiCompositePs = 0;
-   } else {
-      gUnderUiCompositePending = false;
+   if (!ready) {
+      InterlockedExchange(&gUnderUiGradedPresent, -1);
+      underui_set_ack(base, size, 0);
    }
 }
 // ---- measured camera -------------------------------------------------------
