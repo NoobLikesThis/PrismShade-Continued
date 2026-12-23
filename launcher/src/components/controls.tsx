@@ -8,12 +8,13 @@ import type { Accent } from "../api";
 interface ToggleProps {
    checked: boolean;
    label: string;
+   disabled?: boolean;
    onChange: (checked: boolean) => void;
 }
 
-export function Toggle({ checked, label, onChange }: ToggleProps) {
+export function Toggle({ checked, label, disabled = false, onChange }: ToggleProps) {
    return (
-      <Switch.Root className="switch" checked={checked} aria-label={label} onCheckedChange={onChange}>
+      <Switch.Root className="switch" checked={checked} disabled={disabled} aria-label={label} onCheckedChange={onChange}>
          <Switch.Thumb asChild>
             <motion.span className="switch__thumb" layout transition={{ type: "spring", stiffness: 700, damping: 38 }} />
          </Switch.Thumb>

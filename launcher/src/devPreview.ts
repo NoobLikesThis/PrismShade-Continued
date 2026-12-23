@@ -41,22 +41,22 @@ const ROBLOX: RobloxStatus = {
 
 const b = "https://tr.rbxcdn.com/180DAY-";
 const PREVIEW_GAMES: Game[] = [
-   { placeId: 127888232241302, universeId: 10774764208, name: "Anime Pixel Legends", creator: "FairsGames", playing: 1074161, rating: 93, thumbnail: `${b}20ed1e0d199285a9c1c432c94aefd72f/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 4924922222, universeId: 1686885941, name: "Brookhaven RP", creator: "Brookhaven by Voldex", playing: 549162, rating: 86, thumbnail: `${b}a72f8b3d58584246a52a6d75a6e1649d/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 107778070777162, universeId: 10563114921, name: "Steal An Egg", creator: "and Collect Rare Pets", playing: 428396, rating: 91, thumbnail: `${b}2f955d3cab2c635ab878eaa00c2fbfbb/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 142823291, universeId: 66654135, name: "Murder Mystery 2", creator: "Nikilis", playing: 396801, rating: 91, thumbnail: `${b}3ac5af325970a745b0156a5358174169/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 2753915549, universeId: 994732206, name: "Blox Fruits", creator: "Gamer Robot Inc", playing: 354750, rating: 92, thumbnail: `${b}8c9483d381a2da30608e6b1bce490bef/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 79546208627805, universeId: 7326934954, name: "99 Nights in the Forest", creator: "Grandma's Favourite Games", playing: 270333, rating: 91, thumbnail: `${b}19e3aaa1ae731446d75fee81a6a987fb/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 920587237, universeId: 383310974, name: "Adopt Me!", creator: "Uplift Games", playing: 244156, rating: 86, thumbnail: `${b}6cf4d2fa5ff7932a80d7af7550e93258/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 17625359962, universeId: 6035872082, name: "RIVALS", creator: "Nosniy Games", playing: 219984, rating: 94, thumbnail: `${b}d7e4ba905578502a60dd492fa0929186/256/256/Image/Webp/noFilter`, sort: "top-playing-now" },
-   { placeId: 111608858745844, universeId: 10779859122, name: "Thrift Off!", creator: "Thrift Alchemy", playing: 90639, rating: 94, thumbnail: `${b}34b487725100fee75319d16372b3487a/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 127962920034579, universeId: 10781882949, name: "THE BLEAK", creator: "Sime Interactive", playing: 65151, rating: 92, thumbnail: `${b}540072d3b786e1715d3477a131bebd5d/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 128516664027669, universeId: 10775691788, name: "Throw An Egg Into Space", creator: "Port Studioz", playing: 78083, rating: 96, thumbnail: `${b}d94eb88850bc3ee16122ab4cee4457a7/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 115294138309655, universeId: 10779440287, name: "GOOF [HORROR]", creator: "Idealistic Studios", playing: 50120, rating: 90, thumbnail: `${b}599d5f52c9b7326262606277047200a6/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 92528719214375, universeId: 10780320827, name: "Ragdoll Prison (MULTIPLAYER)", creator: "Ragdoll Prison Game", playing: 52188, rating: 63, thumbnail: `${b}ee351327b06e1ae20d0e0b26a13d5458/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 117141287453995, universeId: 10778937218, name: "Crash Down a Hill", creator: "ur so cool bro ur so cool xd", playing: 47633, rating: 76, thumbnail: `${b}27fdcda48b45df7f48e68dd6c03a702d/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 123104944483519, universeId: 10773898062, name: "DON'T TRUST YOUR FRIENDS [SKINWALKER]", creator: "KAJA Survivals", playing: 64713, rating: 86, thumbnail: `${b}c9cd20062c9611e961d95b125741402c/256/256/Image/Webp/noFilter`, sort: "top-trending" },
-   { placeId: 132831063119847, universeId: 10781957975, name: "[REPORT CARDS] Be a teacher!", creator: "Vast Studios!", playing: 36162, rating: 85, thumbnail: `${b}5bad3855be915b01747ed3040df4ddb1/256/256/Image/Webp/noFilter`, sort: "top-trending" },
+   { placeId: 127888232241302, universeId: 10774764208, name: "Anime Pixel Legends", creator: "FairsGames", playing: 1074161, rating: 93, thumbnail: `${b}20ed1e0d199285a9c1c432c94aefd72f/512/512/Image/Png/noFilter`, banner: `${b}77fbc13317bffbd53bca574d6e0ad42f/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 4924922222, universeId: 1686885941, name: "Brookhaven RP", creator: "Brookhaven by Voldex", playing: 549162, rating: 86, thumbnail: `${b}a72f8b3d58584246a52a6d75a6e1649d/512/512/Image/Png/noFilter`, banner: `${b}0e18b6e13b7362ff27e0fdb9f70cd516/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 107778070777162, universeId: 10563114921, name: "Steal An Egg", creator: "and Collect Rare Pets", playing: 428396, rating: 91, thumbnail: `${b}2f955d3cab2c635ab878eaa00c2fbfbb/512/512/Image/Png/noFilter`, banner: `${b}875b2a6dc156ce6dd64eb637e73238ce/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 142823291, universeId: 66654135, name: "Murder Mystery 2", creator: "Nikilis", playing: 396801, rating: 91, thumbnail: `${b}3ac5af325970a745b0156a5358174169/512/512/Image/Png/noFilter`, banner: `${b}fe7335c3ad752e84323cd81ae38de69a/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 2753915549, universeId: 994732206, name: "Blox Fruits", creator: "Gamer Robot Inc", playing: 354750, rating: 92, thumbnail: `${b}8c9483d381a2da30608e6b1bce490bef/512/512/Image/Png/noFilter`, banner: `${b}77b3430ced16006f6da18d6a77b95ea0/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 79546208627805, universeId: 7326934954, name: "99 Nights in the Forest", creator: "Grandma's Favourite Games", playing: 270333, rating: 91, thumbnail: `${b}19e3aaa1ae731446d75fee81a6a987fb/512/512/Image/Png/noFilter`, banner: `${b}ee923b1e9ac5564624ee9c484006166c/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 920587237, universeId: 383310974, name: "Adopt Me!", creator: "Uplift Games", playing: 244156, rating: 86, thumbnail: `${b}6cf4d2fa5ff7932a80d7af7550e93258/512/512/Image/Png/noFilter`, banner: `${b}fe96cd9097f5915f9678c706023ac002/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 17625359962, universeId: 6035872082, name: "RIVALS", creator: "Nosniy Games", playing: 219984, rating: 94, thumbnail: `${b}d7e4ba905578502a60dd492fa0929186/512/512/Image/Png/noFilter`, banner: `${b}85b58ec5987844cb7dd03d90a77a756c/768/432/Image/Png/noFilter`, sort: "top-playing-now" },
+   { placeId: 111608858745844, universeId: 10779859122, name: "Thrift Off!", creator: "Thrift Alchemy", playing: 90639, rating: 94, thumbnail: `${b}34b487725100fee75319d16372b3487a/512/512/Image/Png/noFilter`, banner: `${b}e1d441f63dce8401b08ec7f0f21970b5/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 127962920034579, universeId: 10781882949, name: "THE BLEAK", creator: "Sime Interactive", playing: 65151, rating: 92, thumbnail: `${b}540072d3b786e1715d3477a131bebd5d/512/512/Image/Png/noFilter`, banner: `${b}90249bbc16746169bd361fd1d2924e53/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 128516664027669, universeId: 10775691788, name: "Throw An Egg Into Space", creator: "Port Studioz", playing: 78083, rating: 96, thumbnail: `${b}d94eb88850bc3ee16122ab4cee4457a7/512/512/Image/Png/noFilter`, banner: `${b}27abc9b5312dd3548cb4789b22d71b0e/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 115294138309655, universeId: 10779440287, name: "GOOF [HORROR]", creator: "Idealistic Studios", playing: 50120, rating: 90, thumbnail: `${b}599d5f52c9b7326262606277047200a6/512/512/Image/Png/noFilter`, banner: `${b}3bac02467a25f8e9816b2cb082b3880b/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 92528719214375, universeId: 10780320827, name: "Ragdoll Prison (MULTIPLAYER)", creator: "Ragdoll Prison Game", playing: 52188, rating: 63, thumbnail: `${b}ee351327b06e1ae20d0e0b26a13d5458/512/512/Image/Png/noFilter`, banner: `${b}b1efdf6398b4c742ad7db442982b700f/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 117141287453995, universeId: 10778937218, name: "Crash Down a Hill", creator: "ur so cool bro ur so cool xd", playing: 47633, rating: 76, thumbnail: `${b}27fdcda48b45df7f48e68dd6c03a702d/512/512/Image/Png/noFilter`, banner: `${b}d930622853e1f33185bba49af24ae0cf/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 123104944483519, universeId: 10773898062, name: "DON'T TRUST YOUR FRIENDS [SKINWALKER]", creator: "KAJA Survivals", playing: 64713, rating: 86, thumbnail: `${b}c9cd20062c9611e961d95b125741402c/512/512/Image/Png/noFilter`, banner: `${b}a49195f5253a59ee7952d3169a200e72/768/432/Image/Png/noFilter`, sort: "top-trending" },
+   { placeId: 132831063119847, universeId: 10781957975, name: "[REPORT CARDS] Be a teacher!", creator: "Vast Studios!", playing: 36162, rating: 85, thumbnail: `${b}5bad3855be915b01747ed3040df4ddb1/512/512/Image/Png/noFilter`, banner: `${b}67d12669bd35941b65d1aa54ff4bb698/768/432/Image/Png/noFilter`, sort: "top-trending" },
 ];
 
 const trendingGames = PREVIEW_GAMES.filter((game) => game.sort === "top-trending");
@@ -282,6 +282,10 @@ export function installPreview(scene: string): void {
                return null;
             case "shader_state":
                return [...installedEffects];
+            case "preset_status":
+               return kit.dir === null
+                  ? { name: null, techniques: [] }
+                  : { name: "PrismShadePreset", techniques: ["Blooming_HDR", "MXAO", "SSR", "RimLight", "HDR_Saturation", "HDR"] };
             case "install_shaders": {
                const entries = (payload as { toInstall: ShaderToInstall[] }).toInstall;
                const failed = failNextEffect ? [{ name: entries[0].name, reason: "Preview download failure" }] : [];

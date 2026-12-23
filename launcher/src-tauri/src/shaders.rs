@@ -657,9 +657,90 @@ pub fn list_installed(kit_dir: &Path) -> Vec<String> {
    names
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresetStatus {
+   pub name: Option<String>,
+   pub techniques: Vec<String>,
+}
+
+fn ini_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+   let (name, value) = line.split_once('=')?;
+   name.trim().eq_ignore_ascii_case(key).then(|| value.trim().trim_matches('"'))
+}
+
+// Resolves the engine's PresetPath inside the kit only. A preset path pointing
+// outside the kit is ignored rather than read.
+fn preset_file_in(kit_dir: &Path, value: &str) -> Option<PathBuf> {
+   let normalised = value.replace('/', "\\");
+   let trimmed = normalised.trim_start_matches(".\\").trim_start_matches('\\');
+   let relative = Path::new(trimmed);
+   if relative.is_absolute() || relative.components().any(|part| matches!(part, Component::ParentDir | Component::Prefix(_))) {
+      return None;
+   }
+   let direct = kit_dir.join(relative);
+   if direct.is_file() {
+      return Some(direct);
+   }
+   let name = relative.file_name()?;
+   let fallback = kit_dir.join("presets").join(name);
+   fallback.is_file().then_some(fallback)
+}
+
+fn batch_techniques(text: &str) -> Vec<String> {
+   let mut out = Vec::new();
+   let Some((_, value)) = text.lines().find_map(|line| line.split_once('=').filter(|(name, _)| name.trim().eq_ignore_ascii_case("Techniques"))) else {
+      return out;
+   };
+   for entry in value.split(',').map(str::trim).filter(|entry| !entry.is_empty()).take(64) {
+      let technique = entry.split('@').next().unwrap_or(entry).trim();
+      if !technique.is_empty() {
+         out.push(technique.to_string());
+      }
+   }
+   out
+}
+
+// What the kit's active preset points at and which techniques it enables. The
+// launcher only reads here; the overlay engine owns loading the preset itself.
+pub fn preset_status(kit_dir: &Path) -> PresetStatus {
+   let configured = fs::read_to_string(kit_dir.join("PrismShadeEngine.ini"))
+      .ok()
+      .and_then(|text| text.lines().find_map(|line| ini_value(line, "PresetPath").map(str::to_string)));
+   let chosen = configured.unwrap_or_else(|| ".\\PrismShadePreset.ini".to_string());
+   let path = preset_file_in(kit_dir, &chosen).or_else(|| preset_file_in(kit_dir, ".\\PrismShadePreset.ini"));
+   let Some(path) = path else {
+      return PresetStatus::default();
+   };
+   let name = path.file_stem().and_then(|stem| stem.to_str()).map(str::to_string);
+   let techniques = fs::read_to_string(&path).map(|text| batch_techniques(&text)).unwrap_or_default();
+   PresetStatus { name, techniques }
+}
+
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn reads_the_active_preset_and_its_enabled_techniques() {
+      let dir = std::env::temp_dir().join(format!("prismshade-preset-status-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&dir);
+      fs::create_dir_all(dir.join("presets")).unwrap();
+      fs::write(dir.join("PrismShadeEngine.ini"), "[GENERAL]\r\nPresetPath=.\\presets\\Cinematic.ini\r\n").unwrap();
+      fs::write(dir.join("presets/Cinematic.ini"), "Techniques=Bloom@PD80_02_Bloom.fx,SSR@qUINT_ssr.fx\r\nTechniqueSorting=Ignored@x.fx\r\n").unwrap();
+
+      let status = preset_status(&dir);
+      assert_eq!(status.name.as_deref(), Some("Cinematic"));
+      assert_eq!(status.techniques, vec!["Bloom", "SSR"]);
+
+      // A path escaping the kit falls back to the bundled preset instead of reading outside.
+      fs::write(dir.join("PrismShadeEngine.ini"), "[GENERAL]\r\nPresetPath=..\\..\\Windows\\win.ini\r\n").unwrap();
+      fs::write(dir.join("PrismShadePreset.ini"), "Techniques=Color@PrismShadeColor.fx\r\n").unwrap();
+      let status = preset_status(&dir);
+      assert_eq!(status.name.as_deref(), Some("PrismShadePreset"));
+      assert_eq!(status.techniques, vec!["Color"]);
+      fs::remove_dir_all(&dir).unwrap();
+   }
 
    #[test]
    fn discovers_bundled_and_nested_effects_without_replacing_the_preset() {

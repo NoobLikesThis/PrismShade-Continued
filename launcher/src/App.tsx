@@ -27,7 +27,7 @@ import type { Game } from "./games";
 import { BootSplash } from "./components/BootSplash";
 import { Logo } from "./components/Logo";
 import { Backdrop } from "./components/Shader";
-import { Sidebar, type Page } from "./components/Sidebar";
+import type { Page } from "./components/Sidebar";
 import { TitleBar } from "./components/TitleBar";
 import { Captures } from "./pages/Captures";
 import { Diagnostics } from "./pages/Diagnostics";
@@ -37,6 +37,7 @@ import { Home } from "./pages/Home";
 import { Onboarding } from "./pages/Onboarding";
 import { Settings } from "./pages/Settings";
 import { Shaders } from "./pages/Shaders";
+import { hubChip } from "./status";
 import "./snow.js";
 
 declare global {
@@ -53,16 +54,6 @@ const SESSION_POLL_MS = 1500;
 const KIT_POLL_MS = 4000;
 const ROBLOX_POLL_MS = 6000;
 const OFFSETS_POLL_MS = 6000;
-
-const PAGE_LABELS: Record<Page, string> = {
-   home: "Home",
-   games: "Games",
-   shaders: "Effects",
-   dlss: "AI Upscaling",
-   captures: "Captures",
-   diagnostics: "Diagnostics",
-   settings: "Settings",
-};
 
 const EMPTY_KIT: KitStatus = {
    dir: null,
@@ -241,22 +232,38 @@ export default function App() {
 
    // Snow: one canvas over the whole shell, driven by the launcher's own snow switch.
    // Reduced motion pauses the canvas even when snow is on.
-   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void } | null>(null);
+   const snowCanvasRef = useRef<HTMLCanvasElement | null>(null);
+   const snowBoundCanvas = useRef<HTMLCanvasElement | null>(null);
+   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void; rescan(): void } | null>(null);
+   const settingsLoaded = settings !== null;
    useEffect(() => {
-      const canvas = document.getElementById("snow-canvas") as HTMLCanvasElement | null;
+      const canvas = snowCanvasRef.current;
       if (!canvas || !window.createSnowOverlay) return;
-      if (!snowOverlay.current) snowOverlay.current = window.createSnowOverlay(canvas);
+      if (snowBoundCanvas.current !== canvas) {
+         snowOverlay.current?.setEnabled(false);
+         snowOverlay.current = window.createSnowOverlay(canvas);
+         snowBoundCanvas.current = canvas;
+      }
 
       const media = window.matchMedia("(prefers-reduced-motion: reduce)");
       const apply = () => {
          snowOverlay.current?.setEnabled(!!settings?.snow);
          snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches);
+         if (settings?.snow) {
+            window.setTimeout(() => snowOverlay.current?.rescan(), 60);
+         }
       };
 
       apply();
       media.addEventListener("change", apply);
       return () => media.removeEventListener("change", apply);
-   }, [settings?.snow, settings?.animations]);
+   }, [settingsLoaded, settings?.snow, settings?.animations]);
+
+   useEffect(() => {
+      if (!settings?.snow) return;
+      const t = window.setTimeout(() => snowOverlay.current?.rescan(), 220);
+      return () => window.clearTimeout(t);
+   }, [page, settings?.snow]);
 
    const kitReady = kit.dir !== null && kit.injector && kit.overlay;
 
@@ -318,14 +325,15 @@ export default function App() {
          <div className="shell">
             {settings?.onboarded ? <Backdrop /> : null}
             <canvas
+               ref={snowCanvasRef}
                id="snow-canvas"
                aria-hidden="true"
-               style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 40 }}
+               style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 110 }}
             />
             <TitleBar
-               pageLabel={PAGE_LABELS[page]}
-               running={session.running.injector}
-               stage={session.reading.stage}
+               page={page}
+               onPage={setPage}
+               chip={hubChip(kit, session, offsets?.outdated === true)}
                accountName={name}
                account={account}
                minimal={onboardingOpen}
@@ -360,8 +368,7 @@ export default function App() {
                   </div>
                ) : settings === null ? null : (
                   <div className="shell__body" inert={onboardingOpen ? true : undefined} aria-hidden={onboardingOpen ? true : undefined}>
-                     <Sidebar page={page} onPage={setPage} />
-                     <main className="main">
+                     <main className={`main${page === "home" ? " main--home" : ""}`}>
                         <AnimatePresence mode="wait" initial={false}>
                            <motion.div
                               key={page}
@@ -384,8 +391,6 @@ export default function App() {
                                     accountError={accountError}
                                     played={played}
                                     onSignIn={signIn}
-                                    onSignOut={signOut}
-                                    onAccent={(accent) => change({ ...settings, accent })}
                                     onRefresh={refreshAll}
                                     onReloadSettings={reloadSettings}
                                     onGameLaunched={gameLaunched}
@@ -414,7 +419,15 @@ export default function App() {
                               ) : page === "captures" ? (
                                  <Captures />
                               ) : page === "diagnostics" ? (
-                                 <Diagnostics kit={kit} session={session} statusError={statusError} />
+                                 <Diagnostics
+                                    kit={kit}
+                                    roblox={roblox}
+                                    session={session}
+                                    offsets={offsets}
+                                    statusError={statusError}
+                                    onRefresh={refreshAll}
+                                    onKitChanged={kitChanged}
+                                 />
                               ) : (
                                  <Settings
                                     settings={settings}

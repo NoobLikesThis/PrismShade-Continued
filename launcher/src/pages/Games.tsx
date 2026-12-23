@@ -1,9 +1,9 @@
-import { RiPlayFill, RiRefreshLine, RiSearchLine } from "@remixicon/react";
+import { RiCloseLine, RiGamepadLine, RiPlayFill, RiRefreshLine, RiSearchLine } from "@remixicon/react";
 import { useState, type FormEvent } from "react";
 
 import type { RobloxAccount } from "../api";
 import { GameCard, GameCardSkeleton } from "../components/GameCard";
-import { filterGames, parsePlaceInput, uniqueGames, useGameLauncher, useGamesFeed, type Game } from "../games";
+import { filterGames, parsePlaceInput, uniqueGames, useGameLauncher, useGamesFeed, withoutGames, type Game } from "../games";
 
 interface GamesProps {
    account: RobloxAccount | null;
@@ -21,140 +21,153 @@ const SOURCE_LABEL: Record<string, string> = {
    offline: "Offline picks",
 };
 
+const BANNER_DISMISSED = "prismshade.dismissAccountBanner";
+
 export function Games({ account, accountBusy, accountError, played, onSignIn, onPlayed, onRefreshPlayed }: GamesProps) {
    const { feed, loading, error, refresh } = useGamesFeed();
    const launcher = useGameLauncher(onPlayed);
    const [query, setQuery] = useState("");
-   const [placeInput, setPlaceInput] = useState("");
    const [inputProblem, setInputProblem] = useState<string | null>(null);
    const [opening, setOpening] = useState(false);
+   const [hideAccountBanner, setHideAccountBanner] = useState(() => {
+      try {
+         return window.localStorage.getItem(BANNER_DISMISSED) === "1";
+      } catch {
+         return false;
+      }
+   });
 
-   const searching = query.trim() !== "";
+   const detectedPlaceId = parsePlaceInput(query);
+   const searching = query.trim() !== "" && detectedPlaceId === null;
    const searchSource = {
       rows: [...(played.length > 0 ? [{ id: "recent", title: "Continue playing", games: played }] : []), ...(feed?.rows ?? [])],
       featured: feed?.featured ?? null,
       source: feed?.source ?? "live",
    };
    const matches = searching ? filterGames(searchSource, query) : [];
+   const playedIds = new Set(played.map((game) => game.placeId));
+   const feedRows = withoutGames(feed?.rows ?? [], playedIds);
+   const knownDetected =
+      detectedPlaceId === null
+         ? undefined
+         : [...played, ...(feed !== null ? uniqueGames(feed.rows) : [])].find((game) => game.placeId === detectedPlaceId);
    const source = feed?.source ?? "live";
    const problem = launcher.problem ?? inputProblem ?? error;
+   const showAccountBanner = account === null && !hideAccountBanner;
+
+   function dismissAccountBanner() {
+      setHideAccountBanner(true);
+      try {
+         window.localStorage.setItem(BANNER_DISMISSED, "1");
+      } catch {
+         // Storage can be refused by the WebView profile; dismissal still holds for this run.
+      }
+   }
 
    function refreshAll() {
       refresh();
       onRefreshPlayed();
    }
 
-   async function openPlace(event: FormEvent) {
-      event.preventDefault();
-      setInputProblem(null);
-
-      const placeId = parsePlaceInput(placeInput);
-      if (placeId === null) {
-         setInputProblem("Enter a Roblox place ID or a roblox.com/games/... link.");
-         return;
-      }
-
+   async function openPlaceId(placeId: number) {
       const known = [...played, ...(feed !== null ? uniqueGames(feed.rows) : [])].find((game) => game.placeId === placeId);
       const name = known?.name ?? `Roblox place ${placeId}`;
+      setInputProblem(null);
       setOpening(true);
       try {
          const ok = await launcher.launchPlace(placeId, name);
-         if (ok) setPlaceInput("");
+         if (ok) setQuery("");
       } finally {
          setOpening(false);
       }
    }
 
+   async function submitCommand(event: FormEvent) {
+      event.preventDefault();
+      if (detectedPlaceId !== null) {
+         await openPlaceId(detectedPlaceId);
+         return;
+      }
+      if (query.trim() !== "" && matches.length === 0) {
+         setInputProblem("No games match that search. Try a name, or paste a Roblox game link or place ID.");
+      }
+   }
+
    return (
       <div className="page-frame games-page">
-         <header className="page-header">
-            <div className="page-header__text">
+         <header className="page-header games-head">
+            <div className="games-head__row">
                <h1 className="page-title">Games</h1>
-               <p className="page-subtitle">
-                  The games you actually play, read from your Roblox activity on this PC, plus live picks from Roblox’s
-                  public explore feed.
-               </p>
+               <div className="page-header__actions">
+                  <span className={`pill${source === "live" ? " pill--good" : source === "offline" ? " pill--warn" : ""}`}>
+                     {SOURCE_LABEL[source] ?? "Roblox feed"}
+                  </span>
+                  <button type="button" className="button" disabled={loading} onClick={refreshAll}>
+                     {loading ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={14} aria-hidden="true" />}
+                     {loading ? "Refreshing…" : "Refresh"}
+                  </button>
+               </div>
             </div>
-            <div className="page-header__actions">
-               <span className={`pill${source === "live" ? " pill--good" : source === "offline" ? " pill--warn" : ""}`}>
-                  {SOURCE_LABEL[source] ?? "Roblox feed"}
-               </span>
-               <button type="button" className="button" disabled={loading} onClick={refreshAll}>
-                  {loading ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={14} aria-hidden="true" />}
-                  {loading ? "Refreshing…" : "Refresh"}
-               </button>
-            </div>
+            <p className="page-subtitle">Your recent Roblox activity and live picks.</p>
          </header>
 
-         {account === null ? (
-            <section className="account-banner" aria-label="Link Roblox account">
-               <span className="account-banner__icon" aria-hidden="true">
-                  R
-               </span>
-               <div className="account-banner__text">
+         {showAccountBanner ? (
+            <div className="link-banner" role="region" aria-label="Link Roblox account">
+               <span className="link-banner__text">
                   <strong>Link your Roblox account</strong>
-                  <span>
-                     Sign in on Roblox’s own page to show your Roblox name and avatar in PrismShade. Only your public
-                     profile is kept — your password and sign-in cookie are never saved.
-                  </span>
+                  <span>to show your Roblox name and avatar in PrismShade.</span>
+               </span>
+               <div className="link-banner__actions">
+                  <button type="button" className="button button--small" disabled={accountBusy} onClick={() => void onSignIn()}>
+                     {accountBusy ? <span className="spinner" aria-hidden="true" /> : null}
+                     {accountBusy ? "Waiting for sign-in…" : "Sign in with Roblox"}
+                  </button>
+                  <button type="button" className="icon-button icon-button--small" aria-label="Dismiss account banner" onClick={dismissAccountBanner}>
+                     <RiCloseLine size={15} aria-hidden="true" />
+                  </button>
                </div>
-               <button type="button" className="button button--primary" disabled={accountBusy} onClick={() => void onSignIn()}>
-                  {accountBusy ? <span className="spinner" aria-hidden="true" /> : null}
-                  {accountBusy ? "Waiting for sign-in…" : "Sign in with Roblox"}
-               </button>
-            </section>
-         ) : (
-            <div className="account-strip">
-               <span className="account-strip__avatar" aria-hidden="true">
-                  {account.avatarUrl ? (
-                     <img src={account.avatarUrl} alt="" draggable={false} />
-                  ) : (
-                     (account.displayName || account.username).trim().charAt(0).toUpperCase()
-                  )}
-               </span>
-               <span>
-                  Signed in as <strong>{account.displayName || account.username}</strong>{" "}
-                  <span className="muted">@{account.username}</span>
-               </span>
             </div>
-         )}
+         ) : null}
          {accountError !== null ? (
             <p className="banner banner--bad" role="alert">
                {accountError}
             </p>
          ) : null}
 
-         <div className="games-toolbar">
-            <label className="search">
+         <form className="games-command" role="search" onSubmit={(event) => void submitCommand(event)}>
+            <label className="search games-command__search">
                <RiSearchLine size={16} aria-hidden="true" />
                <input
                   type="search"
-                  placeholder="Search games or creators"
-                  aria-label="Search games"
+                  placeholder="Search games, or paste a Roblox ID / link"
+                  aria-label="Search games or open by Roblox ID or link"
                   value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-               />
-            </label>
-
-            <form className="games-open" onSubmit={(event) => void openPlace(event)}>
-               <input
-                  className="text-input"
-                  type="text"
-                  inputMode="url"
-                  placeholder="Game ID or roblox.com link"
-                  aria-label="Open a game by ID or link"
-                  value={placeInput}
                   onChange={(event) => {
-                     setPlaceInput(event.target.value);
+                     setQuery(event.target.value);
                      setInputProblem(null);
                   }}
                />
-               <button type="submit" className="button" disabled={opening || launcher.busyPlaceId !== null} aria-busy={opening || undefined}>
+               {query !== "" ? (
+                  <button
+                     type="button"
+                     className="games-command__clear"
+                     aria-label="Clear search"
+                     onClick={() => {
+                        setQuery("");
+                        setInputProblem(null);
+                     }}
+                  >
+                     <RiCloseLine size={14} aria-hidden="true" />
+                  </button>
+               ) : null}
+            </label>
+            {detectedPlaceId !== null ? (
+               <button type="submit" className="button games-command__open" disabled={opening || launcher.busyPlaceId !== null} aria-busy={opening || undefined}>
                   {opening ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={13} aria-hidden="true" />}
                   {opening ? "Opening…" : "Open"}
                </button>
-            </form>
-         </div>
+            ) : null}
+         </form>
 
          {problem !== null ? (
             <p className="banner banner--bad" role="alert">
@@ -169,7 +182,37 @@ export function Games({ account, accountBusy, accountError, played, onSignIn, on
             </p>
          ) : null}
 
-         {searching ? (
+         {detectedPlaceId !== null ? (
+            <section className="games-section" aria-label="Open detected game">
+               <div className="section-head">
+                  <div className="section-head__text">
+                     <h2 className="section-title">Open a game</h2>
+                     <span className="section-meta">Roblox place {detectedPlaceId}</span>
+                  </div>
+               </div>
+               <div className="detected-game">
+                  <span className="detected-game__icon" aria-hidden="true">
+                     <RiGamepadLine size={20} />
+                  </span>
+                  <div className="detected-game__text">
+                     <strong>{knownDetected?.name ?? `Roblox place ${detectedPlaceId}`}</strong>
+                     <span>
+                        {knownDetected !== undefined ? `by ${knownDetected.creator}` : "Launches straight into Roblox"}
+                        {knownDetected?.thumbnail ? <img src={knownDetected.thumbnail} alt="" draggable={false} /> : null}
+                     </span>
+                  </div>
+                  <button
+                     type="button"
+                     className="button"
+                     disabled={opening || launcher.busyPlaceId !== null}
+                     onClick={() => void openPlaceId(detectedPlaceId)}
+                  >
+                     {opening ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={13} aria-hidden="true" />}
+                     {opening ? "Opening…" : "Open"}
+                  </button>
+               </div>
+            </section>
+         ) : searching ? (
             <section className="games-section" aria-label="Search results">
                <div className="section-head">
                   <div className="section-head__text">
@@ -274,7 +317,7 @@ export function Games({ account, accountBusy, accountError, played, onSignIn, on
                      </div>
                   </section>
                ) : (
-                  feed.rows.map((row) => (
+                  feedRows.map((row) => (
                      <section className="games-section" key={row.id} aria-label={row.title}>
                         <div className="section-head">
                            <div className="section-head__text">

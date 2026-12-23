@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { appInfo, chooseKitFolder, installShaders, kitStatus, setKitDir, shaderState, type AppInfo, type KitStatus, type Settings } from "../api";
+import { ShaderShowcase } from "../components/ShaderShowcase";
 import { DrawnCheck, WizardShell } from "../components/WizardShell";
 import { uniqueEffects, type FxEntry } from "../effects";
 import { CURATED_PACKS, packInstallStats, type CuratedPack } from "../packs";
@@ -243,12 +244,12 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
                         ) : null}
                      </div>
                      <p className="pack-card__summary">{pack.summary}</p>
+                     <p className="pack-card__includes">
+                        <span>Includes:</span> {pack.highlights.join(", ")}
+                     </p>
                      <div className="pack-card__meta">
                         <span>{pack.compileHint}</span>
                         {stats.total > 0 ? <span>{stats.total} files</span> : null}
-                     </div>
-                     <div className="pack-card__tags">
-                        {pack.highlights.map((tag) => <span key={tag}>{tag}</span>)}
                      </div>
                   </button>
                );
@@ -329,25 +330,29 @@ export function Onboarding({ onKitChanged, onDone }: OnboardingProps) {
    const displayStep = bundled ? (step === 0 ? 0 : step === 2 ? 1 : 2) : step;
 
    return (
-      <WizardShell steps={steps} step={displayStep} contentKey={String(step)} label="Welcome to PrismShade" overlay>
+      <WizardShell steps={steps} step={displayStep} contentKey={String(step)} label="Welcome to PrismShade" overlay wide={step === 0 || step === 2}>
          {step === 0 ? (
-            <>
-               <h1 className="wizard__title wizard__title--big">A new look for your next game.</h1>
-               <p className="wizard__text">
-                  Welcome to PrismShade. We’ll set up your shader effects right here so reflections, bloom and lighting
-                  are ready the first time you join a game.
-               </p>
-               <p className="wizard__text">
-                  {bundled
-                     ? "Everything is bundled and ready. Next, pick a starter effect pack."
-                     : "First, let’s point PrismShade at your kit folder, then pick a starter effect pack."}
-               </p>
-               <div className="wizard__actions">
-                  <button type="button" className="button button--primary" onClick={next}>
-                     Get started <RiArrowRightLine size={15} aria-hidden="true" />
-                  </button>
+            <div className="welcome">
+               <div className="welcome__copy">
+                  <p className="welcome__eyebrow">PrismShade for Windows</p>
+                  <h1 className="wizard__title wizard__title--big">A new look for your next game.</h1>
+                  <p className="wizard__text">
+                     Real-time shaders for Roblox: bloom, reflections, ambient occlusion and color grading, tuned right
+                     here in the launcher.
+                  </p>
+                  <p className="wizard__text">
+                     {bundled
+                        ? "Everything is bundled and ready. Next, pick a starter effect pack."
+                        : "First, let’s point PrismShade at your kit folder, then pick a starter effect pack."}
+                  </p>
+                  <div className="wizard__actions">
+                     <button type="button" className="button button--primary" onClick={next}>
+                        Get started <RiArrowRightLine size={15} aria-hidden="true" />
+                     </button>
+                  </div>
                </div>
-            </>
+               <ShaderShowcase />
+            </div>
          ) : null}
          {step === 1 ? <KitStep onChanged={onKitChanged} onNext={next} /> : null}
          {step === 2 ? <EffectsStep onBack={back} onNext={next} /> : null}

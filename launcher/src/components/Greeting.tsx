@@ -1,8 +1,6 @@
 interface GreetingProps {
    name: string | null;
-   avatarUrl?: string | null;
    subtitle?: string;
-   aside?: React.ReactNode;
 }
 
 function greeting(): string {
@@ -14,17 +12,12 @@ function greeting(): string {
    return "Good evening";
 }
 
-// The hub heading: time-of-day greeting and Windows account name, with the accent
-// picker in the trailing slot.
-export function Greeting({ name, avatarUrl = null, subtitle, aside }: GreetingProps) {
-   const initial = name?.trim().charAt(0).toUpperCase() ?? null;
-
+// The hub heading: time-of-day greeting and the account name. The avatar lives in
+// the titlebar account chip, so it is not repeated here.
+export function Greeting({ name, subtitle }: GreetingProps) {
    return (
       <header className="hub-head">
          <div className="hub-greeting">
-            <span className="hub-greeting__avatar" aria-hidden="true">
-               {avatarUrl ? <img src={avatarUrl} alt="" draggable={false} /> : (initial ?? "P")}
-            </span>
             <div>
                <h1 className="hub-greeting__title">
                   {greeting()}
@@ -33,8 +26,6 @@ export function Greeting({ name, avatarUrl = null, subtitle, aside }: GreetingPr
                {subtitle !== undefined ? <p className="hub-greeting__sub">{subtitle}</p> : null}
             </div>
          </div>
-
-         {aside !== undefined ? aside : null}
       </header>
    );
 }

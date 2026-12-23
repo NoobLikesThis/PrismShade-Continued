@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { KitStatus, SessionStatus, Stage } from "./api";
-import { heroFor, stepsFor } from "./status";
+import { heroFor, hubChip, stepsFor } from "./status";
 
 const FULL_KIT: KitStatus = {
    dir: "C:\\PrismShade",
@@ -20,11 +20,27 @@ function session(injector: boolean, stage: Stage, overlay = false, message: stri
 }
 
 describe("heroFor", () => {
-   it("explains automatic startup and offers a manual recovery", () => {
+   it("shows opening the overlay as loading, not ready", () => {
       const hero = heroFor(FULL_KIT, session(true, "readyForOverlay"));
-      expect(hero.text).toContain("automatically");
-      expect(hero.action).toEqual({ kind: "openOverlay", label: "Reopen overlay" });
-      expect(heroFor(FULL_KIT, session(true, "rendering")).text).toContain("Press Home");
+      expect(hero.tone).toBe("busy");
+      expect(hero.kicker).toBe("Opening the overlay");
+      expect(hero.pending).toBe(true);
+      expect(hero.action).toEqual({ kind: "openOverlay", label: "Opening overlay…" });
+      expect(hubChip(FULL_KIT, session(true, "readyForOverlay"))).toEqual({ text: "Opening the overlay", tone: "busy" });
+   });
+
+   it("shows the green ready state only once the overlay is rendering", () => {
+      const hero = heroFor(FULL_KIT, session(true, "rendering"));
+      expect(hero.tone).toBe("live");
+      expect(hero.kicker).toBe("Roblox is ready");
+      expect(hero.text).toContain("Press Home");
+      expect(hubChip(FULL_KIT, session(true, "rendering")).tone).toBe("live");
+   });
+
+   it("keeps the titlebar pill and hero in step for offsets and setup", () => {
+      expect(hubChip(FULL_KIT, session(false, "idle"), true)).toEqual({ text: "Offsets out of date", tone: "warn" });
+      expect(hubChip({ ...FULL_KIT, dir: null, injector: false }, session(false, "idle"))).toEqual({ text: "Setup needed", tone: "idle" });
+      expect(hubChip(FULL_KIT, session(false, "idle"))).toEqual({ text: "Ready", tone: "idle" });
    });
    it("asks for the kit folder first", () => {
       const hero = heroFor({ ...FULL_KIT, dir: null, injector: false }, session(false, "idle"));
@@ -55,6 +71,13 @@ describe("heroFor", () => {
    it("offers the overlay when capture is prepared and runs full energy while rendering", () => {
       expect(heroFor(FULL_KIT, session(true, "readyForOverlay")).action.kind).toBe("openOverlay");
       expect(heroFor(FULL_KIT, session(true, "rendering", true)).energy).toBe(1);
+   });
+
+   it("uses a warning state while connecting", () => {
+      const hero = heroFor(FULL_KIT, session(true, "connecting"));
+      expect(hero.tone).toBe("busy");
+      expect(hero.pending).toBe(true);
+      expect(hero.kicker).toBe("Connecting to Roblox");
    });
 
    it("shows the controller's own words for a failure", () => {

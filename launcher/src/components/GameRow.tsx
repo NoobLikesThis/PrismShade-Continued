@@ -84,7 +84,7 @@ export function GameRow({ title, meta, games, onPlay, busyPlaceId = null, blocke
                ) : null}
             </div>
          </div>
-         <div className="game-row__scroll" ref={scroller}>
+         <div className={`game-row__scroll${edges.left ? " has-left" : ""}${edges.right ? " has-right" : ""}`} ref={scroller}>
             {games.map((game) => (
                <GameCard key={game.placeId} game={game} onPlay={onPlay} busy={busyPlaceId === game.placeId} blocked={blocked} />
             ))}

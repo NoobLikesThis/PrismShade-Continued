@@ -10,6 +10,7 @@ export interface Game {
    playing: number | null;
    rating: number | null;
    thumbnail: string | null;
+   banner?: string | null;
    sort: string;
    // Present on games read from the Roblox player logs on this PC.
    lastPlayed?: number | null;
@@ -53,6 +54,14 @@ export function gameInitial(name: string): string {
    return match ? match[0].toUpperCase() : "?";
 }
 
+// Prefer lossless PNG HD 16:9 banner when available; upgrade 256x256 Roblox CDN icons to 512x512 PNG.
+export function heroArtworkFor(game: Game | null): string | null {
+   if (game === null) return null;
+   if (game.banner) return game.banner.replace("/Image/Webp/", "/Image/Png/");
+   if (!game.thumbnail) return null;
+   return game.thumbnail.replace("/256/256/", "/512/512/").replace("/Image/Webp/", "/Image/Png/");
+}
+
 // Compact relative time for a unix-seconds timestamp (e.g. "3h ago").
 export function timeAgo(unixSeconds: number | null | undefined, nowMs: number = Date.now()): string {
    if (unixSeconds === null || unixSeconds === undefined || !Number.isFinite(unixSeconds) || unixSeconds <= 0) return "";
@@ -79,6 +88,14 @@ export function uniqueGames(rows: readonly GameRowData[]): Game[] {
    }
 
    return out;
+}
+
+// Removes games already shown in another row (for example Continue playing)
+// and drops rows that end up empty.
+export function withoutGames(rows: readonly GameRowData[], exclude: ReadonlySet<number>): GameRowData[] {
+   return rows
+      .map((row) => ({ ...row, games: row.games.filter((game) => !exclude.has(game.placeId)) }))
+      .filter((row) => row.games.length > 0);
 }
 
 export function filterGames(feed: GamesFeed | null, query: string): Game[] {

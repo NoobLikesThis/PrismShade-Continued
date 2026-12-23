@@ -1,9 +1,19 @@
-import { RiCloseLine, RiSquareLine, RiSubtractLine } from "@remixicon/react";
+import {
+   RiCloseLine,
+   RiPulseLine,
+   RiSettings3Fill,
+   RiSettings3Line,
+   RiSquareLine,
+   RiSubtractLine,
+} from "@remixicon/react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { motion } from "motion/react";
 
-import type { RobloxAccount, Stage } from "../api";
-import { sessionChip } from "../status";
+import type { RobloxAccount } from "../api";
+import type { Chip } from "../status";
+import { Avatar } from "./Avatar";
 import { Logo } from "./Logo";
+import type { Page } from "./Sidebar";
 
 async function act(command: "minimize" | "toggleMaximize" | "close") {
    try {
@@ -13,10 +23,18 @@ async function act(command: "minimize" | "toggleMaximize" | "close") {
    }
 }
 
+const NAV_ITEMS: readonly { page: Page; label: string }[] = [
+   { page: "home", label: "Home" },
+   { page: "games", label: "Games" },
+   { page: "shaders", label: "Effects" },
+   { page: "dlss", label: "Upscaling" },
+   { page: "captures", label: "Captures" },
+];
+
 interface TitleBarProps {
-   pageLabel: string;
-   running: boolean;
-   stage: Stage;
+   page: Page;
+   onPage: (page: Page) => void;
+   chip: Chip;
    accountName: string | null;
    account: RobloxAccount | null;
    minimal?: boolean;
@@ -24,41 +42,61 @@ interface TitleBarProps {
    onOpenSettings: () => void;
 }
 
-// Custom window chrome: brand, current section, session status, account shortcut and
-// the three window buttons. The empty stretch and brand are the drag region.
+// Floating PrismShade × BLOWOUT glass header:
+// Left-grouped brand + luminous accent-pill nav dock, drag gap, right frosted status pill + settings + avatar.
 export function TitleBar({
-   pageLabel,
-   running,
-   stage,
+   page,
+   onPage,
+   chip,
    accountName,
    account,
    minimal = false,
    onOpenDiagnostics,
    onOpenSettings,
 }: TitleBarProps) {
-   const chip = sessionChip(running, stage);
    const displayName = account !== null ? account.displayName || account.username : accountName ?? "Player";
-   const initial = displayName.trim().charAt(0).toUpperCase() || "P";
 
    return (
-      <header className="topbar" data-tauri-drag-region>
-         <div className="topbar__brand" data-tauri-drag-region>
-            <Logo size={28} />
-            <span className="topbar__name" data-tauri-drag-region>
-               PrismShade
-            </span>
-            <span className="topbar__tag" data-tauri-drag-region>
-               Windows
-            </span>
+      <header className={`topbar${minimal ? " topbar--minimal" : ""}`} data-tauri-drag-region>
+         <div className="topbar__cluster" data-tauri-drag-region>
+            <button
+               type="button"
+               className="topbar__brand"
+               aria-label="PrismShade Home"
+               onClick={() => {
+                  if (!minimal) onPage("home");
+               }}
+            >
+               <Logo size={26} />
+               <span className="topbar__name">PrismShade</span>
+            </button>
+
+            {!minimal ? (
+               <nav className="topnav" aria-label="Main navigation">
+                  {NAV_ITEMS.map((item) => {
+                     const active = page === item.page;
+                     return (
+                        <button
+                           key={item.page}
+                           type="button"
+                           className={`topnav__item${active ? " is-active" : ""}`}
+                           aria-current={active ? "page" : undefined}
+                           onClick={() => onPage(item.page)}
+                        >
+                           {active ? (
+                              <motion.span
+                                 layoutId="topnav-pill"
+                                 className="topnav__pill"
+                                 transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                              />
+                           ) : null}
+                           <span className="topnav__label">{item.label}</span>
+                        </button>
+                     );
+                  })}
+               </nav>
+            ) : null}
          </div>
-         {!minimal ? (
-            <>
-               <span className="topbar__sep" data-tauri-drag-region aria-hidden="true" />
-               <span className="topbar__page" data-tauri-drag-region>
-                  {pageLabel}
-               </span>
-            </>
-         ) : null}
 
          <div className="topbar__drag" data-tauri-drag-region />
 
@@ -67,24 +105,36 @@ export function TitleBar({
                <>
                   <button
                      type="button"
-                     className={`status-pill status-pill--${chip.tone}`}
+                     className={`glass-status glass-status--${chip.tone}${page === "diagnostics" ? " is-active" : ""}`}
                      title="Open diagnostics"
+                     aria-label={`Status: ${chip.text}. Open diagnostics`}
                      onClick={onOpenDiagnostics}
                   >
-                     <span className="status-pill__dot" aria-hidden="true" />
-                     {chip.text}
+                     <span className="glass-status__dot" aria-hidden="true" />
+                     <span className="glass-status__text">{chip.text}</span>
+                     <RiPulseLine size={13} className="glass-status__icon" aria-hidden="true" />
                   </button>
 
                   <button
                      type="button"
-                     className={account !== null ? "account-chip account-chip--linked" : "account-chip"}
-                     title={account !== null ? `@${account.username} — settings and account` : "Settings and account"}
+                     className={`glass-icon-btn${page === "settings" ? " is-active" : ""}`}
+                     title="Settings"
+                     aria-label="Settings"
+                     aria-current={page === "settings" ? "page" : undefined}
                      onClick={onOpenSettings}
                   >
-                     <span className="account-chip__avatar" aria-hidden="true">
-                        {account?.avatarUrl ? <img src={account.avatarUrl} alt="" draggable={false} /> : initial}
-                     </span>
-                     <span className="account-chip__name">{displayName}</span>
+                     {page === "settings" ? <RiSettings3Fill size={15} aria-hidden="true" /> : <RiSettings3Line size={15} aria-hidden="true" />}
+                  </button>
+
+                  <button
+                     type="button"
+                     className={`glass-avatar${account !== null ? " is-linked" : ""}`}
+                     title={account !== null ? `@${account.username} — Account & settings` : `${displayName} — Settings`}
+                     aria-label="Account and settings"
+                     onClick={onOpenSettings}
+                  >
+                     <Avatar name={displayName} src={account?.avatarUrl} size={24} />
+                     <span className="glass-avatar__name">{displayName}</span>
                   </button>
                </>
             ) : null}
@@ -94,7 +144,7 @@ export function TitleBar({
                   <RiSubtractLine size={14} aria-hidden="true" />
                </button>
                <button type="button" className="titlebar__button" aria-label="Maximize" onClick={() => void act("toggleMaximize")}>
-                  <RiSquareLine size={12} aria-hidden="true" />
+                  <RiSquareLine size={11} aria-hidden="true" />
                </button>
                <button
                   type="button"

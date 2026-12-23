@@ -297,6 +297,16 @@ export function shaderState(): Promise<string[]> {
    return invoke<string[]>("shader_state");
 }
 
+export interface PresetStatus {
+   name: string | null;
+   techniques: string[];
+}
+
+// The active shader preset named by the kit's engine config, with its enabled techniques.
+export function presetStatus(): Promise<PresetStatus> {
+   return invoke<PresetStatus>("preset_status");
+}
+
 export interface DlssFile {
    name: string;
    present: boolean;

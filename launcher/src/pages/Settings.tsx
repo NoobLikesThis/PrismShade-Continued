@@ -16,6 +16,7 @@ import {
    type Quality,
    type Settings as SettingsValues,
 } from "../api";
+import { Avatar } from "../components/Avatar";
 import { AccentPicker, Segmented, Toggle } from "../components/controls";
 import { Dropdown } from "../components/Dropdown";
 import { Logo } from "../components/Logo";
@@ -152,13 +153,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, on
             {account !== null ? (
                <>
                   <div className="about-row">
-                     <span className="account-avatar" aria-hidden="true">
-                        {account.avatarUrl ? (
-                           <img src={account.avatarUrl} alt="" draggable={false} />
-                        ) : (
-                           (account.displayName || account.username).trim().charAt(0).toUpperCase()
-                        )}
-                     </span>
+                     <Avatar name={account.displayName || account.username} src={account.avatarUrl} size={46} />
                      <div className="about-row__text">
                         <p className="about-row__name">{account.displayName || account.username}</p>
                         <p className="about-row__meta">@{account.username} · linked with Roblox</p>
@@ -179,7 +174,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, on
                   title="Link your Roblox account"
                   text="Opens Roblox’s sign-in page in a separate private window. PrismShade keeps only your public Roblox name and avatar and drops the sign-in cookie after the lookup. Your password never touches PrismShade."
                >
-                  <button type="button" className="button button--primary" disabled={accountBusy} onClick={() => void onSignIn()}>
+                  <button type="button" className="button" disabled={accountBusy} onClick={() => void onSignIn()}>
                      {accountBusy ? <span className="spinner" aria-hidden="true" /> : null}
                      {accountBusy ? "Waiting for sign-in…" : "Sign in with Roblox"}
                   </button>

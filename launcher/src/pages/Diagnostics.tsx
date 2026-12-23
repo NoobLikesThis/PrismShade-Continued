@@ -1,12 +1,31 @@
 import { RiFileCopyLine, RiFolderOpenLine } from "@remixicon/react";
 import { useEffect, useRef, useState } from "react";
 
-import { openPlace, readLog, readOverlayLog, type KitStatus, type Place, type SessionStatus } from "../api";
+import {
+   chooseKitFolder,
+   openOverlay,
+   openPlace,
+   readLog,
+   readOverlayLog,
+   setKitDir,
+   startSession,
+   type KitStatus,
+   type OffsetsStatus,
+   type Place,
+   type RobloxStatus,
+   type SessionStatus,
+} from "../api";
+import { SetupList } from "../components/SetupList";
+import { stepsFor, type Action } from "../status";
 
 interface DiagnosticsProps {
    kit: KitStatus;
+   roblox: RobloxStatus | null;
    session: SessionStatus;
+   offsets: OffsetsStatus | null;
    statusError?: string | null;
+   onRefresh: () => void;
+   onKitChanged: () => void;
 }
 
 const POLL_MS = 2000;
@@ -230,7 +249,7 @@ export function topError(parsed: ParsedLine[]): string | null {
    return last?.text ?? null;
 }
 
-export function Diagnostics({ kit, session, statusError = null }: DiagnosticsProps) {
+export function Diagnostics({ kit, roblox, session, offsets, statusError = null, onRefresh, onKitChanged }: DiagnosticsProps) {
    const [lines, setLines] = useState<string[]>([]);
    const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
@@ -294,6 +313,28 @@ export function Diagnostics({ kit, session, statusError = null }: DiagnosticsPro
       }
    }
 
+   async function runSetup(action: Action) {
+      try {
+         setProblem(null);
+         if (action.kind === "chooseKit") {
+            const folder = await chooseKitFolder();
+            if (folder !== null) {
+               await setKitDir(folder);
+               onKitChanged();
+            }
+         } else if (action.kind === "start") {
+            const started = await startSession();
+            if (!started) setProblem("Offsets are out of date. Update them before starting a session.");
+         } else if (action.kind === "openOverlay") {
+            await openOverlay();
+         }
+      } catch (failure) {
+         setProblem(String(failure));
+      } finally {
+         onRefresh();
+      }
+   }
+
    async function copy() {
       const all = [
          overlayLines.length > 0 ? "--- overlay ---" : null,
@@ -332,18 +373,30 @@ export function Diagnostics({ kit, session, statusError = null }: DiagnosticsPro
    const injectorError = topError(parsedInjector);
 
    const reading = session.reading;
+   const steps = stepsFor(kit, roblox, session, offsets?.outdated === true);
+   const readyCount = steps.filter((step) => step.state === "ok").length;
 
    return (
       <div className="page-frame diag">
          <header className="page-header">
             <div className="page-header__text">
                <h1 className="page-title">Diagnostics</h1>
-               <p className="page-subtitle">Live controller and overlay logs, plus the folders behind this session.</p>
+               <p className="page-subtitle">Setup checks, live controller and overlay logs, and the folders behind this session.</p>
             </div>
             <div className="page-header__actions">
                <span className="pill" title={kit.dir ?? undefined}>{kit.dir ?? "No kit folder"}</span>
             </div>
          </header>
+
+         <section className="side-card diag__setup" aria-label="Setup status">
+            <div className="side-card__head">
+               <span className="side-card__title">Setup</span>
+               <span className="side-card__meta">
+                  {readyCount} of {steps.length} ready
+               </span>
+            </div>
+            <SetupList steps={steps} onAction={(action) => void runSetup(action)} />
+         </section>
 
          <div className="diag__now">
             <span className="label">Now</span>

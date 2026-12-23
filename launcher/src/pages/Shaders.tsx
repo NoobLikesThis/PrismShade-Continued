@@ -5,6 +5,7 @@ import {
    RiSearchLine,
    RiSparklingLine,
 } from "@remixicon/react";
+import { AnimatePresence, motion } from "motion/react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { useEffect, useMemo, useRef, useState } from "react";
 
@@ -131,26 +132,26 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
       );
    }
 
+   const showInstallBar = selected.size > 0 || installing || progress !== null || result !== null;
+
    return (
-      <div className="page-frame effects-page">
+      <div className={`page-frame effects-page${showInstallBar ? " effects-page--bar-open" : ""}`}>
          <header className="page-header">
             <div className="page-header__text">
                <h1 className="page-title">Effects</h1>
                <p className="page-subtitle">Pick a quick pack, or build your own list from the community library.</p>
             </div>
             <div className="page-header__actions">
-               <span className="pill">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
+               <span className="section-meta">{effectCount.toLocaleString()} effects · {groups.length} collections</span>
             </div>
          </header>
 
-         <section className="fx-section" aria-label="Built-in effects">
-            <div className="builtin-strip">
-               <span className="fx-chip">Color grading</span>
-               <span className="fx-chip">Sharpen</span>
-               <span className="fx-chip">Vignette</span>
-               <p>These come with PrismShade. Press Home in-game to try them.</p>
-            </div>
-         </section>
+         <p className="builtin-note" aria-label="Built-in effects">
+            <RiSparklingLine size={14} className="builtin-note__icon" aria-hidden="true" />
+            <span>
+               <strong>Built-in effects:</strong> Color grading, Sharpen, and Vignette are always included — press <kbd>Home</kbd> in-game to try them.
+            </span>
+         </p>
 
          <section className="fx-section" aria-label="Quick effect packs">
             <div className="section-head">
@@ -163,17 +164,18 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
             <div className="pack-grid pack-grid--cols">
                {CURATED_PACKS.map((pack) => {
                   const builtIn = pack.collections.length === 0;
+                  const featured = pack.id === "essentials";
                   const stats = packInstallStats(catalog, installed, pack);
                   const allInstalled = !builtIn && stats.total > 0 && stats.missing.length === 0;
                   return (
                      <div
                         key={pack.id}
                         data-pack={pack.id}
-                        className={`pack-card pack-card--static${allInstalled || builtIn ? " pack-card--done" : ""}${focusPack === pack.id ? " pack-card--focus" : ""}`}
+                        className={`pack-card pack-card--static${featured ? " pack-card--featured" : ""}${builtIn ? " pack-card--muted" : ""}${allInstalled ? " pack-card--done" : ""}${focusPack === pack.id ? " pack-card--focus" : ""}`}
                      >
                         <div className="pack-card__head">
                            <span className="pack-card__title">
-                              {pack.id === "essentials" ? <RiSparklingLine size={15} aria-hidden="true" /> : null}
+                              {featured ? <RiSparklingLine size={15} className="pack-card__spark" aria-hidden="true" /> : null}
                               {pack.title}
                            </span>
                            {allInstalled ? (
@@ -181,27 +183,27 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                                  <RiCheckLine size={12} aria-hidden="true" /> Installed
                               </span>
                            ) : builtIn ? (
-                              <span className="pack-card__badge">{pack.compileHint}</span>
+                              <span className="pack-card__hint-badge">{pack.compileHint}</span>
                            ) : pack.badge ? (
                               <span className="pack-card__badge">{pack.badge}</span>
                            ) : null}
                         </div>
                         <p className="pack-card__summary">{pack.summary}</p>
-                        <div className="pack-card__tags">
-                           {pack.highlights.map((tag) => <span key={tag}>{tag}</span>)}
-                        </div>
+                        <p className="pack-card__includes">
+                           <span>Includes:</span> {pack.highlights.join(", ")}
+                        </p>
                         <div className="pack-card__foot">
                            {builtIn ? (
                               <>
                                  <span className="muted">No download needed</span>
-                                 <span className="pill pill--good"><RiCheckLine size={11} aria-hidden="true" /> Always on</span>
+                                 <span className="pack-card__always"><RiCheckLine size={13} aria-hidden="true" /> Always on</span>
                               </>
                            ) : (
                               <>
                                  <span className="muted">{pack.compileHint}</span>
                                  <button
                                     type="button"
-                                    className={`button button--small${allInstalled ? "" : " button--primary"}`}
+                                    className={`button button--small${featured && !allInstalled ? " button--primary" : ""}`}
                                     disabled={installing || allInstalled || stats.missing.length === 0}
                                     onClick={() => void installPack(pack)}
                                  >
@@ -228,9 +230,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                </div>
             </div>
             <p className="fx-lede">
-               Grouped by their GitHub project. Downloaded effects keep their shared headers and textures, with no
-               separate setup. Licenses and compatibility vary by project. Scene depth comes from inside the client, so
-               depth-reading effects such as ambient occlusion and reflections work as they were written.
+               Browse community shader packs from GitHub. Installed effects appear automatically in-game.
             </p>
 
             <div className="fx-toolbar">
@@ -275,24 +275,45 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                ))}
             </fieldset>
 
-            <div className="fx-install-bar">
-               <button type="button" className="play-button" disabled={selected.size === 0 || installing} onClick={() => void install()}>
-                  {installing ? <span className="spinner" aria-hidden="true" /> : <RiDownloadLine size={16} aria-hidden="true" />}
-                  {installing ? `Installing ${selected.size.toLocaleString()} effects…` : selected.size ? `Install ${selected.size.toLocaleString()} effect${selected.size === 1 ? "" : "s"}` : "Select effects to install"}
-               </button>
-               {progress !== null ? (
-                  <div className="progress-bar" role="status" aria-live="polite">
-                     <div className="progress-bar__head">
-                        <span>{progress.message}</span>
-                        <span>{Math.round(progress.value * 100)}%</span>
-                     </div>
-                     <div className="progress-bar__track">
-                        <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
-                     </div>
-                  </div>
+            <AnimatePresence>
+               {showInstallBar ? (
+                  <motion.div
+                     className="fx-install-bar"
+                     initial={{ opacity: 0, y: 18 }}
+                     animate={{ opacity: 1, y: 0 }}
+                     exit={{ opacity: 0, y: 18 }}
+                     transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
+                  >
+                     {selected.size > 0 || installing ? (
+                        <button type="button" className="play-button" disabled={selected.size === 0 || installing} onClick={() => void install()}>
+                           {installing ? <span className="spinner" aria-hidden="true" /> : <RiDownloadLine size={16} aria-hidden="true" />}
+                           {installing ? `Installing ${selected.size.toLocaleString()} effects…` : `Install ${selected.size.toLocaleString()} effect${selected.size === 1 ? "" : "s"}`}
+                        </button>
+                     ) : null}
+                     {progress !== null ? (
+                        <div className="progress-bar" role="status" aria-live="polite">
+                           <div className="progress-bar__head">
+                              <span>{progress.message}</span>
+                              <span>{Math.round(progress.value * 100)}%</span>
+                           </div>
+                           <div className="progress-bar__track">
+                              <span className="progress-bar__fill" style={{ width: `${Math.round(progress.value * 100)}%` }} />
+                           </div>
+                        </div>
+                     ) : null}
+                     {result ? (
+                        <span className="fx-install-bar__result" role="status">
+                           {result.installed.length} installed{result.failed.length ? ` · ${result.failed.length} failed` : ""}
+                        </span>
+                     ) : null}
+                     {selected.size > 0 && !installing ? (
+                        <button type="button" className="button button--ghost button--small fx-install-bar__clear" onClick={() => setSelected(new Set())}>
+                           Clear
+                        </button>
+                     ) : null}
+                  </motion.div>
                ) : null}
-               {result ? <span role="status">{result.installed.length} installed{result.failed.length ? ` · ${result.failed.length} failed` : ""}</span> : null}
-            </div>
+            </AnimatePresence>
             {result?.installed.length ? <p className="fx-hint">In game, press Home and choose Reload effects to load the new files.</p> : null}
             {result?.failed.length ? (
                <details className="effects-errors" open>

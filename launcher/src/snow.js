@@ -10,24 +10,31 @@
   const WAKE_R = 48;      // falling-flake cursor air-wake radius (px)
 
   const SURFACE_SELECTORS = [
-    '.stage',
-    '.panel',
-    '.prefs__card',
-    '.home-shortcut',
+    '.topnav',
+    '.glass-status',
+    '.glass-avatar',
+    '.cinema-dock',
+    '.cinema-btn',
+    '.cinema-card__thumb',
+    '.game-card__thumb',
+    '.quick-card',
+    '.pack-card',
+    '.fx-collection',
+    '.fx-install-bar',
+    '.settings__card',
+    '.capture-card',
+    '.device-card',
+    '.upscale-card',
+    '.showcase__frame',
+    '.hsteps',
     '.setup',
-    '.captures__row',
-    '.effects-starter',
-    '.effects-install',
     '.log',
     '.check',
-    '.notice',
     '.banner',
     '.search',
     '.dropdown__menu',
     '.modal',
-    '.wizard__choice',
     '.wizard__content',
-    '.install-list',
   ].join(',');
 
   const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -67,9 +74,9 @@
           Math.sin(u * Math.PI * 5.7 + p2) * 0.17 +
           Math.cos(u * Math.PI * 11.3 + p3) * 0.09;
         // Smooth zero-taper at left/right corners so snow never forms vertical cliffs or spikes at edges
-        const edge = Math.min(1, (i + 0.35) / 4.2, (count - 0.65 - i) / 4.2);
-        const factor = clamp(0.95 + wave, 0.42, 1.45);
-        caps[i] = Math.max(0.35, baseDepth * factor * edge);
+        const edge = Math.min(1, (i + 0.35) / 5.5, (count - 0.65 - i) / 5.5);
+        const factor = clamp(0.95 + wave, 0.55, 1.3);
+        caps[i] = Math.max(0.18, baseDepth * factor * edge);
       }
       return caps;
     }
@@ -159,10 +166,10 @@
         if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) < 0.15) continue;
 
         // Skip elements clipped outside a scrolled container (launcher pages, rail, modal body)
-        const scrollParent = el.closest('.main, .sidebar, .modal__body, .games-step__list, .pane-settings, .lyrics, .ytm-body');
-        if (scrollParent) {
-          const sr = scrollParent.getBoundingClientRect();
-          if (r.top < sr.top + 8 || r.top > sr.bottom - 4) continue;
+        const clipParent = el.closest('.main, .sidebar, .modal__body, .games-step__list, .pane-settings, .lyrics, .ytm-body');
+        if (clipParent) {
+          const sr = clipParent.getBoundingClientRect();
+          if (r.top < sr.top + 4 || r.top > sr.bottom - 4) continue;
         }
 
         // Deduplicate nearly identical top rims (e.g., nested wrapper at exact same top/left)
@@ -187,7 +194,8 @@
         if (span < 12) continue;
 
         const count = Math.max(4, Math.ceil(span / STEP));
-        const maxDepth = r.width >= 220 ? 6.8 : r.width >= 90 ? 5.2 : 4.0;
+        // A thin dusting, not thick lumps: wider surfaces get barely a few pixels.
+        const maxDepth = r.width >= 220 ? 3.2 : r.width >= 90 ? 2.5 : 1.9;
         // Larger top-level panels let some flakes pass through so inner cards & pills also get snow
         const catchProb = r.width >= 300 ? 0.48 : 0.78;
 
@@ -209,6 +217,8 @@
 
         next.push({
           el,
+          clipParent,
+          inset,
           boxLeft: r.left,
           boxRight: r.right,
           left,
@@ -220,12 +230,40 @@
           bins: stored.bins,
           caps: stored.caps,
           store: stored,
+          visible: true,
         });
       }
 
       // Sort top-to-bottom so upper surfaces intercept first
       next.sort((a, b) => a.top - b.top);
       surfaces = next;
+    }
+
+    // Keep every snow cap locked to its element while the page scrolls. Reading
+    // rects once per canvas frame is cheap for the handful of visible cards and
+    // avoids waiting for the throttled scroll rescan.
+    function refreshSurfaceGeometry() {
+      for (let s = 0; s < surfaces.length; s++) {
+        const surf = surfaces[s];
+        const r = surf.el.getBoundingClientRect();
+        if (r.width < 22 || r.height < 14 || r.right <= 2 || r.left >= width - 2) {
+          surf.visible = false;
+          continue;
+        }
+        if (surf.clipParent) {
+          const cr = surf.clipParent.getBoundingClientRect();
+          if (r.top < cr.top - 0.5 || r.top > cr.bottom - 4 || r.right <= cr.left + 2 || r.left >= cr.right - 2) {
+            surf.visible = false;
+            continue;
+          }
+        }
+        surf.boxLeft = r.left;
+        surf.boxRight = r.right;
+        surf.left = r.left + surf.inset;
+        surf.right = r.right - surf.inset;
+        surf.top = r.top;
+        surf.visible = surf.top > -20 && surf.top < height + surf.maxDepth;
+      }
     }
 
     function spawnEdgeSpill(surf, dir) {
@@ -252,10 +290,14 @@
       const idx = Math.floor((x - surf.left) / STEP);
       if (idx < 0 || idx >= n) return;
 
-      // Drop snow with a narrow organic center so uneven hills form naturally
-      bins[idx] += amount * (0.75 + Math.random() * 0.5);
-      if (idx > 0) bins[idx - 1] += amount * 0.25;
-      if (idx + 1 < n) bins[idx + 1] += amount * 0.25;
+      // Spread each landing across a small soft mound so the dusting builds
+      // smoothly instead of leaving isolated lumps.
+      const soft = amount * 0.55;
+      bins[idx] += soft;
+      if (idx > 0) bins[idx - 1] += soft * 0.55;
+      if (idx + 1 < n) bins[idx + 1] += soft * 0.55;
+      if (idx > 1) bins[idx - 2] += soft * 0.2;
+      if (idx + 2 < n) bins[idx + 2] += soft * 0.2;
 
       // Cascade sideways whenever a pile exceeds its uneven local cap OR gets steeper than repose angle
       const SLOPE_MAX = 0.78;
@@ -352,7 +394,7 @@
 
         for (let s = 0; s < surfaces.length; s++) {
           const surf = surfaces[s];
-          if (!surf.store.hasSnow) continue;
+          if (!surf.visible || !surf.store.hasSnow) continue;
           const dy = cy - surf.top;
           if (dy < -BRUSH_R - surf.maxDepth || dy > BRUSH_R) continue;
           if (cx + BRUSH_R < surf.left || cx - BRUSH_R > surf.right) continue;
@@ -454,68 +496,69 @@
       }
     }
 
-    function drawSurfaceSnow(surf) {
+    // Gently settle the heightmap so single flakes become one continuous dusting.
+    function smoothSurfaceSnow(surf) {
       if (!surf.store.hasSnow) return;
       const bins = surf.bins;
+      const caps = surf.caps;
       const n = bins.length;
-
-      let i = 0;
-      while (i < n) {
-        while (i < n && bins[i] <= 0.1) i++;
-        if (i >= n) break;
-        const start = i;
-        while (i < n && bins[i] > 0.1) i++;
-        const end = i - 1;
-
-        const x0 = surf.left + start * STEP;
-        const xEnd = surf.left + (end + 1) * STEP;
-        const baseStart = cornerY(surf, x0) + 0.8;
-        const baseEnd = cornerY(surf, xEnd) + 0.8;
-
-        // Filled snow cap hugging the surface top edge (and rounded corners!)
-        ctx.beginPath();
-        ctx.moveTo(x0, baseStart);
-        for (let b = start; b <= end; b++) {
-          const x = surf.left + (b + 0.5) * STEP;
-          const y = cornerY(surf, x) + 0.8 - bins[b];
-          if (b === start) {
-            ctx.quadraticCurveTo(x0, y, x, y);
-          } else {
-            const px = surf.left + (b - 0.5) * STEP;
-            const py = cornerY(surf, px) + 0.8 - bins[b - 1];
-            ctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
-          }
-        }
-        const lastX = surf.left + (end + 0.5) * STEP;
-        const lastY = cornerY(surf, lastX) + 0.8 - bins[end];
-        ctx.quadraticCurveTo(xEnd, lastY, xEnd, baseEnd);
-        // Trace back along the curved bottom edge so it hugs border-radius
-        for (let b = end; b >= start; b--) {
-          const x = surf.left + (b + 0.5) * STEP;
-          ctx.lineTo(x, cornerY(surf, x) + 0.8);
-        }
-        ctx.closePath();
-
-        ctx.fillStyle = 'rgba(232, 240, 250, 0.86)';
-        ctx.fill();
-
-        // Crisp white icy crest highlight
-        ctx.beginPath();
-        ctx.moveTo(x0 + 0.5, baseStart - bins[start] * 0.55);
-        for (let b = start; b <= end; b++) {
-          const x = surf.left + (b + 0.5) * STEP;
-          const y = cornerY(surf, x) + 0.8 - bins[b];
-          if (b === start) ctx.lineTo(x, y);
-          else {
-            const px = surf.left + (b - 0.5) * STEP;
-            const py = cornerY(surf, px) + 0.8 - bins[b - 1];
-            ctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
-          }
-        }
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.95)';
-        ctx.lineWidth = 1;
-        ctx.stroke();
+      let any = false;
+      let prev = bins[0];
+      for (let i = 0; i < n; i++) {
+        const next = i + 1 < n ? bins[i + 1] : prev;
+        const blended = (prev * 0.22 + bins[i] * 0.56 + next * 0.22) * 0.985;
+        const value = Math.min(caps[i], blended < 0.04 ? 0 : blended);
+        prev = bins[i];
+        bins[i] = value;
+        if (value > 0.04) any = true;
       }
+      surf.store.hasSnow = any;
+    }
+
+    function drawSurfaceSnow(surf) {
+      if (!surf.visible || !surf.store.hasSnow) return;
+      const bins = surf.bins;
+      const n = bins.length;
+      const x0 = surf.left;
+      const xEnd = surf.left + n * STEP;
+      const yAt = (b) => cornerY(surf, surf.left + (b + 0.5) * STEP) + 0.7 - bins[b];
+
+      // One continuous, smooth cross-section: a thin frost line along the top
+      // edge that lifts gently where snow has settled.
+      ctx.beginPath();
+      ctx.moveTo(x0, cornerY(surf, x0) + 0.7);
+      for (let b = 0; b < n; b++) {
+         ctx.lineTo(surf.left + (b + 0.5) * STEP, yAt(b));
+      }
+      ctx.lineTo(xEnd, cornerY(surf, xEnd) + 0.7);
+      for (let b = n - 1; b >= 0; b--) {
+        const x = surf.left + (b + 0.5) * STEP;
+        ctx.lineTo(x, cornerY(surf, x) + 0.7);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(232, 240, 250, 0.78)';
+      ctx.fill();
+
+      // A crisp, faint icy crest only where the dusting has some depth.
+      ctx.beginPath();
+      let drawing = false;
+      for (let b = 0; b < n; b++) {
+        if (bins[b] <= 0.12) {
+          drawing = false;
+          continue;
+        }
+        const x = surf.left + (b + 0.5) * STEP;
+        const y = yAt(b);
+        if (!drawing) {
+          ctx.moveTo(x, y);
+          drawing = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.9)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
 
     const ALPHA_STYLES = [
@@ -536,6 +579,7 @@
       lastTs = now;
 
       scanSurfaces(false);
+      refreshSurfaceGeometry();
 
       // Update smooth per-frame cursor velocity & wipe any touched surface snow
       if (cursor.inside) {
@@ -602,7 +646,7 @@
         if (f.vy > 0 && surfaces.length) {
           for (let s = 0; s < surfaces.length; s++) {
             const surf = surfaces[s];
-            if (f.x < surf.left || f.x > surf.right) continue;
+            if (!surf.visible || f.x < surf.left || f.x > surf.right) continue;
             const rimY = cornerY(surf, f.x);
             if (prevY <= rimY + 2 && f.y >= rimY - 1) {
               // Use per-flake roll against surface catch probability so lower cards also gather snow
@@ -640,8 +684,9 @@
         ctx.fill();
       }
 
-      // 2. Draw gathered snow caps on UI surfaces
+      // 2. Settle and draw gathered snow along UI surface top edges
       for (let s = 0; s < surfaces.length; s++) {
+        smoothSurfaceSnow(surfaces[s]);
         drawSurfaceSnow(surfaces[s]);
       }
 
@@ -660,7 +705,7 @@
           let relanded = false;
           for (let s = 0; s < surfaces.length; s++) {
             const surf = surfaces[s];
-            if (surf === p.fromSurf) continue;
+            if (!surf.visible || surf === p.fromSurf) continue;
             if (p.x < surf.left || p.x > surf.right) continue;
             const rimY = cornerY(surf, p.x);
             if (prevY <= rimY + 2 && p.y >= rimY - 1) {
@@ -721,11 +766,18 @@
     // scroll fires for every scrolled ancestor and each scan forces layout.
     let scanQueued = 0;
     let resizeQueued = 0;
+    let lastScrollScan = 0;
     function scheduleScan() {
       if (scanQueued) return;
       scanQueued = requestAnimationFrame(() => {
         scanQueued = 0;
-        if (enabled && !paused) scanSurfaces(true);
+        const now = performance.now();
+        // Geometry is refreshed every canvas frame; only rescan the DOM
+        // occasionally so new cards entering the viewport pick up a dusting.
+        if (enabled && !paused && now - lastScrollScan >= 200) {
+          lastScrollScan = now;
+          scanSurfaces(true);
+        }
       });
     }
     function scheduleResize() {

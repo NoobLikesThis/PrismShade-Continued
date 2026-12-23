@@ -12,12 +12,13 @@ interface WizardShellProps {
    contentKey: string;
    label: string;
    overlay?: boolean;
+   wide?: boolean;
    children: React.ReactNode;
 }
 
 const FOCUSABLE = 'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
-export function WizardShell({ steps, step, contentKey, label, overlay = false, children }: WizardShellProps) {
+export function WizardShell({ steps, step, contentKey, label, overlay = false, wide = false, children }: WizardShellProps) {
    const root = useRef<HTMLDivElement>(null);
 
    // Keep keyboard focus inside the tour while it is open and hand it to the
@@ -101,14 +102,30 @@ export function WizardShell({ steps, step, contentKey, label, overlay = false, c
                ))}
             </ol>
          </aside>
-         <section className="wizard__main">
+         <section className={wide ? "wizard__main wizard__main--welcome" : "wizard__main"}>
             <div className="wizard__art" aria-hidden="true">
                <PrismArt />
             </div>
+            <nav className="wizard__stepper" aria-label="Setup progress">
+               <ol className="hsteps">
+                  {steps.map((name, index) => (
+                     <li
+                        key={name}
+                        className={`hsteps__item${index === step ? " hsteps__item--on" : index < step ? " hsteps__item--done" : ""}`}
+                        aria-current={index === step ? "step" : undefined}
+                     >
+                        <span className="hsteps__mark" aria-hidden="true">
+                           {index < step ? <RiCheckLine size={11} /> : index + 1}
+                        </span>
+                        <span className="hsteps__label">{name}</span>
+                     </li>
+                  ))}
+               </ol>
+            </nav>
             <AnimatePresence mode="wait" initial={false}>
                <motion.div
                   key={contentKey}
-                  className="wizard__content"
+                  className={wide ? "wizard__content wizard__content--wide" : "wizard__content"}
                   initial={{ opacity: 0, x: 22 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -22 }}

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { filterGames, formatPlayers, gameInitial, parsePlaceInput, recentGameCards, timeAgo, uniqueGames, type Game, type GamesFeed } from "./games";
+import { filterGames, formatPlayers, gameInitial, parsePlaceInput, recentGameCards, timeAgo, uniqueGames, withoutGames, type Game, type GamesFeed } from "./games";
 
 const game = (placeId: number, name: string, overrides: Partial<Game> = {}): Game => ({
    placeId,
@@ -41,6 +41,14 @@ describe("game feed helpers", () => {
       expect(parsePlaceInput("not a game")).toBeNull();
       expect(parsePlaceInput("0")).toBeNull();
       expect(parsePlaceInput("https://example.com/games/123")).toBeNull();
+   });
+
+   it("removes games already shown elsewhere from feed rows", () => {
+      const rows = withoutGames(feed.rows, new Set([1, 3]));
+      expect(rows).toHaveLength(2);
+      expect(rows[0].games.map((entry) => entry.placeId)).toEqual([2]);
+      expect(rows[1].games.map((entry) => entry.placeId)).toEqual([4]);
+      expect(withoutGames(feed.rows, new Set([1, 2, 3, 4]))).toEqual([]);
    });
 
    it("deduplicates games across sorts and filters by name or creator", () => {

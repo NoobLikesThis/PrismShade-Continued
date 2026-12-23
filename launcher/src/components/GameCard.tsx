@@ -1,4 +1,4 @@
-import { RiPlayFill } from "@remixicon/react";
+import { RiPlayFill, RiThumbUpFill } from "@remixicon/react";
 import type { CSSProperties } from "react";
 
 import { colourFromName, toCss } from "../colour";
@@ -40,7 +40,14 @@ export function GameCard({ game, onPlay, busy = false, blocked = false, showCrea
                </span>
             )}
             <span className={busy ? "game-card__play game-card__play--busy" : "game-card__play"} aria-hidden="true">
-               {busy ? <span className="spinner" /> : <RiPlayFill size={14} />}
+               {busy ? (
+                  <span className="spinner" />
+               ) : (
+                  <>
+                     <RiPlayFill size={12} />
+                     <span>Launch</span>
+                  </>
+               )}
             </span>
          </span>
          <span className="game-card__title">{game.name}</span>
@@ -53,7 +60,12 @@ export function GameCard({ game, onPlay, busy = false, blocked = false, showCrea
             ) : game.creator ? (
                <span>{game.creator}</span>
             ) : null}
-            {game.rating !== null ? <span className="rating-dot">{Math.round(game.rating)}%</span> : null}
+            {game.rating !== null ? (
+               <span className="rating-dot">
+                  <RiThumbUpFill size={11} aria-hidden="true" />
+                  {Math.round(game.rating)}%
+               </span>
+            ) : null}
          </span>
       </button>
    );

@@ -197,7 +197,7 @@ export function Captures() {
                            <div className="capture-card__actions">
                               <button
                                  type="button"
-                                 className="button button--primary button--small"
+                                 className="button button--small"
                                  disabled={!capture.hasVideo || rendering !== null}
                                  title="Renders the take again into a folder beside it"
                                  onClick={() => void render(capture)}

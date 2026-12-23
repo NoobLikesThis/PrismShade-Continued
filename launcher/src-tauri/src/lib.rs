@@ -760,6 +760,11 @@ fn shader_state(app: AppHandle) -> Result<Vec<String>, String> {
    Ok(shaders::list_installed(&dir))
 }
 
+#[tauri::command]
+fn preset_status(app: AppHandle) -> shaders::PresetStatus {
+   kit_dir(&app).map(|dir| shaders::preset_status(&dir)).unwrap_or_default()
+}
+
 fn place_folder(dir: &Path, place: &str) -> Option<PathBuf> {
    match place {
       "kit" => Some(dir.to_path_buf()),
@@ -941,6 +946,7 @@ pub fn run() {
          open_place,
          install_shaders,
          shader_state,
+         preset_status,
       ])
       .build(tauri::generate_context!())
       .expect("the launcher could not start")
