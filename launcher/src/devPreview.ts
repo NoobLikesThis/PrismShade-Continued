@@ -1,7 +1,7 @@
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 
-import type { CaptureEntry, DlssStatus, KitStatus, OffsetsStatus, RobloxAccount, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
+import type { CaptureEntry, CustomAssetKind, CustomizationStatus, DlssStatus, KitStatus, OffsetsStatus, RobloxAccount, RobloxStatus, SessionStatus, Settings, ShaderToInstall, Stage } from "./api";
 import { effectPath } from "./effects";
 import type { Game, GamesFeed } from "./games";
 
@@ -66,6 +66,18 @@ const PREVIEW_AVATAR =
    "data:image/svg+xml;charset=utf-8," +
    encodeURIComponent(
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="32" fill="#1c46a6"/><circle cx="32" cy="25" r="12" fill="#cfe0ff"/><path d="M12 60c2-13 10-19 20-19s18 6 20 19" fill="#cfe0ff"/></svg>',
+   );
+
+const CURSOR_PREVIEW =
+   "data:image/svg+xml;charset=utf-8," +
+   encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M14 8l32 24-15 2 9 18-7 3-9-18-10 11z" fill="#f1f3f8" stroke="#090a0d" stroke-width="3" stroke-linejoin="round"/></svg>',
+   );
+
+const WHEEL_PREVIEW =
+   "data:image/svg+xml;charset=utf-8," +
+   encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><circle cx="48" cy="48" r="42" fill="#121722" stroke="#ff858e" stroke-width="5"/><circle cx="48" cy="48" r="17" fill="#0b0e15" stroke="#ff858e" stroke-width="3"/><path d="M48 6v24M48 66v24M6 48h24M66 48h24M18 18l17 17M61 61l17 17M78 18L61 35M35 61L18 78" stroke="#ff858e" stroke-width="3" opacity=".65"/></svg>',
    );
 
 const PREVIEW_ACCOUNT: RobloxAccount = {
@@ -197,6 +209,21 @@ export function installPreview(scene: string): void {
    let played: Game[] = previewPlayed();
    const installedEffects = new Set<string>();
    let failNextEffect = params.has("effectsFailure");
+   const customEmpty = (targets: number) => ({
+      fileName: null,
+      preview: null,
+      active: false,
+      applied: false,
+      appliedFiles: 0,
+      targetFiles: targets,
+      versions: 2,
+   });
+   let customization: CustomizationStatus = {
+      cursor: customEmpty(48),
+      emote: customEmpty(18),
+      font: customEmpty(142),
+      versions: 2,
+   };
 
    if (scene === "setup") {
       kit = NO_KIT;
@@ -286,6 +313,47 @@ export function installPreview(scene: string): void {
                return kit.dir === null
                   ? { name: null, techniques: [] }
                   : { name: "PrismShadePreset", techniques: ["Blooming_HDR", "MXAO", "SSR", "RimLight", "HDR_Saturation", "HDR"] };
+            case "customization_status":
+               return customization;
+            case "set_custom_asset": {
+               const kind = (payload as { kind: CustomAssetKind }).kind;
+               const preset: Record<CustomAssetKind, { fileName: string; preview: string | null }> = {
+                  cursor: { fileName: "my-cursor.png", preview: CURSOR_PREVIEW },
+                  emote: { fileName: "my-wheel.png", preview: WHEEL_PREVIEW },
+                  font: { fileName: "MyFont.ttf", preview: null },
+               };
+               const current = customization[kind];
+               customization = {
+                  ...customization,
+                  [kind]: {
+                     ...current,
+                     ...preset[kind],
+                     active: true,
+                     applied: true,
+                     appliedFiles: current.targetFiles,
+                  },
+               };
+               return customization;
+            }
+            case "clear_custom_asset": {
+               const kind = (payload as { kind: CustomAssetKind }).kind;
+               customization = {
+                  ...customization,
+                  [kind]: { ...customization[kind], fileName: null, preview: null, active: false, applied: false, appliedFiles: 0 },
+               };
+               return customization;
+            }
+            case "apply_customizations": {
+               const apply = (asset: CustomizationStatus["cursor"]) =>
+                  asset.active ? { ...asset, applied: true, appliedFiles: asset.targetFiles } : asset;
+               customization = {
+                  ...customization,
+                  cursor: apply(customization.cursor),
+                  emote: apply(customization.emote),
+                  font: apply(customization.font),
+               };
+               return customization;
+            }
             case "install_shaders": {
                const entries = (payload as { toInstall: ShaderToInstall[] }).toInstall;
                const failed = failNextEffect ? [{ name: entries[0].name, reason: "Preview download failure" }] : [];

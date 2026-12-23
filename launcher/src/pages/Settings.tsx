@@ -17,6 +17,7 @@ import {
    type Settings as SettingsValues,
 } from "../api";
 import { Avatar } from "../components/Avatar";
+import { CustomAssets } from "../components/CustomAssets";
 import { AccentPicker, Segmented, Toggle } from "../components/controls";
 import { Dropdown } from "../components/Dropdown";
 import { Logo } from "../components/Logo";
@@ -148,6 +149,8 @@ export function Settings({ settings, kit, account, accountBusy, accountError, on
                <Segmented label="Launcher visuals" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
             </Row>
          </Section>
+
+         <CustomAssets />
 
          <Section title="Roblox account">
             {account !== null ? (

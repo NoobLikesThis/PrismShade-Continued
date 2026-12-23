@@ -927,6 +927,81 @@ button.status-pill:hover {
    overflow-wrap: anywhere;
 }
 
+/* In-game customisation rows */
+
+.custom-asset__state {
+   margin: 6px 0 0;
+   color: var(--text-faint);
+   font-size: 12px;
+   line-height: 1.4;
+}
+
+.custom-asset__state.is-applied {
+   color: var(--ok);
+}
+
+.custom-asset__state.is-pending {
+   color: var(--caution);
+}
+
+.custom-asset__control {
+   align-items: center;
+   gap: 12px;
+   max-width: none;
+}
+
+.custom-asset__preview {
+   display: grid;
+   flex: none;
+   place-items: center;
+   width: 48px;
+   height: 48px;
+   overflow: hidden;
+   border: 1px solid var(--line);
+   border-radius: 12px;
+   background: var(--surface-2);
+   color: var(--text-dim);
+}
+
+.custom-asset__preview img {
+   width: 100%;
+   height: 100%;
+   padding: 5px;
+   object-fit: contain;
+}
+
+.custom-asset__font {
+   color: var(--text);
+   font-size: 21px;
+   font-weight: 600;
+   line-height: 1;
+}
+
+.custom-asset__actions {
+   display: flex;
+   flex-wrap: wrap;
+   justify-content: flex-end;
+   gap: 6px;
+}
+
+.custom-asset__note {
+   margin: 8px 2px 0;
+   color: var(--text-faint);
+   font-size: 12px;
+   line-height: 1.45;
+}
+
+@media (max-width: 860px) {
+   .custom-asset__control {
+      justify-content: flex-start;
+      max-width: 100%;
+   }
+
+   .custom-asset__actions {
+      justify-content: flex-start;
+   }
+}
+
 .about-row {
    display: flex;
    align-items: center;

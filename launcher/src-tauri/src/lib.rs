@@ -1,6 +1,7 @@
 mod account_window;
 mod captures;
 mod control;
+mod customization;
 mod depth;
 mod dlss5;
 mod elevation;
@@ -303,6 +304,36 @@ fn open_url(url: String) -> Result<(), String> {
    shell_open(url)
 }
 
+fn local_app_data() -> PathBuf {
+   std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default()
+}
+
+#[tauri::command]
+fn customization_status() -> customization::CustomizationStatus {
+   customization::status(&local_app_data())
+}
+
+#[tauri::command]
+fn set_custom_asset(kind: String, path: String) -> Result<customization::CustomizationStatus, String> {
+   let local = local_app_data();
+   let kind = customization::Kind::parse(&kind).ok_or_else(|| "Unknown customization type.".to_string())?;
+   customization::set_asset(&local, kind, Path::new(&path))?;
+   Ok(customization::status(&local))
+}
+
+#[tauri::command]
+fn clear_custom_asset(kind: String) -> Result<customization::CustomizationStatus, String> {
+   let local = local_app_data();
+   let kind = customization::Kind::parse(&kind).ok_or_else(|| "Unknown customization type.".to_string())?;
+   customization::clear_asset(&local, kind)?;
+   Ok(customization::status(&local))
+}
+
+#[tauri::command]
+fn apply_customizations() -> customization::CustomizationStatus {
+   customization::apply_all(&local_app_data())
+}
+
 #[tauri::command]
 fn kit_status(app: AppHandle) -> Result<KitStatus, String> {
    // A self-contained build carries its kit, so that is what the window is told
@@ -453,9 +484,10 @@ async fn begin_session(app: &AppHandle) -> Result<bool, String> {
    // Auto-boot: Roblox first, then PrismShade. The launch happens before anything
    // of ours is started, so a machine with no Roblox reports why instead of
    // leaving a half session behind.
+   let local = local_app_data();
+   customization::apply_all(&local);
    let mut booting = false;
    if settings.auto_launch_roblox && running.roblox.is_empty() {
-      let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
       let through = roblox::launch(&local, settings.roblox_target.as_deref())?;
       booting = true;
       std::eprintln!("auto-boot: Roblox started through {through}");
@@ -900,6 +932,10 @@ pub fn run() {
          if let Ok(dir) = kit_dir(&app.handle()) {
             depth::start(dir);
          }
+         let local = local_app_data();
+         tauri::async_runtime::spawn_blocking(move || {
+            customization::apply_all(&local);
+         });
          Ok(())
       })
       .plugin(tauri_plugin_dialog::init())
@@ -925,6 +961,10 @@ pub fn run() {
          played_games,
          play_game,
          open_url,
+         customization_status,
+         set_custom_asset,
+         clear_custom_asset,
+         apply_customizations,
          kit_status,
          set_kit_dir,
          roblox_status,

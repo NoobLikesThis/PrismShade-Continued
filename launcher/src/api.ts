@@ -307,6 +307,55 @@ export function presetStatus(): Promise<PresetStatus> {
    return invoke<PresetStatus>("preset_status");
 }
 
+export type CustomAssetKind = "cursor" | "emote" | "font";
+
+export interface CustomAssetStatus {
+   fileName: string | null;
+   preview: string | null;
+   active: boolean;
+   applied: boolean;
+   appliedFiles: number;
+   targetFiles: number;
+   versions: number;
+}
+
+export interface CustomizationStatus {
+   cursor: CustomAssetStatus;
+   emote: CustomAssetStatus;
+   font: CustomAssetStatus;
+   versions: number;
+}
+
+// Custom Roblox cursor / emote wheel PNGs and font files, stored under
+// %LOCALAPPDATA%\PrismShade\customization and applied to installed versions.
+export function customizationStatus(): Promise<CustomizationStatus> {
+   return invoke<CustomizationStatus>("customization_status");
+}
+
+export function setCustomAsset(kind: CustomAssetKind, path: string): Promise<CustomizationStatus> {
+   return invoke<CustomizationStatus>("set_custom_asset", { kind, path });
+}
+
+export function clearCustomAsset(kind: CustomAssetKind): Promise<CustomizationStatus> {
+   return invoke<CustomizationStatus>("clear_custom_asset", { kind });
+}
+
+export function applyCustomizations(): Promise<CustomizationStatus> {
+   return invoke<CustomizationStatus>("apply_customizations");
+}
+
+export async function chooseCustomAsset(kind: CustomAssetKind): Promise<string | null> {
+   const filters =
+      kind === "font"
+         ? [{ name: "Font (.ttf, .otf)", extensions: ["ttf", "otf"] }]
+         : [{ name: "PNG image", extensions: ["png"] }];
+   const title =
+      kind === "cursor" ? "Choose a custom cursor PNG" : kind === "emote" ? "Choose a custom emote wheel PNG" : "Choose a custom font";
+   const picked = await open({ title, multiple: false, filters });
+
+   return typeof picked === "string" ? picked : null;
+}
+
 export interface DlssFile {
    name: string;
    present: boolean;
