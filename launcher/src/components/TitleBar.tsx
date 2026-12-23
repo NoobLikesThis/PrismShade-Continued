@@ -29,6 +29,7 @@ const NAV_ITEMS: readonly { page: Page; label: string }[] = [
    { page: "shaders", label: "Effects" },
    { page: "dlss", label: "Upscaling" },
    { page: "captures", label: "Captures" },
+   { page: "diagnostics", label: "Diagnostics" },
 ];
 
 interface TitleBarProps {
