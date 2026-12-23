@@ -180,7 +180,7 @@ bool load_addon(const std::filesystem::path &directory) {
 }
 
 bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context,
-                uint32_t width, uint32_t height) {
+                uint32_t width, uint32_t height, HWND windowOverride = nullptr) {
    if (host().initialized) {
       return true;
    }
@@ -251,9 +251,9 @@ bool initialize(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceCon
    host().config_path = config.wstring();
 
    DXGI_SWAP_CHAIN_DESC description = {};
-   HWND window = nullptr;
+   HWND window = windowOverride;
 
-   if (SUCCEEDED(swapchain->GetDesc(&description))) {
+   if (swapchain != nullptr && SUCCEEDED(swapchain->GetDesc(&description))) {
       window = description.OutputWindow;
    }
 
@@ -409,7 +409,36 @@ bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11D
    // is up on the first frame. The compile runs afterwards on its own thread.
    const bool wasInitialized = host().initialized;
    const bool ok = initialize(swapchain, device, context, description.BufferDesc.Width,
-                              description.BufferDesc.Height);
+                              description.BufferDesc.Height, nullptr);
+   if (!ok) {
+      if (!wasInitialized) {
+         host().runtime.reset();
+         host().swap = nullptr;
+      }
+      return false;
+   }
+   host().device = device;
+   host().context = context;
+   if (!wasInitialized) {
+      host().effects_ready.store(false, std::memory_order_release);
+      host().loader_running.store(false, std::memory_order_release);
+      host().loader_started = false;
+   }
+   return ok;
+}
+
+bool proxy_effects_init_window(HWND window, ID3D11Device *device, ID3D11DeviceContext *context,
+                               uint32_t width, uint32_t height) {
+   if (window == nullptr || device == nullptr || context == nullptr || width == 0 || height == 0) {
+      return false;
+   }
+   if (host().initialized
+       && (host().device != device || host().context != context || host().swap != nullptr)) {
+      proxy_effects_shutdown();
+   }
+   host().swap = nullptr;
+   const bool wasInitialized = host().initialized;
+   const bool ok = initialize(nullptr, device, context, width, height, window);
    if (!ok) {
       if (!wasInitialized) {
          host().runtime.reset();

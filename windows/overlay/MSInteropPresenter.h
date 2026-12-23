@@ -1,0 +1,128 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <d3d11_4.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace prismshade::windows {
+
+// Slice 1 of the D3D11 -> D3D12 presenter bridge. The overlay keeps rendering on
+// its D3D11 device into shared ring textures (a scene colour target and a
+// separate transparent UI target for the PrismShade menu); a companion D3D12
+// device on the same adapter presents them through a flip-model swapchain with
+// a passthrough composite. No frame-generation SDK is loaded here yet; the
+// same ring and fences are what a backend will consume later.
+class InteropPresenter {
+public:
+   static constexpr std::size_t kSlots = 3;
+   static constexpr UINT kBackBuffers = 3;
+   static constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+   InteropPresenter();
+   ~InteropPresenter();
+   InteropPresenter(const InteropPresenter &) = delete;
+   InteropPresenter &operator=(const InteropPresenter &) = delete;
+
+   // The overlay window stays layered/click-through (WS_EX_LAYERED +
+   // WS_EX_TRANSPARENT): a flip-model swapchain still presents on it and the
+   // layered style keeps cross-process mouse passthrough working.
+   bool initialize(ID3D11Device *device, ID3D11DeviceContext *context, HWND window,
+      UINT width, UINT height, std::string *error);
+   void shutdown();
+   bool active() const { return active_; }
+   bool resize(UINT width, UINT height);
+   // Blocks on the CPU until every submitted frame has completed on both devices.
+   bool drain();
+
+   struct SlotView {
+      ID3D11Texture2D *colour = nullptr;
+      ID3D11RenderTargetView *colourRtv = nullptr;
+      ID3D11Texture2D *ui = nullptr;
+      ID3D11RenderTargetView *uiRtv = nullptr;
+   };
+   // Waits (GPU side) until D3D12 has released the next ring slot, then hands
+   // back the D3D11 targets the overlay renders the frame into.
+   bool begin_frame(SlotView &view);
+   // Signals D3D11 finished the slot, records the passthrough composite, presents
+   // and releases the slot back to D3D11 on the D3D12 completion fence.
+   HRESULT present(bool waitForRefresh);
+
+   UINT width() const { return width_; }
+   UINT height() const { return height_; }
+   const char *backend_name() const { return "d3d12-passthrough"; }
+   const std::string &error() const { return error_; }
+
+private:
+   struct Slot {
+      Microsoft::WRL::ComPtr<ID3D12Resource> colour;
+      Microsoft::WRL::ComPtr<ID3D12Resource> ui;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> ui11;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> colourRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> uiRtv;
+      // D3D11 signals d11Done; D3D12 waits on it before sampling.
+      Microsoft::WRL::ComPtr<ID3D12Fence> d11Done;
+      Microsoft::WRL::ComPtr<ID3D11Fence> d11Done11;
+      // D3D12 signals d12Done after sampling; D3D11 waits on it before reusing.
+      Microsoft::WRL::ComPtr<ID3D12Fence> d12Done;
+      Microsoft::WRL::ComPtr<ID3D11Fence> d12Done11;
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      std::uint64_t counter = 0;
+      std::uint64_t submitted = 0;
+   };
+
+   bool create_swapchain();
+   void release_swapchain();
+   bool create_pipeline();
+   void release_pipeline();
+   bool create_ring();
+   void release_ring();
+   bool wait_cpu(ID3D12Fence *fence, std::uint64_t value);
+   HRESULT present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh);
+   bool fail(const std::string &message);
+
+   std::array<Slot, kSlots> slots_{};
+   std::size_t nextSlot_ = 0;
+   int currentSlot_ = -1;
+
+   Microsoft::WRL::ComPtr<ID3D11Device> device_;
+   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+   Microsoft::WRL::ComPtr<ID3D11Device1> device1_;
+   Microsoft::WRL::ComPtr<ID3D11Device5> device5_;
+   Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
+   Microsoft::WRL::ComPtr<ID3D12Device> device12_;
+   Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
+   Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_;
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> rtvHeap_;
+   UINT rtvSize_ = 0;
+   std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kBackBuffers> backbuffers_{};
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
+   UINT srvSize_ = 0;
+   Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
+   Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
+   Microsoft::WRL::ComPtr<ID3D12Fence> idleFence_;
+   std::uint64_t idleValue_ = 0;
+   HANDLE event_ = nullptr;
+   HWND window_ = nullptr;
+   UINT width_ = 0;
+   UINT height_ = 0;
+   bool active_ = false;
+   std::string error_;
+};
+
+}  // namespace prismshade::windows

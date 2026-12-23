@@ -1,4 +1,5 @@
 #include "MSOverlayRender.h"
+#include "MSInteropPresenter.h"
 
 #include <d3dcompiler.h>
 #include <dwmapi.h>
@@ -64,9 +65,16 @@ private:
 };
 }
 
+OverlayRender::OverlayRender() = default;
+
 OverlayRender::~OverlayRender()
 {
    if (gLive == this) gLive = nullptr;
+   output_.Reset();
+   uiTargetView_.Reset();
+   uiTarget_.Reset();
+   interopPending_ = false;
+   presenter_.reset();
    // The addon is unloaded with the engine; never keep pointers into it or into
    // an engine instance that has been shut down across a renderer recreate.
    drawFrame_ = nullptr;
@@ -112,7 +120,7 @@ extern "C" __declspec(dllexport) int PrismShadeOverlayDepthShared()
    return gLive != nullptr && gLive->shared_depth_live() ? 1 : 0;
 }
 
-bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
+bool OverlayRender::initialize(HWND window, std::uint64_t adapter, bool allowInterop)
 {
    Pointer<IDXGIFactory1> factory;
    if (!succeeded(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) return false;
@@ -164,24 +172,38 @@ bool OverlayRender::initialize(HWND window, std::uint64_t adapter)
    // queued frame is one more frame between the game and the screen.
    Pointer<IDXGIDevice1> queue;
    frameLatencyLimited_ = SUCCEEDED(device_.As(&queue)) && SUCCEEDED(queue->SetMaximumFrameLatency(2));
+   // Slice 1 bridge: a companion D3D12 device presents the same frame through a
+   // flip-model swapchain. The window is already non-layered when the host asks
+   // for it. Any failure leaves swap_ null here and the D3D11 bitblt path below
+   // takes over untouched.
+   if (allowInterop) {
+      auto presenter = std::make_unique<InteropPresenter>();
+      if (presenter->initialize(device_.Get(), context_.Get(), window, width_, height_, &bridgeError_)) {
+         presenter_ = std::move(presenter);
+      } else {
+         bridgeError_ = presenter->error();
+      }
+   }
    Pointer<IDXGIFactory2> factory2;
    if (!succeeded(factory.As(&factory2))) return false;
-   DXGI_SWAP_CHAIN_DESC1 description{};
-   description.Width = width_;
-   description.Height = height_;
-   description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-   description.SampleDesc.Count = 1;
-   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-   description.BufferCount = 2;
-   // Bitblt on purpose: the flip model measured the same present rate here
-   // (82 vs 84) and composed with a half-pixel bilinear blur over the whole
-   // picture, which is the softness that reads as low quality.
-   description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-   description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-   // PrismShade needs the HWND to register its settings-menu input handler.
-   if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
-      nullptr, swap_.GetAddressOf()))) return false;
-   factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+   if (!interop_active()) {
+      DXGI_SWAP_CHAIN_DESC1 description{};
+      description.Width = width_;
+      description.Height = height_;
+      description.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+      description.SampleDesc.Count = 1;
+      description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+      description.BufferCount = 2;
+      // Bitblt on purpose: the flip model measured the same present rate here
+      // (82 vs 84) and composed with a half-pixel bilinear blur over the whole
+      // picture, which is the softness that reads as low quality.
+      description.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+      description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+      // PrismShade needs the HWND to register its settings-menu input handler.
+      if (!succeeded(factory2->CreateSwapChainForHwnd(device_.Get(), window, &description, nullptr,
+         nullptr, swap_.GetAddressOf()))) return false;
+      factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER);
+   }
    const char *source = R"(
 Texture2D<float4> scene : register(t0);
 Texture2D<float> rawDepth : register(t1);
@@ -328,8 +350,55 @@ P ps(V input) {
    return resize(width_, height_);
 }
 
+bool OverlayRender::interop_active() const
+{
+   return presenter_ && presenter_->active();
+}
+
+const char *OverlayRender::presenter_backend() const
+{
+   return interop_active() ? presenter_->backend_name() : "d3d11-bitblt";
+}
+
+const char *OverlayRender::bridge_error() const
+{
+   return bridgeError_.c_str();
+}
+
+void OverlayRender::begin_interop_frame()
+{
+   if (!interop_active() || interopPending_) return;
+   InteropPresenter::SlotView view{};
+   if (!presenter_->begin_frame(view)) {
+      lastResult_ = E_FAIL;
+      return;
+   }
+   output_ = view.colourRtv;
+   uiTarget_ = view.ui;
+   uiTargetView_ = view.uiRtv;
+   interopPending_ = true;
+}
+
+void OverlayRender::draw_menu_to_ui()
+{
+   if (!interop_active() || !uiTargetView_ || !uiTarget_) return;
+   // The UI target is cleared transparent every frame so the D3D12 composite
+   // adds only the menu pixels over the scene; ImGui blends its own alpha.
+   const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+   context_->ClearRenderTargetView(uiTargetView_.Get(), clear);
+   if (drawMenu_ == nullptr) return;
+   try {
+      drawMenu_(uiTarget_.Get());
+   } catch (...) {
+   }
+}
+
 void OverlayRender::draw_menu()
 {
+   if (interop_active()) {
+      if (interopPending_) draw_menu_to_ui();
+      return;
+   }
    if (drawMenu_ == nullptr || !swap_ || !device_ || !context_ || !output_) {
       return;
    }
@@ -344,6 +413,19 @@ void OverlayRender::draw_menu()
 
 void OverlayRender::present()
 {
+   if (interop_active()) {
+      if (!interopPending_) return;
+      LARGE_INTEGER presentStart{};
+      LARGE_INTEGER presentEnd{};
+      QueryPerformanceCounter(&presentStart);
+      lastResult_ = presenter_->present(false);
+      QueryPerformanceCounter(&presentEnd);
+      presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+         / qpc_frequency();
+      if (SUCCEEDED(lastResult_)) ++presented_;
+      interopPending_ = false;
+      return;
+   }
    if (!swap_) return;
    try {
       // A menu-only fallback must not wait out a refresh: the next pass draws
@@ -371,27 +453,39 @@ void OverlayRender::reset_postfx_targets()
 bool OverlayRender::ensure_postfx_targets()
 {
    if (postFxReady_ && postFxTexture_[0] && postFxTexture_[1]) return true;
-   if (!swap_) return false;
-   Pointer<ID3D11Texture2D> backbuffer;
-   if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))) return false;
-   D3D11_TEXTURE2D_DESC source{};
-   backbuffer->GetDesc(&source);
+   UINT targetWidth = 0;
+   UINT targetHeight = 0;
    DXGI_FORMAT unorm = DXGI_FORMAT_UNKNOWN;
    DXGI_FORMAT srgb = DXGI_FORMAT_UNKNOWN;
-   if (source.Format == DXGI_FORMAT_B8G8R8A8_UNORM || source.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
-       || source.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
-      unorm = DXGI_FORMAT_B8G8R8A8_UNORM;
-      srgb = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-   } else if (source.Format == DXGI_FORMAT_R8G8B8A8_UNORM || source.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
-       || source.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+   if (interop_active()) {
+      // The bridge ring is fixed to R8G8B8A8_UNORM at the overlay output size.
+      targetWidth = width_;
+      targetHeight = height_;
       unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
       srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
    } else {
-      return false;
+      if (!swap_) return false;
+      Pointer<ID3D11Texture2D> backbuffer;
+      if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))) return false;
+      D3D11_TEXTURE2D_DESC source{};
+      backbuffer->GetDesc(&source);
+      targetWidth = source.Width;
+      targetHeight = source.Height;
+      if (source.Format == DXGI_FORMAT_B8G8R8A8_UNORM || source.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+          || source.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS) {
+         unorm = DXGI_FORMAT_B8G8R8A8_UNORM;
+         srgb = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+      } else if (source.Format == DXGI_FORMAT_R8G8B8A8_UNORM || source.Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+          || source.Format == DXGI_FORMAT_R8G8B8A8_TYPELESS) {
+         unorm = DXGI_FORMAT_R8G8B8A8_UNORM;
+         srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+      } else {
+         return false;
+      }
    }
    D3D11_TEXTURE2D_DESC descriptor{};
-   descriptor.Width = source.Width;
-   descriptor.Height = source.Height;
+   descriptor.Width = targetWidth;
+   descriptor.Height = targetHeight;
    descriptor.MipLevels = 1;
    descriptor.ArraySize = 1;
    descriptor.Format = (unorm == DXGI_FORMAT_B8G8R8A8_UNORM)
@@ -443,7 +537,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
    UINT widthUsed = width;
    UINT heightUsed = height;
-   if (output_ && widthUsed == width_ && heightUsed == height_) {
+   if ((output_ || interop_active()) && widthUsed == width_ && heightUsed == height_) {
       // Documented as the window's client height, so it moves even when the
       // swap chain does not.
       windowHeight_ = height;
@@ -466,22 +560,34 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
    controlDepthReadback_.Reset();
-   const HRESULT resized = swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0);
-   lastResult_ = resized;
-   if (FAILED(resized)) {
-      // A fullscreen transition, or a view released one pass late, fails this
-      // with a transient error.  Only a removed or reset device ends the
-      // session: rebuild against the buffers that still exist and retry the
-      // requested size on the next pass.
-      const HRESULT reason = device_->GetDeviceRemovedReason();
-      if (resized == DXGI_ERROR_DEVICE_REMOVED || resized == DXGI_ERROR_DEVICE_RESET
-         || reason == DXGI_ERROR_DEVICE_REMOVED || reason == DXGI_ERROR_DEVICE_RESET) return false;
-      widthUsed = width_;
-      heightUsed = height_;
+   if (interop_active()) {
+      if (interopPending_) {
+         lastResult_ = E_FAIL;
+         return false;
+      }
+      if (!presenter_->resize(widthUsed, heightUsed)) {
+         bridgeError_ = presenter_->error();
+         lastResult_ = E_FAIL;
+         return false;
+      }
+   } else {
+      const HRESULT resized = swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0);
+      lastResult_ = resized;
+      if (FAILED(resized)) {
+         // A fullscreen transition, or a view released one pass late, fails this
+         // with a transient error.  Only a removed or reset device ends the
+         // session: rebuild against the buffers that still exist and retry the
+         // requested size on the next pass.
+         const HRESULT reason = device_->GetDeviceRemovedReason();
+         if (resized == DXGI_ERROR_DEVICE_REMOVED || resized == DXGI_ERROR_DEVICE_RESET
+            || reason == DXGI_ERROR_DEVICE_REMOVED || reason == DXGI_ERROR_DEVICE_RESET) return false;
+         widthUsed = width_;
+         heightUsed = height_;
+      }
+      Pointer<ID3D11Texture2D> backbuffer;
+      if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
+         || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
    }
-   Pointer<ID3D11Texture2D> backbuffer;
-   if (!succeeded(swap_->GetBuffer(0, IID_PPV_ARGS(backbuffer.GetAddressOf())))
-      || !succeeded(device_->CreateRenderTargetView(backbuffer.Get(), nullptr, output_.GetAddressOf()))) return false;
    D3D11_TEXTURE2D_DESC descriptor{};
    descriptor.Width = widthUsed;
    descriptor.Height = heightUsed;
@@ -1557,9 +1663,23 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          self->release_ring_color();
       }
    } keys{this};
+   const bool interop = interop_active();
+   if (interop) begin_interop_frame();
+   if (interop && !interopPending_) return false;
    // PrismShade draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
+   auto present_interop = [&]() {
+      LARGE_INTEGER presentStart{};
+      LARGE_INTEGER presentEnd{};
+      QueryPerformanceCounter(&presentStart);
+      lastResult_ = presenter_->present(waitForRefresh);
+      QueryPerformanceCounter(&presentEnd);
+      presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
+         / qpc_frequency();
+      if (SUCCEEDED(lastResult_)) ++presented_;
+      interopPending_ = false;
+   };
    // Under-UI: the client stub already graded the scene below its UI, so the
    // colour imported here is final.  Keep the plain copy/resample pass for it,
    // draw the menu, and skip the engine chain.  Frame generation is skipped too:
@@ -1852,7 +1972,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // automatic Present path already runs the chain once per Present, with one
    // less full-frame pass.
    const bool engineDepthReady = sampleDepth || depthCopied;
-   const bool manualMode = frameGeneration_ && drawFrameTo_ != nullptr && ensure_postfx_targets();
+   // The bridge has no D3D11 swapchain for PrismShadeDrawFrame to draw into, so
+   // the engine chain always runs through the private post-FX target path and
+   // the final pass composites into the shared ring colour target.
+   const bool manualMode = (frameGeneration_ || interop) && drawFrameTo_ != nullptr && ensure_postfx_targets();
    if (manualMode) {
       const int current = postFxCurrent_;
       const int previous = 1 - current;
@@ -1916,7 +2039,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // composition between the interpolated and real Present.
       const bool refreshHeadroom = displayRefreshMs_ <= 0.0 || sourceIntervalMs_ <= 0.0
          || sourceIntervalMs_ >= displayRefreshMs_ * 1.9;
-      lastInterpolated_ = frameGeneration_ && newColour && havePrevious && refreshHeadroom;
+      // The bridge presents through D3D12; the old bitblt cross-fade and its
+      // double Present do not apply to it. Frame generation returns as a
+      // backend on top of the ring in the next slice.
+      lastInterpolated_ = !interop && frameGeneration_ && newColour && havePrevious && refreshHeadroom;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -1938,7 +2064,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          set_blend(blend, false, 2);
          context_->RSSetViewports(1, &full);
       };
-      if (lastInterpolated_) {
+      if (!interop && lastInterpolated_) {
          prepare_final(0.5f, true);
          context_->Draw(3, 0);
          draw_menu();
@@ -1956,6 +2082,17 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       }
       prepare_final(0.0f, false);
       context_->Draw(3, 0);
+      if (interop) {
+         draw_menu_to_ui();
+         if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
+         present_interop();
+         if (!reuseLatest) {
+            postFxCurrent_ = previous;
+            postFxPreviousValid_ = true;
+            lastDrawnSequence_ = colorSequence_;
+         }
+         return SUCCEEDED(lastResult_);
+      }
       if (underUi && drawFrame_ != nullptr) {
          try {
             drawFrame_(swap_.Get(), device_.Get(), context_.Get(), nullptr,
@@ -2004,9 +2141,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // just the same.
    const bool refreshHeadroom = displayRefreshMs_ <= 0.0 || sourceIntervalMs_ <= 0.0
       || sourceIntervalMs_ >= displayRefreshMs_ * 1.9;
-   lastInterpolated_ = !underUi && frameGeneration_ && drawFrame_ == nullptr
+   lastInterpolated_ = !interop && !underUi && frameGeneration_ && drawFrame_ == nullptr
       && newColour && previousColorView_ && interpolation_safe() && refreshHeadroom;
-   if (lastInterpolated_) {
+   if (!interop && lastInterpolated_) {
       // The interpolated frame matches previousColor_, not the current frame, so
       // mask SV_Depth here and leave the previous depth in outputDepth_ until the
       // real draw below writes the current frame's depth.
@@ -2080,7 +2217,12 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // time.  The engine call is still made so its effect loader and menu pump
    // stay alive; proxy_effects_present skips only runtime->render when under-UI
    // is active.  Without an engine, draw the menu directly.
-   if (drawFrame_ != nullptr) {
+   if (interop) {
+      // No D3D11 swapchain in bridge mode: PrismShadeDrawFrame cannot draw into
+      // its backbuffer, so the raw pass already in the ring target is presented
+      // with the menu on the separate UI target.
+      draw_menu_to_ui();
+   } else if (drawFrame_ != nullptr) {
       ID3D11Texture2D *scene = clientColour_
          ? (engineDepthReady ? outputDepth_.Get() : nullptr)
          : (haveShared && sharedDepth_ ? sharedDepth_.Get() : depth_.Get());
@@ -2095,7 +2237,9 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The ring slot has been sampled for the last time: hand it back before the
    // blocking Present, exactly as the colour slot is handed back above.
    release_ring_color();
-   {
+   if (interop) {
+      present_interop();
+   } else {
       // Timing only: how long Present itself blocks, split from the shader.
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
@@ -2104,8 +2248,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       QueryPerformanceCounter(&presentEnd);
       presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
          / qpc_frequency();
+      if (SUCCEEDED(lastResult_)) ++presented_;
    }
-   if (SUCCEEDED(lastResult_)) ++presented_;
    lastDrawnSequence_ = colorSequence_;
    return SUCCEEDED(lastResult_);
 }

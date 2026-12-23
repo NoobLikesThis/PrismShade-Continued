@@ -1074,6 +1074,14 @@ extern "C" __declspec(dllexport) int PrismShadeInitEngine(void *swapchain, void 
       static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context)) ? 1 : 0;
 }
 
+extern "C" __declspec(dllexport) int PrismShadeInitEngineEx(void *window, void *device, void *context,
+   unsigned width, unsigned height)
+{
+   return prismshade::windows::proxy_effects_init_window(static_cast<HWND>(window),
+      static_cast<ID3D11Device *>(device), static_cast<ID3D11DeviceContext *>(context),
+      width, height) ? 1 : 0;
+}
+
 extern "C" __declspec(dllexport) void PrismShadeShutdownEngine()
 {
    prismshade::windows::proxy_effects_shutdown();

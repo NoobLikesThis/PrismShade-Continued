@@ -1,0 +1,674 @@
+#include "MSInteropPresenter.h"
+
+#include <d3dcompiler.h>
+
+#include <cstdio>
+#include <cstring>
+
+namespace prismshade::windows {
+
+namespace {
+
+const char *kCompositeSource = R"(
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> ui : register(t1);
+float4 vs(uint id : SV_VertexID) : SV_Position {
+   float2 uv = float2((id << 1) & 2, id & 2);
+   return float4(uv * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+float4 ps(float4 position : SV_Position) : SV_Target {
+   int2 pixel = int2(position.xy);
+   float3 colour = scene.Load(int3(pixel, 0)).rgb;
+   float4 overlay = ui.Load(int3(pixel, 0));
+   // The UI target is premultiplied by ImGui's source-alpha blend into a
+   // transparent cleared texture, so the standard over operator applies.
+   return float4(overlay.rgb + colour * (1.0f - saturate(overlay.a)), 1.0f);
+}
+)";
+
+D3D12_RESOURCE_BARRIER transition_barrier(ID3D12Resource *resource,
+   D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
+{
+   D3D12_RESOURCE_BARRIER barrier{};
+   barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+   barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+   barrier.Transition.pResource = resource;
+   barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+   barrier.Transition.StateBefore = before;
+   barrier.Transition.StateAfter = after;
+   return barrier;
+}
+
+}  // namespace
+
+InteropPresenter::InteropPresenter() = default;
+
+InteropPresenter::~InteropPresenter()
+{
+   shutdown();
+}
+
+bool InteropPresenter::fail(const std::string &message)
+{
+   error_ = message;
+   return false;
+}
+
+bool InteropPresenter::wait_cpu(ID3D12Fence *fence, std::uint64_t value)
+{
+   if (fence == nullptr || value == 0) return true;
+   if (fence->GetCompletedValue() >= value) return true;
+   if (event_ == nullptr) return false;
+   if (FAILED(fence->SetEventOnCompletion(value, event_))) return false;
+   return WaitForSingleObjectEx(event_, 5000, FALSE) == WAIT_OBJECT_0;
+}
+
+bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *context,
+   HWND window, UINT width, UINT height, std::string *error)
+{
+   if (active_) return true;
+   error_.clear();
+   if (error != nullptr) error->clear();
+   auto report = [&]() {
+      if (error != nullptr) *error = error_;
+      return false;
+   };
+   if (device == nullptr || context == nullptr || window == nullptr) {
+      fail("missing device, context or window");
+      return report();
+   }
+   if (width == 0 || height == 0 || width > 16384 || height > 16384) {
+      fail("invalid size");
+      return report();
+   }
+   device_ = device;
+   context_ = context;
+   window_ = window;
+   width_ = width;
+   height_ = height;
+
+   if (FAILED(device->QueryInterface(IID_PPV_ARGS(device1_.GetAddressOf())))
+       || FAILED(device->QueryInterface(IID_PPV_ARGS(device5_.GetAddressOf())))
+       || FAILED(context->QueryInterface(IID_PPV_ARGS(context4_.GetAddressOf())))) {
+      fail("D3D11.3/1.4 shared fences unavailable on this device");
+      shutdown();
+      return report();
+   }
+
+   Microsoft::WRL::ComPtr<IDXGIDevice> dxgiDevice;
+   if (FAILED(device->QueryInterface(IID_PPV_ARGS(dxgiDevice.GetAddressOf())))) {
+      fail("IDXGIDevice unavailable");
+      shutdown();
+      return report();
+   }
+   Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+   if (FAILED(dxgiDevice->GetAdapter(adapter.GetAddressOf()))) {
+      fail("adapter unavailable");
+      shutdown();
+      return report();
+   }
+   if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0,
+          IID_PPV_ARGS(device12_.GetAddressOf())))) {
+      fail("D3D12 feature level 12_0 device unavailable on the overlay adapter");
+      shutdown();
+      return report();
+   }
+
+   D3D12_FEATURE_DATA_FORMAT_SUPPORT formatSupport{};
+   formatSupport.Format = kFormat;
+   if (FAILED(device12_->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &formatSupport,
+          sizeof(formatSupport)))
+       || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) == 0
+       || (formatSupport.Support1 & D3D12_FORMAT_SUPPORT1_TEXTURE2D) == 0) {
+      fail("R8G8B8A8_UNORM is not shareable on this adapter");
+      shutdown();
+      return report();
+   }
+   UINT d3d11Support = 0;
+   if (FAILED(device->CheckFormatSupport(kFormat, &d3d11Support))
+       || (d3d11Support & D3D11_FORMAT_SUPPORT_RENDER_TARGET) == 0) {
+      fail("R8G8B8A8_UNORM render target unavailable on the D3D11 device");
+      shutdown();
+      return report();
+   }
+
+   const D3D12_COMMAND_QUEUE_DESC queueDesc{
+      D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0};
+   if (FAILED(device12_->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue_.GetAddressOf())))) {
+      fail("D3D12 command queue creation failed");
+      shutdown();
+      return report();
+   }
+   event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+   if (event_ == nullptr) {
+      fail("fence event creation failed");
+      shutdown();
+      return report();
+   }
+   if (FAILED(device12_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(idleFence_.GetAddressOf())))) {
+      fail("D3D12 idle fence creation failed");
+      shutdown();
+      return report();
+   }
+   if (!create_pipeline()) {
+      shutdown();
+      return report();
+   }
+   if (!create_swapchain()) {
+      shutdown();
+      return report();
+   }
+   if (!create_ring()) {
+      shutdown();
+      return report();
+   }
+   active_ = true;
+   return true;
+}
+
+void InteropPresenter::shutdown()
+{
+   if (context_ != nullptr && context4_ != nullptr) {
+      (void)drain();
+      context_->Flush();
+   }
+   currentSlot_ = -1;
+   nextSlot_ = 0;
+   release_ring();
+   release_pipeline();
+   release_swapchain();
+   swap_.Reset();
+   queue_.Reset();
+   idleFence_.Reset();
+   idleValue_ = 0;
+   if (event_ != nullptr) {
+      CloseHandle(event_);
+      event_ = nullptr;
+   }
+   device12_.Reset();
+   context4_.Reset();
+   device5_.Reset();
+   device1_.Reset();
+   device_.Reset();
+   context_.Reset();
+   window_ = nullptr;
+   active_ = false;
+}
+
+bool InteropPresenter::create_pipeline()
+{
+   Microsoft::WRL::ComPtr<ID3DBlob> vertexBlob;
+   Microsoft::WRL::ComPtr<ID3DBlob> pixelBlob;
+   Microsoft::WRL::ComPtr<ID3DBlob> errors;
+   if (FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
+          nullptr, nullptr, "vs", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+          vertexBlob.GetAddressOf(), errors.GetAddressOf()))
+       || FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
+          nullptr, nullptr, "ps", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+          pixelBlob.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) {
+      return fail("D3D11 shader compilation for the D3D12 composite failed");
+   }
+
+   D3D12_DESCRIPTOR_HEAP_DESC srvHeapDesc{};
+   srvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+   srvHeapDesc.NumDescriptors = static_cast<UINT>(kSlots * 2);
+   srvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+   srvHeapDesc.NodeMask = 0;
+   if (FAILED(device12_->CreateDescriptorHeap(&srvHeapDesc, IID_PPV_ARGS(srvHeap_.GetAddressOf())))) {
+      return fail("D3D12 SRV descriptor heap creation failed");
+   }
+   srvSize_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+
+   D3D12_DESCRIPTOR_RANGE range{};
+   range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+   range.NumDescriptors = 2;
+   range.BaseShaderRegister = 0;
+   range.RegisterSpace = 0;
+   range.OffsetInDescriptorsFromTableStart = 0;
+   D3D12_ROOT_PARAMETER parameter{};
+   parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+   parameter.DescriptorTable.NumDescriptorRanges = 1;
+   parameter.DescriptorTable.pDescriptorRanges = &range;
+   parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+   D3D12_ROOT_SIGNATURE_DESC signatureDesc{};
+   signatureDesc.NumParameters = 1;
+   signatureDesc.pParameters = &parameter;
+   signatureDesc.NumStaticSamplers = 0;
+   signatureDesc.pStaticSamplers = nullptr;
+   signatureDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+   Microsoft::WRL::ComPtr<ID3DBlob> signature;
+   Microsoft::WRL::ComPtr<ID3DBlob> signatureErrors;
+   if (FAILED(D3D12SerializeRootSignature(&signatureDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+          signature.GetAddressOf(), signatureErrors.GetAddressOf()))
+       || FAILED(device12_->CreateRootSignature(0, signature->GetBufferPointer(),
+          signature->GetBufferSize(), IID_PPV_ARGS(root_.GetAddressOf())))) {
+      return fail("D3D12 root signature creation failed");
+   }
+
+   D3D12_GRAPHICS_PIPELINE_STATE_DESC pipelineDesc{};
+   pipelineDesc.pRootSignature = root_.Get();
+   pipelineDesc.VS = {vertexBlob->GetBufferPointer(), vertexBlob->GetBufferSize()};
+   pipelineDesc.PS = {pixelBlob->GetBufferPointer(), pixelBlob->GetBufferSize()};
+   pipelineDesc.BlendState.AlphaToCoverageEnable = FALSE;
+   pipelineDesc.BlendState.IndependentBlendEnable = FALSE;
+   D3D12_RENDER_TARGET_BLEND_DESC &blend = pipelineDesc.BlendState.RenderTarget[0];
+   blend.BlendEnable = FALSE;
+   blend.LogicOpEnable = FALSE;
+   blend.SrcBlend = D3D12_BLEND_ONE;
+   blend.DestBlend = D3D12_BLEND_ZERO;
+   blend.BlendOp = D3D12_BLEND_OP_ADD;
+   blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+   blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+   blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+   blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+   blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+   pipelineDesc.SampleMask = UINT_MAX;
+   pipelineDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+   pipelineDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+   pipelineDesc.RasterizerState.FrontCounterClockwise = FALSE;
+   pipelineDesc.RasterizerState.DepthBias = 0;
+   pipelineDesc.RasterizerState.DepthBiasClamp = 0.0f;
+   pipelineDesc.RasterizerState.SlopeScaledDepthBias = 0.0f;
+   pipelineDesc.RasterizerState.DepthClipEnable = TRUE;
+   pipelineDesc.RasterizerState.MultisampleEnable = FALSE;
+   pipelineDesc.RasterizerState.AntialiasedLineEnable = FALSE;
+   pipelineDesc.RasterizerState.ForcedSampleCount = 0;
+   pipelineDesc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+   pipelineDesc.DepthStencilState.DepthEnable = FALSE;
+   pipelineDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+   pipelineDesc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+   pipelineDesc.DepthStencilState.StencilEnable = FALSE;
+   pipelineDesc.DepthStencilState.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+   pipelineDesc.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+   pipelineDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+   pipelineDesc.NumRenderTargets = 1;
+   pipelineDesc.RTVFormats[0] = kFormat;
+   pipelineDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+   pipelineDesc.SampleDesc.Count = 1;
+   pipelineDesc.SampleDesc.Quality = 0;
+   pipelineDesc.NodeMask = 0;
+   pipelineDesc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+   if (FAILED(device12_->CreateGraphicsPipelineState(&pipelineDesc,
+          IID_PPV_ARGS(pipeline_.GetAddressOf())))) {
+      return fail("D3D12 composite pipeline creation failed");
+   }
+   return true;
+}
+
+void InteropPresenter::release_pipeline()
+{
+   pipeline_.Reset();
+   root_.Reset();
+   srvHeap_.Reset();
+   srvSize_ = 0;
+}
+
+bool InteropPresenter::create_swapchain()
+{
+   Microsoft::WRL::ComPtr<IDXGIFactory2> factory;
+   if (FAILED(CreateDXGIFactory2(0, IID_PPV_ARGS(factory.GetAddressOf())))) {
+      return fail("CreateDXGIFactory2 failed");
+   }
+   DXGI_SWAP_CHAIN_DESC1 description{};
+   description.Width = width_;
+   description.Height = height_;
+   description.Format = kFormat;
+   description.Stereo = FALSE;
+   description.SampleDesc.Count = 1;
+   description.SampleDesc.Quality = 0;
+   description.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+   description.BufferCount = kBackBuffers;
+   description.Scaling = DXGI_SCALING_STRETCH;
+   description.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+   description.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+   description.Flags = 0;
+   Microsoft::WRL::ComPtr<IDXGISwapChain1> swap1;
+   const HRESULT created = factory->CreateSwapChainForHwnd(queue_.Get(), window_,
+      &description, nullptr, nullptr, swap1.GetAddressOf());
+   if (FAILED(created)) {
+      char text[96]{};
+      std::snprintf(text, sizeof(text), "flip-model swapchain creation failed HRESULT=0x%08lx",
+         static_cast<unsigned long>(created));
+      return fail(text);
+   }
+   if (FAILED(swap1.As(&swap_))) return fail("IDXGISwapChain3 unavailable");
+   factory->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
+   Microsoft::WRL::ComPtr<IDXGISwapChain2> swap2;
+   if (SUCCEEDED(swap_.As(&swap2))) {
+      (void)swap2->SetMaximumFrameLatency(2);
+   }
+
+   D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+   rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+   rtvHeapDesc.NumDescriptors = kBackBuffers;
+   rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+   rtvHeapDesc.NodeMask = 0;
+   if (FAILED(device12_->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(rtvHeap_.GetAddressOf())))) {
+      return fail("D3D12 RTV descriptor heap creation failed");
+   }
+   rtvSize_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+   for (UINT index = 0; index < kBackBuffers; ++index) {
+      if (FAILED(swap_->GetBuffer(index, IID_PPV_ARGS(backbuffers_[index].GetAddressOf())))) {
+         return fail("swapchain backbuffer unavailable");
+      }
+      device12_->CreateRenderTargetView(backbuffers_[index].Get(), nullptr, rtv);
+      rtv.ptr += rtvSize_;
+   }
+   return true;
+}
+
+void InteropPresenter::release_swapchain()
+{
+   for (auto &backbuffer : backbuffers_) backbuffer.Reset();
+   rtvHeap_.Reset();
+   rtvSize_ = 0;
+}
+
+bool InteropPresenter::create_ring()
+{
+   D3D12_HEAP_PROPERTIES heapProps{};
+   heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+   heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+   heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+   heapProps.CreationNodeMask = 1;
+   heapProps.VisibleNodeMask = 1;
+
+   D3D12_RESOURCE_DESC resourceDesc{};
+   resourceDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+   resourceDesc.Alignment = 0;
+   resourceDesc.Width = width_;
+   resourceDesc.Height = height_;
+   resourceDesc.DepthOrArraySize = 1;
+   resourceDesc.MipLevels = 1;
+   resourceDesc.Format = kFormat;
+   resourceDesc.SampleDesc.Count = 1;
+   resourceDesc.SampleDesc.Quality = 0;
+   resourceDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   resourceDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+      | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
+
+   D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+   srv.Format = kFormat;
+   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+   srv.Texture2D.MostDetailedMip = 0;
+   srv.Texture2D.MipLevels = 1;
+   srv.Texture2D.PlaneSlice = 0;
+   srv.Texture2D.ResourceMinLODClamp = 0.0f;
+
+   for (std::size_t index = 0; index < kSlots; ++index) {
+      Slot &slot = slots_[index];
+      auto create_target = [&](Microsoft::WRL::ComPtr<ID3D12Resource> &resource,
+                               Microsoft::WRL::ComPtr<ID3D11Texture2D> &texture,
+                               Microsoft::WRL::ComPtr<ID3D11RenderTargetView> &view,
+                               UINT descriptorIndex) -> bool {
+         if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_SHARED,
+                &resourceDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(resource.ReleaseAndGetAddressOf())))) {
+            return false;
+         }
+         HANDLE handle = nullptr;
+         if (FAILED(device12_->CreateSharedHandle(resource.Get(), nullptr, GENERIC_ALL,
+                nullptr, &handle))) return false;
+         const HRESULT opened = device1_->OpenSharedResource1(handle, IID_PPV_ARGS(
+            texture.ReleaseAndGetAddressOf()));
+         // The NT handle has served its purpose once both devices name the
+         // resource; keeping it open leaks a kernel handle per ring rebuild.
+         (void)CloseHandle(handle);
+         if (FAILED(opened)) return false;
+         if (FAILED(device_->CreateRenderTargetView(texture.Get(), nullptr,
+                view.ReleaseAndGetAddressOf()))) return false;
+         D3D12_CPU_DESCRIPTOR_HANDLE srvHandle = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+         srvHandle.ptr += static_cast<SIZE_T>(descriptorIndex) * srvSize_;
+         device12_->CreateShaderResourceView(resource.Get(), &srv, srvHandle);
+         return true;
+      };
+      if (!create_target(slot.colour, slot.colour11, slot.colourRtv,
+             static_cast<UINT>(index * 2))
+          || !create_target(slot.ui, slot.ui11, slot.uiRtv,
+             static_cast<UINT>(index * 2 + 1))) {
+         return fail("shared ring texture creation failed");
+      }
+
+      auto create_shared_fence = [&](Microsoft::WRL::ComPtr<ID3D12Fence> &fence12,
+                                     Microsoft::WRL::ComPtr<ID3D11Fence> &fence11) -> bool {
+         if (FAILED(device12_->CreateFence(0, D3D12_FENCE_FLAG_SHARED,
+                IID_PPV_ARGS(fence12.ReleaseAndGetAddressOf())))) return false;
+         HANDLE handle = nullptr;
+         if (FAILED(device12_->CreateSharedHandle(fence12.Get(), nullptr, GENERIC_ALL,
+                nullptr, &handle))) return false;
+         const HRESULT opened = device5_->OpenSharedFence(handle, IID_PPV_ARGS(
+            fence11.ReleaseAndGetAddressOf()));
+         (void)CloseHandle(handle);
+         return SUCCEEDED(opened);
+      };
+      if (!create_shared_fence(slot.d11Done, slot.d11Done11)
+          || !create_shared_fence(slot.d12Done, slot.d12Done11)) {
+         return fail("shared fence creation failed");
+      }
+      if (FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+             IID_PPV_ARGS(slot.allocator.ReleaseAndGetAddressOf())))
+          || FAILED(device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+             slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.ReleaseAndGetAddressOf())))) {
+         return fail("D3D12 command allocator creation failed");
+      }
+      const HRESULT closed = slot.list->Close();
+      if (FAILED(closed)) return fail("D3D12 command list close failed");
+      slot.counter = 0;
+      slot.submitted = 0;
+   }
+   nextSlot_ = 0;
+   currentSlot_ = -1;
+   return true;
+}
+
+void InteropPresenter::release_ring()
+{
+   for (Slot &slot : slots_) {
+      slot.list.Reset();
+      slot.allocator.Reset();
+      slot.d11Done11.Reset();
+      slot.d11Done.Reset();
+      slot.d12Done11.Reset();
+      slot.d12Done.Reset();
+      slot.colourRtv.Reset();
+      slot.uiRtv.Reset();
+      slot.colour11.Reset();
+      slot.ui11.Reset();
+      slot.colour.Reset();
+      slot.ui.Reset();
+      slot.counter = 0;
+      slot.submitted = 0;
+   }
+   nextSlot_ = 0;
+   currentSlot_ = -1;
+}
+
+bool InteropPresenter::drain()
+{
+   if (context_ != nullptr && context4_ != nullptr) {
+      context_->Flush();
+   }
+   for (Slot &slot : slots_) {
+      if (slot.counter == 0) continue;
+      if (!wait_cpu(slot.d11Done.Get(), slot.counter)) return false;
+      if (!wait_cpu(slot.d12Done.Get(), slot.counter)) return false;
+   }
+   if (idleFence_ != nullptr && idleValue_ != 0) {
+      if (!wait_cpu(idleFence_.Get(), idleValue_)) return false;
+   }
+   return true;
+}
+
+bool InteropPresenter::resize(UINT width, UINT height)
+{
+   if (!active_) return false;
+   if (width == 0 || height == 0 || width > 16384 || height > 16384) return false;
+   if (width == width_ && height == height_ && swap_) return true;
+   if (!drain()) {
+      fail("drain failed before resize");
+      return false;
+   }
+   currentSlot_ = -1;
+   nextSlot_ = 0;
+   release_ring();
+   release_swapchain();
+   const HRESULT resized = swap_->ResizeBuffers(kBackBuffers, width, height, kFormat, 0);
+   if (FAILED(resized)) {
+      char text[96]{};
+      std::snprintf(text, sizeof(text), "swapchain ResizeBuffers failed HRESULT=0x%08lx",
+         static_cast<unsigned long>(resized));
+      fail(text);
+      shutdown();
+      return false;
+   }
+   width_ = width;
+   height_ = height;
+
+   D3D12_DESCRIPTOR_HEAP_DESC rtvHeapDesc{};
+   rtvHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+   rtvHeapDesc.NumDescriptors = kBackBuffers;
+   rtvHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+   rtvHeapDesc.NodeMask = 0;
+   if (FAILED(device12_->CreateDescriptorHeap(&rtvHeapDesc, IID_PPV_ARGS(rtvHeap_.GetAddressOf())))) {
+      fail("RTV heap recreation failed");
+      shutdown();
+      return false;
+   }
+   rtvSize_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+   for (UINT index = 0; index < kBackBuffers; ++index) {
+      if (FAILED(swap_->GetBuffer(index, IID_PPV_ARGS(backbuffers_[index].GetAddressOf())))) {
+         fail("swapchain backbuffer unavailable after resize");
+         shutdown();
+         return false;
+      }
+      device12_->CreateRenderTargetView(backbuffers_[index].Get(), nullptr, rtv);
+      rtv.ptr += rtvSize_;
+   }
+   if (!create_ring()) {
+      shutdown();
+      return false;
+   }
+   return true;
+}
+
+bool InteropPresenter::begin_frame(SlotView &view)
+{
+   if (!active_ || currentSlot_ >= 0) return false;
+   Slot &slot = slots_[nextSlot_];
+   if (slot.counter != 0) {
+      // Queue the wait on the D3D11 context so the GPU blocks only if D3D12 is
+      // still reading this slot; the overlay thread is never stalled on it.
+      if (FAILED(context4_->Wait(slot.d12Done11.Get(), slot.counter))) {
+         fail("D3D11 shared fence wait failed");
+         return false;
+      }
+   }
+   currentSlot_ = static_cast<int>(nextSlot_);
+   nextSlot_ = (nextSlot_ + 1) % kSlots;
+   view.colour = slot.colour11.Get();
+   view.colourRtv = slot.colourRtv.Get();
+   view.ui = slot.ui11.Get();
+   view.uiRtv = slot.uiRtv.Get();
+   return true;
+}
+
+HRESULT InteropPresenter::present(bool waitForRefresh)
+{
+   if (!active_ || currentSlot_ < 0) return E_FAIL;
+   const std::size_t index = static_cast<std::size_t>(currentSlot_);
+   currentSlot_ = -1;
+   Slot &slot = slots_[index];
+   const std::uint64_t value = slot.counter + 1;
+   const HRESULT signalled = context4_->Signal(slot.d11Done11.Get(), value);
+   if (FAILED(signalled)) {
+      fail("D3D11 shared fence signal failed");
+      return signalled;
+   }
+   slot.counter = value;
+   context_->Flush();
+   return present_slot(slot, index, waitForRefresh);
+}
+
+HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool waitForRefresh)
+{
+   if (!wait_cpu(idleFence_.Get(), slot.submitted)) {
+      fail("D3D12 previous frame did not complete");
+      return E_FAIL;
+   }
+   const HRESULT resetAllocator = slot.allocator->Reset();
+   if (FAILED(resetAllocator)) return resetAllocator;
+   const HRESULT resetList = slot.list->Reset(slot.allocator.Get(), pipeline_.Get());
+   if (FAILED(resetList)) return resetList;
+
+   const UINT backbufferIndex = swap_->GetCurrentBackBufferIndex();
+   if (backbufferIndex >= kBackBuffers) {
+      fail("swapchain returned an out-of-range backbuffer index");
+      return E_FAIL;
+   }
+   ID3D12GraphicsCommandList *list = slot.list.Get();
+
+   D3D12_RESOURCE_BARRIER before[3] = {
+      transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+      transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+      transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_PRESENT,
+         D3D12_RESOURCE_STATE_RENDER_TARGET),
+   };
+   list->ResourceBarrier(3, before);
+
+   ID3D12DescriptorHeap *heaps[] = {srvHeap_.Get()};
+   list->SetDescriptorHeaps(1, heaps);
+   list->SetGraphicsRootSignature(root_.Get());
+   D3D12_GPU_DESCRIPTOR_HANDLE table = srvHeap_->GetGPUDescriptorHandleForHeapStart();
+   table.ptr += static_cast<UINT64>(slotIndex * 2) * srvSize_;
+   list->SetGraphicsRootDescriptorTable(0, table);
+
+   D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
+   rtv.ptr += static_cast<SIZE_T>(backbufferIndex) * rtvSize_;
+   list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+
+   D3D12_VIEWPORT viewport{};
+   viewport.TopLeftX = 0.0f;
+   viewport.TopLeftY = 0.0f;
+   viewport.Width = static_cast<float>(width_);
+   viewport.Height = static_cast<float>(height_);
+   viewport.MinDepth = 0.0f;
+   viewport.MaxDepth = 1.0f;
+   D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
+   list->RSSetViewports(1, &viewport);
+   list->RSSetScissorRects(1, &scissor);
+   list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   list->DrawInstanced(3, 1, 0, 0);
+
+   D3D12_RESOURCE_BARRIER after[3] = {
+      transition_barrier(backbuffers_[backbufferIndex].Get(), D3D12_RESOURCE_STATE_RENDER_TARGET,
+         D3D12_RESOURCE_STATE_PRESENT),
+      transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+      transition_barrier(slot.ui.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_COMMON),
+   };
+   list->ResourceBarrier(3, after);
+   const HRESULT closed = list->Close();
+   if (FAILED(closed)) return closed;
+
+   queue_->Wait(slot.d11Done.Get(), slot.counter);
+   ID3D12CommandList *lists[] = {list};
+   queue_->ExecuteCommandLists(1, lists);
+   const HRESULT presented = swap_->Present(waitForRefresh ? 1 : 0, 0);
+   const HRESULT fenceSignal = queue_->Signal(slot.d12Done.Get(), slot.counter);
+   const std::uint64_t idle = ++idleValue_;
+   const HRESULT idleSignal = queue_->Signal(idleFence_.Get(), idle);
+   slot.submitted = idle;
+   if (FAILED(fenceSignal) || FAILED(idleSignal)) {
+      fail("D3D12 fence signal failed");
+      return FAILED(fenceSignal) ? fenceSignal : idleSignal;
+   }
+   return presented;
+}
+
+}  // namespace prismshade::windows

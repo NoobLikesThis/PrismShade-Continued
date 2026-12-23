@@ -425,6 +425,19 @@ static UINT requested_output_height()
    return height >= 480 && height <= 4320 ? height : 0;
 }
 
+// PRISMSHADE_BRIDGE=0 forces the old D3D11 bitblt swapchain (the fallback that
+// stays in the build); anything else tries the D3D12 passthrough presenter and
+// falls back to that bitblt path if any prerequisite is missing.
+static bool bridge_requested()
+{
+   wchar_t value[16]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_BRIDGE", value,
+      static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+   if (length == 0 || length >= sizeof(value) / sizeof(value[0])) return true;
+   return !(value[0] == L'0' || value[0] == L'o' || value[0] == L'O'
+      || value[0] == L'f' || value[0] == L'F' || value[0] == L'n' || value[0] == L'N');
+}
+
 
 
 static bool near_byte(unsigned char observed, unsigned char expected)
@@ -1201,17 +1214,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             }
             std::fflush(log);
          }
-         if (!renderer->initialize(window, adapter) || (preview && !renderer->preview())) {
+         const bool bridgeAllow = hostEngine && !preview && !check && bridge_requested();
+         if (!renderer->initialize(window, adapter, bridgeAllow) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
             break;
          }
+         if (!renderer->interop_active()) {
+            if (bridgeAllow && log) {
+               std::fprintf(log, "BRIDGE fallback=d3d11 error=%s\n", renderer->bridge_error());
+            }
+         } else if (log) {
+            UINT bridgeWidth = 0;
+            UINT bridgeHeight = 0;
+            renderer->present_size(bridgeWidth, bridgeHeight);
+            std::fprintf(log, "BRIDGE active backend=%s size=%ux%u\n", renderer->presenter_backend(),
+               bridgeWidth, bridgeHeight);
+         }
          if (hostEngine && engineModule != nullptr) {
             using InitFn = int (*)(void *, void *, void *);
+            using InitWindowFn = int (*)(void *, void *, void *, unsigned, unsigned);
             using DrawFn = int (*)(void *, void *, void *, void *, unsigned long long);
             const auto init = reinterpret_cast<InitFn>(reinterpret_cast<void *>(
                GetProcAddress(engineModule, "PrismShadeInitEngine")));
+            const auto init_window = reinterpret_cast<InitWindowFn>(reinterpret_cast<void *>(
+               GetProcAddress(engineModule, "PrismShadeInitEngineEx")));
             const auto draw_frame = reinterpret_cast<DrawFn>(reinterpret_cast<void *>(
                GetProcAddress(engineModule, "PrismShadeDrawFrame")));
             using DrawToFn = int (*)(void *, void *, unsigned long long);
@@ -1220,8 +1248,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             using UsesDepthFn = int (*)();
             const auto uses_depth = reinterpret_cast<UsesDepthFn>(reinterpret_cast<void *>(
                GetProcAddress(engineModule, "PrismShadeUsesDepth")));
-            if (init != nullptr && draw_frame != nullptr) {
-               const int ready = init(renderer->swapchain(), renderer->engine_device(), renderer->engine_context());
+            const bool engineSurfaceReady = renderer->interop_active()
+               ? (init_window != nullptr) : (init != nullptr && draw_frame != nullptr);
+            if (engineSurfaceReady) {
+               int ready = 0;
+               if (renderer->interop_active()) {
+                  UINT engineWidth = 0;
+                  UINT engineHeight = 0;
+                  renderer->present_size(engineWidth, engineHeight);
+                  ready = init_window(window, renderer->engine_device(), renderer->engine_context(),
+                     engineWidth, engineHeight);
+               } else {
+                  ready = init(renderer->swapchain(), renderer->engine_device(), renderer->engine_context());
+               }
                renderer->set_draw_frame(draw_frame);
                if (draw_frame_to != nullptr) {
                   renderer->set_draw_frame_to(draw_frame_to);
@@ -1282,12 +1321,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
                   release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0,
                   camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0);
+            } else if (renderer->interop_active()) {
+               std::fputs("ENGINE init: PrismShadeInitEngineEx missing for the bridge\n", log);
             } else {
                std::fputs("ENGINE init: PrismShadeInitEngine/PrismShadeDrawFrame missing\n", log);
             }
             std::fflush(log);
          }
          renderingAdapter = adapter;
+         // The legacy 50/50 cross-fade uses the D3D11 bitblt swapchain's second
+         // Present; the D3D12 bridge has one Present per frame, so keep the
+         // legacy flag off there until a frame-generation backend drives it.
+         const bool legacyFrameGeneration = frameGeneration && !renderer->interop_active();
+         frameGenerationEnabled = legacyFrameGeneration;
          if (log) {
             std::fprintf(log, "START backend=d3d11 click-through=default frame-queue=%s\n",
                renderer->frame_latency_limited() ? "2" : "default");
@@ -1297,7 +1343,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (outputHeight != 0 || frameGeneration) {
                std::fprintf(log, "OUTPUT upscale=%u framegen=%u\n", outputHeight, frameGeneration ? 1U : 0U);
             }
-            renderer->set_frame_generation(frameGeneration);
+            renderer->set_frame_generation(legacyFrameGeneration);
             renderer->set_display_refresh(refresh_interval_seconds(window));
             std::fflush(log);
          }

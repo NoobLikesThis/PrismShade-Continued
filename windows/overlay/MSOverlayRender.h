@@ -9,15 +9,27 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace prismshade::windows {
 
+class InteropPresenter;
+
 class OverlayRender {
    friend struct ColorRingTestAccess;
 public:
+   OverlayRender();
    ~OverlayRender();
-   bool initialize(HWND window, std::uint64_t adapter);
+   // `allowInterop` enables the D3D11->D3D12 present bridge when a companion
+   // flip-model swapchain can be created on the window. False keeps the D3D11
+   // bitblt swapchain path unchanged (tests, preview and check modes use it).
+   bool initialize(HWND window, std::uint64_t adapter, bool allowInterop = false);
+   // True when the D3D12 flip-model passthrough presenter is driving the window.
+   bool interop_active() const;
+   const char *presenter_backend() const;
+   const char *bridge_error() const;
    // `renderHeight` is the height the swap chain renders at. When it is larger
    // than the window, Present scales the result down to the window.
    bool resize(UINT width, UINT height, UINT renderHeight = 0);
@@ -274,6 +286,8 @@ private:
    void release_ring_color();
    bool ensure_postfx_targets();
    void reset_postfx_targets();
+   void draw_menu_to_ui();
+   void begin_interop_frame();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -281,6 +295,13 @@ private:
    Pointer<ID3D11Device> device_;
    Pointer<ID3D11DeviceContext> context_;
    Pointer<IDXGISwapChain1> swap_;
+   // D3D11->D3D12 passthrough presenter; null when the bridge is off or failed
+   // to initialize and swap_ is the D3D11 bitblt swapchain.
+   std::unique_ptr<InteropPresenter> presenter_;
+   std::string bridgeError_;
+   Pointer<ID3D11Texture2D> uiTarget_;
+   Pointer<ID3D11RenderTargetView> uiTargetView_;
+   bool interopPending_ = false;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;

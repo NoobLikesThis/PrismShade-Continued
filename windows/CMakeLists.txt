@@ -217,9 +217,9 @@ if(WIN32)
    target_link_libraries(prismshade-depth PRIVATE prismshade_windows_transport prismshade_windows_pipe gdi32 user32)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
-      overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
+      overlay/MSInteropPresenter.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
-      d3d11 dxgi d3dcompiler dwmapi)
+      d3d11 d3d12 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)
    # The offline renderer: a take back through the chain without the game. Its own
    # process, because the overlay is a Present hook - decode, resample, encode is
@@ -572,6 +572,15 @@ endif()
       prismshade_windows_warnings(prismshade_overlay_manual_test)
       add_test(NAME prismshade_overlay_manual COMMAND prismshade_overlay_manual_test)
       set_tests_properties(prismshade_overlay_manual PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE LABELS gpu)
+      # D3D11 -> D3D12 interop presenter bridge (slice 1, passthrough): shared
+      # textures + shared fences, flip-model swapchain, resize and teardown.
+      add_executable(prismshade_interop_bridge_test tests/MSInteropBridgeTest.cpp)
+      target_compile_features(prismshade_interop_bridge_test PRIVATE cxx_std_17)
+      target_link_libraries(prismshade_interop_bridge_test PRIVATE prismshade_overlay_render)
+      prismshade_windows_warnings(prismshade_interop_bridge_test)
+      add_test(NAME prismshade_interop_bridge COMMAND prismshade_interop_bridge_test)
+      set_tests_properties(prismshade_interop_bridge PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+         SKIP_RETURN_CODE 3 LABELS gpu)
       # Malformed-PE controls for the manual map: header bounds, the viewSize
       # clamps, the import walk, and the dump -> load round trip of the OM slots.
       add_executable(prismshade_loader_bounds_tests tests/MSLoaderBoundsTests.cpp

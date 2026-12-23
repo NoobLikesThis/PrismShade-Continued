@@ -22,6 +22,12 @@ namespace prismshade::windows {
 // between the swapchain being created and the first frame being drawn - the
 // point PrismShade held, and the only point where no frame is in flight.
 bool proxy_effects_init(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D11DeviceContext *context);
+// Same engine/menu setup for the D3D11->D3D12 presenter bridge, where the
+// overlay renders into shared ring targets and has no D3D11 swapchain. The
+// window is passed explicitly for the menu's input hooks and dimensions come
+// from the ring target.
+bool proxy_effects_init_window(HWND window, ID3D11Device *device, ID3D11DeviceContext *context,
+                               std::uint32_t width, std::uint32_t height);
 
 // Called once per Present, on the render thread. `depth` is the scene depth the
 // proxy scored this frame, or null when it has not found one.
