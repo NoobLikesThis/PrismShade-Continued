@@ -63,6 +63,36 @@ struct MotionVectorFrame {
    float previous_view_proj[16]{};
 };
 
+// 1 Hz diagnostics: why frames reset and whether the live stub camera's
+// matrices reproduce their own screen coordinates.
+struct MotionVectorDiagnostics {
+   std::uint64_t frames = 0;
+   std::uint64_t resets = 0;
+   std::uint64_t reset_first = 0;
+   std::uint64_t reset_resize = 0;
+   std::uint64_t reset_no_depth = 0;
+   std::uint64_t reset_no_camera = 0;
+   std::uint64_t reset_gap = 0;
+   std::uint64_t reset_teleport = 0;
+   std::uint64_t reset_angle = 0;
+   std::uint64_t reset_fov = 0;
+   std::uint64_t camera_valid_frames = 0;
+   std::uint64_t camera_missing_frames = 0;
+   std::uint64_t depth_missing_frames = 0;
+   std::uint64_t last_reset_sequence = 0;
+   std::uint64_t last_gap_ms = 0;
+   float last_translation = 0.0f;
+   float last_rotation_deg = 0.0f;
+   float last_fov_step_deg = 0.0f;
+   // Identity check against the real stub camera:
+   // maxabs(viewProj * invViewProj - I), and |prevUV-currUV| when previous ==
+   // current at screen centre, top-centre and skybox centre.
+   float identity_max_error = 0.0f;
+   float identity_center = 0.0f;
+   float identity_top = 0.0f;
+   float identity_sky = 0.0f;
+};
+
 bool build_camera_state(const CameraInput &input, std::uint64_t sequence, std::uint64_t timestamp_ms,
    CameraState &out);
 bool invert_matrix4(const float input[16], float output[16]);
@@ -82,16 +112,21 @@ public:
    // draws return the previous frame's inputs unchanged.
    MotionVectorFrame update(const CameraInput &input, bool new_colour, std::uint64_t sequence,
       std::uint64_t timestamp_ms, bool has_depth);
+   // Resize path: forces the next frame to reset and attributes it to resize.
+   void note_resize();
    void reset();
    const CameraState &current() const { return current_; }
    const CameraState &previous() const { return previous_; }
+   const MotionVectorDiagnostics &diagnostics() const { return diagnostics_; }
 private:
    CameraState current_{};
    CameraState previous_{};
    bool have_current_ = false;
+   bool pending_resize_ = false;
    MotionVectorFrame last_frame_{};
    bool have_last_frame_ = false;
    std::uint64_t last_timestamp_ms_ = 0;
+   MotionVectorDiagnostics diagnostics_{};
 };
 
 }  // namespace prismshade::windows

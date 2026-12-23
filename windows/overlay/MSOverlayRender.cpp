@@ -55,31 +55,42 @@ V vs(uint id : SV_VertexID) {
    return output;
 }
 struct P { float2 motion : SV_Target0; float depth : SV_Target1; };
+// Explicit row dot-products: no reliance on HLSL float4x4 constructor packing
+// or mul() order. Rows are the CPU row-major matrix rows (column-vector math).
+float4 mul_rows(float4 r0, float4 r1, float4 r2, float4 r3, float4 v) {
+   return float4(dot(r0, v), dot(r1, v), dot(r2, v), dot(r3, v));
+}
 P ps(V input) {
    P output;
    int2 pixel = int2(input.position.xy);
    float depth = params.z > 0.5 ? depthTexture.Load(int3(pixel, 0)) : 0.0;
+   if (!(depth == depth) || abs(depth) > 1000.0) depth = 0.0;
    output.depth = depth;
    output.motion = float2(0, 0);
    if (params.w > 0.5 || params.z < 0.5) return output;
    float2 uv = (float2(pixel) + 0.5) / float2(params.x, params.y);
    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-   float4x4 invVP = float4x4(currentInv0, currentInv1, currentInv2, currentInv3);
-   float4x4 prevVP = float4x4(previousVP0, previousVP1, previousVP2, previousVP3);
    float4 world;
    if (depth <= 1e-6) {
-      float4 direction = mul(invVP, float4(ndc, 0.0, 1.0));
+      float4 direction = mul_rows(currentInv0, currentInv1, currentInv2, currentInv3,
+         float4(ndc, 0.0, 1.0));
       world = float4(direction.xyz, 0.0);
    } else {
-      float4 homogeneous = mul(invVP, float4(ndc, depth, 1.0));
+      float4 homogeneous = mul_rows(currentInv0, currentInv1, currentInv2, currentInv3,
+         float4(ndc, depth, 1.0));
+      if (!(homogeneous.w > 1e-6) || !(homogeneous.w < 1e6)) return output;
       world = float4(homogeneous.xyz / homogeneous.w, 1.0);
    }
-   float4 prevClip = mul(prevVP, world);
-   if (prevClip.w > 1e-6) {
-      float2 prevNdc = prevClip.xy / prevClip.w;
-      float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-      output.motion = prevUv - uv;
-   }
+   float4 prevClip = mul_rows(previousVP0, previousVP1, previousVP2, previousVP3, world);
+   if (!(prevClip.w > 1e-6)) return output;
+   float2 prevNdc = prevClip.xy / prevClip.w;
+   float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+   float2 motion = prevUv - uv;
+   // Reject non-finite reprojections and extreme jumps: a NaN here would turn
+   // debug pixels black/undefined and poison downstream frame-generation.
+   if (!(motion.x == motion.x) || !(motion.y == motion.y)
+       || abs(motion.x) > 1000.0 || abs(motion.y) > 1000.0) return output;
+   output.motion = clamp(motion, float2(-4.0, -4.0), float2(4.0, 4.0));
    return output;
 }
 )";
@@ -694,7 +705,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    }
    // A resize invalidates the previous camera/MV frame: the first frame after
    // it must reset history rather than reproject across the size change.
-   cameraHistory_.reset();
+   cameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
    // The engine runtime and the addon cache views of back-buffer 0; DXGI refuses
    // ResizeBuffers while any of them are alive. Release them before the swap chain.

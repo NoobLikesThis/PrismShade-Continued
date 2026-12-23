@@ -133,6 +133,7 @@ private:
    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
    Microsoft::WRL::ComPtr<ID3D12Fence> idleFence_;
    std::uint64_t idleValue_ = 0;
+   std::array<std::uint64_t, kBackBuffers> backbufferFence_{};
    HANDLE event_ = nullptr;
    HWND window_ = nullptr;
    UINT width_ = 0;

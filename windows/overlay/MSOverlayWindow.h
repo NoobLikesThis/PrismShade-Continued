@@ -34,6 +34,11 @@ bool target_frame_bounds(HWND target, RECT &bounds);
 // treats one as another app hides itself mid-game.
 bool window_shown_to_user(HWND window);
 bool configure_overlay_window(HWND window);
+// Adds or removes WS_EX_LAYERED. The D3D12 flip-model bridge strips it (layered
+// flip-model presentation flickers/black-frames under DWM) and keeps
+// WS_EX_TRANSPARENT | WS_EX_NOACTIVATE with forwarded mouse input; the D3D11
+// bitblt fallback restores the layered window.
+bool set_overlay_layered(HWND window, bool layered);
 bool set_overlay_editing(HWND window, bool editing);
 bool align_overlay_window(HWND window, const RECT &bounds, bool show);
 

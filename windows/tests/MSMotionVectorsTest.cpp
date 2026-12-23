@@ -392,23 +392,41 @@ void test_camera_history()
       true, 7, 2016, true);
    require(snap.reset, "camera rotation snap resets");
 
-   // Missing camera resets and keeps the next valid frame a reset too.
+   // A single missing camera frame resets that frame only; the next valid
+   // frame within the gap window resumes without a second reset flash.
    CameraInput missing{};
    missing.valid = false;
    MotionVectorFrame lost = history.update(missing, true, 8, 2024, true);
    require(lost.reset && !lost.current_valid, "missing camera resets");
-   MotionVectorFrame recovered = history.update(camera_input(look_pose(100.0f, 0.0f, 0.0f, 1.6f, 0.0f)),
-      true, 9, 2032, true);
-   require(recovered.reset, "first valid camera after missing data resets");
-
-   // Explicit reset (resize path) forces the next frame to reset.
+   const Pose recovered_pose = look_pose(100.0f, 0.0f, 0.0f, 1.6f, 0.0f);
+   MotionVectorFrame recovered = history.update(camera_input(recovered_pose), true, 9, 2032, true);
+   require(!recovered.reset, "brief camera drop does not reset twice");
+   require(recovered.previous_valid, "previous camera survives a brief drop");
    MotionVectorFrame steady = history.update(camera_input(look_pose(100.01f, 0.0f, 0.0f, 1.601f, 0.0f)),
       true, 10, 2040, true);
    require(!steady.reset, "small motion after recovery does not reset");
-   history.reset();
-   MotionVectorFrame after_reset = history.update(camera_input(look_pose(100.02f, 0.0f, 0.0f, 1.602f, 0.0f)),
-      true, 11, 2048, true);
+
+   // A missing camera that lasts past the frame gap resets when it returns.
+   MotionVectorFrame lost_short = history.update(missing, true, 11, 2100, true);
+   require(lost_short.reset, "missing camera frame resets");
+   MotionVectorFrame lost_long = history.update(missing, true, 12, 2300, true);
+   require(lost_long.reset, "long missing camera resets");
+   MotionVectorFrame after_long_gap = history.update(camera_input(look_pose(100.02f, 0.0f, 0.0f, 1.602f, 0.0f)),
+      true, 13, 2320, true);
+   require(after_long_gap.reset, "camera returning after a long gap resets");
+
+   // Explicit reset (resize path) forces the next frame to reset and is
+   // attributed to resize rather than first frame.
+   const std::uint64_t resize_before = history.diagnostics().reset_resize;
+   history.note_resize();
+   MotionVectorFrame after_reset = history.update(camera_input(look_pose(100.03f, 0.0f, 0.0f, 1.603f, 0.0f)),
+      true, 14, 2328, true);
    require(after_reset.reset, "resize/history reset forces reset");
+   require(history.diagnostics().reset_resize == resize_before + 1, "resize reset reason counted");
+   require(history.diagnostics().identity_max_error < 1e-3f, "live camera identity error small");
+   require(history.diagnostics().identity_center < 1e-4f
+      && history.diagnostics().identity_top < 1e-4f
+      && history.diagnostics().identity_sky < 1e-4f, "identity reprojection is zero");
 }
 
 }  // namespace

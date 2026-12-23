@@ -58,6 +58,11 @@ static bool inputChordChanged = false;
 static bool addonControlsInput = false;
 static bool inputHotkeyRegistered = false;
 static bool inputFailureLogged = false;
+// True while the D3D12 bridge owns a non-layered window. Mouse messages hit
+// the overlay and are forwarded to the game client coordinates (the overlay is
+// aligned 1:1 with the game's client area), so click-through survives without
+// WS_EX_LAYERED.
+static bool bridgeWindowMode = false;
 static UINT overlayMessage = 0;
 // One take at a time; started and stopped from the menu.
 static Recorder recorder;
@@ -720,7 +725,17 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
       return 0;
    }
    if (message == WM_ERASEBKGND && targetPid != 0) return 1;
-   if (message == WM_NCHITTEST && targetPid != 0 && !editing) return HTTRANSPARENT;
+   if (bridgeWindowMode && !editing && targetPid != 0 && targetWindow != nullptr
+       && message >= WM_MOUSEFIRST && message <= WM_MOUSELAST) {
+      // Non-layered transparent windows do not cross-process pass mouse input
+      // through on modern Windows; forward the same client/screen coordinates
+      // to the game (overlay bounds == target client bounds).
+      (void)PostMessageW(targetWindow, message, key, data);
+      return 0;
+   }
+   if (message == WM_NCHITTEST && targetPid != 0 && !editing) {
+      return bridgeWindowMode ? HTCLIENT : HTTRANSPARENT;
+   }
    if (message == WM_MOUSEACTIVATE && targetPid != 0 && !editing) return MA_NOACTIVATE;
    return DefWindowProcW(window, message, key, data);
 }
@@ -1231,13 +1246,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fflush(log);
          }
          const bool bridgeAllow = hostEngine && !preview && !check && bridge_requested();
+         // Flip-model presentation flickers/black-frames on a layered window
+         // under DWM; strip WS_EX_LAYERED for the bridge and restore it below
+         // if the D3D11 bitblt fallback takes over.
+         if (bridgeAllow) (void)set_overlay_layered(window, false);
          if (!renderer->initialize(window, adapter, bridgeAllow) || (preview && !renderer->preview())) {
             std::fprintf(log, "ERROR D3D11 overlay initialization HRESULT=0x%08lx\n", static_cast<unsigned long>(renderer->last_result()));
             control.report(ControlStage::Failed, static_cast<DWORD>(renderer->last_result()));
             fatal = true;
             break;
          }
+         bridgeWindowMode = bridgeAllow && renderer->interop_active();
          if (!renderer->interop_active()) {
+            if (bridgeAllow) (void)set_overlay_layered(window, true);
             if (bridgeAllow && log) {
                std::fprintf(log, "BRIDGE fallback=d3d11 error=%s\n", renderer->bridge_error());
             }
@@ -1245,8 +1266,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             UINT bridgeWidth = 0;
             UINT bridgeHeight = 0;
             renderer->present_size(bridgeWidth, bridgeHeight);
-            std::fprintf(log, "BRIDGE active backend=%s size=%ux%u\n", renderer->presenter_backend(),
-               bridgeWidth, bridgeHeight);
+            std::fprintf(log, "BRIDGE active backend=%s size=%ux%u layered=%u input=%s\n",
+               renderer->presenter_backend(), bridgeWidth, bridgeHeight, 0U,
+               bridgeWindowMode ? "forwarded" : "layered");
          }
          if (hostEngine && engineModule != nullptr) {
             using InitFn = int (*)(void *, void *, void *);
@@ -2370,6 +2392,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                renderer->frame_generation_active() ? 1U : 0U,
                renderer->paired_depth_ready() ? 1U : 0U,
                renderer->depth_sampled_last_draw() ? 1U : 0U);
+            if (renderer->interop_active()) {
+               const MotionVectorDiagnostics &mvd = renderer->motion_vector_diagnostics();
+               std::fprintf(log,
+                  "MV enabled=%u debug=%u underui=%u frames=%llu resets=%llu first=%llu resize=%llu "
+                  "no_depth=%llu no_camera=%llu gap=%llu teleport=%llu angle=%llu fov=%llu "
+                  "valid=%llu cam_missing=%llu depth_missing=%llu last_seq=%llu dt=%llums "
+                  "dist=%.3f angle=%.3f fov=%.3f id_err=%.6g id_center=%.6g id_top=%.6g id_sky=%.6g\n",
+                  (frameGeneration || mvDebug) ? 1U : 0U, mvDebug ? 1U : 0U,
+                  renderer->under_ui_active() ? 1U : 0U,
+                  static_cast<unsigned long long>(mvd.frames),
+                  static_cast<unsigned long long>(mvd.resets),
+                  static_cast<unsigned long long>(mvd.reset_first),
+                  static_cast<unsigned long long>(mvd.reset_resize),
+                  static_cast<unsigned long long>(mvd.reset_no_depth),
+                  static_cast<unsigned long long>(mvd.reset_no_camera),
+                  static_cast<unsigned long long>(mvd.reset_gap),
+                  static_cast<unsigned long long>(mvd.reset_teleport),
+                  static_cast<unsigned long long>(mvd.reset_angle),
+                  static_cast<unsigned long long>(mvd.reset_fov),
+                  static_cast<unsigned long long>(mvd.camera_valid_frames),
+                  static_cast<unsigned long long>(mvd.camera_missing_frames),
+                  static_cast<unsigned long long>(mvd.depth_missing_frames),
+                  static_cast<unsigned long long>(mvd.last_reset_sequence),
+                  static_cast<unsigned long long>(mvd.last_gap_ms),
+                  mvd.last_translation, mvd.last_rotation_deg, mvd.last_fov_step_deg,
+                  mvd.identity_max_error, mvd.identity_center, mvd.identity_top, mvd.identity_sky);
+            }
             std::fflush(log);
          }
       }

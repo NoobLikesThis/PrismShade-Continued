@@ -37,6 +37,10 @@ public:
    void set_camera(const float world_to_view[12], float projection_x, float projection_y,
       float near_plane, float vertical_fov_radians, float aspect, bool valid);
    const MotionVectorFrame &motion_vector_frame() const { return mvFrame_; }
+   const MotionVectorDiagnostics &motion_vector_diagnostics() const
+   {
+      return cameraHistory_.diagnostics();
+   }
    // `renderHeight` is the height the swap chain renders at. When it is larger
    // than the window, Present scales the result down to the window.
    bool resize(UINT width, UINT height, UINT renderHeight = 0);

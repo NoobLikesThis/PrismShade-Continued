@@ -5794,7 +5794,10 @@ static void camera_service(ID3D11DepthStencilView *depth, UINT count,
    lastTick = now;
    float values[17];
    if (!camera_capture(values)) {
-      camera_publish(base, size, nullptr, false);
+      // A single torn/rejected view-matrix read must not flip the published
+      // block to invalid and back (that reads as a camera-reset flash). Leave
+      // the last valid block in place; the overlay's 500 ms freshness check
+      // still drops a camera that stays unavailable.
       return;
    }
    camera_publish(base, size, values, true);

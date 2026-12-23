@@ -152,12 +152,31 @@ bool window_shown_to_user(HWND window)
 
 bool configure_overlay_window(HWND window)
 {
+   // The D3D12 flip-model bridge runs non-layered (flip output and layered
+   // attributes do not compose cleanly); nothing to configure there.
+   if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_LAYERED) == 0) return true;
    // Opaque, with no frame extended into the client area: each draw covers the
    // whole game frame, and the effects PrismShade runs over it do not keep the
    // alpha channel at one (a pass returning three components leaves it
    // undefined). A window whose per-pixel alpha DWM honored would mix the
    // live game, a frame ahead, under the shaded frame as a ghost.
    return SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) != FALSE;
+}
+
+bool set_overlay_layered(HWND window, bool layered)
+{
+   if (window == nullptr) return false;
+   LONG_PTR style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+   const bool present = (style & WS_EX_LAYERED) != 0;
+   if (present != layered) {
+      style = layered ? (style | WS_EX_LAYERED)
+                      : (style & ~static_cast<LONG_PTR>(WS_EX_LAYERED));
+      SetLastError(ERROR_SUCCESS);
+      if (SetWindowLongPtrW(window, GWL_EXSTYLE, style) == 0 && GetLastError() != ERROR_SUCCESS) return false;
+      if (!SetWindowPos(window, nullptr, 0, 0, 0, 0,
+             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED)) return false;
+   }
+   return !layered || SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA) != FALSE;
 }
 
 bool set_overlay_editing(HWND window, bool editing)

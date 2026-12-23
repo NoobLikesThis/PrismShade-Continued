@@ -233,6 +233,12 @@ void CameraHistory::reset()
    last_timestamp_ms_ = 0;
 }
 
+void CameraHistory::note_resize()
+{
+   pending_resize_ = true;
+   reset();
+}
+
 MotionVectorFrame CameraHistory::update(const CameraInput &input, bool new_colour,
    std::uint64_t sequence, std::uint64_t timestamp_ms, bool has_depth)
 {
@@ -242,27 +248,47 @@ MotionVectorFrame CameraHistory::update(const CameraInput &input, bool new_colou
    frame.has_depth = has_depth;
    CameraState next;
    const bool built = build_camera_state(input, sequence, timestamp_ms, next);
+   ++diagnostics_.frames;
+   if (!has_depth) ++diagnostics_.depth_missing_frames;
    if (!built) {
-      // Missing or implausible camera: reset this frame and force the next
-      // valid camera to reset as well instead of reprojecting across the gap.
+      // Missing or implausible camera: reset this frame, but keep the last
+      // valid camera so a one-frame torn read does not force a second reset
+      // when the camera returns (a longer gap still resets below).
+      ++diagnostics_.camera_missing_frames;
+      ++diagnostics_.reset_no_camera;
+      ++diagnostics_.resets;
+      diagnostics_.last_reset_sequence = sequence;
       frame.reset = true;
       frame.current_valid = false;
-      frame.previous_valid = false;
-      previous_ = current_;
-      current_ = CameraState{};
-      have_current_ = false;
-      last_timestamp_ms_ = timestamp_ms;
+      frame.previous_valid = have_current_;
+      for (int index = 0; index < 16; ++index) {
+         frame.current_inv_view_proj[index] = current_.inv_view_proj[index];
+         frame.previous_view_proj[index] = current_.view_proj[index];
+      }
       last_frame_ = frame;
       have_last_frame_ = true;
       return frame;
    }
+   ++diagnostics_.camera_valid_frames;
 
    const bool have_previous = have_current_;
    bool reset = false;
-   if (!have_previous) reset = true;
-   if (!has_depth) reset = true;
+   if (!have_previous) {
+      if (pending_resize_) ++diagnostics_.reset_resize;
+      else ++diagnostics_.reset_first;
+      reset = true;
+   }
+   pending_resize_ = false;
+   if (!has_depth) {
+      ++diagnostics_.reset_no_depth;
+      reset = true;
+   }
    if (have_previous && timestamp_ms >= last_timestamp_ms_
-       && timestamp_ms - last_timestamp_ms_ > kCameraMaxFrameGapMs) reset = true;
+       && timestamp_ms - last_timestamp_ms_ > kCameraMaxFrameGapMs) {
+      ++diagnostics_.reset_gap;
+      diagnostics_.last_gap_ms = timestamp_ms - last_timestamp_ms_;
+      reset = true;
+   }
    if (have_previous && !previous_.valid) reset = true;
    if (have_previous && current_.valid) {
       const float dx = next.position[0] - current_.position[0];
@@ -274,12 +300,58 @@ MotionVectorFrame CameraHistory::update(const CameraInput &input, bool new_colou
       const float rotation = std::max(std::acos(back_dot), std::acos(right_dot)) * 180.0f / kPi;
       const float fov_step = std::fabs(next.input.vertical_fov_radians
          - current_.input.vertical_fov_radians) * 180.0f / kPi;
-      if (translation > kCameraMaxTranslationStep
-          || rotation > kCameraMaxRotationStepDegrees
-          || fov_step > kCameraMaxFovStepDegrees) reset = true;
+      diagnostics_.last_translation = translation;
+      diagnostics_.last_rotation_deg = rotation;
+      diagnostics_.last_fov_step_deg = fov_step;
+      if (translation > kCameraMaxTranslationStep) {
+         ++diagnostics_.reset_teleport;
+         reset = true;
+      }
+      if (rotation > kCameraMaxRotationStepDegrees) {
+         ++diagnostics_.reset_angle;
+         reset = true;
+      }
+      if (fov_step > kCameraMaxFovStepDegrees) {
+         ++diagnostics_.reset_fov;
+         reset = true;
+      }
    }
 
+   // Live identity check: the stub's own camera matrices must invert and
+   // reproduce the current screen coordinates when previous == current.
+   float product[16]{};
+   multiply4(next.view_proj, next.inv_view_proj, product);
+   float max_error = 0.0f;
+   for (int row = 0; row < 4; ++row) {
+      for (int column = 0; column < 4; ++column) {
+         const float expected = row == column ? 1.0f : 0.0f;
+         max_error = std::max(max_error, std::fabs(product[row * 4 + column] - expected));
+      }
+   }
+   diagnostics_.identity_max_error = max_error;
+   MotionVectorFrame identity{};
+   identity.reset = false;
+   identity.has_depth = true;
+   identity.current_valid = true;
+   identity.previous_valid = true;
+   for (int index = 0; index < 16; ++index) {
+      identity.current_inv_view_proj[index] = next.inv_view_proj[index];
+      identity.previous_view_proj[index] = next.view_proj[index];
+   }
+   float mv_x = 0.0f;
+   float mv_y = 0.0f;
+   motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.1f, mv_x, mv_y);
+   diagnostics_.identity_center = std::sqrt(mv_x * mv_x + mv_y * mv_y);
+   motion_vector_for_pixel(identity, 0.5f, 0.1f, 0.1f, mv_x, mv_y);
+   diagnostics_.identity_top = std::sqrt(mv_x * mv_x + mv_y * mv_y);
+   motion_vector_for_pixel(identity, 0.5f, 0.5f, 0.0f, mv_x, mv_y);
+   diagnostics_.identity_sky = std::sqrt(mv_x * mv_x + mv_y * mv_y);
+
    frame.reset = reset;
+   if (reset) {
+      ++diagnostics_.resets;
+      diagnostics_.last_reset_sequence = sequence;
+   }
    frame.current_valid = true;
    frame.previous_valid = have_previous;
    for (int index = 0; index < 16; ++index) {

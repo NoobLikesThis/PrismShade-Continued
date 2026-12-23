@@ -25,23 +25,29 @@ float4 vs(uint id : SV_VertexID) : SV_Position {
 float4 ps(float4 position : SV_Position) : SV_Target {
    int2 pixel = int2(position.xy);
    float3 colour = scene.Load(int3(pixel, 0)).rgb;
+   float4 overlay = ui.Load(int3(pixel, 0));
+   float3 finalColour = colour;
    if (flags.x > 0.5f) {
       // PRISMSHADE_MV_DEBUG visualization. R/G = flow (0.5 neutral; +X right,
       // +Y down: prevUV - currUV, amplified), B = depth indicator (0.25 sky,
       // brighter as depth nears 1; black when no valid paired depth), and a
       // magenta wash when the frame is a camera/resize/missing-data reset.
       float2 mv = motion.Load(int3(pixel, 0));
+      if (!(mv.x == mv.x) || !(mv.y == mv.y) || abs(mv.x) > 16.0f || abs(mv.y) > 16.0f) {
+         mv = float2(0.0f, 0.0f);
+      }
       float depth = depthTex.Load(int3(pixel, 0));
+      if (!(depth == depth) || abs(depth) > 1000.0f) depth = 0.0f;
       float2 flow = saturate(mv * flags.w + 0.5f);
       float depthTint = flags.z > 0.5f ? lerp(0.25f, 0.65f, saturate(depth)) : 0.0f;
       float3 vis = float3(flow.x, flow.y, depthTint);
       if (flags.y > 0.5f) vis = float3(1.0f, 0.0f, 1.0f);
-      return float4(lerp(colour, vis, 0.82f), 1.0f);
+      finalColour = lerp(colour, vis, 0.82f);
    }
-   float4 overlay = ui.Load(int3(pixel, 0));
    // The UI target is premultiplied by ImGui's source-alpha blend into a
-   // transparent cleared texture, so the standard over operator applies.
-   return float4(overlay.rgb + colour * (1.0f - saturate(overlay.a)), 1.0f);
+   // transparent cleared texture, so the standard over operator applies. The
+   // menu stays visible in MV debug mode too.
+   return float4(overlay.rgb + finalColour * (1.0f - saturate(overlay.a)), 1.0f);
 }
 )";
 
@@ -635,16 +641,21 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
       fail("D3D12 previous frame did not complete");
       return E_FAIL;
    }
-   const HRESULT resetAllocator = slot.allocator->Reset();
-   if (FAILED(resetAllocator)) return resetAllocator;
-   const HRESULT resetList = slot.list->Reset(slot.allocator.Get(), pipeline_.Get());
-   if (FAILED(resetList)) return resetList;
-
    const UINT backbufferIndex = swap_->GetCurrentBackBufferIndex();
    if (backbufferIndex >= kBackBuffers) {
       fail("swapchain returned an out-of-range backbuffer index");
       return E_FAIL;
    }
+   // Never start writing a backbuffer the GPU is still presenting/rendering,
+   // even if ring-slot and backbuffer indices ever drift apart.
+   if (!wait_cpu(idleFence_.Get(), backbufferFence_[backbufferIndex])) {
+      fail("D3D12 backbuffer previous use did not complete");
+      return E_FAIL;
+   }
+   const HRESULT resetAllocator = slot.allocator->Reset();
+   if (FAILED(resetAllocator)) return resetAllocator;
+   const HRESULT resetList = slot.list->Reset(slot.allocator.Get(), pipeline_.Get());
+   if (FAILED(resetList)) return resetList;
    ID3D12GraphicsCommandList *list = slot.list.Get();
 
    D3D12_RESOURCE_BARRIER before[3] = {
@@ -704,6 +715,7 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, bool w
    const std::uint64_t idle = ++idleValue_;
    const HRESULT idleSignal = queue_->Signal(idleFence_.Get(), idle);
    slot.submitted = idle;
+   backbufferFence_[backbufferIndex] = idle;
    if (FAILED(fenceSignal) || FAILED(idleSignal)) {
       fail("D3D12 fence signal failed");
       return FAILED(fenceSignal) ? fenceSignal : idleSignal;
