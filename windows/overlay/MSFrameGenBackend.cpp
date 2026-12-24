@@ -466,6 +466,154 @@ bool apply_dlssg_focus_patch(std::string *error)
    return true;
 }
 
+constexpr std::uint8_t kNvngxMfgGatePattern[] = {
+   0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00,
+   0x0f, 0x8c, 0x9c, 0x00, 0x00, 0x00,
+   0xbf, 0x05, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kNvngxMfgGatePatchedPattern[] = {
+   0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00,
+   0x90, 0x90, 0x90, 0x90, 0x90, 0x90,
+   0xbf, 0x05, 0x00, 0x00, 0x00};
+constexpr std::uint8_t kNvngxMfgValidatorPattern[] = {
+   0x3d, 0xb0, 0x01, 0x00, 0x00, 0x0f, 0x93, 0xc0, 0x88, 0x47, 0x28};
+constexpr std::uint8_t kNvngxMfgValidatorPatchedPattern[] = {
+   0x3d, 0xb0, 0x01, 0x00, 0x00, 0xb0, 0x01, 0x90, 0x88, 0x47, 0x28};
+
+bool should_force_nvngx_mfg(const DXGI_ADAPTER_DESC &desc, bool &explicitSetting)
+{
+   wchar_t value[32]{};
+   const DWORD length = GetEnvironmentVariableW(L"PRISMSHADE_DLSSG_FORCE_MFG",
+      value, static_cast<DWORD>(std::size(value)));
+   if (length > 0 && length < std::size(value)) {
+      const std::wstring setting = to_lower_copy(value);
+      explicitSetting = true;
+      return !(setting == L"0" || setting == L"off" || setting == L"false" || setting == L"no");
+   }
+   explicitSetting = false;
+   const std::wstring name = to_lower_copy(desc.Description);
+   return name.find(L"rtx 40") != std::wstring::npos;
+}
+
+// nvngx_dlssg has two Blackwell predicates: PopulateParameters gates
+// DLSSG.MultiFrameCountMax (cmp arch, 0x1b0; jl max=1; else max=5), and
+// EndpointCore::Create sets m_bMultiFrameSupported with cmp eax,0x1b0;
+// setae al. Ada/RTX 40 canonicalises to 0x190 and fails both; its sm_89 SASS
+// and PTX kernels are present. Patch both predicates only, leaving the backend
+// arch value at 0x190 so model/kernel selection stays on the SM89 path.
+bool apply_nvngx_mfg_patch(HMODULE module, std::string *error)
+{
+   if (module == nullptr) {
+      if (error != nullptr) *error = "nvngx_dlssg.dll module is null";
+      return false;
+   }
+   const auto *base = reinterpret_cast<const std::uint8_t *>(module);
+   const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(base);
+   if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
+       || dos->e_lfanew > 0x100000) {
+      if (error != nullptr) *error = "nvngx_dlssg.dll has no valid DOS header";
+      return false;
+   }
+   const auto *nt = reinterpret_cast<const IMAGE_NT_HEADERS64 *>(base + dos->e_lfanew);
+   if (nt->Signature != IMAGE_NT_SIGNATURE
+       || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+      if (error != nullptr) *error = "nvngx_dlssg.dll is not a PE32+ image";
+      return false;
+   }
+   const std::size_t imageSize = nt->OptionalHeader.SizeOfImage;
+   if (imageSize < 0x1000 || imageSize > 128u * 1024u * 1024u) {
+      if (error != nullptr) *error = "nvngx_dlssg.dll image size is out of range";
+      return false;
+   }
+   std::size_t patchedAt = 0;
+   if (count_pattern(base, imageSize, kNvngxMfgGatePatchedPattern,
+          sizeof(kNvngxMfgGatePatchedPattern), &patchedAt) != 1) {
+      std::size_t branchOffset = 0;
+      if (!find_nvngx_mfg_gate_patch_offset(base, imageSize, &branchOffset)) {
+         if (error != nullptr) {
+            *error = "nvngx_dlssg.dll multi-frame architecture pattern was not found exactly once";
+         }
+         return false;
+      }
+      std::uint8_t *branch = const_cast<std::uint8_t *>(base + branchOffset);
+      if (branch[0] != 0x0f || branch[1] != 0x8c) {
+         if (error != nullptr) *error = "nvngx_dlssg.dll multi-frame branch bytes changed";
+         return false;
+      }
+      DWORD previous = 0;
+      if (!VirtualProtect(branch, 6, PAGE_EXECUTE_READWRITE, &previous)) {
+         if (error != nullptr) {
+            *error = "VirtualProtect failed on nvngx_dlssg.dll multi-frame branch";
+         }
+         return false;
+      }
+      std::memset(branch, 0x90, 6);
+      DWORD restored = 0;
+      (void)VirtualProtect(branch, 6, previous, &restored);
+      FlushInstructionCache(GetCurrentProcess(), branch, 6);
+   }
+   // EndpointCore::Create sets m_bMultiFrameSupported with
+   // `cmp eax, 0x1b0; setae al; mov [rdi+0x28], al`. The validator reads that
+   // flag and rejects count/index >1 when it is zero. Force the flag true while
+   // leaving the backend arch value (and SM=89 model selection) untouched.
+   if (count_pattern(base, imageSize, kNvngxMfgValidatorPatchedPattern,
+          sizeof(kNvngxMfgValidatorPatchedPattern), &patchedAt) != 1) {
+      std::size_t validatorOffset = 0;
+      if (count_pattern(base, imageSize, kNvngxMfgValidatorPattern,
+             sizeof(kNvngxMfgValidatorPattern), &validatorOffset) != 1) {
+         if (error != nullptr) {
+            *error = "nvngx_dlssg.dll multi-frame validator pattern was not found exactly once";
+         }
+         return false;
+      }
+      std::uint8_t *validator = const_cast<std::uint8_t *>(base + validatorOffset + 5);
+      if (validator[0] != 0x0f || validator[1] != 0x93 || validator[2] != 0xc0) {
+         if (error != nullptr) *error = "nvngx_dlssg.dll multi-frame validator bytes changed";
+         return false;
+      }
+      DWORD previous = 0;
+      if (!VirtualProtect(validator, 3, PAGE_EXECUTE_READWRITE, &previous)) {
+         if (error != nullptr) {
+            *error = "VirtualProtect failed on nvngx_dlssg.dll multi-frame validator";
+         }
+         return false;
+      }
+      validator[0] = 0xb0;   // mov al, 1
+      validator[1] = 0x01;
+      validator[2] = 0x90;   // nop
+      DWORD restored = 0;
+      (void)VirtualProtect(validator, 3, previous, &restored);
+      FlushInstructionCache(GetCurrentProcess(), validator, 3);
+   }
+   return true;
+}
+
+// Preload the NGX feature DLL before slInit so its patched capability query is
+// what sl.dlss_g sees when it seeds ctx+0x460C during plugin startup.
+bool preload_and_patch_nvngx_mfg(const std::filesystem::path &pluginDir,
+   std::string *error)
+{
+   HMODULE module = GetModuleHandleW(L"nvngx_dlssg.dll");
+   if (module == nullptr) {
+      const std::filesystem::path path = pluginDir / L"nvngx_dlssg.dll";
+      std::error_code ec;
+      if (!std::filesystem::exists(path, ec)) {
+         if (error != nullptr) *error = "nvngx_dlssg.dll is not present in " + pluginDir.string();
+         return false;
+      }
+      module = LoadLibraryW(path.c_str());
+      if (module == nullptr) {
+         if (error != nullptr) {
+            char text[128]{};
+            std::snprintf(text, sizeof(text), "LoadLibraryW(nvngx_dlssg.dll) failed error=%lu",
+               GetLastError());
+            *error = text;
+         }
+         return false;
+      }
+   }
+   return apply_nvngx_mfg_patch(module, error);
+}
+
 class DlssGBackend final : public IFrameGenBackend {
 public:
    explicit DlssGBackend(std::filesystem::path pluginDirectory)
@@ -493,6 +641,11 @@ public:
          if (reason != nullptr) {
             *reason = "Streamline DLLs not found in " + pluginDir_.string();
          }
+         return false;
+      }
+      DXGI_ADAPTER_DESC desc{};
+      if (FAILED(adapter->GetDesc(&desc))) {
+         if (reason != nullptr) *reason = "adapter GetDesc failed";
          return false;
       }
 
@@ -523,6 +676,19 @@ public:
       pref.projectId = "d4e8d2a1-7a5b-4a8e-9b2e-6d8c3a9f2c11";
       pref.renderAPI = sl::RenderAPI::eD3D12;
 
+      bool mfgExplicit = false;
+      const bool forceMfg = should_force_nvngx_mfg(desc, mfgExplicit);
+      std::string mfgError;
+      if (forceMfg) {
+         if (preload_and_patch_nvngx_mfg(pluginDir_, &mfgError)) {
+            mfgOverrideApplied_ = true;
+         } else if (mfgExplicit) {
+            if (reason != nullptr) *reason = "DLSS-G MFG override failed: " + mfgError;
+            api_.unload();
+            return false;
+         }
+      }
+
       const sl::Result initRes = api_.slInit(pref, sl::kSDKVersion);
       if (initRes != sl::Result::eOk) {
          if (reason != nullptr) {
@@ -533,12 +699,6 @@ public:
       }
       slInitialized_ = true;
 
-      DXGI_ADAPTER_DESC desc{};
-      if (FAILED(adapter->GetDesc(&desc))) {
-         if (reason != nullptr) *reason = "adapter GetDesc failed";
-         shutdown();
-         return false;
-      }
       sl::AdapterInfo adapterInfo{};
       adapterInfo.deviceLUID = reinterpret_cast<uint8_t *>(&desc.AdapterLuid);
       adapterInfo.deviceLUIDSizeInBytes = sizeof(LUID);
@@ -564,6 +724,7 @@ public:
 
       initialized_ = true;
       detail_ = dlaaSupported_ ? "supported+dlaa" : "supported";
+      if (mfgOverrideApplied_) detail_ += "+mfg-force";
       return true;
    }
 
@@ -1011,6 +1172,7 @@ public:
       dlaaActiveThisFrame_ = false;
       standaloneDlaaActive_ = false;
       constantsSetThisFrame_ = false;
+      mfgOverrideApplied_ = false;
       currentToken_ = nullptr;
    }
 
@@ -1068,6 +1230,7 @@ private:
    bool dlaaActiveThisFrame_ = false;
    bool standaloneDlaaActive_ = false;
    bool constantsSetThisFrame_ = false;
+   bool mfgOverrideApplied_ = false;
    bool vsyncSupported_ = false;
    std::uint32_t maxFramesToGenerate_ = 0;
    std::uint32_t currentNumToGenerate_ = 1;
@@ -1677,6 +1840,32 @@ bool find_dlssg_focus_gate_patch_offset(const std::uint8_t *image, std::size_t i
       return false;
    }
    *branchOffset = at + 8;
+   return true;
+}
+
+bool find_nvngx_mfg_gate_patch_offset(const std::uint8_t *image, std::size_t imageSize,
+   std::size_t *branchOffset)
+{
+   if (branchOffset == nullptr) return false;
+   std::size_t at = 0;
+   if (count_pattern(image, imageSize, kNvngxMfgGatePattern,
+          sizeof(kNvngxMfgGatePattern), &at) != 1) {
+      return false;
+   }
+   *branchOffset = at + 6;
+   return true;
+}
+
+bool find_nvngx_mfg_validator_patch_offset(const std::uint8_t *image,
+   std::size_t imageSize, std::size_t *branchOffset)
+{
+   if (branchOffset == nullptr) return false;
+   std::size_t at = 0;
+   if (count_pattern(image, imageSize, kNvngxMfgValidatorPattern,
+          sizeof(kNvngxMfgValidatorPattern), &at) != 1) {
+      return false;
+   }
+   *branchOffset = at + 5;
    return true;
 }
 

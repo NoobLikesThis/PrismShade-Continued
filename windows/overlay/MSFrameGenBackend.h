@@ -169,4 +169,17 @@ std::filesystem::path default_framegen_plugin_dir();
 bool find_dlssg_focus_gate_patch_offset(const std::uint8_t *image, std::size_t imageSize,
    std::size_t *branchOffset);
 
+// Locates the NVIDIA NGX DLSS-G device-architecture gate in nvngx_dlssg.dll
+// (`cmp ebp, 0x1b0; jl fallback_to_max_1; mov edi, 5`). Returns the offset of
+// the 0F 8C opcode pair so the runtime can bypass the Ada/RTX-40 cap when MFR
+// override is requested. Exposed for the unit test.
+bool find_nvngx_mfg_gate_patch_offset(const std::uint8_t *image, std::size_t imageSize,
+   std::size_t *branchOffset);
+
+// Locates the second NGX DLSS-G multi-frame gate in nvngx_dlssg.dll
+// (`cmp eax, 0x1b0; setae al; mov [rdi+0x28], al`). Returns the offset of the
+// 0F 93 C0 pair so the runtime can force m_bMultiFrameSupported true on Ada.
+bool find_nvngx_mfg_validator_patch_offset(const std::uint8_t *image,
+   std::size_t imageSize, std::size_t *branchOffset);
+
 }  // namespace prismshade::windows

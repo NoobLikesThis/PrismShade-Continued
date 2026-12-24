@@ -10,8 +10,10 @@
 #include <windows.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -138,6 +140,45 @@ void test_dlssg_focus_patch_pattern()
    std::copy(std::begin(pattern), std::end(pattern), image.begin() + 0x80);
    require(!find_dlssg_focus_gate_patch_offset(image.data(), image.size(), &branch),
       "multiple dlss_g focus gate matches must fail closed");
+}
+
+void test_nvngx_mfg_patch_pattern()
+{
+   const std::uint8_t pattern[] = {
+      0x81, 0xfd, 0xb0, 0x01, 0x00, 0x00,
+      0x0f, 0x8c, 0x9c, 0x00, 0x00, 0x00,
+      0xbf, 0x05, 0x00, 0x00, 0x00};
+   std::vector<std::uint8_t> image(0x160, 0x90);
+   const std::size_t at = 0x30;
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + at);
+   std::size_t branch = 0;
+   require(find_nvngx_mfg_gate_patch_offset(image.data(), image.size(), &branch),
+      "the nvngx_dlssg multi-frame architecture pattern must be found");
+   require(branch == at + 6, "the nvngx_dlssg branch must point at the JL opcode");
+   require(image[branch] == 0x0f && image[branch + 1] == 0x8c,
+      "the located nvngx_dlssg branch must be the JL pair");
+   require(!find_nvngx_mfg_gate_patch_offset(image.data(), 12, &branch),
+      "a short image must not match the nvngx_dlssg pattern");
+   std::memset(image.data() + branch, 0x90, 6);
+   require(!find_nvngx_mfg_gate_patch_offset(image.data(), image.size(), &branch),
+      "a patched nvngx_dlssg branch must not match the original pattern");
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + at);
+   std::copy(std::begin(pattern), std::end(pattern), image.begin() + 0x90);
+   require(!find_nvngx_mfg_gate_patch_offset(image.data(), image.size(), &branch),
+      "multiple nvngx_dlssg matches must fail closed");
+
+   const std::uint8_t validator[] = {
+      0x3d, 0xb0, 0x01, 0x00, 0x00, 0x0f, 0x93, 0xc0, 0x88, 0x47, 0x28};
+   std::fill(image.begin(), image.end(), 0x90);
+   std::copy(std::begin(validator), std::end(validator), image.begin() + at);
+   require(find_nvngx_mfg_validator_patch_offset(image.data(), image.size(), &branch),
+      "the nvngx_dlssg multi-frame validator pattern must be found");
+   require(branch == at + 5 && image[branch] == 0x0f && image[branch + 1] == 0x93
+         && image[branch + 2] == 0xc0,
+      "the nvngx_dlssg validator offset must point at the SETAE opcode");
+   std::copy(std::begin(validator), std::end(validator), image.begin() + 0x90);
+   require(!find_nvngx_mfg_validator_patch_offset(image.data(), image.size(), &branch),
+      "multiple nvngx_dlssg validator matches must fail closed");
 }
 
 LRESULT CALLBACK test_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -317,13 +358,13 @@ void test_fallback_and_live_dlssg()
             std::fflush(stdout);
          }
          const FrameGenTelemetry t = presenter.frame_gen_telemetry();
-         std::printf("LIVE_STREAMLINE_STATS backend=%s active=%u max_gen=%u dlaa=%u/%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+         std::printf("LIVE_STREAMLINE_STATS backend=%s active=%u max_gen=%u dlaa=%u/%u real=%llu presented=%llu generated=%llu status=0x%x detail=%s\n",
             t.backendName, t.active ? 1u : 0u, t.maxFramesToGenerate,
             t.dlaaActiveThisFrame ? 1u : 0u, t.dlaaSupported ? 1u : 0u,
             static_cast<unsigned long long>(t.realFrames),
             static_cast<unsigned long long>(t.presentedFrames),
             static_cast<unsigned long long>(t.generatedFrames),
-            t.lastStatus);
+            t.lastStatus, t.detail.c_str());
          if (std::filesystem::exists(kitFg / L"sl.dlss.dll")
              && std::filesystem::exists(kitFg / L"nvngx_dlss.dll")) {
             require(t.dlaaSupported, "expected DLAA supported when sl.dlss.dll + nvngx_dlss.dll are staged");
@@ -458,6 +499,7 @@ int main()
       test_mode_parsing();
       test_streamline_constants();
       test_dlssg_focus_patch_pattern();
+      test_nvngx_mfg_patch_pattern();
       test_fallback_and_live_dlssg();
       std::printf("framegen backend test passed\n");
       return 0;
