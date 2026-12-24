@@ -222,7 +222,8 @@ if(WIN32)
    target_include_directories(prismshade_overlay_render SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include"
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/api/include"
-      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/framegeneration/include")
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/framegeneration/include"
+      "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/fidelityfx/upscalers/include")
    target_link_libraries(prismshade_overlay_render PUBLIC prismshade_windows_transport
       d3d11 d3d12 dxgi d3dcompiler dwmapi)
    prismshade_windows_warnings(prismshade_overlay_render)
@@ -230,11 +231,13 @@ if(WIN32)
    # process, because the overlay is a Present hook - decode, resample, encode is
    # what a render can honestly do.
    add_executable(prismshade-render render/MSRendererMain.cpp render/MSColorScale.cpp
-      overlay/MSRecorder.cpp)
+      render/MSOfflineInterp.cpp overlay/MSRecorder.cpp)
    target_compile_features(prismshade-render PRIVATE cxx_std_17)
-   target_include_directories(prismshade-render PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/render")
-   target_link_libraries(prismshade-render PRIVATE prismshade_windows_transport
-      mfplat mfreadwrite mfuuid ole32)
+   target_include_directories(prismshade-render PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/render"
+      "${CMAKE_CURRENT_SOURCE_DIR}/engine")
+   target_link_libraries(prismshade-render PRIVATE prismshade_windows_transport prismfx
+      d3d11 dxgi d3dcompiler mfplat mfreadwrite mfuuid ole32)
    prismshade_windows_warnings(prismshade-render)
    add_executable(overlay WIN32 overlay/MSWindowsOverlay.cpp overlay/MSOverlayFeed.cpp overlay/MSAnselPace.cpp overlay/MSWindowCapture.cpp
       overlay/MSDesktopCapture.cpp overlay/MSOverlayCapture.cpp overlay/MSOverlayVersion.rc overlay/MSRecorder.cpp)

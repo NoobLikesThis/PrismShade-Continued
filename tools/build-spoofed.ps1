@@ -459,6 +459,27 @@ if (-not $NoGuard -and -not $protectApplied) {
     Step "Guard checksum skipped: the protector owns image integrity"
 }
 
+# Copy signed NVIDIA Streamline & AMD FidelityFX runtime DLLs AFTER PE scrubbing
+# and obfuscation so their vendor Authenticode signatures remain 100% intact.
+# Shipping them inside the kit payload lets DLSS-G, DLAA, FSR 3.1, and FSR Native AA
+# work out-of-the-box on other machines (RTX 40/50 Ti, AMD, Intel) without manual staging.
+$fgCandidates = @()
+if ($env:PRISMSHADE_FRAMEGEN_DIR) { $fgCandidates += $env:PRISMSHADE_FRAMEGEN_DIR }
+if ($env:LOCALAPPDATA) { $fgCandidates += (Join-Path $env:LOCALAPPDATA "PrismShade\prismshade-framegen") }
+$fgSource = $fgCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "sl.interposer.dll")) } | Select-Object -First 1
+if ($fgSource) {
+    $fgDest = Join-Path $staging "prismshade-framegen"
+    New-Item -ItemType Directory -Force -Path $fgDest | Out-Null
+    $fgDlls = Get-ChildItem $fgSource -File -Filter "*.dll"
+    foreach ($dll in $fgDlls) {
+        Copy-Item $dll.FullName (Join-Path $fgDest $dll.Name) -Force
+    }
+    $fgMb = [math]::Round((($fgDlls | Measure-Object Length -Sum).Sum) / 1MB)
+    Write-Host "  frame-gen runtimes: $($fgDlls.Count) signed DLLs ($fgMb MB) from $fgSource"
+} else {
+    Write-Warning "No prismshade-framegen DLLs found; packaged build will run without DLSS/FSR runtimes"
+}
+
 Step "Verifying the assembled kit"
 $kitRequired = @($wanted) + @(
     "eurotrucks2.exe", "injector.exe",

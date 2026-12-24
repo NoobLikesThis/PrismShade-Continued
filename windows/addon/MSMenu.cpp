@@ -4240,9 +4240,12 @@ void update_framegen_config()
 
    const std::uint32_t mult = static_cast<std::uint32_t>(std::clamp(menu.prefs.framegen_multiplier, 2, 6));
    const std::uint32_t num_gen = mult - 1u;
+   const std::uint32_t up_mode = static_cast<std::uint32_t>(std::clamp(menu.prefs.upscale_mode, 0, 6));
    const std::uint32_t packed = (menu.prefs.framegen_enabled ? 1u : 0u)
       | (menu.prefs.framegen_under_ui ? 2u : 0u)
-      | (num_gen << 8);
+      | (up_mode != 0u ? 4u : 0u)
+      | (num_gen << 8)
+      | (up_mode << 16);
 
    if (stats.framegen_sent && packed == stats.sent_framegen) {
       return;
@@ -4528,6 +4531,43 @@ void frame_gen_card()
                     "Keep frame generation active while Under-UI effects are enabled", &prefs.framegen_under_ui);
 
    ImGui::EndDisabled();
+
+   const bool dlaa_supported = counters != nullptr && counters->framegen_dlaa_supported != 0u;
+   static const char *const kDlssModes[] = {
+      "Off",
+      "DLAA (100% Native)",
+      "Quality (67%)",
+      "Balanced (58%)",
+      "Performance (50%)",
+      "Ultra Performance (33%)",
+      "Supersampling (1.5x)",
+   };
+   static const char *const kFsrModes[] = {
+      "Off",
+      "FSR Native AA (100%)",
+      "Quality (67%)",
+      "Balanced (58%)",
+      "Performance (50%)",
+      "Ultra Performance (33%)",
+      "Supersampling (1.5x)",
+   };
+   const char *upscale_label = backend == 2u ? "AMD FSR 3.1"
+      : backend == 1u ? "NVIDIA DLSS"
+      : "Upscaling / AA";
+   const char *const *mode_list = backend == 2u ? kFsrModes : kDlssModes;
+   int up_choice = std::clamp(prefs.upscale_mode, 0, 6);
+   ImGui::BeginDisabled(!dlaa_supported);
+   if (shell_combo_row("##fg_upscale_mode", upscale_label, mode_list, 7, &up_choice)) {
+      prefs.upscale_mode = up_choice;
+   }
+   ImGui::EndDisabled();
+   if (dlaa_supported && prefs.upscale_mode > 0) {
+      draw_notice_text(
+         backend == 2u
+            ? "AMD FSR 3.1 runs Under-UI before Roblox draws its HUD so UI text stays crisp."
+            : "NVIDIA DLSS 4 Transformer runs Under-UI before Roblox draws its HUD so UI text stays crisp.",
+         false);
+   }
 
    if (available && prefs.framegen_enabled) {
       char info[128]{};

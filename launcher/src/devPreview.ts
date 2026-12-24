@@ -111,8 +111,8 @@ const FEED: GamesFeed = {
 };
 
 const CAPTURES: CaptureEntry[] = [
-   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true },
-   { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false },
+   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true, renderedPath: null },
+   { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false, renderedPath: null },
 ];
 
 const DLSS: DlssStatus = {

@@ -75,6 +75,10 @@ public:
       bool hasDepth = false;
       bool menuOpen = false;
       bool frameGenEnabled = true;
+      bool dlaaEnabled = false;
+      UpscaleMode upscaleMode = UpscaleMode::Off;
+      UINT renderWidth = 0;
+      UINT renderHeight = 0;
       std::uint32_t numFramesToGenerate = 1;
       const MotionVectorFrame *mvFrame = nullptr;
       const CameraState *currentCamera = nullptr;
@@ -94,7 +98,21 @@ public:
    const char *backend_name() const;
    FrameGenMode requested_mode() const { return requestedMode_; }
    bool frame_gen_backend_active() const { return backend_ && backend_->is_frame_gen(); }
+   bool dlaa_supported() const { return backend_ && backend_->dlaa_supported(); }
    FrameGenTelemetry frame_gen_telemetry() const;
+
+   // Dedicated single-slot D3D11 <-> D3D12 handoff for Under-UI DLAA so DLAA
+   // antialiases the pre-UI 3D scene before Roblox draws its HUD.
+   struct StandaloneDlaaView {
+      ID3D11Texture2D *colour = nullptr;
+      ID3D11RenderTargetView *colourRtv = nullptr;
+      ID3D11RenderTargetView *mvRtv = nullptr;
+      ID3D11RenderTargetView *depthRtv = nullptr;
+      ID3D11Texture2D *out = nullptr;
+      ID3D11ShaderResourceView *outSrv = nullptr;
+   };
+   bool begin_standalone_dlaa(StandaloneDlaaView &view);
+   bool finish_standalone_dlaa(const PresentParams &params);
    const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
    const std::string &error() const { return error_; }
 
@@ -140,6 +158,34 @@ private:
    std::size_t nextSlot_ = 0;
    int currentSlot_ = -1;
 
+   struct StandaloneDlaaSlot {
+      Microsoft::WRL::ComPtr<ID3D12Resource> colour;
+      Microsoft::WRL::ComPtr<ID3D12Resource> mv;
+      Microsoft::WRL::ComPtr<ID3D12Resource> depth;
+      Microsoft::WRL::ComPtr<ID3D12Resource> out;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> mv11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> depth11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> out11;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> colourRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> mvRtv;
+      Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthRtv;
+      Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> outSrv;
+      Microsoft::WRL::ComPtr<ID3D12Fence> d11Done;
+      Microsoft::WRL::ComPtr<ID3D11Fence> d11Done11;
+      Microsoft::WRL::ComPtr<ID3D12Fence> d12Done;
+      Microsoft::WRL::ComPtr<ID3D11Fence> d12Done11;
+      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+      Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+      std::uint64_t counter = 0;
+      std::uint64_t submitted = 0;
+      bool ready = false;
+      bool inFlight = false;
+   };
+   StandaloneDlaaSlot standalone_{};
+   bool ensure_standalone_dlaa_slot();
+   void release_standalone_dlaa_slot();
+
    Microsoft::WRL::ComPtr<ID3D11Device> device_;
    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
    Microsoft::WRL::ComPtr<ID3D11Device1> device1_;
@@ -153,6 +199,12 @@ private:
    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kBackBuffers> backbuffers_{};
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
    UINT srvSize_ = 0;
+   Microsoft::WRL::ComPtr<ID3D12Resource> dlaaOutput_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> ssOutput_;
+   UINT ssWidth_ = 0;
+   UINT ssHeight_ = 0;
+   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> standaloneRtvHeap_;
+   bool ensure_ss_output(UINT width, UINT height);
    Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
    Microsoft::WRL::ComPtr<ID3D12Fence> idleFence_;

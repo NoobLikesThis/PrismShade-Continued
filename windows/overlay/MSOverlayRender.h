@@ -39,11 +39,15 @@ public:
    void set_motion_vectors_enabled(bool enabled) { motionVectorsEnabled_ = enabled; }
    void set_mv_debug(bool enabled);
    void set_menu_open(bool open) { menuOpen_ = open; }
-   void set_framegen_live_config(bool enabled, std::uint32_t numFramesToGenerate, bool allowUnderUi)
+   void set_framegen_live_config(bool enabled, std::uint32_t numFramesToGenerate, bool allowUnderUi,
+      UpscaleMode upscaleMode = UpscaleMode::Off)
    {
       frameGenLiveEnabled_ = enabled;
       frameGenNumToGenerate_ = numFramesToGenerate > 0 ? numFramesToGenerate : 1u;
       frameGenAllowUnderUi_ = allowUnderUi;
+      upscaleMode_ = upscaleMode;
+      dlaaLiveEnabled_ = (upscaleMode != UpscaleMode::Off);
+      if (upscaleMode == UpscaleMode::Off) underUiDlaaActive_ = false;
    }
    void set_camera(const float world_to_view[12], float projection_x, float projection_y,
       float near_plane, float vertical_fov_radians, float aspect, bool valid);
@@ -152,6 +156,9 @@ public:
    ID3D11Texture2D *resample_scene_depth(ID3D11ShaderResourceView *colourSrv,
       ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
       const int rect[4]);
+   // Runs NVIDIA DLAA in-place on the pre-UI 3D scene texture (using the
+   // resampled 0-lag scene depth in outputDepth_) so Roblox's HUD stays crisp.
+   bool run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_t frame);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale
@@ -190,7 +197,10 @@ public:
    // a full pass for no new pixel.  It still draws the client colour and the
    // PrismShade menu.  Set per pass from the stub-acknowledged feed state.
    void set_under_ui(bool enabled) {
-      if (underUi_ != enabled) postFxPreviousValid_ = false;
+      if (underUi_ != enabled) {
+         postFxPreviousValid_ = false;
+         if (!enabled) underUiDlaaActive_ = false;
+      }
       underUi_ = enabled;
    }
    bool under_ui_active() const { return underUi_; }
@@ -234,6 +244,10 @@ public:
    // The frame as the recorder needs it: colour rows top down and the depth the
    // frame was drawn with, both on the CPU. Only called while a recording runs.
    bool read_frame(std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
+   // Same readback from an explicit colour + depth texture pair (used by Under-UI
+   // recording to capture the raw pre-UI composite and its exact 0-lag depth).
+   bool read_frame_from(ID3D11Texture2D *colourTex, ID3D11Texture2D *depthTex,
+      std::vector<std::uint8_t> &bgra, std::vector<float> &depth, UINT &width, UINT &height);
    // BGRA rows, top down, from any texture on this device - the recorder uses it
    // to read the overlay's own presented window, which is the only surface that
    // carries PrismShade's effects.
@@ -330,6 +344,7 @@ private:
    Pointer<ID3D11PixelShader> mvPixel_;
    Pointer<ID3D11Buffer> mvBuffer_;
    CameraHistory cameraHistory_;
+   CameraHistory underUiCameraHistory_;
    CameraInput cameraInput_;
    MotionVectorFrame mvFrame_;
    bool motionVectorsEnabled_ = false;
@@ -338,6 +353,9 @@ private:
    bool frameGenLiveEnabled_ = true;
    std::uint32_t frameGenNumToGenerate_ = 1;
    bool frameGenAllowUnderUi_ = true;
+   bool dlaaLiveEnabled_ = false;
+   UpscaleMode upscaleMode_ = UpscaleMode::Off;
+   bool underUiDlaaActive_ = false;
    Pointer<ID3D11VertexShader> vertex_;
    Pointer<ID3D11PixelShader> pixel_;
    Pointer<ID3D11PixelShader> pixelPoint_;

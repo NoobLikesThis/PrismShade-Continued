@@ -49,6 +49,7 @@ static bool frameGenerationEnabled = false;
 static bool liveFrameGenEnabled = true;
 static std::uint32_t liveFrameGenNumToGenerate = 1;
 static bool liveFrameGenAllowUnderUi = true;
+static UpscaleMode liveUpscaleMode = UpscaleMode::Off;
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -70,6 +71,7 @@ static UINT overlayMessage = 0;
 // One take at a time; started and stopped from the menu.
 static Recorder recorder;
 static ULONGLONG lastRecordedAt = 0;
+static std::uint32_t recordFps = 30;
 // The size the recorder is given, kept here because the message that starts a take
 // arrives on the window thread and the renderer lives in the loop.
 static std::uint32_t recordWidth = 1920;
@@ -692,6 +694,8 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
                      }
                   }
                   if (recorder.start(take, recordWidth, recordHeight, fps, problem)) {
+                     recordFps = fps;
+                     lastRecordedAt = 0;
                      std::FILE *takeFile = nullptr;
                      if (_wfopen_s(&takeFile, (take / "take.json").c_str(), L"wb") == 0 && takeFile != nullptr) {
                         std::fprintf(takeFile, "{\n  \"fps\": %u,\n  \"width\": %u,\n  \"height\": %u\n}\n", fps,
@@ -724,6 +728,14 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          const std::uint32_t packed = static_cast<std::uint32_t>(data);
          liveFrameGenEnabled = (packed & 1u) != 0;
          liveFrameGenAllowUnderUi = (packed & 2u) != 0;
+         const std::uint32_t rawMode = (packed >> 16) & 0x0Fu;
+         if (rawMode >= 1u && rawMode <= 6u) {
+            liveUpscaleMode = static_cast<UpscaleMode>(rawMode);
+         } else if ((packed & 4u) != 0) {
+            liveUpscaleMode = UpscaleMode::NativeAA;
+         } else {
+            liveUpscaleMode = UpscaleMode::Off;
+         }
          const std::uint32_t numGen = (packed >> 8) & 0xFFu;
          liveFrameGenNumToGenerate = std::clamp(numGen > 0 ? numGen : 1u, 1u, 5u);
       }
@@ -806,6 +818,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    // timer period that wait rounds up to the 15.6 ms system tick, which capped
    // the whole overlay at ~64 imports a second against a 240 fps client.
    timeBeginPeriod(1);
+   // Opt out of Windows 11 EcoQoS / background power throttling so going AFK
+   // (no input to this non-foreground click-through window) does not throttle
+   // timer resolution or GPU present pacing and cause stuttering.
+   {
+      PROCESS_POWER_THROTTLING_STATE throttling{};
+      throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+      throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+         | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+      throttling.StateMask = 0;
+      (void)SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+         &throttling, sizeof(throttling));
+      (void)SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+   }
    ProcessLog processLog(directory, L"overlay");
    // The overlay hosts PrismShade and the frame generation; it gets the same refusal
    // checks as the controller, without the header wipe (PrismShade reads them).
@@ -1712,6 +1737,32 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            engineDepth = resampled;
                         }
                      }
+                     // Under-UI recording: capture the raw pre-UI composite and its
+                     // exact 0-lag resampled depth BEFORE renderSceneFn grades it,
+                     // then submit to the encoder after releasing the keyed mutex.
+                     std::vector<std::uint8_t> underUiRecColour;
+                     std::vector<float> underUiRecDepth;
+                     UINT underUiRecW = 0;
+                     UINT underUiRecH = 0;
+                     bool haveUnderUiRec = false;
+                     if (recorder.active() && engineDepth != nullptr) {
+                        const ULONGLONG recInterval = recordFps >= 90 ? 8ULL : recordFps >= 45 ? 16ULL : 33ULL;
+                        const ULONGLONG nowRec = GetTickCount64();
+                        if (lastRecordedAt == 0 || nowRec - lastRecordedAt >= recInterval) {
+                           if (renderer->read_frame_from(sceneColourTexture.Get(), engineDepth,
+                                  underUiRecColour, underUiRecDepth, underUiRecW, underUiRecH)) {
+                              lastRecordedAt = (lastRecordedAt == 0 || nowRec - lastRecordedAt > recInterval * 2)
+                                 ? nowRec : (lastRecordedAt + recInterval);
+                              haveUnderUiRec = true;
+                           }
+                        }
+                     }
+                     // Run NVIDIA DLSS (DLAA / Super Resolution / 1.5x Supersampling) or
+                     // AMD FSR 3.1 on the pre-UI 3D scene BEFORE renderSceneFn and BEFORE
+                     // Roblox draws its HUD so UI text stays razor-sharp.
+                     if (liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr) {
+                        (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
+                     }
                      const int rendered = renderSceneFn(sceneColourTexture.Get(),
                         engineDepth,
                         static_cast<unsigned long long>(request.frame));
@@ -1724,6 +1775,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      if (sceneColourMutex != nullptr) sceneColourMutex->ReleaseSync(0);
                      key.mutex = nullptr;
                      feed.set_scene_done(request.frame);
+                     if (haveUnderUiRec) {
+                        recorder.submit(underUiRecColour.data(), underUiRecW, underUiRecH,
+                           underUiRecDepth.data(), underUiRecW, underUiRecH);
+                     }
                      sceneLastServicedFrame = request.frame;
                      static bool loggedFirstService = false;
                      if (!loggedFirstService && log != nullptr) {
@@ -2301,7 +2356,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          LARGE_INTEGER drawStart{};
          QueryPerformanceCounter(&drawStart);
          renderer->set_menu_open(menuActive);
-         renderer->set_framegen_live_config(liveFrameGenEnabled, liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi);
+         // Automatically pause Frame Generation while recording a capture so
+         // GPU/present bandwidth goes to clean, full-speed capture.
+         renderer->set_framegen_live_config(liveFrameGenEnabled && !recorder.active(),
+            liveFrameGenNumToGenerate, liveFrameGenAllowUnderUi, liveUpscaleMode);
          const bool drew = renderer->draw(currentDepth, !windowCapture && !clientColourFresh, driverDepthExposed);
          {
             static bool ringLogged = false;
@@ -2369,33 +2427,33 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.framegen_max_gen = fgt.maxFramesToGenerate;
             counters.framegen_multiplier = fgt.multiplier;
             counters.framegen_generating = fgt.generatingThisFrame ? 1u : 0u;
+            counters.framegen_dlaa_supported = fgt.dlaaSupported ? 1u : 0u;
+            counters.framegen_dlaa_active = fgt.dlaaActiveThisFrame ? 1u : 0u;
          } else {
             counters.framegen_backend = 0;
             counters.framegen_max_gen = 0;
             counters.framegen_multiplier = 1;
             counters.framegen_generating = 0;
+            counters.framegen_dlaa_supported = 0;
+            counters.framegen_dlaa_active = 0;
          }
          counters.presented_frames = presentedFrames;
          // Recording reads the frame back to the CPU, so it runs at 30 a second:
          // the video is 30 fps and the sidecar carries the same frames, which keeps
          // the pairing exact and the cost predictable.
-         if (recorder.active() && GetTickCount64() - lastRecordedAt >= 33) {
-            if (!recordSelfTried) {
-               recordSelfTried = true;
-               // While our own capture runs the overlay is excluded from
-               // capture so desktop duplication cannot see itself; WGC of the
-               // overlay would return nothing, so use the renderer frame.
-               if (!overlayExcluded) {
-                  recordWindow = std::make_unique<WindowCapture>();
-                  recordWindow->set_borderless_required(false);
-                  if (!recordWindow->start(window, renderer->device())) {
-                     std::fprintf(log, "RECORD self-capture unavailable, using the captured game frame\n");
-                     recordWindow.reset();
-                  }
-               } else {
-                  std::fprintf(log, "RECORD self-capture skipped while own capture excludes the overlay\n");
-               }
-            }
+         const ULONGLONG recordIntervalMs = recordFps >= 90 ? 8ULL : recordFps >= 45 ? 16ULL : 33ULL;
+         const ULONGLONG nowRecordTick = GetTickCount64();
+         // When Under-UI is active, recording captures the raw pre-UI composite +
+         // exact 0-lag scene depth directly in the Under-UI service block above.
+         if (recorder.active() && !renderer->under_ui_active()
+             && (lastRecordedAt == 0 || nowRecordTick - lastRecordedAt >= recordIntervalMs)) {
+            // Advance the pacer before read_frame/submit so work time does not
+            // drag 30 fps down to ~19 fps and trigger encoder frame padding.
+            lastRecordedAt = (lastRecordedAt == 0 || nowRecordTick - lastRecordedAt > recordIntervalMs * 2)
+               ? nowRecordTick : (lastRecordedAt + recordIntervalMs);
+            // Always record the frame-exact colour + depth pair from read_frame()
+            // directly instead of self-capturing the overlay window via WGC (which
+            // lags 2-5 frames behind outputDepth_ and desyncs offline post-FX).
             std::vector<std::uint8_t> colourBytes;
             std::vector<float> depthPixels;
             UINT frameWidthOut = 0;
@@ -2403,19 +2461,6 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             if (renderer->read_frame(colourBytes, depthPixels, frameWidthOut, frameHeightOut)) {
                const UINT depthWidth = frameWidthOut;
                const UINT depthHeight = frameHeightOut;
-               // Prefer the presented window: game, upscale and effects.
-               Microsoft::WRL::ComPtr<ID3D11Texture2D> presented;
-               UINT shotWidth = 0;
-               UINT shotHeight = 0;
-               if (recordWindow && recordWindow->next_frame(presented, shotWidth, shotHeight) && presented) {
-                  std::vector<std::uint8_t> shot;
-                  if (renderer->read_texture(presented.Get(), shot, shotWidth, shotHeight)) {
-                     colourBytes.swap(shot);
-                     frameWidthOut = shotWidth;
-                     frameHeightOut = shotHeight;
-                  }
-               }
-               lastRecordedAt = GetTickCount64();
                recorder.submit(colourBytes.data(), frameWidthOut, frameHeightOut, depthPixels.data(),
                   depthWidth, depthHeight);
             }
@@ -2532,10 +2577,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                    renderer->shared_depth_live() ? 1U : 0U);
                 const FrameGenTelemetry fgt = renderer->frame_gen_telemetry();
                 std::fprintf(log,
-                   "FG backend=%s mode=%s active=%u gen_now=%u mult=%ux max_gen=%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+                   "FG backend=%s mode=%s active=%u gen_now=%u mult=%ux max_gen=%u dlaa=%u/%u real=%llu presented=%llu generated=%llu status=0x%x\n",
                    fgt.backendName, framegen_mode_name(frameGenMode),
                    fgt.active ? 1U : 0U, fgt.generatingThisFrame ? 1U : 0U,
                    fgt.multiplier, fgt.maxFramesToGenerate,
+                   fgt.dlaaActiveThisFrame ? 1U : 0U, fgt.dlaaSupported ? 1U : 0U,
                    static_cast<unsigned long long>(fgt.realFrames),
                    static_cast<unsigned long long>(fgt.presentedFrames),
                    static_cast<unsigned long long>(fgt.generatedFrames),

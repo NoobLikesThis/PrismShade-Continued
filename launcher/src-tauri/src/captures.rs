@@ -22,6 +22,8 @@ pub struct CaptureEntry {
    pub frames: u64,
    pub has_video: bool,
    pub complete: bool,
+   /// Path to `<take>/rendered` when a rendered `color.mp4` exists on disk.
+   pub rendered_path: Option<String>,
 }
 
 fn root() -> Option<PathBuf> {
@@ -113,6 +115,11 @@ pub fn list() -> Vec<CaptureEntry> {
             .and_then(|rate| rate.as_u64())
             .map(|rate| rate as u32)
             .unwrap_or(30);
+         let rendered_dir = path.join("rendered");
+         let rendered_path = rendered_dir
+            .join("color.mp4")
+            .is_file()
+            .then(|| plain_path(&rendered_dir).to_string_lossy().to_string());
          CaptureEntry {
             preset,
             fps,
@@ -122,6 +129,7 @@ pub fn list() -> Vec<CaptureEntry> {
             frames,
             has_video,
             complete,
+            rendered_path,
          }
       })
       .collect();
@@ -203,7 +211,7 @@ fn take_folder(path: &str) -> Result<PathBuf, String> {
 // Runs the kit's renderer over a take: decode the video, resample to the height
 // asked for, encode beside the take. The renderer is its own process because the
 // overlay's chain lives inside a live Present hook.
-pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String> {
+pub fn render(kit_dir: &Path, path: &str, height: u32, interp: u32) -> Result<String, String> {
    let exe = kit_dir.join("prismshade-render.exe");
    if !exe.is_file() {
       return Err("prismshade-render.exe is not in the kit folder. Re-extract the kit.".into());
@@ -218,6 +226,10 @@ pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String>
    command.current_dir(kit_dir).arg(plain_path(&canonical));
    if height != 0 {
       command.arg("--height").arg(height.to_string());
+   }
+   let interp = interp.clamp(1, 4);
+   if interp > 1 {
+      command.arg("--interp").arg(interp.to_string());
    }
    crate::control::hide_console(&mut command);
 
@@ -234,7 +246,7 @@ pub fn render(kit_dir: &Path, path: &str, height: u32) -> Result<String, String>
       });
    }
 
-   Ok(canonical.join("rendered").to_string_lossy().to_string())
+   Ok(plain_path(&canonical.join("rendered")).to_string_lossy().to_string())
 }
 
 // Explorer and the renderer's Media Foundation URL reader do not accept the

@@ -44,8 +44,10 @@ inline constexpr unsigned OverlayDriverDepth = 8;
 // LPARAM 1 starts a recording into the folder this build uses for captures,
 // LPARAM 0 stops it.
 inline constexpr unsigned OverlayRecord = 7;
-// LPARAM bit-packed: bit 0 = live enabled, bit 1 = allow during Under-UI,
-// bits 8..15 = numFramesToGenerate (1 = 2x .. 5 = 6x).
+// LPARAM bit-packed: bit 0 = live FG enabled, bit 1 = allow during Under-UI,
+// bit 2 = upscale/AA enabled (legacy), bits 8..15 = numFramesToGenerate (1 = 2x .. 5 = 6x),
+// bits 16..19 = UpscaleMode (0=Off, 1=NativeAA/DLAA, 2=Quality, 3=Balanced, 4=Performance,
+// 5=UltraPerformance, 6=Supersampling 1.5x).
 inline constexpr unsigned OverlayFrameGenConfig = 9;
 
 // When the overlay draws: once per display refresh, only when the game shows
@@ -69,6 +71,8 @@ struct OverlayFrameCounters {
    std::uint32_t framegen_max_gen = 0;
    std::uint32_t framegen_multiplier = 1;
    std::uint32_t framegen_generating = 0;
+   std::uint32_t framegen_dlaa_supported = 0;
+   std::uint32_t framegen_dlaa_active = 0;
 };
 
 }

@@ -4,10 +4,12 @@
 #include <dx12/ffx_api_dx12.h>
 #include <ffx_framegeneration.h>
 #include <dx12/ffx_api_framegeneration_dx12.h>
+#include <ffx_upscale.h>
 
 #include <sl.h>
 #include <sl_consts.h>
 #include <sl_core_api.h>
+#include <sl_dlss.h>
 #include <sl_dlss_g.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
@@ -264,7 +266,10 @@ struct StreamlineApi {
    PFun_slSetConstants *slSetConstants = nullptr;
    PFun_slSetTagForFrame *slSetTagForFrame = nullptr;
    PFun_slFreeResources *slFreeResources = nullptr;
+   PFun_slEvaluateFeature *slEvaluateFeature = nullptr;
 
+   PFun_slDLSSSetOptions *slDLSSSetOptions = nullptr;
+   PFun_slDLSSGetState *slDLSSGetState = nullptr;
    PFun_slDLSSGSetOptions *slDLSSGSetOptions = nullptr;
    PFun_slDLSSGGetState *slDLSSGGetState = nullptr;
    PFun_slReflexSetOptions *slReflexSetOptions = nullptr;
@@ -303,7 +308,8 @@ struct StreamlineApi {
          && resolve(slGetNewFrameToken, "slGetNewFrameToken")
          && resolve(slSetConstants, "slSetConstants")
          && resolve(slSetTagForFrame, "slSetTagForFrame")
-         && resolve(slFreeResources, "slFreeResources");
+         && resolve(slFreeResources, "slFreeResources")
+         && resolve(slEvaluateFeature, "slEvaluateFeature");
       if (!ok) unload();
       return ok;
    }
@@ -329,6 +335,23 @@ struct StreamlineApi {
          && get_fn(sl::kFeaturePCL, "slPCLSetMarker", slPCLSetMarker);
    }
 
+   bool resolve_dlss_functions()
+   {
+      void *rawSet = nullptr;
+      void *rawGet = nullptr;
+      if (slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSSetOptions", rawSet) != sl::Result::eOk
+          || rawSet == nullptr) {
+         return false;
+      }
+      if (slGetFeatureFunction(sl::kFeatureDLSS, "slDLSSGetState", rawGet) != sl::Result::eOk
+          || rawGet == nullptr) {
+         return false;
+      }
+      slDLSSSetOptions = reinterpret_cast<PFun_slDLSSSetOptions *>(rawSet);
+      slDLSSGetState = reinterpret_cast<PFun_slDLSSGetState *>(rawGet);
+      return true;
+   }
+
    void unload()
    {
       if (module != nullptr) {
@@ -347,6 +370,9 @@ struct StreamlineApi {
       slSetConstants = nullptr;
       slSetTagForFrame = nullptr;
       slFreeResources = nullptr;
+      slEvaluateFeature = nullptr;
+      slDLSSSetOptions = nullptr;
+      slDLSSGetState = nullptr;
       slDLSSGSetOptions = nullptr;
       slDLSSGGetState = nullptr;
       slReflexSetOptions = nullptr;
@@ -451,6 +477,7 @@ public:
 
    const char *name() const override { return "dlss-g"; }
    bool is_frame_gen() const override { return true; }
+   bool dlaa_supported() const override { return dlaaSupported_; }
 
    bool initialize(IDXGIAdapter *adapter, std::string *reason) override
    {
@@ -477,7 +504,8 @@ public:
 
       const std::wstring pluginDirWide = pluginDir_.wstring();
       const wchar_t *pluginPaths[] = {pluginDirWide.c_str()};
-      const sl::Feature features[] = {sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
+      const sl::Feature features[] = {
+         sl::kFeatureDLSS, sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL};
 
       sl::Preferences pref{};
       pref.showConsole = false;
@@ -532,8 +560,10 @@ public:
          }
       }
 
+      dlaaSupported_ = (api_.slIsFeatureSupported(sl::kFeatureDLSS, adapterInfo) == sl::Result::eOk);
+
       initialized_ = true;
-      detail_ = "supported";
+      detail_ = dlaaSupported_ ? "supported+dlaa" : "supported";
       return true;
    }
 
@@ -580,6 +610,10 @@ public:
       if (!api_.resolve_feature_functions(error)) {
          return false;
       }
+      if (dlaaSupported_ && !api_.resolve_dlss_functions()) {
+         dlaaSupported_ = false;
+         detail_ = "supported";
+      }
       {
          std::string focusError;
          if (!apply_dlssg_focus_patch(&focusError)) {
@@ -622,7 +656,7 @@ public:
       }
 
       sl::ReflexOptions reflexOpts{};
-      reflexOpts.mode = sl::ReflexMode::eLowLatency;
+      reflexOpts.mode = sl::ReflexMode::eLowLatencyWithBoost;
       reflexOpts.frameLimitUs = 0;
       (void)api_.slReflexSetOptions(reflexOpts);
 
@@ -641,8 +675,15 @@ public:
       off.mode = sl::DLSSGMode::eOff;
       (void)api_.slDLSSGSetOptions(viewport_, off);
       (void)api_.slFreeResources(sl::kFeatureDLSS_G, viewport_);
+      if (dlaaSupported_) {
+         (void)api_.slFreeResources(sl::kFeatureDLSS, viewport_);
+         (void)api_.slFreeResources(sl::kFeatureDLSS, dlaaViewport_);
+      }
       active_ = false;
       generatingThisFrame_ = false;
+      dlaaActiveThisFrame_ = false;
+      standaloneDlaaActive_ = false;
+      constantsSetThisFrame_ = false;
    }
 
    bool after_resize(UINT width, UINT height) override
@@ -656,6 +697,11 @@ public:
    {
       forceNoVsync = false;
       generatingThisFrame_ = false;
+      dlaaActiveThisFrame_ = false;
+      if (input.dlaaEnabled || !dlaaSupported_) {
+         standaloneDlaaActive_ = false;
+      }
+      constantsSetThisFrame_ = false;
       currentToken_ = nullptr;
       if (!deviceReady_) return false;
 
@@ -670,14 +716,18 @@ public:
       (void)api_.slPCLSetMarker(sl::PCLMarker::eSimulationEnd, *currentToken_);
       (void)api_.slPCLSetMarker(sl::PCLMarker::eRenderSubmitStart, *currentToken_);
 
-      const bool canGenerate = input.frameGenEnabled && input.newColour && input.hasDepth
-         && !input.mvDebug && !input.menuOpen
+      const bool hasMotionInputs = input.hasDepth && !input.mvDebug
          && input.motionVectors != nullptr && input.depth != nullptr
          && input.currentCamera != nullptr && input.currentCamera->valid
          && input.mvFrame != nullptr;
+      const bool canGenerate = input.frameGenEnabled && input.newColour && !input.menuOpen
+         && hasMotionInputs;
+      const bool canDlaa = dlaaSupported_
+         && (input.upscaleMode != UpscaleMode::Off || input.dlaaEnabled)
+         && input.colour != nullptr && hasMotionInputs;
 
       sl::Constants constants{};
-      const bool constantsValid = canGenerate && build_streamline_constants(
+      const bool constantsValid = (canGenerate || canDlaa) && build_streamline_constants(
          *input.currentCamera,
          input.previousCamera != nullptr ? *input.previousCamera : *input.currentCamera,
          input.hasPreviousCamera,
@@ -685,8 +735,12 @@ public:
          constants);
 
       if (constantsValid) {
-         (void)api_.slSetConstants(constants, *currentToken_, viewport_);
+         constantsSetThisFrame_ =
+            (api_.slSetConstants(constants, *currentToken_, viewport_) == sl::Result::eOk);
+      }
 
+      const bool dlssgValid = canGenerate && constantsSetThisFrame_;
+      if (dlssgValid) {
          sl::Extent fullExtent{0, 0, input.width, input.height};
          sl::Resource depthRes(sl::ResourceType::eTex2d, input.depth,
             static_cast<uint32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
@@ -704,7 +758,7 @@ public:
       const uint32_t maxGen = maxFramesToGenerate_ > 0 ? maxFramesToGenerate_ : 1u;
       const uint32_t clampedGen = requestedGen < maxGen ? requestedGen : maxGen;
       sl::DLSSGOptions opts{};
-      opts.mode = constantsValid ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
+      opts.mode = dlssgValid ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
       opts.numFramesToGenerate = clampedGen;
       opts.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
       opts.numBackBuffers = backBufferCount_;
@@ -720,7 +774,7 @@ public:
       (void)api_.slPCLSetMarker(sl::PCLMarker::eRenderSubmitEnd, *currentToken_);
       (void)api_.slPCLSetMarker(sl::PCLMarker::ePresentStart, *currentToken_);
 
-      if (constantsValid && optRes == sl::Result::eOk) {
+      if (dlssgValid && optRes == sl::Result::eOk) {
          generatingThisFrame_ = true;
          currentNumToGenerate_ = clampedGen;
          active_ = true;
@@ -729,6 +783,171 @@ public:
       }
       generatingThisFrame_ = false;
       return false;
+   }
+
+   bool evaluate_dlaa(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
+      ID3D12Resource *outputUavTex) override
+   {
+      dlaaActiveThisFrame_ = false;
+      const UpscaleMode mode = input.upscaleMode != UpscaleMode::Off
+         ? input.upscaleMode
+         : (input.dlaaEnabled ? UpscaleMode::NativeAA : UpscaleMode::Off);
+      if (!deviceReady_ || !dlaaSupported_ || mode == UpscaleMode::Off || !constantsSetThisFrame_
+          || currentToken_ == nullptr || list == nullptr || outputUavTex == nullptr
+          || api_.slDLSSSetOptions == nullptr || api_.slEvaluateFeature == nullptr
+          || input.mvDebug || !input.hasDepth || input.colour == nullptr
+          || input.depth == nullptr || input.motionVectors == nullptr
+          || input.width == 0 || input.height == 0) {
+         return false;
+      }
+
+      const UINT renderW = input.renderWidth > 0 ? input.renderWidth : input.width;
+      const UINT renderH = input.renderHeight > 0 ? input.renderHeight : input.height;
+      const UINT outW = input.outputWidth > 0 ? input.outputWidth : input.width;
+      const UINT outH = input.outputHeight > 0 ? input.outputHeight : input.height;
+
+      sl::DLSSOptions dlssOpts{};
+      dlssOpts.mode = to_sl_dlss_mode(mode);
+      dlssOpts.outputWidth = outW;
+      dlssOpts.outputHeight = outH;
+      dlssOpts.colorBuffersHDR = sl::Boolean::eFalse;
+      dlssOpts.useAutoExposure = sl::Boolean::eTrue;
+      dlssOpts.dlaaPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.qualityPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.balancedPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.performancePreset = sl::DLSSPreset::ePresetM;
+      dlssOpts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
+      if (api_.slDLSSSetOptions(viewport_, dlssOpts) != sl::Result::eOk) {
+         return false;
+      }
+
+      sl::Extent renderExtent{0, 0, renderW, renderH};
+      sl::Extent outExtent{0, 0, outW, outH};
+      sl::Extent fullExtent{0, 0, input.width, input.height};
+      sl::Resource colourIn(sl::ResourceType::eTex2d, input.colour,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+      sl::Resource colourOut(sl::ResourceType::eTex2d, outputUavTex,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+      sl::Resource depthRes(sl::ResourceType::eTex2d, input.depth,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+      sl::Resource mvRes(sl::ResourceType::eTex2d, input.motionVectors,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+
+      const sl::ResourceTag dlssTags[4] = {
+         sl::ResourceTag(&colourIn, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+         sl::ResourceTag(&colourOut, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &outExtent),
+         sl::ResourceTag(&depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+         sl::ResourceTag(&mvRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+      };
+      if (api_.slSetTagForFrame(*currentToken_, viewport_, dlssTags, 4, list) != sl::Result::eOk) {
+         return false;
+      }
+
+      const sl::BaseStructure *inputs[] = {&viewport_};
+      const sl::Result evalRes = api_.slEvaluateFeature(sl::kFeatureDLSS, *currentToken_, inputs, 1, list);
+      if (evalRes != sl::Result::eOk) {
+         return false;
+      }
+
+      // Restore DLSS-G's eValidUntilPresent depth/MV tags if DLSS-G is also running this frame,
+      // because the eOnlyValidNow tags above were scoped to the DLAA command list evaluation.
+      if (generatingThisFrame_) {
+         sl::Resource depthPsr(sl::ResourceType::eTex2d, input.depth,
+            static_cast<uint32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+         sl::Resource mvPsr(sl::ResourceType::eTex2d, input.motionVectors,
+            static_cast<uint32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+         const sl::ResourceTag fgTags[2] = {
+            sl::ResourceTag(&depthPsr, sl::kBufferTypeDepth, sl::ResourceLifecycle::eValidUntilPresent, &fullExtent),
+            sl::ResourceTag(&mvPsr, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eValidUntilPresent, &fullExtent),
+         };
+         (void)api_.slSetTagForFrame(*currentToken_, viewport_, fgTags, 2, nullptr);
+      }
+
+      dlaaActiveThisFrame_ = true;
+      return true;
+   }
+
+   bool evaluate_dlaa_standalone(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
+      ID3D12Resource *outputUavTex) override
+   {
+      dlaaActiveThisFrame_ = false;
+      const UpscaleMode mode = input.upscaleMode != UpscaleMode::Off
+         ? input.upscaleMode
+         : (input.dlaaEnabled ? UpscaleMode::NativeAA : UpscaleMode::Off);
+      if (!deviceReady_ || !dlaaSupported_ || mode == UpscaleMode::Off
+          || list == nullptr || outputUavTex == nullptr
+          || api_.slDLSSSetOptions == nullptr || api_.slEvaluateFeature == nullptr
+          || input.mvDebug || !input.hasDepth || input.colour == nullptr
+          || input.depth == nullptr || input.motionVectors == nullptr
+          || input.currentCamera == nullptr || !input.currentCamera->valid
+          || input.mvFrame == nullptr || input.width == 0 || input.height == 0) {
+         return false;
+      }
+
+      const UINT renderW = input.renderWidth > 0 ? input.renderWidth : input.width;
+      const UINT renderH = input.renderHeight > 0 ? input.renderHeight : input.height;
+      const UINT outW = input.outputWidth > 0 ? input.outputWidth : input.width;
+      const UINT outH = input.outputHeight > 0 ? input.outputHeight : input.height;
+
+      const uint32_t frameIdx = ++frameIndex_;
+      sl::FrameToken *token = nullptr;
+      if (api_.slGetNewFrameToken(token, &frameIdx) != sl::Result::eOk || token == nullptr) {
+         return false;
+      }
+
+      sl::Constants constants{};
+      if (!build_streamline_constants(
+             *input.currentCamera,
+             input.previousCamera != nullptr ? *input.previousCamera : *input.currentCamera,
+             input.hasPreviousCamera,
+             input.mvFrame->reset,
+             constants)) {
+         return false;
+      }
+      if (api_.slSetConstants(constants, *token, dlaaViewport_) != sl::Result::eOk) {
+         return false;
+      }
+
+      sl::DLSSOptions dlssOpts{};
+      dlssOpts.mode = to_sl_dlss_mode(mode);
+      dlssOpts.outputWidth = outW;
+      dlssOpts.outputHeight = outH;
+      dlssOpts.colorBuffersHDR = sl::Boolean::eFalse;
+      dlssOpts.useAutoExposure = sl::Boolean::eTrue;
+      dlssOpts.dlaaPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.qualityPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.balancedPreset = sl::DLSSPreset::ePresetK;
+      dlssOpts.performancePreset = sl::DLSSPreset::ePresetM;
+      dlssOpts.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
+      if (api_.slDLSSSetOptions(dlaaViewport_, dlssOpts) != sl::Result::eOk) {
+         return false;
+      }
+
+      sl::Extent renderExtent{0, 0, renderW, renderH};
+      sl::Extent outExtent{0, 0, outW, outH};
+      sl::Resource colourIn(sl::ResourceType::eTex2d, input.colour,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+      sl::Resource colourOut(sl::ResourceType::eTex2d, outputUavTex,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+      sl::Resource depthRes(sl::ResourceType::eTex2d, input.depth,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+      sl::Resource mvRes(sl::ResourceType::eTex2d, input.motionVectors,
+         static_cast<uint32_t>(D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE));
+
+      const sl::ResourceTag dlssTags[4] = {
+         sl::ResourceTag(&colourIn, sl::kBufferTypeScalingInputColor, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+         sl::ResourceTag(&colourOut, sl::kBufferTypeScalingOutputColor, sl::ResourceLifecycle::eOnlyValidNow, &outExtent),
+         sl::ResourceTag(&depthRes, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+         sl::ResourceTag(&mvRes, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow, &renderExtent),
+      };
+      if (api_.slSetTagForFrame(*token, dlaaViewport_, dlssTags, 4, list) != sl::Result::eOk) {
+         return false;
+      }
+
+      const sl::BaseStructure *inputs[] = {&dlaaViewport_};
+      const bool ran = (api_.slEvaluateFeature(sl::kFeatureDLSS, *token, inputs, 1, list) == sl::Result::eOk);
+      standaloneDlaaActive_ = ran;
+      return ran;
    }
 
    void after_present(HRESULT presentResult) override
@@ -788,6 +1007,10 @@ public:
       initialized_ = false;
       active_ = false;
       generatingThisFrame_ = false;
+      dlaaSupported_ = false;
+      dlaaActiveThisFrame_ = false;
+      standaloneDlaaActive_ = false;
+      constantsSetThisFrame_ = false;
       currentToken_ = nullptr;
    }
 
@@ -797,6 +1020,8 @@ public:
       out.backendName = name();
       out.active = active_;
       out.generatingThisFrame = generatingThisFrame_;
+      out.dlaaSupported = dlaaSupported_;
+      out.dlaaActiveThisFrame = dlaaActiveThisFrame_ || standaloneDlaaActive_;
       out.multiplier = generatingThisFrame_ ? (currentNumToGenerate_ + 1u) : 1u;
       out.maxFramesToGenerate = maxFramesToGenerate_;
       out.lastStatus = lastStatus_;
@@ -808,11 +1033,26 @@ public:
    }
 
 private:
+   static sl::DLSSMode to_sl_dlss_mode(UpscaleMode mode)
+   {
+      switch (mode) {
+         case UpscaleMode::Quality: return sl::DLSSMode::eMaxQuality;
+         case UpscaleMode::Balanced: return sl::DLSSMode::eBalanced;
+         case UpscaleMode::Performance: return sl::DLSSMode::eMaxPerformance;
+         case UpscaleMode::UltraPerformance: return sl::DLSSMode::eUltraPerformance;
+         case UpscaleMode::Supersample: return sl::DLSSMode::eMaxQuality;
+         case UpscaleMode::NativeAA: return sl::DLSSMode::eDLAA;
+         case UpscaleMode::Off:
+         default: return sl::DLSSMode::eOff;
+      }
+   }
+
    std::filesystem::path pluginDir_;
    StreamlineApi api_{};
    Microsoft::WRL::ComPtr<ID3D12Device> proxyDevice_;
    Microsoft::WRL::ComPtr<IDXGIFactory2> proxyFactory_;
    sl::ViewportHandle viewport_{0};
+   sl::ViewportHandle dlaaViewport_{1};
    sl::FrameToken *currentToken_ = nullptr;
    uint32_t frameIndex_ = 0;
    UINT width_ = 0;
@@ -824,6 +1064,10 @@ private:
    bool deviceReady_ = false;
    bool active_ = false;
    bool generatingThisFrame_ = false;
+   bool dlaaSupported_ = false;
+   bool dlaaActiveThisFrame_ = false;
+   bool standaloneDlaaActive_ = false;
+   bool constantsSetThisFrame_ = false;
    bool vsyncSupported_ = false;
    std::uint32_t maxFramesToGenerate_ = 0;
    std::uint32_t currentNumToGenerate_ = 1;
@@ -902,6 +1146,7 @@ public:
 
    const char *name() const override { return "fsr-3.1"; }
    bool is_frame_gen() const override { return true; }
+   bool dlaa_supported() const override { return upscaleContext_ != nullptr; }
 
    bool initialize(IDXGIAdapter *adapter, std::string *reason) override
    {
@@ -913,6 +1158,7 @@ public:
       if (pluginDir_.empty()) pluginDir_ = default_framegen_plugin_dir();
       const std::filesystem::path loaderPath = pluginDir_ / L"amd_fidelityfx_loader_dx12.dll";
       const std::filesystem::path fgDllPath = pluginDir_ / L"amd_fidelityfx_framegeneration_dx12.dll";
+      const std::filesystem::path upscaleDllPath = pluginDir_ / L"amd_fidelityfx_upscaler_dx12.dll";
       std::error_code ec;
       if (!std::filesystem::exists(loaderPath, ec) || !std::filesystem::exists(fgDllPath, ec)) {
          if (reason != nullptr) {
@@ -920,6 +1166,7 @@ public:
          }
          return false;
       }
+      upscalerAvailable_ = std::filesystem::exists(upscaleDllPath, ec);
       std::string loadErr;
       if (!api_.load(loaderPath, &loadErr)) {
          if (reason != nullptr) *reason = loadErr;
@@ -927,7 +1174,7 @@ public:
       }
       QueryPerformanceFrequency(&qpcFreq_);
       initialized_ = true;
-      detail_ = "supported";
+      detail_ = upscalerAvailable_ ? "supported+nativeaa" : "supported";
       return true;
    }
 
@@ -1012,6 +1259,9 @@ public:
       if (!create_fg_context(error)) {
          return false;
       }
+      if (upscalerAvailable_) {
+         (void)create_upscale_context();
+      }
       deviceReady_ = true;
       return true;
    }
@@ -1026,10 +1276,16 @@ public:
          waitDesc.header.pNext = nullptr;
          (void)api_.ffxDispatch(&swapChainContext_, &waitDesc.header);
       }
+      if (upscaleContext_ != nullptr) {
+         (void)api_.ffxDestroyContext(&upscaleContext_, nullptr);
+         upscaleContext_ = nullptr;
+      }
       (void)api_.ffxDestroyContext(&fgContext_, nullptr);
       fgContext_ = nullptr;
       active_ = false;
       generatingThisFrame_ = false;
+      dlaaActiveThisFrame_ = false;
+      standaloneDlaaActive_ = false;
    }
 
    bool after_resize(UINT width, UINT height) override
@@ -1038,13 +1294,21 @@ public:
       width_ = width;
       height_ = height;
       std::string err;
-      return create_fg_context(&err);
+      if (!create_fg_context(&err)) return false;
+      if (upscalerAvailable_) {
+         (void)create_upscale_context();
+      }
+      return true;
    }
 
    bool prepare_present(const FrameGenFrameInput &input, bool &forceNoVsync) override
    {
       forceNoVsync = false;
       generatingThisFrame_ = false;
+      dlaaActiveThisFrame_ = false;
+      if (input.dlaaEnabled || upscaleContext_ == nullptr) {
+         standaloneDlaaActive_ = false;
+      }
       if (!deviceReady_ || fgContext_ == nullptr) return false;
 
       const bool canGenerate = input.frameGenEnabled && input.newColour && input.hasDepth
@@ -1121,6 +1385,20 @@ public:
       configure_fg(prepRes == FFX_API_RETURN_OK, id);
    }
 
+   bool evaluate_dlaa(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
+      ID3D12Resource *outputUavTex) override
+   {
+      dlaaActiveThisFrame_ = dispatch_fsr_native_aa(list, input, outputUavTex);
+      return dlaaActiveThisFrame_;
+   }
+
+   bool evaluate_dlaa_standalone(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
+      ID3D12Resource *outputUavTex) override
+   {
+      standaloneDlaaActive_ = dispatch_fsr_native_aa(list, input, outputUavTex);
+      return standaloneDlaaActive_;
+   }
+
    void after_present(HRESULT presentResult) override
    {
       if (!SUCCEEDED(presentResult)) return;
@@ -1155,6 +1433,8 @@ public:
       out.backendName = name();
       out.active = active_;
       out.generatingThisFrame = generatingThisFrame_;
+      out.dlaaSupported = upscaleContext_ != nullptr;
+      out.dlaaActiveThisFrame = dlaaActiveThisFrame_ || standaloneDlaaActive_;
       out.multiplier = generatingThisFrame_ ? 2u : 1u;
       out.maxFramesToGenerate = 1u;
       out.lastStatus = lastStatus_;
@@ -1214,6 +1494,111 @@ private:
       return true;
    }
 
+   bool create_upscale_context(UINT maxRenderW = 0, UINT maxRenderH = 0, UINT maxOutW = 0, UINT maxOutH = 0)
+   {
+      const UINT rW = maxRenderW > 0 ? maxRenderW : width_;
+      const UINT rH = maxRenderH > 0 ? maxRenderH : height_;
+      const UINT oW = maxOutW > 0 ? maxOutW : width_;
+      const UINT oH = maxOutH > 0 ? maxOutH : height_;
+      if (device_ == nullptr || rW == 0 || rH == 0 || oW == 0 || oH == 0) return false;
+      if (upscaleContext_ != nullptr && upscaleMaxOutW_ == oW && upscaleMaxOutH_ == oH) {
+         return true;
+      }
+      if (upscaleContext_ != nullptr) {
+         (void)api_.ffxDestroyContext(&upscaleContext_, nullptr);
+         upscaleContext_ = nullptr;
+      }
+      ffxCreateBackendDX12Desc backendDesc{};
+      backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
+      backendDesc.header.pNext = nullptr;
+      backendDesc.device = device_;
+
+      ffxCreateContextDescUpscale upCreate{};
+      upCreate.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+      upCreate.header.pNext = &backendDesc.header;
+      upCreate.flags = FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS
+         | FFX_UPSCALE_ENABLE_DEPTH_INVERTED
+         | FFX_UPSCALE_ENABLE_DEPTH_INFINITE
+         | FFX_UPSCALE_ENABLE_AUTO_EXPOSURE
+         | FFX_UPSCALE_ENABLE_NON_LINEAR_COLORSPACE;
+      upCreate.maxRenderSize = {rW, rH};
+      upCreate.maxUpscaleSize = {oW, oH};
+      upCreate.fpMessage = nullptr;
+
+      const ffxReturnCode_t res = api_.ffxCreateContext(&upscaleContext_, &upCreate.header, nullptr);
+      if (res != FFX_API_RETURN_OK || upscaleContext_ == nullptr) {
+         upscaleContext_ = nullptr;
+         upscaleMaxOutW_ = 0;
+         upscaleMaxOutH_ = 0;
+         return false;
+      }
+      upscaleMaxOutW_ = oW;
+      upscaleMaxOutH_ = oH;
+      return true;
+   }
+
+   bool dispatch_fsr_native_aa(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
+      ID3D12Resource *outputUavTex)
+   {
+      const UpscaleMode mode = input.upscaleMode != UpscaleMode::Off
+         ? input.upscaleMode
+         : (input.dlaaEnabled ? UpscaleMode::NativeAA : UpscaleMode::Off);
+      if (!deviceReady_ || !upscalerAvailable_ || mode == UpscaleMode::Off
+          || list == nullptr || outputUavTex == nullptr
+          || input.mvDebug || !input.hasDepth || input.colour == nullptr
+          || input.depth == nullptr || input.motionVectors == nullptr
+          || input.currentCamera == nullptr || !input.currentCamera->valid
+          || input.mvFrame == nullptr || input.width == 0 || input.height == 0) {
+         return false;
+      }
+
+      const UINT renderW = input.renderWidth > 0 ? input.renderWidth : input.width;
+      const UINT renderH = input.renderHeight > 0 ? input.renderHeight : input.height;
+      const UINT outW = input.outputWidth > 0 ? input.outputWidth : input.width;
+      const UINT outH = input.outputHeight > 0 ? input.outputHeight : input.height;
+      if (!create_upscale_context(input.width, input.height, outW, outH)) {
+         return false;
+      }
+
+      LARGE_INTEGER now{};
+      QueryPerformanceCounter(&now);
+      float deltaMs = 16.6667f;
+      if (lastUpscaleQpc_.QuadPart != 0 && qpcFreq_.QuadPart != 0) {
+         const double elapsed = static_cast<double>(now.QuadPart - lastUpscaleQpc_.QuadPart) * 1000.0
+            / static_cast<double>(qpcFreq_.QuadPart);
+         deltaMs = static_cast<float>(std::clamp(elapsed, 1.0, 100.0));
+      }
+      lastUpscaleQpc_ = now;
+
+      ffxDispatchDescUpscale dispatch{};
+      dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+      dispatch.header.pNext = nullptr;
+      dispatch.commandList = list;
+      dispatch.color = ffxApiGetResourceDX12(input.colour, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      dispatch.depth = ffxApiGetResourceDX12(input.depth, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      dispatch.motionVectors = ffxApiGetResourceDX12(input.motionVectors, FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ);
+      dispatch.exposure = ffxApiGetResourceDX12(nullptr);
+      dispatch.reactive = ffxApiGetResourceDX12(nullptr);
+      dispatch.transparencyAndComposition = ffxApiGetResourceDX12(nullptr);
+      dispatch.output = ffxApiGetResourceDX12(outputUavTex, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+      dispatch.jitterOffset = {0.0f, 0.0f};
+      dispatch.motionVectorScale = {static_cast<float>(renderW), static_cast<float>(renderH)};
+      dispatch.renderSize = {renderW, renderH};
+      dispatch.upscaleSize = {outW, outH};
+      dispatch.enableSharpening = false;
+      dispatch.sharpness = 0.0f;
+      dispatch.frameTimeDelta = deltaMs;
+      dispatch.preExposure = 1.0f;
+      dispatch.reset = input.mvFrame->reset;
+      dispatch.cameraNear = input.currentCamera->input.near_plane;
+      dispatch.cameraFar = 100000.0f;
+      dispatch.cameraFovAngleVertical = input.currentCamera->input.vertical_fov_radians;
+      dispatch.viewSpaceToMetersFactor = 0.28f;
+      dispatch.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
+
+      return api_.ffxDispatch(&upscaleContext_, &dispatch.header) == FFX_API_RETURN_OK;
+   }
+
    void configure_fg(bool enabled, uint64_t frameId)
    {
       if (fgContext_ == nullptr || !swapChain4_) return;
@@ -1234,6 +1619,20 @@ private:
       (void)api_.ffxConfigure(&fgContext_, &cfg.header);
    }
 
+   static sl::DLSSMode to_sl_dlss_mode(UpscaleMode mode)
+   {
+      switch (mode) {
+         case UpscaleMode::Quality: return sl::DLSSMode::eMaxQuality;
+         case UpscaleMode::Balanced: return sl::DLSSMode::eBalanced;
+         case UpscaleMode::Performance: return sl::DLSSMode::eMaxPerformance;
+         case UpscaleMode::UltraPerformance: return sl::DLSSMode::eUltraPerformance;
+         case UpscaleMode::Supersample: return sl::DLSSMode::eMaxQuality;
+         case UpscaleMode::NativeAA: return sl::DLSSMode::eDLAA;
+         case UpscaleMode::Off:
+         default: return sl::DLSSMode::eOff;
+      }
+   }
+
    std::filesystem::path pluginDir_;
    FidelityFxApi api_{};
    ID3D12Device *device_ = nullptr;
@@ -1241,16 +1640,23 @@ private:
    Microsoft::WRL::ComPtr<IDXGISwapChain4> swapChain4_;
    ffxContext swapChainContext_ = nullptr;
    ffxContext fgContext_ = nullptr;
+   ffxContext upscaleContext_ = nullptr;
+   UINT upscaleMaxOutW_ = 0;
+   UINT upscaleMaxOutH_ = 0;
    UINT width_ = 0;
    UINT height_ = 0;
    DXGI_FORMAT format_ = DXGI_FORMAT_R8G8B8A8_UNORM;
    uint64_t frameId_ = 0;
    LARGE_INTEGER qpcFreq_{};
    LARGE_INTEGER lastQpc_{};
+   LARGE_INTEGER lastUpscaleQpc_{};
    bool initialized_ = false;
+   bool upscalerAvailable_ = false;
    bool deviceReady_ = false;
    bool active_ = false;
    bool generatingThisFrame_ = false;
+   bool dlaaActiveThisFrame_ = false;
+   bool standaloneDlaaActive_ = false;
    bool lastReset_ = true;
    std::uint32_t lastStatus_ = 0;
    std::uint64_t realFrames_ = 0;
@@ -1272,6 +1678,47 @@ bool find_dlssg_focus_gate_patch_offset(const std::uint8_t *image, std::size_t i
    }
    *branchOffset = at + 8;
    return true;
+}
+
+void compute_upscale_dimensions(UpscaleMode mode, UINT displayW, UINT displayH,
+   UINT &renderW, UINT &renderH, UINT &outputW, UINT &outputH)
+{
+   outputW = displayW;
+   outputH = displayH;
+   switch (mode) {
+      case UpscaleMode::Quality:
+         renderW = std::max<UINT>(64, (displayW * 2u) / 3u);
+         renderH = std::max<UINT>(64, (displayH * 2u) / 3u);
+         break;
+      case UpscaleMode::Balanced:
+         renderW = std::max<UINT>(64, (displayW * 10u) / 17u);
+         renderH = std::max<UINT>(64, (displayH * 10u) / 17u);
+         break;
+      case UpscaleMode::Performance:
+         renderW = std::max<UINT>(64, displayW / 2u);
+         renderH = std::max<UINT>(64, displayH / 2u);
+         break;
+      case UpscaleMode::UltraPerformance:
+         renderW = std::max<UINT>(64, displayW / 3u);
+         renderH = std::max<UINT>(64, displayH / 3u);
+         break;
+      case UpscaleMode::Supersample:
+         renderW = displayW;
+         renderH = displayH;
+         outputW = (displayW * 3u) / 2u;
+         outputH = (displayH * 3u) / 2u;
+         break;
+      case UpscaleMode::Off:
+      case UpscaleMode::NativeAA:
+      default:
+         renderW = displayW;
+         renderH = displayH;
+         break;
+   }
+   renderW &= ~1u;
+   renderH &= ~1u;
+   outputW &= ~1u;
+   outputH &= ~1u;
 }
 
 FrameGenMode parse_framegen_mode(const wchar_t *value)

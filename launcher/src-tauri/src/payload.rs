@@ -422,6 +422,10 @@ pub fn kit() -> Option<PathBuf> {
       return Some(folder);
    }
 
+   // Preserve the user's saved in-game menu preferences (DLSS/FSR mode,
+   // frame-gen multiplier, theme, keybinds) across kit updates/re-extractions.
+   let saved_menu_ini = fs::read(folder.join("PrismShade.ini")).ok();
+
    let mut last_error = String::new();
    for attempt in 0..4u8 {
       if attempt > 0 {
@@ -441,6 +445,9 @@ pub fn kit() -> Option<PathBuf> {
             if !kit_matches_payload(&bytes, &folder) {
                last_error = "extraction wrote files that do not match the payload".to_string();
                continue;
+            }
+            if let Some(ref ini) = saved_menu_ini {
+               let _ = fs::write(folder.join("PrismShade.ini"), ini);
             }
             protect_kit_folder(&folder);
             let _ = fs::write(&stamp, &wanted);

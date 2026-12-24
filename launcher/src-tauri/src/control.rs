@@ -101,11 +101,16 @@ pub fn open_overlay(
       if frame_generation { frame_generation_backend } else { "off" },
    );
    if std::env::var_os("PRISMSHADE_FRAMEGEN_DIR").is_none() {
-      if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-         let persistent = Path::new(&local_app_data).join("PrismShade").join("prismshade-framegen");
-         if persistent.is_dir() {
-            command.env("PRISMSHADE_FRAMEGEN_DIR", persistent);
-         }
+      let has_fg_dlls = |dir: &Path| {
+         dir.join("sl.interposer.dll").is_file() || dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
+      };
+      let kit_fg = kit_dir.join("prismshade-framegen");
+      let persistent_fg = std::env::var_os("LOCALAPPDATA")
+         .map(|base| Path::new(&base).join("PrismShade").join("prismshade-framegen"));
+      if let Some(dir) = persistent_fg.filter(|d| has_fg_dlls(d)) {
+         command.env("PRISMSHADE_FRAMEGEN_DIR", dir);
+      } else if has_fg_dlls(&kit_fg) {
+         command.env("PRISMSHADE_FRAMEGEN_DIR", kit_fg);
       }
    }
    // The overlay sets the encoder's timeline from this and writes it into the take.

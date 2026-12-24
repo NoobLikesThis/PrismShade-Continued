@@ -234,6 +234,7 @@ void test_fallback_and_live_dlssg()
             params.newColour = true;
             params.reset = mvf.reset;
             params.hasDepth = mvf.has_depth;
+            params.dlaaEnabled = true;
             params.mvFrame = &mvf;
             params.currentCamera = &history.current();
             params.previousCamera = &history.previous();
@@ -262,19 +263,72 @@ void test_fallback_and_live_dlssg()
             params.newColour = true;
             params.reset = mvf.reset;
             params.hasDepth = mvf.has_depth;
+            params.dlaaEnabled = true;
             params.mvFrame = &mvf;
             params.currentCamera = &history.current();
             params.previousCamera = &history.previous();
             params.hasPreviousCamera = mvf.previous_valid;
             require(SUCCEEDED(presenter.present(params)), "present after resize failed");
          }
+         // Also exercise standalone Under-UI DLAA (separate viewport handle) on the same presenter.
+         if (presenter.dlaa_supported()) {
+            InteropPresenter::StandaloneDlaaView uView{};
+            require(presenter.begin_standalone_dlaa(uView), "begin_standalone_dlaa failed");
+            const float c[4] = {0.3f, 0.5f, 0.7f, 1.0f};
+            const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float d[4] = {0.25f, 0.0f, 0.0f, 0.0f};
+            context->ClearRenderTargetView(uView.colourRtv, c);
+            context->ClearRenderTargetView(uView.mvRtv, z);
+            context->ClearRenderTargetView(uView.depthRtv, d);
+            const CameraInput uCam = make_camera(3.0f, 5.0f, 20.0f);
+            const MotionVectorFrame uMvf = history.update(uCam, true, 99, 1600, true);
+            InteropPresenter::PresentParams uParams{};
+            uParams.newColour = true;
+            uParams.reset = uMvf.reset;
+            uParams.hasDepth = uMvf.has_depth;
+            uParams.dlaaEnabled = true;
+            uParams.mvFrame = &uMvf;
+            uParams.currentCamera = &history.current();
+            uParams.previousCamera = &history.previous();
+            uParams.hasPreviousCamera = uMvf.previous_valid;
+            uParams.upscaleMode = UpscaleMode::Quality;
+            require(presenter.finish_standalone_dlaa(uParams), "finish_standalone_dlaa (Quality) failed");
+
+            // Also verify 1.5x Supersampling (100% -> 150% -> downsampled 100%) in standalone Under-UI mode.
+            InteropPresenter::StandaloneDlaaView ssView{};
+            require(presenter.begin_standalone_dlaa(ssView), "begin_standalone_dlaa (Supersample) failed");
+            context->ClearRenderTargetView(ssView.colourRtv, c);
+            context->ClearRenderTargetView(ssView.mvRtv, z);
+            context->ClearRenderTargetView(ssView.depthRtv, d);
+            const CameraInput ssCam = make_camera(3.2f, 5.0f, 20.0f);
+            const MotionVectorFrame ssMvf = history.update(ssCam, true, 100, 1616, true);
+            InteropPresenter::PresentParams ssParams{};
+            ssParams.newColour = true;
+            ssParams.reset = ssMvf.reset;
+            ssParams.hasDepth = ssMvf.has_depth;
+            ssParams.dlaaEnabled = true;
+            ssParams.upscaleMode = UpscaleMode::Supersample;
+            ssParams.mvFrame = &ssMvf;
+            ssParams.currentCamera = &history.current();
+            ssParams.previousCamera = &history.previous();
+            ssParams.hasPreviousCamera = ssMvf.previous_valid;
+            require(presenter.finish_standalone_dlaa(ssParams), "finish_standalone_dlaa (Supersample) failed");
+            std::printf("  standalone Under-UI DLSS Quality + 1.5x Supersampling passed\n");
+            std::fflush(stdout);
+         }
          const FrameGenTelemetry t = presenter.frame_gen_telemetry();
-         std::printf("LIVE_STREAMLINE_STATS backend=%s active=%u max_gen=%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+         std::printf("LIVE_STREAMLINE_STATS backend=%s active=%u max_gen=%u dlaa=%u/%u real=%llu presented=%llu generated=%llu status=0x%x\n",
             t.backendName, t.active ? 1u : 0u, t.maxFramesToGenerate,
+            t.dlaaActiveThisFrame ? 1u : 0u, t.dlaaSupported ? 1u : 0u,
             static_cast<unsigned long long>(t.realFrames),
             static_cast<unsigned long long>(t.presentedFrames),
             static_cast<unsigned long long>(t.generatedFrames),
             t.lastStatus);
+         if (std::filesystem::exists(kitFg / L"sl.dlss.dll")
+             && std::filesystem::exists(kitFg / L"nvngx_dlss.dll")) {
+            require(t.dlaaSupported, "expected DLAA supported when sl.dlss.dll + nvngx_dlss.dll are staged");
+            require(t.dlaaActiveThisFrame, "expected DLAA active on evaluated frame");
+         }
          std::fflush(stdout);
          presenter.shutdown();
          std::printf("  shutdown complete\n");
@@ -317,6 +371,7 @@ void test_fallback_and_live_dlssg()
             params.newColour = true;
             params.reset = mvf.reset;
             params.hasDepth = mvf.has_depth;
+            params.dlaaEnabled = true;
             params.mvFrame = &mvf;
             params.currentCamera = &history.current();
             params.previousCamera = &history.previous();
@@ -341,19 +396,49 @@ void test_fallback_and_live_dlssg()
             params.newColour = true;
             params.reset = mvf.reset;
             params.hasDepth = mvf.has_depth;
+            params.dlaaEnabled = true;
             params.mvFrame = &mvf;
             params.currentCamera = &history.current();
             params.previousCamera = &history.previous();
             params.hasPreviousCamera = mvf.previous_valid;
             require(SUCCEEDED(presenter.present(params)), "FSR present after resize failed");
          }
+         if (presenter.dlaa_supported()) {
+            InteropPresenter::StandaloneDlaaView uView{};
+            require(presenter.begin_standalone_dlaa(uView), "FSR begin_standalone_dlaa failed");
+            const float c[4] = {0.3f, 0.5f, 0.7f, 1.0f};
+            const float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            const float d[4] = {0.25f, 0.0f, 0.0f, 0.0f};
+            context->ClearRenderTargetView(uView.colourRtv, c);
+            context->ClearRenderTargetView(uView.mvRtv, z);
+            context->ClearRenderTargetView(uView.depthRtv, d);
+            const CameraInput uCam = make_camera(3.0f, 5.0f, 20.0f);
+            const MotionVectorFrame uMvf = history.update(uCam, true, 99, 1600, true);
+            InteropPresenter::PresentParams uParams{};
+            uParams.newColour = true;
+            uParams.reset = uMvf.reset;
+            uParams.hasDepth = uMvf.has_depth;
+            uParams.dlaaEnabled = true;
+            uParams.mvFrame = &uMvf;
+            uParams.currentCamera = &history.current();
+            uParams.previousCamera = &history.previous();
+            uParams.hasPreviousCamera = uMvf.previous_valid;
+            require(presenter.finish_standalone_dlaa(uParams), "FSR finish_standalone_dlaa failed");
+            std::printf("  standalone Under-UI FSR Native AA passed\n");
+            std::fflush(stdout);
+         }
          const FrameGenTelemetry t = presenter.frame_gen_telemetry();
-         std::printf("LIVE_FSR31_STATS backend=%s active=%u max_gen=%u real=%llu presented=%llu generated=%llu status=0x%x\n",
+         std::printf("LIVE_FSR31_STATS backend=%s active=%u max_gen=%u nativeaa=%u/%u real=%llu presented=%llu generated=%llu status=0x%x\n",
             t.backendName, t.active ? 1u : 0u, t.maxFramesToGenerate,
+            t.dlaaActiveThisFrame ? 1u : 0u, t.dlaaSupported ? 1u : 0u,
             static_cast<unsigned long long>(t.realFrames),
             static_cast<unsigned long long>(t.presentedFrames),
             static_cast<unsigned long long>(t.generatedFrames),
             t.lastStatus);
+         if (std::filesystem::exists(kitFg / L"amd_fidelityfx_upscaler_dx12.dll")) {
+            require(t.dlaaSupported, "expected FSR Native AA supported when amd_fidelityfx_upscaler_dx12.dll is staged");
+            require(t.dlaaActiveThisFrame, "expected FSR Native AA active on evaluated frame");
+         }
          std::fflush(stdout);
          require(t.lastStatus == 0, "FSR 3.1 reported non-zero error status");
          presenter.shutdown();

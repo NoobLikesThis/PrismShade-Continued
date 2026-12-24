@@ -808,9 +808,10 @@ fn capture_set_preset(path: String, preset: String) -> Result<(), String> {
 // Renders a take again through the kit's own renderer. Height 0 keeps the take's
 // size, which is what a plain re-encode is; anything else resamples into it.
 #[tauri::command]
-async fn capture_render(app: AppHandle, path: String, height: u32) -> Result<String, String> {
+async fn capture_render(app: AppHandle, path: String, height: u32, interp: Option<u32>) -> Result<String, String> {
    let dir = kit_dir(&app)?;
-   tauri::async_runtime::spawn_blocking(move || captures::render(&dir, &path, height))
+   let interp = interp.unwrap_or(1);
+   tauri::async_runtime::spawn_blocking(move || captures::render(&dir, &path, height, interp))
       .await
       .map_err(|error| error.to_string())?
 }

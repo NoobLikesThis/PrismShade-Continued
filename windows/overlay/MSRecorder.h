@@ -47,11 +47,20 @@ public:
 
 private:
    struct Video;
+   struct Worker;
+
+   void write_frame_sync(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height,
+      const float *depth, std::uint32_t depthWidth, std::uint32_t depthHeight,
+      std::uint32_t index, std::int64_t elapsed);
+   void enqueue_frame(const std::uint8_t *bgra, std::uint32_t width, std::uint32_t height,
+      const float *depth, std::uint32_t depthWidth, std::uint32_t depthHeight,
+      bool useAutoCfr, std::int64_t explicitPts, bool dropIfFull);
 
    bool active_ = false;
    std::filesystem::path folder_;
    std::FILE *depth_ = nullptr;
    std::unique_ptr<Video> video_;
+   std::unique_ptr<Worker> worker_;
    std::string videoState_ = "not started";
    std::uint32_t fps_ = 30;
    std::uint32_t depthWidth_ = 0;
@@ -61,6 +70,8 @@ private:
    std::vector<std::uint8_t> encoded_;
    std::vector<float> reduced_;
    std::int64_t startedMicroseconds_ = 0;
+   std::int64_t firstFrameMicroseconds_ = 0;
+   std::int64_t lastPtsTick_ = -1;
 };
 
 } // namespace prismshade::windows

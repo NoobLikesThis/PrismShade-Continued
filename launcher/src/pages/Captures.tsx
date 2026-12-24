@@ -31,12 +31,15 @@ export function Captures() {
    const [captures, setCaptures] = useState<CaptureEntry[] | null>(null);
    const [presets, setPresets] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
+   const [renderedNotice, setRenderedNotice] = useState<{ name: string; folder: string } | null>(null);
    const [rendering, setRendering] = useState<string | null>(null);
    const [deleting, setDeleting] = useState<string | null>(null);
    const [refreshing, setRefreshing] = useState(false);
    const [confirming, setConfirming] = useState<string | null>(null);
    // What a render resamples to. 0 keeps the take's own size.
    const [height, setHeight] = useState(0);
+   // Offline GPU frame interpolation multiplier (1 = off, 2 = 2x, 3 = 3x, 4 = 4x).
+   const [interp, setInterp] = useState(1);
    const renderingRef = useRef(false);
    const deletingRef = useRef(false);
    const refreshingRef = useRef(false);
@@ -90,7 +93,8 @@ export function Captures() {
          setRendering(capture.path);
 
          try {
-            const folder = await captureRender(capture.path, height);
+            const folder = await captureRender(capture.path, height, interp);
+            setRenderedNotice({ name: capture.name, folder });
             // Show the result rather than leaving a person to guess where it went:
             // the render lands in `rendered` inside the take's own folder.
             await captureReveal(folder).catch(() => undefined);
@@ -102,7 +106,7 @@ export function Captures() {
             setRendering(null);
          }
       },
-      [height, refresh],
+      [height, interp, refresh],
    );
 
    const choose = useCallback(
@@ -155,6 +159,20 @@ export function Captures() {
                      onChange={(next) => setHeight(Number(next))}
                   />
                </label>
+               <label className="captures__height">
+                  <span className="muted">Frame gen</span>
+                  <Dropdown
+                     label="Offline frame generation"
+                     value={String(interp)}
+                     options={[
+                        { value: "1", label: "Off (1x)" },
+                        { value: "2", label: "2x" },
+                        { value: "3", label: "3x" },
+                        { value: "4", label: "4x" },
+                     ]}
+                     onChange={(next) => setInterp(Number(next))}
+                  />
+               </label>
                <button
                   type="button"
                   className="button"
@@ -171,6 +189,22 @@ export function Captures() {
             <p className="banner banner--bad" role="alert">
                <span style={{ minWidth: 0, whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{problem}</span>
             </p>
+         ) : null}
+
+         {renderedNotice !== null ? (
+            <div className="banner banner--good" role="status" style={{ justifyContent: "space-between", flexWrap: "wrap", gap: "10px" }}>
+               <span style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                  Rendered <strong>{renderedNotice.name}</strong> into <code>{renderedNotice.folder}</code>
+               </span>
+               <span style={{ display: "inline-flex", gap: "8px" }}>
+                  <button type="button" className="button button--small button--primary" onClick={() => void open(() => captureOpen(renderedNotice.folder))}>
+                     Open rendered
+                  </button>
+                  <button type="button" className="button button--small" onClick={() => void open(() => captureReveal(renderedNotice.folder))}>
+                     Show folder
+                  </button>
+               </span>
+            </div>
          ) : null}
 
          {captures === null ? (
@@ -205,6 +239,7 @@ export function Captures() {
                               <h2 className="capture-card__name" title={capture.name}>{capture.name}</h2>
                               <p className="capture-card__meta">{caption(capture)}</p>
                            </div>
+                           {capture.renderedPath !== null ? <span className="pill pill--good">Rendered</span> : null}
                            {!capture.complete ? <span className="pill pill--warn">Unfinished</span> : null}
                         </div>
 
@@ -231,6 +266,17 @@ export function Captures() {
                                  {busy ? <span className="spinner" aria-hidden="true" /> : <RiPlayFill size={12} aria-hidden="true" />}
                                  {busy ? "Rendering..." : "Render"}
                               </button>
+                              {capture.renderedPath !== null ? (
+                                 <button
+                                    type="button"
+                                    className="button button--small button--primary"
+                                    disabled={busy || deleting !== null}
+                                    title="Open the rendered video inside this take's rendered folder"
+                                    onClick={() => void open(() => captureOpen(capture.renderedPath!))}
+                                 >
+                                    Open rendered
+                                 </button>
+                              ) : null}
                               <button
                                  type="button"
                                  className="button button--small"

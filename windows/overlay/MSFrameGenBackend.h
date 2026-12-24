@@ -33,6 +33,19 @@ enum class FrameGenMode : std::uint8_t {
    Fsr31 = 3,
 };
 
+enum class UpscaleMode : std::uint8_t {
+   Off = 0,
+   NativeAA = 1,          // 100% -> 100% (DLAA / FSR Native AA)
+   Quality = 2,           // 67% -> 100% (1.5x upscale)
+   Balanced = 3,          // 58% -> 100% (1.7x upscale)
+   Performance = 4,       // 50% -> 100% (2.0x upscale)
+   UltraPerformance = 5,  // 33% -> 100% (3.0x upscale)
+   Supersample = 6,       // 100% -> 150% AI upscale -> downsampled to 100%
+};
+
+void compute_upscale_dimensions(UpscaleMode mode, UINT displayW, UINT displayH,
+   UINT &renderW, UINT &renderH, UINT &outputW, UINT &outputH);
+
 FrameGenMode parse_framegen_mode(const wchar_t *value);
 const char *framegen_mode_name(FrameGenMode mode);
 
@@ -50,11 +63,17 @@ struct FrameGenFrameInput {
    ID3D12Resource *depth = nullptr;
    UINT width = 0;
    UINT height = 0;
+   UINT renderWidth = 0;
+   UINT renderHeight = 0;
+   UINT outputWidth = 0;
+   UINT outputHeight = 0;
    bool newColour = false;
    bool hasDepth = false;
    bool mvDebug = false;
    bool menuOpen = false;
    bool frameGenEnabled = true;
+   bool dlaaEnabled = false;
+   UpscaleMode upscaleMode = UpscaleMode::Off;
    std::uint32_t numFramesToGenerate = 1;
    const MotionVectorFrame *mvFrame = nullptr;
    const CameraState *currentCamera = nullptr;
@@ -66,6 +85,8 @@ struct FrameGenTelemetry {
    const char *backendName = "d3d12-passthrough";
    bool active = false;
    bool generatingThisFrame = false;
+   bool dlaaSupported = false;
+   bool dlaaActiveThisFrame = false;
    std::uint32_t multiplier = 1;
    std::uint32_t maxFramesToGenerate = 0;
    std::uint32_t lastStatus = 0;
@@ -84,6 +105,23 @@ public:
 
    virtual const char *name() const = 0;
    virtual bool is_frame_gen() const = 0;
+   virtual bool dlaa_supported() const { return false; }
+   // Optional hook called while the pre-present D3D12 command list is open
+   // (before the composite draw, with colour/depth/mv in ALL_SHADER_RESOURCE
+   // and outputUavTex in UNORDERED_ACCESS). Returns true if DLAA wrote
+   // antialiased output into outputUavTex.
+   virtual bool evaluate_dlaa(ID3D12GraphicsCommandList *, const FrameGenFrameInput &,
+      ID3D12Resource * /*outputUavTex*/)
+   {
+      return false;
+   }
+   // Standalone DLAA evaluation on a separate Streamline viewport handle, used
+   // by Under-UI mode to antialias the pre-UI 3D scene before Roblox draws UI.
+   virtual bool evaluate_dlaa_standalone(ID3D12GraphicsCommandList *, const FrameGenFrameInput &,
+      ID3D12Resource * /*outputUavTex*/)
+   {
+      return false;
+   }
    virtual bool initialize(IDXGIAdapter *adapter, std::string *reason) = 0;
    virtual bool create_device_and_swapchain(IDXGIAdapter *adapter, HWND window,
       UINT width, UINT height, DXGI_FORMAT format, UINT backBufferCount,

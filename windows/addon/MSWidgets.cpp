@@ -30,6 +30,9 @@ const char *rendered_text_end(const char *label)
 
 namespace {
 
+ImGuiID gDoubleClickEditId = 0;
+bool gDoubleClickEditFocus = false;
+
 void label_after_widget(const char *label)
 {
    const char *end = rendered_text_end(label);
@@ -194,13 +197,36 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
                              ImGui::GetStyle().FrameRounding, 0, false, 0.28f);
       }
 
-      if (drag) {
+      const ImGuiID value_id = ImGui::GetID("##value");
+      if (gDoubleClickEditId == value_id) {
+         ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(1.0f, 1.0f, 1.0f, 0.10f));
+         if (gDoubleClickEditFocus) {
+            ImGui::SetKeyboardFocusHere();
+            gDoubleClickEditFocus = false;
+         }
+         const bool submitted = ImGui::InputScalar("##value", data_type, value + component, nullptr, nullptr, format,
+                                                   ImGuiInputTextFlags_AutoSelectAll | ImGuiInputTextFlags_EnterReturnsTrue);
+         ImGui::PopStyleColor();
+         if (submitted) {
+            changed = true;
+            gDoubleClickEditId = 0;
+         } else if (ImGui::IsItemDeactivatedAfterEdit()) {
+            changed = true;
+            gDoubleClickEditId = 0;
+         } else if (ImGui::IsItemDeactivated() || ImGui::IsKeyPressed(ImGuiKey_Escape)) {
+            gDoubleClickEditId = 0;
+         }
+      } else if (drag) {
          ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
          ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(1.0f, 1.0f, 1.0f, 0.08f));
          changed |= ImGui::DragScalar("##value", data_type, value + component, static_cast<float>(step), &minimum,
                                       &maximum, format);
          ImGui::PopStyleColor(3);
+         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            gDoubleClickEditId = value_id;
+            gDoubleClickEditFocus = true;
+         }
       } else {
          // Keep ImGui's input, navigation and Ctrl-click editing, but place
          // the position marker in the lower padding, clear of the number.
@@ -211,6 +237,10 @@ bool scalar_with_buttons(bool drag, const char *label, ImGuiDataType data_type, 
          ImGui::PushStyleColor(ImGuiCol_SliderGrabActive, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
          changed |= ImGui::SliderScalar("##value", data_type, value + component, &minimum, &maximum, format);
          ImGui::PopStyleColor(5);
+         if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            gDoubleClickEditId = value_id;
+            gDoubleClickEditFocus = true;
+         }
 
          bool editing_text = ImGui::IsItemActive() && ImGui::GetIO().KeyCtrl;
          double range = static_cast<double>(maximum) - static_cast<double>(minimum);

@@ -204,6 +204,15 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       }
    } else if (key == "framegen_under_ui") {
       parse_flag(value, prefs.framegen_under_ui);
+   } else if (key == "upscale_mode") {
+      if (parse_int(value, integer)) {
+         prefs.upscale_mode = std::clamp(integer, 0, 6);
+      }
+   } else if (key == "dlaa_enabled") {
+      bool legacy_dlaa = false;
+      if (parse_flag(value, legacy_dlaa) && legacy_dlaa && prefs.upscale_mode == 0) {
+         prefs.upscale_mode = 1;
+      }
    } else if (key == "launcher_x" || key == "launcher_y") {
       float &share = key == "launcher_x" ? prefs.launcher_x : prefs.launcher_y;
 
@@ -335,6 +344,8 @@ std::string serialize_prefs(const Prefs &prefs)
    text += std::to_string(std::clamp(prefs.framegen_multiplier, 2, 6));
    text += "\nframegen_under_ui=";
    text += prefs.framegen_under_ui ? "1" : "0";
+   text += "\nupscale_mode=";
+   text += std::to_string(std::clamp(prefs.upscale_mode, 0, 6));
    text += "\n";
 
    bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {
@@ -486,7 +497,11 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.launcher_y == right.launcher_y;
    bool same_performance = left.fps_counter == right.fps_counter && left.fps_corner == right.fps_corner
       && left.pass_order_log == right.pass_order_log
-      && left.frame_limit == right.frame_limit && left.frame_rate_limit == right.frame_rate_limit;
+      && left.frame_limit == right.frame_limit && left.frame_rate_limit == right.frame_rate_limit
+      && left.framegen_enabled == right.framegen_enabled
+      && left.framegen_multiplier == right.framegen_multiplier
+      && left.framegen_under_ui == right.framegen_under_ui
+      && left.upscale_mode == right.upscale_mode;
    bool same_shortcuts = true;
 
    for (std::size_t index = 0; index < kKeyActionCount; index++) {

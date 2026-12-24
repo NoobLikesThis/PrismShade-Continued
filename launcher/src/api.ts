@@ -211,6 +211,7 @@ export interface CaptureEntry {
    frames: number;
    hasVideo: boolean;
    complete: boolean;
+   renderedPath: string | null;
 }
 
 export function capturesList(): Promise<CaptureEntry[]> {
@@ -225,9 +226,10 @@ export function captureSetPreset(path: string, preset: string): Promise<void> {
    return invoke<void>("capture_set_preset", { path, preset });
 }
 
-// Renders the take again through the kit's renderer; height 0 keeps its size.
-export function captureRender(path: string, height: number): Promise<string> {
-   return invoke<string>("capture_render", { path, height });
+// Renders the take again through the kit's renderer; height 0 keeps its size,
+// interp 1..4 applies offline GPU optical-flow frame interpolation (1 = off).
+export function captureRender(path: string, height: number, interp = 1): Promise<string> {
+   return invoke<string>("capture_render", { path, height, interp });
 }
 
 export function captureOpen(path: string): Promise<void> {
