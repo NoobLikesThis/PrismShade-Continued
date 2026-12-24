@@ -432,18 +432,19 @@ std::uint64_t gHandle = 0;
 
 // Copies a live COM object's method table into memory this image owns, so one
 // slot can be exchanged without writing to any module's code page.
-void **copy_table(void *object)
+void **copy_table(void *object, std::size_t slots)
 {
    void **table = *reinterpret_cast<void ***>(object);
-   if (table == nullptr) return nullptr;
+   if (table == nullptr || slots == 0) return nullptr;
+   const std::size_t bytes = slots * sizeof(void *);
    auto **copy = static_cast<void **>(VirtualAlloc(nullptr, kTableSlots * sizeof(void *),
       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
    if (copy == nullptr) return nullptr;
-   // A vtable that is shorter than 160 slots is normal; reading past it used to
-   // fault in this image.  The copy is refused whole rather than truncated.
-   __try {
-      std::memcpy(copy, table, kTableSlots * sizeof(void *));
-   } __except (EXCEPTION_EXECUTE_HANDLER) {
+   // Read only the slots the interface actually has.  The old fixed 160-slot
+   // memcpy faulted when a shorter table sat near the end of a page and gave up
+   // the whole Present hook; the swapchain table has 41 slots in IDXGISwapChain4.
+   SIZE_T got = 0;
+   if (!ReadProcessMemory(GetCurrentProcess(), table, copy, bytes, &got) || got != bytes) {
       VirtualFree(copy, 0, MEM_RELEASE);
       return nullptr;
    }
@@ -2022,6 +2023,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *con
    std::uint64_t *outSeen, std::uint64_t outViewport[4]);
 static LONG present_colour_count();
 static void *presenting_swapchain();
+static void record_present_call(IDXGISwapChain *swap);
 
 // A fault while sampling must not take the client with it, and the stage left
 // behind names the call that faulted: 82/83 around the render-target read, 84/85
@@ -4039,6 +4041,13 @@ static LONG present_pair_count()
 // Set on the first entry to the Present body, whether or not it could copy:
 // from then on the OM path stops publishing so the ring holds one source only.
 static volatile LONG gPresentColourArmed = 0;
+// Bring-up already knows the live swapchain object; keep it so Present colour
+// does not depend on patchom's seed write having landed first.
+static void *gBringupSwapchain = nullptr;
+static void *gAttachTriedSwap = nullptr;
+// Guards the recording inside the stacked Present hooks (hook_present_colour
+// forwards through DxCachePresentHook when patchom patched the module table).
+static volatile LONG gPresentHookNested = 0;
 // Back buffer index Present was called on, recorded before the flip (fallback
 // for the OM-side colour copy when no texture could be captured at Present).
 static volatile LONG gPresentedColourIndex = -1;
@@ -5990,10 +5999,13 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
    // the object to the copy.  That is the whole of MV's client-side hook, and it
    // is installed from this export because it is the only entry that runs here.
    // Nothing else of the client's is written: no vtable page, no code, no OM slot.
-   if (gHostSeed.swapchain != 0 && gSwapchainTable == nullptr) {
+   void *liveChain = gHostSeed.swapchain != 0
+      ? reinterpret_cast<void *>(static_cast<std::uintptr_t>(gHostSeed.swapchain))
+      : gBringupSwapchain;
+   if (liveChain != nullptr && gSwapchainTable == nullptr && gAttachTriedSwap != liveChain) {
+      gAttachTriedSwap = liveChain;
       __try {
-         attach_swapchain(reinterpret_cast<IDXGISwapChain *>(
-            static_cast<std::uintptr_t>(gHostSeed.swapchain)));
+         attach_swapchain(static_cast<IDXGISwapChain *>(liveChain));
       } __except (EXCEPTION_EXECUTE_HANDLER) {
       }
    }
@@ -6525,11 +6537,13 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
    IDXGISwapChain *swap, UINT sync, UINT flags)
 {
    ensure_function_table();
-   // Forward only. The colour copy runs once per frame on the OM export (the
-   // first bind after Present). Copying here as well made two copies per
-   // Present: the OM copy filled a slot with frame N's colour, so the
-   // pending-publish stream carried frame N while depth at that bind is frame
-   // N-1 - colour one frame ahead. No GPU work inside Present either.
+   // Record the presented frame here when this hook is the only Present entry
+   // (patchom patched the module table, but no copied table was installed yet).
+   // The colour copy itself still runs on the OM export; nothing GPU-side
+   // happens inside Present.
+   if (InterlockedCompareExchange(&gPresentHookNested, 0, 0) == 0) {
+      record_present_call(swap);
+   }
    if (gHostSeed.originalPresent != 0) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       const auto original = reinterpret_cast<PresentFn>(
@@ -6552,6 +6566,38 @@ static void *presenting_swapchain()
    return *static_cast<void *volatile *>(&gPresentingSwap);
 }
 
+static void record_present_call(IDXGISwapChain *swap)
+{
+   if (swap == nullptr) return;
+   InterlockedExchangePointer(&gPresentingSwap, swap);
+   InterlockedIncrement(&gPresentedCount);
+   // Remember which buffer Present is about to flip: after Present returns
+   // GetCurrentBackBufferIndex names the NEXT buffer (an older frame), so the
+   // copy at the OM boundary has to use the index recorded here instead.
+   IDXGISwapChain3 *chain3 = nullptr;
+   if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
+          reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
+      InterlockedExchange(&gPresentedColourIndex, static_cast<LONG>(chain3->GetCurrentBackBufferIndex()));
+      chain3->Release();
+   }
+   ID3D11Texture2D *buffer = nullptr;
+   const UINT at = static_cast<UINT>(InterlockedCompareExchange(&gPresentedColourIndex, 0, 0));
+   if (SUCCEEDED(swap->GetBuffer(at, __uuidof(ID3D11Texture2D),
+          reinterpret_cast<void **>(&buffer))) && buffer != nullptr) {
+      ID3D11Texture2D *previous = static_cast<ID3D11Texture2D *>(
+         InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPresentedTexture), buffer));
+      if (previous != nullptr) {
+         // The same pointer returned on two consecutive Presents is a
+         // rotating back-buffer wrapper: after the flip it addresses the
+         // next buffer (older content), not the frame just presented.
+         InterlockedExchange(&gPresentBufferReused, previous == buffer ? 1 : 0);
+         ID3D11Texture2D *older = static_cast<ID3D11Texture2D *>(
+            InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), previous));
+         if (older != nullptr) older->Release();
+      }
+   }
+}
+
 static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT sync, UINT flags)
 {
    if (gShuttingDown != 0) {
@@ -6564,38 +6610,13 @@ static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT 
    // inside Present the driver finishes the frame before dxgi takes it, which at
    // 120 Hz measured 22-25 fps.  The chain pointer is recorded here, fresh on
    // every present, and the copy runs on the OM export later in the frame.
-   InterlockedExchangePointer(&gPresentingSwap, swap);
-   InterlockedIncrement(&gPresentedCount);
-   // Remember which buffer Present is about to flip: after Present returns
-   // GetCurrentBackBufferIndex names the NEXT buffer (an older frame), so the
-   // copy at the OM boundary has to use the index recorded here instead.
-   {
-      IDXGISwapChain3 *chain3 = nullptr;
-      if (SUCCEEDED(swap->QueryInterface(__uuidof(IDXGISwapChain3),
-             reinterpret_cast<void **>(&chain3))) && chain3 != nullptr) {
-         InterlockedExchange(&gPresentedColourIndex, static_cast<LONG>(chain3->GetCurrentBackBufferIndex()));
-         chain3->Release();
-      }
-      ID3D11Texture2D *buffer = nullptr;
-      const UINT at = static_cast<UINT>(InterlockedCompareExchange(&gPresentedColourIndex, 0, 0));
-      if (SUCCEEDED(swap->GetBuffer(at, __uuidof(ID3D11Texture2D),
-             reinterpret_cast<void **>(&buffer))) && buffer != nullptr) {
-         ID3D11Texture2D *previous = static_cast<ID3D11Texture2D *>(
-            InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPresentedTexture), buffer));
-         if (previous != nullptr) {
-            // The same pointer returned on two consecutive Presents is a
-            // rotating back-buffer wrapper: after the flip it addresses the
-            // next buffer (older content), not the frame just presented.
-            InterlockedExchange(&gPresentBufferReused, previous == buffer ? 1 : 0);
-            ID3D11Texture2D *older = static_cast<ID3D11Texture2D *>(
-               InterlockedExchangePointer(reinterpret_cast<void *volatile *>(&gPreviousPresentedTexture), previous));
-            if (older != nullptr) older->Release();
-         }
-      }
-   }
+   record_present_call(swap);
    if (gOriginalPresent != nullptr) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
-      return reinterpret_cast<PresentFn>(gOriginalPresent)(swap, sync, flags);
+      InterlockedIncrement(&gPresentHookNested);
+      const HRESULT result = reinterpret_cast<PresentFn>(gOriginalPresent)(swap, sync, flags);
+      InterlockedDecrement(&gPresentHookNested);
+      return result;
    }
    return E_FAIL;
 }
@@ -6665,7 +6686,7 @@ void attach_context(IDXGISwapChain *swap, bool swapTable)
       if (!omInstalled && !uavInstalled) {
          // The page refused the write: fall back to the copied table so the run
          // still reports what it managed, rather than silently installing nothing.
-         void **table = copy_table(context);
+         void **table = copy_table(context, kTableSlots);
          if (table == nullptr) {
             context->Release();
             device->Release();
@@ -6688,7 +6709,7 @@ void attach_context(IDXGISwapChain *swap, bool swapTable)
 bool attach_swapchain(IDXGISwapChain *swap)
 {
    if (swap == nullptr || gSwapchainTable != nullptr) return false;
-   void **table = copy_table(swap);
+   void **table = copy_table(swap, 41);
    if (table == nullptr) return false;
    void **object = *reinterpret_cast<void ***>(swap);
    gOriginalPresent = object[kPresentSlot];
@@ -6962,6 +6983,7 @@ static DWORD run_init(pw::ManualMapArg *a)
    // passes the object in; this image never has to find it.
    auto *swap = reinterpret_cast<IDXGISwapChain *>(static_cast<std::uintptr_t>(a->swapchainObject));
    if (swap == nullptr) return ERROR_NOT_FOUND;
+   gBringupSwapchain = swap;
    a->stage = 4;
    // 25: the minimal OM record.  One live slot (34), one body that stores the
    // depth view and forwards.  No sampling, no producer, no debug register.
@@ -7526,6 +7548,9 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    InterlockedExchange(&gPresentColourArmed, 0);
    InterlockedExchange(&gPresentColourLive, 0);
    InterlockedExchange(&gColourWantPending, 0);
+   gBringupSwapchain = nullptr;
+   gAttachTriedSwap = nullptr;
+   InterlockedExchange(&gPresentHookNested, 0);
    InterlockedExchange(&gPresentedColourIndex, -1);
    gPairedPresents.store(-1, std::memory_order_relaxed);
    gColourAfterFrameBind = false;

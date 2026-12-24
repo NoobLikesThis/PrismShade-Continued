@@ -8037,7 +8037,8 @@ static bool read_handoff_swapchain(DWORD pid, std::uint64_t *swapchain)
    return true;
 }
 
-static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t swapchain)
+static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t swapchain,
+   std::uintptr_t stubBase = 0, std::size_t stubSize = 0)
 {
    if (process == nullptr || swapchain < 0x10000 || swapchain >= (1ULL << 47)) return false;
    std::uint64_t vtable = 0;
@@ -8050,6 +8051,13 @@ static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t 
    if (!ReadProcessMemory(process,
           reinterpret_cast<LPCVOID>(static_cast<std::uintptr_t>(vtable + 8 * 8)), &present,
           sizeof(present), &got) || got != sizeof(present)) return false;
+   // The stub may already have swapped in its copied swapchain table at
+   // bring-up; that table's Present is hook_present_colour inside our image.
+   if (stubBase != 0 && stubSize != 0
+       && present >= static_cast<std::uint64_t>(stubBase)
+       && present < static_cast<std::uint64_t>(stubBase) + stubSize) {
+      return true;
+   }
    const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
    if (dxgiBase == 0) return false;
    const DWORD64 span = remote_image_size(process, dxgiBase, 0x200000);
@@ -8567,7 +8575,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t found = 0;
       std::uint64_t handoff = 0;
       if (read_handoff_swapchain(pid, &handoff)
-          && validate_handoff_swapchain(process.get(), pid, handoff)) {
+          && validate_handoff_swapchain(process.get(), pid, handoff,
+                static_cast<std::uintptr_t>(imageBase), nt.OptionalHeader.SizeOfImage)) {
          found = handoff;
          chainResolved = true;
          log("PATCHOM swapchain reused=1 object=0x%llx\n",
