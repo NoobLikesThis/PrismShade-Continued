@@ -51,6 +51,8 @@
 
 namespace prismshade::windows {
 
+static DWORD64 probe_local_present_rva();
+
 // Defined in MSNtSyscall.cpp beside the resolved syscall stubs.
 namespace nt { bool create_section_ssn(std::uint32_t *ssn); }
 
@@ -3079,6 +3081,21 @@ static DWORD64 discover_remote_present(HANDLE process, DWORD pid, DWORD64 *swapc
    const std::uintptr_t dxgiBase = remote_module_base(pid, L"dxgi.dll");
    if (dxgiBase == 0) return 0;
    const DWORD64 span = remote_image_size(process, dxgiBase, 0x200000);
+   // The hard-coded prologue only matches the Windows build it was written on.
+   // Measure this machine's Present once and read the same RVA out of the
+   // target's dxgi before scanning, so mapdisguised/patchom do not spin through
+   // every readable region with a signature that can never match.
+   if (!g_presentHeadMeasured) {
+      const DWORD64 presentRva = probe_local_present_rva();
+      if (presentRva != 0 && presentRva + sizeof(g_presentHead) <= span) {
+         unsigned char head[sizeof(g_presentHead)]{};
+         SIZE_T got = 0;
+         if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(dxgiBase + presentRva),
+                head, sizeof(head), &got) && got == sizeof(head)) {
+            set_present_signature(head);
+         }
+      }
+   }
    DWORD64 objects[8]{};
    DWORD64 slots[8]{};
    DWORD64 refs[8]{};
@@ -7356,6 +7373,23 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    // No producer, no Dr1 arm, no copied table.
    argument.bodyStage = 25;
    argument.bringUp = 1;
+   // The mapped view keeps the host d3d9 headers, so the stub's own exception
+   // directory must come from the file we laid out.  Without this the hook's
+   // __try blocks have no unwind entry and a fault ends the client with
+   // STATUS_STACK_BUFFER_OVERRUN instead of being handled.
+   const auto &exceptionDir =
+      nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+   if (exceptionDir.VirtualAddress != 0
+       && exceptionDir.Size >= sizeof(RUNTIME_FUNCTION)
+       && exceptionDir.Size <= 0x40000
+       && exceptionDir.VirtualAddress < nt.OptionalHeader.SizeOfImage
+       && exceptionDir.Size <= nt.OptionalHeader.SizeOfImage - exceptionDir.VirtualAddress) {
+      argument.imageBase = static_cast<DWORD64>(imageBase);
+      argument.excDirRva = exceptionDir.VirtualAddress;
+      argument.excDirSize = exceptionDir.Size;
+      argument.pdataTable = static_cast<DWORD64>(imageBase) + exceptionDir.VirtualAddress;
+      argument.pdataCount = exceptionDir.Size / sizeof(RUNTIME_FUNCTION);
+   }
    if (!write_remote(process.get(), argPage, &argument, sizeof(argument))) {
       log("MANUALMAP section bring-up arg-write-failed\n");
       return false;
@@ -8398,6 +8432,40 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
          reinterpret_cast<void *>(imageBase + seedRva), seed, sizeof(seed));
       if (!seedWritten) log("PATCHOM seed-write-failed error=%lu\n", GetLastError());
    }
+   // Rollback record for every live-table write below.  If no swapchain can be
+   // resolved, the stub must not be left hooked: patchom returns failure and
+   // the supervisor retries, while a hook installed without the stub's context
+   // would run its full body against half-initialised state in the client.
+   struct PatchedSlot {
+      std::uint64_t address = 0;
+      std::uint64_t original = 0;
+      bool active = false;
+   };
+   PatchedSlot rsPatched;
+   PatchedSlot psPatched;
+   auto restore_slot = [&](const PatchedSlot &slot, const char *name) {
+      if (!slot.active || slot.address == 0) return;
+      DWORD oldProtect = 0;
+      if (!VirtualProtectEx(process.get(),
+             reinterpret_cast<void *>(static_cast<std::uintptr_t>(slot.address)),
+             sizeof(slot.original), PAGE_READWRITE, &oldProtect)) {
+         log("PATCHOM rollback %s protect-failed err=%lu\n", name, GetLastError());
+         return;
+      }
+      const bool ok = write_remote(process.get(),
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(slot.address)),
+         &slot.original, sizeof(slot.original));
+      DWORD ignored = 0;
+      VirtualProtectEx(process.get(),
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(slot.address)),
+         sizeof(slot.original), oldProtect, &ignored);
+      FlushInstructionCache(process.get(),
+         reinterpret_cast<void *>(static_cast<std::uintptr_t>(slot.address)),
+         sizeof(slot.original));
+      log("PATCHOM rollback %s slot=0x%llx value=0x%llx ok=%u\n", name,
+         static_cast<unsigned long long>(slot.address),
+         static_cast<unsigned long long>(slot.original), ok ? 1U : 0U);
+   };
    // Slot 44 (RSSetViewports): record the scene viewport for dynamic-resolution
    // depth.  Only live after the seed carries its forward address.
    if (haveBridge && seedWritten && haveRsHook && moduleRs != 0
@@ -8407,6 +8475,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t currentRs = 0;
       if (read_remote(process.get(), reinterpret_cast<void *>(rsSlot), &currentRs, sizeof(currentRs))) {
          if (currentRs == rsHook) {
+            rsPatched = { rsSlot, moduleRs, true };
             log("PATCHOM rs-slot already-patched slot=0x%llx\n",
                static_cast<unsigned long long>(rsSlot));
          } else {
@@ -8419,6 +8488,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
                VirtualProtectEx(process.get(), reinterpret_cast<void *>(rsSlot),
                   sizeof(rsHook), rsOld, &rsRestored);
                FlushInstructionCache(process.get(), reinterpret_cast<void *>(rsSlot), sizeof(rsHook));
+               if (rsWritten) rsPatched = { rsSlot, currentRs, true };
                log("PATCHOM rs-slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
                   static_cast<unsigned long long>(rsSlot),
                   static_cast<unsigned long long>(rsHook),
@@ -8438,6 +8508,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       std::uint64_t currentPs = 0;
       if (read_remote(process.get(), reinterpret_cast<void *>(psSlot), &currentPs, sizeof(currentPs))) {
          if (currentPs == psHook) {
+            psPatched = { psSlot, modulePs, true };
             log("PATCHOM ps-slot already-patched slot=0x%llx\n",
                static_cast<unsigned long long>(psSlot));
          } else {
@@ -8450,6 +8521,7 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
                VirtualProtectEx(process.get(), reinterpret_cast<void *>(psSlot),
                   sizeof(psHook), psOld, &psRestored);
                FlushInstructionCache(process.get(), reinterpret_cast<void *>(psSlot), sizeof(psHook));
+               if (psWritten) psPatched = { psSlot, currentPs, true };
                log("PATCHOM ps-slot=0x%llx hook=0x%llx original=0x%llx ok=%u\n",
                   static_cast<unsigned long long>(psSlot),
                   static_cast<unsigned long long>(psHook),
@@ -8461,7 +8533,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       }
    }
    wchar_t skipOmText[8]{};
-   const bool skipOm = alreadyPatched || GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM", skipOmText, 8) != 0;
+   const bool skipOmEnv = GetEnvironmentVariableW(L"PRISMSHADE_SKIP_OM", skipOmText, 8) != 0;
+   const bool skipOm = alreadyPatched || skipOmEnv;
    DWORD old = 0;
    if (!skipOm && !VirtualProtectEx(process.get(), reinterpret_cast<void *>(slotAddress),
           sizeof(std::uint64_t), PAGE_READWRITE, &old)) {
@@ -8535,7 +8608,20 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    // gHostSeed.originalPresent was written would answer E_FAIL on the first
    // Present and take the client with it.  Without a swapchain the stub's
    // Present body has nothing to publish, so the hook stays unarmed.
-   if (written && havePresentHook && seedWritten && chainResolved && !presentSlots.empty()) {
+   if (!chainResolved) {
+      // Do not leave our full OM/viewport/shader bodies live in a client whose
+      // chain never resolved; the supervisor will retry once the client is up.
+      const bool omOwned = written && (!skipOmEnv || alreadyPatched);
+      restore_slot(rsPatched, "rs");
+      restore_slot(psPatched, "ps");
+      if (omOwned) {
+         PatchedSlot omSlot{ slotAddress, original, true };
+         restore_slot(omSlot, "om");
+      }
+      log("PATCHOM rollback no-chain written=%u om=%d rs=%d ps=%d\n",
+         written ? 1U : 0U, omOwned ? 1 : 0, rsPatched.active ? 1 : 0,
+         psPatched.active ? 1 : 0);
+   } else if (written && havePresentHook && seedWritten && !presentSlots.empty()) {
       apply_present_tables(process.get(), presentSlots,
          static_cast<std::uint64_t>(imageBase) + presentHookRva);
    }
