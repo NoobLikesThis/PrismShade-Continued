@@ -624,7 +624,7 @@ struct MSEffectRuntime::Impl {
       std::string semantic;
       // Resolved once at load: resolve_texture runs per binding per frame and
       // used to lowercase the semantic string every time.
-      enum class SemanticKind : uint8_t { none, color, depth, other };
+      enum class SemanticKind : uint8_t { none, color, depth, motion, other };
       SemanticKind semantic_kind = SemanticKind::none;
       std::string source;
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -864,6 +864,10 @@ struct MSEffectRuntime::Impl {
    uint32_t color_copy_height = 0;
    DXGI_FORMAT color_copy_format = DXGI_FORMAT_UNKNOWN;
 
+   // Host camera motion vectors for the MOTION semantic (under-UI request
+   // path). Cached by texture pointer; the host owns the texture.
+   ComPtr<ID3D11Texture2D> motion_source;
+   ComPtr<ID3D11ShaderResourceView> motion_srv;
    ComPtr<ID3D11Texture2D> depth_source;
    ComPtr<ID3D11Texture2D> depth_copy;
    ComPtr<ID3D11ShaderResourceView> depth_srv;
@@ -987,7 +991,7 @@ struct MSEffectRuntime::Impl {
    void reload();
    bool take_reload_request();
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds, double delta_seconds,
-               uint64_t new_frame_count);
+               uint64_t new_frame_count, ID3D11Texture2D *motion_vectors = nullptr);
    bool build_effect(Effect &effect, const std::map<std::string, TexturePtr> &texture_pool,
                      const MSEffectRuntimeSettings &compile_settings);
    bool ensure_frame_targets(ID3D11Texture2D *color, ID3D11Texture2D *depth);
@@ -1139,6 +1143,8 @@ void MSEffectRuntime::Impl::shutdown() {
    color_copy_width = 0;
    color_copy_height = 0;
    color_copy_format = DXGI_FORMAT_UNKNOWN;
+   motion_source.Reset();
+   motion_srv.Reset();
    depth_source.Reset();
    depth_copy.Reset();
    depth_srv.Reset();
@@ -1887,7 +1893,8 @@ void MSEffectRuntime::Impl::release_steady() {
 }
 
 void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
-                                   double delta_seconds, uint64_t new_frame_count) {
+                                   double delta_seconds, uint64_t new_frame_count,
+                                   ID3D11Texture2D *motion_vectors) {
    if (device == nullptr || context == nullptr || color == nullptr) {
       return;
    }
@@ -1992,6 +1999,25 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
 
    if (!ensure_frame_targets(color, depth)) {
       return;
+   }
+
+   // Bind the host's camera motion vectors for the MOTION semantic. A null
+   // texture clears the cache so a later request cannot sample a destroyed
+   // surface from an earlier stage.
+   if (motion_vectors != motion_source.Get()) {
+      motion_source.Reset();
+      motion_srv.Reset();
+      if (motion_vectors != nullptr) {
+         D3D11_TEXTURE2D_DESC motion_desc{};
+         motion_vectors->GetDesc(&motion_desc);
+         ComPtr<ID3D11ShaderResourceView> view;
+         if (motion_desc.Width == loaded_width && motion_desc.Height == loaded_height
+             && SUCCEEDED(device->CreateShaderResourceView(motion_vectors, nullptr,
+                   view.GetAddressOf())) && view != nullptr) {
+            motion_source = motion_vectors;
+            motion_srv = view;
+         }
+      }
    }
 
    // The under-UI scene is linear while the effect chain is display-referred.
@@ -2298,6 +2324,11 @@ MSEffectRuntime::Impl::Texture::SemanticKind MSEffectRuntime::Impl::classify_sem
       return Texture::SemanticKind::depth;
    }
 
+   if (kind == "motion" || kind == "motionvectors" || kind == "motion_vectors"
+       || kind == "motionvector") {
+      return Texture::SemanticKind::motion;
+   }
+
    return Texture::SemanticKind::other;
 }
 
@@ -2319,6 +2350,8 @@ ID3D11ShaderResourceView *MSEffectRuntime::Impl::resolve_texture(Effect &effect,
          return color_srv.Get();
       case Texture::SemanticKind::depth:
          return effect.frame_depth;
+      case Texture::SemanticKind::motion:
+         return motion_srv.Get();
       case Texture::SemanticKind::other:
          return nullptr;
       case Texture::SemanticKind::none:
@@ -5313,6 +5346,8 @@ void MSEffectRuntime::release_frame_targets() {
    impl_->cached_backbuffer_next = 0;
    impl_->color_srv.Reset();
    impl_->color_srv_srgb.Reset();
+   impl_->motion_source.Reset();
+   impl_->motion_srv.Reset();
    impl_->depth_source.Reset();
    impl_->depth_copy.Reset();
    impl_->depth_srv.Reset();
@@ -5514,8 +5549,9 @@ std::string MSEffectRuntime::steady_status() const {
 }
 
 void MSEffectRuntime::render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
-                             double delta_seconds, uint64_t frame_count) {
-   impl_->render(color, depth, time_seconds, delta_seconds, frame_count);
+                             double delta_seconds, uint64_t frame_count,
+                             ID3D11Texture2D *motion_vectors) {
+   impl_->render(color, depth, time_seconds, delta_seconds, frame_count, motion_vectors);
 }
 
 void MSEffectRuntime::set_scene_colour_linear(bool linear) {

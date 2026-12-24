@@ -43,7 +43,7 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
 // Runs the already-loaded effect chain on the shared scene textures published
 // through the under-UI scene service. Never triggers a load or compile; returns
 // the number of techniques rendered, or 0 while the engine is not ready.
-int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame);
+int proxy_effects_render_scene(void *colour, void *depth, void *motion, std::uint64_t frame);
 
 // True while an enabled effect samples the DEPTH semantic.
 bool proxy_effects_uses_depth();

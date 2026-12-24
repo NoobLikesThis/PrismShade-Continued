@@ -156,6 +156,15 @@ public:
    ID3D11Texture2D *resample_scene_depth(ID3D11ShaderResourceView *colourSrv,
       ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
       const int rect[4]);
+   // Builds the full-size under-UI camera motion-vector texture (and advances
+   // underUiCameraHistory_ once per scene frame).  Must be called after
+   // resample_scene_depth so outputDepth_ holds this frame's raw depth; DLAA and
+   // the engine's MOTION semantic then share the same vectors.
+   bool prepare_under_ui_motion(std::uint64_t frame, bool depthReady);
+   ID3D11Texture2D *under_ui_motion_texture() const
+   {
+      return underUiMvTextureReady_ ? underUiMvTexture_.Get() : nullptr;
+   }
    // Runs NVIDIA DLAA in-place on the pre-UI 3D scene texture (using the
    // resampled 0-lag scene depth in outputDepth_) so Roblox's HUD stays crisp.
    bool run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_t frame);
@@ -329,6 +338,8 @@ private:
    void draw_menu_to_ui();
    void begin_interop_frame();
    void render_motion_vectors();
+   bool ensure_under_ui_mv_targets();
+   void release_under_ui_mv_targets();
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;
@@ -351,6 +362,14 @@ private:
    CameraHistory underUiCameraHistory_;
    CameraInput cameraInput_;
    MotionVectorFrame mvFrame_;
+   // Under-UI motion vectors for ray tracing/accumulation: full-size
+   // R16G16_FLOAT texture, built once per scene request from outputDepth_.
+   Pointer<ID3D11Texture2D> underUiMvTexture_;
+   Pointer<ID3D11RenderTargetView> underUiMvRtv_;
+   MotionVectorFrame underUiMvFrame_{};
+   std::uint64_t underUiMvSequence_ = 0;
+   bool underUiMvFrameReady_ = false;
+   bool underUiMvTextureReady_ = false;
    bool motionVectorsEnabled_ = false;
    bool mvDebug_ = false;
    bool menuOpen_ = false;

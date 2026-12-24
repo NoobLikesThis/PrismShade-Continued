@@ -542,7 +542,7 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
    log_depth_state(depth);
 }
 
-int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
+int proxy_effects_render_scene(void *colour, void *depth, void *motion, std::uint64_t frame) {
    if (!host().initialized || host().runtime == nullptr || colour == nullptr
        || !host().effects_ready.load(std::memory_order_acquire)) {
       return 0;
@@ -583,7 +583,8 @@ int proxy_effects_render_scene(void *colour, void *depth, std::uint64_t frame) {
          + (linearScene ? " under-ui-linear=1" : " under-ui-linear=0")).c_str());
    }
    host().runtime->render(static_cast<ID3D11Texture2D *>(colour),
-      static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame);
+      static_cast<ID3D11Texture2D *>(depth), seconds, delta, frame,
+      static_cast<ID3D11Texture2D *>(motion));
    return static_cast<int>(host().runtime->techniques_rendered_last_frame());
 }
 
@@ -751,7 +752,14 @@ extern "C" __declspec(dllexport) int PrismShadeActivePresetPath(wchar_t *buffer,
 
 extern "C" __declspec(dllexport) int PrismShadeRenderScene(void *colour, void *depth,
    unsigned long long frame) {
-   return proxy_effects_render_scene(colour, depth, frame);
+   return proxy_effects_render_scene(colour, depth, nullptr, frame);
+}
+
+// Extended scene entry: same grade with the host camera motion vector texture
+// bound to the MOTION semantic for temporal ray tracing/accumulation.
+extern "C" __declspec(dllexport) int PrismShadeRenderSceneEx(void *colour, void *depth,
+   void *motion, unsigned long long frame) {
+   return proxy_effects_render_scene(colour, depth, motion, frame);
 }
 
 // The scene target's size is part of ready: the runtime grades only a target

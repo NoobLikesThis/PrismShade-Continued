@@ -84,7 +84,12 @@ add_executable(prismshade_steady_test tests/MSSteadyTest.cpp)
 target_link_libraries(prismshade_steady_test PRIVATE prismfx)
 target_compile_options(prismshade_steady_test PRIVATE /W4 /permissive-)
 
+add_executable(prismfx-raytracing-test tests/MSRayTracingTest.cpp)
+target_link_libraries(prismfx-raytracing-test PRIVATE prismfx)
+target_compile_options(prismfx-raytracing-test PRIVATE /W4 /permissive-)
+
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/runtime")
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/raytracing")
 
 add_test(
    NAME fx_compile_sample
@@ -109,8 +114,15 @@ add_test(
 
 add_test(NAME prismshade_steady COMMAND prismshade_steady_test)
 
+add_test(
+   NAME fx_raytracing
+   COMMAND prismfx-raytracing-test "${CMAKE_CURRENT_SOURCE_DIR}/../assets/prismshade-shaders/Shaders"
+   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-output/raytracing"
+)
+
 set_tests_properties(fx_compile_sample fx_alignment PROPERTIES TIMEOUT 60)
 set_tests_properties(fx_runtime_offscreen PROPERTIES TIMEOUT 300)
 set_tests_properties(prismshade_steady PROPERTIES TIMEOUT 120)
+set_tests_properties(fx_raytracing PROPERTIES TIMEOUT 120)
 
 endif()

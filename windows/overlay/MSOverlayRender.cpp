@@ -149,6 +149,7 @@ OverlayRender::~OverlayRender()
    uiTarget_.Reset();
    mvTargetView_.Reset();
    depthTargetView_.Reset();
+   release_under_ui_mv_targets();
    interopPending_ = false;
    if (presenter_) presenter_->shutdown();
    presenter_.reset();
@@ -727,6 +728,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    cameraHistory_.note_resize();
    underUiCameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
+   release_under_ui_mv_targets();
    // The host colour ring is independent of the swapchain; do not keep a slot
    // keyed across the presenter drain and ResizeBuffers.
    release_ring_color();
@@ -1927,6 +1929,96 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    return outputDepth_.Get();
 }
 
+void OverlayRender::release_under_ui_mv_targets()
+{
+   underUiMvRtv_.Reset();
+   underUiMvTexture_.Reset();
+   underUiMvFrameReady_ = false;
+   underUiMvTextureReady_ = false;
+}
+
+bool OverlayRender::ensure_under_ui_mv_targets()
+{
+   if (device_ == nullptr || width_ == 0 || height_ == 0) return false;
+   if (underUiMvTexture_ != nullptr) {
+      D3D11_TEXTURE2D_DESC existing{};
+      underUiMvTexture_->GetDesc(&existing);
+      if (existing.Width == width_ && existing.Height == height_) return true;
+      release_under_ui_mv_targets();
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   desc.Width = width_;
+   desc.Height = height_;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+   Pointer<ID3D11Texture2D> texture;
+   Pointer<ID3D11RenderTargetView> rtv;
+   if (FAILED(device_->CreateTexture2D(&desc, nullptr, texture.GetAddressOf()))
+       || FAILED(device_->CreateRenderTargetView(texture.Get(), nullptr, rtv.GetAddressOf()))) {
+      return false;
+   }
+   underUiMvTexture_ = texture;
+   underUiMvRtv_ = rtv;
+   return true;
+}
+
+bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady)
+{
+   underUiMvTextureReady_ = false;
+   underUiMvSequence_ = frame;
+   underUiMvFrameReady_ = true;
+   underUiMvFrame_ = underUiCameraHistory_.update(cameraInput_, true, frame,
+      static_cast<std::uint64_t>(GetTickCount64()), depthReady);
+   if (!depthReady || outputDepthSrv_ == nullptr || mvPixel_ == nullptr
+       || mvBuffer_ == nullptr || vertex_ == nullptr || depthOffState_ == nullptr
+       || !ensure_under_ui_mv_targets()) {
+      return false;
+   }
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      return false;
+   }
+   float values[36]{};
+   std::memcpy(values, underUiMvFrame_.current_inv_view_proj, sizeof(underUiMvFrame_.current_inv_view_proj));
+   std::memcpy(values + 16, underUiMvFrame_.previous_view_proj, sizeof(underUiMvFrame_.previous_view_proj));
+   values[32] = static_cast<float>(width_);
+   values[33] = static_cast<float>(height_);
+   values[34] = underUiMvFrame_.has_depth ? 1.0f : 0.0f;
+   values[35] = underUiMvFrame_.reset ? 1.0f : 0.0f;
+   std::memcpy(mapped.pData, values, sizeof(values));
+   context_->Unmap(mvBuffer_.Get(), 0);
+
+   ID3D11RenderTargetView *target = underUiMvRtv_.Get();
+   context_->OMSetRenderTargets(1, &target, nullptr);
+   context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
+   context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context_->RSSetState(nullptr);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->GSSetShader(nullptr, nullptr, 0);
+   context_->HSSetShader(nullptr, nullptr, 0);
+   context_->DSSetShader(nullptr, nullptr, 0);
+   context_->CSSetShader(nullptr, nullptr, 0);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(mvPixel_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *depthSrv = outputDepthSrv_.Get();
+   context_->PSSetShaderResources(0, 1, &depthSrv);
+   ID3D11Buffer *constant = mvBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &constant);
+   const D3D11_VIEWPORT full{0.0f, 0.0f, static_cast<FLOAT>(width_), static_cast<FLOAT>(height_), 0.0f, 1.0f};
+   context_->RSSetViewports(1, &full);
+   context_->Draw(3, 0);
+   context_->OMSetRenderTargets(0, nullptr, nullptr);
+   ID3D11ShaderResourceView *noResource = nullptr;
+   context_->PSSetShaderResources(0, 1, &noResource);
+   underUiMvTextureReady_ = true;
+   return true;
+}
+
 bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_t frame)
 {
    if (!dlaaLiveEnabled_ || !interop_active() || !presenter_ || !presenter_->dlaa_supported()
@@ -2012,8 +2104,15 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
    }
 
    // 2. Compute 0-lag motion vectors + R32_FLOAT depth at renderW x renderH.
-   const MotionVectorFrame uMv = underUiCameraHistory_.update(cameraInput_, true, frame,
-      static_cast<std::uint64_t>(GetTickCount64()), true);
+   // Reuse the frame prepare_under_ui_motion already advanced and built the
+   // MOTION texture from; updating the history twice would produce zero motion.
+   MotionVectorFrame uMv;
+   if (underUiMvFrameReady_ && underUiMvSequence_ == frame) {
+      uMv = underUiMvFrame_;
+   } else {
+      uMv = underUiCameraHistory_.update(cameraInput_, true, frame,
+         static_cast<std::uint64_t>(GetTickCount64()), true);
+   }
    {
       D3D11_MAPPED_SUBRESOURCE mapped{};
       if (SUCCEEDED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {

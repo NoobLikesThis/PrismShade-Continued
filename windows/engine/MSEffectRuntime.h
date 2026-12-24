@@ -192,8 +192,12 @@ public:
    // The colour texture is the one just presented (the host's back buffer or
    // its copy). The depth texture is optional. `time_seconds` is seconds since
    // the engine started, `delta_seconds` the last frame's duration.
+   // `motion_vectors` is optional: an R16G16_FLOAT/R32G32_FLOAT UV-space
+   // prevUV - currUV texture from the host camera pass, bound as the MOTION
+   // semantic for temporal effects (ray tracing, accumulation).
    void render(ID3D11Texture2D *color, ID3D11Texture2D *depth, double time_seconds,
-               double delta_seconds, uint64_t frame_count);
+               double delta_seconds, uint64_t frame_count,
+               ID3D11Texture2D *motion_vectors = nullptr);
    // Marks the next render as the under-UI scene: its colour is linear (HDR
    // scene target) while effects are authored against the display-referred back
    // buffer, so the chain is fed an sRGB-encoded copy and its result is decoded

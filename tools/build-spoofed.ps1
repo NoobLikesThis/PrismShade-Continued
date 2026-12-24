@@ -293,7 +293,7 @@ foreach ($name in $wanted) {
     # PrismShadeEngine.ini comes from the repository asset, not the developer kit: the dev
     # kit's ini pointed at an unshipped preset and carried SkipLoadingDisabledEffects=0,
     # which compiled every installed effect at launch.
-    $fromAssets = @("PrismShadeEngine.ini")
+    $fromAssets = @("PrismShadeEngine.ini", "PrismShadePreset.ini")
     $webviewLoader = Get-ChildItem (Join-Path $kitSource "build") -Directory -Filter "webview2-com-sys-*" -ErrorAction SilentlyContinue |
         Sort-Object LastWriteTime -Descending |
         ForEach-Object { Join-Path $_.FullName "out/x64/WebView2Loader.dll" } |
@@ -388,6 +388,15 @@ if (Test-Path $shaders) {
     }
 } else {
     throw "no prismshade-shaders beside the kit at $shaders; the distribution would have no effect library"
+}
+# Repository starter effects are the source of truth for the root shaders;
+# overlay them on the kit so a new built-in effect (ray tracing) ships even when
+# the developer kit folder predates it.
+$assetShaders = Join-Path $root "windows/assets/prismshade-shaders/Shaders"
+if (Test-Path $assetShaders) {
+    $stagedShaders = Join-Path $staging "prismshade-shaders/Shaders"
+    New-Item -ItemType Directory -Force -Path $stagedShaders | Out-Null
+    Get-ChildItem $assetShaders -File -Filter "*.fx" | Copy-Item -Destination $stagedShaders -Force
 }
 
 # The shipped PrismShadeEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
@@ -499,7 +508,8 @@ Step "Verifying the assembled kit"
 $kitRequired = @($wanted) + @(
     "eurotrucks2.exe", "injector.exe",
     "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
-    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx")
+    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx",
+    "prismshade-shaders/Shaders/PrismShadeRayTracing.fx")
 & $python @pythonArgs (Join-Path $root "tools/verify_distribution.py") $staging `
     --require ($kitRequired -join ",") `
     --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa" `

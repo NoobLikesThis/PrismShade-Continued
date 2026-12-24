@@ -1017,6 +1017,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    UnderUiFn underUiFn = nullptr;
    using RenderSceneFn = int (*)(void *, void *, unsigned long long);
    RenderSceneFn renderSceneFn = nullptr;
+   using RenderSceneExFn = int (*)(void *, void *, void *, unsigned long long);
+   RenderSceneExFn renderSceneExFn = nullptr;
    using SceneReadyFn = int (*)(int, int);
    SceneReadyFn sceneReadyFn = nullptr;
    using PresetPathFn = int (*)(wchar_t *, int);
@@ -1423,6 +1425,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (render_scene != nullptr) {
                   renderSceneFn = render_scene;
                }
+               const auto render_scene_ex = reinterpret_cast<RenderSceneExFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeRenderSceneEx")));
+               if (render_scene_ex != nullptr) {
+                  renderSceneExFn = render_scene_ex;
+               }
                const auto scene_ready = reinterpret_cast<SceneReadyFn>(reinterpret_cast<void *>(
                   GetProcAddress(engineModule, "PrismShadeSceneReady")));
                if (scene_ready != nullptr) {
@@ -1763,14 +1770,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      // viewport rect before the engine samples it, exactly as
                      // the over-UI raw pass does.
                      ID3D11Texture2D *engineDepth = sceneDepthTexture.Get();
+                     bool depthResampled = false;
                      if (sceneColourSrv != nullptr && sceneDepthSrv != nullptr
                          && sceneDepthWidth != 0 && sceneDepthHeight != 0) {
                         if (ID3D11Texture2D *resampled = renderer->resample_scene_depth(
                                sceneColourSrv.Get(), sceneDepthSrv.Get(),
                                sceneDepthWidth, sceneDepthHeight, request.rect)) {
                            engineDepth = resampled;
+                           depthResampled = true;
                         }
                      }
+                     // Camera motion vectors for this scene frame, built once
+                     // from outputDepth_ so DLAA and the engine's MOTION
+                     // semantic share the same 0-lag reprojection.
+                     (void)renderer->prepare_under_ui_motion(request.frame, depthResampled);
                      // Under-UI recording: capture the raw pre-UI composite and its
                      // exact 0-lag resampled depth BEFORE renderSceneFn grades it,
                      // then submit to the encoder after releasing the keyed mutex.
@@ -1797,9 +1810,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      if (liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr) {
                         (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
                      }
-                     const int rendered = renderSceneFn(sceneColourTexture.Get(),
-                        engineDepth,
-                        static_cast<unsigned long long>(request.frame));
+                     const int rendered = renderSceneExFn != nullptr
+                        ? renderSceneExFn(sceneColourTexture.Get(), engineDepth,
+                             renderer->under_ui_motion_texture(),
+                             static_cast<unsigned long long>(request.frame))
+                        : renderSceneFn(sceneColourTexture.Get(), engineDepth,
+                             static_cast<unsigned long long>(request.frame));
                      // Complete the request whatever rendered: the shared colour
                      // still holds the raw scene, so the stub's copy-back is
                      // correct and its wait never burns its whole budget.
