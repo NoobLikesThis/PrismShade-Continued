@@ -23,6 +23,8 @@
 
 namespace prismshade::windows {
 
+class RayTracingRenderer;
+
 // Slice 1 of the D3D11 -> D3D12 presenter bridge. The overlay keeps rendering on
 // its D3D11 device into shared ring textures (a scene colour target and a
 // separate transparent UI target for the PrismShade menu); a companion D3D12
@@ -113,6 +115,12 @@ public:
    };
    bool begin_standalone_dlaa(StandaloneDlaaView &view);
    bool finish_standalone_dlaa(const PresentParams &params);
+   // Hardware ray tracing (DXR) uses the same standalone handoff slot with its
+   // own D3D12 pipeline; independent of the frame-generation backend.
+   bool raytracing_supported() const;
+   const char *raytracing_status() const;
+   bool begin_standalone_raytracing(StandaloneDlaaView &view);
+   bool finish_standalone_raytracing(const PresentParams &params);
    // Releases a begun-but-unfinished standalone slot without touching the GPU.
    void cancel_standalone_dlaa() { standalone_.inFlight = false; }
    const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
@@ -206,6 +214,7 @@ private:
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
    UINT srvSize_ = 0;
    Microsoft::WRL::ComPtr<ID3D12Resource> dlaaOutput_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> rtOutput_;
    Microsoft::WRL::ComPtr<ID3D12Resource> ssOutput_;
    UINT ssWidth_ = 0;
    UINT ssHeight_ = 0;
@@ -224,6 +233,8 @@ private:
    bool active_ = false;
    FrameGenMode requestedMode_ = FrameGenMode::Off;
    std::unique_ptr<IFrameGenBackend> backend_;
+   std::unique_ptr<RayTracingRenderer> raytracing_;
+   std::string raytracingStatus_ = "unavailable";
    std::string fallbackReason_;
    std::string error_;
 };

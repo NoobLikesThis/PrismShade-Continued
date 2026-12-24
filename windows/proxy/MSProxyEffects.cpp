@@ -499,7 +499,7 @@ void proxy_effects_present(IDXGISwapChain *swapchain, ID3D11Device *device, ID3D
    if (effectsReady && !host().under_ui_active) {
       host().runtime->set_steady_effects(proxy_effects_steady_effects());
       host().runtime->set_real_depth(proxy_effects_real_depth());
-      host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
+      host().runtime->set_measured_fov(proxy_effects_follow_game_camera() || proxy_effects_uses_motion());
       host().runtime->render(backbuffer.Get(), scene, seconds, delta, frame);
    }
 
@@ -535,7 +535,7 @@ void proxy_effects_render_to(ID3D11Texture2D *target, ID3D11Texture2D *depth, st
    if (effectsReady && !host().under_ui_active) {
       host().runtime->set_steady_effects(proxy_effects_steady_effects());
       host().runtime->set_real_depth(proxy_effects_real_depth());
-      host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
+      host().runtime->set_measured_fov(proxy_effects_follow_game_camera() || proxy_effects_uses_motion());
       host().runtime->render(target, depth, seconds, delta, frame);
    }
 
@@ -569,7 +569,7 @@ int proxy_effects_render_scene(void *colour, void *depth, void *motion, std::uin
    // depth switches are applied on this path too, not only at Present.
    host().runtime->set_steady_effects(proxy_effects_steady_effects());
    host().runtime->set_real_depth(proxy_effects_real_depth());
-   host().runtime->set_measured_fov(proxy_effects_follow_game_camera());
+   host().runtime->set_measured_fov(proxy_effects_follow_game_camera() || proxy_effects_uses_motion());
    // Under-UI grades the client's pre-UI composite (display format) after the
    // client's own post chain; only a linear scene target still needs the lift.
    // This is the only place the runtime is told to convert, so the over-UI
@@ -596,6 +596,16 @@ bool proxy_effects_uses_depth() {
       return false;
    }
    return host().runtime->uses_depth();
+}
+
+bool proxy_effects_uses_motion() {
+   if (!host().initialized || host().runtime == nullptr) {
+      return false;
+   }
+   if (!host().effects_ready.load(std::memory_order_acquire)) {
+      return false;
+   }
+   return host().runtime->uses_motion();
 }
 
 bool proxy_effects_under_ui() {
@@ -785,9 +795,27 @@ extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
 }
 
 // Whether anything in the engine wants the measured game camera: following the
-// camera for FOV, or steady effects that reproject with it.
+// camera for FOV, steady effects that reproject with it, or a motion-vector
+// consumer such as hardware ray tracing.
 extern "C" __declspec(dllexport) int PrismShadeCameraWanted() {
-   return proxy_effects_follow_game_camera() || proxy_effects_steady_effects() ? 1 : 0;
+   return proxy_effects_follow_game_camera() || proxy_effects_steady_effects()
+      || proxy_effects_uses_motion() ? 1 : 0;
+}
+
+// Whether an enabled technique samples the MOTION semantic.  The overlay reads
+// this to decide whether to run the hardware DXR pass for a scene frame.
+extern "C" __declspec(dllexport) int PrismShadeUsesMotion() {
+   return proxy_effects_uses_motion() ? 1 : 0;
+}
+
+// The overlay sets this to 1 when the hardware DXR pass already graded the
+// current under-UI scene; the engine skips the screen-space ray tracing effect
+// for that one render call.
+extern "C" __declspec(dllexport) void PrismShadeSetHardwareRayTracing(int active) {
+   if (!host().initialized || host().runtime == nullptr) {
+      return;
+   }
+   host().runtime->set_hardware_raytracing(active != 0);
 }
 
 // The overlay's measured camera, handed to the runtime. valid=0 clears it and

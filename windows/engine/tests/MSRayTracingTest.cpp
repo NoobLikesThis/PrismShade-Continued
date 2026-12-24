@@ -174,6 +174,7 @@ int main(int argc, char **argv)
    // Restore the scene colour for the ray tracing pass.
    context->ClearRenderTargetView(colour_rtv.Get(), clear_colour);
    check(runtime.load_preset("raytracing.ini", &errors), "ray tracing preset loaded");
+   check(runtime.uses_motion(), "uses_motion reports the enabled ray tracing technique");
    runtime.render(colour.Get(), depth.Get(), 0.032, 0.016, 2, motion.Get());
    check(runtime.techniques_rendered_last_frame() == 1, "ray tracing technique ran");
    runtime.render(colour.Get(), depth.Get(), 0.048, 0.016, 3, motion.Get());
@@ -185,6 +186,16 @@ int main(int argc, char **argv)
    }
    check(finite, "ray tracing output is finite");
    check(pixel[0] + pixel[1] + pixel[2] > 0.05f, "ray tracing frame is not black");
+
+   // Hardware DXR ran this frame: the screen-space fallback effect is skipped
+   // exactly once, then the fallback comes back on the next ordinary frame.
+   runtime.set_hardware_raytracing(true);
+   runtime.render(colour.Get(), depth.Get(), 0.064, 0.016, 4, motion.Get());
+   check(runtime.techniques_rendered_last_frame() == 0,
+      "hardware ray tracing flag skips the screen-space fallback");
+   runtime.render(colour.Get(), depth.Get(), 0.080, 0.016, 5, motion.Get());
+   check(runtime.techniques_rendered_last_frame() == 1,
+      "fallback returns after the hardware frame");
 
    if (failures != 0) {
       std::printf("%d failure(s)\n", failures);

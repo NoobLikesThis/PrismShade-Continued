@@ -111,3 +111,24 @@ the acceleration structure lives in a renderer we do not own.
   `SkipLoadingDisabledEffects=1`; no error 123, texture-not-found, or font
   errors were logged on build sha256
   `50B8FB37E2BD8161D42C4C8A47CE05A7682C9F7317ABCB91F28B3829DE9C27D2`.
+
+## Hardware ray tracing (2026-12-24)
+
+The client's renderer still owns its real geometry, so DXR cannot be handed the
+game's native acceleration structure. Hardware ray tracing now runs anyway on
+the D3D12 interop device (`MSRayTracing.*`): each Under-UI scene frame a compute
+pre-pass reconstructs a world-space triangle grid from the raw reversed-Z depth
+through the measured camera inverse view-projection, builds a BLAS/TLAS, and a
+DXR 1.0 pipeline traces reflections, AO and a single diffuse bounce against it
+with the colour/depth/motion-vector inputs. The result is temporally accumulated
+with the camera motion vectors and copied back to the pre-UI scene before the FX
+chain and Roblox's UI.
+
+The existing `PrismShade_RayTracing` technique drives it: when an enabled
+technique samples `MOTION` and the overlay's D3D12 adapter reports DXR tier 1.0,
+the overlay runs the DXR pass and tells the engine to skip
+`PrismShadeRayTracing.fx` for that frame. Without DXR (or without the camera /
+motion frame), the screen-space FX technique remains the fallback. Offscreen
+controls: `prismshade_hardware_raytracing` (pipeline/readback),
+`prismshade_underui_raytracing` (OverlayRender shared-slot end-to-end) and
+`fx_raytracing` (engine MOTION binding + fallback skip).

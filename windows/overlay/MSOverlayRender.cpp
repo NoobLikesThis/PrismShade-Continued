@@ -2019,6 +2019,94 @@ bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady
    return true;
 }
 
+bool OverlayRender::blit_srv_to_rtv(ID3D11ShaderResourceView *srcSrv,
+   ID3D11RenderTargetView *dstRtv, UINT dstW, UINT dstH, bool bilinear)
+{
+   if (srcSrv == nullptr || dstRtv == nullptr || dstW == 0 || dstH == 0) return false;
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+      return false;
+   }
+   const float sizes[12] = {
+      static_cast<float>(dstW), static_cast<float>(dstH),
+      0.0f, 0.0f,
+      1.0f / static_cast<float>(width_), 1.0f / static_cast<float>(height_),
+      0.0f, 0.0f,
+      0.0f, 0.0f, 1.0f, 1.0f};
+   std::memcpy(mapped.pData, sizes, sizeof(sizes));
+   context_->Unmap(screenBuffer_.Get(), 0);
+   context_->OMSetRenderTargets(1, &dstRtv, nullptr);
+   context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
+   context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context_->RSSetState(nullptr);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->GSSetShader(nullptr, nullptr, 0);
+   context_->HSSetShader(nullptr, nullptr, 0);
+   context_->DSSetShader(nullptr, nullptr, 0);
+   context_->CSSetShader(nullptr, nullptr, 0);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(bilinear ? pixel_.Get() : pixelFinal_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *srvs[3] = {srcSrv, nullptr, nullptr};
+   context_->PSSetShaderResources(0, 3, srvs);
+   ID3D11SamplerState *samplers[2] = {sampler_.Get(), pointSampler_.Get()};
+   context_->PSSetSamplers(0, 2, samplers);
+   ID3D11Buffer *cb = screenBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &cb);
+   const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(dstW), static_cast<FLOAT>(dstH), 0.0f, 1.0f};
+   context_->RSSetViewports(1, &vp);
+   context_->Draw(3, 0);
+   context_->OMSetRenderTargets(0, nullptr, nullptr);
+   ID3D11ShaderResourceView *clearSrvs[3] = {nullptr, nullptr, nullptr};
+   context_->PSSetShaderResources(0, 3, clearSrvs);
+   return true;
+}
+
+bool OverlayRender::draw_standalone_motion(ID3D11RenderTargetView *mvRtv,
+   ID3D11RenderTargetView *depthRtv, const MotionVectorFrame &uMv, UINT renderW, UINT renderH)
+{
+   if (mvRtv == nullptr || depthRtv == nullptr || mvPixel_ == nullptr || mvBuffer_ == nullptr
+       || outputDepthSrv_ == nullptr || vertex_ == nullptr || depthOffState_ == nullptr) {
+      return false;
+   }
+   D3D11_MAPPED_SUBRESOURCE mapped{};
+   if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
+   float values[36]{};
+   std::memcpy(values, uMv.current_inv_view_proj, sizeof(uMv.current_inv_view_proj));
+   std::memcpy(values + 16, uMv.previous_view_proj, sizeof(uMv.previous_view_proj));
+   values[32] = static_cast<float>(renderW);
+   values[33] = static_cast<float>(renderH);
+   values[34] = uMv.has_depth ? 1.0f : 0.0f;
+   values[35] = uMv.reset ? 1.0f : 0.0f;
+   std::memcpy(mapped.pData, values, sizeof(values));
+   context_->Unmap(mvBuffer_.Get(), 0);
+   ID3D11RenderTargetView *targets[2] = {mvRtv, depthRtv};
+   context_->OMSetRenderTargets(2, targets, nullptr);
+   context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
+   context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+   context_->RSSetState(nullptr);
+   context_->IASetInputLayout(nullptr);
+   context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context_->GSSetShader(nullptr, nullptr, 0);
+   context_->HSSetShader(nullptr, nullptr, 0);
+   context_->DSSetShader(nullptr, nullptr, 0);
+   context_->CSSetShader(nullptr, nullptr, 0);
+   context_->VSSetShader(vertex_.Get(), nullptr, 0);
+   context_->PSSetShader(mvPixel_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *depthSrv = outputDepthSrv_.Get();
+   context_->PSSetShaderResources(0, 1, &depthSrv);
+   ID3D11Buffer *constant = mvBuffer_.Get();
+   context_->PSSetConstantBuffers(0, 1, &constant);
+   const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(renderW), static_cast<FLOAT>(renderH), 0.0f, 1.0f};
+   context_->RSSetViewports(1, &vp);
+   context_->Draw(3, 0);
+   ID3D11RenderTargetView *clearTargets[2] = {nullptr, nullptr};
+   context_->OMSetRenderTargets(2, clearTargets, nullptr);
+   ID3D11ShaderResourceView *clearSrv = nullptr;
+   context_->PSSetShaderResources(0, 1, &clearSrv);
+   return true;
+}
+
 bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_t frame)
 {
    if (!dlaaLiveEnabled_ || !interop_active() || !presenter_ || !presenter_->dlaa_supported()
@@ -2043,44 +2131,7 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
 
    auto blit_scaled = [&](ID3D11ShaderResourceView *srcSrv, ID3D11RenderTargetView *dstRtv,
       UINT dstW, UINT dstH, bool bilinear) -> bool {
-      if (srcSrv == nullptr || dstRtv == nullptr || dstW == 0 || dstH == 0) return false;
-      D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (FAILED(context_->Map(screenBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-         return false;
-      }
-      const float sizes[12] = {
-         static_cast<float>(dstW), static_cast<float>(dstH),
-         0.0f, 0.0f,
-         1.0f / static_cast<float>(width_), 1.0f / static_cast<float>(height_),
-         0.0f, 0.0f,
-         0.0f, 0.0f, 1.0f, 1.0f};
-      std::memcpy(mapped.pData, sizes, sizeof(sizes));
-      context_->Unmap(screenBuffer_.Get(), 0);
-      context_->OMSetRenderTargets(1, &dstRtv, nullptr);
-      context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
-      context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-      context_->RSSetState(nullptr);
-      context_->IASetInputLayout(nullptr);
-      context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-      context_->GSSetShader(nullptr, nullptr, 0);
-      context_->HSSetShader(nullptr, nullptr, 0);
-      context_->DSSetShader(nullptr, nullptr, 0);
-      context_->CSSetShader(nullptr, nullptr, 0);
-      context_->VSSetShader(vertex_.Get(), nullptr, 0);
-      context_->PSSetShader(bilinear ? pixel_.Get() : pixelFinal_.Get(), nullptr, 0);
-      ID3D11ShaderResourceView *srvs[3] = {srcSrv, nullptr, nullptr};
-      context_->PSSetShaderResources(0, 3, srvs);
-      ID3D11SamplerState *samplers[2] = {sampler_.Get(), pointSampler_.Get()};
-      context_->PSSetSamplers(0, 2, samplers);
-      ID3D11Buffer *cb = screenBuffer_.Get();
-      context_->PSSetConstantBuffers(0, 1, &cb);
-      const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(dstW), static_cast<FLOAT>(dstH), 0.0f, 1.0f};
-      context_->RSSetViewports(1, &vp);
-      context_->Draw(3, 0);
-      context_->OMSetRenderTargets(0, nullptr, nullptr);
-      ID3D11ShaderResourceView *clearSrvs[3] = {nullptr, nullptr, nullptr};
-      context_->PSSetShaderResources(0, 3, clearSrvs);
-      return true;
+      return blit_srv_to_rtv(srcSrv, dstRtv, dstW, dstH, bilinear);
    };
 
    UINT renderW = width_;
@@ -2113,40 +2164,7 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
       uMv = underUiCameraHistory_.update(cameraInput_, true, frame,
          static_cast<std::uint64_t>(GetTickCount64()), true);
    }
-   {
-      D3D11_MAPPED_SUBRESOURCE mapped{};
-      if (SUCCEEDED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-         float values[36]{};
-         std::memcpy(values, uMv.current_inv_view_proj, sizeof(uMv.current_inv_view_proj));
-         std::memcpy(values + 16, uMv.previous_view_proj, sizeof(uMv.previous_view_proj));
-         values[32] = static_cast<float>(renderW);
-         values[33] = static_cast<float>(renderH);
-         values[34] = uMv.has_depth ? 1.0f : 0.0f;
-         values[35] = uMv.reset ? 1.0f : 0.0f;
-         std::memcpy(mapped.pData, values, sizeof(values));
-         context_->Unmap(mvBuffer_.Get(), 0);
-         ID3D11RenderTargetView *targets[2] = {view.mvRtv, view.depthRtv};
-         context_->OMSetRenderTargets(2, targets, nullptr);
-         context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
-         context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-         context_->RSSetState(nullptr);
-         context_->IASetInputLayout(nullptr);
-         context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-         context_->VSSetShader(vertex_.Get(), nullptr, 0);
-         context_->PSSetShader(mvPixel_.Get(), nullptr, 0);
-         ID3D11ShaderResourceView *depthSrv = outputDepthSrv_.Get();
-         context_->PSSetShaderResources(0, 1, &depthSrv);
-         ID3D11Buffer *constant = mvBuffer_.Get();
-         context_->PSSetConstantBuffers(0, 1, &constant);
-         const D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<FLOAT>(renderW), static_cast<FLOAT>(renderH), 0.0f, 1.0f};
-         context_->RSSetViewports(1, &vp);
-         context_->Draw(3, 0);
-         ID3D11RenderTargetView *clearTargets[2] = {nullptr, nullptr};
-         context_->OMSetRenderTargets(2, clearTargets, nullptr);
-         ID3D11ShaderResourceView *clearSrv = nullptr;
-         context_->PSSetShaderResources(0, 1, &clearSrv);
-      }
-   }
+   (void)draw_standalone_motion(view.mvRtv, view.depthRtv, uMv, renderW, renderH);
 
    // 3. Evaluate NVIDIA DLSS (DLAA / Quality / Balanced / Performance / Ultra Perf / 1.5x SS) or AMD FSR 3.1 on D3D12.
    InteropPresenter::PresentParams params{};
@@ -2175,6 +2193,71 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
       }
    }
    underUiDlaaActive_ = ran;
+   return ran;
+}
+
+bool OverlayRender::raytracing_available() const
+{
+   return interop_active() && presenter_ != nullptr && presenter_->raytracing_supported();
+}
+
+const char *OverlayRender::raytracing_status() const
+{
+   return presenter_ != nullptr ? presenter_->raytracing_status() : "unavailable";
+}
+
+bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame)
+{
+   if (!raytracing_available() || sceneColour == nullptr || outputDepthSrv_ == nullptr
+       || mvPixel_ == nullptr || mvBuffer_ == nullptr || vertex_ == nullptr
+       || depthOffState_ == nullptr || pixelFinal_ == nullptr || screenBuffer_ == nullptr) {
+      return false;
+   }
+   D3D11_TEXTURE2D_DESC sceneDesc{};
+   sceneColour->GetDesc(&sceneDesc);
+   if (sceneDesc.Width != width_ || sceneDesc.Height != height_) return false;
+   if (!underUiMvFrameReady_ || underUiMvSequence_ != frame || !underUiMvFrame_.has_depth
+       || !underUiMvFrame_.current_valid || !underUiCameraHistory_.current().valid) {
+      return false;
+   }
+
+   InteropPresenter::StandaloneDlaaView view{};
+   if (!presenter_->begin_standalone_raytracing(view)) return false;
+   bool copiedIn = false;
+   if (sceneDesc.Format == InteropPresenter::kFormat) {
+      context_->CopyResource(view.colour, sceneColour);
+      copiedIn = true;
+   } else {
+      Pointer<ID3D11ShaderResourceView> srcSrv;
+      if (SUCCEEDED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))) {
+         copiedIn = blit_srv_to_rtv(srcSrv.Get(), view.colourRtv, width_, height_, false);
+      }
+   }
+   if (!copiedIn
+       || !draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_)) {
+      presenter_->cancel_standalone_dlaa();
+      return false;
+   }
+
+   InteropPresenter::PresentParams params{};
+   params.newColour = true;
+   params.reset = underUiMvFrame_.reset;
+   params.hasDepth = underUiMvFrame_.has_depth;
+   params.mvFrame = &underUiMvFrame_;
+   params.currentCamera = &underUiCameraHistory_.current();
+   params.previousCamera = &underUiCameraHistory_.previous();
+   params.hasPreviousCamera = underUiMvFrame_.previous_valid;
+   const bool ran = presenter_->finish_standalone_raytracing(params);
+   if (ran) {
+      if (sceneDesc.Format == InteropPresenter::kFormat) {
+         context_->CopyResource(sceneColour, view.out);
+      } else {
+         Pointer<ID3D11RenderTargetView> dstRtv;
+         if (SUCCEEDED(device_->CreateRenderTargetView(sceneColour, nullptr, dstRtv.GetAddressOf()))) {
+            (void)blit_srv_to_rtv(view.outSrv, dstRtv.Get(), width_, height_, false);
+         }
+      }
+   }
    return ran;
 }
 

@@ -218,6 +218,7 @@ if(WIN32)
    prismshade_windows_warnings(prismshade-depth)
    add_library(prismshade_overlay_render STATIC overlay/MSOverlayRender.cpp
       overlay/MSInteropPresenter.cpp overlay/MSFrameGenBackend.cpp
+      overlay/MSRayTracing.cpp
       overlay/MSMotionVectors.cpp overlay/MSDepthProbe.cpp overlay/MSDepthSamples.cpp)
    target_include_directories(prismshade_overlay_render SYSTEM PRIVATE
       "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/streamline/include"
@@ -588,6 +589,22 @@ endif()
       prismshade_windows_warnings(prismshade_interop_bridge_test)
       add_test(NAME prismshade_interop_bridge COMMAND prismshade_interop_bridge_test)
       set_tests_properties(prismshade_interop_bridge PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+         SKIP_RETURN_CODE 3 LABELS gpu)
+      # Hardware ray tracing (DXR): depth-reconstructed BLAS/TLAS, ray dispatch,
+      # temporal history and readback on a DXR-capable D3D12 adapter.
+      add_executable(prismshade_raytracing_d3d12_test tests/MSRayTracingD3D12Test.cpp)
+      target_link_libraries(prismshade_raytracing_d3d12_test PRIVATE prismshade_overlay_render)
+      target_compile_features(prismshade_raytracing_d3d12_test PRIVATE cxx_std_17)
+      prismshade_windows_warnings(prismshade_raytracing_d3d12_test)
+      add_test(NAME prismshade_hardware_raytracing COMMAND prismshade_raytracing_d3d12_test)
+      set_tests_properties(prismshade_hardware_raytracing PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
+         SKIP_RETURN_CODE 3 LABELS gpu)
+      add_executable(prismshade_underui_raytracing_test tests/MSUnderUiRayTracingTest.cpp)
+      target_link_libraries(prismshade_underui_raytracing_test PRIVATE prismshade_overlay_render)
+      target_compile_features(prismshade_underui_raytracing_test PRIVATE cxx_std_17)
+      prismshade_windows_warnings(prismshade_underui_raytracing_test)
+      add_test(NAME prismshade_underui_raytracing COMMAND prismshade_underui_raytracing_test)
+      set_tests_properties(prismshade_underui_raytracing PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE
          SKIP_RETURN_CODE 3 LABELS gpu)
       # Slice 2 CPU math: camera reprojection (reversed-Z infinite far, skybox
       # rotational rays) and camera history reset rules.

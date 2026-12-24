@@ -1,4 +1,5 @@
 #include "MSInteropPresenter.h"
+#include "MSRayTracing.h"
 
 #include <d3dcompiler.h>
 
@@ -270,6 +271,16 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
       shutdown();
       return report();
    }
+   raytracing_ = std::make_unique<RayTracingRenderer>();
+   {
+      std::string rtReason;
+      if (!raytracing_->initialize(device12_.Get(), &rtReason)) {
+         raytracingStatus_ = rtReason.empty() ? "unavailable" : rtReason;
+         raytracing_.reset();
+      } else {
+         raytracingStatus_ = raytracing_->status();
+      }
+   }
    active_ = true;
    return true;
 }
@@ -314,6 +325,11 @@ void InteropPresenter::shutdown()
       CloseHandle(event_);
       event_ = nullptr;
    }
+   if (raytracing_) {
+      raytracing_->shutdown();
+      raytracing_.reset();
+   }
+   raytracingStatus_ = "unavailable";
    device12_.Reset();
    context4_.Reset();
    device5_.Reset();
@@ -510,6 +526,11 @@ bool InteropPresenter::create_ring()
              IID_PPV_ARGS(dlaaOutput_.ReleaseAndGetAddressOf())))) {
          dlaaOutput_.Reset();
       }
+      if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
+             &dlaaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+             IID_PPV_ARGS(rtOutput_.ReleaseAndGetAddressOf())))) {
+         rtOutput_.Reset();
+      }
    }
 
    for (std::size_t index = 0; index < kSlots; ++index) {
@@ -629,10 +650,12 @@ bool InteropPresenter::create_ring()
 
 void InteropPresenter::release_ring()
 {
+   if (raytracing_) raytracing_->release_size_resources();
    release_standalone_dlaa_slot();
    ssOutput_.Reset();
    ssWidth_ = 0;
    ssHeight_ = 0;
+   rtOutput_.Reset();
    dlaaOutput_.Reset();
    for (Slot &slot : slots_) {
       slot.postList.Reset();
@@ -1377,6 +1400,130 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
    if (FAILED(queue_->Signal(idleFence_.Get(), idle))) return false;
    standalone_.submitted = idle;
 
+   if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), value))) return false;
+   return ran;
+}
+
+bool InteropPresenter::raytracing_supported() const
+{
+   return active_ && raytracing_ && raytracing_->available();
+}
+
+const char *InteropPresenter::raytracing_status() const
+{
+   return raytracingStatus_.c_str();
+}
+
+bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view)
+{
+   if (!active_ || !raytracing_supported() || standalone_.inFlight) return false;
+   if (!ensure_standalone_dlaa_slot()) return false;
+   if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
+      if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
+         return false;
+      }
+   }
+   standalone_.inFlight = true;
+   view.colour = standalone_.colour11.Get();
+   view.colourRtv = standalone_.colourRtv.Get();
+   view.mvRtv = standalone_.mvRtv.Get();
+   view.depthRtv = standalone_.depthRtv.Get();
+   view.out = standalone_.out11.Get();
+   view.outSrv = standalone_.outSrv.Get();
+   return true;
+}
+
+bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
+{
+   const bool wasInFlight = standalone_.inFlight;
+   standalone_.inFlight = false;
+   if (!active_ || !standalone_.ready || !wasInFlight || !raytracing_ || !raytracing_->available()
+       || !rtOutput_ || params.mvFrame == nullptr || params.currentCamera == nullptr
+       || !params.currentCamera->valid || !params.hasDepth) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
+   const UINT64 value = standalone_.counter + 1;
+   if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
+   standalone_.counter = value;
+   context_->Flush();
+   if (standalone_.submitted != 0 && !wait_cpu(idleFence_.Get(), standalone_.submitted)) {
+      return false;
+   }
+   if (FAILED(standalone_.allocator->Reset())
+       || FAILED(standalone_.list->Reset(standalone_.allocator.Get(), nullptr))) {
+      return false;
+   }
+   ID3D12GraphicsCommandList *list = standalone_.list.Get();
+   D3D12_RESOURCE_BARRIER toInputs[4] = {
+      transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_COMMON,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
+      transition_barrier(rtOutput_.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+   };
+   list->ResourceBarrier(4, toInputs);
+
+   RayTracingFrameParams rt{};
+   rt.width = width_;
+   rt.height = height_;
+   rt.camera.invViewProj = params.currentCamera->inv_view_proj;
+   rt.camera.viewProj = params.currentCamera->view_proj;
+   rt.camera.cameraPosition = params.currentCamera->position;
+   rt.reset = params.reset || !params.mvFrame->previous_valid;
+   rt.frameIndex = static_cast<UINT>(standalone_.counter & 0xFFFFFFFFu);
+   const bool ran = raytracing_->render(list, standalone_.colour.Get(), kFormat,
+      standalone_.depth.Get(), standalone_.mv.Get(), rtOutput_.Get(), rt);
+
+   if (ran) {
+      D3D12_RESOURCE_BARRIER toCopy[2] = {
+         transition_barrier(rtOutput_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_SOURCE),
+         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST),
+      };
+      list->ResourceBarrier(2, toCopy);
+      list->CopyResource(standalone_.out.Get(), rtOutput_.Get());
+      D3D12_RESOURCE_BARRIER fromCopy[5] = {
+         transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(rtOutput_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+         transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+      };
+      list->ResourceBarrier(5, fromCopy);
+   } else {
+      D3D12_RESOURCE_BARRIER revert[4] = {
+         transition_barrier(rtOutput_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+         transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(standalone_.mv.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+         transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_COMMON),
+      };
+      list->ResourceBarrier(4, revert);
+   }
+   if (FAILED(list->Close())) return false;
+
+   queue_->Wait(standalone_.d11Done.Get(), value);
+   ID3D12CommandList *lists[] = {list};
+   queue_->ExecuteCommandLists(1, lists);
+   const HRESULT doneSignal = queue_->Signal(standalone_.d12Done.Get(), value);
+   if (FAILED(doneSignal)) return false;
+   standalone_.d12DoneValue = value;
+   const std::uint64_t idle = ++idleValue_;
+   if (FAILED(queue_->Signal(idleFence_.Get(), idle))) return false;
+   standalone_.submitted = idle;
    if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), value))) return false;
    return ran;
 }

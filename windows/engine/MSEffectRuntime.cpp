@@ -909,6 +909,9 @@ struct MSEffectRuntime::Impl {
    // effect chain is authored for the display-referred back buffer; the flag is
    // set by the under-UI scene render and consumed by one render() call.
    std::atomic<bool> scene_colour_linear{false};
+   // Set by the overlay when the D3D12 DXR pass already ran on this under-UI
+   // frame; consumed by the next render() to skip the screen-space fallback FX.
+   std::atomic<bool> hardware_raytracing{false};
    ComPtr<ID3D11VertexShader> scene_colour_vertex_shader;
    ComPtr<ID3D11PixelShader> scene_encode_pixel_shader;
    ComPtr<ID3D11PixelShader> scene_decode_pixel_shader;
@@ -1026,6 +1029,7 @@ struct MSEffectRuntime::Impl {
    bool uniform_by_handle(uint64_t handle, MSEffectUniformView *view) const;
    bool technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const;
    bool uses_depth() const;
+   bool uses_motion() const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    std::size_t technique_count() const;
    bool technique_at(std::size_t index, MSEffectTechniqueView *view,
@@ -1950,6 +1954,8 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       return;
    }
 
+   const bool hardware_raytracing_active =
+      hardware_raytracing.exchange(false, std::memory_order_relaxed);
    active_effects.assign(effects.size(), 0);
    bool any_enabled = false;
 
@@ -1959,6 +1965,9 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       }
 
       Effect &effect = effects[entry.first];
+      if (hardware_raytracing_active && lower(effect.file) == "prismshaderaytracing.fx") {
+         continue;
+      }
 
       if (entry.second >= effect.techniques.size() || !effect.techniques[entry.second].enabled) {
          continue;
@@ -5144,6 +5153,46 @@ bool MSEffectRuntime::Impl::uses_depth() const {
    return false;
 }
 
+bool MSEffectRuntime::Impl::uses_motion() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+
+      const Effect &effect = effects[entry.first];
+
+      if (entry.second >= effect.techniques.size()) {
+         continue;
+      }
+
+      const Technique &technique = effect.techniques[entry.second];
+
+      if (!technique.enabled) {
+         continue;
+      }
+
+      for (const Pass &pass : technique.passes) {
+         for (const TextureBinding &binding : pass.textures) {
+            if (binding.index >= effect.compiled.module.samplers.size()) {
+               continue;
+            }
+
+            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
+            auto found = effect.textures.find(sampler.texture_name);
+
+            if (found != effect.textures.end() && found->second != nullptr
+                && found->second->semantic_kind == Texture::SemanticKind::motion) {
+               return true;
+            }
+         }
+      }
+   }
+
+   return false;
+}
+
 std::size_t MSEffectRuntime::Impl::technique_count() const {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    return technique_order.size();
@@ -5591,6 +5640,14 @@ bool MSEffectRuntime::technique_by_handle(uint64_t handle, MSEffectTechniqueView
 
 bool MSEffectRuntime::uses_depth() const {
    return impl_->uses_depth();
+}
+
+bool MSEffectRuntime::uses_motion() const {
+   return impl_->uses_motion();
+}
+
+void MSEffectRuntime::set_hardware_raytracing(bool active) {
+   impl_->hardware_raytracing.store(active, std::memory_order_relaxed);
 }
 
 bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const {

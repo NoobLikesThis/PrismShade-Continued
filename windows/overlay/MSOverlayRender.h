@@ -168,6 +168,12 @@ public:
    // Runs NVIDIA DLAA in-place on the pre-UI 3D scene texture (using the
    // resampled 0-lag scene depth in outputDepth_) so Roblox's HUD stays crisp.
    bool run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_t frame);
+   // Hardware ray tracing (DXR) on the Under-UI scene.  Requires the interop
+   // presenter's D3D12 device with DXR tier 1.0 and the frame prepared by
+   // prepare_under_ui_motion; returns true when the scene texture was graded.
+   bool raytracing_available() const;
+   const char *raytracing_status() const;
+   bool run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale
@@ -340,6 +346,10 @@ private:
    void render_motion_vectors();
    bool ensure_under_ui_mv_targets();
    void release_under_ui_mv_targets();
+   bool blit_srv_to_rtv(ID3D11ShaderResourceView *srcSrv, ID3D11RenderTargetView *dstRtv,
+      UINT dstW, UINT dstH, bool bilinear);
+   bool draw_standalone_motion(ID3D11RenderTargetView *mvRtv, ID3D11RenderTargetView *depthRtv,
+      const MotionVectorFrame &uMv, UINT renderW, UINT renderH);
    bool succeeded(HRESULT result) { lastResult_ = result; return SUCCEEDED(result); }
    HRESULT lastResult_ = S_OK;
    bool frameLatencyLimited_ = false;

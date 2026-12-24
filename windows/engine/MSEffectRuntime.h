@@ -224,6 +224,12 @@ public:
    // overlay uses this to skip interpolated Presents while a depth-reading
    // effect is on: a 0.5 cross-fade has no matching depth frame.
    bool uses_depth() const;
+   // True when an enabled technique samples the MOTION semantic.  The overlay
+   // uses this to drive the hardware DXR pass for the ray tracing technique.
+   bool uses_motion() const;
+   // Marks the next render as already hardware ray traced so the screen-space
+   // fallback effect (PrismShadeRayTracing.fx) is skipped for that frame.
+   void set_hardware_raytracing(bool active);
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    bool uniform_annotations(uint64_t handle, std::vector<MSEffectAnnotationView> *annotations) const;
    bool get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const;

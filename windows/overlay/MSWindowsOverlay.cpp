@@ -1031,6 +1031,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    CameraWantedFn cameraWantedFn = nullptr;
    using SetFrameCameraFn = void (*)(const float *, float, float, float, float, float, int);
    SetFrameCameraFn setFrameCameraFn = nullptr;
+   using UsesMotionFn = int (*)();
+   UsesMotionFn usesMotionFn = nullptr;
+   using SetHardwareRayTracingFn = void (*)(int);
+   SetHardwareRayTracingFn setHardwareRayTracingFn = nullptr;
    bool cameraInvalidSent = false;
    const auto shutdown_engine = [&engineModule]() {
       if (engineModule == nullptr) return;
@@ -1296,6 +1300,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          sceneReadyFn = nullptr;
          cameraWantedFn = nullptr;
          setFrameCameraFn = nullptr;
+         usesMotionFn = nullptr;
+         setHardwareRayTracingFn = nullptr;
          cameraInvalidSent = false;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
@@ -1451,10 +1457,21 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (set_frame_camera != nullptr) {
                   setFrameCameraFn = set_frame_camera;
                }
-               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d camera-bound=%d\n", ready,
+               const auto uses_motion = reinterpret_cast<UsesMotionFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeUsesMotion")));
+               if (uses_motion != nullptr) {
+                  usesMotionFn = uses_motion;
+               }
+               const auto set_hardware_rt = reinterpret_cast<SetHardwareRayTracingFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSetHardwareRayTracing")));
+               if (set_hardware_rt != nullptr) {
+                  setHardwareRayTracingFn = set_hardware_rt;
+               }
+               std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d camera-bound=%d hwrt-bound=%d\n", ready,
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
                   release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0,
-                  camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0);
+                  camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0,
+                  uses_motion != nullptr && set_hardware_rt != nullptr ? 1 : 0);
             } else if (renderer->interop_active()) {
                std::fputs("ENGINE init: PrismShadeInitEngineEx missing for the bridge\n", log);
             } else {
@@ -1809,6 +1826,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      // Roblox draws its HUD so UI text stays razor-sharp.
                      if (liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr) {
                         (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
+                     }
+                     // Hardware ray tracing (DXR) on the pre-UI scene when the ray
+                     // tracing technique is enabled and the D3D12 bridge has a DXR
+                     // adapter. Engine skips the screen-space fallback for this frame.
+                     bool hardwareRayTracingRan = false;
+                     const bool hardwareRayTracingWanted =
+                        usesMotionFn != nullptr && usesMotionFn() != 0;
+                     if (hardwareRayTracingWanted && setHardwareRayTracingFn != nullptr
+                         && renderer->raytracing_available()) {
+                        hardwareRayTracingRan = renderer->run_under_ui_raytracing(
+                           sceneColourTexture.Get(), request.frame);
+                     }
+                     if (setHardwareRayTracingFn != nullptr) {
+                        setHardwareRayTracingFn(hardwareRayTracingRan ? 1 : 0);
+                     }
+                     {
+                        static bool loggedHardwareRayTracing = false;
+                        if (!loggedHardwareRayTracing && hardwareRayTracingWanted && log != nullptr) {
+                           loggedHardwareRayTracing = true;
+                           std::fprintf(log, "UNDERUI raytracing available=%d status=%s ran=%d\n",
+                              renderer->raytracing_available() ? 1 : 0, renderer->raytracing_status(),
+                              hardwareRayTracingRan ? 1 : 0);
+                           std::fflush(log);
+                        }
                      }
                      const int rendered = renderSceneExFn != nullptr
                         ? renderSceneExFn(sceneColourTexture.Get(), engineDepth,
