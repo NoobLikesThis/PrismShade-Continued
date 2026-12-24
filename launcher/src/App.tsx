@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import {
    accountName,
+   depthDiagnosis,
    getSettings,
    kitStatus,
    offsetsStatus,
@@ -15,6 +16,7 @@ import {
    signOutRoblox,
    startSession,
    SETTINGS_CHANGED,
+   type DepthDiagnosis,
    type KitStatus,
    type OffsetsStatus,
    type RobloxAccount,
@@ -77,6 +79,16 @@ const EMPTY_OFFSETS: OffsetsStatus = {
 const EMPTY_SESSION: SessionStatus = {
    running: { injector: false, overlay: false, roblox: [] },
    reading: { stage: "idle", message: null },
+};
+
+const EMPTY_DEPTH: DepthDiagnosis = {
+   state: "idle",
+   code: "loading",
+   title: "Checking depth",
+   what: "Depth health has not been checked yet.",
+   selfFix: null,
+   report: null,
+   evidence: [],
 };
 
 function sameJson(a: unknown, b: unknown): boolean {
@@ -157,6 +169,7 @@ export default function App() {
    }, []);
    const [kit, refreshKit, kitError] = usePoll(kitStatus, KIT_POLL_MS, EMPTY_KIT);
    const [session, refreshSession, sessionError] = usePoll(sessionStatus, SESSION_POLL_MS, EMPTY_SESSION);
+   const [depthHealth, refreshDepthHealth] = usePoll(depthDiagnosis, SESSION_POLL_MS, EMPTY_DEPTH);
    const [roblox, refreshRoblox, robloxError] = usePoll<RobloxStatus | null>(robloxStatus, ROBLOX_POLL_MS, null);
    const [offsets, refreshOffsets, offsetsError] = usePoll(offsetsStatus, OFFSETS_POLL_MS, EMPTY_OFFSETS);
    const watcherStarted = useRef(false);
@@ -335,9 +348,10 @@ export default function App() {
    const refreshAll = useCallback(() => {
       refreshKit();
       refreshSession();
+      refreshDepthHealth();
       refreshRoblox();
       refreshOffsets();
-   }, [refreshKit, refreshSession, refreshRoblox, refreshOffsets]);
+   }, [refreshKit, refreshSession, refreshDepthHealth, refreshRoblox, refreshOffsets]);
 
    const kitChanged = useCallback(() => {
       refreshAll();
@@ -418,6 +432,7 @@ export default function App() {
                                     kit={kit}
                                     roblox={roblox}
                                     session={session}
+                                    depth={depthHealth}
                                     offsets={offsets}
                                     settings={settings}
                                     accountName={name}
@@ -464,6 +479,7 @@ export default function App() {
                                     kit={kit}
                                     roblox={roblox}
                                     session={session}
+                                    depth={depthHealth}
                                     offsets={offsets}
                                     statusError={statusError}
                                     onRefresh={refreshAll}

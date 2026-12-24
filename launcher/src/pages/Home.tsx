@@ -23,6 +23,7 @@ import {
    startSession,
    stopSession,
    updateOffsets,
+   type DepthDiagnosis,
    type KitStatus,
    type OffsetsStatus,
    type RobloxAccount,
@@ -42,6 +43,7 @@ interface HomeProps {
    kit: KitStatus;
    roblox: RobloxStatus | null;
    session: SessionStatus;
+   depth: DepthDiagnosis;
    offsets: OffsetsStatus | null;
    settings: Settings;
    accountName: string | null;
@@ -94,6 +96,7 @@ export function Home({
    kit,
    roblox,
    session,
+   depth,
    offsets,
    settings,
    account,
@@ -524,6 +527,20 @@ export function Home({
                   <span>{setupAlert}</span>
                   <button type="button" className="link-quiet" onClick={() => onNavigate("diagnostics")}>
                      Open diagnostics <RiArrowRightLine size={13} aria-hidden="true" />
+                  </button>
+               </div>
+            ) : null}
+
+            {depth.state === "error" || depth.state === "warning" ? (
+               <div className={`home-alert depth-alert depth-alert--${depth.state}`} role="alert">
+                  <span className="depth-alert__copy">
+                     <strong>{depth.title}</strong>
+                     <span>{depth.what}</span>
+                     {depth.selfFix !== null ? <span><b>Fix it yourself:</b> {depth.selfFix}</span> : null}
+                     {depth.selfFix === null && depth.report !== null ? <span><b>Report to the developer:</b> {depth.report}</span> : null}
+                  </span>
+                  <button type="button" className="link-quiet" onClick={() => onNavigate("diagnostics")}>
+                     Depth diagnostics <RiArrowRightLine size={13} aria-hidden="true" />
                   </button>
                </div>
             ) : null}

@@ -1051,6 +1051,12 @@ DepthSource depth_source(const char *value)
    if (text == "candidate") return DepthSource::candidate;
    if (text == "preview") return DepthSource::preview;
    if (text == "validated") return DepthSource::validated;
+   if (text == "waiting_scene") return DepthSource::waiting_scene;
+   if (text == "host_unavailable") return DepthSource::host_unavailable;
+   if (text == "shared_rejected") return DepthSource::shared_rejected;
+   if (text == "unsupported_format") return DepthSource::unsupported_format;
+   if (text == "stale") return DepthSource::stale;
+   if (text == "target_missing") return DepthSource::target_missing;
 
    return DepthSource::unknown;
 }
@@ -1059,8 +1065,7 @@ std::string depth_notice(DepthSource source)
 {
    switch (source) {
       case DepthSource::none:
-         return "Depth unavailable. Color effects work; effects that need scene depth remain available in the library, "
-            "but need a validated depth source to render correctly.";
+         return "No scene depth is available. Colour effects still work. Open PrismShade → Diagnostics → Depth health for the exact cause and fix.";
       case DepthSource::candidate:
          return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
             "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "
@@ -1069,8 +1074,20 @@ std::string depth_notice(DepthSource source)
          return "Depth preview: synthetic test pattern, not game geometry.";
       case DepthSource::validated:
          return "Scene depth available.";
+      case DepthSource::waiting_scene:
+         return "No scene depth yet. Roblox is probably on a menu, loading screen, or in a 2D place. Join a 3D place and wait a second. If this is already a 3D scene, open PrismShade → Diagnostics → Depth health.";
+      case DepthSource::host_unavailable:
+         return "No scene depth is arriving from the depth host. Make sure PrismShade was started as administrator and you accepted UAC; allow the PrismShade kit folder in antivirus; use the standard 64-bit Roblox client. PrismShade → Diagnostics → Depth health names the exact blocker.";
+      case DepthSource::shared_rejected:
+         return "Roblox's depth surface could not be opened on the overlay's GPU adapter. On hybrid-graphics laptops set both Roblox and PrismShade to the same GPU in Windows Settings → System → Display → Graphics, update the GPU driver, then restart Roblox. Diagnostics → Depth health has the exact error code.";
+      case DepthSource::unsupported_format:
+         return "Roblox is using a depth format PrismShade cannot read. Lower/change Roblox graphics quality or MSAA and restart the session. If it persists, send PrismShade → Diagnostics → Depth health to the developer.";
+      case DepthSource::stale:
+         return "Scene depth stopped refreshing. Bring Roblox to the foreground; if it stays stale, restart the session from PrismShade. Diagnostics → Depth health has the last depth status.";
+      case DepthSource::target_missing:
+         return "PrismShade has not found the Roblox window. Bring Roblox to the foreground, make sure it is not minimized, or click Roblox once. If it still fails, restart the session from PrismShade.";
       default:
-         return "Depth status unknown. Depth effects are available; scene depth has not been confirmed.";
+         return "Depth status unknown. Depth effects are available; scene depth has not been confirmed. Open PrismShade → Diagnostics → Depth health.";
    }
 }
 

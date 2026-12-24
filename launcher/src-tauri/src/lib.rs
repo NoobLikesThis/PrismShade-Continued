@@ -3,6 +3,7 @@ mod captures;
 mod control;
 mod customization;
 mod depth;
+mod depth_diag;
 mod dlss5;
 mod elevation;
 mod games;
@@ -26,6 +27,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::depth_diag::DepthDiagnosis;
 use crate::kit::KitStatus;
 use crate::logs::Reading;
 use crate::processes::Running;
@@ -403,6 +405,51 @@ async fn roblox_status(app: AppHandle) -> Result<RobloxStatus, String> {
       let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
 
       RobloxStatus { install: roblox::detect(&local), running: processes::snapshot(overlay).roblox }
+   })
+   .await
+   .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn depth_diagnosis(app: AppHandle) -> Result<DepthDiagnosis, String> {
+   let dir = kit_dir(&app).ok();
+   let mut log_dirs = Vec::new();
+   if let Some(kit) = &dir {
+      log_dirs.push(kit.join("logs"));
+   }
+   if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|value| !value.is_empty()) {
+      let logs = PathBuf::from(local).join("PrismShade").join("Logs");
+      if !log_dirs.contains(&logs) {
+         log_dirs.push(logs);
+      }
+   }
+   let temp = std::env::temp_dir();
+   let overlay = dir
+      .as_deref()
+      .and_then(kit::overlay_name)
+      .unwrap_or("overlay.exe")
+      .to_string();
+
+   tauri::async_runtime::spawn_blocking(move || {
+      let elevated = elevation::is_elevated();
+      let running = processes::snapshot(&overlay);
+      let pid = running.roblox.first().copied();
+      let bridge_live = pid.map(depth::bridge_is_live).unwrap_or(false);
+      let offsets = dir.as_deref().map(|folder| offsets::status(Some(folder)));
+      let inputs = depth_diag::Inputs {
+         kit_dir: dir.as_deref(),
+         log_dirs: &log_dirs,
+         temp_dir: &temp,
+         elevated,
+         roblox_running: !running.roblox.is_empty(),
+         roblox_pid: pid,
+         injector_running: running.injector,
+         overlay_running: running.overlay,
+         bridge_live,
+         offsets_outdated: offsets.as_ref().is_some_and(|status| status.outdated),
+         offsets_installed: offsets.as_ref().is_some_and(|status| status.installed.is_some()),
+      };
+      depth_diag::diagnose(&inputs)
    })
    .await
    .map_err(|error| error.to_string())
@@ -1091,6 +1138,7 @@ pub fn run() {
          set_kit_dir,
          roblox_status,
          session_status,
+         depth_diagnosis,
          start_session,
          offsets_status,
          update_offsets,

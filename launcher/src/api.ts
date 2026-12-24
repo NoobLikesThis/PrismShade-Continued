@@ -90,6 +90,16 @@ export interface OffsetsStatus {
    canUpdate: boolean;
 }
 
+export interface DepthDiagnosis {
+   state: "ok" | "info" | "warning" | "error" | "idle";
+   code: string;
+   title: string;
+   what: string;
+   selfFix: string | null;
+   report: string | null;
+   evidence: string[];
+}
+
 export interface AppInfo {
    version: string;
    windows: boolean;
@@ -272,6 +282,10 @@ export function readLog(lines: number): Promise<string[]> {
 
 export function readOverlayLog(lines: number): Promise<string[]> {
    return invoke<string[]>("read_overlay_log", { lines });
+}
+
+export function depthDiagnosis(): Promise<DepthDiagnosis> {
+   return invoke<DepthDiagnosis>("depth_diagnosis");
 }
 
 export function openPlace(place: Place): Promise<void> {

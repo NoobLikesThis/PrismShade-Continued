@@ -1058,6 +1058,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    DepthHeader depth{};
    std::vector<float> pixels;
    bool depthReady = false;
+   bool depthPacketSeen = false;
    std::uint64_t sharedDepthLogged = 0;
    bool colorControl = false;
    bool depthControl = false;
@@ -2017,6 +2018,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          }
       }
       if (feedWanted && feed.depth(depth, pixels)) {
+         depthPacketSeen = true;
          if (check && depth.reason == DepthReason::Candidate && depth.width == 640 && depth.height == 360) {
             depthControl = std::fabs(pixels[180U * 640U + 160U] - 0.2F) < 0.005F
                && std::fabs(pixels[180U * 640U + 480U] - 0.8F) < 0.005F;
@@ -2123,17 +2125,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const bool depthFresh = depthReady && now >= depth.capturedMilliseconds
          && now - depth.capturedMilliseconds <= 250;
       const bool currentDepth = preview || (clientColour ? clientColourFresh : depthFresh);
-      // The client's own shared surface is scene depth by definition: it is the
-      // buffer the game rendered with. The GPU probe only ever confirmed a
-      // reconstructed take, so it must not be the only thing that can promote the
-      // status - that is what left the menu saying "No scene depth" while effects
-      // were sampling real depth.
-      sceneDepthStatus = overlay_depth_status(windowCapture, preview, currentDepth && depthReady,
-         renderer->depth_validated() || renderer->shared_depth_live());
       RECT targetBounds{};
       bool showGame = false;
       bool menuOpen = false;
       if (preview) {
+         sceneDepthStatus = OverlayDepthStatus::preview;
          RECT rect{};
          GetClientRect(window, &rect);
          if (rect.right > 0 && rect.bottom > 0) renderer->resize(static_cast<UINT>(rect.right), static_cast<UINT>(rect.bottom));
@@ -2188,6 +2184,23 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          // made the menu disappear, which is why it could never be photographed.
          const bool frameReady = currentColor && (windowCapture || clientColourFresh || currentDepth);
          const bool targetReady = target_client_bounds(targetWindow, targetBounds);
+         // Detailed overlay-side depth status for the menu: tells the person
+         // whether the window is missing, the host never delivered a surface,
+         // the shared handle was rejected, the format is unsupported, the feed
+         // is stale, or Roblox simply is not rendering 3D depth yet.
+         {
+            const bool sharedLive = renderer->shared_depth_live();
+            const bool sharedRejected = !sharedLive && renderer->shared_error() != 0;
+            const bool unsupportedFormat = depthPacketSeen
+               && (depth.reason == DepthReason::UnsupportedFormat || depth.reason == DepthReason::Multisample);
+            const bool stopped = depthPacketSeen
+               && (depth.reason == DepthReason::Stopped || depth.reason == DepthReason::ReadbackFailed);
+            const bool waitingScene = depthPacketSeen
+               && (depth.reason == DepthReason::NoCandidate || depth.reason == DepthReason::ReadbackPending);
+            sceneDepthStatus = overlay_depth_detail(false, targetReady, currentDepth && depthReady,
+               renderer->depth_validated() || sharedLive, sharedLive, sharedRejected,
+               unsupportedFormat, stopped, waitingScene, now - started > 4000);
+         }
          // A screenshot tool, the Game Bar or OBS takes the foreground; hiding on
          // that made the overlay impossible to photograph.  The overlay is owned
          // by the game window, so while the game is still shown it stays above

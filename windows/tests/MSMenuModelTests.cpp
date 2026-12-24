@@ -691,6 +691,24 @@ static void test_engine_status()
 static void test_depth_source()
 {
    require(depth_source("none") == DepthSource::none, "the overlay's none reads as no depth");
+   require(depth_source("waiting_scene") == DepthSource::waiting_scene, "waiting scene parses");
+   require(depth_source("host_unavailable") == DepthSource::host_unavailable, "host unavailable parses");
+   require(depth_source("shared_rejected") == DepthSource::shared_rejected, "shared rejected parses");
+   require(depth_source("unsupported_format") == DepthSource::unsupported_format, "unsupported format parses");
+   require(depth_source("stale") == DepthSource::stale, "stale parses");
+   require(depth_source("target_missing") == DepthSource::target_missing, "target missing parses");
+   require(!depth_notice(DepthSource::waiting_scene).empty(), "waiting scene is explained");
+   require(!depth_notice(DepthSource::host_unavailable).empty(), "host unavailable is explained");
+   require(!depth_notice(DepthSource::shared_rejected).empty(), "shared rejected is explained");
+   require(!depth_notice(DepthSource::unsupported_format).empty(), "unsupported format is explained");
+   require(!depth_notice(DepthSource::stale).empty(), "stale depth is explained");
+   require(!depth_notice(DepthSource::target_missing).empty(), "missing target is explained");
+   require(depth_notice(DepthSource::host_unavailable).find("administrator") != std::string::npos,
+      "host unavailable tells the user to run as administrator");
+   require(depth_notice(DepthSource::shared_rejected).find("same GPU") != std::string::npos,
+      "shared rejected explains hybrid GPU mismatch");
+   require(depth_notice(DepthSource::waiting_scene).find("3D place") != std::string::npos,
+      "waiting scene tells the user to join a 3D place");
    require(depth_source(nullptr) == DepthSource::unknown, "no variable leaves depth unknown");
    require(depth_source("") == DepthSource::unknown, "an empty variable leaves depth unknown");
    require(depth_source("hook") == DepthSource::unknown, "another path leaves depth unknown");
@@ -710,6 +728,23 @@ static void test_depth_source()
    require(overlay_depth_status(false, false, true, true) == DepthSource::validated, "a checked scene-depth grid is validated");
    require(overlay_depth_status(false, false, false, false) == DepthSource::none, "stale depth is unavailable");
    require(overlay_depth_status(true, false, false, false) == DepthSource::none, "stale capture depth is unavailable");
+   using prismshade::windows::overlay_depth_detail;
+   require(overlay_depth_detail(false, false, true, true, true, false, false, false, false, true)
+         == DepthSource::target_missing, "missing Roblox target is named");
+   require(overlay_depth_detail(false, true, true, true, true, false, false, false, false, true)
+         == DepthSource::validated, "live shared depth is validated");
+   require(overlay_depth_detail(false, true, false, false, true, false, false, false, false, true)
+         == DepthSource::stale, "shared depth with no fresh frame is stale");
+   require(overlay_depth_detail(false, true, false, false, false, true, false, false, false, true)
+         == DepthSource::shared_rejected, "rejected shared depth is named");
+   require(overlay_depth_detail(false, true, false, false, false, false, true, false, false, true)
+         == DepthSource::unsupported_format, "unsupported depth format is named");
+   require(overlay_depth_detail(false, true, false, false, false, false, false, false, true, true)
+         == DepthSource::waiting_scene, "3D scene with no depth yet says waiting");
+   require(overlay_depth_detail(false, true, false, false, false, false, false, false, false, true)
+         == DepthSource::host_unavailable, "no shared surface after grace names the depth host");
+   require(overlay_depth_detail(false, true, false, false, false, false, false, false, false, false)
+         == DepthSource::waiting_scene, "early startup waits instead of blaming the host");
 }
 
 static void write_file(const std::filesystem::path &path, const char *text)

@@ -4999,6 +4999,16 @@ std::string depth_caption()
       return "External depth";
    }
 
+   switch (depth) {
+      case DepthSource::waiting_scene: return "Waiting for scene depth";
+      case DepthSource::host_unavailable: return "No depth host";
+      case DepthSource::shared_rejected: return "Depth surface rejected";
+      case DepthSource::unsupported_format: return "Unsupported depth format";
+      case DepthSource::stale: return "Depth stale";
+      case DepthSource::target_missing: return "Waiting for Roblox window";
+      default: break;
+   }
+
    return "No scene depth";
 }
 
@@ -5037,7 +5047,7 @@ void draw_depth_pill(ImVec2 row_origin, float row_right)
 {
    const DepthSource depth = state().depth;
    const bool ready = depth == DepthSource::validated || depth == DepthSource::candidate;
-   const char *text = ready ? "Scene depth" : "No depth";
+   const char *text = ready ? "Scene depth" : "No scene depth";
 
    const float font = ImGui::GetFontSize();
    const ImVec2 size = ImGui::CalcTextSize(text);
@@ -5134,7 +5144,7 @@ void draw_two_pane(effect_runtime *runtime, const FrameData &frame, bool *reques
    const EngineStatus status = frame_status(runtime, frame);
    const DepthSource depth = state().depth;
    const bool depth_ready = depth == DepthSource::validated || depth == DepthSource::candidate;
-   const char *depth_label = depth_ready ? "Scene depth" : "No depth";
+   const char *depth_label = depth_ready ? "Scene depth" : "No scene depth";
    std::string depth_tip = depth_notice(depth);
    if (!status.tooltip.empty()) depth_tip = status.tooltip + "\n" + depth_tip;
 
@@ -5245,7 +5255,7 @@ void draw_with_pane(effect_runtime *runtime, const FrameData &frame)
    ImGui::EndChild();
 
    const EngineStatus status = frame_status(runtime, frame);
-   const char *depth_label = depth_ready ? "Scene depth" : "No depth";
+   const char *depth_label = depth_ready ? "Scene depth" : "No scene depth";
    std::string depth_tip = depth_notice(depth);
    if (!status.tooltip.empty()) {
       depth_tip = status.tooltip + "\n" + depth_tip;
@@ -6101,7 +6111,7 @@ void draw_overlay(effect_runtime *runtime)
       track_frames(runtime);
       if (keys.game_window != nullptr && keys.input_message != 0) {
          LRESULT depth = SendMessageW(keys.game_window, keys.input_message, prismshade::windows::OverlayDepth, 0);
-         bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::validated);
+         bool known = depth >= 0 && depth <= static_cast<LRESULT>(DepthSource::target_missing);
          if (known && depth != 0) menu.depth = static_cast<DepthSource>(depth);
       }
    } else {

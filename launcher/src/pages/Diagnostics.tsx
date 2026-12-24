@@ -11,6 +11,7 @@ import {
    readOverlayLog,
    setKitDir,
    startSession,
+   type DepthDiagnosis,
    type KitStatus,
    type OffsetsStatus,
    type Place,
@@ -24,6 +25,7 @@ interface DiagnosticsProps {
    kit: KitStatus;
    roblox: RobloxStatus | null;
    session: SessionStatus;
+   depth: DepthDiagnosis;
    offsets: OffsetsStatus | null;
    statusError?: string | null;
    onRefresh: () => void;
@@ -257,7 +259,7 @@ function isExpectedLogAbsent(reason: unknown): boolean {
    return text.includes("no injector log yet") || text.includes("no overlay log yet") || text.includes("Choose the kit folder first.");
 }
 
-export function Diagnostics({ kit, roblox, session, offsets, statusError = null, onRefresh, onKitChanged }: DiagnosticsProps) {
+export function Diagnostics({ kit, roblox, session, depth, offsets, statusError = null, onRefresh, onKitChanged }: DiagnosticsProps) {
    const [lines, setLines] = useState<string[]>([]);
    const [overlayLines, setOverlayLines] = useState<string[]>([]);
    const [problem, setProblem] = useState<string | null>(null);
@@ -360,7 +362,17 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
    }
 
    async function copy() {
+      const depthReport = [
+         "--- depth diagnosis ---",
+         `state=${depth.state} code=${depth.code}`,
+         `title=${depth.title}`,
+         `what=${depth.what}`,
+         depth.selfFix !== null ? `self_fix=${depth.selfFix}` : null,
+         depth.report !== null ? `report=${depth.report}` : null,
+         ...depth.evidence.map((line) => `evidence: ${line}`),
+      ].filter(Boolean).join("\n");
       const all = [
+         depthReport,
          overlayLines.length > 0 ? "--- overlay ---" : null,
          ...overlayLines,
          lines.length > 0 ? "--- injector ---" : null,
@@ -421,6 +433,37 @@ export function Diagnostics({ kit, roblox, session, offsets, statusError = null,
                </span>
             </div>
             <SetupList steps={steps} onAction={(action) => void runSetup(action)} />
+         </section>
+
+         <section className="side-card diag__depth" aria-label="Depth health" data-state={depth.state}>
+            <div className="side-card__head">
+               <span className="side-card__title">Depth health</span>
+               <span className="side-card__meta">{depth.state} · {depth.code}</span>
+            </div>
+            <div className="depth-health__body">
+               <strong>{depth.title}</strong>
+               <p>{depth.what}</p>
+               {depth.selfFix !== null ? (
+                  <div className="depth-health__block">
+                     <span className="label">Fix it yourself</span>
+                     <p>{depth.selfFix}</p>
+                  </div>
+               ) : null}
+               {depth.report !== null ? (
+                  <div className="depth-health__block depth-health__block--report">
+                     <span className="label">{depth.selfFix === null ? "For the developer" : "If it still fails, send this"}</span>
+                     <p>{depth.report}</p>
+                  </div>
+               ) : null}
+               {depth.evidence.length > 0 ? (
+                  <details className="depth-health__evidence">
+                     <summary>Evidence ({depth.evidence.length})</summary>
+                     {depth.evidence.map((line, index) => (
+                        <p key={`${index}:${line}`}>{line}</p>
+                     ))}
+                  </details>
+               ) : null}
+            </div>
          </section>
 
          <div className="diag__now">
