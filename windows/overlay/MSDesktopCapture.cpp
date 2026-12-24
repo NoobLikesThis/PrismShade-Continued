@@ -19,12 +19,14 @@ using Pointer = Microsoft::WRL::ComPtr<Type>;
 constexpr DWORD kExcludeFromCapture = 0x00000011;
 constexpr DWORD kNoDisplayAffinity = 0x00000000;
 
-// The desktop has no frame event, so the loop is woken on this period and asks
-// for a frame without waiting.  8 ms (~125 wakeups/s) cuts the old 2 ms timer's
-// 500 wakeups/s; worst-case added latency rises from 2 ms to 8 ms (still under
-// a 60 Hz frame) and AcquireNextFrame(0) returns any ready frame immediately.
-// The 250 ms rebuild cadence is unchanged.
-constexpr LONG kPollMilliseconds = 8;
+// The desktop has no frame event, so the loop is woken on this period. The
+// poll period bounds how many desktop frames can coalesce: at 8 ms (~125 Hz)
+// a 144 Hz or 240 Hz game lost frames before the loop ever called
+// AcquireNextFrame. 2 ms (~500 Hz) wakes the loop at least twice per frame at
+// 240 Hz; the short blocking acquire below catches frames that arrive just
+// after a pass so latency stays under one frame period.
+constexpr LONG kPollMilliseconds = 2;
+constexpr DWORD kAcquireTimeoutMilliseconds = 1;
 
 // A lost duplication, as when the secure desktop is shown, is opened again no
 // more often than this.
@@ -50,6 +52,7 @@ struct DesktopCaptureState {
    bool affinityApplied = false;
    HMONITOR monitor = nullptr;
    RECT monitorBounds{};
+   bool inactive = false;
    ULONGLONG lastRebuild = 0;
    HRESULT lastResult = S_OK;
    unsigned long long frames = 0;
@@ -220,6 +223,7 @@ bool DesktopCapture::start(HWND window, ID3D11Device *device)
    }
 
    state.lastRebuild = 0;
+   state.inactive = false;
    state.lastResult = S_OK;
    return true;
 }
@@ -240,11 +244,12 @@ void DesktopCapture::stop()
    state.window = nullptr;
    state.monitor = nullptr;
    state.monitorBounds = {};
+   state.inactive = false;
 }
 
 bool DesktopCapture::active() const
 {
-   return state_->window != nullptr;
+   return state_->window != nullptr && !state_->inactive;
 }
 
 HWND DesktopCapture::window() const
@@ -255,7 +260,7 @@ HWND DesktopCapture::window() const
 bool DesktopCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, UINT &height)
 {
    DesktopCaptureState &state = *state_;
-   if (!state.window) return false;
+   if (!state.window || state.inactive) return false;
 
    const bool monitorChanged = state.duplication && MonitorFromWindow(state.window, MONITOR_DEFAULTTONEAREST) != state.monitor;
    if (monitorChanged) {
@@ -271,16 +276,33 @@ bool DesktopCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, 
       const HRESULT opened = open_duplication(state);
       if (FAILED(opened)) {
          state.lastResult = opened;
+         const HRESULT removed = state.device ? state.device->GetDeviceRemovedReason() : S_OK;
+         if (FAILED(removed)) {
+            state.lastResult = removed;
+            state.inactive = true;
+         } else if (opened == kCaptureRefused) {
+            // The game moved to a monitor on another adapter (or a rotated
+            // one): stop being active so the host can take the window path.
+            state.inactive = true;
+         }
          return false;
       }
    }
 
    DXGI_OUTDUPL_FRAME_INFO information{};
    Pointer<IDXGIResource> resource;
-   const HRESULT acquired = state.duplication->AcquireNextFrame(0, &information, resource.GetAddressOf());
+   // Block briefly for the frame instead of only sampling on the poll tick:
+   // a frame that arrives just after a pass is picked up at once rather than
+   // waiting for the next wakeup and coalescing with the one after it.
+   const HRESULT acquired = state.duplication->AcquireNextFrame(kAcquireTimeoutMilliseconds, &information, resource.GetAddressOf());
    if (acquired == DXGI_ERROR_WAIT_TIMEOUT) return false;
    if (FAILED(acquired)) {
       state.lastResult = acquired;
+      const HRESULT removed = state.device ? state.device->GetDeviceRemovedReason() : S_OK;
+      if (FAILED(removed)) {
+         state.lastResult = removed;
+         state.inactive = true;
+      }
       state.duplication.Reset();
       state.lastRebuild = GetTickCount64();
       return false;
@@ -293,7 +315,13 @@ bool DesktopCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, 
    // DXGI requires the acquired resource released before the frame; holding it
    // across ReleaseFrame makes the next AcquireNextFrame return INVALID_CALL.
    resource.Reset();
-   state.duplication->ReleaseFrame();
+   const HRESULT released = state.duplication->ReleaseFrame();
+   if (FAILED(released)) {
+      state.lastResult = released;
+      state.duplication.Reset();
+      state.lastRebuild = GetTickCount64();
+      return false;
+   }
    if (!copied) return false;
 
    texture = state.client;

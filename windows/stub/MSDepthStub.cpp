@@ -3613,7 +3613,17 @@ struct DelayedDepth {
    std::uint64_t viewport[4] = {0, 0, 0, 0};
 };
 static DelayedDepth gDelayedPending;
+// Retry state for the present currently being paired.  Only the OM render
+// thread touches these.  A failed pair attempt is retried on later OM binds of
+// the same present without copying the parked depth again or losing its partner.
+static DelayedDepth gDelayedPartner;
+static LONG gDelayedPartnerPresent = -1;
+static void *gDelayedParkedView = nullptr;
 static unsigned gDelayedNextSlot = 0;
+// The pairing choice is decided once per presented frame so retries of the same
+// present keep using the same path and the first attempt's resource comparison.
+static LONG gPairChoicePresent = -1;
+static bool gPairDelayedChoice = false;
 // The multisampled resolve renders straight into the shared depth slot, so one
 // full-frame GPU copy per frame is gone; the RTVs live with the depth ring.
 static ID3D11RenderTargetView *gGpuSharedRtv[kGpuDepthSlots] = {};
@@ -3911,7 +3921,10 @@ static bool gpu_copy_depth(ID3D11DeviceContext *context, ID3D11DepthStencilView 
    }
    if (!sameShape) {
       ++gGpuRingEpoch;
-      gDelayedPending.slot = -1;
+      gDelayedPending = DelayedDepth{};
+      gDelayedPartner = DelayedDepth{};
+      gDelayedPartnerPresent = -1;
+      gDelayedParkedView = nullptr;
       for (unsigned i = 0; i < kGpuDepthSlots; ++i) {
          if (gGpuSharedRtv[i] != nullptr) {
             gGpuSharedRtv[i]->Release();
@@ -4196,6 +4209,21 @@ static void release_colour_ring()
    gColourTarget = nullptr;
 }
 
+// Builds a complete ring for one shape.  A partial failure tears the whole ring
+// back down so no later copy can index a null slot.
+static bool build_colour_ring(ID3D11Device *device, const D3D11_TEXTURE2D_DESC &source)
+{
+   if (device == nullptr) return false;
+   release_colour_ring();
+   for (unsigned i = 0; i < kColourSlots; ++i) {
+      if (!create_colour_surface(device, source, i)) {
+         release_colour_ring();
+         return false;
+      }
+   }
+   return true;
+}
+
 static void note_colour_stage(std::uint64_t stage, std::uint64_t seen)
 {
    std::uint64_t base = 0;
@@ -4215,10 +4243,9 @@ static std::uint64_t colour_seen(const D3D11_TEXTURE2D_DESC &desc)
       | desc.SampleDesc.Count;
 }
 
-// Rebuilds the colour ring at the shape the presented frame asked for.  The
-// Present body cannot create surfaces, so it leaves the request in the bridge;
-// this runs on the OM path, outside Present, and does the creating.  Throttled:
-// the same request is retried at most twice a second.
+// Rebuilds the colour ring from a bridge shape request that was not serviced by
+// the pair path (creation failure fallback).  Runs on the OM path, outside
+// Present; a repeated request that still fails is retried at most twice a second.
 static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *target,
    std::uint64_t now)
 {
@@ -4228,11 +4255,6 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *t
       gColourWantPending = 0;
       return;
    }
-   static std::uint64_t lastWant = 0;
-   static std::uint64_t lastWantTick = 0;
-   if (want == lastWant && now - lastWantTick <= 500) return;
-   lastWant = want;
-   lastWantTick = now;
    D3D11_TEXTURE2D_DESC wanted{};
    wanted.Width = static_cast<UINT>((want >> 48) & 0xFFFF);
    wanted.Height = static_cast<UINT>((want >> 32) & 0xFFFF);
@@ -4240,19 +4262,28 @@ static void maintain_present_ring(std::uintptr_t base, ID3D11RenderTargetView *t
    wanted.SampleDesc.Count = 1;
    wanted.ArraySize = 1;
    wanted.MipLevels = 1;
-   const bool shapeDiffers = gColourShared[0] == nullptr
+   bool shapeDiffers = gColourShared[0] == nullptr
       || gColourWidth != wanted.Width || gColourHeight != wanted.Height
       || gColourFormat != wanted.Format;
+   for (unsigned i = 0; i < kColourSlots; ++i) {
+      if (gColourShared[i] == nullptr || gColourOwnership[i] == nullptr) {
+         shapeDiffers = true;
+         break;
+      }
+   }
    if (shapeDiffers && wanted.Width >= 320 && wanted.Height >= 200
        && colour_format_shareable(wanted.Format)) {
+      static std::uint64_t lastWant = 0;
+      static std::uint64_t lastWantTick = 0;
+      if (want == lastWant && now - lastWantTick <= 500) return;
+      lastWant = want;
+      lastWantTick = now;
       ID3D11Device *device = nullptr;
       target->GetDevice(&device);
-      release_colour_ring();
-      bool created = device != nullptr;
-      for (unsigned i = 0; created && i < kColourSlots; ++i)
-         created = create_colour_surface(device, wanted, i);
+      const bool created = build_colour_ring(device, wanted);
       if (device != nullptr) device->Release();
       note_colour_stage(created ? 18 : 5, want);
+      if (!created) return;
    }
    *reinterpret_cast<volatile std::uint64_t *>(base + ::psbridge::kColourWant) = 0;
    gColourWantPending = 0;
@@ -6120,11 +6151,11 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          // depth the last bind of the frame - after rendering - while the colour was
          // still the previous present, so the two were a frame apart no matter what
          // frame number they carried.
+         // One pair per frame, but not one attempt per frame: a transient
+         // failure (busy colour slot, shape wait/rebuild, exception) is retried
+         // on later OM binds of the same present until the pair lands or the
+         // next Present starts a new frame.
          static LONG copiedPresents = 0;
-         // One attempt per presented frame: a failed depth copy must not make
-         // every OM bind of the same present repeat the work; the next Present
-         // is the retry edge.
-         static LONG attemptedPresents = -1;
          // Before the first Present there is no colour pair yet: depth alone keeps
          // the early frames alive.
          {
@@ -6151,8 +6182,7 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
             IDXGISwapChain *presenting =
                static_cast<IDXGISwapChain *>(presenting_swapchain());
             if (mode != 3 && presenting != nullptr && presents > 0
-                && presents != copiedPresents && presents != attemptedPresents) {
-               attemptedPresents = presents;
+                && presents != copiedPresents) {
                unsigned colourSlot = 0;
                unsigned depthSlot = 0;
                std::uint64_t seen = 0;
@@ -6176,7 +6206,9 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
                   gPairedPresents.store(presents, std::memory_order_relaxed);
                   note_colour_stage(13, seen);
                }
-            }         }         gColourAfterFrameBind = true;
+            }
+         }
+         gColourAfterFrameBind = true;
          publish_colour_sync(page);
          const bool shared = gGpuToken[0] != nullptr;
          if (mode == 2) sample_depth_probe(context, depth);
@@ -6295,12 +6327,6 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    if (swap == nullptr) return false;
    // From the first Present on, the OM path stops publishing: one producer only.
    InterlockedExchange(&gPresentColourArmed, 1);
-   const bool reusedBuffer = InterlockedCompareExchange(&gPresentBufferReused, 0, 0) != 0;
-   // Consume the parked depth on every pair attempt.  Returning early below
-   // leaves it invalid so a missing frame can never pair an old depth with a
-   // newer colour on the next attempt.
-   const DelayedDepth pendingBefore = gDelayedPending;
-   gDelayedPending.slot = -1;
    // The colour copy stays on the context the Present path borrowed, exactly as
    // before; depth uses the context this OM bind arrived on.
    ID3D11DeviceContext *context = gPresentContext;
@@ -6329,16 +6355,25 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
          depthResource = depth;
       }
    }
-   const bool depthChanged = depthResource != nullptr && gLastPairDepth != nullptr
-      && depthResource != gLastPairDepth;
-   const bool delayedDepth = reusedBuffer || !depthChanged;
-   if (depthResource != nullptr) {
-      if (depthChanged) {
-         ++gPairDebugChanges;
+   const LONG presents = present_colour_count();
+   // Decide once per presented frame: retries of the same OM frame must keep
+   // the same choice (and must not compare the depth resource with itself).
+   if (gPairChoicePresent != presents) {
+      const bool reusedBuffer = InterlockedCompareExchange(&gPresentBufferReused, 0, 0) != 0;
+      const bool depthChanged = depthResource != nullptr && gLastPairDepth != nullptr
+         && depthResource != gLastPairDepth;
+      const bool delayed = reusedBuffer || !depthChanged;
+      if (depthResource != nullptr) {
+         if (depthChanged) {
+            ++gPairDebugChanges;
+         }
+         gLastPairDepth = depthResource;
+         gPairDebugChoice = delayed ? 2 : 0;
       }
-      gLastPairDepth = depthResource;
-      gPairDebugChoice = delayedDepth ? 2 : 0;
+      gPairChoicePresent = presents;
+      gPairDelayedChoice = delayed;
    }
+   const bool delayedDepth = gPairDelayedChoice;
    ID3D11Texture2D *texture = nullptr;
    // On a reused wrapper gPresentedTexture and gPreviousPresentedTexture are the
    // same texture; the non-reused path keeps choosing by depth alternation.
@@ -6380,19 +6415,7 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    const bool eligible = colour_format_shareable(desc.Format)
       && desc.SampleDesc.Count == 1 && desc.ArraySize == 1 && desc.MipLevels == 1
       && desc.Width >= 320 && desc.Height >= 200;
-   // The ring is built from the OM path's target, so the presented buffer has to
-   // match it in shape.  On a mismatch ask for a ring of this shape: the OM path
-   // creates it (this body never creates anything), and colour resumes.
-   if (page != 0 && eligible
-       && (desc.Width != gColourWidth || desc.Height != gColourHeight
-           || desc.Format != gColourFormat)) {
-      *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourWant) = seen;
-      gColourWantPending = 1;
-   }
-   if (!eligible
-       || desc.Width != gColourWidth || desc.Height != gColourHeight
-       || desc.Format != gColourFormat
-       || gColourShared[0] == nullptr || gColourOwnership[0] == nullptr) {
+   if (!eligible) {
       note_colour_stage(5, seen);
       texture->Release();
       return false;
@@ -6401,44 +6424,90 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
       texture->Release();
       return false;
    }
+   // This body runs on the OM export, outside Present, so a mismatched ring can
+   // be built here instead of deferring the presented frame to a later pass.
+   // The want word stays as the bridge-visible request/fallback if creation fails.
+   bool ringReady = desc.Width == gColourWidth && desc.Height == gColourHeight
+      && desc.Format == gColourFormat;
+   for (unsigned i = 0; ringReady && i < kColourSlots; ++i) {
+      ringReady = gColourShared[i] != nullptr && gColourOwnership[i] != nullptr;
+   }
+   if (!ringReady) {
+      // Retry a failed creation at most twice a second instead of rebuilding
+      // eight shared surfaces on every bind of the same frame.
+      static std::uint64_t lastFailSeen = 0;
+      static std::uint64_t lastFailTick = 0;
+      const std::uint64_t now = GetTickCount64();
+      if (seen == lastFailSeen && now - lastFailTick <= 500) {
+         note_colour_stage(5, seen);
+         texture->Release();
+         return false;
+      }
+      *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourWant) = seen;
+      gColourWantPending = 1;
+      ID3D11Device *device = nullptr;
+      texture->GetDevice(&device);
+      const bool created = build_colour_ring(device, desc);
+      if (device != nullptr) device->Release();
+      if (!created) {
+         lastFailSeen = seen;
+         lastFailTick = now;
+         note_colour_stage(5, seen);
+         texture->Release();
+         return false;
+      }
+      *reinterpret_cast<volatile std::uint64_t *>(page + ::psbridge::kColourWant) = 0;
+      gColourWantPending = 0;
+   }
    if (delayedDepth) {
       // Park the newest depth for the next presented frame and publish the
       // previous pair's depth beside this colour.  The depth slot advances by
       // one per parked copy and never lands on the parked partner, so writing
       // the new depth cannot overwrite the surface published with this pair.
-      // A failed depth copy drops the parked partner (fail closed); when colour
-      // publishing fails the new depth is still parked so the next colour frame
-      // pairs with it.
-      unsigned newDepthSlot = gDelayedNextSlot % kGpuDepthSlots;
-      if (pendingBefore.slot >= 0 && static_cast<int>(newDepthSlot) == pendingBefore.slot) {
-         newDepthSlot = (newDepthSlot + 1) % kGpuDepthSlots;
+      // The partner for this present is cached so retries after a transient
+      // colour/depth failure do not consume it or copy depth twice.
+      if (gDelayedPartnerPresent != presents) {
+         gDelayedPartner = gDelayedPending;
+         gDelayedPartnerPresent = presents;
       }
-      bool depthCopied = false;
-      __try {
-         depthCopied = gpu_copy_depth(depthContext, depth, newDepthSlot);
-      } __except (EXCEPTION_EXECUTE_HANDLER) {
-         depthCopied = false;
+      const DelayedDepth partner = gDelayedPartner;
+      bool depthCopied = gDelayedPending.slot >= 0
+         && gDelayedPending.present == presents
+         && gDelayedParkedView == static_cast<void *>(depth);
+      if (!depthCopied) {
+         unsigned newDepthSlot = gDelayedNextSlot % kGpuDepthSlots;
+         if (partner.slot >= 0
+             && static_cast<unsigned>(partner.slot) == newDepthSlot) {
+            newDepthSlot = (newDepthSlot + 1) % kGpuDepthSlots;
+         }
+         bool copied = false;
+         __try {
+            copied = gpu_copy_depth(depthContext, depth, newDepthSlot);
+         } __except (EXCEPTION_EXECUTE_HANDLER) {
+            copied = false;
+         }
+         DelayedDepth next{};
+         if (copied) {
+            next.slot = static_cast<int>(newDepthSlot);
+            next.epoch = gGpuRingEpoch;
+            next.present = presents;
+            next.width = gGpuWidth;
+            next.height = gGpuHeight;
+            scene_viewport_rect(depth, next.width, next.height, next.viewport);
+            gDelayedNextSlot = (newDepthSlot + 1) % kGpuDepthSlots;
+         }
+         gDelayedPending = next;
+         gDelayedParkedView = copied ? static_cast<void *>(depth) : nullptr;
+         depthCopied = copied;
       }
-      DelayedDepth next{};
-      if (depthCopied) {
-         next.slot = static_cast<int>(newDepthSlot);
-         next.epoch = gGpuRingEpoch;
-         next.present = present_colour_count();
-         next.width = gGpuWidth;
-         next.height = gGpuHeight;
-         scene_viewport_rect(depth, next.width, next.height, next.viewport);
-         gDelayedNextSlot = (newDepthSlot + 1) % kGpuDepthSlots;
-      }
-      const DelayedDepth partner = pendingBefore;
-      gDelayedPending = next;
       // The shared depth is cropped to the scene viewport under dynamic
       // resolution, so its shape matches the depth ring (gGpuWidth/Height), not
       // the full-size colour target; the overlay resamples it with sceneRect.
       const bool partnerValid = depthCopied && partner.slot >= 0
          && static_cast<unsigned>(partner.slot) < kGpuDepthSlots
          && partner.epoch == gGpuRingEpoch
-         && partner.present > 0 && present_colour_count() == partner.present + 1
-         && partner.slot != static_cast<int>(newDepthSlot)
+         && partner.present > 0 && presents == partner.present + 1
+         && partner.slot != static_cast<int>(gDelayedPending.slot)
          && partner.width != 0 && partner.height != 0
          && partner.width == gGpuWidth && partner.height == gGpuHeight;
       if (!partnerValid) {
@@ -6481,7 +6550,10 @@ static bool copy_presented_colour(IDXGISwapChain *swap, ID3D11DeviceContext *dep
    }
    // Moving to the instant-pairing path: any parked depth belongs to the other
    // swapchain shape and must not leak into the next pair.
-   gDelayedPending.slot = -1;
+   gDelayedPending = DelayedDepth{};
+   gDelayedPartner = DelayedDepth{};
+   gDelayedPartnerPresent = -1;
+   gDelayedParkedView = nullptr;
    // One slot per frame, plain key-0 lock held for the pair: choose and lock the
    // slot first, then copy depth into it, and only copy colour if depth landed.
    // The producer never waits on the overlay (docs/re/2026-12-02-client-colour.md).
@@ -6540,8 +6612,10 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DxCachePresentHook(
    // Record the presented frame here when this hook is the only Present entry
    // (patchom patched the module table, but no copied table was installed yet).
    // The colour copy itself still runs on the OM export; nothing GPU-side
-   // happens inside Present.
-   if (InterlockedCompareExchange(&gPresentHookNested, 0, 0) == 0) {
+   // happens inside Present.  A test-only Present does not flip a frame, so it
+   // must not advance the frame clock or rotate the captured buffers.
+   if ((flags & DXGI_PRESENT_TEST) == 0
+       && InterlockedCompareExchange(&gPresentHookNested, 0, 0) == 0) {
       record_present_call(swap);
    }
    if (gHostSeed.originalPresent != 0) {
@@ -6610,7 +6684,7 @@ static HRESULT STDMETHODCALLTYPE hook_present_colour(IDXGISwapChain *swap, UINT 
    // inside Present the driver finishes the frame before dxgi takes it, which at
    // 120 Hz measured 22-25 fps.  The chain pointer is recorded here, fresh on
    // every present, and the copy runs on the OM export later in the frame.
-   record_present_call(swap);
+   if ((flags & DXGI_PRESENT_TEST) == 0) record_present_call(swap);
    if (gOriginalPresent != nullptr) {
       using PresentFn = HRESULT(STDMETHODCALLTYPE *)(IDXGISwapChain *, UINT, UINT);
       InterlockedIncrement(&gPresentHookNested);
@@ -7556,7 +7630,12 @@ extern "C" __declspec(dllexport) DWORD WINAPI DxCacheEnd(void *)
    gColourAfterFrameBind = false;
    gColourTarget = nullptr;
    gDelayedPending = DelayedDepth{};
+   gDelayedPartner = DelayedDepth{};
+   gDelayedPartnerPresent = -1;
+   gDelayedParkedView = nullptr;
    gDelayedNextSlot = 0;
+   gPairChoicePresent = -1;
+   gPairDelayedChoice = false;
    ++gGpuRingEpoch;
    // Under-UI holds keyed-mutex surfaces and views on the same device, and the
    // colour ring holds shared textures created from it: both go before gDevice.

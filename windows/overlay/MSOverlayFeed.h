@@ -129,12 +129,14 @@ public:
    void clear_scene_ack() { underUiAck_.store(0, std::memory_order_relaxed); }
    // Auto-reset event pulsed when a new scene request frame lands.
    HANDLE scene_request_event() const { return sceneRequestEvent_.get(); }
-   // Takes the newest unread published frame and drops older queued frames,
-   // whose paired depth may already be overwritten by the producer.
+   // Pops the oldest unread published frame. A queued frame whose colour or
+   // paired depth slot has been reused by a newer publish is evicted on arrival,
+   // so every returned frame still names live colour and paired depth surfaces.
    bool take_bridge_color(ColorFrame &frame);
    bool bridge_color_pending() const { return bridgeColorPending_.load() != 0; }
-   // Auto-reset event pulsed when a new bridge colour frame lands; the render
-   // loop waits on it instead of spinning on Sleep(0) between client frames.
+   // Manual-reset event: stays signaled while the queue has frames, so a
+   // producer faster than the consumer wakes the render loop for every queued
+   // frame instead of coalescing arrivals into one auto-reset pulse.
    HANDLE bridge_color_event() const { return bridgeColorEvent_.get(); }
    bool depth(DepthHeader &header, std::vector<float> &pixels);
    // The client's scene viewport, for Dynamic Resolution Scaling.  Full-size
@@ -171,7 +173,8 @@ private:
    std::mutex bridgeColorLock_;
    ColorFrame color_{};
    ColorFrame bridgeColor_{};
-   static constexpr std::size_t kBridgeColorQueue = 4;
+   // One entry per colour/depth ring slot: a full queue is the whole live ring.
+   static constexpr std::size_t kBridgeColorQueue = 8;
    std::array<ColorFrame, kBridgeColorQueue> bridgeQueued_{};
    std::size_t bridgeQueueHead_ = 0;
    std::size_t bridgeQueueCount_ = 0;

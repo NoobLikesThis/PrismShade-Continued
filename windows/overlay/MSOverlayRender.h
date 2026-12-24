@@ -315,6 +315,10 @@ public:
    std::uint64_t import_calls() const { return importCalls_; }
    std::uint64_t import_ok() const { return importOk_; }
    std::uint64_t import_busy() const { return importBusy_; }
+   // Client frames imported and then superseded or discarded before a draw:
+   // the overlay is being paced below the client rate, or a failed import
+   // cleared a pending frame.  Explicit so a skipped frame is never silent.
+   std::uint64_t skipped_frames() const { return skippedFrames_; }
 
 private:
    bool service_color_ring();
@@ -462,6 +466,15 @@ private:
    // failure after the key is released must never leave a surface that draw()
    // would still sample.
    void drop_color_source();
+   // Counts a frame that was imported but replaced or discarded before draw()
+   // presented it, once per sequence number.
+   void account_unpresented()
+   {
+      if (colorSequence_ > lastDrawnSequence_ && colorSequence_ > lastAccountedSequence_) {
+         ++skippedFrames_;
+         lastAccountedSequence_ = colorSequence_;
+      }
+   }
    // One black pixel, sampled when no frame has arrived. PrismShade draws its menu
    // through this swapchain, so the overlay presents even with nothing to show.
    Pointer<ID3D11Texture2D> blank_;
@@ -509,6 +522,8 @@ private:
    bool frameGeneration_ = false;
    std::uint64_t colorSequence_ = 0;
    std::uint64_t lastDrawnSequence_ = 0;
+   std::uint64_t lastAccountedSequence_ = 0;
+   std::uint64_t skippedFrames_ = 0;
    bool depthFresh_ = false;
    Pointer<ID3D11Texture2D> depth_;
    Pointer<ID3D11ShaderResourceView> depthView_;

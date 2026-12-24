@@ -620,6 +620,7 @@ bool InteropPresenter::create_ring()
       if (FAILED(closed) || FAILED(postClosed)) return fail("D3D12 command list close failed");
       slot.counter = 0;
       slot.submitted = 0;
+      slot.d12DoneValue = 0;
    }
    nextSlot_ = 0;
    currentSlot_ = -1;
@@ -656,6 +657,7 @@ void InteropPresenter::release_ring()
       slot.depth.Reset();
       slot.counter = 0;
       slot.submitted = 0;
+      slot.d12DoneValue = 0;
    }
    nextSlot_ = 0;
    currentSlot_ = -1;
@@ -669,11 +671,11 @@ bool InteropPresenter::drain()
    for (Slot &slot : slots_) {
       if (slot.counter == 0) continue;
       if (!wait_cpu(slot.d11Done.Get(), slot.counter)) return false;
-      if (!wait_cpu(slot.d12Done.Get(), slot.counter)) return false;
+      if (!wait_cpu(slot.d12Done.Get(), slot.d12DoneValue)) return false;
    }
    if (standalone_.counter != 0) {
       if (standalone_.d11Done && !wait_cpu(standalone_.d11Done.Get(), standalone_.counter)) return false;
-      if (standalone_.d12Done && !wait_cpu(standalone_.d12Done.Get(), standalone_.counter)) return false;
+      if (standalone_.d12Done && !wait_cpu(standalone_.d12Done.Get(), standalone_.d12DoneValue)) return false;
    }
    if (idleFence_ != nullptr && idleValue_ != 0) {
       if (!wait_cpu(idleFence_.Get(), idleValue_)) return false;
@@ -701,12 +703,23 @@ bool InteropPresenter::resize(UINT width, UINT height)
       char text[96]{};
       std::snprintf(text, sizeof(text), "swapchain ResizeBuffers failed HRESULT=0x%08lx",
          static_cast<unsigned long>(resized));
+      // A failed ResizeBuffers leaves the swapchain's previous buffers in
+      // place.  Rebuild the ring and views at the old size and stay active so
+      // the caller can keep presenting and retry on the next pass; only a
+      // failed rollback ends the session.
+      const bool restored = create_backbuffer_views() && create_ring()
+         && (!backend_ || backend_->after_resize(width_, height_));
+      if (!restored) {
+         fail(text);
+         shutdown();
+         return false;
+      }
       fail(text);
-      shutdown();
       return false;
    }
    width_ = width;
    height_ = height;
+   error_.clear();
 
    if (!create_backbuffer_views()) {
       shutdown();
@@ -728,10 +741,13 @@ bool InteropPresenter::begin_frame(SlotView &view)
 {
    if (!active_ || currentSlot_ >= 0) return false;
    Slot &slot = slots_[nextSlot_];
-   if (slot.counter != 0) {
+   // Wait on the last value D3D12 actually signalled, not the D3D11/d11Done
+   // counter: a present that failed before its d12Done signal must not leave
+   // the next use waiting on a value that can never be reached.
+   if (slot.d12DoneValue != 0 && slot.d12Done11) {
       // Queue the wait on the D3D11 context so the GPU blocks only if D3D12 is
       // still reading this slot; the overlay thread is never stalled on it.
-      if (FAILED(context4_->Wait(slot.d12Done11.Get(), slot.counter))) {
+      if (FAILED(context4_->Wait(slot.d12Done11.Get(), slot.d12DoneValue))) {
          fail("D3D11 shared fence wait failed");
          return false;
       }
@@ -793,9 +809,15 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
       return E_FAIL;
    }
    const HRESULT resetAllocator = slot.allocator->Reset();
-   if (FAILED(resetAllocator)) return resetAllocator;
+   if (FAILED(resetAllocator)) {
+      fail("D3D12 command allocator reset failed");
+      return resetAllocator;
+   }
    const HRESULT resetList = slot.list->Reset(slot.allocator.Get(), pipeline_.Get());
-   if (FAILED(resetList)) return resetList;
+   if (FAILED(resetList)) {
+      fail("D3D12 command list reset failed");
+      return resetList;
+   }
    ID3D12GraphicsCommandList *list = slot.list.Get();
 
    // Prepare the frame-generation backend before recording end-of-list barriers
@@ -945,7 +967,10 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
       list->ResourceBarrier(5, after);
    }
    const HRESULT closed = list->Close();
-   if (FAILED(closed)) return closed;
+   if (FAILED(closed)) {
+      fail("D3D12 command list close failed");
+      return closed;
+   }
 
    queue_->Wait(slot.d11Done.Get(), slot.counter);
    ID3D12CommandList *lists[] = {list};
@@ -985,6 +1010,7 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    }
 
    const HRESULT fenceSignal = queue_->Signal(slot.d12Done.Get(), slot.counter);
+   if (SUCCEEDED(fenceSignal)) slot.d12DoneValue = slot.counter;
    const std::uint64_t idle = ++idleValue_;
    const HRESULT idleSignal = queue_->Signal(idleFence_.Get(), idle);
    slot.submitted = idle;
@@ -1088,6 +1114,7 @@ bool InteropPresenter::ensure_standalone_dlaa_slot()
       standaloneRtvHeap_->GetCPUDescriptorHandleForHeapStart());
    standalone_.counter = 0;
    standalone_.submitted = 0;
+   standalone_.d12DoneValue = 0;
    standalone_.inFlight = false;
    standalone_.ready = true;
    return true;
@@ -1171,6 +1198,7 @@ void InteropPresenter::release_standalone_dlaa_slot()
    standalone_.out.Reset();
    standalone_.counter = 0;
    standalone_.submitted = 0;
+   standalone_.d12DoneValue = 0;
    standalone_.inFlight = false;
    standalone_.ready = false;
 }
@@ -1179,8 +1207,8 @@ bool InteropPresenter::begin_standalone_dlaa(StandaloneDlaaView &view)
 {
    if (!active_ || !backend_ || !backend_->dlaa_supported() || standalone_.inFlight) return false;
    if (!ensure_standalone_dlaa_slot()) return false;
-   if (standalone_.counter != 0) {
-      if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.counter))) {
+   if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
+      if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
          return false;
       }
    }
@@ -1196,8 +1224,9 @@ bool InteropPresenter::begin_standalone_dlaa(StandaloneDlaaView &view)
 
 bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
 {
-   if (!active_ || !standalone_.ready || !standalone_.inFlight || !dlaaOutput_) return false;
+   const bool wasInFlight = standalone_.inFlight;
    standalone_.inFlight = false;
+   if (!active_ || !standalone_.ready || !wasInFlight || !dlaaOutput_) return false;
 
    const std::uint64_t value = standalone_.counter + 1;
    if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
@@ -1341,7 +1370,9 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
    queue_->Wait(standalone_.d11Done.Get(), value);
    ID3D12CommandList *lists[] = {list};
    queue_->ExecuteCommandLists(1, lists);
-   if (FAILED(queue_->Signal(standalone_.d12Done.Get(), value))) return false;
+   const HRESULT doneSignal = queue_->Signal(standalone_.d12Done.Get(), value);
+   if (FAILED(doneSignal)) return false;
+   standalone_.d12DoneValue = value;
    const std::uint64_t idle = ++idleValue_;
    if (FAILED(queue_->Signal(idleFence_.Get(), idle))) return false;
    standalone_.submitted = idle;

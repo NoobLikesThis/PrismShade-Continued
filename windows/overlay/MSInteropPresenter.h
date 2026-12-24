@@ -113,6 +113,8 @@ public:
    };
    bool begin_standalone_dlaa(StandaloneDlaaView &view);
    bool finish_standalone_dlaa(const PresentParams &params);
+   // Releases a begun-but-unfinished standalone slot without touching the GPU.
+   void cancel_standalone_dlaa() { standalone_.inFlight = false; }
    const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
    const std::string &error() const { return error_; }
 
@@ -142,6 +144,9 @@ private:
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> postList;
       std::uint64_t counter = 0;
       std::uint64_t submitted = 0;
+      // Last value actually signalled on d12Done.  Kept separate from counter
+      // so a present that failed before signalling cannot wedge the next wait.
+      std::uint64_t d12DoneValue = 0;
    };
 
    bool create_backbuffer_views();
@@ -179,6 +184,7 @@ private:
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
       std::uint64_t counter = 0;
       std::uint64_t submitted = 0;
+      std::uint64_t d12DoneValue = 0;
       bool ready = false;
       bool inFlight = false;
    };

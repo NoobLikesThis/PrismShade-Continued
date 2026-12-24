@@ -13,7 +13,7 @@ bool OverlayFeed::start(FILE *log)
    log_ = log;
    stopped_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    if (!stopped_) return false;
-   bridgeColorEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+   bridgeColorEvent_.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
    if (!bridgeColorEvent_) return false;
    sceneRequestEvent_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
    if (!sceneRequestEvent_) return false;
@@ -261,6 +261,7 @@ void OverlayFeed::receive_bridge()
    // 0.5 ms is the compromise - responsive enough to hit the budget, half the
    // ReadProcessMemory volume of the old 0.25 ms spin.
    constexpr double kUnderUiPollMilliseconds = 0.5;
+   constexpr double kBurstPollMilliseconds = 0.25;
    std::uint64_t lastSamples = 0;
    std::uint64_t lastGpuFrame = 0;
    std::uint64_t lastColourFrame = 0;
@@ -290,7 +291,9 @@ void OverlayFeed::receive_bridge()
             return;
          }
       }
-      WaitForSingleObject(stopped_.get(), static_cast<DWORD>(milliseconds));
+      DWORD fallback = static_cast<DWORD>(milliseconds);
+      if (fallback == 0) fallback = 1;
+      WaitForSingleObject(stopped_.get(), fallback);
    };
    // One process handle for the life of the feed: opening one every 16 ms was
    // the bridge thread's own 30 a second ceiling, and it starved colour.
@@ -572,6 +575,9 @@ void OverlayFeed::receive_bridge()
       }
    };
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
+      // A new or torn colour read arms the shorter retry cadence for the next
+      // iteration, so a fast producer's next frame is not missed by the idle wait.
+      bool colourPollUrgent = false;
       const ULONGLONG baseNow = GetTickCount64();
       if (cachedBase == 0 || baseNow - baseReadAt > 5000) {
          wchar_t folder[MAX_PATH]{};
@@ -653,6 +659,7 @@ void OverlayFeed::receive_bridge()
          && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
             colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
          && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
+      if (!colourStable) colourPollUrgent = true;
       if (colourStable) {
          static ULONGLONG lastExtraPoll = 0;
          bool extraUpdated = false;
@@ -785,19 +792,39 @@ void OverlayFeed::receive_bridge()
                sceneTop_.store(viewport[1]);
                sceneRight_.store(viewport[2]);
                sceneBottom_.store(viewport[3]);
+               colourPollUrgent = true;
                {
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);
                   bridgeColor_ = fresh;
                   bridgeColorLive_ = true;
-                  if (bridgeQueueCount_ == kBridgeColorQueue) {
-                     bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
-                     --bridgeQueueCount_;
+                  // A frame names its ring slots by handle. Once the producer
+                  // publishes again into either slot, the queued frame points at
+                  // newer pixels; evict it so a queued frame is never mispaired.
+                  // The queue holds one entry per ring slot, so the only frames
+                  // evicted are ones whose slots are no longer live.
+                  std::size_t kept = 0;
+                  for (std::size_t i = 0; i < bridgeQueueCount_; ++i) {
+                     const ColorFrame &queued = bridgeQueued_[(bridgeQueueHead_ + i) % kBridgeColorQueue];
+                     if (!color_fresh(queued, fresh.capturedMilliseconds, 1000)) continue;
+                     if (queued.frame.colorHandle == fresh.frame.colorHandle) continue;
+                     if (fresh.pairedDepthHandle != 0
+                         && queued.pairedDepthHandle == fresh.pairedDepthHandle) continue;
+                     if (queued.frame.colorWidth != fresh.frame.colorWidth
+                         || queued.frame.colorHeight != fresh.frame.colorHeight
+                         || queued.frame.colorFormat != fresh.frame.colorFormat) continue;
+                     bridgeQueued_[(bridgeQueueHead_ + kept) % kBridgeColorQueue] = queued;
+                     ++kept;
                   }
-                  bridgeQueued_[(bridgeQueueHead_ + bridgeQueueCount_) % kBridgeColorQueue] = fresh;
-                  ++bridgeQueueCount_;
+                  if (kept == kBridgeColorQueue) {
+                     bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
+                     --kept;
+                  }
+                  bridgeQueued_[(bridgeQueueHead_ + kept) % kBridgeColorQueue] = fresh;
+                  ++kept;
+                  bridgeQueueCount_ = kept;
                   bridgeColorPending_.store(bridgeQueueCount_);
+                  SetEvent(bridgeColorEvent_.get());
                }
-               SetEvent(bridgeColorEvent_.get());
                if (log_ && colourLogged == 0) {
                   colourLogged = colour[0];
                   std::fprintf(log_, "COLOUR bridge handle=0x%llx %ux%u format=%llu\n",
@@ -935,6 +962,11 @@ void OverlayFeed::receive_bridge()
       static unsigned drainPass = 0;
       if ((++drainPass & 7u) == 0) drain_pass_ring(process, base, process_);
       const bool gpuLive = gpuReadable && gpu[0] != 0 && gpu[1] != 0 && gpu[2] != 0;
+      const bool underUiPoll = underUi_.load(std::memory_order_relaxed) != 0;
+      const double pollWait = underUiPoll ? kUnderUiPollMilliseconds
+         : (colourPollUrgent ? kBurstPollMilliseconds : 1.0);
+      const double fallbackWait = underUiPoll ? kUnderUiPollMilliseconds
+         : (colourPollUrgent ? kBurstPollMilliseconds : 4.0);
       if (gpuLive) {
          if (gpu[3] != lastGpuFrame) {
             lastGpuFrame = gpu[3];
@@ -970,10 +1002,11 @@ void OverlayFeed::receive_bridge()
                }
             }
          }
-         // One millisecond so a 240 fps client is sampled every 4.17 ms window
-         // with margin for timer jitter; the bridge thread must not miss a frame.
+         // Steady 1 ms, with a 0.25 ms retry right after a new or torn frame: a
+         // 240 fps client is sampled well inside its 4.17 ms window and a fast
+         // producer's next publish is caught before the idle wait would skip it.
          // Shared GPU depth is live, so skip the 32x18 thumbnail fallback reads.
-         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 1);
+         wait_ms(pollWait);
          continue;
       }
       std::uint64_t header[5]{};
@@ -990,7 +1023,7 @@ void OverlayFeed::receive_bridge()
          // the top of the pass, and 250 ms capped the overlay at four looks a
          // second no matter what the client delivered.  Under-UI scene requests
          // share this loop, so keep the bridge responsive while it is on.
-         wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 4);
+         wait_ms(fallbackWait);
          continue;
       }
       lastSamples = header[4];
@@ -1014,7 +1047,7 @@ void OverlayFeed::receive_bridge()
             static_cast<unsigned long long>(base));
          std::fflush(log_);
       }
-      wait_ms(underUi_.load(std::memory_order_relaxed) != 0 ? kUnderUiPollMilliseconds : 4);
+      wait_ms(fallbackWait);
    }
    if (writeProcess != nullptr) {
       if (wroteUnderUi && writtenUnderUiValue != 0) {
@@ -1119,21 +1152,21 @@ bool OverlayFeed::bridge_color(ColorFrame &frame)
 bool OverlayFeed::take_bridge_color(ColorFrame &frame)
 {
    std::lock_guard<std::mutex> guard(bridgeColorLock_);
-   if (bridgeQueueCount_ == 0) {
-      bridgeColorPending_.store(0);
-      return false;
+   const ULONGLONG now = GetTickCount64();
+   while (bridgeQueueCount_ != 0) {
+      const ColorFrame candidate = bridgeQueued_[bridgeQueueHead_];
+      bridgeQueueHead_ = (bridgeQueueHead_ + 1) % kBridgeColorQueue;
+      --bridgeQueueCount_;
+      if (!color_fresh(candidate, now, 1000)) continue;
+      bridgeColorPending_.store(bridgeQueueCount_);
+      if (bridgeQueueCount_ == 0 && bridgeColorEvent_) ResetEvent(bridgeColorEvent_.get());
+      frame = candidate;
+      return true;
    }
-   // The depth ring reuses a slot within a few pairs, so queued frames older
-   // than the newest already point at overwritten depth. Drop the backlog and
-   // consume only the newest published frame.
-   const std::size_t newest = (bridgeQueueHead_ + bridgeQueueCount_ - 1) % kBridgeColorQueue;
-   const ColorFrame candidate = bridgeQueued_[newest];
-   bridgeQueueHead_ = (newest + 1) % kBridgeColorQueue;
-   bridgeQueueCount_ = 0;
+   bridgeQueueHead_ = 0;
    bridgeColorPending_.store(0);
-   if (!color_fresh(candidate, GetTickCount64(), 1000)) return false;
-   frame = candidate;
-   return true;
+   if (bridgeColorEvent_) ResetEvent(bridgeColorEvent_.get());
+   return false;
 }
 
 bool OverlayFeed::depth(DepthHeader &header, std::vector<float> &pixels)

@@ -7,8 +7,9 @@
 namespace prismshade::windows {
 
 // One Windows.Graphics.Capture session over one window. The frames arrive
-// on the overlay's own D3D11 device; the pool signals `frame_event` when one
-// is waiting and the render loop takes the newest. Nothing is loaded into
+// on the overlay's own D3D11 device; the pool signals `frame_event` as frames
+// arrive and the render loop takes them in order. A closed capture item marks
+// the session inactive so the host restarts capture. Nothing is loaded into
 // the captured process (ADR 0038). The frames carry the window's composed
 // surface, so a window covering it, such as the overlay, is not in them.
 class WindowCapture final : public CaptureSource {
@@ -31,10 +32,11 @@ public:
    bool active() const override;
    HWND window() const override;
 
-   // The newest frame since the last call, if there is one; older frames
-   // waiting in the pool are dropped. `texture` is the pool's surface and
-   // stays valid until the next call or stop; `width` and `height` are the
-   // content inside it, from its top-left corner.
+   // The oldest frame since the last call, if there is one; frames are kept in
+   // order in a small bounded queue and the oldest is dropped only when the
+   // consumer falls behind. `texture` is the pool's surface and stays valid
+   // until the next call or stop; `width` and `height` are the content inside
+   // it, from its top-left corner.
    bool next_frame(Microsoft::WRL::ComPtr<ID3D11Texture2D> &texture, UINT &width, UINT &height) override;
    bool frame_is_client_area() const override;
 

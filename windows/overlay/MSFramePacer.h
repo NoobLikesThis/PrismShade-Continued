@@ -47,6 +47,8 @@ public:
       rate_ = static_cast<double>(std::max(rate, kMinimumRate));
       allowance_ = 1.0;
       allowance_time_ = -1.0;
+      last_draw_ = -1.0;
+      last_draw_brought_frame_ = false;
    }
 
    // How often display pacing draws while no new game frame arrives, and
@@ -113,6 +115,12 @@ public:
       if (pacing_ == FramePacing::limited) {
          double allowance = allowance_at(now);
          double allowed_at = allowance >= 1.0 ? now : now + (1.0 - allowance) / limit_rate();
+
+         // A frame already waiting is due as soon as the limit allows, not
+         // after the idle slack used to keep an idle draw off a fresh frame.
+         if (waiting) {
+            return allowed_at;
+         }
 
          return last_draw_brought_frame_ ? std::max(allowed_at, idle_draw(1.0 / limit_rate())) : allowed_at;
       }

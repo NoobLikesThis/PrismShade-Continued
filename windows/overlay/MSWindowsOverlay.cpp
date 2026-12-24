@@ -41,6 +41,16 @@ static ULONGLONG menuSeenAt = 0;
 // Draw cost accumulator, reported once a second with the FRAME line.
 static double drawMsSum = 0.0;
 static unsigned drawCount = 0;
+// Client-frame accounting, cumulative and reported with the FRAME line:
+// frames actually imported, client indices skipped between imports (bridge
+// queue loss or stale frames), imported frames a pass did not draw, unchanged
+// frames not re-imported, and the last client frame index taken.
+static std::uint64_t clientFramesImported = 0;
+static std::uint64_t clientFramesMissing = 0;
+static std::uint64_t clientFramesVetoed = 0;
+static std::uint64_t clientImportsSkipped = 0;
+static std::uint64_t clientLastFrame = 0;
+static bool clientFrameBaselineValid = false;
 static bool editingWanted = false;
 static DWORD targetPid = 0;
 // Frame generation is fixed for the session from the launch environment; the
@@ -1076,6 +1086,15 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    HRESULT loggedImportResult = S_OK;
    std::uint64_t copiedTime = 0;
    bool gameFramePending = false;
+   // Client colour hand-off from the bridge queue: the last frame the renderer
+   // imported, plus a frame popped from the queue that still needs its import
+   // (retried on a busy keyed mutex instead of being skipped for a newer one).
+   bool importedColourValid = false;
+   std::uint64_t importedColourIndex = 0;
+   std::uint64_t importedColourSession = 0;
+   std::uint64_t importedColourGeneration = 0;
+   std::uint64_t importedColourHandle = 0;
+   bool colourAwaitingImport = false;
    std::uint64_t renderingAdapter = 0;
    const char *windowState = nullptr;
    bool loggedUnderUi = false;
@@ -1190,8 +1209,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // arriving, the capture below is what the session sees again.
       ColorFrame bridgeLatest{};
       const bool clientColour = !preview && feed.bridge_color(bridgeLatest);
-      if (clientColour) {
-         if (!feed.take_bridge_color(color)) color = bridgeLatest;
+      // The bridge queue is FIFO and one frame per take.  A renderer that is
+      // about to be created still needs one frame for its adapter, so take it
+      // here; every later frame is taken right before its import below.
+      bool colourTakenThisPass = false;
+      if (clientColour && !renderer) {
+         ColorFrame queued{};
+         if (feed.take_bridge_color(queued)) {
+            color = queued;
+            colourTakenThisPass = true;
+            colourAwaitingImport = true;
+         } else {
+            color = bridgeLatest;
+            colourAwaitingImport = false;
+         }
       }
       // Once client colour has arrived, a transient gap must not re-arm the
       // capture: the release below then fights this block and the capture starts
@@ -1253,6 +1284,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          renderer.reset();
          copiedTime = 0;
          depthReady = false;
+         importedColourValid = false;
+         colourAwaitingImport = false;
       }
       if (!renderer && (hasColor || windowCapture)) {
          renderer = std::make_unique<OverlayRender>();
@@ -1902,6 +1935,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                : capture_region(liveTarget, frameWidth, frameHeight, region);
             if (regionKnown && renderer->import_capture(frame.Get(), region.left, region.top, region.width, region.height)) {
                copiedTime = GetTickCount64();
+               importedColourValid = false;
+               colourAwaitingImport = false;
                // Frames dropped for a newer one still count as the game's.
                counters.captured_frames += capture.frames() - framesBefore;
                freshFrame = true;
@@ -1982,38 +2017,93 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // and the menu from remote desktops (Sunshine/Moonlight, DCV) and OBS.
       set_capture_exclusion(capture.needs_overlay_exclusion());
       if ((colorFeedWanted || clientColour) && hasColor) {
-         LARGE_INTEGER importStart{};
-         LARGE_INTEGER importEnd{};
-         QueryPerformanceCounter(&importStart);
-         const bool imported = renderer->import_color(color);
-         QueryPerformanceCounter(&importEnd);
-         {
-            static double importMsTotal = 0.0;
-            static unsigned importCount = 0;
-            const double frequency = qpc_frequency();
-            importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
-               * 1000.0 / frequency;
-            ++importCount;
-            static ULONGLONG importLoggedAt = 0;
-            const ULONGLONG importNow = GetTickCount64();
-            if (importLoggedAt == 0) importLoggedAt = importNow;
-            if (importNow - importLoggedAt >= 1000 && importCount != 0) {
-               std::fprintf(log, "IMPORTMS ms=%.2f n=%u\n", importMsTotal / importCount, importCount);
-               std::fflush(log);
-               importLoggedAt = importNow;
-               importMsTotal = 0.0;
-               importCount = 0;
+         if (clientColour) {
+            // Take one queued client frame right before its import.  A retry of
+            // a frame whose keyed mutex was busy keeps that frame instead of
+            // dropping it for a newer one.
+            if (!colourTakenThisPass && !colourAwaitingImport) {
+               ColorFrame queued{};
+               if (feed.take_bridge_color(queued)) {
+                  color = queued;
+                  colourTakenThisPass = true;
+                  colourAwaitingImport = true;
+               }
             }
+         } else {
+            colourAwaitingImport = false;
          }
-         if (!imported && renderer->last_result() != loggedImportResult) {
-            loggedImportResult = renderer->last_result();
-            std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
+         // With the bridge drained FIFO, an idle pass has no new frame to
+         // import: skip the whole import path instead of dedup-counting the
+         // last frame again and re-checking its constructor state.
+         const bool colourToImport = !clientColour || colourTakenThisPass || colourAwaitingImport;
+         const bool sameColour = colourToImport && importedColourValid
+            && renderer->copied_index() == color.frame.index
+            && color.frame.index == importedColourIndex
+            && color.frame.session == importedColourSession
+            && color.frame.generation == importedColourGeneration
+            && color.frame.colorHandle == importedColourHandle;
+         bool imported = false;
+         if (!colourToImport) {
+            // Nothing fresh from the bridge; keep the last imported frame.
+         } else if (sameColour) {
+            ++clientImportsSkipped;
+            colourAwaitingImport = false;
+         } else {
+            const std::uint64_t busyBefore = renderer->import_busy();
+            LARGE_INTEGER importStart{};
+            LARGE_INTEGER importEnd{};
+            QueryPerformanceCounter(&importStart);
+            imported = renderer->import_color(color);
+            QueryPerformanceCounter(&importEnd);
+            {
+               static double importMsTotal = 0.0;
+               static unsigned importCount = 0;
+               const double frequency = qpc_frequency();
+               importMsTotal += static_cast<double>(importEnd.QuadPart - importStart.QuadPart)
+                  * 1000.0 / frequency;
+               ++importCount;
+               static ULONGLONG importLoggedAt = 0;
+               const ULONGLONG importNow = GetTickCount64();
+               if (importLoggedAt == 0) importLoggedAt = importNow;
+               if (importNow - importLoggedAt >= 1000 && importCount != 0) {
+                  std::fprintf(log, "IMPORTMS ms=%.2f n=%u\n", importMsTotal / importCount, importCount);
+                  std::fflush(log);
+                  importLoggedAt = importNow;
+                  importMsTotal = 0.0;
+                  importCount = 0;
+               }
+            }
+            if (imported) {
+               importedColourValid = true;
+               importedColourIndex = color.frame.index;
+               importedColourSession = color.frame.session;
+               importedColourGeneration = color.frame.generation;
+               importedColourHandle = color.frame.colorHandle;
+               colourAwaitingImport = false;
+            } else if (clientColour && renderer->import_busy() > busyBefore
+               && color_fresh(color, GetTickCount64(), 1000)) {
+               // Keep this frame pending and retry it on the next pass.
+            } else {
+               colourAwaitingImport = false;
+            }
+            if (!imported && renderer->last_result() != loggedImportResult) {
+               loggedImportResult = renderer->last_result();
+               std::fprintf(log, "COLOR import failed HRESULT=0x%08lx\n", static_cast<unsigned long>(loggedImportResult));
+            }
          }
          if (imported && renderer->copied_index() != previousIndex) {
             copiedTime = color.capturedMilliseconds;
             ++counters.captured_frames;
             freshFrame = true;
             gameFramePending = true;
+            if (clientColour) {
+               ++clientFramesImported;
+               if (clientFrameBaselineValid && color.frame.index > clientLastFrame + 1) {
+                  clientFramesMissing += color.frame.index - clientLastFrame - 1;
+               }
+               clientLastFrame = color.frame.index;
+               clientFrameBaselineValid = true;
+            }
             if (check && !colorControl) colorControl = renderer->check_color();
          }
       }
@@ -2337,10 +2427,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       const bool drawRegardless = preview || check || revealing || menuIdleDue;
       const bool renderWanted = preview || check || showGame;
       bool drawsThisPass = false;
-      if (currentColor && drawRegardless) {
+      if (renderWanted && currentColor && drawRegardless) {
          pacer.record_draw(passTime);
          drawsThisPass = true;
-      } else if (currentColor && (freshFrame || gameFramePending || recorder.active())) {
+      } else if (renderWanted && currentColor && (freshFrame || gameFramePending || recorder.active())) {
          // Only real game frames feed the pacer. Calling should_draw on idle
          // passes spent its limited-pacing allowance on frames we were about to
          // veto anyway, so fresh arrivals then got starved to half rate.
@@ -2349,8 +2439,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
       // A hidden overlay has no surface the display reads; rendering it would
       // run the whole PrismShade chain for frames nobody sees. Idle redraws now
       // happen only through drawRegardless (menu, reveal, preview, check), so
-      // stale frames never re-run PrismShade on either colour path.
-      if (!renderWanted) drawsThisPass = false;
+      // stale frames never re-run PrismShade on either colour path. A record_draw
+      // for a pass that did not draw would also shift the pacer's clock.
+      if (freshFrame && !drawsThisPass) ++clientFramesVetoed;
       if (drawsThisPass && menuActive) menuDrawAt = passTime;
       if (drawsThisPass) {
          gameFramePending = false;
@@ -2420,6 +2511,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                fatal = true;
                break;
             }
+            // The frame was not presented; keep it pending so the next pass
+            // retries the draw instead of silently consuming the client frame.
+            if (freshFrame) gameFramePending = true;
             renderer->draw_menu();
             renderer->present();
             continue;
@@ -2548,7 +2642,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             std::fprintf(log,
                "FRAME t=%llums client=%ldx%ld swap=%ux%u dpi=%u monitor=%ldx%ld draw=%.2fms "
                "present=%.1ffps capture=%.1ffps menu=%u driver-depth=%u ring=%u frame-gen=%u "
-               "depth-bands=%u depth-copy=%u ring-entries=%llu frame-gen-now=%u paired=%u depth-sampled=%u\n",
+               "depth-bands=%u depth-copy=%u ring-entries=%llu frame-gen-now=%u paired=%u depth-sampled=%u "
+               "client-frames=%llu client-last=%llu client-missing=%llu draw-veto=%llu dedup=%llu renderer-skipped=%llu\n",
                static_cast<unsigned long long>(now - started),
                client.right - client.left, client.bottom - client.top, swapWidth, swapHeight, dpi,
                monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top,
@@ -2559,7 +2654,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                static_cast<unsigned long long>(renderer->ring_client_entries()),
                renderer->frame_generation_active() ? 1U : 0U,
                renderer->paired_depth_ready() ? 1U : 0U,
-               renderer->depth_sampled_last_draw() ? 1U : 0U);
+               renderer->depth_sampled_last_draw() ? 1U : 0U,
+               static_cast<unsigned long long>(clientFramesImported),
+               static_cast<unsigned long long>(clientLastFrame),
+               static_cast<unsigned long long>(clientFramesMissing),
+               static_cast<unsigned long long>(clientFramesVetoed),
+               static_cast<unsigned long long>(clientImportsSkipped),
+               static_cast<unsigned long long>(renderer->skipped_frames()));
             if (renderer->interop_active()) {
                const MotionVectorDiagnostics &mvd = renderer->motion_vector_diagnostics();
                std::fprintf(log,
@@ -2630,7 +2731,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          const double passEnd = steady_seconds();
          double untilDue = pacer.next_draw(passEnd, gameFramePending) - passEnd;
          if (untilDue < 0.0) untilDue = 0.0;
-         if (!drawsThisPass && untilDue < 0.001) untilDue = 0.016;
+         // The bridge queue event is manual-reset and stays signaled while
+         // frames are queued. Drain the FIFO with no sleep while anything is
+         // pending; once empty, reset and re-check so a publish between the
+         // reset and the sleep cannot lose its wakeup.
+         bool colourPending = feed.bridge_color_pending() || colourAwaitingImport;
+         if (!colourPending) {
+            ResetEvent(feed.bridge_color_event());
+            colourPending = feed.bridge_color_pending();
+         }
+         if (colourPending) untilDue = 0.0;
+         if (!drawsThisPass && !colourPending && untilDue < 0.001) untilDue = 0.016;
          if (untilDue > 0.016) untilDue = 0.016;
          // The client waits only a few milliseconds for done under under-UI:
          // wake often enough to service a request the bridge poll has not

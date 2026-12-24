@@ -727,6 +727,9 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    cameraHistory_.note_resize();
    underUiCameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
+   // The host colour ring is independent of the swapchain; do not keep a slot
+   // keyed across the presenter drain and ResizeBuffers.
+   release_ring_color();
    // The engine runtime and the addon cache views of back-buffer 0; DXGI refuses
    // ResizeBuffers while any of them are alive. Release them before the swap chain.
    if (releaseTargets_ != nullptr) releaseTargets_();
@@ -753,8 +756,21 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
       }
       if (!presenter_->resize(widthUsed, heightUsed)) {
          bridgeError_ = presenter_->error();
-         lastResult_ = E_FAIL;
-         return false;
+         if (!presenter_->active()) {
+            lastResult_ = E_FAIL;
+            return false;
+         }
+         // A transient ResizeBuffers failure (fullscreen transition, a view
+         // released one pass late) leaves the presenter alive at its old size.
+         // Render there and retry the requested size next pass instead of
+         // ending the session and dropping the frame already imported this pass.
+         widthUsed = width_;
+         heightUsed = height_;
+         if (presenter_->width() != width_ || presenter_->height() != height_) {
+            lastResult_ = E_FAIL;
+            return false;
+         }
+         lastResult_ = S_OK;
       }
    } else {
       const HRESULT resized = swap_->ResizeBuffers(0, widthUsed, heightUsed, DXGI_FORMAT_UNKNOWN, 0);
@@ -835,12 +851,19 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // Once the key is released the cached surface views must not be sampled
    // again without a key: drop the pair so the next draw clears instead of
    // reading a slot the producer may already be overwriting.
-   release_held_colour();
    if (!color_fresh(color, GetTickCount64(), 1000) || validate(frame) != Error::None) {
+      account_unpresented();
+      // The discarded pending sequence is resolved: the next idle draw keeps
+      // the last processed frame instead of treating the drop as a new frame
+      // and presenting a blank one.
+      lastDrawnSequence_ = colorSequence_;
+      release_held_colour();
       drop_color_source();
       return false;
    }
    if (generation_ != frame.generation || session_ != frame.session) {
+      account_unpresented();
+      lastDrawnSequence_ = colorSequence_;
       release_held_colour();
       for (auto &candidate : colourSlots_) candidate = ColourSlot{};
       previousColor_.Reset();
@@ -862,16 +885,27 @@ bool OverlayRender::import_color(const ColorFrame &color)
    if (slot == nullptr) {
       // The stub ring has eight slots: while one is held for a draw, the client
       // still has the rest to copy into.  The one that has gone longest without
-      // a frame is the one to rebuild.
-      release_held_colour();
-      slot = &colourSlots_[0];
+      // a frame is the one to rebuild, never the surface whose key is still held.
       for (auto &candidate : colourSlots_) {
-         if (candidate.handle == 0 || candidate.lastIndex < slot->lastIndex) slot = &candidate;
+         if (heldColour_ && candidate.ownership.Get() == heldColour_.Get()) continue;
+         if (candidate.handle == 0) { slot = &candidate; break; }
+         if (slot == nullptr || candidate.lastIndex < slot->lastIndex) slot = &candidate;
+      }
+      if (slot == nullptr) {
+         // Defensive: every slot carries a held key.  Give up the pending frame
+         // rather than evicting the surface whose key this side owns.
+         account_unpresented();
+         release_held_colour();
+         slot = &colourSlots_[0];
+         for (auto &candidate : colourSlots_) {
+            if (candidate.handle == 0) { slot = &candidate; break; }
+            if (candidate.lastIndex < slot->lastIndex) slot = &candidate;
+         }
       }
       *slot = ColourSlot{};
       const HANDLE token = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(frame.colorHandle));
       if (!succeeded(device_->OpenSharedResource(token, IID_PPV_ARGS(slot->shared.GetAddressOf())))) {
-         drop_color_source();
+         if (!heldColour_) drop_color_source();
          return false;
       }
       D3D11_TEXTURE2D_DESC descriptor{};
@@ -881,12 +915,14 @@ bool OverlayRender::import_color(const ColorFrame &color)
          && descriptor.ArraySize == 1 && descriptor.MipLevels == 1
          && (descriptor.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0;
       if (!matches || !succeeded(slot->shared.As(&slot->ownership))) {
-         drop_color_source();
+         *slot = ColourSlot{};
+         if (!heldColour_) drop_color_source();
          return false;
       }
       if (!succeeded(device_->CreateShaderResourceView(slot->shared.Get(), nullptr,
              slot->sharedView.GetAddressOf()))) {
-         drop_color_source();
+         *slot = ColourSlot{};
+         if (!heldColour_) drop_color_source();
          return false;
       }
       slot->handle = frame.colorHandle;
@@ -894,21 +930,28 @@ bool OverlayRender::import_color(const ColorFrame &color)
    // MV's shape: the key is held from here to the end of the draw and the shared
    // surface is sampled in place.  A private copy cost a full-frame blit per
    // import and put the image a frame behind the client.
-   // One key at a time: a repeat import releases the old hold before taking the
-   // new one, and the bounded wait means a dead producer skips a frame, not the
-   // overlay.
-   release_held_colour();
-   lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
-   // An abandoned mutex is owned by us, not busy: the previous owner died
-   // holding it, so take the frame and give the key back at the usual place.
-   if (lastResult_ == WAIT_ABANDONED) lastResult_ = S_OK;
-   if (lastResult_ != S_OK) {
-      ++importBusy_;
-      // Never keep sampling a surface whose key we do not hold: that is tearing.
-      drop_color_source();
-      return false;
+   // Take the new slot's key BEFORE releasing a pending frame's key.  A busy
+   // acquire then leaves the held frame intact (still keyed and drawable)
+   // instead of discarding it and drawing an unkeyed or blank surface, and a
+   // repeat import of the same held slot needs no second acquire.
+   const bool alreadyHeld = heldColour_ && slot->ownership
+      && heldColour_.Get() == slot->ownership.Get();
+   if (!alreadyHeld) {
+      lastResult_ = slot->ownership->AcquireSync(frame.acquireKey, 6);
+      // An abandoned mutex is owned by us, not busy: the previous owner died
+      // holding it, so take the frame and give the key back at the usual place.
+      if (lastResult_ == WAIT_ABANDONED) lastResult_ = S_OK;
+      if (lastResult_ != S_OK) {
+         ++importBusy_;
+         // Keep a pending keyed frame so a busy slot costs a retry, not the
+         // frame.  With nothing held, fail closed so an unlocked shared slot is
+         // never sampled (that is tearing).
+         if (!heldColour_) drop_color_source();
+         return false;
+      }
+      release_held_colour();
+      heldColour_ = slot->ownership;
    }
-   heldColour_ = slot->ownership;
    slot->lastIndex = frame.index;
    // Open the depth surface published beside this colour slot once per handle.
    // It lives in the stub's depth ring at the same slot index, so colour and
@@ -959,8 +1002,14 @@ bool OverlayRender::import_color(const ColorFrame &color)
    set_scene_depth_rect(color.sceneRect[0], color.sceneRect[1],
       color.sceneRect[2], color.sceneRect[3]);
    const bool newFrame = frame.index != copiedIndex_;
-   copiedIndex_ = frame.index;
-   if (newFrame) ++colorSequence_;
+   if (newFrame) {
+      // A pending frame that is still undrawn when the next one is imported is
+      // an explicit pace skip: the host drew below the client rate.  Count it
+      // instead of silently jumping the sequence.
+      account_unpresented();
+      copiedIndex_ = frame.index;
+      ++colorSequence_;
+   }
    ++importOk_;
    // Client frame interval: frame generation needs two Presents inside one.
    if (newFrame) {
@@ -1075,6 +1124,10 @@ bool OverlayRender::import_capture(ID3D11Texture2D *frame, UINT left, UINT top, 
    if (!inside) return false;
    // Capture colour replaces client colour: give any key the last import took
    // back, and drop the paired depth views a client-colour frame owned.
+   if (clientColour_) {
+      account_unpresented();
+      lastDrawnSequence_ = colorSequence_;
+   }
    release_held_colour();
    clientColour_ = false;
    if (pairedDepthTexture_ || pairedDepthSrv_) {
@@ -1952,6 +2005,7 @@ bool OverlayRender::run_under_ui_dlaa(ID3D11Texture2D *sceneColour, std::uint64_
       Pointer<ID3D11ShaderResourceView> srcSrv;
       if (FAILED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))
           || !blit_scaled(srcSrv.Get(), view.colourRtv, renderW, renderH, scaledDown)) {
+         presenter_->cancel_standalone_dlaa();
          underUiDlaaActive_ = false;
          return false;
       }
@@ -2429,10 +2483,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // own paired depth, then the interpolated Present cross-fades the two
       // already-processed frames. Depth-reading effects stay aligned because
       // the chain never samples depth for a blended frame.
-      // Frame generation works under-UI too: the raw client composite stays in
-      // postFx[current] (the engine chain is skipped for under-UI) and the
-      // interpolated Present cross-fades the two client frames exactly as the
-      // over-UI path does.
+      // Under-UI: the client stub already graded the scene below its UI, so the
+      // composited frame is final and must not be cross-faded over (the same
+      // rule the automatic path applies with `!underUi`).  The raw composite
+      // stays in postFx[current] and is presented once.
       // The engine path keeps the interpolated Present even when the swapchain
       // Present does not wait: the pacing on that path happens inside the
       // engine's own present, not in the swapchain call.
@@ -2446,7 +2500,8 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       // The bridge presents through D3D12; the old bitblt cross-fade and its
       // double Present do not apply to it. Frame generation returns as a
       // backend on top of the ring in the next slice.
-      lastInterpolated_ = !interop && frameGeneration_ && newColour && havePrevious && refreshHeadroom;
+      lastInterpolated_ = !interop && !underUi && frameGeneration_ && newColour && havePrevious
+         && refreshHeadroom;
       auto prepare_final = [&](float blend, bool usePrevious) {
          context_->OMSetRenderTargets(1, &output, outputDepthView_.Get());
          context_->OMSetDepthStencilState(depthOffState_.Get(), 0);
@@ -2495,6 +2550,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             postFxCurrent_ = previous;
             postFxPreviousValid_ = true;
             lastDrawnSequence_ = colorSequence_;
+            lastAccountedSequence_ = colorSequence_;
          }
          return SUCCEEDED(lastResult_);
       }
@@ -2522,6 +2578,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          postFxCurrent_ = previous;
          postFxPreviousValid_ = true;
          lastDrawnSequence_ = colorSequence_;
+         lastAccountedSequence_ = colorSequence_;
       }
       return SUCCEEDED(lastResult_);
    } else {
@@ -2656,6 +2713,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (SUCCEEDED(lastResult_)) ++presented_;
    }
    lastDrawnSequence_ = colorSequence_;
+   lastAccountedSequence_ = colorSequence_;
    return SUCCEEDED(lastResult_);
 }
 

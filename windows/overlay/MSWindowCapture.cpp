@@ -1,9 +1,12 @@
 #include "MSWindowCapture.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <cwchar>
+#include <memory>
+#include <mutex>
 #include <new>
 #include <inspectable.h>
 #include <roapi.h>
@@ -56,6 +59,7 @@ const IID &iid_of()
 }
 
 using FrameArrivedHandler = ABI::Windows::Foundation::ITypedEventHandler<abi::Direct3D11CaptureFramePool *, IInspectable *>;
+using ItemClosedHandler = ABI::Windows::Foundation::ITypedEventHandler<abi::GraphicsCaptureItem *, IInspectable *>;
 
 #else
 
@@ -146,6 +150,10 @@ struct FrameArrivedHandler : IUnknown {
    virtual HRESULT STDMETHODCALLTYPE Invoke(abi::IDirect3D11CaptureFramePool *sender, IInspectable *args) = 0;
 };
 
+struct ItemClosedHandler : IUnknown {
+   virtual HRESULT STDMETHODCALLTYPE Invoke(abi::IGraphicsCaptureItem *sender, IInspectable *args) = 0;
+};
+
 // Only the interfaces the class asks for by IID; the rest come typed out of
 // factory and pool methods.
 template <typename Interface>
@@ -182,14 +190,22 @@ PRISMSHADE_IID(CaptureSessionUpdateInterval, 0x67C0EA62, 0x1F85, 0x5061, 0x92, 0
 // delegate, and IAgileObject, which marks it callable from the pool's own
 // threads.
 constexpr IID kFrameArrivedHandlerIid = {0x51A947F7, 0x79CF, 0x5A3E, {0xA3, 0xA5, 0x12, 0x89, 0xCF, 0xA6, 0xDF, 0xE8}};
+constexpr IID kItemClosedHandlerIid = {0xE9C610C0, 0xA68C, 0x5BD9, {0x80, 0x21, 0x85, 0x89, 0x34, 0x6E, 0xEE, 0xE2}};
 constexpr IID kAgileObjectIid = {0x94EA2B94, 0xE9CC, 0x49E0, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
+
+// RO_E_CLOSED: the capture item or its pool was closed (window recreation,
+// device reset, fullscreen transition).
+constexpr HRESULT kCaptureClosed = static_cast<HRESULT>(0x80000013UL);
 
 template <class Type>
 using Pointer = Microsoft::WRL::ComPtr<Type>;
 
-// One buffer stays with the frame last handed over while the capture fills
-// the others.
-constexpr INT32 kPoolBuffers = 3;
+// One buffer is kept free for the pool to write into, the rest hold queued
+// frames (the one handed over plus up to two waiting). That consumes frames
+// in order and drops the oldest when the consumer falls behind, never the
+// newest, with at most two frames of backlog.
+constexpr INT32 kPoolBuffers = 4;
+constexpr std::size_t kMaxQueuedFrames = static_cast<std::size_t>(kPoolBuffers) - 1;
 
 // Windows 11 24H2 delivers at most 60 frames a second unless a session asks
 // for less time between frames; one millisecond, in 100 ns units, leaves the
@@ -261,12 +277,79 @@ void close(IInspectable *object)
    if (SUCCEEDED(object->QueryInterface(iid_of<IClosable>(), reinterpret_cast<void **>(closable.GetAddressOf())))) closable->Close();
 }
 
-// Signals the render loop that a frame is waiting in the pool. It runs on
-// the pool's threads and holds its own handle to the event, so it stays safe
-// for as long as the pool keeps a reference.
+// Frames taken from the pool and waiting for the render loop, oldest first.
+// Held frames keep their pool buffer, so the queue sits below the pool size:
+// the pool always has one buffer free to accept the next frame instead of
+// dropping it.
+struct FrameQueue {
+   // poolLock serializes pool calls (TryGetNextFrame in the callback, Recreate
+   // in next_frame); lock guards the queue itself. Order: poolLock, then lock.
+   std::mutex poolLock;
+   std::mutex lock;
+   std::array<Pointer<abi::IDirect3D11CaptureFrame>, kMaxQueuedFrames> frames;
+   std::size_t count = 0;
+};
+
+void enqueue_frame(FrameQueue &queue, Pointer<abi::IDirect3D11CaptureFrame> &candidate, std::atomic<unsigned long long> &seen)
+{
+   seen.fetch_add(1, std::memory_order_relaxed);
+   if (queue.count == kMaxQueuedFrames) {
+      close(queue.frames[0].Get());
+      for (std::size_t index = 1; index < queue.count; ++index) queue.frames[index - 1] = queue.frames[index];
+      queue.frames[queue.count - 1].Reset();
+      --queue.count;
+   }
+   queue.frames[queue.count++] = candidate;
+}
+
+// Pulls every frame the pool holds into the bounded queue. Called from the
+// pool's FrameArrived callback and, as a fallback, from next_frame; poolLock
+// keeps pool calls serialized with Recreate.
+void drain_pool(FrameQueue &queue, std::atomic<bool> &closed, abi::IDirect3D11CaptureFramePool *pool,
+   std::atomic<unsigned long long> &seen)
+{
+   if (!pool) return;
+   std::lock_guard<std::mutex> poolGuard(queue.poolLock);
+   for (INT32 drained = 0; drained < kPoolBuffers; ++drained) {
+      if (closed.load(std::memory_order_acquire)) return;
+      Pointer<abi::IDirect3D11CaptureFrame> candidate;
+      const HRESULT result = pool->TryGetNextFrame(candidate.GetAddressOf());
+      if (FAILED(result)) {
+         if (result == kCaptureClosed) closed.store(true, std::memory_order_release);
+         return;
+      }
+      if (!candidate) return;
+      std::lock_guard<std::mutex> guard(queue.lock);
+      if (closed.load(std::memory_order_acquire)) {
+         close(candidate.Get());
+         return;
+      }
+      enqueue_frame(queue, candidate, seen);
+   }
+}
+
+bool take_queued(FrameQueue &queue, Pointer<abi::IDirect3D11CaptureFrame> &out, bool &more)
+{
+   std::lock_guard<std::mutex> guard(queue.lock);
+   if (queue.count == 0) return false;
+   out = queue.frames[0];
+   for (std::size_t index = 1; index < queue.count; ++index) queue.frames[index - 1] = queue.frames[index];
+   queue.frames[queue.count - 1].Reset();
+   --queue.count;
+   more = queue.count != 0;
+   return true;
+}
+
+// Takes frames from the pool as they arrive, before the pool can overwrite
+// or drop them, and wakes the render loop. Holds its own event handle and
+// shared queue so it stays safe for as long as the pool keeps a reference.
 class FrameArrived final : public FrameArrivedHandler {
 public:
-   explicit FrameArrived(HANDLE event) : event_(event) {}
+   FrameArrived(HANDLE event, std::shared_ptr<FrameQueue> queue, std::shared_ptr<std::atomic<bool>> closed,
+      std::shared_ptr<std::atomic<unsigned long long>> seen)
+      : event_(event), queue_(std::move(queue)), closed_(std::move(closed)), seen_(std::move(seen))
+   {
+   }
 
    ~FrameArrived()
    {
@@ -301,15 +384,63 @@ public:
       return remaining;
    }
 
-   HRESULT STDMETHODCALLTYPE Invoke(abi::IDirect3D11CaptureFramePool *, IInspectable *) override
+   HRESULT STDMETHODCALLTYPE Invoke(abi::IDirect3D11CaptureFramePool *sender, IInspectable *) override
    {
-      SetEvent(event_);
+      if (sender) drain_pool(*queue_, *closed_, sender, *seen_);
+      if (!closed_->load(std::memory_order_acquire)) SetEvent(event_);
       return S_OK;
    }
 
 private:
    std::atomic<ULONG> references_{1};
    HANDLE event_;
+   std::shared_ptr<FrameQueue> queue_;
+   std::shared_ptr<std::atomic<bool>> closed_;
+   std::shared_ptr<std::atomic<unsigned long long>> seen_;
+};
+
+// Marks the session closed when Windows closes the capture item (swapchain
+// reset, resolution change, device reset, fullscreen toggle). Without this
+// the pool stops delivering frames while active() stays true and the host
+// never restarts capture on the new window.
+class ItemClosed final : public ItemClosedHandler {
+public:
+   explicit ItemClosed(std::shared_ptr<std::atomic<bool>> closed) : closed_(std::move(closed)) {}
+
+   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+   {
+      if (!object) return E_POINTER;
+      const bool known = IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, kAgileObjectIid) || IsEqualIID(iid, kItemClosedHandlerIid);
+      if (!known) {
+         *object = nullptr;
+         return E_NOINTERFACE;
+      }
+      *object = static_cast<ItemClosedHandler *>(this);
+      AddRef();
+      return S_OK;
+   }
+
+   ULONG STDMETHODCALLTYPE AddRef() override
+   {
+      return ++references_;
+   }
+
+   ULONG STDMETHODCALLTYPE Release() override
+   {
+      const ULONG remaining = --references_;
+      if (remaining == 0) delete this;
+      return remaining;
+   }
+
+   HRESULT STDMETHODCALLTYPE Invoke(abi::IGraphicsCaptureItem *, IInspectable *) override
+   {
+      closed_->store(true, std::memory_order_release);
+      return S_OK;
+   }
+
+private:
+   std::atomic<ULONG> references_{1};
+   std::shared_ptr<std::atomic<bool>> closed_;
 };
 
 }
@@ -324,9 +455,13 @@ struct WindowCapture::State {
    bool borderRemoved = false;
    bool intervalLowered = false;
    bool frameEventRegistered = false;
+   bool closedEventRegistered = false;
    bool borderlessRequired = false;
    EventRegistrationToken frameArrivedToken{};
-   unsigned long long frames = 0;
+   EventRegistrationToken closedToken{};
+   std::shared_ptr<FrameQueue> queue;
+   std::shared_ptr<std::atomic<bool>> closed;
+   std::shared_ptr<std::atomic<unsigned long long>> seen;
    SizeInt32 poolSize{};
    Pointer<IDirect3DDevice> device;
    Pointer<abi::IGraphicsCaptureItem> item;
@@ -338,6 +473,9 @@ struct WindowCapture::State {
 WindowCapture::WindowCapture() : state_(std::make_unique<State>())
 {
    state_->frameArrived = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+   state_->queue = std::make_shared<FrameQueue>();
+   state_->closed = std::make_shared<std::atomic<bool>>(false);
+   state_->seen = std::make_shared<std::atomic<unsigned long long>>(0);
 }
 
 WindowCapture::~WindowCapture()
@@ -367,6 +505,10 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
 {
    stop();
    State &state = *state_;
+   // Fresh session state: a late callback from a previous pool holds the old
+   // shared state and cannot touch this one.
+   state.queue = std::make_shared<FrameQueue>();
+   state.closed = std::make_shared<std::atomic<bool>>(false);
    state.window = window;
    auto fail = [this, &state](HRESULT result) {
       stop();
@@ -404,14 +546,21 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
    result = state.pool->CreateCaptureSession(state.item.Get(), state.session.GetAddressOf());
    if (FAILED(result)) return fail(result);
 
+   // The item reports window recreation and device resets that stop the pool.
+   ItemClosed *closedHandler = new (std::nothrow) ItemClosed(state.closed);
+   if (closedHandler) {
+      state.closedEventRegistered = SUCCEEDED(state.item->add_Closed(closedHandler, &state.closedToken));
+      closedHandler->Release();
+   }
+
    // The loop waits on this event rather than polling once per refresh, so a
    // frame is drawn the moment it arrives. Without it the loop still polls
-   // on its pacing timer.
+   // on its pacing timer and next_frame reads the pool directly.
    HANDLE handlerEvent = nullptr;
    const bool duplicated = state.frameArrived && DuplicateHandle(GetCurrentProcess(), state.frameArrived, GetCurrentProcess(),
       &handlerEvent, 0, FALSE, DUPLICATE_SAME_ACCESS);
    if (duplicated) {
-      FrameArrived *handler = new (std::nothrow) FrameArrived(handlerEvent);
+      FrameArrived *handler = new (std::nothrow) FrameArrived(handlerEvent, state.queue, state.closed, state.seen);
       if (handler) {
          state.frameEventRegistered = SUCCEEDED(state.pool->add_FrameArrived(handler, &state.frameArrivedToken));
          handler->Release();
@@ -449,12 +598,25 @@ bool WindowCapture::start(HWND window, ID3D11Device *device)
 void WindowCapture::stop()
 {
    State &state = *state_;
+   if (state.closed) state.closed->store(true, std::memory_order_release);
+   if (state.item && state.closedEventRegistered) state.item->remove_Closed(state.closedToken);
+   state.closedEventRegistered = false;
+   state.closedToken = {};
+   if (state.frame) close(state.frame.Get());
    state.frame.Reset();
    close(state.session.Get());
    state.session.Reset();
    if (state.pool && state.frameEventRegistered) state.pool->remove_FrameArrived(state.frameArrivedToken);
    close(state.pool.Get());
    state.pool.Reset();
+   if (state.queue) {
+      std::lock_guard<std::mutex> guard(state.queue->lock);
+      for (std::size_t index = 0; index < state.queue->count; ++index) {
+         close(state.queue->frames[index].Get());
+         state.queue->frames[index].Reset();
+      }
+      state.queue->count = 0;
+   }
    state.item.Reset();
    state.device.Reset();
    state.window = nullptr;
@@ -468,7 +630,7 @@ void WindowCapture::stop()
 
 bool WindowCapture::active() const
 {
-   return state_->session != nullptr;
+   return state_->session != nullptr && state_->closed && !state_->closed->load(std::memory_order_acquire);
 }
 
 HWND WindowCapture::window() const
@@ -480,23 +642,34 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
 {
    State &state = *state_;
    if (!state.pool) return false;
+   if (state.closed->load(std::memory_order_acquire)) {
+      state.lastResult = kCaptureClosed;
+      return false;
+   }
+   // Always close the previously handed-over frame before dropping our
+   // reference: releasing the COM pointer alone does not return its buffer
+   // to the pool.
+   if (state.frame) close(state.frame.Get());
    state.frame.Reset();
 
-   // The pool hands frames over oldest first. Every one but the newest is
-   // closed unseen, so a frame that waited in the pool never reaches the
-   // screen late.
-   HRESULT result = S_OK;
-   while (true) {
-      Pointer<abi::IDirect3D11CaptureFrame> candidate;
-      result = state.pool->TryGetNextFrame(candidate.GetAddressOf());
-      if (FAILED(result)) { state.lastResult = result; break; }
-      if (!candidate) break;
-      if (state.frame) close(state.frame.Get());
-      state.frame = candidate;
-      ++state.frames;
+   // Hand over queued frames oldest first so every frame the game produces is
+   // consumed. The queue is bounded; if the consumer falls behind, the oldest
+   // queued frame is dropped rather than the newest. The pool callback fills
+   // the queue on arrival; the direct drain covers a failed event registration
+   // or a frame that landed before the callback ran.
+   Pointer<abi::IDirect3D11CaptureFrame> next;
+   bool more = false;
+   if (!take_queued(*state.queue, next, more)) {
+      drain_pool(*state.queue, *state.closed, state.pool.Get(), *state.seen);
+      if (!take_queued(*state.queue, next, more)) {
+         if (state.closed->load(std::memory_order_acquire)) state.lastResult = kCaptureClosed;
+         return false;
+      }
    }
-   if (!state.frame) return false;
+   state.frame = next;
+   if (more) SetEvent(state.frameArrived);
 
+   HRESULT result = S_OK;
    SizeInt32 content{};
    result = state.frame->get_ContentSize(&content);
    if (FAILED(result)) { state.lastResult = result; return false; }
@@ -518,11 +691,24 @@ bool WindowCapture::next_frame(Pointer<ID3D11Texture2D> &texture, UINT &width, U
 
    // The pool is sized to the window; a resized window delivers its new
    // content size in a frame of the old size until the pool follows it.
+   // Recreate invalidates every frame of the old pool, so close them and
+   // reset the texture before recreating, and skip this transition frame.
    const bool sizeChanged = content.Width != state.poolSize.Width || content.Height != state.poolSize.Height;
    if (sizeChanged) {
+      close(state.frame.Get());
+      state.frame.Reset();
+      texture.Reset();
+      std::lock_guard<std::mutex> poolGuard(state.queue->poolLock);
+      std::lock_guard<std::mutex> guard(state.queue->lock);
+      for (std::size_t index = 0; index < state.queue->count; ++index) {
+         close(state.queue->frames[index].Get());
+         state.queue->frames[index].Reset();
+      }
+      state.queue->count = 0;
       result = state.pool->Recreate(state.device.Get(), DirectXPixelFormat_B8G8R8A8UIntNormalized, kPoolBuffers, content);
       if (SUCCEEDED(result)) state.poolSize = content;
       else state.lastResult = result;
+      return false;
    }
    return true;
 }
@@ -569,7 +755,7 @@ HANDLE WindowCapture::frame_event() const
 
 unsigned long long WindowCapture::frames() const
 {
-   return state_->frames;
+   return state_->seen->load(std::memory_order_relaxed);
 }
 
 }
