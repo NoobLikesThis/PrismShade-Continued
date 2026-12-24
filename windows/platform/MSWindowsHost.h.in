@@ -73,6 +73,9 @@ struct OverlayFrameCounters {
    std::uint32_t framegen_generating = 0;
    std::uint32_t framegen_dlaa_supported = 0;
    std::uint32_t framegen_dlaa_active = 0;
+   // 1 when the launcher/session asked for Frame Generation even if the
+   // requested backend failed to start and the bridge fell back to passthrough.
+   std::uint32_t framegen_requested = 0;
 };
 
 }

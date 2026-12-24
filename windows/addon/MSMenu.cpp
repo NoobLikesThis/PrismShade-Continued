@@ -4498,8 +4498,10 @@ void frame_gen_card()
    const std::uint32_t max_gen = counters != nullptr && counters->framegen_max_gen > 0
       ? std::min(counters->framegen_max_gen, 5u) : 1u;
 
+   const bool requested = counters != nullptr && counters->framegen_requested != 0u;
    const char *backend_label = backend == 1u ? "NVIDIA DLSS Frame Generation"
       : backend == 2u ? "AMD FSR 3.1 Frame Generation"
+      : requested ? "Not active (requested backend unavailable — check PrismShade logs)"
       : "Not active (enable Frame generation in launcher Settings)";
 
    shell_card_begin("##framegen_card");

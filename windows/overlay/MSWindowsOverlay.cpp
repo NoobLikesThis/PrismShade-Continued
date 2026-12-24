@@ -2437,6 +2437,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.framegen_dlaa_supported = 0;
             counters.framegen_dlaa_active = 0;
          }
+         counters.framegen_requested = frameGenRequested ? 1u : 0u;
          counters.presented_frames = presentedFrames;
          // Recording reads the frame back to the CPU, so it runs at 30 a second:
          // the video is 30 fps and the sidecar carries the same frames, which keeps

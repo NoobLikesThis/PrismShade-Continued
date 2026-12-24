@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::kit;
@@ -76,6 +76,44 @@ pub fn start_watcher(kit_dir: &Path, close_roblox: bool) -> Result<(), String> {
       .map_err(|error| format!("could not start injector.exe: {error}"))
 }
 
+const DLSS_RUNTIME_FILES: [&str; 7] = [
+   "sl.interposer.dll",
+   "sl.common.dll",
+   "sl.dlss_g.dll",
+   "sl.dlss.dll",
+   "sl.pcl.dll",
+   "sl.reflex.dll",
+   "nvngx_dlssg.dll",
+];
+const FSR_RUNTIME_FILES: [&str; 3] = [
+   "amd_fidelityfx_loader_dx12.dll",
+   "amd_fidelityfx_framegeneration_dx12.dll",
+   "amd_fidelityfx_upscaler_dx12.dll",
+];
+
+fn has_files(dir: &Path, names: &[&str]) -> bool {
+   names.iter().all(|name| dir.join(name).is_file())
+}
+
+// Prefer the bundled kit's runtime when it is complete, so a stale or partial
+// per-user folder from an older build cannot shadow the DLLs the kit shipped
+// with. Fall back to the per-user folder only when the kit has no complete set.
+fn choose_framegen_dir(kit_dir: &Path, persistent: Option<&Path>, backend: &str) -> Option<PathBuf> {
+   let kit = kit_dir.join("prismshade-framegen");
+   let candidates = [Some(kit), persistent.map(Path::to_path_buf)];
+   let complete = |dir: &Path| match backend {
+      "dlss" => has_files(dir, &DLSS_RUNTIME_FILES),
+      "fsr" => has_files(dir, &FSR_RUNTIME_FILES),
+      _ => has_files(dir, &DLSS_RUNTIME_FILES) || has_files(dir, &FSR_RUNTIME_FILES),
+   };
+   if let Some(dir) = candidates.iter().flatten().find(|dir| complete(dir)) {
+      return Some(dir.clone());
+   }
+   candidates.iter().flatten().find(|dir| {
+      dir.join("sl.interposer.dll").is_file() || dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
+   }).cloned()
+}
+
 pub fn open_overlay(
    kit_dir: &Path,
    output_height: u32,
@@ -101,16 +139,11 @@ pub fn open_overlay(
       if frame_generation { frame_generation_backend } else { "off" },
    );
    if std::env::var_os("PRISMSHADE_FRAMEGEN_DIR").is_none() {
-      let has_fg_dlls = |dir: &Path| {
-         dir.join("sl.interposer.dll").is_file() || dir.join("amd_fidelityfx_loader_dx12.dll").is_file()
-      };
-      let kit_fg = kit_dir.join("prismshade-framegen");
       let persistent_fg = std::env::var_os("LOCALAPPDATA")
          .map(|base| Path::new(&base).join("PrismShade").join("prismshade-framegen"));
-      if let Some(dir) = persistent_fg.filter(|d| has_fg_dlls(d)) {
+      if let Some(dir) = choose_framegen_dir(kit_dir, persistent_fg.as_deref(),
+         if frame_generation { frame_generation_backend } else { "off" }) {
          command.env("PRISMSHADE_FRAMEGEN_DIR", dir);
-      } else if has_fg_dlls(&kit_fg) {
-         command.env("PRISMSHADE_FRAMEGEN_DIR", kit_fg);
       }
    }
    // The overlay sets the encoder's timeline from this and writes it into the take.
@@ -288,6 +321,56 @@ fn shell_error(code: isize) -> String {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   fn fg_scratch(name: &str) -> PathBuf {
+      let folder = std::env::temp_dir().join(format!("prismshade-control-{name}-{}", std::process::id()));
+      let _ = std::fs::remove_dir_all(&folder);
+      std::fs::create_dir_all(&folder).unwrap();
+      folder
+   }
+
+   fn write_dlls(dir: &Path, names: &[&str]) {
+      std::fs::create_dir_all(dir).unwrap();
+      for name in names {
+         std::fs::write(dir.join(name), b"x").unwrap();
+      }
+   }
+
+   #[test]
+   fn bundled_complete_runtime_beats_a_partial_persistent_folder() {
+      let kit = fg_scratch("kit");
+      let persistent = fg_scratch("persistent");
+      write_dlls(&kit.join("prismshade-framegen"), &DLSS_RUNTIME_FILES);
+      write_dlls(&persistent, &["sl.interposer.dll"]);
+      let chosen = choose_framegen_dir(&kit, Some(&persistent), "dlss").unwrap();
+      assert_eq!(chosen, kit.join("prismshade-framegen"));
+      let _ = std::fs::remove_dir_all(&kit);
+      let _ = std::fs::remove_dir_all(&persistent);
+   }
+
+   #[test]
+   fn complete_persistent_runtime_is_used_when_the_kit_has_none() {
+      let kit = fg_scratch("kit-empty");
+      let persistent = fg_scratch("persistent-complete");
+      write_dlls(&persistent, &DLSS_RUNTIME_FILES);
+      let chosen = choose_framegen_dir(&kit, Some(&persistent), "dlss").unwrap();
+      assert_eq!(chosen, persistent);
+      let _ = std::fs::remove_dir_all(&kit);
+      let _ = std::fs::remove_dir_all(&persistent);
+   }
+
+   #[test]
+   fn backend_selection_picks_the_directory_with_a_complete_runtime() {
+      let kit = fg_scratch("kit-fsr");
+      let persistent = fg_scratch("persistent-dlss");
+      write_dlls(&kit.join("prismshade-framegen"), &FSR_RUNTIME_FILES);
+      write_dlls(&persistent, &DLSS_RUNTIME_FILES);
+      assert_eq!(choose_framegen_dir(&kit, Some(&persistent), "dlss"), Some(persistent.clone()));
+      assert_eq!(choose_framegen_dir(&kit, Some(&persistent), "fsr"),
+         Some(kit.join("prismshade-framegen")));
+      let _ = std::fs::remove_dir_all(&kit);
+      let _ = std::fs::remove_dir_all(&persistent);
+   }
 
    #[test]
    fn revealing_a_missing_path_reports_the_path_without_spawning() {
