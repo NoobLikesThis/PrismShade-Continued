@@ -102,6 +102,20 @@ if (-not $version) { throw "no version in launcher/src-tauri/tauri.conf.json" }
 if ($NoGuard) {
     # The plain build: same features, no hooks. Its artifacts are the normal tree's.
     $build = Resolve-UnderRoot "out/windows-x64"
+} elseif ($SkipWindows) {
+    # The kit's add-on and engine are rebuilt from the plain tree, so a stale
+    # spoofed overlay pairs an old shared-memory struct with a newer reader.
+    # Refuse to package that mismatch; rerun without -SkipWindows.
+    $spoofOverlay = Join-Path $build "artifacts/eurotrucks2.exe"
+    $newestSource = Get-ChildItem (Join-Path $root "windows") -Recurse -File |
+        Where-Object { $_.FullName -notmatch '\\out\\' } |
+        Sort-Object LastWriteTime -Descending | Select-Object -First 1
+    if (-not (Test-Path $spoofOverlay)) {
+        throw "missing $spoofOverlay; rerun without -SkipWindows"
+    }
+    if ($newestSource -and $newestSource.LastWriteTime -gt (Get-Item $spoofOverlay).LastWriteTime) {
+        throw "spoofed overlay is older than windows/$($newestSource.Name); rerun without -SkipWindows"
+    }
 } elseif (-not $SkipWindows) {
     Step "Configuring the spoofed build tree"
     # PRISMSHADE_PROTECT encrypts marked literals at configure time; the spoofed
@@ -465,6 +479,7 @@ if (-not $NoGuard -and -not $protectApplied) {
 # work out-of-the-box on other machines (RTX 40/50 Ti, AMD, Intel) without manual staging.
 $fgCandidates = @()
 if ($env:PRISMSHADE_FRAMEGEN_DIR) { $fgCandidates += $env:PRISMSHADE_FRAMEGEN_DIR }
+$fgCandidates += (Join-Path $root "prismshade-framegen")
 if ($env:LOCALAPPDATA) { $fgCandidates += (Join-Path $env:LOCALAPPDATA "PrismShade\prismshade-framegen") }
 $fgSource = $fgCandidates | Where-Object { $_ -and (Test-Path (Join-Path $_ "sl.interposer.dll")) } | Select-Object -First 1
 if ($fgSource) {
