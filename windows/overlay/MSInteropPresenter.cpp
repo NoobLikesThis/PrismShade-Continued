@@ -203,12 +203,22 @@ bool InteropPresenter::initialize(ID3D11Device *device, ID3D11DeviceContext *con
          }
       }
    } else if (mode == FrameGenMode::DlssG) {
-      if (!try_backend(create_dlssg_backend(pluginDirectory), &fallbackReason_)) {
-         std::string passError;
-         if (!try_backend(create_passthrough_backend(), &passError)) {
-            fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
-            shutdown();
-            return report();
+      std::string dlssReason;
+      if (!try_backend(create_dlssg_backend(pluginDirectory), &dlssReason)) {
+         // Fall back to FSR 3.1 instead of 1x passthrough whenever DLSS-G is
+         // unavailable (e.g. Windows HAGS disabled, RTX 20/30, non-NVIDIA GPU,
+         // or driver mismatch) so users still get working frame generation.
+         std::string fsrReason;
+         if (!try_backend(create_fsr31_backend(pluginDirectory), &fsrReason)) {
+            fallbackReason_ = "dlss: " + dlssReason + "; fsr: " + fsrReason;
+            std::string passError;
+            if (!try_backend(create_passthrough_backend(), &passError)) {
+               fail(passError.empty() ? "D3D12 passthrough backend creation failed" : passError);
+               shutdown();
+               return report();
+            }
+         } else {
+            fallbackReason_ = "dlss unavailable (" + dlssReason + "); using fsr-3.1";
          }
       }
    } else if (mode == FrameGenMode::Fsr31) {

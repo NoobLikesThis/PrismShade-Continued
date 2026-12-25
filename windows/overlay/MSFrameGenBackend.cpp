@@ -842,6 +842,8 @@ public:
       }
       active_ = false;
       generatingThisFrame_ = false;
+      wasGenerating_ = false;
+      staleColourStreak_ = 0;
       dlaaActiveThisFrame_ = false;
       standaloneDlaaActive_ = false;
       constantsSetThisFrame_ = false;
@@ -889,7 +891,16 @@ public:
          && input.motionVectors != nullptr && input.depth != nullptr
          && input.currentCamera != nullptr && input.currentCamera->valid
          && input.mvFrame != nullptr;
-      const bool canGenerate = input.frameGenEnabled && input.newColour && !input.menuOpen
+      // Avoid hard-toggling DLSS-G eOn->eOff->eOn on a transient single
+      // duplicate frame (!newColour), which resets optical flow and causes
+      // black frame flashes. Only pause after >2 consecutive stale frames.
+      if (input.newColour) {
+         staleColourStreak_ = 0;
+      } else if (staleColourStreak_ < 100u) {
+         ++staleColourStreak_;
+      }
+      const bool colourLive = input.newColour || (wasGenerating_ && staleColourStreak_ <= 2u);
+      const bool canGenerate = input.frameGenEnabled && colourLive && !input.menuOpen
          && hasMotionInputs;
       const bool canDlaa = dlaaSupported_
          && (input.upscaleMode != UpscaleMode::Off || input.dlaaEnabled)
@@ -945,12 +956,17 @@ public:
 
       if (dlssgValid && optRes == sl::Result::eOk) {
          generatingThisFrame_ = true;
+         wasGenerating_ = true;
          currentNumToGenerate_ = clampedGen;
          active_ = true;
-         forceNoVsync = !vsyncSupported_;
+         // Always present with syncInterval=0 while DLSS-G is active so DXGI
+         // VSync on 60Hz displays doesn't cap generated frames back down to 1x;
+         // Streamline/Reflex handles frame pacing internally.
+         forceNoVsync = true;
          return true;
       }
       generatingThisFrame_ = false;
+      wasGenerating_ = false;
       consecutiveNoGen_ = 0;
       return false;
    }
@@ -1248,6 +1264,8 @@ private:
    bool deviceReady_ = false;
    bool active_ = false;
    bool generatingThisFrame_ = false;
+   bool wasGenerating_ = false;
+   std::uint32_t staleColourStreak_ = 0;
    bool dlaaSupported_ = false;
    bool dlaaActiveThisFrame_ = false;
    bool standaloneDlaaActive_ = false;
@@ -1471,6 +1489,8 @@ public:
       fgContext_ = nullptr;
       active_ = false;
       generatingThisFrame_ = false;
+      wasGenerating_ = false;
+      staleColourStreak_ = 0;
       dlaaActiveThisFrame_ = false;
       standaloneDlaaActive_ = false;
    }
@@ -1498,12 +1518,19 @@ public:
       }
       if (!deviceReady_ || fgContext_ == nullptr) return false;
 
-      const bool canGenerate = input.frameGenEnabled && input.newColour && input.hasDepth
+      if (input.newColour) {
+         staleColourStreak_ = 0;
+      } else if (staleColourStreak_ < 100u) {
+         ++staleColourStreak_;
+      }
+      const bool colourLive = input.newColour || (wasGenerating_ && staleColourStreak_ <= 2u);
+      const bool canGenerate = input.frameGenEnabled && colourLive && input.hasDepth
          && !input.mvDebug && !input.menuOpen
          && input.motionVectors != nullptr && input.depth != nullptr
          && input.currentCamera != nullptr && input.currentCamera->valid
          && input.mvFrame != nullptr;
       generatingThisFrame_ = canGenerate;
+      wasGenerating_ = canGenerate;
       if (canGenerate) {
          active_ = true;
          forceNoVsync = true;
@@ -1567,11 +1594,21 @@ public:
       prep.cameraForward[1] = -input.currentCamera->back[1];
       prep.cameraForward[2] = -input.currentCamera->back[2];
 
+      // Per FidelityFX SDK 1.1.x, ffxConfigure(FRAMEGENERATION) with the
+      // current frameID MUST run BEFORE ffxDispatch(PREPARE_V2); calling
+      // PREPARE_V2 first causes FSR 3.1 to see enabled=false or a mismatched
+      // frameID (skipping generation or flashing black frames).
+      if (!configure_fg(true, id)) {
+         generatingThisFrame_ = false;
+         wasGenerating_ = false;
+         (void)configure_fg(false, id);
+         return;
+      }
       const ffxReturnCode_t prepRes = api_.ffxDispatch(&fgContext_, &prep.header);
       lastStatus_ = prepRes;
-      const bool ok = (prepRes == FFX_API_RETURN_OK) && configure_fg(true, id);
-      if (!ok) {
+      if (prepRes != FFX_API_RETURN_OK) {
          generatingThisFrame_ = false;
+         wasGenerating_ = false;
          (void)configure_fg(false, id);
       }
    }
@@ -1864,6 +1901,8 @@ private:
    bool deviceReady_ = false;
    bool active_ = false;
    bool generatingThisFrame_ = false;
+   bool wasGenerating_ = false;
+   std::uint32_t staleColourStreak_ = 0;
    bool dlaaActiveThisFrame_ = false;
    bool standaloneDlaaActive_ = false;
    bool lastReset_ = true;

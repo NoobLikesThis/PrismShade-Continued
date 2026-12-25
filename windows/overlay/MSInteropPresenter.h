@@ -33,8 +33,11 @@ class RayTracingRenderer;
 // same ring and fences are what a backend will consume later.
 class InteropPresenter {
 public:
-   static constexpr std::size_t kSlots = 3;
-   static constexpr UINT kBackBuffers = 3;
+   // 4-deep ring & flip-model swapchain gives DLSS-G 3x/4x MFG and FSR 3.1
+   // enough in-flight headroom so D3D11/D3D12 never overwrite a slot or
+   // backbuffer while async interpolation is still reading it (prevents black flicker).
+   static constexpr std::size_t kSlots = 4;
+   static constexpr UINT kBackBuffers = 4;
    static constexpr DXGI_FORMAT kFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
    static constexpr DXGI_FORMAT kDepthFormat = DXGI_FORMAT_R32_FLOAT;
    static constexpr DXGI_FORMAT kMotionFormat = DXGI_FORMAT_R16G16_FLOAT;
