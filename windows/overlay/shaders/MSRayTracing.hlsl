@@ -204,21 +204,71 @@ float2 oct_encode(float3 dir)
 
 float3 surface_normal(int2 pixel, float2 uv, float depth, float3 world, float3 viewDir, int2 limit)
 {
+    // Reversed-Z raw depth (near / z) is strictly linear in screen space across
+    // every flat plane, so abs((dL + dR) - 2*d) == 0 on smooth surfaces and spikes
+    // only at true depth edges. Preferring symmetric +/-2px or +/-1px tangents on
+    // coplanar surfaces eliminates 1-ULP left/right normal flipping and dynamic-res
+    // depth-step jitter while preserving razor-sharp geometric creases.
     float2 texel = screenParams.zw;
     float dL = raw_depth_at(pixel + int2(-1, 0), limit);
     float dR = raw_depth_at(pixel + int2(1, 0), limit);
     float dU = raw_depth_at(pixel + int2(0, -1), limit);
     float dD = raw_depth_at(pixel + int2(0, 1), limit);
-    float3 pL = dL > 1e-6 ? unproject_uv(uv - float2(texel.x, 0.0), dL) : world;
-    float3 pR = dR > 1e-6 ? unproject_uv(uv + float2(texel.x, 0.0), dR) : world;
-    float3 pU = dU > 1e-6 ? unproject_uv(uv - float2(0.0, texel.y), dU) : world;
-    float3 pD = dD > 1e-6 ? unproject_uv(uv + float2(0.0, texel.y), dD) : world;
-    float3 dxL = world - pL;
-    float3 dxR = pR - world;
-    float3 dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
-    float3 dyU = world - pU;
-    float3 dyD = pD - world;
-    float3 dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
+
+    float3 dx;
+    if (dL > 1e-6 && dR > 1e-6 && abs((dL + dR) - 2.0 * depth) <= 0.008 * depth)
+    {
+        float dL2 = raw_depth_at(pixel + int2(-2, 0), limit);
+        float dR2 = raw_depth_at(pixel + int2(2, 0), limit);
+        if (dL2 > 1e-6 && dR2 > 1e-6 && abs((dL2 + dR2) - 2.0 * depth) <= 0.014 * depth)
+        {
+            float3 pL2 = unproject_uv(uv - float2(texel.x * 2.0, 0.0), dL2);
+            float3 pR2 = unproject_uv(uv + float2(texel.x * 2.0, 0.0), dR2);
+            dx = (pR2 - pL2) * 0.25;
+        }
+        else
+        {
+            float3 pL = unproject_uv(uv - float2(texel.x, 0.0), dL);
+            float3 pR = unproject_uv(uv + float2(texel.x, 0.0), dR);
+            dx = (pR - pL) * 0.5;
+        }
+    }
+    else
+    {
+        float3 pL = dL > 1e-6 ? unproject_uv(uv - float2(texel.x, 0.0), dL) : world;
+        float3 pR = dR > 1e-6 ? unproject_uv(uv + float2(texel.x, 0.0), dR) : world;
+        float3 dxL = world - pL;
+        float3 dxR = pR - world;
+        dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
+    }
+
+    float3 dy;
+    if (dU > 1e-6 && dD > 1e-6 && abs((dU + dD) - 2.0 * depth) <= 0.008 * depth)
+    {
+        float dU2 = raw_depth_at(pixel + int2(0, -2), limit);
+        float dD2 = raw_depth_at(pixel + int2(0, 2), limit);
+        if (dU2 > 1e-6 && dD2 > 1e-6 && abs((dU2 + dD2) - 2.0 * depth) <= 0.014 * depth)
+        {
+            float3 pU2 = unproject_uv(uv - float2(0.0, texel.y * 2.0), dU2);
+            float3 pD2 = unproject_uv(uv + float2(0.0, texel.y * 2.0), dD2);
+            dy = (pD2 - pU2) * 0.25;
+        }
+        else
+        {
+            float3 pU = unproject_uv(uv - float2(0.0, texel.y), dU);
+            float3 pD = unproject_uv(uv + float2(0.0, texel.y), dD);
+            dy = (pD - pU) * 0.5;
+        }
+    }
+    else
+    {
+        float3 pU = dU > 1e-6 ? unproject_uv(uv - float2(0.0, texel.y), dU) : world;
+        float3 pD = dD > 1e-6 ? unproject_uv(uv + float2(0.0, texel.y), dD) : world;
+        float3 dyU = world - pU;
+        float3 dyD = pD - world;
+        dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
+    }
+
     float3 n = cross(dy, dx);
     float len = length(n);
     if (len < 1e-6) return viewDir;
@@ -266,7 +316,7 @@ float4 trace_voxel_grid(float3 origin, float3 dir, float3 surfNormal, float maxD
         {
             float3 uvw = frac(p * invExtent);
             float4 v = VoxelGridTex.SampleLevel(WrapLinearSampler, uvw, 0);
-            if (v.a > 0.32)
+            if (v.a > 0.35)
             {
                 // Live-depth free-space carving: if the live depth buffer proves this
                 // point is open sky or empty air in front of the scene, skip the voxel.
@@ -289,7 +339,11 @@ float4 trace_voxel_grid(float3 origin, float3 dir, float3 surfNormal, float maxD
                 }
                 if (!carved)
                 {
-                    return float4(v.rgb / max(v.a, 0.001), saturate(v.a));
+                    float vConf = smoothstep(0.35, 0.72, v.a);
+                    if (vConf > 0.01)
+                    {
+                        return float4(v.rgb / max(v.a, 0.001), vConf);
+                    }
                 }
             }
         }
@@ -312,20 +366,15 @@ float4 sample_sky_probe(float3 dir)
     return float4(0.0, 0.0, 0.0, 0.0);
 }
 
-// --- Pass 1: Checkerboard 2x1 World-Space Hardware DXR 1.1 Reflections ---
+// --- Pass 1: Full-Resolution Coherent World-Space Hardware DXR 1.1 Reflections ---
 [numthreads(8, 8, 1)]
 void TraceReflections(uint3 id : SV_DispatchThreadID)
 {
     uint W = (uint)screenParams.x;
     uint H = (uint)screenParams.y;
-    uint reflW = (W + 1u) >> 1;
-    if (id.x >= reflW || id.y >= H) return;
+    if (id.x >= W || id.y >= H) return;
 
-    uint frameMod4 = (uint)(cacheParams.w + 0.5);
-    uint parity = frameMod4 & 1u;
-    uint py = id.y;
-    uint px = min(id.x * 2u + ((py + parity) & 1u), W - 1u);
-    int2 ipixel = int2(px, py);
+    int2 ipixel = int2(id.xy);
     int2 dims = int2(W, H);
 
     float depth = raw_depth_at(ipixel, dims);
@@ -347,15 +396,22 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     viewDir /= viewLength;
 
     float3 n = surface_normal(ipixel, uv, depth, world, viewDir, dims);
-    float originOffset = max(0.05, viewLength * 0.0055);
+    float originOffset = max(0.06, viewLength * 0.0075);
     float3 origin = world + n * originOffset;
 
-    uint frameIdx = (uint)(rtParams2.w + 0.5);
-    // Checkerboard visits each native pixel every 2 frames -> advance R2 by +1 per visit.
-    float2 reflXi = sample_xi(uint2(ipixel), frameIdx >> 1u, 0u);
     float3 reflDir = reflect(-viewDir, n);
     if (dot(reflDir, n) < 0.02) reflDir = normalize(reflDir + n * 0.15);
-    reflDir = cone_direction(reflDir, rtParams.y, reflXi);
+
+    // FX layer export uses deterministic zero-jitter mirror rays so consuming
+    // shaders (qUINT_ssr, BaBa_SSR, etc.) apply their own smooth roughness blur
+    // without 1-spp Monte Carlo sparkle dots.
+    bool layerOnly = (rtParams3.y < 0.5);
+    if (!layerOnly && rtParams.y > 0.001)
+    {
+        uint frameIdx = (uint)(rtParams2.w + 0.5);
+        float2 reflXi = sample_xi(uint2(ipixel), frameIdx, 0u);
+        reflDir = cone_direction(reflDir, rtParams.y, reflXi);
+    }
 
     float maxRayLen = max(0.5, rtParams3.x);
     bool useWorldCache = rtParams3.z > 0.5;
@@ -367,7 +423,7 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = reflDir;
-    ray.TMin = max(0.015, viewLength * 0.0035);
+    ray.TMin = max(0.025, viewLength * 0.0045);
     ray.TMax = maxRayLen;
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive;
@@ -376,6 +432,64 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
 
     bool hitLive = (qLive.CommittedStatus() == COMMITTED_TRIANGLE_HIT);
     float liveT = hitLive ? qLive.CommittedRayT() : maxRayLen;
+
+    // Coarse 320x180 depth-mesh self-intersection guard: if a grazing ray
+    // immediately skims the originating floor/wall's own coarse triangle,
+    // step past it once so it never paints floor-textured speckles.
+    if (hitLive)
+    {
+        float3 hitWorld0 = origin + reflDir * liveT;
+        float heightAboveSurf = dot(hitWorld0 - world, n);
+        if (liveT < max(0.45, viewLength * 0.045) && heightAboveSurf < max(0.12, viewLength * 0.014))
+        {
+            float skipStep = max(0.08, viewLength * 0.010);
+            RayDesc ray2;
+            ray2.Origin = hitWorld0 + reflDir * skipStep;
+            ray2.Direction = reflDir;
+            ray2.TMin = 0.005;
+            ray2.TMax = max(0.05, maxRayLen - liveT - skipStep);
+            RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qLive2;
+            qLive2.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x01, ray2);
+            qLive2.Proceed();
+            if (qLive2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+            {
+                liveT = liveT + skipStep + qLive2.CommittedRayT();
+            }
+            else
+            {
+                hitLive = false;
+                liveT = maxRayLen;
+            }
+        }
+    }
+
+    // Validate that a live hit actually projects inside ColourTex so border hits
+    // fall through to cached keyframes / voxels / sky instead of black dots.
+    float2 liveHitUv = float2(0.0, 0.0);
+    if (hitLive)
+    {
+        float3 hitWorld = origin + reflDir * liveT;
+        float4 clip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(hitWorld, 1.0));
+        if (clip.w > 1e-6)
+        {
+            float2 ndc = clip.xy / clip.w;
+            float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (huv.x >= 0.002 && huv.x <= 0.998 && huv.y >= 0.002 && huv.y <= 0.998)
+            {
+                liveHitUv = huv;
+            }
+            else
+            {
+                hitLive = false;
+                liveT = maxRayLen;
+            }
+        }
+        else
+        {
+            hitLive = false;
+            liveT = maxRayLen;
+        }
+    }
 
     // Stage 2: World-space off-screen cached keyframes (mask 0x02) with inline
     // free-space carving — searches ONLY [0.005, liveT]!
@@ -445,49 +559,59 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     if (hitCache)
     {
         float3 hitWorld = origin + reflDir * cacheT;
-        KeyframeData kf = Keyframes[cacheSid];
-        float4 clip = mul_rows(kf.vp0, kf.vp1, kf.vp2, kf.vp3, float4(hitWorld, 1.0));
-        if (clip.w > 1e-6)
+        bool sampled = false;
+        // Prefer crisp native live ColourTex if the cached hit is visible on screen
+        // and matches live depth; otherwise sample the frozen world-space keyframe.
+        float4 liveClip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(hitWorld, 1.0));
+        if (liveClip.w > 1e-6)
         {
-            float2 ndc = clip.xy / clip.w;
-            float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0)
+            float2 lndc = liveClip.xy / liveClip.w;
+            float2 luv = float2(lndc.x * 0.5 + 0.5, 0.5 - lndc.y * 0.5);
+            if (luv.x >= 0.01 && luv.x <= 0.99 && luv.y >= 0.01 && luv.y <= 0.99)
             {
-                reflColour = KeyframeColours[NonUniformResourceIndex(cacheSid)].SampleLevel(LinearSampler, huv, 0).rgb;
+                int2 lp = clamp(int2(luv * screenParams.xy), int2(0, 0), dims - 1);
+                float ld = raw_depth_at(lp, dims);
+                float hd = liveClip.z / liveClip.w;
+                if (ld > 2e-5 && abs(hd - ld) <= ld * 0.04 + 0.0005)
+                {
+                    reflColour = ColourTex.SampleLevel(LinearSampler, luv, 0).rgb;
+                    reflConfidence = 0.98;
+                    sampled = true;
+                }
             }
         }
-        reflConfidence = 0.95;
+        if (!sampled)
+        {
+            KeyframeData kf = Keyframes[cacheSid];
+            float4 clip = mul_rows(kf.vp0, kf.vp1, kf.vp2, kf.vp3, float4(hitWorld, 1.0));
+            if (clip.w > 1e-6)
+            {
+                float2 ndc = clip.xy / clip.w;
+                float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+                if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0)
+                {
+                    reflColour = KeyframeColours[NonUniformResourceIndex(cacheSid)].SampleLevel(LinearSampler, huv, 0).rgb;
+                    reflConfidence = 0.95;
+                }
+            }
+        }
     }
     else if (hitLive)
     {
-        float3 hitWorld = origin + reflDir * liveT;
-        float4 clip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(hitWorld, 1.0));
-        if (clip.w > 1e-6)
-        {
-            float2 ndc = clip.xy / clip.w;
-            float2 huv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if (huv.x >= 0.0 && huv.x <= 1.0 && huv.y >= 0.0 && huv.y <= 1.0)
-            {
-                reflColour = ColourTex.SampleLevel(LinearSampler, huv, 0).rgb;
-            }
-        }
+        reflColour = ColourTex.SampleLevel(LinearSampler, liveHitUv, 0).rgb;
         reflConfidence = 1.0;
     }
     else
     {
         // Stage 3: Voxel clipmap + 360-degree completed octahedral sky probe fallback.
-        bool hitVoxel = false;
-        if (useWorldCache)
-        {
-            float4 vox = trace_voxel_grid(origin, reflDir, n, maxRayLen, dims);
-            if (vox.a > 0.25)
-            {
-                reflColour = vox.rgb;
-                reflConfidence = 0.85 * vox.a;
-                hitVoxel = true;
-            }
-        }
-        if (!hitVoxel && useWorldCache && reflDir.y > -0.05)
+        float4 vox = useWorldCache
+            ? trace_voxel_grid(origin, reflDir, n, maxRayLen, dims)
+            : float4(0.0, 0.0, 0.0, 0.0);
+        float voxW = saturate(vox.a * 0.85);
+
+        float3 skyRgb = float3(0.0, 0.0, 0.0);
+        float skyW = 0.0;
+        if (useWorldCache && reflDir.y > -0.05)
         {
             // Only sample the 360-degree octahedral sky probe for upward/horizon
             // rays, and never fall back to per-column top-of-screen colour reads
@@ -495,13 +619,34 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
             // looking steeply up/down before any sky had been observed).
             float4 sky = sample_sky_probe(reflDir);
             float skyHorizMask = smoothstep(-0.05, 0.20, reflDir.y);
-            float skyConf = sky.a * skyHorizMask;
-            if (skyConf > 0.01)
-            {
-                reflColour = sky.rgb;
-                reflConfidence = skyConf;
-            }
+            skyW = sky.a * skyHorizMask;
+            skyRgb = sky.rgb;
         }
+
+        // Smooth over-blend between voxel fringe and sky probe eliminates binary
+        // threshold speckles at voxel boundaries.
+        float totalW = voxW + skyW * (1.0 - voxW);
+        if (totalW > 0.01)
+        {
+            reflColour = (vox.rgb * voxW + skyRgb * (skyW * (1.0 - voxW))) / totalW;
+            reflConfidence = totalW;
+        }
+    }
+
+    if (layerOnly && reflConfidence > 0.0)
+    {
+        // Suppress wild stray dots on jagged 1px hair/foliage/grass silhouettes
+        // (sharply non-planar on BOTH H and V axes) while preserving smooth floors,
+        // walls, glass, and straight floor-wall corners at full 1.0 confidence.
+        float dL = raw_depth_at(ipixel + int2(-1, 0), dims);
+        float dR = raw_depth_at(ipixel + int2(1, 0), dims);
+        float dU = raw_depth_at(ipixel + int2(0, -1), dims);
+        float dD = raw_depth_at(ipixel + int2(0, 1), dims);
+        float invD = 1.0 / max(depth, 1e-5);
+        float curH = (dL > 1e-6 && dR > 1e-6) ? abs((dL + dR) - 2.0 * depth) * invD : 1.0;
+        float curV = (dU > 1e-6 && dD > 1e-6) ? abs((dU + dD) - 2.0 * depth) * invD : 1.0;
+        float jagged = min(curH, curV);
+        reflConfidence *= (1.0 - smoothstep(0.04, 0.14, jagged));
     }
 
     RawReflOut[id.xy] = float4(max(reflColour, float3(0.0, 0.0, 0.0)), saturate(reflConfidence));
@@ -692,16 +837,36 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     if (viewLen > 1e-5) viewDir /= viewLen;
     else viewDir = float3(0.0, 0.0, 1.0);
 
-    float3 pL = sDepth[cy][cx - 1u] > 1e-6 ? sWorld[cy][cx - 1u] : world;
-    float3 pR = sDepth[cy][cx + 1u] > 1e-6 ? sWorld[cy][cx + 1u] : world;
-    float3 pU = sDepth[cy - 1u][cx] > 1e-6 ? sWorld[cy - 1u][cx] : world;
-    float3 pD = sDepth[cy + 1u][cx] > 1e-6 ? sWorld[cy + 1u][cx] : world;
-    float3 dxL = world - pL;
-    float3 dxR = pR - world;
-    float3 dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
-    float3 dyU = world - pU;
-    float3 dyD = pD - world;
-    float3 dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
+    float dL = sDepth[cy][cx - 1u];
+    float dR = sDepth[cy][cx + 1u];
+    float dU = sDepth[cy - 1u][cx];
+    float dD = sDepth[cy + 1u][cx];
+    float3 pL = dL > 1e-6 ? sWorld[cy][cx - 1u] : world;
+    float3 pR = dR > 1e-6 ? sWorld[cy][cx + 1u] : world;
+    float3 pU = dU > 1e-6 ? sWorld[cy - 1u][cx] : world;
+    float3 pD = dD > 1e-6 ? sWorld[cy + 1u][cx] : world;
+    float3 dx;
+    if (dL > 1e-6 && dR > 1e-6 && abs((dL + dR) - 2.0 * depth) <= 0.008 * depth)
+    {
+        dx = (pR - pL) * 0.5;
+    }
+    else
+    {
+        float3 dxL = world - pL;
+        float3 dxR = pR - world;
+        dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
+    }
+    float3 dy;
+    if (dU > 1e-6 && dD > 1e-6 && abs((dU + dD) - 2.0 * depth) <= 0.008 * depth)
+    {
+        dy = (pD - pU) * 0.5;
+    }
+    else
+    {
+        float3 dyU = world - pU;
+        float3 dyD = pD - world;
+        dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
+    }
     float3 n0 = cross(dy, dx);
     float nLen = length(n0);
     if (nLen < 1e-6) n0 = viewDir;
@@ -712,96 +877,117 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     }
 
     uint frameMod4 = (uint)(cacheParams.w + 0.5) & 3u;
-    uint parity = frameMod4 & 1u;
-    bool isTraced = (((uint)pixel.x & 1u) == (((uint)pixel.y + parity) & 1u));
-    int reflMaxX = ((dims.x + 1) >> 1) - 1;
-    int reflMaxY = dims.y - 1;
-
-    float roughness = saturate(rtParams.y);
-    float spatialScale = lerp(0.35, 1.0, saturate(roughness * 2.5));
+    float roughness = layerOnly ? 0.0 : saturate(rtParams.y);
     float invDepth = 1.0 / max(depth, 1e-5);
 
-    // --- 1. Edge-Aware Checkerboard Reflection Reconstruction & Variance Bounds ---
+    // --- 1. Full-Res Hit-Weighted 3x3 Bilateral Filter + Zero-Blur RCRS Despeckle ---
+    // Separates hit-weighted colour (w * r.a) from confidence (w) so miss neighbors
+    // never darken boundary colours before premultiplication, and clamps isolated
+    // 1-pixel outlier dots/pinholes to their depth-similar 8-neighbor envelope.
     float4 filtRefl = float4(0.0, 0.0, 0.0, 0.0);
     float3 reflM1 = float3(0.0, 0.0, 0.0);
     float3 reflM2 = float3(0.0, 0.0, 0.0);
     float reflStatCount = 0.0;
 
-    if (wantRefl && isTraced)
+    if (wantRefl)
     {
-        float4 centerRefl = RawReflTex.Load(int3(clamp(pixel.x >> 1, 0, reflMaxX), pixel.y, 0));
-        float4 sumRefl = centerRefl;
-        float wSum = 1.0;
-        reflM1 = centerRefl.rgb;
-        reflM2 = centerRefl.rgb * centerRefl.rgb;
-        reflStatCount = 1.0;
+        float4 centerRaw = RawReflTex.Load(int3(pixel, 0));
 
-        // 4 traced diagonal neighbors inside the 10x10 LDS tile!
-        static const int2 kDiag[4] = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
+        float3 nbrColorMin = float3(1e9, 1e9, 1e9);
+        float3 nbrColorMax = float3(-1e9, -1e9, -1e9);
+        float nbrAlphaMin = 1e9;
+        float nbrAlphaMax = -1e9;
+        int nbrCount = 0;
+        int nbrHitCount = 0;
+
+        float3 nbrColorSum = float3(0.0, 0.0, 0.0);
+        float nbrColorWSum = 0.0;
+        float nbrAlphaSum = 0.0;
+        float nbrAlphaWSum = 0.0;
+
+        static const int2 kNbr8[8] = {
+            int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+            int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1)
+        };
+        static const float kSpatialW[8] = {
+            0.35, 0.35, 0.35, 0.35,
+            0.20, 0.20, 0.20, 0.20
+        };
+        float nbrBlendScale = lerp(0.32, 1.0, saturate(roughness * 3.0));
+
         [unroll]
-        for (int i = 0; i < 4; ++i)
+        for (int i = 0; i < 8; ++i)
         {
-            int2 np = clamp(pixel + kDiag[i], int2(0, 0), dims - 1);
-            float nd = sDepth[cy + kDiag[i].y][cx + kDiag[i].x];
+            int2 np = clamp(pixel + kNbr8[i], int2(0, 0), dims - 1);
+            float nd = sDepth[cy + kNbr8[i].y][cx + kNbr8[i].x];
             if (nd <= 1e-6) continue;
             float relDiff = abs(nd - depth) * invDepth;
-            if (relDiff > 0.06) continue;
-            float4 r = RawReflTex.Load(int3(clamp(np.x >> 1, 0, reflMaxX), np.y, 0));
-            reflM1 += r.rgb;
-            reflM2 += r.rgb * r.rgb;
-            reflStatCount += 1.0;
-            float w = exp(-relDiff * 35.0) * 0.50 * spatialScale;
-            sumRefl += r * w;
-            wSum += w;
-        }
-        filtRefl = sumRefl / wSum;
-    }
-    else if (wantRefl)
-    {
-        // All 4 immediate cardinal neighbors (L, R, U, D) were traced this frame!
-        static const int2 kCard[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
-        float4 sumRefl = float4(0.0, 0.0, 0.0, 0.0);
-        float wSum = 0.0;
-        float4 fallbackRefl = float4(0.0, 0.0, 0.0, 0.0);
-        float bestRelDiff = 1e9;
+            if (relDiff > 0.05) continue;
 
-        [unroll]
-        for (int i = 0; i < 4; ++i)
-        {
-            int2 np = clamp(pixel + kCard[i], int2(0, 0), dims - 1);
-            float nd = sDepth[cy + kCard[i].y][cx + kCard[i].x];
-            float4 r = RawReflTex.Load(int3(clamp(np.x >> 1, 0, reflMaxX), np.y, 0));
-            float relDiff = (nd > 1e-6) ? (abs(nd - depth) * invDepth) : 10.0;
-            if (relDiff < bestRelDiff)
+            float4 r = RawReflTex.Load(int3(np, 0));
+            float w = exp(-relDiff * 40.0) * kSpatialW[i] * nbrBlendScale;
+            nbrAlphaSum += r.a * w;
+            nbrAlphaWSum += w;
+            nbrAlphaMin = min(nbrAlphaMin, r.a);
+            nbrAlphaMax = max(nbrAlphaMax, r.a);
+            nbrCount++;
+
+            if (r.a > 0.05)
             {
-                bestRelDiff = relDiff;
-                fallbackRefl = r;
+                float cw = w * r.a;
+                nbrColorSum += r.rgb * cw;
+                nbrColorWSum += cw;
+                nbrColorMin = min(nbrColorMin, r.rgb);
+                nbrColorMax = max(nbrColorMax, r.rgb);
+                reflM1 += r.rgb;
+                reflM2 += r.rgb * r.rgb;
+                reflStatCount += 1.0;
+                nbrHitCount++;
             }
-            if (nd <= 1e-6 || relDiff > 0.08) continue;
-            reflM1 += r.rgb;
-            reflM2 += r.rgb * r.rgb;
+        }
+
+        // Zero-blur RCRS despeckle: kills isolated 1-pixel bright/dark fireflies
+        // and 1-pixel miss pinholes while leaving every real 2px+ edge untouched.
+        float cleanA = centerRaw.a;
+        float3 cleanRgb = centerRaw.rgb;
+        if (nbrCount >= 3)
+        {
+            cleanA = clamp(cleanA, nbrAlphaMin, nbrAlphaMax);
+            if (nbrHitCount >= 3)
+            {
+                if (centerRaw.a > 0.05)
+                {
+                    cleanRgb = clamp(cleanRgb, nbrColorMin, nbrColorMax);
+                }
+                else if (cleanA > 0.05 && nbrColorWSum > 1e-4)
+                {
+                    // Closed a 1-pixel pinhole: adopt the smooth neighbor hit colour.
+                    cleanRgb = nbrColorSum / nbrColorWSum;
+                }
+            }
+        }
+
+        if (cleanA > 0.05)
+        {
+            reflM1 += cleanRgb;
+            reflM2 += cleanRgb * cleanRgb;
             reflStatCount += 1.0;
-            float w = exp(-relDiff * 35.0);
-            sumRefl += r * w;
-            wSum += w;
         }
-        if (wSum > 1e-4)
-        {
-            filtRefl = sumRefl / wSum;
-        }
-        else
-        {
-            filtRefl = fallbackRefl;
-            reflM1 = fallbackRefl.rgb;
-            reflM2 = fallbackRefl.rgb * fallbackRefl.rgb;
-            reflStatCount = 1.0;
-        }
+
+        float totalAlphaW = 1.0 + nbrAlphaWSum;
+        filtRefl.a = (cleanA + nbrAlphaSum) / totalAlphaW;
+
+        float centerColorW = cleanA;
+        float totalColorW = centerColorW + nbrColorWSum;
+        filtRefl.rgb = (totalColorW > 1e-4)
+            ? ((cleanRgb * centerColorW + nbrColorSum) / totalColorW)
+            : float3(0.0, 0.0, 0.0);
     }
 
     float3 reflMean = reflM1 / max(reflStatCount, 1.0);
     float3 reflStd = sqrt(max(float3(0.0, 0.0, 0.0), reflM2 / max(reflStatCount, 1.0) - reflMean * reflMean));
 
-    // --- 2. 3x3 Depth-Aware Gaussian Bilateral Half-Res GI/AO Upsample ---
+    // --- 2. 3x3 Depth-Aware Gaussian Bilateral Half-Res GI/AO Upsample + RCRS ---
     float4 filtGiAo = float4(0.0, 0.0, 0.0, 1.0);
     float4 giMean = float4(0.0, 0.0, 0.0, 1.0);
     float4 giStd = float4(0.0, 0.0, 0.0, 0.0);
@@ -841,8 +1027,8 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
                 }
                 if (hd <= 1e-6 || relDiff > 0.07) continue;
                 float2 delta = float2(pixel - fullSrc);
-                float spatialW = exp(-dot(delta, delta) * 0.14);
-                float w = spatialW * exp(-relDiff * 45.0);
+                float spatialW = exp(-dot(delta, delta) * 0.09);
+                float w = spatialW * exp(-relDiff * 40.0);
                 sumGiAo += g * w;
                 wGiSum += w;
                 giM1 += g;
@@ -865,7 +1051,7 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         giStd = sqrt(max(float4(0.0, 0.0, 0.0, 0.0), giM2 / max(giStatCount, 1.0) - giMean * giMean));
     }
 
-    // --- 3. Variance-Clamped Motion-Vector Temporal Accumulation (Full-Res History!) ---
+    // --- 3. Hit-Aware Motion-Vector Temporal Accumulation (Full-Res History!) ---
     float4 finalRefl = filtRefl;
     float4 finalGiAo = filtGiAo;
     if (rtParams2.z < 0.5 && rtParams2.y > 0.001)
@@ -883,22 +1069,32 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
                 float4 hGiAo = HistGiAoRead.SampleLevel(LinearSampler, prevUV, 0);
                 if (hRefl.r == hRefl.r && hGiAo.r == hGiAo.r)
                 {
-                    float3 reflExtent = max(reflStd * 1.75, float3(0.04, 0.04, 0.04));
-                    float4 giExtent = max(giStd * 2.0, float4(0.06, 0.06, 0.06, 0.16));
-                    float3 clampedRefl = clamp(hRefl.rgb, reflMean - reflExtent, reflMean + reflExtent);
-                    float4 clampedGiAo = clamp(hGiAo, giMean - giExtent, giMean + giExtent);
                     float motionAtten = saturate(1.0 - length(motion) * 3.5);
                     float depthConf = saturate(1.0 - depthMatch * 6.0);
                     float baseBlend = saturate(rtParams2.y) * motionAtten * depthConf;
-                    // On untraced checkerboard pixels with valid unoccluded history, preserve
-                    // the exact native pixel ray traced here 1 frame ago (eliminating even/odd
-                    // sharpness mismatch and vertical 2px stipple!).
-                    float reflBlend = isTraced
-                        ? baseBlend
-                        : min(0.95, baseBlend + 0.10 * motionAtten * depthConf);
-                    finalRefl.rgb = lerp(filtRefl.rgb, clampedRefl, reflBlend);
-                    finalRefl.a = lerp(filtRefl.a, hRefl.a, reflBlend);
-                    finalGiAo = lerp(filtGiAo, clampedGiAo, min(0.92, baseBlend + 0.06 * motionAtten * depthConf));
+
+                    if (wantRefl)
+                    {
+                        finalRefl.a = lerp(filtRefl.a, hRefl.a, baseBlend);
+                        if (filtRefl.a > 0.05 && hRefl.a > 0.05)
+                        {
+                            float3 reflExtent = max(reflStd * 1.65, float3(0.035, 0.035, 0.035));
+                            float3 clampedRefl = clamp(hRefl.rgb, reflMean - reflExtent, reflMean + reflExtent);
+                            finalRefl.rgb = lerp(filtRefl.rgb, clampedRefl, baseBlend);
+                        }
+                        else if (hRefl.a > 0.05 && finalRefl.a > 0.05)
+                        {
+                            // Keep history colour while alpha fades out cleanly (no black fade dots).
+                            finalRefl.rgb = hRefl.rgb;
+                        }
+                    }
+
+                    if (wantGiAo)
+                    {
+                        float4 giExtent = max(giStd * 1.85, float4(0.05, 0.05, 0.05, 0.14));
+                        float4 clampedGiAo = clamp(hGiAo, giMean - giExtent, giMean + giExtent);
+                        finalGiAo = lerp(filtGiAo, clampedGiAo, min(0.94, baseBlend + 0.08 * motionAtten * depthConf));
+                    }
                 }
             }
         }
@@ -909,13 +1105,14 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
 
     if (layerOnly)
     {
-        // Hardware DXR layer export for installed FX shaders:
+        // Hardware DXR layer export for installed FX shaders (R16G16B16A16_FLOAT):
         //   RAYTRACE (u0): premultiplied reflection colour in RGB, hit confidence in A.
         //   RAYTRACE_GI (u4): 1-bounce diffuse GI radiance in RGB, contact AO in A.
         // Each consuming FX shader applies its own Fresnel, roughness, intensity, and masking.
         if (wantRefl)
         {
             float alpha = saturate(finalRefl.a);
+            if (alpha < 0.02) alpha = 0.0;
             OutputUav[pixel] = float4(saturate(finalRefl.rgb) * alpha, alpha);
         }
         if (wantGiAo)

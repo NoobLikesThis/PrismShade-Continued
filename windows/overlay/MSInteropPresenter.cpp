@@ -1086,9 +1086,9 @@ bool InteropPresenter::ensure_standalone_dlaa_slot()
        || !make_shared_tex(standalone_.depth, standalone_.depth11, kDepthFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
        || !make_shared_tex(standalone_.out, standalone_.out11, kFormat,
              D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-       || !make_shared_tex(standalone_.rtLayer, standalone_.rtLayer11, kFormat,
+       || !make_shared_tex(standalone_.rtLayer, standalone_.rtLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
              D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-       || !make_shared_tex(standalone_.rtGiLayer, standalone_.rtGiLayer11, kFormat,
+       || !make_shared_tex(standalone_.rtGiLayer, standalone_.rtGiLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
              D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
       release_standalone_dlaa_slot();
       return false;

@@ -1854,7 +1854,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      if (hardwareRayTracingWanted && renderer->raytracing_available()) {
                         float rtSettings[9]{};
                         rtSettings[0] = 1.0f;    // reflectionStrength
-                        rtSettings[1] = 0.10f;   // roughness
+                        rtSettings[1] = 0.0f;    // roughness (zero-jitter mirror rays; installed FX apply their own blur)
                         rtSettings[2] = 12.0f;   // aoRadius
                         rtSettings[3] = 0.55f;   // aoStrength
                         rtSettings[4] = 0.30f;   // giStrength

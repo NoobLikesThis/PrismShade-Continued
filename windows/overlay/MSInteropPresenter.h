@@ -86,7 +86,7 @@ public:
       const CameraState *currentCamera = nullptr;
       const CameraState *previousCamera = nullptr;
       bool hasPreviousCamera = false;
-      // Optional live slider settings from PrismShadeRayTracing.fx (9 floats).
+      // Optional hardware ray tracing tuning parameters (9 floats).
       bool hasRayTracingSettings = false;
       float rtReflectionStrength = 1.0f;
       float rtRoughness = 0.10f;

@@ -390,13 +390,19 @@ if (Test-Path $shaders) {
     throw "no prismshade-shaders beside the kit at $shaders; the distribution would have no effect library"
 }
 # Repository starter effects are the source of truth for the root shaders;
-# overlay them on the kit so a new built-in effect (ray tracing) ships even when
-# the developer kit folder predates it.
+# overlay them on the kit so starter effects always match the repo, and strip
+# removed built-in effects (such as the deprecated PrismShadeRayTracing.fx)
+# even if a stale copy still sits in $kitSource.
 $assetShaders = Join-Path $root "windows/assets/prismshade-shaders/Shaders"
 if (Test-Path $assetShaders) {
     $stagedShaders = Join-Path $staging "prismshade-shaders/Shaders"
     New-Item -ItemType Directory -Force -Path $stagedShaders | Out-Null
     Get-ChildItem $assetShaders -File -Filter "*.fx" | Copy-Item -Destination $stagedShaders -Force
+}
+$retiredShaders = Get-ChildItem $staging -Recurse -File -Filter "PrismShadeRayTracing.fx" -ErrorAction SilentlyContinue
+foreach ($file in $retiredShaders) {
+    Remove-Item $file.FullName -Force
+    Write-Host "  removed retired shader from package: $($file.FullName.Substring($staging.Length + 1))"
 }
 
 # The shipped PrismShadeEngine.ini names .\fonts\Jua-Latin.ttf; keep the font folder
@@ -511,7 +517,7 @@ $kitRequired = @($wanted) + @(
     "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx")
 & $python @pythonArgs (Join-Path $root "tools/verify_distribution.py") $staging `
     --require ($kitRequired -join ",") `
-    --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa" `
+    --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa,*PrismShadeRayTracing.fx" `
     --build-id "spoofed-$version" `
     --manifest (Join-Path $destination "kit-manifest.json")
 if ($LASTEXITCODE -ne 0) { throw "verify_distribution failed for the assembled kit" }

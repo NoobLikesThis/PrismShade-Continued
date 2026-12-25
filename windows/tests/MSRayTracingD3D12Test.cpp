@@ -1138,6 +1138,109 @@ int main(int argc, char **argv)
          "steep look-down without observed sky does not smear top-row rainbow streaks onto floor");
    }
 
+   // --- Grain / single-pixel dot regression test on FX layer export ---
+   // Renders the smooth room floor + red wall in FX layer export mode (raytraceLayerMask = 1,
+   // roughness = 0.0) and measures the maximum single-pixel spike relative to its 4 cardinal
+   // neighbors across the reflected floor interior. Any checkerboard stipple, white-noise cone
+   // dot, self-intersection speckle, or unpremultiply dot would fail this check.
+   {
+      float forward[3] = {-camera.back[0], -camera.back[1], -camera.back[2]};
+      for (UINT f = 0; f < 3; ++f) {
+         allocator->Reset();
+         list->Reset(allocator.Get(), nullptr);
+         D3D12_RESOURCE_BARRIER toUav{};
+         toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         toUav.Transition.pResource = outputTex.Get();
+         toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+         toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         list->ResourceBarrier(1, &toUav);
+
+         RayTracingFrameParams grainParams{};
+         grainParams.width = kWidth;
+         grainParams.height = kHeight;
+         grainParams.camera.invViewProj = camera.inv_view_proj;
+         grainParams.camera.viewProj = camera.view_proj;
+         grainParams.camera.cameraPosition = camera.position;
+         grainParams.camera.cameraForward = forward;
+         grainParams.reset = (f == 0);
+         grainParams.frameIndex = 30 + f;
+         grainParams.reflectionStrength = 1.0f;
+         grainParams.roughness = 0.0f;
+         grainParams.aoStrength = 0.0f;
+         grainParams.giStrength = 0.0f;
+         grainParams.temporalBlend = 0.85f;
+         grainParams.worldCacheEnabled = true;
+         grainParams.raytraceLayerMask = 1u;
+         const bool ran = renderer.render(list.Get(), colourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+            depthTex.Get(), motionTex.Get(), outputTex.Get(), grainParams);
+         if (f == 0) check(ran, "grain-check FX layer DXR frame dispatched");
+
+         D3D12_RESOURCE_BARRIER toCopy = toUav;
+         toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         list->ResourceBarrier(1, &toCopy);
+         D3D12_TEXTURE_COPY_LOCATION src{};
+         src.pResource = outputTex.Get();
+         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_TEXTURE_COPY_LOCATION dst{};
+         dst.pResource = readback.Get();
+         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+         dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         dst.PlacedFootprint.Footprint.Width = kWidth;
+         dst.PlacedFootprint.Footprint.Height = kHeight;
+         dst.PlacedFootprint.Footprint.Depth = 1;
+         dst.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+         D3D12_RESOURCE_BARRIER backCommon = toUav;
+         backCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         backCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+         list->ResourceBarrier(1, &backCommon);
+         list->Close();
+         ID3D12CommandList *lists[] = {list.Get()};
+         queue->ExecuteCommandLists(1, lists);
+         wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+      }
+
+      void *mapped = nullptr;
+      if (SUCCEEDED(readback->Map(0, nullptr, &mapped))) {
+         std::memcpy(outputBytes.data(), mapped, outputBytes.size());
+         readback->Unmap(0, nullptr);
+      }
+      double maxSpike = 0.0;
+      double sumSpike = 0.0;
+      double avgRed = 0.0;
+      double avgAlpha = 0.0;
+      size_t samples = 0;
+      // Floor begins at y = 78.6% (sFloor < sWall = 2.5); sample strictly inside the
+      // reflected floor interior (y = 82%..95%) away from the wall/floor seam.
+      for (UINT y = kHeight * 82 / 100; y < kHeight * 95 / 100; ++y) {
+         for (UINT x = kWidth * 20 / 100; x < kWidth * 80 / 100; ++x) {
+            auto at = [&](UINT px, UINT py, int c) -> double {
+               return static_cast<double>(outputBytes[static_cast<size_t>(py) * kRowPitch + static_cast<size_t>(px) * 4 + c]);
+            };
+            double pxSpike = 0.0;
+            for (int c = 0; c < 4; ++c) {
+               const double avgNbr = 0.25 * (at(x - 1, y, c) + at(x + 1, y, c) + at(x, y - 1, c) + at(x, y + 1, c));
+               pxSpike = std::max(pxSpike, std::fabs(at(x, y, c) - avgNbr));
+            }
+            maxSpike = std::max(maxSpike, pxSpike);
+            sumSpike += pxSpike;
+            avgRed += at(x, y, 0);
+            avgAlpha += at(x, y, 3);
+            ++samples;
+         }
+      }
+      const double meanSpike = sumSpike / std::max<size_t>(1, samples);
+      const double meanRed = avgRed / std::max<size_t>(1, samples);
+      const double meanAlpha = avgAlpha / std::max<size_t>(1, samples);
+      std::printf("info fx-layer-smoothness avgRed=%.1f avgAlpha=%.1f meanSpike=%.3f maxSpike=%.2f\n",
+         meanRed, meanAlpha, meanSpike, maxSpike);
+      check(meanRed > 150.0 && meanAlpha > 240.0, "FX reflection layer captures smooth bright red wall reflection");
+      check(meanSpike < 1.5 && maxSpike < 8.0,
+         "FX reflection layer has zero checkerboard stipple or single-pixel dot grain");
+   }
+
    dump_debug_messages(device.Get());
    check(failures == 0, "hardware ray tracing control passed");
    return failures == 0 ? 0 : 1;

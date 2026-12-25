@@ -219,8 +219,9 @@ void BuildIndices(uint3 id : SV_DispatchThreadID)
         float minView = min(min(w00, w10), min(w01, w11));
         float maxView = max(max(w00, w10), max(w01, w11));
         // Tight discontinuity cutoff eliminates rubber-sheet vertical ribbons
-        // connecting foreground avatars/hair/limbs to background walls and floor.
-        valid = maxView <= minView * 1.05 + 0.08;
+        // connecting foreground avatars/hair/limbs to background walls and floor,
+        // while keeping grazing walls and floors crack-free.
+        valid = maxView <= minView * 1.12 + 0.12;
     }
     if (valid)
     {
@@ -1177,7 +1178,7 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    release_size_resources();
    width_ = width;
    height_ = height;
-   reflWidth_ = std::max(1u, (width + 1u) / 2u);
+   reflWidth_ = width;
    reflHeight_ = height;
    giWidth_ = std::max(1u, (width + 1u) / 2u);
    giHeight_ = std::max(1u, (height + 1u) / 2u);
@@ -1581,11 +1582,13 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    const bool wantRefl = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 1u) != 0u);
    const bool wantGiAo = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 2u) != 0u);
    ID3D12Resource *giDest = (giOutput != nullptr) ? giOutput : output;
-   write_tex2d_uav(kSlotCsOutputUav, output, DXGI_FORMAT_R8G8B8A8_UNORM);
+   const DXGI_FORMAT outFormat = output->GetDesc().Format;
+   const DXGI_FORMAT giFormat = giDest->GetDesc().Format;
+   write_tex2d_uav(kSlotCsOutputUav, output, outFormat);
    write_tex2d_uav(kSlotCsHistReflW, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsHistGiAoW, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsPrevDepthW, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
-   write_tex2d_uav(kSlotCsGiOutUav, giDest, DXGI_FORMAT_R8G8B8A8_UNORM);
+   write_tex2d_uav(kSlotCsGiOutUav, giDest, giFormat);
 
    // Compute Keyframe Copy UAV (34..38; fill 35..38 with valid dummy UAVs for Debug Layer)
    write_tex2d_uav(kSlotCsKeyframeCopyUav, liveKf.colourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
