@@ -18,9 +18,11 @@ The current architecture at commit `060cb4e` (2026-12-20) is in
 - The own DXGI proxy/engine module (`PrismShadeEngine.dll`, also shipped as kit
   `dxgi.dll`) runs the Direct3D 11 FX engine in the overlay process. `PrismShade.addon`
   is loaded by that module as the in-overlay menu; no PrismShade installation is needed.
-- Frame generation uses the own-engine manual post-FX path (two processed post-FX
-  targets cross-faded 50/50, 2x cap); output scaling is sharpen-only at the game window
-  size.
+- Frame generation runs through the D3D12 interop presenter (`MSInteropPresenter`) with
+  NVIDIA DLSS-G (Streamline) and AMD FidelityFX FSR 3.1 backends (up to 3× generation)
+  plus DLAA/DLSS/FSR upscaling and DXR 1.1 hardware ray tracing (`MSRayTracing`) for
+  world-cached reflections and GI/AO. The legacy manual D3D11 post-FX 50/50 cross-fade
+  remains as the non-interop fallback.
 - Pairing: live measurement at `2d1deb0` found colour/depth offset; `3fe34be` adds
   rotating-wrapper parked-depth pairing (`pair=delayed`, guarded). No live `pair-align`
   measurement after `3fe34be` is recorded here.
@@ -78,13 +80,12 @@ ctest --test-dir out/windows-x64 -C Release --output-on-failure
 py -3 tools/verify_repository.py --root .
 ```
 
-The MSVC Windows CTest set currently has 44 entries (40 from `windows/CMakeLists.txt`
-excluding the MinGW-only capture-dispatch test, plus 4 engine tests) with
-`BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=ON`; 42 with the pipe publisher
-off (`prismshade_runtime_host` and `prismshade_windows_capture_preflight_control` are
-guarded). Eight `windows_*_control` tests need an elevated shell (Win32 error 740 when
-run unelevated). The standalone engine build has 4 tests of its own. Old 21/22/39 counts in
-historical docs are stale. The engine README is
+The MSVC Windows CTest set currently has 49 entries (44 from `windows/CMakeLists.txt`
+excluding the MinGW-only capture-dispatch test, plus 5 engine tests including
+`fx_raytracing`) with `BUILD_TESTING=ON` and `PRISMSHADE_ALLOW_PIPE_PUBLISHER=OFF` (42
+pass in a non-elevated shell; 7 `windows_*_control` tests require an elevated shell and
+return Win32 error 740 when run unelevated). Old 21/22/39/44 counts in historical docs are
+stale. The engine README is
 [windows/engine/README.md](windows/engine/README.md). Binaries land in
 `out/windows-x64/artifacts/`; the test kit is `out/PrismShade-Windows-Test-x64.zip`; the
 current single-file give-out is built by `tools/build-spoofed.ps1` into `out/spoofed/`.
@@ -100,6 +101,8 @@ Signing uses a certificate thumbprint from the user's store, never a PFX export.
 
 ## Documentation
 
+- [docs/PERFORMANCE_AUDIT.md](docs/PERFORMANCE_AUDIT.md) -
+  complete performance engineering audit, optimizations, benchmarks, and validation
 - [docs/ARCHITECTURE-2026-12-19-new-engine.md](docs/ARCHITECTURE-2026-12-19-new-engine.md) -
   current end-to-end architecture, pairing, frame generation, engine, menu, offsets and build
 - [windows/TESTING.md](windows/TESTING.md) - setup, diagnostics and tester controls

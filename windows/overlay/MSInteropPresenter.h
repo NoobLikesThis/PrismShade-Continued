@@ -76,6 +76,7 @@ public:
       bool reset = false;
       bool hasDepth = false;
       bool menuOpen = false;
+      bool uiHasContent = true;
       bool frameGenEnabled = true;
       bool dlaaEnabled = false;
       UpscaleMode upscaleMode = UpscaleMode::Off;
@@ -111,6 +112,7 @@ public:
 
    UINT width() const { return width_; }
    UINT height() const { return height_; }
+   int current_slot() const { return currentSlot_; }
    const char *backend_name() const;
    FrameGenMode requested_mode() const { return requestedMode_; }
    bool frame_gen_backend_active() const { return backend_ && backend_->is_frame_gen(); }
@@ -136,7 +138,8 @@ public:
    bool raytracing_supported() const;
    const char *raytracing_status() const;
    UINT raytracing_keyframes() const;
-   bool begin_standalone_raytracing(StandaloneDlaaView &view);
+   bool begin_standalone_raytracing(StandaloneDlaaView &view,
+      bool needOut = true, bool needRtLayer = true, bool needRtGiLayer = true);
    bool finish_standalone_raytracing(const PresentParams &params);
    // Fused single-submission D3D12 pass: evaluates NativeAA DLAA/FSR into dlaaOutput_
    // and immediately runs Hardware DXR writing straight into standalone_.out with zero
@@ -224,7 +227,8 @@ private:
       bool inFlight = false;
    };
    StandaloneDlaaSlot standalone_{};
-   bool ensure_standalone_dlaa_slot();
+   bool ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer, bool needRtGiLayer);
+   bool ensure_dlaa_output();
    void release_standalone_dlaa_slot();
 
    Microsoft::WRL::ComPtr<ID3D11Device> device_;

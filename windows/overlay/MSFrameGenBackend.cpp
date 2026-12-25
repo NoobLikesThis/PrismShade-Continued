@@ -851,6 +851,14 @@ public:
    {
       width_ = width;
       height_ = height;
+      if (deviceReady_ && api_.slReflexSetOptions != nullptr) {
+         sl::ReflexOptions reflexOpts{};
+         reflexOpts.mode = sl::ReflexMode::eLowLatencyWithBoost;
+         reflexOpts.frameLimitUs = 0;
+         (void)api_.slReflexSetOptions(reflexOpts);
+      }
+      consecutiveNoGen_ = 0;
+      lastActualPresented_ = 1;
       return true;
    }
 
@@ -943,6 +951,7 @@ public:
          return true;
       }
       generatingThisFrame_ = false;
+      consecutiveNoGen_ = 0;
       return false;
    }
 
@@ -1130,9 +1139,20 @@ public:
             inputsCompletionValue_ = state.lastPresentInputsProcessingCompletionFenceValue;
             const std::uint32_t presented = state.numFramesActuallyPresented > 0
                ? state.numFramesActuallyPresented : 1u;
+            lastActualPresented_ = presented;
             presentedFrames_ += presented;
             if (presented > 1u) {
                generatedFrames_ += (presented - 1u);
+               consecutiveNoGen_ = 0;
+            } else if (generatingThisFrame_) {
+               if (consecutiveNoGen_ < 100u) ++consecutiveNoGen_;
+            }
+            if (state.status != sl::DLSSGStatus::eOk) {
+               generatingThisFrame_ = false;
+            } else if (generatingThisFrame_ && consecutiveNoGen_ >= 4u) {
+               // DLSS-G accepted options but silently bypassed interpolation
+               // (e.g. driver/HAGS/DWM suppression); stop reporting active gen.
+               generatingThisFrame_ = false;
             }
             return;
          }
@@ -1184,7 +1204,9 @@ public:
       out.generatingThisFrame = generatingThisFrame_;
       out.dlaaSupported = dlaaSupported_;
       out.dlaaActiveThisFrame = dlaaActiveThisFrame_ || standaloneDlaaActive_;
-      out.multiplier = generatingThisFrame_ ? (currentNumToGenerate_ + 1u) : 1u;
+      out.multiplier = generatingThisFrame_
+         ? (lastActualPresented_ > 1u ? lastActualPresented_ : (currentNumToGenerate_ + 1u))
+         : 1u;
       out.maxFramesToGenerate = maxFramesToGenerate_;
       out.lastStatus = lastStatus_;
       out.realFrames = realFrames_;
@@ -1234,6 +1256,8 @@ private:
    bool vsyncSupported_ = false;
    std::uint32_t maxFramesToGenerate_ = 0;
    std::uint32_t currentNumToGenerate_ = 1;
+   std::uint32_t lastActualPresented_ = 1;
+   std::uint32_t consecutiveNoGen_ = 0;
    std::uint32_t lastStatus_ = 0;
    std::uint64_t realFrames_ = 0;
    std::uint64_t presentedFrames_ = 0;
@@ -1545,7 +1569,11 @@ public:
 
       const ffxReturnCode_t prepRes = api_.ffxDispatch(&fgContext_, &prep.header);
       lastStatus_ = prepRes;
-      configure_fg(prepRes == FFX_API_RETURN_OK, id);
+      const bool ok = (prepRes == FFX_API_RETURN_OK) && configure_fg(true, id);
+      if (!ok) {
+         generatingThisFrame_ = false;
+         (void)configure_fg(false, id);
+      }
    }
 
    bool evaluate_dlaa(ID3D12GraphicsCommandList *list, const FrameGenFrameInput &input,
@@ -1567,6 +1595,17 @@ public:
       if (!SUCCEEDED(presentResult)) return;
       ++realFrames_;
       ++presentedFrames_;
+      if (generatingThisFrame_) {
+         if (generatedFrames_ > lastGeneratedBeforePresent_) {
+            consecutiveNoGen_ = 0;
+         } else {
+            if (consecutiveNoGen_ < 100u) ++consecutiveNoGen_;
+            if (consecutiveNoGen_ >= 4u) generatingThisFrame_ = false;
+         }
+      } else {
+         consecutiveNoGen_ = 0;
+      }
+      lastGeneratedBeforePresent_ = generatedFrames_;
    }
 
    void shutdown() override
@@ -1630,9 +1669,14 @@ private:
    bool create_fg_context(std::string *error)
    {
       if (device_ == nullptr) return false;
+      ffxCreateContextDescFrameGenerationVersion verDesc{};
+      verDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+      verDesc.header.pNext = nullptr;
+      verDesc.version = FFX_FRAMEGENERATION_VERSION;
+
       ffxCreateBackendDX12Desc backendDesc{};
       backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_DX12;
-      backendDesc.header.pNext = nullptr;
+      backendDesc.header.pNext = &verDesc.header;
       backendDesc.device = device_;
 
       ffxCreateContextDescFrameGeneration fgCreate{};
@@ -1762,9 +1806,9 @@ private:
       return api_.ffxDispatch(&upscaleContext_, &dispatch.header) == FFX_API_RETURN_OK;
    }
 
-   void configure_fg(bool enabled, uint64_t frameId)
+   bool configure_fg(bool enabled, uint64_t frameId)
    {
-      if (fgContext_ == nullptr || !swapChain4_) return;
+      if (fgContext_ == nullptr || !swapChain4_) return false;
       ffxConfigureDescFrameGeneration cfg{};
       cfg.header.type = FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION;
       cfg.header.pNext = nullptr;
@@ -1779,7 +1823,9 @@ private:
       cfg.onlyPresentGenerated = false;
       cfg.generationRect = {0, 0, static_cast<int32_t>(width_), static_cast<int32_t>(height_)};
       cfg.frameID = frameId;
-      (void)api_.ffxConfigure(&fgContext_, &cfg.header);
+      const ffxReturnCode_t res = api_.ffxConfigure(&fgContext_, &cfg.header);
+      if (res != FFX_API_RETURN_OK) lastStatus_ = res;
+      return res == FFX_API_RETURN_OK;
    }
 
    static sl::DLSSMode to_sl_dlss_mode(UpscaleMode mode)
@@ -1822,9 +1868,11 @@ private:
    bool standaloneDlaaActive_ = false;
    bool lastReset_ = true;
    std::uint32_t lastStatus_ = 0;
+   std::uint32_t consecutiveNoGen_ = 0;
    std::uint64_t realFrames_ = 0;
    std::uint64_t presentedFrames_ = 0;
    std::uint64_t generatedFrames_ = 0;
+   std::uint64_t lastGeneratedBeforePresent_ = 0;
    std::string detail_;
 };
 
@@ -2007,7 +2055,11 @@ std::filesystem::path default_framegen_plugin_dir()
    if (exeLen > 0 && exeLen < std::size(exePath)) {
       const std::filesystem::path beside = std::filesystem::path(exePath).parent_path() / L"prismshade-framegen";
       std::error_code ec;
-      if (std::filesystem::is_directory(beside, ec)) {
+      const auto has_runtime = [&](const std::filesystem::path &dir) {
+         return std::filesystem::is_regular_file(dir / L"sl.interposer.dll", ec)
+            || std::filesystem::is_regular_file(dir / L"amd_fidelityfx_loader_dx12.dll", ec);
+      };
+      if (has_runtime(beside)) {
          return beside;
       }
       wchar_t localAppData[MAX_PATH * 2]{};
@@ -2016,7 +2068,7 @@ std::filesystem::path default_framegen_plugin_dir()
       if (localLen > 0 && localLen < std::size(localAppData)) {
          const std::filesystem::path persistent =
             std::filesystem::path(localAppData) / L"PrismShade" / L"prismshade-framegen";
-         if (std::filesystem::is_directory(persistent, ec)) {
+         if (has_runtime(persistent)) {
             return persistent;
          }
       }

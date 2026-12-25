@@ -111,6 +111,7 @@ to a typeless staging texture, and multisampled depth is not copied.
 | `[GENERAL] EffectSearchPaths` | folders scanned for `.fx`, `**` accepted |
 | `[GENERAL] TextureSearchPaths` | folders searched for texture sources |
 | `[GENERAL] PresetPath` | preset loaded before the first frame |
+| `[GENERAL] IntermediateCachePath` | directory for versioned binary `.psfx` compiled shader cache (8×+ faster warm reloads) |
 | `[GENERAL] PreprocessorDefinitions` | macros handed to every effect |
 | `[GENERAL] PerformanceMode` | initialised uniforms become constants |
 | `[GENERAL] SkipLoadingDisabledEffects` | compile only effects named by the preset; load the rest on demand |
@@ -155,13 +156,24 @@ Presets use PrismShade's format: `Techniques=Name@File.fx,...`,
   effects; on the current client path the stub resolves MSAA depth into the shared
   depth ring first).
 - The context state the engine touches is captured before the first technique
-  and restored after the last: render targets, depth view, viewports, scissor
-  rects, blend and depth-stencil state, rasterizer, input layout, topology,
-  shaders, constant buffers, shader resources, samplers and compute UAVs.
-- Steady effects reproject the previous frame with the measured camera. The
-  measured FOV expires after 500 ms without a fresh camera. Real Distances
-  converts depth to metric distance, but MXAO and Zeal_RimLight keep raw depth
-  on purpose: metric depth rescales their AO radius and normals by 5-8x.
+  and restored after the last, trimmed via `D3DReflect` stage/slot watermarks to
+  the exact VS/PS/CS SRV, sampler, constant buffer, UAV, and RTV ranges actually
+  used by loaded effects. Per-pass targets, texture bindings, sampler arrays,
+  `reads_backbuffer`, and mip-autogen flags are pre-resolved at `build_effect()`,
+  backbuffer `CopyResource` is deferred until a pass actually reads `COLOR`,
+  unchanged constant buffers skip `Map`/`Unmap`, and `uses_depth()` /
+  `uses_motion()` / `uses_raytrace_mask()` read a lock-free atomic bitmask.
+- Compiled shader blobs are cached on disk under `IntermediateCachePath` (keyed
+  by 128-bit request hash plus per-dependency `(path, size, mtime)` validation for
+  the `.fx` and all `#include`s), checked before spawning the 64 MiB parser
+  thread; intermediate `entry_points` bytecode/assembly is dropped immediately
+  after D3D11 shader creation.
+- Steady effects reproject the previous frame with the measured camera, share a
+  single pair of spatial scratch targets across runs, and release all Steady
+  VRAM immediately via `trim(0)` when disabled. The measured FOV expires after
+  500 ms without a fresh camera. Real Distances converts depth to metric
+  distance, but MXAO and Zeal_RimLight keep raw depth on purpose: metric depth
+  rescales their AO radius and normals by 5-8x.
 
 ## Special uniforms
 

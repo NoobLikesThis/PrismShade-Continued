@@ -65,7 +65,11 @@ void OverlayFeed::receive_color()
    while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
       Handle pipe(CreateFileW(color_pipe(process_).c_str(), GENERIC_READ, 0, nullptr,
          OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-      if (!pipe) { colorError_ = GetLastError(); WaitForSingleObject(stopped_.get(), 100); continue; }
+      if (!pipe) {
+         colorError_ = GetLastError();
+         WaitForSingleObject(stopped_.get(), bridgeColorActive_.load(std::memory_order_relaxed) ? 2000 : 100);
+         continue;
+      }
       colorError_ = ERROR_SUCCESS;
       Receiver receiver;
       while (WaitForSingleObject(stopped_.get(), 0) != WAIT_OBJECT_0) {
@@ -107,7 +111,7 @@ void OverlayFeed::receive_depth()
          if (openFailures++ < 3 && log_)
             std::fprintf(log_, "depth pipe open failed error=%lu\n",
                static_cast<unsigned long>(depthError_.load()));
-         WaitForSingleObject(stopped_.get(), 100);
+         WaitForSingleObject(stopped_.get(), bridgeColorActive_.load(std::memory_order_relaxed) ? 2000 : 100);
          continue;
       }
       openFailures = 0;
@@ -362,7 +366,21 @@ void OverlayFeed::receive_bridge()
       writtenSceneDone = kSceneWriteUnknown;
       writtenSceneReady = kSceneWriteUnknown;
    };
-   const auto service_under_ui = [&](std::uintptr_t base, std::uintptr_t size) {
+   // Single-page coalesced snapshot spanning kGpuHandle (0x16D0) through the
+   // end of kUnderUiScene (0x1FE8): 2,328 bytes inside one 4 KB virtual page.
+   // Collapses 4..17 per-poll ReadProcessMemory syscalls down to 1 (idle) or 2
+   // (on frame change, tear-checking colour, depth handle, GPU block & viewport).
+   constexpr std::uintptr_t kSnapStart = ::psbridge::kGpuHandle;
+   constexpr std::uintptr_t kSnapEnd = ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t);
+   constexpr std::size_t kSnapBytes = static_cast<std::size_t>(kSnapEnd - kSnapStart);
+   static_assert(kSnapStart < kSnapEnd && kSnapBytes <= 4096, "bridge snapshot must fit in one page");
+   std::uint8_t snapA[kSnapBytes]{};
+   std::uint8_t snapB[kSnapBytes]{};
+   auto snap_copy = [](const std::uint8_t *buf, std::uintptr_t absOffset, void *dst, std::size_t bytes) {
+      std::memcpy(dst, buf + (absOffset - kSnapStart), bytes);
+   };
+   const auto service_under_ui = [&](std::uintptr_t base, std::uintptr_t size,
+      const std::uint8_t *snapshot) {
       if (size < ::psbridge::kUnderUiScene + 8 * sizeof(std::uint64_t)) return;
       if (cachedProcess != nullptr) {
          if (sceneReadBase != base) {
@@ -372,12 +390,18 @@ void OverlayFeed::receive_bridge()
             ackMissSince = 0;
          }
          std::uint64_t scene[8]{};
-         SIZE_T sceneRead = 0;
-         if (ReadProcessMemory(cachedProcess,
-                reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiScene),
-                scene, sizeof(scene), &sceneRead)
-             && sceneRead == sizeof(scene)
-             && scene[0] != lastSceneRequestFrame) {
+         bool haveScene = false;
+         if (snapshot != nullptr) {
+            snap_copy(snapshot, ::psbridge::kUnderUiScene, scene, sizeof(scene));
+            haveScene = true;
+         } else {
+            SIZE_T sceneRead = 0;
+            haveScene = ReadProcessMemory(cachedProcess,
+                   reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiScene),
+                   scene, sizeof(scene), &sceneRead)
+                && sceneRead == sizeof(scene);
+         }
+         if (haveScene && scene[0] != lastSceneRequestFrame) {
             if (scene[0] < lastSceneRequestFrame) {
                // The stub restarted its request counter: whatever the old ack
                // stood for has been torn down.
@@ -393,11 +417,18 @@ void OverlayFeed::receive_bridge()
             request.height = static_cast<std::uint32_t>(scene[5]);
             request.format = static_cast<std::uint32_t>(scene[6]);
             std::uint64_t viewport[4]{};
-            SIZE_T viewportRead = 0;
-            if (ReadProcessMemory(cachedProcess,
-                   reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                   viewport, sizeof(viewport), &viewportRead)
-                && viewportRead == sizeof(viewport)) {
+            bool haveViewport = false;
+            if (snapshot != nullptr) {
+               snap_copy(snapshot, ::psbridge::kSceneViewport, viewport, sizeof(viewport));
+               haveViewport = true;
+            } else {
+               SIZE_T viewportRead = 0;
+               haveViewport = ReadProcessMemory(cachedProcess,
+                      reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                      viewport, sizeof(viewport), &viewportRead)
+                   && viewportRead == sizeof(viewport);
+            }
+            if (haveViewport) {
                for (int i = 0; i < 4; ++i) {
                   request.rect[i] = static_cast<int>(viewport[i]);
                }
@@ -551,10 +582,17 @@ void OverlayFeed::receive_bridge()
          if (sceneReady_.load(std::memory_order_relaxed) != 0 && lastHeartbeat != 0
              && now - lastHeartbeat <= 500) {
             std::uint64_t ack = 0;
-            SIZE_T got = 0;
-            if (ReadProcessMemory(writeProcess,
-                   reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiAck),
-                   &ack, sizeof(ack), &got) && got == sizeof(ack) && ack != 0) {
+            bool ackRead = false;
+            if (snapshot != nullptr) {
+               snap_copy(snapshot, ::psbridge::kUnderUiAck, &ack, sizeof(ack));
+               ackRead = true;
+            } else {
+               SIZE_T got = 0;
+               ackRead = ReadProcessMemory(writeProcess,
+                      reinterpret_cast<LPCVOID>(base + ::psbridge::kUnderUiAck),
+                      &ack, sizeof(ack), &got) && got == sizeof(ack);
+            }
+            if (ackRead && ack != 0) {
                ackMissSince = 0;
                underUiAck_.store(1, std::memory_order_relaxed);
             } else if (ackMissSince == 0) {
@@ -613,10 +651,18 @@ void OverlayFeed::receive_bridge()
       // Runs before the pipe check: the under-UI switch belongs to the stub's
       // bridge page whether or not the depth pipe is also producing.  The scene
       // request block sits beside the switch, so open the read handle first.
+      const std::uint8_t *snapPtr = nullptr;
       if (cachedBase != 0) {
          if (cachedProcess == nullptr) cachedProcess = OpenProcess(PROCESS_VM_READ, FALSE, process_);
          bridgeBase_.store(cachedBase, std::memory_order_release);
-         service_under_ui(cachedBase, cachedSize);
+         if (cachedProcess != nullptr && cachedSize >= kSnapEnd) {
+            SIZE_T snapRead = 0;
+            if (ReadProcessMemory(cachedProcess, reinterpret_cast<LPCVOID>(cachedBase + kSnapStart),
+                   snapA, kSnapBytes, &snapRead) && snapRead == kSnapBytes) {
+               snapPtr = snapA;
+            }
+         }
+         service_under_ui(cachedBase, cachedSize, snapPtr);
       }
       {
          // Stand down only while the pipe itself is producing.  Checking the
@@ -639,60 +685,116 @@ void OverlayFeed::receive_bridge()
          wait_ms(500);
          continue;
       }
-      // The client's colour, beside the depth handoff.  Read twice and compare:
-      // the five words land at different moments during a shape change, and a
-      // torn pair would ask the renderer to open a new handle at the old size.
-      // This runs before the pass ring is drained: the drain walks a whole ring
-      // of packets and is what held the colour read at about half the client's
-      // rate when the client presented at 240.
+      // Coalesced snapshot path: snapA already read kGpuHandle..kUnderUiScene in
+      // 1 syscall. On idle polls (unchanged colour/gpu frame), zero extra RPMs
+      // are needed! On frame change, read snapB once (up to 3 retries if torn)
+      // and verify colour[0..4], gpu[0..3], pairedDepth, and viewport[0..3] are
+      // identical across both snapshots — 2 RPMs total instead of 17.
       const ULONGLONG pollNow = GetTickCount64();
       std::uint64_t colour[8]{};
-      std::uint64_t colourAgain[5]{};
-      SIZE_T colourRead = 0;
-      // Only the five identity words (handle, width, height, frame, format)
-      // are compared for stability. The seen/stage words beside them are
-      // rewritten by the producer after publish; including them made a poll
-      // that bracketed that write look torn and drop a frame.
-      const bool colourStable =
-         ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
-            colour, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
-         && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
-            colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
-         && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
-      if (!colourStable) colourPollUrgent = true;
-      if (colourStable) {
-         static ULONGLONG lastExtraPoll = 0;
-         bool extraUpdated = false;
-         if (pollNow - lastExtraPoll >= 8) {
-            lastExtraPoll = pollNow;
-            std::uint64_t extra[3]{};
-            SIZE_T extraRead = 0;
-            if (ReadProcessMemory(process,
-                   reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSeen),
-                   extra, sizeof(extra), &extraRead) && extraRead == sizeof(extra)) {
-               colour[5] = extra[0];
-               colour[6] = extra[1];
-               colour[7] = extra[2];
-               extraUpdated = true;
+      bool colourStable = false;
+      bool pairedStableFromSnap = false;
+      std::uint64_t snapPairedDepth = 0;
+      std::uint64_t snapViewport[4]{};
+      bool extraUpdated = false;
+      if (snapPtr != nullptr) {
+         snap_copy(snapA, ::psbridge::kColourHandle, colour, sizeof(colour));
+         std::uint64_t gpuA[4]{};
+         snap_copy(snapA, ::psbridge::kGpuHandle, gpuA, sizeof(gpuA));
+         extraUpdated = true;
+         const bool frameMoved = (colour[3] != lastColourFrame)
+            || (!gpuPolled || gpuA[3] != lastGpuFrame || pollNow - lastGpuPollAt >= 8);
+         if (!frameMoved) {
+            // Unchanged idle poll: single snapshot already verified no new frame.
+            colourStable = true;
+         } else {
+            // Confirm tear-free stability with a second coalesced snapshot.
+            std::uint8_t *prev = snapA;
+            std::uint8_t *curr = snapB;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+               SIZE_T got = 0;
+               if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kSnapStart),
+                      curr, kSnapBytes, &got) || got != kSnapBytes) {
+                  break;
+               }
+               std::uint64_t col1[5]{}, col2[5]{};
+               std::uint64_t g1[4]{}, g2[4]{};
+               snap_copy(prev, ::psbridge::kColourHandle, col1, sizeof(col1));
+               snap_copy(curr, ::psbridge::kColourHandle, col2, sizeof(col2));
+               snap_copy(prev, ::psbridge::kGpuHandle, g1, sizeof(g1));
+               snap_copy(curr, ::psbridge::kGpuHandle, g2, sizeof(g2));
+               if (std::memcmp(col1, col2, sizeof(col1)) == 0
+                   && std::memcmp(g1, g2, sizeof(g1)) == 0) {
+                  snap_copy(curr, ::psbridge::kColourHandle, colour, sizeof(colour));
+                  std::memcpy(gpu, g2, sizeof(gpu));
+                  gpuReadable = true;
+                  lastGpuPollAt = pollNow;
+                  gpuPolled = true;
+                  colourStable = true;
+                  if (colour[3] != lastColourFrame) {
+                     std::uint64_t pd1 = 0, pd2 = 0;
+                     std::uint64_t vp1[4]{}, vp2[4]{};
+                     snap_copy(prev, ::psbridge::kColourDepthHandle, &pd1, sizeof(pd1));
+                     snap_copy(curr, ::psbridge::kColourDepthHandle, &pd2, sizeof(pd2));
+                     snap_copy(prev, ::psbridge::kSceneViewport, vp1, sizeof(vp1));
+                     snap_copy(curr, ::psbridge::kSceneViewport, vp2, sizeof(vp2));
+                     if (pd1 == pd2 && std::memcmp(vp1, vp2, sizeof(vp1)) == 0
+                         && g2[3] == colour[3] && g2[0] == pd2) {
+                        snapPairedDepth = pd2;
+                        std::memcpy(snapViewport, vp2, sizeof(snapViewport));
+                        pairedStableFromSnap = true;
+                        break;
+                     }
+                     colourStable = false;
+                  } else {
+                     break;
+                  }
+               }
+               std::swap(prev, curr);
             }
          }
-         // At 1 kHz the colour block is the only word that can change between
-         // polls: the depth handoff only advances with a published pair (or the
-         // composite fallback's 8 ms beat), so reading it on every poll spent
-         // four RPM calls a millisecond to see the same four words.
-         if (!gpuPolled || colour[3] != lastColourFrame || pollNow - lastGpuPollAt >= 8) {
-            std::uint64_t gpuAgain[4]{};
-            SIZE_T gpuRead = 0;
-            gpuReadable = ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu), &gpuRead)
-               && gpuRead == sizeof(gpu)
-               && ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpuAgain, sizeof(gpuAgain), &gpuRead)
-               && gpuRead == sizeof(gpuAgain)
-               && std::memcmp(gpu, gpuAgain, sizeof(gpu)) == 0;
-            lastGpuPollAt = pollNow;
-            gpuPolled = true;
+         if (!colourStable) colourPollUrgent = true;
+      } else {
+         std::uint64_t colourAgain[5]{};
+         SIZE_T colourRead = 0;
+         colourStable =
+            ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+               colour, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
+            && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle),
+               colourAgain, sizeof(colourAgain), &colourRead) && colourRead == sizeof(colourAgain)
+            && std::memcmp(colour, colourAgain, sizeof(colourAgain)) == 0;
+         if (!colourStable) colourPollUrgent = true;
+         if (colourStable) {
+            static ULONGLONG lastExtraPoll = 0;
+            if (pollNow - lastExtraPoll >= 8) {
+               lastExtraPoll = pollNow;
+               std::uint64_t extra[3]{};
+               SIZE_T extraRead = 0;
+               if (ReadProcessMemory(process,
+                      reinterpret_cast<LPCVOID>(base + ::psbridge::kColourSeen),
+                      extra, sizeof(extra), &extraRead) && extraRead == sizeof(extra)) {
+                  colour[5] = extra[0];
+                  colour[6] = extra[1];
+                  colour[7] = extra[2];
+                  extraUpdated = true;
+               }
+            }
+            if (!gpuPolled || colour[3] != lastColourFrame || pollNow - lastGpuPollAt >= 8) {
+               std::uint64_t gpuAgain[4]{};
+               SIZE_T gpuRead = 0;
+               gpuReadable = ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpu, sizeof(gpu), &gpuRead)
+                  && gpuRead == sizeof(gpu)
+                  && ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle), gpuAgain, sizeof(gpuAgain), &gpuRead)
+                  && gpuRead == sizeof(gpuAgain)
+                  && std::memcmp(gpu, gpuAgain, sizeof(gpu)) == 0;
+               lastGpuPollAt = pollNow;
+               gpuPolled = true;
+            }
          }
+      }
+      if (colourStable) {
          if (extraUpdated && colour[6] != lastColourStage && log_) {
             lastColourStage = colour[6];
             const std::uint64_t seen = colour[5];
@@ -709,80 +811,73 @@ void OverlayFeed::receive_bridge()
          }
          if (colour[3] != lastColourFrame) {
             ColorFrame fresh{};
-            std::uint64_t pairedDepth = 0;
-            std::uint64_t pairedDepthAgain = 0;
-            SIZE_T pairedRead = 0;
-            bool pairedStable = ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
-                  &pairedDepth, sizeof(pairedDepth), &pairedRead) && pairedRead == sizeof(pairedDepth)
-               && ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
-                  &pairedDepthAgain, sizeof(pairedDepthAgain), &pairedRead)
-                  && pairedRead == sizeof(pairedDepthAgain)
-               && pairedDepth == pairedDepthAgain;
-            // The stub publishes the depth handle before the colour block. Check
-            // the GPU handoff block names the same frame and handle, so a poll
-            // that straddles the next publish never pairs colour N with depth N+1.
-            std::uint64_t pairGpu[4]{};
-            std::uint64_t pairGpuAgain[4]{};
-            SIZE_T pairGpuRead = 0;
-            const bool pairGpuStable = pairedStable
-               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
-                     pairGpu, sizeof(pairGpu), &pairGpuRead) && pairGpuRead == sizeof(pairGpu)
-               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
-                     pairGpuAgain, sizeof(pairGpuAgain), &pairGpuRead)
-                  && pairGpuRead == sizeof(pairGpuAgain)
-               && std::memcmp(pairGpu, pairGpuAgain, sizeof(pairGpu)) == 0;
-            std::uint64_t colourFrameAgain = 0;
-            SIZE_T colourFrameRead = 0;
-            const bool colourStillStable = ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
-                  &colourFrameAgain, sizeof(colourFrameAgain), &colourFrameRead)
-               && colourFrameRead == sizeof(colourFrameAgain) && colourFrameAgain == colour[3];
-            pairedStable = pairGpuStable && colourStillStable && pairGpu[3] == colour[3]
-               && pairGpu[0] == pairedDepth;
-            // The scene viewport travels with the pair: under dynamic resolution
-            // the 3D depth occupies a top-left sub-rect of the full-size target.
-            // Retry a torn read instead of falling back to a stale/zero rect:
-            // using the wrong rect during a DRS change scales depth out of
-            // alignment with colour. If the read still will not settle, drop
-            // this poll and catch the next frame rather than mis-pair it.
+            std::uint64_t pairedDepth = snapPairedDepth;
             std::uint64_t viewport[4]{};
-            std::uint64_t viewportAgain[4]{};
-            SIZE_T viewportRead = 0;
-            bool viewportStable = false;
-            for (int attempt = 0; attempt < 4 && !viewportStable; ++attempt) {
-               viewportStable =
-                   ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                      viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
-                   && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
-                      viewportAgain, sizeof(viewportAgain), &viewportRead)
-                      && viewportRead == sizeof(viewportAgain)
-                   && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
+            bool pairedStable = pairedStableFromSnap;
+            if (pairedStableFromSnap) {
+               std::memcpy(viewport, snapViewport, sizeof(viewport));
+            } else if (snapPtr == nullptr) {
+               std::uint64_t pairedDepthAgain = 0;
+               SIZE_T pairedRead = 0;
+               pairedStable = ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                     &pairedDepth, sizeof(pairedDepth), &pairedRead) && pairedRead == sizeof(pairedDepth)
+                  && ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                     &pairedDepthAgain, sizeof(pairedDepthAgain), &pairedRead)
+                     && pairedRead == sizeof(pairedDepthAgain)
+                  && pairedDepth == pairedDepthAgain;
+               std::uint64_t pairGpu[4]{};
+               std::uint64_t pairGpuAgain[4]{};
+               SIZE_T pairGpuRead = 0;
+               const bool pairGpuStable = pairedStable
+                  && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                        pairGpu, sizeof(pairGpu), &pairGpuRead) && pairGpuRead == sizeof(pairGpu)
+                  && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                        pairGpuAgain, sizeof(pairGpuAgain), &pairGpuRead)
+                     && pairGpuRead == sizeof(pairGpuAgain)
+                  && std::memcmp(pairGpu, pairGpuAgain, sizeof(pairGpu)) == 0;
+               std::uint64_t colourFrameAgain = 0;
+               SIZE_T colourFrameRead = 0;
+               const bool colourStillStable = ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
+                     &colourFrameAgain, sizeof(colourFrameAgain), &colourFrameRead)
+                  && colourFrameRead == sizeof(colourFrameAgain) && colourFrameAgain == colour[3];
+               pairedStable = pairGpuStable && colourStillStable && pairGpu[3] == colour[3]
+                  && pairGpu[0] == pairedDepth;
+               std::uint64_t viewportAgain[4]{};
+               SIZE_T viewportRead = 0;
+               bool viewportStable = false;
+               for (int attempt = 0; attempt < 4 && !viewportStable; ++attempt) {
+                  viewportStable =
+                      ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                         viewport, sizeof(viewport), &viewportRead) && viewportRead == sizeof(viewport)
+                      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kSceneViewport),
+                         viewportAgain, sizeof(viewportAgain), &viewportRead)
+                         && viewportRead == sizeof(viewportAgain)
+                      && std::memcmp(viewport, viewportAgain, sizeof(viewport)) == 0;
+               }
+               std::uint64_t pairedDepthAfter = 0;
+               std::uint64_t pairGpuAfter[4]{};
+               std::uint64_t colourFrameAfterViewport = 0;
+               SIZE_T afterRead = 0;
+               const bool pairStableAfterViewport =
+                  ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
+                     &pairedDepthAfter, sizeof(pairedDepthAfter), &afterRead)
+                  && afterRead == sizeof(pairedDepthAfter)
+                  && pairedDepthAfter == pairedDepth
+                  && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
+                     pairGpuAfter, sizeof(pairGpuAfter), &afterRead)
+                  && afterRead == sizeof(pairGpuAfter)
+                  && pairGpuAfter[0] == pairedDepth
+                  && pairGpuAfter[3] == colour[3]
+                  && ReadProcessMemory(process,
+                     reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
+                     &colourFrameAfterViewport, sizeof(colourFrameAfterViewport), &afterRead)
+                  && afterRead == sizeof(colourFrameAfterViewport)
+                  && colourFrameAfterViewport == colour[3];
+               pairedStable = pairedStable && viewportStable && pairStableAfterViewport;
             }
-            // The producer writes gpu -> viewport -> colour. Re-read the pair
-            // fields after the viewport so a poll that straddled a publish
-            // cannot accept an old colour or depth with the new viewport.
-            std::uint64_t pairedDepthAfter = 0;
-            std::uint64_t pairGpuAfter[4]{};
-            std::uint64_t colourFrameAfterViewport = 0;
-            SIZE_T afterRead = 0;
-            const bool pairStableAfterViewport =
-               ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kColourDepthHandle),
-                  &pairedDepthAfter, sizeof(pairedDepthAfter), &afterRead)
-               && afterRead == sizeof(pairedDepthAfter)
-               && pairedDepthAfter == pairedDepth
-               && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kGpuHandle),
-                  pairGpuAfter, sizeof(pairGpuAfter), &afterRead)
-               && afterRead == sizeof(pairGpuAfter)
-               && pairGpuAfter[0] == pairedDepth
-               && pairGpuAfter[3] == colour[3]
-               && ReadProcessMemory(process,
-                  reinterpret_cast<LPCVOID>(base + ::psbridge::kColourHandle + 3 * sizeof(std::uint64_t)),
-                  &colourFrameAfterViewport, sizeof(colourFrameAfterViewport), &afterRead)
-               && afterRead == sizeof(colourFrameAfterViewport)
-               && colourFrameAfterViewport == colour[3];
-            pairedStable = pairedStable && viewportStable && pairStableAfterViewport;
             if (pairedStable && bridge_color_frame(colour, process_, GetTickCount64(), fresh)) {
                ++seenColourFrames;
                fresh.pairedDepthHandle = pairedDepth;
@@ -793,6 +888,7 @@ void OverlayFeed::receive_bridge()
                sceneRight_.store(viewport[2]);
                sceneBottom_.store(viewport[3]);
                colourPollUrgent = true;
+               bridgeColorActive_.store(true, std::memory_order_relaxed);
                {
                   std::lock_guard<std::mutex> guard(bridgeColorLock_);
                   bridgeColor_ = fresh;
@@ -1099,28 +1195,33 @@ bool OverlayFeed::camera(float world_to_view[12], float *projection_x, float *pr
       if (!cameraProcess_) return false;
    }
    HANDLE process = cameraProcess_.get();
-   // The stub brackets its 17 floats with an odd sequence while writing and an
-   // even one after, so an even value that is unchanged across the read means
-   // the block is whole.
+   // Coalesce the 5 separate ReadProcessMemory syscalls into 2 contiguous
+   // 96-byte reads (kCamera..kCameraSequence+8) verifying even sequence + exact
+   // payload stability across both snapshots.
+   constexpr std::uintptr_t kCamStart = ::psbridge::kCamera;
+   constexpr std::uintptr_t kCamEnd = ::psbridge::kCameraSequence + sizeof(std::uint64_t);
+   constexpr std::size_t kCamBytes = static_cast<std::size_t>(kCamEnd - kCamStart);
+   std::uint8_t camA[kCamBytes]{};
+   std::uint8_t camB[kCamBytes]{};
+   SIZE_T gotA = 0, gotB = 0;
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kCamStart), camA, kCamBytes, &gotA)
+       || gotA != kCamBytes) {
+      return false;
+   }
    std::uint64_t sequenceBefore = 0;
-   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraSequence),
-          &sequenceBefore, sizeof(sequenceBefore), nullptr)
-       || (sequenceBefore & 1ULL) != 0) {
+   std::memcpy(&sequenceBefore, camA + (::psbridge::kCameraSequence - kCamStart), sizeof(sequenceBefore));
+   if ((sequenceBefore & 1ULL) != 0) return false;
+   if (!ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + kCamStart), camB, kCamBytes, &gotB)
+       || gotB != kCamBytes
+       || std::memcmp(camA, camB, kCamBytes) != 0) {
       return false;
    }
    float values[17]{};
    std::uint64_t valid = 0;
    std::uint64_t tick = 0;
-   std::uint64_t sequenceAfter = 0;
-   const bool read = ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCamera),
-         values, sizeof(values), nullptr)
-      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraValid),
-         &valid, sizeof(valid), nullptr)
-      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraTick),
-         &tick, sizeof(tick), nullptr)
-      && ReadProcessMemory(process, reinterpret_cast<LPCVOID>(base + ::psbridge::kCameraSequence),
-         &sequenceAfter, sizeof(sequenceAfter), nullptr);
-   if (!read || sequenceAfter != sequenceBefore || (sequenceAfter & 1ULL) != 0) return false;
+   std::memcpy(values, camB, sizeof(values));
+   std::memcpy(&valid, camB + (::psbridge::kCameraValid - kCamStart), sizeof(valid));
+   std::memcpy(&tick, camB + (::psbridge::kCameraTick - kCamStart), sizeof(tick));
    if (valid != 1) return false;
    const std::uint64_t now = GetTickCount64();
    if (tick == 0 || now < tick || now - tick > 500) return false;

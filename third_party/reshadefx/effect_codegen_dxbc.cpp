@@ -14,9 +14,10 @@ using namespace reshadefx;
 class codegen_dxbc final : public codegen_hlsl
 {
 public:
-	codegen_dxbc(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants, int optimization_level) :
+	codegen_dxbc(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants, int optimization_level, bool emit_assembly = true) :
 		codegen_hlsl(shader_model, debug_info, uniforms_to_spec_constants),
-		_optimization_level(optimization_level)
+		_optimization_level(optimization_level),
+		_emit_assembly(emit_assembly)
 	{
 	}
 
@@ -101,7 +102,7 @@ public:
 			cso.assign(static_cast<const char *>(d3d_compiled->GetBufferPointer()), d3d_compiled->GetBufferSize());
 			d3d_compiled.reset();
 
-			if (SUCCEEDED(D3DDisassemble(cso.data(), cso.size(), 0, nullptr, &d3d_disassembled)))
+			if (_emit_assembly && SUCCEEDED(D3DDisassemble(cso.data(), cso.size(), 0, nullptr, &d3d_disassembled)))
 			{
 				assembly.assign(static_cast<const char *>(d3d_disassembled->GetBufferPointer()), d3d_disassembled->GetBufferSize() - 1);
 				d3d_disassembled.reset();
@@ -121,11 +122,12 @@ public:
 
 private:
 	int _optimization_level;
+	bool _emit_assembly;
 };
 
 #ifndef RESHADEFX_CODEGEN_DXBC_INLINE
-codegen *reshadefx::create_codegen_dxbc(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants, int optimization_level)
+codegen *reshadefx::create_codegen_dxbc(unsigned int shader_model, bool debug_info, bool uniforms_to_spec_constants, int optimization_level, bool emit_assembly)
 {
-	return new codegen_dxbc(shader_model, debug_info, uniforms_to_spec_constants, optimization_level);
+	return new codegen_dxbc(shader_model, debug_info, uniforms_to_spec_constants, optimization_level, emit_assembly);
 }
 #endif

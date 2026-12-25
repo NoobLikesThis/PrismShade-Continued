@@ -157,10 +157,10 @@ public:
       ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
       const int rect[4]);
    // Builds the full-size under-UI camera motion-vector texture (and advances
-   // underUiCameraHistory_ once per scene frame).  Must be called after
-   // resample_scene_depth so outputDepth_ holds this frame's raw depth; DLAA and
-   // the engine's MOTION semantic then share the same vectors.
-   bool prepare_under_ui_motion(std::uint64_t frame, bool depthReady);
+   // underUiCameraHistory_ once per scene frame).  When renderTexture is false
+   // (no installed FX samples the MOTION semantic), only CPU camera history is
+   // advanced, skipping the 8.3 MB texture allocation and full-screen MV pass.
+   bool prepare_under_ui_motion(std::uint64_t frame, bool depthReady, bool renderTexture = true);
    ID3D11Texture2D *under_ui_motion_texture() const
    {
       return underUiMvTextureReady_ ? underUiMvTexture_.Get() : nullptr;
@@ -241,6 +241,9 @@ public:
    // The menu draws on the back buffer the overlay just composed.
    using DrawMenuFn = void (*)(ID3D11Texture2D *);
    void set_draw_menu(DrawMenuFn entry) { drawMenu_ = entry; }
+   // True when the last menu render emitted ImGui draw vertices.
+   using MenuHasContentFn = int (*)();
+   void set_menu_has_content(MenuHasContentFn entry) { menuHasContent_ = entry; }
    // Drops the engine's and menu's cached back-buffer views before ResizeBuffers.
    using ReleaseTargetsFn = void (*)();
    void set_release_targets(ReleaseTargetsFn entry) { releaseTargets_ = entry; }
@@ -380,8 +383,11 @@ private:
    // to initialize and swap_ is the D3D11 bitblt swapchain.
    std::unique_ptr<InteropPresenter> presenter_;
    std::string bridgeError_;
+   Pointer<ID3D11Texture2D> interopColourTex_;
    Pointer<ID3D11Texture2D> uiTarget_;
    Pointer<ID3D11RenderTargetView> uiTargetView_;
+   bool uiSlotClean_[3] = {false, false, false};
+   bool lastUiHasContent_ = false;
    bool interopPending_ = false;
    Pointer<ID3D11RenderTargetView> mvTargetView_;
    Pointer<ID3D11RenderTargetView> depthTargetView_;
@@ -415,6 +421,7 @@ private:
    Pointer<ID3D11PixelShader> pixelPoint_;
    Pointer<ID3D11PixelShader> pixelPointDepth_;
    Pointer<ID3D11PixelShader> pixelFinal_;
+   Pointer<ID3D11PixelShader> pixelDepthOnly_;
    Pointer<ID3D11SamplerState> sampler_;
    Pointer<ID3D11SamplerState> pointSampler_;
    Pointer<ID3D11Buffer> screenBuffer_;
@@ -426,11 +433,6 @@ private:
    Pointer<ID3D11DepthStencilState> depthOffState_;
    DepthProbe probe_;
    Pointer<ID3D11RenderTargetView> output_;
-   // Scratch colour target for resample_scene_depth.  The depth-resample pass
-   // must not draw into output_: in the D3D12 bridge that is a shared ring slot
-   // the presenter may still be reading, and overwriting it races Present.
-   Pointer<ID3D11Texture2D> sceneScratch_;
-   Pointer<ID3D11RenderTargetView> sceneScratchRtv_;
    Pointer<ID3D11Texture2D> outputDepth_;
    // Static: a renderer is recreated when the adapter or the mode changes, and
    // the bindings must survive that.
@@ -439,6 +441,7 @@ private:
    static inline UsesDepthFn usesDepth_ = nullptr;
    static inline bool underUi_ = false;
    static inline DrawMenuFn drawMenu_ = nullptr;
+   static inline MenuHasContentFn menuHasContent_ = nullptr;
    static inline ReleaseTargetsFn releaseTargets_ = nullptr;
    Pointer<ID3D11DepthStencilView> outputDepthView_;
    Pointer<ID3D11ShaderResourceView> outputDepthSrv_;
@@ -580,6 +583,12 @@ private:
    // Reused across uploads: resampling a small take up to output size is a
    // full-frame float buffer that would otherwise allocate on every take.
    std::vector<float> depthResample_;
+   std::vector<std::uint32_t> depthResampleX_;
+   UINT depthResampleSrcW_ = 0;
+   UINT depthResampleDstW_ = 0;
+   std::uint64_t lastUploadedDepthFrame_ = 0;
+   UINT lastUploadedDepthW_ = 0;
+   UINT lastUploadedDepthH_ = 0;
    Pointer<ID3D11Texture2D> controlReadback_;
    Pointer<ID3D11Texture2D> recordColor_;
    Pointer<ID3D11Texture2D> recordDepth_;
@@ -621,6 +630,7 @@ private:
    HANDLE ringSection_ = nullptr;
    std::uint64_t ringRequestSeen_ = 0;
    std::uint64_t ringPublishSeen_ = 0;
+   std::uint64_t lastRingPublishDrawn_ = 0;
    std::uint64_t ringPublishedLayout_ = 0;
    ULONGLONG ringPublishedMilliseconds_ = 0;
    ULONGLONG ringRetryAt_ = 0;

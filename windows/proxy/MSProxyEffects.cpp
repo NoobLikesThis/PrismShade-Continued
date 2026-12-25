@@ -44,6 +44,7 @@ struct Host {
    MenuUnderUiFn menu_steady_effects = nullptr;
    MenuUnderUiFn menu_real_depth = nullptr;
    MenuUnderUiFn menu_follow_game_camera = nullptr;
+   MenuUnderUiFn menu_has_content = nullptr;
    // Set by the overlay only when the stub has acknowledged a graded scene
    // frame; the over-UI chain runs until then.  Written and read from different
    // entry points, so it is atomic.
@@ -160,6 +161,8 @@ bool load_addon(const std::filesystem::path &directory) {
       GetProcAddress(host().addon, "PrismShadeMenuRealDepthEnabled"));
    host().menu_follow_game_camera = reinterpret_cast<MenuUnderUiFn>(
       GetProcAddress(host().addon, "PrismShadeMenuFollowGameCameraEnabled"));
+   host().menu_has_content = reinterpret_cast<MenuUnderUiFn>(
+      GetProcAddress(host().addon, "PrismShadeMenuHasContent"));
 
    if (host().menu_init == nullptr || host().menu_render == nullptr || host().menu_shutdown == nullptr) {
       log_line("addon: required exports missing");
@@ -173,6 +176,7 @@ bool load_addon(const std::filesystem::path &directory) {
       host().menu_steady_effects = nullptr;
       host().menu_real_depth = nullptr;
       host().menu_follow_game_camera = nullptr;
+      host().menu_has_content = nullptr;
       return false;
    }
 
@@ -737,6 +741,7 @@ void proxy_effects_shutdown() {
    host().menu_steady_effects = nullptr;
    host().menu_real_depth = nullptr;
    host().menu_follow_game_camera = nullptr;
+   host().menu_has_content = nullptr;
    host().swap = nullptr;
    host().device = nullptr;
    host().context = nullptr;
@@ -756,6 +761,10 @@ void proxy_effects_shutdown() {
 // through its bridge page.
 extern "C" __declspec(dllexport) int PrismShadeUnderUiEnabled() {
    return proxy_effects_under_ui() ? 1 : 0;
+}
+
+extern "C" __declspec(dllexport) int PrismShadeHasMenuContent() {
+   return addon_preference(host().menu_has_content, true) ? 1 : 0;
 }
 
 // The preset the overlay engine is currently running, copied as UTF-16 for the

@@ -193,6 +193,7 @@ private:
    std::atomic<DWORD> colorError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<DWORD> depthError_{ERROR_PIPE_NOT_CONNECTED};
    std::atomic<bool> bridgeFresh_{false};
+   std::atomic<bool> bridgeColorActive_{false};
    std::atomic<std::uint64_t> underUi_{0};
    std::atomic<std::uint64_t> underUiAck_{0};
    std::array<std::atomic<float>, 5> underUiParams_{};

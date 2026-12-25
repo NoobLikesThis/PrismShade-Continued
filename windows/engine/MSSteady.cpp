@@ -72,8 +72,9 @@ float surface_slope(float centre, float before, float after) {
 }
 
 float colour_weight(float3 centre, float3 neighbour) {
-    float difference = length(neighbour - centre) / color_tolerance;
-    return exp(-difference * difference);
+    float3 delta = neighbour - centre;
+    float inv_tol = 1.0 / color_tolerance;
+    return exp(-dot(delta, delta) * (inv_tol * inv_tol));
 }
 
 float neighbour_weight(float centre, float neighbour, float slope, float offset, float box) {
@@ -82,15 +83,8 @@ float neighbour_weight(float centre, float neighbour, float slope, float offset,
     if (centre_sky || neighbour_sky) {
         return (centre_sky && neighbour_sky) ? box : 0.0;
     }
-    float error = abs(neighbour - (centre + slope * offset)) / (centre * depth_tolerance);
+    float error = (neighbour - (centre + slope * offset)) / (centre * depth_tolerance);
     return box * exp(-error * error);
-}
-
-// The effects' addition, demodulated against the colour underneath.
-float3 demodulated(int2 pixel) {
-    float3 before = before_tex.Load(int3(pixel, 0)).rgb;
-    float3 after = scene_tex.Load(int3(pixel, 0)).rgb;
-    return (after - before) / (before + demodulation_floor);
 }
 
 float4 ps_steady_across(float4 position : SV_Position) : SV_Target {
@@ -107,9 +101,11 @@ float4 ps_steady_across(float4 position : SV_Position) : SV_Target {
         int2 sample_pixel = clamp(pixel + int2(offset, 0), int2(0, 0), limit);
         float neighbour = relative_distance(depth_at(sample_pixel));
         float box = abs(offset) == reach ? 0.5 : 1.0;
+        float3 sample_before = before_tex.Load(int3(sample_pixel, 0)).rgb;
+        float3 sample_after = scene_tex.Load(int3(sample_pixel, 0)).rgb;
         float weight = neighbour_weight(centre, neighbour, slope, float(offset), box)
-            * colour_weight(centre_before, before_tex.Load(int3(sample_pixel, 0)).rgb);
-        sum += demodulated(sample_pixel) * weight;
+            * colour_weight(centre_before, sample_before);
+        sum += ((sample_after - sample_before) / (sample_before + demodulation_floor)) * weight;
         total += weight;
     }
     // Alpha carries the view distance for the down pass.
@@ -128,13 +124,13 @@ float4 ps_steady_down(float4 position : SV_Position) : SV_Target {
     float total = 0.0;
     for (int offset = -reach; offset <= reach; ++offset) {
         int2 sample_pixel = clamp(pixel + int2(0, offset), int2(0, 0), limit);
-        float neighbour = spatial_tex.Load(int3(sample_pixel, 0)).a;
+        float4 sp = spatial_tex.Load(int3(sample_pixel, 0));
         float box = abs(offset) == reach ? 0.5 : 1.0;
-        float weight = neighbour_weight(centre, neighbour, slope, float(offset), box)
+        float weight = neighbour_weight(centre, sp.a, slope, float(offset), box)
             * colour_weight(centre_before, before_tex.Load(int3(sample_pixel, 0)).rgb);
         // The across result is the contribution already averaged along x; the
         // two passes are separable only if down averages that, not the raw one.
-        sum += spatial_tex.Load(int3(sample_pixel, 0)).rgb * weight;
+        sum += sp.rgb * weight;
         total += weight;
     }
     return float4(sum / max(total, 1e-6), 0.0);
@@ -317,10 +313,6 @@ struct Run {
    ComPtr<ID3D11Texture2D> history[2];
    ComPtr<ID3D11ShaderResourceView> history_view[2];
    ComPtr<ID3D11RenderTargetView> history_target[2];
-
-   ComPtr<ID3D11Texture2D> scratch[2];
-   ComPtr<ID3D11ShaderResourceView> scratch_view[2];
-   ComPtr<ID3D11RenderTargetView> scratch_target[2];
 };
 
 // The pipeline state the passes touch, captured and put back so the steady
@@ -439,6 +431,13 @@ struct MSSteady::Impl {
    // Bound when the caller has no depth: one texel of zero, which reads as sky.
    ComPtr<ID3D11Texture2D> dummy_depth;
    ComPtr<ID3D11ShaderResourceView> dummy_depth_view;
+   // Spatial scratch pair is shared across all runs (only one run finishes at a
+   // time), saving 33 MB of R16G16B16A16_FLOAT VRAM per additional steady run.
+   uint32_t scratch_width = 0;
+   uint32_t scratch_height = 0;
+   ComPtr<ID3D11Texture2D> scratch[2];
+   ComPtr<ID3D11ShaderResourceView> scratch_view[2];
+   ComPtr<ID3D11RenderTargetView> scratch_target[2];
    std::vector<Run> runs;
    uint64_t use_serial = 0;
 
@@ -446,6 +445,8 @@ struct MSSteady::Impl {
    bool compile(ComPtr<ID3DBlob> &bytecode, const char *entry, const char *profile);
    bool create_shared();
    void release();
+   void release_scratch();
+   bool ensure_scratch(uint32_t width, uint32_t height);
    void release_scene_references();
    void trim(uint32_t run_count);
 
@@ -455,9 +456,8 @@ struct MSSteady::Impl {
                const MSSteadyCamera *camera);
 
    bool ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_FORMAT format);
-   void draw(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
-             ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5],
-             const D3D11_VIEWPORT &viewport);
+   void draw_pass(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
+                  ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5]);
 };
 
 bool MSSteady::Impl::fail(const std::string &message) {
@@ -467,7 +467,7 @@ bool MSSteady::Impl::fail(const std::string &message) {
 
 bool MSSteady::Impl::compile(ComPtr<ID3DBlob> &bytecode, const char *entry, const char *profile) {
    ComPtr<ID3DBlob> errors;
-   const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS;
+   const UINT flags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
    HRESULT result = D3DCompile(kSteadySource, sizeof(kSteadySource) - 1, "MSSteady.hlsl", nullptr,
                               nullptr, entry, profile, flags, 0,
                               bytecode.ReleaseAndGetAddressOf(), errors.ReleaseAndGetAddressOf());
@@ -591,8 +591,50 @@ bool MSSteady::Impl::create_shared() {
    return true;
 }
 
+void MSSteady::Impl::release_scratch() {
+   for (uint32_t index = 0; index < 2; ++index) {
+      scratch_target[index].Reset();
+      scratch_view[index].Reset();
+      scratch[index].Reset();
+   }
+   scratch_width = 0;
+   scratch_height = 0;
+}
+
+bool MSSteady::Impl::ensure_scratch(uint32_t width, uint32_t height) {
+   if (scratch[0] != nullptr && scratch_width == width && scratch_height == height) {
+      return true;
+   }
+   release_scratch();
+
+   D3D11_TEXTURE2D_DESC desc = {};
+   desc.Width = width;
+   desc.Height = height;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_DEFAULT;
+   desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+   desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+   for (uint32_t index = 0; index < 2; ++index) {
+      if (FAILED(device->CreateTexture2D(&desc, nullptr, scratch[index].ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateShaderResourceView(scratch[index].Get(), nullptr,
+                                                     scratch_view[index].ReleaseAndGetAddressOf()))
+          || FAILED(device->CreateRenderTargetView(scratch[index].Get(), nullptr,
+                                                   scratch_target[index].ReleaseAndGetAddressOf()))) {
+         release_scratch();
+         return fail("could not create the steady spatial scratch textures");
+      }
+   }
+   scratch_width = width;
+   scratch_height = height;
+   return true;
+}
+
 void MSSteady::Impl::release() {
    runs.clear();
+   release_scratch();
    use_serial = 0;
    vertex_shader.Reset();
    across_shader.Reset();
@@ -631,9 +673,15 @@ void MSSteady::Impl::trim(uint32_t run_count) {
          run = Run{};
       }
    }
+   if (run_count == 0) {
+      release_scratch();
+   }
 }
 
 bool MSSteady::Impl::ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+   if (!ensure_scratch(width, height)) {
+      return false;
+   }
    if (run.before.Get() != nullptr && run.width == width && run.height == height
        && run.format == format) {
       return true;
@@ -658,9 +706,6 @@ bool MSSteady::Impl::ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_
       run.history[index].Reset();
       run.history_view[index].Reset();
       run.history_target[index].Reset();
-      run.scratch[index].Reset();
-      run.scratch_view[index].Reset();
-      run.scratch_target[index].Reset();
    }
 
    D3D11_TEXTURE2D_DESC desc = {};
@@ -687,12 +732,7 @@ bool MSSteady::Impl::ensure_run(Run &run, uint32_t width, uint32_t height, DXGI_
           || FAILED(device->CreateShaderResourceView(run.history[index].Get(), nullptr,
                                                    run.history_view[index].ReleaseAndGetAddressOf()))
           || FAILED(device->CreateRenderTargetView(run.history[index].Get(), nullptr,
-                                                  run.history_target[index].ReleaseAndGetAddressOf()))
-          || FAILED(device->CreateTexture2D(&desc, nullptr, run.scratch[index].ReleaseAndGetAddressOf()))
-          || FAILED(device->CreateShaderResourceView(run.scratch[index].Get(), nullptr,
-                                                   run.scratch_view[index].ReleaseAndGetAddressOf()))
-          || FAILED(device->CreateRenderTargetView(run.scratch[index].Get(), nullptr,
-                                                  run.scratch_target[index].ReleaseAndGetAddressOf()))) {
+                                                  run.history_target[index].ReleaseAndGetAddressOf()))) {
          return fail("could not create the steady history textures");
       }
    }
@@ -924,23 +964,34 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
 
    const uint32_t next = 1u - run.newest;
 
+   // Set invariant pipeline state once across all four steady passes.
+   context->RSSetViewports(1, &viewport);
+   context->RSSetState(nullptr);
+   context->IASetInputLayout(nullptr);
+   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+   context->VSSetShader(vertex_shader.Get(), nullptr, 0);
+   ID3D11SamplerState *samplers[2] = {point_sampler.Get(), linear_sampler.Get()};
+   context->PSSetSamplers(0, 2, samplers);
+   ID3D11Buffer *buffers[1] = {constants.Get()};
+   context->PSSetConstantBuffers(0, 1, buffers);
+
    ID3D11ShaderResourceView *across_views[5] = {
       run.before_view.Get(), depth_resource, nullptr, nullptr, run.scene_view.Get()};
-   draw(run.scratch_target[0].Get(), across_shader.Get(), nullptr, across_views, viewport);
+   draw_pass(scratch_target[0].Get(), across_shader.Get(), nullptr, across_views);
 
    ID3D11ShaderResourceView *down_views[5] = {
-      run.before_view.Get(), depth_resource, run.scratch_view[0].Get(), nullptr,
+      run.before_view.Get(), depth_resource, scratch_view[0].Get(), nullptr,
       run.scene_view.Get()};
-   draw(run.scratch_target[1].Get(), down_shader.Get(), nullptr, down_views, viewport);
+   draw_pass(scratch_target[1].Get(), down_shader.Get(), nullptr, down_views);
 
    ID3D11ShaderResourceView *time_views[5] = {
-      nullptr, depth_resource, run.scratch_view[1].Get(), run.history_view[run.newest].Get(),
+      nullptr, depth_resource, scratch_view[1].Get(), run.history_view[run.newest].Get(),
       nullptr};
-   draw(run.history_target[next].Get(), over_time_shader.Get(), nullptr, time_views, viewport);
+   draw_pass(run.history_target[next].Get(), over_time_shader.Get(), nullptr, time_views);
 
    ID3D11ShaderResourceView *apply_views[5] = {
       run.before_view.Get(), depth_resource, run.history_view[next].Get(), nullptr, nullptr};
-   draw(run.scene_target.Get(), apply_shader.Get(), apply_blend.Get(), apply_views, viewport);
+   draw_pass(run.scene_target.Get(), apply_shader.Get(), apply_blend.Get(), apply_views);
 
    saved.restore(context);
 
@@ -952,28 +1003,15 @@ bool MSSteady::Impl::finish(uint32_t group, ID3D11Texture2D *scene, ID3D11Textur
    return true;
 }
 
-void MSSteady::Impl::draw(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
-                          ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5],
-                          const D3D11_VIEWPORT &viewport) {
+void MSSteady::Impl::draw_pass(ID3D11RenderTargetView *target, ID3D11PixelShader *shader,
+                               ID3D11BlendState *blend, ID3D11ShaderResourceView *const views[5]) {
+   // Unbind SRVs before switching RTV so a prior pass's SRV never hazards the next RTV.
+   ID3D11ShaderResourceView *null_views[5] = {};
+   context->PSSetShaderResources(0, 5, null_views);
    context->OMSetRenderTargets(1, &target, nullptr);
-   context->RSSetViewports(1, &viewport);
-   // The caller's rasterizer may enable scissor and clip these fullscreen
-   // passes; the default state has it off. The blend is explicit for the same
-   // reason: the wrapped effect leaves its own behind.
-   context->RSSetState(nullptr);
    context->OMSetBlendState(blend, nullptr, 0xFFFFFFFFu);
-   context->IASetInputLayout(nullptr);
-   context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-   context->VSSetShader(vertex_shader.Get(), nullptr, 0);
    context->PSSetShader(shader, nullptr, 0);
-
-   ID3D11SamplerState *samplers[2] = {point_sampler.Get(), linear_sampler.Get()};
-   context->PSSetSamplers(0, 2, samplers);
-
-   ID3D11Buffer *buffers[1] = {constants.Get()};
-   context->PSSetConstantBuffers(0, 1, buffers);
    context->PSSetShaderResources(0, 5, views);
-
    context->Draw(3, 0);
 }
 
