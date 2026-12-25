@@ -1,4 +1,5 @@
 import {
+   RiArrowDownSLine,
    RiCheckLine,
    RiDownloadLine,
    RiExternalLinkLine,
@@ -173,6 +174,12 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                   const featured = pack.id === "essentials";
                   const stats = packInstallStats(catalog, installed, pack);
                   const allInstalled = !builtIn && stats.total > 0 && stats.missing.length === 0;
+                  const missingCount = stats.missing.length;
+                  const missingLabel = `${missingCount} ${missingCount === 1 ? "file" : "files"}`;
+                  const totalLabel = `${stats.total} ${stats.total === 1 ? "file" : "files"}`;
+                  const buttonLabel = stats.installedCount > 0
+                     ? `Install ${missingCount} remaining`
+                     : `Install ${missingLabel}`;
                   return (
                      <div
                         key={pack.id}
@@ -198,6 +205,16 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                         <p className="pack-card__includes">
                            <span>Includes:</span> {pack.highlights.join(", ")}
                         </p>
+                        {!builtIn && stats.total > 0 ? (
+                           <div className="pack-card__meta">
+                              <span>
+                                 {stats.installedCount > 0 && !allInstalled
+                                    ? `${stats.installedCount} of ${totalLabel} installed`
+                                    : totalLabel}
+                              </span>
+                              <span>{pack.compileHint}</span>
+                           </div>
+                        ) : null}
                         <div className="pack-card__foot">
                            {builtIn ? (
                               <>
@@ -206,17 +223,22 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                               </>
                            ) : (
                               <>
-                                 <span className="muted">{pack.compileHint}</span>
+                                 <span className="muted">
+                                    {allInstalled ? "All pack files installed" : stats.installedCount > 0 ? `${missingLabel} left to download` : "Ready to install"}
+                                 </span>
                                  <button
                                     type="button"
                                     className={`button button--small${featured && !allInstalled ? " button--primary" : ""}`}
-                                    disabled={installing || allInstalled || stats.missing.length === 0}
+                                    disabled={installing || allInstalled || missingCount === 0}
+                                    title={stats.installedCount > 0 && missingCount > 0
+                                       ? `${stats.installedCount} of ${totalLabel} in this pack are already installed (${missingLabel} remaining)`
+                                       : undefined}
                                     onClick={() => void installPack(pack)}
                                  >
                                     {allInstalled ? (
                                        <><RiCheckLine size={13} aria-hidden="true" /> Ready</>
                                     ) : (
-                                       <><RiDownloadLine size={13} aria-hidden="true" /> Install {stats.missing.length} files</>
+                                       <><RiDownloadLine size={13} aria-hidden="true" /> {buttonLabel}</>
                                     )}
                                  </button>
                               </>
@@ -239,7 +261,7 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                Browse community shader packs from GitHub. Installed effects appear automatically in-game.
             </p>
 
-            <div className="fx-toolbar">
+            <div className="fx-toolbar-bar">
                <label className="search">
                   <RiSearchLine size={16} aria-hidden="true" />
                   <input
@@ -250,17 +272,36 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
                      onChange={(event) => setQuery(event.target.value)}
                   />
                </label>
+               <fieldset className="fx-toolbar-bar__controls" disabled={installing || catalog.length === 0}>
+                  <SelectionCheckbox
+                     label={`Select all ${effectCount.toLocaleString()}`}
+                     state={selectionState(selected, catalog)}
+                     onChange={(checked) => choose(catalog, checked)}
+                  />
+                  {q && matches.length > 0 ? (
+                     <button className="button button--small" type="button" onClick={() => choose(matches, true)}>
+                        Select {matches.length.toLocaleString()} {matches.length === 1 ? "match" : "matches"}
+                     </button>
+                  ) : null}
+                  <span
+                     className={`fx-selection-pill${selected.size > 0 ? " fx-selection-pill--active" : ""}`}
+                     role="status"
+                  >
+                     {selected.size.toLocaleString()} selected
+                     {q ? ` · ${matches.length.toLocaleString()} ${matches.length === 1 ? "match" : "matches"}` : ""}
+                  </span>
+                  {selected.size > 0 ? (
+                     <button className="button button--ghost button--small" type="button" onClick={() => setSelected(new Set())}>
+                        Clear
+                     </button>
+                  ) : null}
+               </fieldset>
             </div>
-
-            <fieldset className="fx-selection" disabled={installing || catalog.length === 0}>
-               <SelectionCheckbox label={`Select all ${effectCount.toLocaleString()} effects`} state={selectionState(selected, catalog)} onChange={(checked) => choose(catalog, checked)} />
-               {q && matches.length > 0 ? <button className="button button--small" type="button" onClick={() => choose(matches, true)}>Select {matches.length.toLocaleString()} matches</button> : null}
-               <button className="button button--small" type="button" disabled={selected.size === 0} onClick={() => setSelected(new Set())}>Clear selection</button>
-            </fieldset>
-
-            <p className="fx-selection-count" role="status">
-               {selected.size.toLocaleString()} selected{q ? ` · ${matches.length.toLocaleString()} matching files` : ""}{selected.size > 200 ? " · Large selections compile much slower — Quick packs above are faster." : ""}
-            </p>
+            {selected.size > 200 ? (
+               <p className="fx-selection-warn">
+                  Large selections compile much slower — Quick packs above cover most presets in a few seconds.
+               </p>
+            ) : null}
             {catalogError ? <div className="banner banner--bad" role="alert">{catalogError}</div> : null}
             {stateError ? <div className="banner banner--bad" role="alert">Could not read installed effects: {stateError}</div> : null}
             {linkError ? <div className="banner banner--bad" role="alert">{linkError}</div> : null}
@@ -333,10 +374,32 @@ export function Shaders({ kitDir, focusPack = null }: { kitDir: string | null; f
    );
 }
 
-function SelectionCheckbox({ label, state, onChange }: { label: string; state: "all" | "some" | "none"; onChange: (checked: boolean) => void }) {
+function SelectionCheckbox({
+   label,
+   ariaLabel,
+   state,
+   onChange,
+}: {
+   label: React.ReactNode;
+   ariaLabel?: string;
+   state: "all" | "some" | "none";
+   onChange: (checked: boolean) => void;
+}) {
    const ref = useRef<HTMLInputElement>(null);
    useEffect(() => { if (ref.current) ref.current.indeterminate = state === "some"; }, [state]);
-   return <label className="effects-check"><input ref={ref} type="checkbox" checked={state === "all"} aria-checked={state === "some" ? "mixed" : state === "all"} onChange={(event) => onChange(event.target.checked)} />{label}</label>;
+   return (
+      <label className="effects-check">
+         <input
+            ref={ref}
+            type="checkbox"
+            checked={state === "all"}
+            aria-label={ariaLabel}
+            aria-checked={state === "some" ? "mixed" : state === "all"}
+            onChange={(event) => onChange(event.target.checked)}
+         />
+         <span>{label}</span>
+      </label>
+   );
 }
 
 function Collection({ group, matches, query, selected, installed, choose, openLink }: {
@@ -353,29 +416,57 @@ function Collection({ group, matches, query, selected, installed, choose, openLi
    useEffect(() => setLimit(60), [query]);
    const count = group.effects.filter((entry) => selected.has(effectKey(entry))).length;
    const open = !!query || expanded;
+   const slashIndex = group.id.indexOf("/");
+   const owner = slashIndex > 0 ? group.id.slice(0, slashIndex) : "";
+   const repo = slashIndex > 0 ? group.id.slice(slashIndex + 1) : group.id;
+   const totalText = `${group.effects.length.toLocaleString()} ${group.effects.length === 1 ? "effect" : "effects"}`;
    return (
       <section className="fx-collection" aria-label={`${group.id} collection`}>
-         <div className="fx-collection__head">
-            <SelectionCheckbox label={`Select collection ${group.id}`} state={selectionState(selected, group.effects)} onChange={(checked) => choose(group.effects, checked)} />
-            <button type="button" className="icon-button icon-button--small" aria-label={`Open ${group.id} on GitHub`} onClick={() => openLink(group.url)}>
-               <RiExternalLinkLine size={15} aria-hidden="true" />
+         <div className="fx-collection__row">
+            <SelectionCheckbox
+               ariaLabel={`Select ${group.id}`}
+               label={
+                  owner !== "" ? (
+                     <>
+                        <span className="fx-collection__owner">{owner}/</span>
+                        <span className="fx-collection__repo">{repo}</span>
+                     </>
+                  ) : (
+                     <span className="fx-collection__repo">{repo}</span>
+                  )
+               }
+               state={selectionState(selected, group.effects)}
+               onChange={(checked) => choose(group.effects, checked)}
+            />
+            <span className="fx-collection__meta">
+               <span>{query ? `${matches.length.toLocaleString()} matching · ` : ""}{totalText}</span>
+               {count > 0 ? <span className="fx-collection__selected">· {count.toLocaleString()} selected</span> : null}
+            </span>
+            <button type="button" className="icon-button icon-button--small" title={`Open ${group.id} on GitHub`} aria-label={`Open ${group.id} on GitHub`} onClick={() => openLink(group.url)}>
+               <RiExternalLinkLine size={14} aria-hidden="true" />
+            </button>
+            <button
+               className="fx-collection__browse"
+               type="button"
+               aria-expanded={open}
+               onClick={() => setExpanded(!expanded)}
+               disabled={!!query}
+            >
+               <span>{open ? "Hide" : "Browse"}</span>
+               <RiArrowDownSLine size={14} aria-hidden="true" />
             </button>
          </div>
-         <button className="fx-collection__expand" type="button" aria-expanded={open} onClick={() => setExpanded(!expanded)} disabled={!!query}>
-            <span>{query ? `${matches.length} matching · ` : ""}{group.effects.length} effects{count ? ` · ${count} selected` : ""}</span>
-            <span>{open ? "Hide effects" : "Browse effects"}</span>
-         </button>
          {open ? <div className="fx-collection__list">
             {matches.slice(0, limit).map((entry) => (
                <div className="fx-row" key={effectKey(entry)}>
                   <SelectionCheckbox label={entry.name} state={selected.has(effectKey(entry)) ? "all" : "none"} onChange={(checked) => choose([entry], checked)} />
-                  {installed.has(effectPath(entry)) ? <span className="pill pill--good"><RiCheckLine size={10} aria-hidden="true" /> installed</span> : null}
+                  {installed.has(effectPath(entry)) ? <span className="pill pill--good"><RiCheckLine size={10} aria-hidden="true" /> Installed</span> : null}
                   <button type="button" className="icon-button icon-button--small" aria-label={`Open ${entry.name} source on GitHub`} onClick={() => openLink(entry.github_url)}>
                      <RiExternalLinkLine size={13} aria-hidden="true" />
                   </button>
                </div>
             ))}
-            {matches.length > limit ? <button type="button" className="fx-show-more" onClick={() => setLimit((previous) => previous + 60)}>Show more ({matches.length - limit} remaining)</button> : null}
+            {matches.length > limit ? <button type="button" className="fx-show-more" onClick={() => setLimit((previous) => previous + 60)}>Show more ({(matches.length - limit).toLocaleString()} remaining)</button> : null}
          </div> : null}
       </section>
    );

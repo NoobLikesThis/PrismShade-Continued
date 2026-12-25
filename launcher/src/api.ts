@@ -4,6 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 
 import type { Game, GamesFeed, RecentGame } from "./games";
 
+export type Theme = "charcoal" | "midnight" | "black" | "light";
 export type Accent = "christmas" | "blue" | "violet" | "teal" | "rose" | "amber";
 export type Animations = "full" | "reduced";
 export type Quality = "high" | "balanced" | "low";
@@ -12,6 +13,7 @@ export type CaptureFps = "thirty" | "sixty" | "oneTwenty";
 export type FrameGenBackend = "auto" | "dlss" | "fsr";
 export interface Settings {
    onboarded: boolean;
+   theme: Theme;
    accent: Accent;
    animatedBackground: boolean;
    snow: boolean;

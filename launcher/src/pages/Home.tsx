@@ -536,7 +536,7 @@ export function Home({
                   <span className="depth-alert__copy">
                      <strong>{depth.title}</strong>
                      <span>{depth.what}</span>
-                     {depth.selfFix !== null ? <span><b>Fix it yourself:</b> {depth.selfFix}</span> : null}
+                     {depth.selfFix !== null ? <span><b>How to fix:</b> {depth.selfFix}</span> : null}
                      {depth.selfFix === null && depth.report !== null ? <span><b>Report to the developer:</b> {depth.report}</span> : null}
                   </span>
                   <button type="button" className="link-quiet" onClick={() => onNavigate("diagnostics")}>

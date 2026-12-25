@@ -1,5 +1,5 @@
 /* PrismShade launcher — design tokens, reset and shared primitives.
-   Dark neutral shell, one accent per user choice, Geist + Geist Mono. */
+   Layered obsidian glass anchored on Home, unified Coral default accent, Geist + Geist Mono. */
 
 :root {
    color-scheme: dark;
@@ -10,21 +10,21 @@
    --surface-2: #171b26;
    --surface-3: #1f2433;
    --surface-4: #292f42;
-   --line: rgba(255, 255, 255, 0.065);
-   --line-strong: rgba(255, 255, 255, 0.13);
-   --specular: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+   --line: rgba(255, 255, 255, 0.08);
+   --line-strong: rgba(255, 255, 255, 0.14);
+   --specular: none;
 
    --text: #f4f6fc;
    --text-dim: #a8b0c4;
-   --text-faint: #7d869c;
+   --text-faint: #7e88a0;
    --text-rail: #8f9bb4;
 
-   --accent: #8cb2ff;
-   --accent-hover: #abc7ff;
-   --accent-ink: #071026;
-   --accent-soft: rgba(140, 178, 255, 0.14);
-   --accent-line: rgba(140, 178, 255, 0.45);
-   --seed: #6496f0;
+   --seed: #e86878;
+   --accent: #ff858e;
+   --accent-hover: #ffa2a9;
+   --accent-ink: #320911;
+   --accent-soft: rgba(255, 133, 142, 0.14);
+   --accent-line: rgba(255, 133, 142, 0.42);
 
    --ok: #5fe0a6;
    --ok-soft: rgba(95, 224, 166, 0.12);
@@ -37,7 +37,7 @@
    --on-media-dim: rgba(245, 247, 252, 0.8);
    --on-media-faint: rgba(245, 247, 252, 0.56);
    --scrim: rgba(4, 6, 10, 0.72);
-   --well: #0a0c10;
+   --well: #0a0c11;
 
    --radius-xl: 22px;
    --radius-lg: 18px;
@@ -58,8 +58,8 @@
    --font-sans: "Geist Variable", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
    --font-mono: "Geist Mono Variable", ui-monospace, "Cascadia Mono", Consolas, monospace;
 
-   --shadow-pop: 0 24px 56px -14px rgba(0, 0, 0, 0.82), inset 0 1px 0 rgba(255, 255, 255, 0.09);
-   --shadow-card: 0 24px 52px -28px rgba(0, 0, 0, 0.86), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+   --shadow-pop: 0 24px 56px -14px rgba(0, 0, 0, 0.82);
+   --shadow-card: 0 20px 44px -28px rgba(0, 0, 0, 0.82);
 
    font-family: var(--font-sans);
    font-size: 13.5px;
@@ -68,22 +68,78 @@
    text-rendering: optimizeLegibility;
 }
 
-[data-accent="blue"] {
-   --seed: #6496f0;
-   --accent: #7aa2ff;
-   --accent-hover: #9bbaff;
-   --accent-ink: #081228;
-   --accent-soft: rgba(122, 162, 255, 0.14);
-   --accent-line: rgba(122, 162, 255, 0.42);
+[data-theme="midnight"] {
+   color-scheme: dark;
+   --bg: #04060d;
+   --chrome: #070a14;
+   --surface: #0b0f1b;
+   --surface-2: #121829;
+   --surface-3: #192138;
+   --surface-4: #222c49;
+   --well: #070a13;
 }
 
-[data-accent="violet"] {
-   --seed: #9b7bf0;
-   --accent: #b3a1ff;
-   --accent-hover: #cbbdff;
-   --accent-ink: #140b3a;
-   --accent-soft: rgba(179, 161, 255, 0.14);
-   --accent-line: rgba(179, 161, 255, 0.42);
+[data-theme="black"] {
+   color-scheme: dark;
+   --bg: #000000;
+   --chrome: #050608;
+   --surface: #0b0c10;
+   --surface-2: #12141a;
+   --surface-3: #191c24;
+   --surface-4: #222631;
+   --well: #06070a;
+}
+
+[data-theme="light"] {
+   color-scheme: light;
+   --bg: #f3f5fa;
+   --chrome: #eaedf5;
+   --surface: #ffffff;
+   --surface-2: #eef1f7;
+   --surface-3: #e3e7f1;
+   --surface-4: #d6dce9;
+   --line: rgba(18, 21, 30, 0.09);
+   --line-strong: rgba(18, 21, 30, 0.16);
+   --text: #12151e;
+   --text-dim: #4c5569;
+   --text-faint: #69738a;
+   --text-rail: #546078;
+   --well: #e9edf5;
+   --ok: #15804f;
+   --ok-soft: rgba(21, 128, 79, 0.12);
+   --caution: #9e6500;
+   --caution-soft: rgba(158, 101, 0, 0.12);
+   --danger: #c63344;
+   --danger-soft: rgba(198, 51, 68, 0.11);
+   --shadow-pop: 0 20px 44px -14px rgba(15, 22, 40, 0.22);
+   --shadow-card: 0 12px 28px -18px rgba(15, 22, 40, 0.16);
+}
+
+[data-accent="christmas"] {
+   --seed: #e86878;
+   --accent: #ff858e;
+   --accent-hover: #ffa2a9;
+   --accent-ink: #320911;
+   --accent-soft: rgba(255, 133, 142, 0.14);
+   --accent-line: rgba(255, 133, 142, 0.42);
+}
+
+[data-accent="rose"] {
+   --seed: #e996a8;
+   --accent: #f4a8b8;
+   --accent-hover: #ffc0ce;
+   --accent-ink: #360a1c;
+   --accent-soft: rgba(244, 168, 184, 0.14);
+   --accent-line: rgba(244, 168, 184, 0.42);
+}
+
+[data-accent="amber"] {
+   --seed: #e8ae5e;
+   --accent: #f2bc6e;
+   --accent-hover: #ffd18e;
+   --accent-ink: #2c1802;
+   --accent-soft: rgba(242, 188, 110, 0.14);
+   --accent-line: rgba(242, 188, 110, 0.42);
 }
 
 [data-accent="teal"] {
@@ -95,32 +151,30 @@
    --accent-line: rgba(95, 214, 198, 0.4);
 }
 
-[data-accent="rose"] {
-   --seed: #e9a0a0;
-   --accent: #f2a7b4;
-   --accent-hover: #ffc2cc;
-   --accent-ink: #360a1c;
-   --accent-soft: rgba(242, 167, 180, 0.14);
-   --accent-line: rgba(242, 167, 180, 0.42);
+[data-accent="blue"] {
+   --seed: #6496f0;
+   --accent: #7fa6ff;
+   --accent-hover: #9fbfff;
+   --accent-ink: #081228;
+   --accent-soft: rgba(127, 166, 255, 0.14);
+   --accent-line: rgba(127, 166, 255, 0.42);
 }
 
-[data-accent="amber"] {
-   --seed: #e8b063;
-   --accent: #f1bb6e;
-   --accent-hover: #ffd08c;
-   --accent-ink: #2c1802;
-   --accent-soft: rgba(241, 187, 110, 0.14);
-   --accent-line: rgba(241, 187, 110, 0.42);
+[data-accent="violet"] {
+   --seed: #9b7bf0;
+   --accent: #b3a1ff;
+   --accent-hover: #cbbdff;
+   --accent-ink: #140b3a;
+   --accent-soft: rgba(179, 161, 255, 0.14);
+   --accent-line: rgba(179, 161, 255, 0.42);
 }
 
-[data-accent="christmas"] {
-   --seed: #e04f5f;
-   --accent: #ff858e;
-   --accent-hover: #ffa6ad;
-   --accent-ink: #35080f;
-   --accent-soft: rgba(255, 133, 142, 0.14);
-   --accent-line: rgba(255, 133, 142, 0.42);
-}
+[data-theme="light"][data-accent="christmas"] { --accent: #d84b5d; --accent-hover: #c2394b; --accent-ink: #ffffff; }
+[data-theme="light"][data-accent="rose"] { --accent: #c95d79; --accent-hover: #b24864; --accent-ink: #ffffff; }
+[data-theme="light"][data-accent="amber"] { --accent: #b87314; --accent-hover: #9c5f0b; --accent-ink: #ffffff; }
+[data-theme="light"][data-accent="teal"] { --accent: #1d8a7b; --accent-hover: #147366; --accent-ink: #ffffff; }
+[data-theme="light"][data-accent="blue"] { --accent: #386de0; --accent-hover: #285bc9; --accent-ink: #ffffff; }
+[data-theme="light"][data-accent="violet"] { --accent: #6e52d8; --accent-hover: #5b40c2; --accent-ink: #ffffff; }
 
 *,
 *::before,
@@ -213,7 +267,7 @@ img {
 }
 
 ::selection {
-   background: rgba(122, 162, 255, 0.35);
+   background: color-mix(in srgb, var(--accent) 34%, transparent);
    color: var(--text);
 }
 
@@ -356,6 +410,19 @@ kbd {
       inset 0 1px 0 rgba(255, 255, 255, 0.52);
 }
 
+.button--tonal {
+   border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+   background: var(--accent-soft);
+   color: var(--accent);
+   font-weight: 600;
+}
+
+.button--tonal:hover:not(:disabled) {
+   border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+   background: color-mix(in srgb, var(--accent) 22%, transparent);
+   color: var(--accent-hover);
+}
+
 .button--ghost {
    border-color: var(--line);
    background: transparent;
@@ -431,6 +498,16 @@ kbd {
 
 .icon-button--on {
    color: var(--caution);
+}
+
+.icon-button--danger {
+   color: var(--text-faint);
+}
+
+.icon-button--danger:hover:not(:disabled) {
+   border-color: rgba(255, 125, 125, 0.34);
+   background: var(--danger-soft);
+   color: var(--danger);
 }
 
 .play-button {
@@ -855,7 +932,19 @@ kbd {
 }
 
 .swatch[data-accent="christmas"] .swatch__fill {
-   background: linear-gradient(135deg, #e04f5f 0%, #e04f5f 52%, #2e9e5b 52%, #2e9e5b 100%);
+   background: #e86878;
+}
+
+.swatch[data-accent="rose"] .swatch__fill {
+   background: #e996a8;
+}
+
+.swatch[data-accent="amber"] .swatch__fill {
+   background: #e8ae5e;
+}
+
+.swatch[data-accent="teal"] .swatch__fill {
+   background: #3fb9a8;
 }
 
 .swatch[data-accent="blue"] .swatch__fill {
@@ -864,18 +953,6 @@ kbd {
 
 .swatch[data-accent="violet"] .swatch__fill {
    background: #9b7bf0;
-}
-
-.swatch[data-accent="teal"] .swatch__fill {
-   background: #3fb9a8;
-}
-
-.swatch[data-accent="rose"] .swatch__fill {
-   background: #e9a0a0;
-}
-
-.swatch[data-accent="amber"] .swatch__fill {
-   background: #e8b063;
 }
 
 /* Dropdown (custom listbox; native select popups ignore page colours on Windows) */
@@ -890,6 +967,7 @@ kbd {
 .dropdown__button {
    display: inline-flex;
    align-items: center;
+   justify-content: center;
    gap: 8px;
    max-width: 280px;
    height: 34px;
@@ -931,7 +1009,10 @@ kbd {
 }
 
 .dropdown__value {
+   flex: 1 1 auto;
+   min-width: 0;
    overflow: hidden;
+   text-align: center;
    text-overflow: ellipsis;
    white-space: nowrap;
 }
@@ -965,6 +1046,7 @@ kbd {
    color: var(--text-faint);
    font-size: 11px;
    font-weight: 500;
+   text-align: center;
 }
 
 .dropdown__option {
@@ -995,7 +1077,7 @@ kbd {
 }
 
 .dropdown__option.is-selected:hover {
-   background: rgba(122, 162, 255, 0.2);
+   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .dropdown__option svg {
@@ -1224,11 +1306,11 @@ html[data-demo] .fx-install-bar {
    }
 }
 
-[data-motion="reduced"] .spinner {
-   animation-duration: 2.4s;
-}
-
-[data-motion="reduced"] .dropdown__menu,
-[data-motion="reduced"] .tip {
-   animation: none;
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+   animation-duration: 0.01ms !important;
+   animation-iteration-count: 1 !important;
+   transition-duration: 0.01ms !important;
+   scroll-behavior: auto !important;
 }

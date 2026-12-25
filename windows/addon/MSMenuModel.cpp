@@ -1065,7 +1065,7 @@ std::string depth_notice(DepthSource source)
 {
    switch (source) {
       case DepthSource::none:
-         return "No scene depth is available. Colour effects still work. Open PrismShade → Diagnostics → Depth health for the exact cause and fix.";
+         return "No scene depth is available. Color effects still work. Open PrismShade → Diagnostics → Depth health for the exact cause and fix.";
       case DepthSource::candidate:
          return "External depth: reconstructed from the game's scene each frame by the outside reader, refreshed "
             "with every color frame. It is not the client's own depth buffer, so thin objects and transparent "

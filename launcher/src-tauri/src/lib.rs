@@ -193,6 +193,12 @@ fn save_settings(app: AppHandle, settings: Settings) -> Result<Settings, String>
 
    clean.save(&settings_file(&app)?)?;
 
+   // Keep Session.ini in sync immediately so accent, theme, and snow changes
+   // reach a running in-game overlay without waiting for the next restart.
+   if let Ok(dir) = kit_dir(&app) {
+      write_session_file(&dir, &clean);
+   }
+
    Ok(clean)
 }
 
@@ -706,15 +712,16 @@ const CLIENT_BOOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 // numbers into the kit is how both routes see the same session - the controller reads
 // this file immediately before it creates the overlay process.
 fn write_session_file(dir: &std::path::Path, settings: &Settings) {
-   // The accent travels with the session so the in-game menu and the launcher are
-   // the same colour. The menu reads this only while its own accent switch is off.
+   // The accent and theme travel with the session so the in-game menu and the
+   // launcher stay visually unified. The menu reads this while its own accent
+   // override is off.
    let accent = match settings.accent {
-      Accent::Christmas => "E04F5F",
+      Accent::Christmas => "E86878",
+      Accent::Rose => "E996A8",
+      Accent::Amber => "E8AE5E",
+      Accent::Teal => "3FB9A8",
       Accent::Blue => "6496F0",
       Accent::Violet => "9B7BF0",
-      Accent::Teal => "3FB9A8",
-      Accent::Rose => "E9A0A0",
-      Accent::Amber => "E8B063",
    };
    let frame_generation_mode = if settings.frame_generation {
       settings.frame_generation_backend.env_value()
@@ -722,12 +729,13 @@ fn write_session_file(dir: &std::path::Path, settings: &Settings) {
       "off"
    };
    let contents = format!(
-      "outputHeight={}\nframeGeneration={}\nframeGenerationMode={}\ncaptureFps={}\naccent={}\nsnow={}\n",
+      "outputHeight={}\nframeGeneration={}\nframeGenerationMode={}\ncaptureFps={}\naccent={}\ntheme={}\nsnow={}\n",
       settings.output_scale.height(),
       u8::from(settings.frame_generation),
       frame_generation_mode,
       settings.capture_fps.value(),
       accent,
+      settings.theme.tone_value(),
       u8::from(settings.snow),
    );
 

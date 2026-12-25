@@ -55,8 +55,7 @@ ImFont *shell_bold_font();
 void shell_set_display_font(ImFont *font);
 ImFont *shell_display_font();
 
-// Records a visible card/bar top edge so the in-game snow pass can rest snow
-// on it while the menu is open.
+// Kept for API compatibility; snow now renders cleanly behind cards without per-card rim crusts.
 void shell_snow_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding);
 
 ShellSurface shell_surface(const Prefs &prefs);
@@ -180,17 +179,16 @@ float shell_card_padding_y();
 bool shell_bar_begin(const char *id, ImVec2 size = ImVec2(0.0f, 0.0f));
 void shell_bar_end();
 
-// A slim inline banner: a tonal strip with a tone-coloured dot (pulsing when
-// asked), one line of text clipped before the optional action button, and the
-// full explanation in a tooltip. The action button, when present, is the last
-// ImGui item, so callers can attach a tooltip to it right after. Returns
-// whether the action was pressed.
+// A slim inline banner: a tonal strip with a tone-colored dot (pulsing when
+// asked), one line of text clipped before optional action and dismiss buttons,
+// and the full explanation in a tooltip.
 struct ShellBanner {
    bool action = false;
+   bool dismissed = false;
 };
 float shell_banner_height();
 ShellBanner shell_banner(const char *id, const char *text, const char *action_label, const ImVec4 &tone, bool pulsing,
-                         const char *tooltip);
+                         const char *tooltip, bool dismissible = false);
 
 // Two-pane Material 3 Expressive navigation rail & shell helpers.
 void shell_brand_clean();
@@ -199,8 +197,8 @@ void shell_status_card(const EngineStatus &status, const char *depth_label, bool
                        const char *depth_tooltip, bool *clicked_depth = nullptr);
 void shell_splitter_bar();
 bool shell_tonal_pill_button(const char *id, const char *label, bool active, float width = 0.0f,
-                             bool danger_tone = false);
-float shell_tonal_pill_width(const char *label);
+                             bool danger_tone = false, bool record_dot = false);
+float shell_tonal_pill_width(const char *label, bool record_dot = false);
 
 // Legacy switch chip width/height kept for callers if needed.
 float shell_switch_chip_width(const char *label);

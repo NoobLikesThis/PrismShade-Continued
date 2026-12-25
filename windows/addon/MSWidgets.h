@@ -36,8 +36,8 @@ bool drag_with_buttons(const char *label, ImGuiDataType data_type, void *value, 
                        const void *step, const void *minimum, const void *maximum, const char *format);
 bool slider_for_alpha_value(const char *label, float *value);
 
-// PrismShade's ui_category header: a centred tree node that does not indent.
-// `id` keeps the widget id stable while the centring padding changes.
+// PrismShade's ui_category header: a left-aligned collapsible section header
+// with a vector chevron beside the title. `id` keeps the widget id stable.
 bool category_header(const char *label, const char *id, bool default_open);
 
 // The end of the visible part of a label: before "##" when it has one.

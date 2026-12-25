@@ -6,6 +6,26 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "camelCase")]
+pub enum Theme {
+   Charcoal,
+   Midnight,
+   Black,
+   Light,
+}
+
+impl Theme {
+   pub fn tone_value(self) -> u8 {
+      match self {
+         Theme::Charcoal => 0,
+         Theme::Midnight => 1,
+         Theme::Black => 2,
+         Theme::Light => 3,
+      }
+   }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
 pub enum Accent {
    Christmas,
    Blue,
@@ -105,6 +125,7 @@ pub struct RecentGame {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
    pub onboarded: bool,
+   pub theme: Theme,
    pub accent: Accent,
    pub animated_background: bool,
    // Falling snow over the launcher and, when the menu reads the session file,
@@ -140,7 +161,8 @@ impl Default for Settings {
    fn default() -> Self {
       Settings {
          onboarded: false,
-         accent: Accent::Blue,
+         theme: Theme::Charcoal,
+         accent: Accent::Christmas,
          animated_background: true,
          snow: false,
          animations: Animations::Full,
@@ -328,14 +350,31 @@ mod tests {
    }
 
    #[test]
-   fn defaults_are_blue_without_snow_and_sanitized() {
+   fn defaults_are_coral_charcoal_without_snow_and_sanitized() {
       let defaults = Settings::default();
 
-      assert_eq!(defaults.accent, Accent::Blue);
+      assert_eq!(defaults.theme, Theme::Charcoal);
+      assert_eq!(defaults.accent, Accent::Christmas);
       assert!(!defaults.snow);
       assert!(defaults.recent_games.is_empty());
       assert_eq!(defaults.settings_revision, SETTINGS_REVISION);
       assert_eq!(defaults.clone().sanitized(), defaults);
+   }
+
+   #[test]
+   fn theme_round_trips_and_defaults_to_charcoal() {
+      let folder = scratch("theme-round-trip");
+      let file = folder.join("Settings.json");
+      let chosen = Settings { theme: Theme::Midnight, accent: Accent::Rose, ..Settings::default() };
+
+      chosen.save(&file).unwrap();
+      let loaded = Settings::load(&file);
+      assert_eq!(loaded.theme, Theme::Midnight);
+      assert_eq!(loaded.accent, Accent::Rose);
+      assert_eq!(Theme::Charcoal.tone_value(), 0);
+      assert_eq!(Theme::Midnight.tone_value(), 1);
+      assert_eq!(Theme::Black.tone_value(), 2);
+      assert_eq!(Theme::Light.tone_value(), 3);
    }
 
    #[test]

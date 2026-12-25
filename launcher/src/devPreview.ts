@@ -111,7 +111,8 @@ const FEED: GamesFeed = {
 };
 
 const CAPTURES: CaptureEntry[] = [
-   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true, renderedPath: null },
+   { preset: "Cinematic.ini", fps: 60, name: "take-20261222-183412", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412", bytes: 184_320_000, frames: 1440, hasVideo: true, complete: true, renderedPath: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261222-183412\\rendered.mp4" },
+   { preset: "PrismShadePreset.ini", fps: 60, name: "take-20261221-210944", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261221-210944", bytes: 98_500_000, frames: 720, hasVideo: true, complete: true, renderedPath: null },
    { preset: null, fps: 30, name: "take-20261220-164905", path: "C:\\Users\\player\\Videos\\PrismShade Captures\\take-20261220-164905", bytes: 42_180_000, frames: 390, hasVideo: true, complete: false, renderedPath: null },
 ];
 
@@ -137,7 +138,8 @@ const DLSS: DlssStatus = {
 
 const DEFAULTS: Settings = {
    onboarded: true,
-   accent: "blue",
+   theme: "charcoal",
+   accent: "christmas",
    animatedBackground: true,
    animations: "full",
    quality: "high",
@@ -145,7 +147,7 @@ const DEFAULTS: Settings = {
    captureFps: "thirty",
    frameGeneration: false,
    frameGenerationBackend: "auto",
-   snow: false,
+   snow: true,
    kitDir: KIT.dir,
    startWatcherWithApp: false,
    autoLaunchRoblox: false,
@@ -161,7 +163,7 @@ const DEFAULTS: Settings = {
 const LOG = [
    "BUILD 2026-10-13-window-capture process=20616",
    "LOGS C:\\Users\\player\\PrismShade\\logs",
-   "MODE injection, depth and colour",
+   "MODE injection, depth and color",
    "STATUS Waiting for Roblox",
    "TARGET selected pid=26036 creation=134360466966255122 mode=window-capture",
    "STATUS Preparing window capture target=26036 creation=134360466966255122",
@@ -406,6 +408,16 @@ export function installPreview(scene: string): void {
 
                return status;
             }
+            case "depth_diagnosis":
+               return {
+                  state: "info",
+                  code: "no_roblox",
+                  title: "Roblox isn't running",
+                  what: "Depth starts when Roblox opens and enters a 3D place.",
+                  selfFix: "Press Start PrismShade on Home and join any 3D Roblox experience.",
+                  report: null,
+                  evidence: ["kit=C:\\Users\\player\\PrismShade"],
+               };
             case "start_session":
                injector = true;
                stage = "waitingForRoblox";

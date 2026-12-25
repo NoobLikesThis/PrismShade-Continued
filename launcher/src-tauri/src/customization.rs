@@ -117,7 +117,7 @@ fn read_meta(store: &Path) -> Meta {
 
 fn write_meta(store: &Path, meta: &Meta) -> Result<(), String> {
    let text = serde_json::to_string_pretty(meta).map_err(|error| error.to_string())?;
-   fs::write(meta_path(store), text).map_err(|error| format!("Could not save the customisation list: {error}"))
+   fs::write(meta_path(store), text).map_err(|error| format!("Could not save the customization list: {error}"))
 }
 
 fn stored_file(store: &Path, kind: Kind) -> Option<PathBuf> {
@@ -486,7 +486,7 @@ pub fn status(local: &Path) -> CustomizationStatus {
 pub fn set_asset(local: &Path, kind: Kind, source: &Path) -> Result<(), String> {
    let (bytes, extension) = validate_asset(kind, source)?;
    let store = store_root(local);
-   fs::create_dir_all(&store).map_err(|error| format!("Could not create the customisation folder: {error}"))?;
+   fs::create_dir_all(&store).map_err(|error| format!("Could not create the customization folder: {error}"))?;
 
    let destination = store.join(format!("{}.{extension}", kind.name()));
    fs::write(&destination, bytes).map_err(|error| format!("Could not save the {}: {error}", kind.label()))?;

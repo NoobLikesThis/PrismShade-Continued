@@ -35,19 +35,49 @@
 
 .main {
    position: relative;
+   z-index: 1;
    width: 100%;
    height: 100%;
    min-width: 0;
    min-height: 0;
    overflow-x: hidden;
    overflow-y: auto;
-   background:
-      radial-gradient(65% 42% at 72% -8%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 68%),
-      linear-gradient(180deg, rgba(12, 15, 23, 0.88) 0%, rgba(6, 7, 11, 0.96) 100%);
+   background: transparent;
 }
 
 .main--home {
-   background: var(--bg);
+   background: transparent;
+}
+
+[data-theme="light"] .topbar {
+   background: linear-gradient(180deg, rgba(243, 245, 250, 0.84) 0%, rgba(243, 245, 250, 0.28) 70%, transparent 100%);
+}
+
+[data-theme="light"] .topbar__name {
+   color: var(--text);
+   text-shadow: none;
+}
+
+[data-theme="light"] .topnav,
+[data-theme="light"] .glass-status,
+[data-theme="light"] .glass-icon-btn,
+[data-theme="light"] .glass-avatar {
+   border-color: var(--line-strong);
+   background: rgba(255, 255, 255, 0.84);
+   color: var(--text);
+   box-shadow: 0 8px 24px -12px rgba(15, 22, 40, 0.16);
+}
+
+[data-theme="light"] .topnav__item {
+   color: var(--text-dim);
+}
+
+[data-theme="light"] .topnav__item:hover {
+   color: var(--text);
+}
+
+[data-theme="light"] .topnav__item.is-active {
+   color: var(--accent-ink);
 }
 
 .main__page {
@@ -72,15 +102,46 @@
    inset: 0;
    width: 100%;
    height: 100%;
-   opacity: 0.34;
+   opacity: 0.72;
+}
+
+[data-theme="light"] .backdrop__shader {
+   opacity: 0.58;
 }
 
 .backdrop__veil {
    position: absolute;
    inset: 0;
    background:
-      radial-gradient(80% 60% at 70% 0%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 70%),
-      linear-gradient(180deg, rgba(9, 10, 13, 0.72) 0%, rgba(9, 10, 13, 0.9) 100%);
+      radial-gradient(70% 55% at 72% 0%, color-mix(in srgb, var(--accent) 10%, transparent), transparent 68%),
+      linear-gradient(180deg, rgba(6, 7, 11, 0.38) 0%, rgba(6, 7, 11, 0.68) 100%);
+}
+
+.backdrop[data-drawn="false"] .backdrop__veil {
+   background:
+      radial-gradient(65% 42% at 72% -8%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 68%),
+      linear-gradient(180deg, color-mix(in srgb, var(--surface) 38%, var(--bg)) 0%, var(--bg) 100%);
+}
+
+[data-theme="light"] .backdrop__veil {
+   background:
+      radial-gradient(70% 55% at 72% 0%, color-mix(in srgb, var(--accent) 8%, transparent), transparent 68%),
+      linear-gradient(180deg, rgba(243, 245, 250, 0.35) 0%, rgba(243, 245, 250, 0.70) 100%);
+}
+
+[data-theme="light"] .backdrop[data-drawn="false"] .backdrop__veil {
+   background:
+      radial-gradient(65% 42% at 72% -8%, color-mix(in srgb, var(--accent) 7%, transparent), transparent 68%),
+      linear-gradient(180deg, #f8f9fd 0%, var(--bg) 100%);
+}
+
+[data-quality="low"] .topnav,
+[data-quality="low"] .glass-status,
+[data-quality="low"] .glass-icon-btn,
+[data-quality="low"] .glass-avatar,
+[data-quality="low"] .cinema-dock::before {
+   -webkit-backdrop-filter: none;
+   backdrop-filter: none;
 }
 
 /* Floating PrismShade × BLOWOUT Glass Top Bar (left-grouped brand + accent nav dock) */
@@ -611,14 +672,17 @@ button.status-pill:hover {
 
 .page-header {
    display: flex;
-   align-items: flex-end;
-   justify-content: space-between;
-   gap: 18px;
-   margin-bottom: 20px;
+   flex-direction: column;
+   align-items: center;
+   justify-content: center;
+   gap: 10px;
+   margin-bottom: 22px;
+   text-align: center;
 }
 
 .page-header__text {
    min-width: 0;
+   max-width: 100%;
 }
 
 .page-title {
@@ -633,7 +697,7 @@ button.status-pill:hover {
 
 .page-subtitle {
    max-width: 66ch;
-   margin-top: 5px;
+   margin: 5px auto 0;
    color: var(--text-dim);
    font-size: 13.5px;
    line-height: 1.5;
@@ -644,7 +708,7 @@ button.status-pill:hover {
    flex: none;
    flex-wrap: wrap;
    align-items: center;
-   justify-content: flex-end;
+   justify-content: center;
    gap: 8px;
 }
 
@@ -654,6 +718,16 @@ button.status-pill:hover {
    justify-content: space-between;
    gap: 14px;
    margin-bottom: 12px;
+}
+
+.section-head:not(:has(> :nth-child(2))) {
+   justify-content: center;
+   text-align: center;
+}
+
+.section-head:not(:has(> :nth-child(2))) .section-head__text {
+   flex-wrap: wrap;
+   justify-content: center;
 }
 
 .section-head__text {
@@ -863,20 +937,20 @@ button.status-pill:hover {
 }
 
 .settings__heading {
-   margin: 0 0 8px 2px;
+   margin: 0 0 10px;
    color: var(--text-dim);
    font-family: var(--font-sans);
    font-size: 12.5px;
    font-weight: 600;
    letter-spacing: 0.01em;
+   text-align: center;
 }
 
 .settings__card {
    overflow: hidden;
    border: 1px solid var(--line);
    border-radius: var(--radius-xl);
-   background: linear-gradient(180deg, rgba(20, 24, 34, 0.92) 0%, rgba(14, 17, 25, 0.96) 100%);
-   box-shadow: var(--specular);
+   background: var(--surface);
 }
 
 .setting-row {
@@ -1833,8 +1907,7 @@ button.status-pill:hover {
    }
 
    .page-header {
-      flex-wrap: wrap;
-      align-items: flex-start;
+      gap: 8px;
    }
 
    .titlebar__button {

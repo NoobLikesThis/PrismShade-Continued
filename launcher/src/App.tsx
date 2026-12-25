@@ -47,6 +47,7 @@ declare global {
       createSnowOverlay?: (canvas: HTMLCanvasElement) => {
          setEnabled(on: boolean): void;
          setPaused(paused: boolean): void;
+         setQuality?(quality: string): void;
          rescan(): void;
       };
    }
@@ -263,15 +264,17 @@ export default function App() {
 
       const root = document.documentElement;
 
+      root.dataset.theme = settings.theme ?? "charcoal";
       root.dataset.accent = settings.accent;
       root.dataset.motion = settings.animations;
+      root.dataset.quality = settings.quality;
    }, [settings]);
 
-   // Snow: one canvas over the whole shell, driven by the launcher's own snow switch.
-   // Reduced motion pauses the canvas even when snow is on.
+   // Snow: one lightweight atmospheric canvas below the floating top bar/popovers,
+   // masked cleanly over readable cards and controls.
    const snowCanvasRef = useRef<HTMLCanvasElement | null>(null);
    const snowBoundCanvas = useRef<HTMLCanvasElement | null>(null);
-   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void; rescan(): void } | null>(null);
+   const snowOverlay = useRef<{ setEnabled(on: boolean): void; setPaused(paused: boolean): void; setQuality?(quality: string): void; rescan(): void } | null>(null);
    const settingsLoaded = settings !== null;
    useEffect(() => {
       const canvas = snowCanvasRef.current;
@@ -282,26 +285,22 @@ export default function App() {
          snowBoundCanvas.current = canvas;
       }
 
-      const media = window.matchMedia("(prefers-reduced-motion: reduce)");
       let rescanTimer = 0;
-      const apply = () => {
-         snowOverlay.current?.setEnabled(!!settings?.snow);
-         snowOverlay.current?.setPaused(settings?.animations === "reduced" || media.matches || !windowVisible);
-         window.clearTimeout(rescanTimer);
-         if (settings?.snow && windowVisible) {
-            rescanTimer = window.setTimeout(() => snowOverlay.current?.rescan(), 60);
-         }
-      };
+      snowOverlay.current?.setQuality?.(settings?.quality ?? "high");
+      snowOverlay.current?.setEnabled(!!settings?.snow);
+      snowOverlay.current?.setPaused(settings?.animations === "reduced");
+      if (settings?.snow) {
+         rescanTimer = window.setTimeout(() => snowOverlay.current?.rescan(), 60);
+      }
 
-      apply();
-      media.addEventListener("change", apply);
       return () => {
          window.clearTimeout(rescanTimer);
-         media.removeEventListener("change", apply);
       };
-   }, [settingsLoaded, settings?.snow, settings?.animations, windowVisible]);
+   }, [settingsLoaded, settings?.snow, settings?.animations, settings?.quality]);
 
    useEffect(() => {
+      const pane = document.querySelector<HTMLElement>(".main");
+      if (pane !== null) pane.scrollTop = 0;
       if (!settings?.snow) return;
       const t = window.setTimeout(() => snowOverlay.current?.rescan(), 220);
       return () => window.clearTimeout(t);
@@ -370,14 +369,14 @@ export default function App() {
    const onboardingOpen = settings !== null && !settings.onboarded;
 
    const content = (
-      <MotionConfig reducedMotion={settings?.animations === "reduced" ? "always" : "user"}>
+      <MotionConfig reducedMotion={settings?.animations === "reduced" ? "always" : "never"}>
          <div className="shell" data-window-active={windowVisible ? "true" : "false"}>
             {settings?.onboarded ? <Backdrop /> : null}
             <canvas
                ref={snowCanvasRef}
                id="snow-canvas"
                aria-hidden="true"
-               style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 110 }}
+               style={{ position: "fixed", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 15 }}
             />
             <TitleBar
                page={page}

@@ -308,6 +308,9 @@ struct MenuState {
    float window_width = 0.0f;
    Notice folders_notice;
    Notice export_notice;
+   std::string export_notice_tooltip;
+   bool duplicates_dismissed = false;
+   bool library_banner_dismissed = false;
    char local_files_text[kPathBufferSize] = "";
    char presets_text[kPathBufferSize] = "";
    bool presets_editing = false;
@@ -1121,6 +1124,51 @@ void step_preset(effect_runtime *runtime, int direction)
    menu.preset_dirty = false;
 }
 
+// Strips repeated trailing `-export` / `-export-<N>` / ` export <N>` suffixes so
+// exporting an already-exported preset never produces `...export 3 export 3 export 2`.
+std::string strip_export_suffix(std::string stem)
+{
+   auto trim_tail = [](std::string &s) {
+      while (!s.empty() && (s.back() == ' ' || s.back() == '-' || s.back() == '_')) {
+         s.pop_back();
+      }
+   };
+   auto iequals = [](std::string_view a, std::string_view b) {
+      if (a.size() != b.size()) return false;
+      for (std::size_t i = 0; i < a.size(); ++i) {
+         char ca = a[i] >= 'A' && a[i] <= 'Z' ? static_cast<char>(a[i] - 'A' + 'a') : a[i];
+         char cb = b[i] >= 'A' && b[i] <= 'Z' ? static_cast<char>(b[i] - 'A' + 'a') : b[i];
+         if (ca != cb) return false;
+      }
+      return true;
+   };
+
+   for (int pass = 0; pass < 12; ++pass) {
+      trim_tail(stem);
+      std::size_t end = stem.size();
+      // Optional trailing digits after separator (e.g. `-2` or ` 3`)
+      std::size_t digits_start = end;
+      while (digits_start > 0 && stem[digits_start - 1] >= '0' && stem[digits_start - 1] <= '9') {
+         --digits_start;
+      }
+      if (digits_start < end && digits_start > 0
+          && (stem[digits_start - 1] == '-' || stem[digits_start - 1] == ' ' || stem[digits_start - 1] == '_')) {
+         end = digits_start - 1;
+      }
+      if (end >= 7) {
+         const char sep = stem[end - 7];
+         const std::string_view word(stem.data() + end - 6, 6);
+         if ((sep == '-' || sep == ' ' || sep == '_') && iequals(word, "export")) {
+            stem.erase(end - 7);
+            continue;
+         }
+      }
+      break;
+   }
+   trim_tail(stem);
+   return stem.empty() ? std::string("PrismShadePreset") : stem;
+}
+
 // Copies the current preset into the person's Downloads folder. A modal save
 // dialog used to open here, on the game's render thread; that is a shell window
 // pumped by the frame that draws the menu, and taking the client down with it is
@@ -1131,11 +1179,13 @@ bool export_preset(effect_runtime *runtime)
    const fs::path current = fs::u8path(current_preset_path(runtime));
 
    if (current.empty()) {
+      menu.export_notice_tooltip.clear();
       show_notice(menu.export_notice, "Export failed: no current preset.", true);
       return false;
    }
 
    runtime->save_current_preset();
+   menu.preset_dirty = false;
    invalidate_frame();
 
    fs::path folder;
@@ -1147,23 +1197,27 @@ bool export_preset(effect_runtime *runtime)
    }
 
    std::error_code error;
-   if (folder.empty() || !fs::is_directory(folder, error)) {
+   const bool used_downloads = !folder.empty() && fs::is_directory(folder, error);
+   if (!used_downloads) {
       folder = current.parent_path();
    }
 
-   const std::string stem = current.stem().u8string();
-   fs::path target = folder / (stem + "-export.ini");
+   const std::string base_stem = strip_export_suffix(current.stem().u8string());
+   fs::path target = folder / (base_stem + "-export.ini");
    for (int copy = 2; copy < 1000 && fs::exists(target, error); ++copy) {
-      target = folder / (stem + "-export-" + std::to_string(copy) + ".ini");
+      target = folder / (base_stem + "-export-" + std::to_string(copy) + ".ini");
    }
 
    fs::copy_file(current, target, fs::copy_options::overwrite_existing, error);
    if (error) {
+      menu.export_notice_tooltip.clear();
       show_notice(menu.export_notice, "Export failed: " + error.message(), true);
       return false;
    }
 
-   show_notice(menu.export_notice, "Exported to " + target.u8string(), false);
+   menu.export_notice_tooltip = target.u8string();
+   const std::string where = used_downloads ? "Downloads" : "preset folder";
+   show_notice(menu.export_notice, "Exported " + target.filename().u8string() + " to " + where, false);
    return true;
 }
 
@@ -1713,6 +1767,19 @@ void import_notice()
 // so Home keeps one slim toolbar.
 void preset_menu_popup(effect_runtime *runtime, float menu_width)
 {
+   if (material_button("Save preset##save_preset", ImVec2(menu_width, 0.0f))) {
+      MenuState &menu = state();
+      runtime->save_current_preset();
+      menu.preset_dirty = false;
+      const fs::path current = fs::u8path(current_preset_path(runtime));
+      menu.export_notice_tooltip = current.u8string();
+      show_notice(menu.export_notice,
+                  current.empty() ? std::string("Preset saved") : ("Saved " + current.filename().u8string()), false);
+      ImGui::CloseCurrentPopup();
+   }
+
+   ImGui::SetItemTooltip("Save your current effect order and slider values to the active preset.");
+
    if (material_button("Reload effects", ImVec2(menu_width, 0.0f))) {
       runtime->reload_effect_next_frame(nullptr);
       invalidate_frame();
@@ -1889,8 +1956,13 @@ void preset_row(effect_runtime *runtime, const FrameData &, bool)
                           ImVec2(cc.x, cc.y + cr * 0.75f)};
    draw->AddConvexPolyFilled(tri, 3, ImGui::GetColorU32(surface.on_button));
 
-   draw->PushClipRect(ImVec2(pmin.x + 12.0f * dp, pmin.y), ImVec2(cmin.x - 6.0f * dp, pmax.y), true);
-   draw->AddText(shell_bold_font(), 13.8f * dp, ImVec2(pmin.x + 12.0f * dp, pmin.y + (ctrl_h - 13.8f * dp) * 0.5f),
+   const float text_left = pmin.x + 12.0f * dp;
+   const float text_right = cmin.x - 8.0f * dp;
+   const float text_inner = std::max(0.0f, text_right - text_left);
+   const float name_w = shell_bold_font()->CalcTextSizeA(13.8f * dp, FLT_MAX, 0.0f, name.c_str()).x;
+   const float name_x = text_left + std::max(0.0f, (text_inner - name_w) * 0.5f);
+   draw->PushClipRect(ImVec2(text_left, pmin.y), ImVec2(std::max(text_left + 4.0f, text_right), pmax.y), true);
+   draw->AddText(shell_bold_font(), 13.8f * dp, ImVec2(name_x, pmin.y + (ctrl_h - 13.8f * dp) * 0.5f),
                  ImGui::GetColorU32(surface.text), name.c_str());
    draw->PopClipRect();
 
@@ -2751,60 +2823,6 @@ std::string keep_one_copy_tooltip()
           ", where PrismShade does not look. The effects reload afterwards; Settings > Folders puts the copies back.";
 }
 
-// Said on Home, where the doubled effects show, when files load twice.
-void duplicates_card(effect_runtime *runtime, const FrameData &frame)
-{
-   DuplicateScan &scan = state().duplicate_scan;
-   scan_duplicates(runtime);
-
-   bool scanning = scan.running;
-   bool has_duplicates = !scan.duplicates.empty();
-
-   if (!has_duplicates && !scanning && !notice_showing(scan.notice)) {
-      return;
-   }
-
-   if (has_duplicates) {
-      std::vector<std::string> doubled;
-
-      for (std::uint64_t id : frame.listed) {
-         auto found = frame.index_by_handle.find(id);
-
-         if (found == frame.index_by_handle.end()) {
-            continue;
-         }
-
-         const TechniqueView &technique = frame.techniques[found->second];
-         bool twin = technique.copies > 1;
-
-         if (twin && std::find(doubled.begin(), doubled.end(), technique.label) == doubled.end()) {
-            doubled.push_back(technique.label);
-         }
-      }
-
-      std::string detail = std::to_string(scan.duplicates.size()) +
-                           " effect files are in the shaders folders more than once. PrismShade loads every copy, and a preset "
-                           "turns them all on";
-      detail += doubled.empty() ? ", so an effect from one of them runs once per copy." : ", so " + joined_names(doubled) + " run twice.";
-
-      std::string summary = std::to_string(scan.duplicates.size())
-         + (scan.duplicates.size() == 1 ? " effect file loads more than once." : " effect files load more than once.");
-
-      ShellBanner banner = shell_banner("##duplicates_banner", summary.c_str(), "Keep one copy of each", palette().warning,
-                                        scanning, detail.c_str());
-
-      if (banner.action) {
-         keep_one_copy(runtime);
-      }
-
-      ImGui::SetItemTooltip("%s", keep_one_copy_tooltip().c_str());
-   } else if (scanning) {
-      shell_scan_row("Checking for duplicate effect files...");
-   }
-
-   draw_notice(scan.notice);
-}
-
 // The overlay process sets this before PrismShade starts, so it is read once at
 // initialization rather than every frame.
 std::string environment_value(const char *name)
@@ -2921,57 +2939,98 @@ void end_recording(effect_runtime *runtime)
    invalidate_frame();
 }
 
-// Bottom quick controls: `Run the effect chain` with Windows PrismShade toggle
-// + 5 cozy Material 3 tonal pills for 1-click access to Perf, Record, Over UI, Steady & Real distances.
+// Bottom quick controls with clear visual hierarchy:
+// Row 1: Master `Run the effect chain` toggle on left + distinct `Record` capture action on right.
+// Row 2: Four mode toggles (`Performance mode`, `Over UI`, `Steady`, `Real distances`) — 4 across when wide, 2x2 when compact.
 void master_rows(effect_runtime *runtime)
 {
    MenuState &menu = state();
-   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
    const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const ShellSurface surface = shell_current_surface();
+   ImDrawList *draw = ImGui::GetWindowDrawList();
 
-   // 1. Clean "Run the effect chain" row with the sleek Windows PrismShade toggle switch.
-   bool effects_enabled = runtime->get_effects_state();
-   if (shell_toggle_row("##run_chain", "Run the effect chain", "", &effects_enabled, !menu.recording)) {
-      runtime->set_effects_state(effects_enabled);
-      invalidate_frame();
+   // 1. Top utility strip: Master chain switch (left) | vertical hairline | Record take action (right).
+   {
+      const float row_h = shell_toggle_row_height(false);
+      const ImVec2 row_origin = ImGui::GetCursorScreenPos();
+      const bool wide_strip = avail_w >= font * 27.0f;
+      const char *rec_label = menu.recording
+         ? (wide_strip ? "Stop recording" : "Stop rec")
+         : (wide_strip ? "Record take" : "Record");
+      const float rec_w = wide_strip
+         ? std::max(shell_tonal_pill_width("Stop recording", true), shell_tonal_pill_width("Record take", true))
+         : std::max(shell_tonal_pill_width("Stop rec", true), shell_tonal_pill_width("Record", true));
+      const float sep_gap = 10.0f * dp;
+      const float toggle_area_w = std::max(font * 7.0f, avail_w - rec_w - sep_gap * 2.0f);
+
+      bool effects_enabled = runtime->get_effects_state();
+      ImGui::PushID("##master_strip");
+      ImGui::BeginChild("##master_toggle_slot", ImVec2(toggle_area_w, row_h), ImGuiChildFlags_None,
+                        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+      if (shell_toggle_row("##run_chain", "Run the effect chain", "", &effects_enabled, !menu.recording)) {
+         runtime->set_effects_state(effects_enabled);
+         invalidate_frame();
+      }
+      ImGui::SetItemTooltip(menu.recording
+         ? "Paused while recording; your saved effect settings return when the take ends."
+         : "Master switch: turn the entire shader chain on or off.");
+      ImGui::EndChild();
+      ImGui::PopID();
+
+      const float sep_x = row_origin.x + toggle_area_w + sep_gap;
+      draw->AddLine(ImVec2(sep_x, row_origin.y + 5.0f * dp), ImVec2(sep_x, row_origin.y + row_h - 5.0f * dp),
+                    ImGui::GetColorU32(surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.08f) : with_alpha(surface.outline, 0.25f)),
+                    1.0f);
+
+      const float rec_h = 29.0f * dp;
+      ImGui::SetCursorScreenPos(ImVec2(row_origin.x + avail_w - rec_w, row_origin.y + (row_h - rec_h) * 0.5f));
+      if (shell_tonal_pill_button("##pill_rec", rec_label, menu.recording, rec_w, true, true)) {
+         if (menu.recording) {
+            end_recording(runtime);
+         } else {
+            begin_recording(runtime);
+         }
+      }
+      ImGui::SetItemTooltip(menu.recording
+         ? "Recording raw video & depth. Effects, Steady, Real distances, and Follow game camera are paused until you stop."
+         : "Record raw video & depth to Videos\\PrismShade Captures for offline post-processing.");
+
+      ImGui::SetCursorScreenPos(ImVec2(row_origin.x, row_origin.y + row_h + 3.0f * dp));
    }
-   ImGui::SetItemTooltip(menu.recording
-      ? "Paused while recording; your saved effect settings return when the take ends."
-      : "Master switch: turn the entire shader chain on or off.");
 
-   // 2. Five cozy tonal pill toggles (1-click access to every Windows PrismShade option!).
-   const char *const labels[5] = {"Performance mode", "Record", "Over UI", "Steady", "Real distances"};
+   // Subtle hairline between master/record strip and the 4 mode toggles.
+   {
+      const ImVec2 lo = ImGui::GetCursorScreenPos();
+      draw->AddLine(ImVec2(lo.x, lo.y), ImVec2(lo.x + avail_w, lo.y),
+                    ImGui::GetColorU32(surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.06f) : with_alpha(surface.outline, 0.20f)),
+                    1.0f);
+      ImGui::Dummy(ImVec2(avail_w, 4.0f * dp));
+   }
+
+   // 2. Four mode toggles: 1 clean row of 4 when wide, or balanced 2x2 grid when compact.
+   const char *const labels[4] = {"Performance mode", "Over UI", "Steady", "Real distances"};
    const float gap_x = 6.0f * dp;
-   float min_w[5] = {};
+   float min_w[4] = {};
    float sum_w = 0.0f;
-   for (int i = 0; i < 5; ++i) {
+   for (int i = 0; i < 4; ++i) {
       min_w[i] = shell_tonal_pill_width(labels[i]);
       sum_w += min_w[i];
    }
 
-   const bool single_row = (sum_w + gap_x * 4.0f) <= avail_w;
-   // When wrapping into 2 rows on narrow screens, expand each row evenly across full width.
-   float pill_w[5] = {};
-   bool break_before[5] = {};
+   const bool single_row = (sum_w + gap_x * 3.0f) <= avail_w && avail_w >= font * 26.0f;
+   float pill_w[4] = {};
    if (single_row) {
-      const float extra = (avail_w - (sum_w + gap_x * 4.0f)) / 5.0f;
-      for (int i = 0; i < 5; ++i) pill_w[i] = min_w[i] + extra;
+      const float extra = (avail_w - (sum_w + gap_x * 3.0f)) / 4.0f;
+      for (int i = 0; i < 4; ++i) pill_w[i] = min_w[i] + extra;
    } else {
-      int split = 3;
-      const float r1_3 = min_w[0] + min_w[1] + min_w[2] + gap_x * 2.0f;
-      if (r1_3 > avail_w) split = 2;
-      break_before[split] = true;
-      float s0 = 0.0f, s1 = 0.0f;
-      for (int i = 0; i < split; ++i) s0 += min_w[i];
-      for (int i = split; i < 5; ++i) s1 += min_w[i];
-      const float e0 = std::max(0.0f, avail_w - s0 - gap_x * static_cast<float>(split - 1)) / static_cast<float>(split);
-      const float e1 = std::max(0.0f, avail_w - s1 - gap_x * static_cast<float>(5 - split - 1)) / static_cast<float>(5 - split);
-      for (int i = 0; i < split; ++i) pill_w[i] = std::min(avail_w, min_w[i] + e0);
-      for (int i = split; i < 5; ++i) pill_w[i] = std::min(avail_w, min_w[i] + e1);
+      const float half = std::max(60.0f * dp, (avail_w - gap_x) * 0.5f);
+      for (int i = 0; i < 4; ++i) pill_w[i] = half;
    }
 
    auto place_pill = [&](int i) -> float {
-      if (i > 0 && !break_before[i]) {
+      if ((single_row && i > 0) || (!single_row && (i == 1 || i == 3))) {
          ImGui::SameLine(0.0f, gap_x);
       }
       return pill_w[i];
@@ -2983,65 +3042,53 @@ void master_rows(effect_runtime *runtime)
       if (shell_tonal_pill_button("##pill_perf", labels[0], perf, w)) {
          set_performance_mode(runtime, !perf);
       }
-      ImGui::SetItemTooltip("Locks shader values for faster FPS. Turn off to tweak sliders.");
+      ImGui::SetItemTooltip("Locks shader parameters for faster FPS. Turn off to tweak sliders.");
    }
    {
       const float w = place_pill(1);
-      if (shell_tonal_pill_button("##pill_rec", labels[1], menu.recording, w, true)) {
-         if (menu.recording) {
-            end_recording(runtime);
-         } else {
-            begin_recording(runtime);
-         }
-      }
-      ImGui::SetItemTooltip(menu.recording
-         ? "Recording raw video & depth. Effects, Steady effects, Real distances and Follow game camera are paused; your saved settings return when you stop."
-         : "Record video & depth to Videos\\PrismShade Captures. Starts with effects paused and your settings saved.");
-   }
-   {
-      const float w = place_pill(2);
-      if (shell_tonal_pill_button("##pill_over_ui", labels[2], menu.prefs.over_ui, w)) {
+      if (shell_tonal_pill_button("##pill_over_ui", labels[1], menu.prefs.over_ui, w)) {
          menu.prefs.over_ui = !menu.prefs.over_ui;
          if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
-      ImGui::SetItemTooltip("Apply shaders over Roblox's HUD (off keeps menus crisp).");
+      ImGui::SetItemTooltip("Apply shaders on top of Roblox's HUD (off keeps menus and chat crisp).");
    }
    {
-      const float w = place_pill(3);
+      const float w = place_pill(2);
       const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
-      if (shell_tonal_pill_button("##pill_steady", labels[3], active.steady_effects, w) && !menu.recording) {
+      if (shell_tonal_pill_button("##pill_steady", labels[2], active.steady_effects, w) && !menu.recording) {
          menu.prefs.steady_effects = !menu.prefs.steady_effects;
          if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
       ImGui::SetItemTooltip(menu.recording
-         ? "Steady effects is paused while recording; your saved setting returns when you stop."
-         : "Smooths flickering in depth-based effects (AO, reflections).");
+         ? "Steady is paused while recording; your saved setting returns when you stop."
+         : "Temporal depth smoothing: reduces shimmer and flicker in AO and reflections.");
    }
    {
-      const float w = place_pill(4);
+      const float w = place_pill(3);
       const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
-      if (shell_tonal_pill_button("##pill_real_dist", labels[4], active.real_depth, w) && !menu.recording) {
+      if (shell_tonal_pill_button("##pill_real_dist", labels[3], active.real_depth, w) && !menu.recording) {
          menu.prefs.real_depth = !menu.prefs.real_depth;
          if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
       ImGui::SetItemTooltip(menu.recording
          ? "Real distances is paused while recording; your saved setting returns when you stop."
-         : "Converts raw game depth into linear real-world distances.");
+         : "Linearized depth: converts raw depth values into real-world distances for DoF, fog, and AO.");
    }
 }
 
 float home_utility_height()
 {
-   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
    const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
    const float gap_x = 6.0f * dp;
-   const char *const labels[5] = {"Performance mode", "Record", "Over UI", "Steady", "Real distances"};
+   const char *const labels[4] = {"Performance mode", "Over UI", "Steady", "Real distances"};
    float sum_w = 0.0f;
-   for (int i = 0; i < 5; ++i) sum_w += shell_tonal_pill_width(labels[i]);
+   for (int i = 0; i < 4; ++i) sum_w += shell_tonal_pill_width(labels[i]);
    const float sp = ImGui::GetStyle().ItemSpacing.y;
-   const int pill_rows = (sum_w + gap_x * 4.0f) <= avail_w ? 1 : 2;
-   return shell_toggle_row_height(false) + sp + static_cast<float>(pill_rows) * 30.0f * dp
-        + static_cast<float>(pill_rows - 1) * sp + 12.0f * dp;
+   const int pill_rows = ((sum_w + gap_x * 3.0f) <= avail_w && avail_w >= font * 26.0f) ? 1 : 2;
+   return shell_toggle_row_height(false) + 7.0f * dp + sp + static_cast<float>(pill_rows) * 29.0f * dp
+        + static_cast<float>(pill_rows - 1) * sp + 10.0f * dp;
 }
 
 // Inline Settings Inspector pane sitting cleanly underneath the Effect Chain box
@@ -3071,22 +3118,25 @@ void draw_effect_inspector(effect_runtime *runtime, const FrameData &frame)
    const bool depth_ready = menu.depth == DepthSource::validated || menu.depth == DepthSource::candidate;
    const bool depth_warn = !depth_ready && selected->enabled && is_depth_effect(*selected);
 
-   // Compact header inside the Inspector box: effect name + quiet filename + Reset button.
+   // Clean left-aligned header inside the Inspector card: bold effect name + muted .fx filename.
    {
-      const float avail_w = ImGui::GetContentRegionAvail().x;
+      const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
       const ImVec2 h_origin = ImGui::GetCursorScreenPos();
       const float title_px = 15.0f * dp;
+      const float fx_px = 11.5f * dp;
       ImDrawList *draw = ImGui::GetWindowDrawList();
 
-      draw->AddText(shell_bold_font(), title_px, h_origin, ImGui::GetColorU32(surface.text), selected->label.c_str());
       const float name_w = shell_bold_font()->CalcTextSizeA(title_px, FLT_MAX, 0.0f, selected->label.c_str()).x;
+      draw->PushClipRect(h_origin, ImVec2(h_origin.x + avail_w, h_origin.y + title_px + 8.0f * dp), true);
+      draw->AddText(shell_bold_font(), title_px, h_origin, ImGui::GetColorU32(surface.text), selected->label.c_str());
       if (!selected->effect_name.empty()) {
-         draw->AddText(ImGui::GetFont(), 11.8f * dp,
-                       ImVec2(h_origin.x + name_w + 10.0f * dp, h_origin.y + 2.5f * dp),
+         draw->AddText(ImGui::GetFont(), fx_px,
+                       ImVec2(h_origin.x + name_w + 9.0f * dp, h_origin.y + 3.0f * dp),
                        ImGui::GetColorU32(with_alpha(surface.text_secondary, 0.72f)),
                        selected->effect_name.c_str());
       }
-      ImGui::Dummy(ImVec2(avail_w, title_px + 5.0f * dp));
+      draw->PopClipRect();
+      ImGui::Dummy(ImVec2(avail_w, title_px + 7.0f * dp));
    }
 
    if (depth_warn) {
@@ -3117,64 +3167,203 @@ void draw_effect_inspector(effect_runtime *runtime, const FrameData &frame)
    }
 }
 
+// Consolidated single-slot banner above the search bar so multiple notices
+// never pile up and consume vertical space on Home.
+void draw_home_banner(effect_runtime *runtime, const FrameData &frame)
+{
+   MenuState &menu = state();
+   DuplicateScan &scan = menu.duplicate_scan;
+   scan_duplicates(runtime);
+
+   // Priority 1: Active transient toast (import, export, or duplicate fix result).
+   if (menu.preset_import.picking) {
+      shell_banner("##import_pick_toast", "Choose presets in the file dialog…", nullptr, palette().accent, true,
+                   "Waiting for the Import presets window.");
+      return;
+   }
+   if (notice_showing(menu.preset_import.notice)) {
+      const ImVec4 tone = menu.preset_import.notice.is_problem ? palette().warning : palette().success;
+      if (shell_banner("##import_toast", menu.preset_import.notice.text.c_str(), nullptr, tone, false,
+                       menu.preset_import.notice.text.c_str(), true).dismissed) {
+         menu.preset_import.notice.until = 0.0;
+      }
+      return;
+   }
+   if (notice_showing(menu.export_notice)) {
+      const ImVec4 tone = menu.export_notice.is_problem ? palette().warning : palette().success;
+      const char *tip = !menu.export_notice_tooltip.empty() ? menu.export_notice_tooltip.c_str()
+                                                            : menu.export_notice.text.c_str();
+      if (shell_banner("##export_toast", menu.export_notice.text.c_str(), nullptr, tone, false, tip, true).dismissed) {
+         menu.export_notice.until = 0.0;
+      }
+      return;
+   }
+   const bool effect_notice = !menu.effect_import_notice.empty()
+      && ImGui::GetTime() - menu.effect_import_notice_at < kNoticeSeconds;
+   if (effect_notice) {
+      if (shell_banner("##fx_import_toast", menu.effect_import_notice.c_str(), nullptr, palette().success, false,
+                       menu.effect_import_notice.c_str(), true).dismissed) {
+         menu.effect_import_notice.clear();
+      }
+      return;
+   }
+   if (notice_showing(scan.notice)) {
+      const ImVec4 tone = scan.notice.is_problem ? palette().warning : palette().success;
+      if (shell_banner("##dup_notice_toast", scan.notice.text.c_str(), nullptr, tone, false,
+                       scan.notice.text.c_str(), true).dismissed) {
+         scan.notice.until = 0.0;
+      }
+      return;
+   }
+
+   // Priority 2: Duplicate effect files warning (dismissible for this session).
+   if (!scan.duplicates.empty() && !menu.duplicates_dismissed) {
+      std::vector<std::string> doubled;
+      for (std::uint64_t id : frame.listed) {
+         auto found = frame.index_by_handle.find(id);
+         if (found == frame.index_by_handle.end()) continue;
+         const TechniqueView &technique = frame.techniques[found->second];
+         if (technique.copies > 1 && std::find(doubled.begin(), doubled.end(), technique.label) == doubled.end()) {
+            doubled.push_back(technique.label);
+         }
+      }
+      std::string detail = std::to_string(scan.duplicates.size()) +
+                           " effect files appear in the shaders folders more than once";
+      detail += doubled.empty() ? "." : " (" + joined_names(doubled) + ").";
+      detail += " " + keep_one_copy_tooltip();
+      std::string summary = std::to_string(scan.duplicates.size())
+         + (scan.duplicates.size() == 1 ? " duplicate effect file found" : " duplicate effect files found");
+      ShellBanner banner = shell_banner("##duplicates_banner", summary.c_str(), "Fix duplicates", palette().warning,
+                                        scan.running, detail.c_str(), true);
+      if (banner.action) keep_one_copy(runtime);
+      if (banner.dismissed) menu.duplicates_dismissed = true;
+      return;
+   }
+
+   // Priority 3: Fast-startup / full-library strip (dismissible for this session).
+   if (!menu.library_banner_dismissed) {
+      if (skip_loading_disabled_effects(runtime)) {
+         ShellBanner library = shell_banner("##library_banner", "Fast startup: preset effects only", "Browse all",
+                                            palette().accent, false,
+                                            "Only this preset's effects are loaded so startup stays fast. Click to load every installed effect.",
+                                            true);
+         if (library.action) load_installed_effect_library(runtime);
+         if (library.dismissed) menu.library_banner_dismissed = true;
+      } else if (frame.techniques.size() > 40) {
+         ShellBanner fast = shell_banner("##fast_startup_banner", "Full library loaded (slower startup)", "Fast startup",
+                                         palette().accent, false,
+                                         "Done picking effects? Enable fast startup so future launches compile only your preset's effects in ~1-2s.",
+                                         true);
+         if (fast.action) restore_fast_startup(runtime);
+         if (fast.dismissed) menu.library_banner_dismissed = true;
+      }
+   }
+}
+
 void draw_home(effect_runtime *runtime, const FrameData &frame)
 {
-   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
    const ShellSurface surface = shell_current_surface();
+   const float avail_w = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
+   const float box_r = std::clamp(18.0f * dp * surface.rounding, 0.0f, 22.0f * dp);
+   const ImVec4 box_border = surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.07f) : with_alpha(surface.outline, 0.22f);
 
    preset_row(runtime, frame, false);
-   duplicates_card(runtime, frame);
-   {
-      const bool effect_notice = !state().effect_import_notice.empty()
-         && ImGui::GetTime() - state().effect_import_notice_at < kNoticeSeconds;
-      if (state().preset_import.picking || notice_showing(state().preset_import.notice)) {
-         import_notice();
+   draw_home_banner(runtime, frame);
+
+   // Wide BLOWOUT two-column workspace:
+   // Left (46%): Floating Effect Chain card (Search + Effects + Master/Record + 2x2 mode pills)
+   // Right (54%): Floating Parameter Inspector card (BLOWOUT stacked full-width sliders)
+   if (avail_w >= font * 34.0f) {
+      const float col_gap = 12.0f * dp;
+      const float left_w = std::floor((avail_w - col_gap) * 0.47f);
+      const float right_w = std::max(160.0f * dp, avail_w - col_gap - left_w);
+      const float col_h = std::max(180.0f * dp, ImGui::GetContentRegionAvail().y);
+      const ImVec2 cols_origin = ImGui::GetCursorScreenPos();
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+
+      // Left Column: Effect Chain + Bottom Quick Controls
+      {
+         const ImVec2 cmin = cols_origin;
+         const ImVec2 cmax(cmin.x + left_w, cmin.y + col_h);
+         draw->AddRectFilled(cmin, cmax, ImGui::GetColorU32(surface.card), box_r);
+         draw->AddRect(cmin, cmax, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
+
+         const float pad = 12.0f * dp;
+         ImGui::SetCursorScreenPos(ImVec2(cmin.x + pad, cmin.y + pad));
+         ImGui::BeginGroup();
+         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         if (ImGui::BeginChild("##home_left_col", ImVec2(std::max(1.0f, left_w - pad * 2.0f), std::max(1.0f, col_h - pad * 2.0f)),
+                               ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            search_row(runtime, frame);
+            const float bottom_h = home_utility_height();
+            const float list_h = std::max(72.0f * dp, ImGui::GetContentRegionAvail().y - bottom_h - 6.0f * dp);
+            ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * dp));
+            ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 5.0f * dp);
+            if (ImGui::BeginChild("##effects", ImVec2(0.0f, list_h), ImGuiChildFlags_None)) {
+               effect_list(runtime, frame, true);
+            }
+            ImGui::EndChild();
+            ImGui::PopStyleVar(2);
+            ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
+            master_rows(runtime);
+         }
+         ImGui::EndChild();
+         ImGui::PopStyleColor();
+         ImGui::PopStyleVar();
+         ImGui::EndGroup();
       }
-      if (notice_showing(state().export_notice)) {
-         draw_notice(state().export_notice);
+
+      // Right Column: Live Parameter Inspector (BLOWOUT right-panel feel)
+      {
+         const ImVec2 rmin(cols_origin.x + left_w + col_gap, cols_origin.y);
+         const ImVec2 rmax(rmin.x + right_w, rmin.y + col_h);
+         draw->AddRectFilled(rmin, rmax, ImGui::GetColorU32(surface.card), box_r);
+         draw->AddRect(rmin, rmax, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
+
+         const float inset = 4.0f * dp;
+         ImGui::SetCursorScreenPos(ImVec2(rmin.x + inset, rmin.y + inset));
+         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * dp, 12.0f * dp));
+         ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 5.0f * dp);
+         ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+         if (ImGui::BeginChild("##inspector_box", ImVec2(std::max(1.0f, right_w - inset * 2.0f), std::max(1.0f, col_h - inset * 2.0f)),
+                               ImGuiChildFlags_AlwaysUseWindowPadding)) {
+            draw_effect_inspector(runtime, frame);
+         }
+         ImGui::EndChild();
+         ImGui::PopStyleColor();
+         ImGui::PopStyleVar(2);
       }
-      if (effect_notice) {
-         draw_notice_text(state().effect_import_notice.c_str(), false);
-      }
+
+      ImGui::SetCursorScreenPos(ImVec2(cols_origin.x, cols_origin.y + col_h));
+      ImGui::Dummy(ImVec2(avail_w, 0.0f));
+      return;
    }
 
-   if (skip_loading_disabled_effects(runtime)) {
-      ShellBanner library = shell_banner("##library_banner", "Fast startup active (preset effects only)", "Browse all installed",
-                                         palette().accent, false,
-                                         "Only this preset's effects are loaded so startup stays fast. Click to load every installed effect.");
-      if (library.action) load_installed_effect_library(runtime);
-   } else if (frame.techniques.size() > 40) {
-      ShellBanner fast = shell_banner("##fast_startup_banner", "Full library loaded (slower startup)", "Enable fast startup",
-                                      palette().accent, false,
-                                      "Done picking effects? Enable fast startup so future launches compile only your preset's effects in ~1-2s.");
-      if (fast.action) restore_fast_startup(runtime);
-   }
-
+   // Compact single-column stacked layout (< ~544px)
    search_row(runtime, frame);
 
-   // Split middle workspace cleanly into:
-   // [ Top: Rounded Effect Chain List ] + [ Accent Splitter ] + [ Bottom: Live Settings Inspector ]
    const float bottom_h = home_utility_height();
-   const float splitter_h = 18.0f * dp;
+   const float splitter_h = 12.0f * dp;
    const float middle_avail = std::max(140.0f * dp, ImGui::GetContentRegionAvail().y - bottom_h - splitter_h);
-   const float list_h = std::max(84.0f * dp, std::floor(middle_avail * 0.58f));
+   const float list_h = std::max(84.0f * dp, std::floor(middle_avail * 0.52f));
    const float inspector_h = std::max(64.0f * dp, middle_avail - list_h);
-   const float box_r = std::clamp(16.0f * dp * surface.rounding, 0.0f, 20.0f * dp);
-   const ImVec4 box_border = with_alpha(surface.outline, surface.dark ? 0.65f : 0.45f);
 
-   // 1. Effect Chain List box (clean rounded 1px outline matching the reference, with inset scroll viewport).
    {
       const ImVec2 box_min = ImGui::GetCursorScreenPos();
       const float box_w = ImGui::GetContentRegionAvail().x;
       const ImVec2 box_max(box_min.x + box_w, box_min.y + list_h);
-      ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
-      shell_snow_surface(ImGui::GetID("##effects_box_snow"), box_min, box_max, box_r);
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+      draw->AddRectFilled(box_min, box_max, ImGui::GetColorU32(surface.card), box_r);
+      draw->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
 
       const float inset = 4.0f * dp;
       ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * dp, 4.0f * dp));
-      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 0.0f));
-      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * dp, 5.0f * dp));
+      ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, 2.0f * dp));
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 5.0f * dp);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
       if (ImGui::BeginChild("##effects", ImVec2(std::max(1.0f, box_w - inset * 2.0f), std::max(1.0f, list_h - inset * 2.0f)),
                             ImGuiChildFlags_AlwaysUseWindowPadding)) {
@@ -3187,21 +3376,20 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
       ImGui::Dummy(ImVec2(box_w, 0.0f));
    }
 
-   // 2. Accent-tinted horizontal splitter bar.
-   shell_splitter_bar();
+   ImGui::Dummy(ImVec2(0.0f, 4.0f * dp));
 
-   // 3. Live Effect Settings Inspector box (matching rounded 1px outline, inset scroll viewport).
    {
       const ImVec2 box_min = ImGui::GetCursorScreenPos();
       const float box_w = ImGui::GetContentRegionAvail().x;
       const ImVec2 box_max(box_min.x + box_w, box_min.y + inspector_h);
-      ImGui::GetWindowDrawList()->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
-      shell_snow_surface(ImGui::GetID("##inspector_box_snow"), box_min, box_max, box_r);
+      ImDrawList *draw = ImGui::GetWindowDrawList();
+      draw->AddRectFilled(box_min, box_max, ImGui::GetColorU32(surface.card), box_r);
+      draw->AddRect(box_min, box_max, ImGui::GetColorU32(box_border), box_r, 0, 1.0f);
 
       const float inset = 4.0f * dp;
       ImGui::SetCursorScreenPos(ImVec2(box_min.x + inset, box_min.y + inset));
-      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(10.0f * dp, 7.0f * dp));
-      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 6.0f * dp);
+      ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12.0f * dp, 10.0f * dp));
+      ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize, 5.0f * dp);
       ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
       if (ImGui::BeginChild("##inspector_box", ImVec2(std::max(1.0f, box_w - inset * 2.0f), std::max(1.0f, inspector_h - inset * 2.0f)),
                             ImGuiChildFlags_AlwaysUseWindowPadding)) {
@@ -3214,7 +3402,6 @@ void draw_home(effect_runtime *runtime, const FrameData &frame)
       ImGui::Dummy(ImVec2(box_w, 0.0f));
    }
 
-   // 4. Bottom Windows PrismShade quick toggles (`Run the effect chain` + 5 tonal pills).
    master_rows(runtime);
 }
 
@@ -3700,9 +3887,8 @@ void open_mode_row()
    Prefs &prefs = state().prefs;
    int mode = static_cast<int>(prefs.open_mode);
    const char *hint = prefs.open_mode == OpenMode::keybind
-      ? "Over the game, the key above opens the overlay ready for clicks, and closes it again."
-      : "Over the game, click the PrismShade button to open the overlay, and drag it to move it. The logo at the top of "
-        "this window closes it.";
+      ? "Over the game, the Open overlay shortcut below opens and closes the menu."
+      : "Over the game, click the floating PrismShade button to open the overlay, or drag it to move it.";
 
    if (shell_choice_row("##open_mode", "Open the overlay with", kOpenModes, kOpenModeCount, &mode, hint)) {
       prefs.open_mode = static_cast<OpenMode>(mode);
@@ -3718,10 +3904,11 @@ void keybinds_card(effect_runtime *runtime)
       keys.drawn_frame = ImGui::GetFrameCount();
       shell_section("Keybinds");
 
-      key_row(runtime, key_index(KeyAction::overlay));
+      // Trigger mode sits cleanly above the shortcut list instead of splitting it in half.
       open_mode_row();
+      shell_divider();
 
-      for (std::size_t index = key_index(KeyAction::overlay) + 1; index < kKeyActionCount; index++) {
+      for (std::size_t index = 0; index < kKeyActionCount; index++) {
          key_row(runtime, index);
       }
 
@@ -4164,12 +4351,22 @@ void draw_settings(effect_runtime *runtime)
 
    // Keybinds are PrismShade's and the overlay's, not this window's, so they
    // survive the reset.
-   if (material_button(MS_ICON_UNDO " Reset window settings")) {
-      Prefs fresh;
-      std::copy(std::begin(prefs.keys), std::end(prefs.keys), std::begin(fresh.keys));
-      std::copy(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), std::begin(fresh.key_chosen));
-      prefs = fresh;
+   {
+      const char *reset_label = MS_ICON_UNDO " Reset window settings";
+      const float avail_w = ImGui::GetContentRegionAvail().x;
+      const float btn_w = ImGui::CalcTextSize(reset_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + 16.0f * (ImGui::GetFontSize() / 16.0f);
+      if (avail_w > btn_w) {
+         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail_w - btn_w) * 0.5f);
+      }
+      if (material_button(reset_label)) {
+         Prefs fresh;
+         std::copy(std::begin(prefs.keys), std::end(prefs.keys), std::begin(fresh.keys));
+         std::copy(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), std::begin(fresh.key_chosen));
+         prefs = fresh;
+      }
    }
+
+   ImGui::Dummy(ImVec2(0.0f, 14.0f * (ImGui::GetFontSize() / 16.0f)));
 }
 
 double steady_seconds()
@@ -4386,15 +4583,8 @@ void frame_rate_card()
               scale, width);
 
    shell_card_begin("##fps_card");
-   shell_toggle_row("##fps_counter", "Show FPS over the game", "Both rates, averaged over the last second, in a corner",
+   shell_toggle_row("##fps_counter", "Show FPS over the game", "Shows Roblox and Overlay rates in a corner",
                     &prefs.fps_counter);
-
-   if (shell_toggle_row("##pass_order", "Record pass order",
-           "Writes the client's render-target bind order to %TEMP%\\prismshade-pass-order-<pid>.log for this "
-           "session. Used to find where the game draws its interface; costs one file write per bind while on.",
-           &prefs.pass_order_log)) {
-      sync_pass_order_flag(prefs);
-   }
 
    static const char *const kCorners[] = {"Top left", "Top right", "Bottom left", "Bottom right"};
    int corner = static_cast<int>(prefs.fps_corner);
@@ -4407,8 +4597,7 @@ void frame_rate_card()
 
    ImGui::EndDisabled();
 
-   std::string note = "Roblox's rate counts the frames Windows hands the overlay, so it reads at most your display's "
-      + refresh_text(stats.refresh) + ".";
+   std::string note = "Roblox's rate caps at your display refresh (" + refresh_text(stats.refresh) + ").";
    draw_notice_text(note.c_str(), false);
 
    // What the display actually receives. With frame generation on this sits
@@ -4418,7 +4607,7 @@ void frame_rate_card()
    if (shown > 1.0) {
       char line[160]{};
       if (captured > 1.0 && shown > captured * 1.2) {
-         _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS (%.1fx the captured rate)",
+         _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS (%.1fx captured)",
             shown, shown / captured);
       } else {
          _snprintf_s(line, sizeof(line), _TRUNCATE, "Presented %.0f FPS", shown);
@@ -4516,15 +4705,15 @@ void effects_card()
    shell_card_begin("##effects_card");
    shell_section("Effects");
    if (shell_toggle_row("##steady_effects", "Steady effects",
-                        "Smooth noisy depth-reading effects without changing the preset", &steady_effects, enabled)) {
+                        "Smooths shimmer in depth-based effects", &steady_effects, enabled)) {
       menu.prefs.steady_effects = steady_effects;
    }
    if (shell_toggle_row("##real_depth", "Real distances",
-                        "Feed depth-reading effects linear distances instead of raw depth", &real_depth, enabled)) {
+                        "Uses real-world linear depth instead of raw depth", &real_depth, enabled)) {
       menu.prefs.real_depth = real_depth;
    }
    if (shell_toggle_row("##follow_game_camera", "Follow game camera",
-                        "Match effect field of view to the game's measured camera", &follow_game_camera, enabled)) {
+                        "Matches effect FOV to the game's camera", &follow_game_camera, enabled)) {
       menu.prefs.follow_game_camera = follow_game_camera;
    }
    if (menu.recording) {
@@ -4550,14 +4739,14 @@ void frame_gen_card()
 
    shell_card_begin("##framegen_card");
    shell_section("Frame generation");
-   ImGui::TextDisabled("%s", backend_label);
+   draw_notice_text(backend_label, false);
 
    const bool available = backend != 0u;
    ImGui::BeginDisabled(!available);
 
    bool fg_changed = false;
    if (shell_toggle_row("##fg_enabled", "Enable frame generation",
-                        "Pause or resume generated frames live without restarting", &prefs.framegen_enabled)) {
+                        "Pause or resume generated frames live", &prefs.framegen_enabled)) {
       fg_changed = true;
    }
 
@@ -4578,7 +4767,7 @@ void frame_gen_card()
    ImGui::EndDisabled();
 
    if (shell_toggle_row("##fg_under_ui", "Use with Under-UI",
-                        "Keep frame generation active while Under-UI effects are enabled", &prefs.framegen_under_ui)) {
+                        "Keep frame generation active with Under-UI effects", &prefs.framegen_under_ui)) {
       fg_changed = true;
    }
 
@@ -4620,8 +4809,8 @@ void frame_gen_card()
    if (dlaa_supported && prefs.upscale_mode > 0) {
       draw_notice_text(
          backend == 2u
-            ? "AMD FSR 3.1 runs Under-UI before Roblox draws its HUD so UI text stays crisp."
-            : "NVIDIA DLSS 4 Transformer runs Under-UI before Roblox draws its HUD so UI text stays crisp.",
+            ? "AMD FSR 3.1 runs Under-UI so HUD text stays crisp."
+            : "NVIDIA DLSS runs Under-UI so HUD text stays crisp.",
          false);
    }
 
@@ -4630,7 +4819,7 @@ void frame_gen_card()
       const std::uint32_t target_mult = std::min(static_cast<std::uint32_t>(std::clamp(prefs.framegen_multiplier, 2, 6)),
          max_gen + 1u);
       _snprintf_s(info, sizeof(info), _TRUNCATE,
-         "Target: %ux (supports up to %ux on this GPU). Automatically pauses while the Home menu is open.",
+         "Target: %ux (up to %ux on this GPU). Pauses while the menu is open.",
          target_mult, max_gen + 1u);
       draw_notice_text(info, false);
    }
@@ -4650,39 +4839,39 @@ void ray_tracing_card()
    if (active) {
       if (prefs.raytracing_world_cache) {
          _snprintf_s(status, sizeof(status), _TRUNCATE,
-            "DXR 1.1 World-Space Ray Tracing · Active (%u/8 world keyframes · feeding installed FX)", keyframes);
+            "DXR 1.1 Active · %u/8 world keyframes", keyframes);
       } else {
          _snprintf_s(status, sizeof(status), _TRUNCATE,
-            "DXR 1.1 Hardware Ray Tracing · Active (live view · feeding installed FX)");
+            "DXR 1.1 Active · Live scene view");
       }
    } else if (supported && prefs.over_ui) {
       _snprintf_s(status, sizeof(status), _TRUNCATE,
-         "DXR 1.1 ready — turn off Over UI to run hardware ray tracing");
+         "DXR 1.1 Ready — turn off Over UI on Home to activate");
    } else if (supported && prefs.raytracing_enabled) {
       _snprintf_s(status, sizeof(status), _TRUNCATE,
-         "DXR 1.1 World-Space Ray Tracing · Armed (enable an SSR or RT/GI effect to activate)");
+         "DXR 1.1 Armed — enable an SSR or RT/GI effect to activate");
    } else if (supported) {
-      _snprintf_s(status, sizeof(status), _TRUNCATE, "DXR 1.1 World-Space Ray Tracing · Ready");
+      _snprintf_s(status, sizeof(status), _TRUNCATE, "DXR 1.1 Ready");
    } else {
       _snprintf_s(status, sizeof(status), _TRUNCATE,
-         "Unavailable (requires the D3D12 bridge and a DXR 1.1 GPU)");
+         "Unavailable (requires D3D12 bridge and a DXR 1.1 GPU)");
    }
 
    shell_card_begin("##raytracing_card");
    shell_section("Ray tracing");
-   ImGui::TextDisabled("%s", status);
+   draw_notice_text(status, false);
 
    ImGui::BeginDisabled(!supported);
    bool rt_changed = false;
    if (shell_toggle_row("##rt_enabled", "Enable ray tracing",
-                        "Hardware DXR reflections, ambient occlusion, and global illumination under Roblox UI",
+                        "Hardware DXR reflections, AO, and GI under Roblox UI",
                         &prefs.raytracing_enabled)) {
       rt_changed = true;
    }
 
    ImGui::BeginDisabled(!prefs.raytracing_enabled);
    if (shell_toggle_row("##rt_world_cache", "World-space off-screen cache",
-                        "Caches up to 8 world-space meshes, 3D radiance voxels, and a 360-degree sky probe for off-screen reflections",
+                        "Caches off-screen meshes and sky probe",
                         &prefs.raytracing_world_cache)) {
       rt_changed = true;
    }
@@ -4695,16 +4884,35 @@ void ray_tracing_card()
    if (supported && prefs.raytracing_enabled) {
       if (prefs.over_ui) {
          draw_notice_text(
-            "Over UI is on — turn off Over UI on Home so hardware ray tracing can run on the 3D scene.",
-            false);
-      } else {
+            "Over UI is on — turn it off on Home to run hardware ray tracing on the 3D scene.",
+            true);
+      } else if (category_header("Supported shaders", "##rt_supported_shaders", false)) {
          draw_notice_text(
-            "Runs Under-UI and accelerates installed reflection/SSR/RT/GI shaders (qUINT_ssr, BaBa_SSR, iMMERSE RTGI, DH_UBER_RT, RadiantGI, Quark GI, etc.) with DXR 1.1 hardware ray tracing.",
+            "Feeds installed reflection and GI shaders automatically: qUINT_ssr, BaBa_SSR, iMMERSE RTGI, DH_UBER_RT, RadiantGI, Quark GI, and compatible depth-based effects.",
             false);
       }
    }
    shell_card_end();
 }
+
+void advanced_debug_card()
+{
+   Prefs &prefs = state().prefs;
+   shell_card_begin("##perf_debug_card");
+   if (category_header("Advanced / Debug", "##perf_debug_header", false)) {
+      if (shell_toggle_row("##pass_order", "Record pass order",
+                           "Logs render-target bind order this session",
+                           &prefs.pass_order_log)) {
+         sync_pass_order_flag(prefs);
+      }
+      draw_notice_text(
+         "Writes %TEMP%\\prismshade-pass-order-<pid>.log while enabled. Used to diagnose the scene/UI boundary; leave off during normal play.",
+         false);
+   }
+   shell_card_end();
+}
+
+void draw_page_description(const char *text);
 
 void draw_performance()
 {
@@ -4715,13 +4923,10 @@ void draw_performance()
 
    request_system_stats(game_process);
 
-   // The adapter's own name, at the top where a report is easiest to read. The GPU
-   // row further down carries it too, but that row is a meter; this is the line
-   // someone copies into a message when something is wrong.
    {
       const SystemSnapshot &system = system_stats();
       if (!system.gpu_name.empty()) {
-         ImGui::TextDisabled("%s", system.gpu_name.c_str());
+         draw_page_description(system.gpu_name.c_str());
       }
    }
 
@@ -4731,6 +4936,8 @@ void draw_performance()
    effects_card();
    overlay_limit_card();
    system_card(system_stats(), over_game);
+   advanced_debug_card();
+   ImGui::Dummy(ImVec2(0.0f, 14.0f * (ImGui::GetFontSize() / 16.0f)));
 }
 
 // The average frame rates in a corner of the game, while the readout is on.
@@ -4754,8 +4961,8 @@ void draw_fps_badge()
    shell_fps_badge(ImGui::GetForegroundDrawList(nullptr), ImVec2(x, y), game, whole_number(overlay_rate));
 }
 
-// A small pill at the top of the game while the background compiler works,
-// so a cold start is visibly busy instead of looking stalled.
+// A small dark obsidian pill at the top of the game while the background compiler
+// works, matching the floating FPS readout.
 void draw_compiling_pill(MSEffectRuntime *engine)
 {
    if (engine == nullptr || !engine->compiling()) {
@@ -4766,22 +4973,35 @@ void draw_compiling_pill(MSEffectRuntime *engine)
    std::snprintf(text, sizeof(text), "Compiling  %u", engine->compile_remaining());
 
    const float font = ImGui::GetFontSize();
+   const float dp = font / 16.0f;
    const ImVec2 display = ImGui::GetIO().DisplaySize;
    const ImVec2 text_size = ImGui::CalcTextSize(text);
-   const float height = font * 1.75f;
-   const float padding = font * 0.9f;
-   const float width = text_size.x + padding * 2.0f;
+   const float height = font * 1.80f;
+   const float padding = font * 0.85f;
+   const float dot_space = font * 0.75f;
+   const float width = text_size.x + padding * 2.0f + dot_space;
    const ImVec2 origin((display.x - width) * 0.5f, font * 1.0f);
    const ImVec2 end(origin.x + width, origin.y + height);
    const ShellSurface surface = shell_current_surface();
-   const float rounding = std::min(height * 0.5f * std::max(0.0f, std::min(surface.rounding, 1.0f)), height * 0.5f);
-   const ImVec4 card = with_alpha(surface.text, 0.92f);
-   const ImVec4 on_card = surface.content;
+   const float rounding = std::clamp(height * 0.5f * surface.rounding, 0.0f, height * 0.5f);
    ImDrawList *draw = ImGui::GetForegroundDrawList(nullptr);
 
+   draw->AddRectFilled(ImVec2(origin.x + 1.0f, origin.y + 3.0f), ImVec2(end.x + 1.0f, end.y + 4.0f),
+                       ImGui::GetColorU32(ImVec4(0.0f, 0.0f, 0.0f, surface.dark ? 0.34f : 0.14f)), rounding);
+   const ImVec4 card = surface.dark ? ImVec4(0.055f, 0.067f, 0.098f, 0.88f) : ImVec4(0.96f, 0.97f, 0.99f, 0.92f);
+   const ImVec4 border = surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.12f) : with_alpha(surface.outline, 0.30f);
+   const ImVec4 on_card = surface.dark ? ImVec4(0.95f, 0.96f, 0.99f, 0.98f) : surface.text;
+
    draw->AddRectFilled(origin, end, ImGui::GetColorU32(card), rounding);
-   draw->AddRect(origin, end, ImGui::GetColorU32(with_alpha(surface.text, 0.35f)), rounding, 0, 1.0f);
-   draw->AddText(ImVec2(origin.x + padding, origin.y + (height - text_size.y) * 0.5f),
+   draw->AddRect(origin, end, ImGui::GetColorU32(border), rounding, 0, 1.0f);
+
+   const float pulse = surface.animations_enabled
+      ? 0.5f + 0.5f * std::sin(static_cast<float>(ImGui::GetTime()) * 4.2f) : 0.5f;
+   const ImVec2 dot(origin.x + padding + 3.0f * dp, origin.y + height * 0.5f);
+   draw->AddCircleFilled(dot, (5.5f + 1.8f * pulse) * dp, ImGui::GetColorU32(with_alpha(surface.accent, 0.22f)));
+   draw->AddCircleFilled(dot, 2.8f * dp, ImGui::GetColorU32(surface.accent));
+
+   draw->AddText(ImVec2(origin.x + padding + dot_space, origin.y + (height - text_size.y) * 0.5f),
                  ImGui::GetColorU32(on_card), text);
 }
 
@@ -4793,15 +5013,21 @@ void draw_about()
    shell_card_begin("##about_hero");
    {
       ShellSurface surface = shell_current_surface();
-      float width = ImGui::GetContentRegionAvail().x;
+      float width = std::max(ImGui::GetContentRegionAvail().x, 1.0f);
       float mark = font * 2.8f;
       ImVec2 origin = ImGui::GetCursorScreenPos();
       ImDrawList *draw = ImGui::GetWindowDrawList();
-      shell_logo_mark(draw, ImVec2(origin.x + mark * 0.5f, origin.y + mark * 0.5f), mark * 0.5f, surface.accent_fill, surface.on_accent_fill);
 
-      const float text_x = origin.x + mark + font * 0.8f;
       const float title_size = font * 1.6f;
       const float caption = font * 0.85f;
+      const float title_w = shell_bold_font()->CalcTextSizeA(title_size, FLT_MAX, 0.0f, "PrismShade").x;
+      const float cap_w = ImGui::GetFont()->CalcTextSizeA(caption, FLT_MAX, 0.0f, "In-game overlay").x;
+      const float block_w = mark + font * 0.8f + std::max(title_w, cap_w);
+      const float start_x = origin.x + std::max(0.0f, (width - block_w) * 0.5f);
+
+      shell_logo_mark(draw, ImVec2(start_x + mark * 0.5f, origin.y + mark * 0.5f), mark * 0.5f, surface.accent_fill, surface.on_accent_fill);
+
+      const float text_x = start_x + mark + font * 0.8f;
       const float total = title_size + font * 0.12f + caption;
       const float top = origin.y + (mark - total) * 0.5f;
       draw->PushClipRect(ImVec2(text_x, origin.y), ImVec2(origin.x + width, origin.y + mark), true);
@@ -4811,10 +5037,10 @@ void draw_about()
       draw->PopClipRect();
       ImGui::Dummy(ImVec2(width, mark + font * 0.45f));
 
-      ImGui::PushTextWrapPos();
-      ImGui::TextDisabled("Build %s. PrismShade engine, API %u.", kBuild,
-                          static_cast<unsigned>(PRISM_HOST_API_VERSION));
-      ImGui::PopTextWrapPos();
+      char build_line[128]{};
+      std::snprintf(build_line, sizeof(build_line), "Build %s. PrismShade engine, API %u.", kBuild,
+                    static_cast<unsigned>(PRISM_HOST_API_VERSION));
+      draw_page_description(build_line);
    }
    shell_card_end();
 
@@ -4829,8 +5055,16 @@ void draw_about()
    shell_card_end();
 
    shell_card_begin("##about_credits");
-   if (material_button(MS_ICON_FOLDER " Windows-prism-shade on GitHub")) {
-      open_url(kWebsite);
+   {
+      const char *gh_label = MS_ICON_FOLDER " Windows-prism-shade on GitHub";
+      const float avail_w = ImGui::GetContentRegionAvail().x;
+      const float btn_w = ImGui::CalcTextSize(gh_label).x + ImGui::GetStyle().FramePadding.x * 2.0f + 16.0f * (font / 16.0f);
+      if (avail_w > btn_w) {
+         ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail_w - btn_w) * 0.5f);
+      }
+      if (material_button(gh_label)) {
+         open_url(kWebsite);
+      }
    }
    shell_card_end();
 
@@ -4839,6 +5073,7 @@ void draw_about()
    ImGui::TextDisabled("Window settings: %s", menu.prefs_file.u8string().c_str());
    ImGui::PopTextWrapPos();
    shell_card_end();
+   ImGui::Dummy(ImVec2(0.0f, 14.0f * (font / 16.0f)));
 }
 
 // The DLSS 5 page. Only reachable while the feeder is in the kit, so everything
@@ -5044,10 +5279,10 @@ constexpr PageEntry kBasePages[] = {
    {Page::home, "Effects", "Effects",
     "Flip a switch to turn an effect on, or click its name to adjust sliders."},
    {Page::performance, "Performance", "Performance",
-    "Live frame rate and how much GPU time each active effect uses."},
+    "Live frame rates, frame generation, ray tracing, and system load."},
    {Page::settings, "Settings", "Settings",
-    "Choose your theme, shortcut key and startup options."},
-   {Page::about, "About", "About", "Version, credits and the folders PrismShade uses."},
+    "Choose your theme, accent color, shortcuts, and folder locations."},
+   {Page::about, "About", "About", "Version, credits, and the folders PrismShade uses."},
 };
 
 constexpr PageEntry kDlss5Page = {
@@ -5153,9 +5388,12 @@ void draw_status_foot(effect_runtime *runtime, const FrameData &frame)
    }
 }
 
-// The one line under a page title. Wrapped disabled text, aligned cleanly with the title.
+// Clean left-aligned subtitle line under a page title (matching BLOWOUT & Cognify).
 void draw_page_description(const char *text)
 {
+   if (text == nullptr || text[0] == '\0') {
+      return;
+   }
    ImGui::PushStyleColor(ImGuiCol_Text, palette().text_disabled);
    ImGui::PushTextWrapPos();
    ImGui::TextUnformatted(text);
@@ -5235,13 +5473,13 @@ void draw_page(effect_runtime *runtime, const FrameData &frame){
    const std::vector<PageEntry> pages = page_entries();
    const PageEntry &entry = pages[page_index(menu.page)];
 
-   // Every page leads cleanly with its bold Expressive title & 1-line description (just like the reference!).
-   const char *heading = menu.page == Page::home ? "Home" : entry.title;
-   const char *subtitle = menu.page == Page::home
-      ? "Your effect chain: switch effects on, reorder them and edit their settings."
-      : entry.description;
+   // Every page leads cleanly with its crisp title; keep Home compact so the
+   // 2-column workspace gets maximum vertical room.
+   const char *heading = menu.page == Page::home ? "Effects" : entry.title;
    shell_page_title(heading);
-   draw_page_description(subtitle);
+   if (menu.page != Page::home) {
+      draw_page_description(entry.description);
+   }
 
    if (menu.page == Page::home) {
       draw_home(runtime, frame);
@@ -5296,10 +5534,10 @@ void draw_two_pane(effect_runtime *runtime, const FrameData &frame, bool *reques
          }
       }
 
-      // Pin About and Status card cleanly at the bottom of the left rail.
+      // Pin About and compact glowing status orb cleanly at the bottom of the slim icon rail.
       const float sp = ImGui::GetStyle().ItemSpacing.y;
-      const float nav_h = font * 2.60f;
-      const float foot_block_h = nav_h + 56.0f * dp + sp * 2.0f + 6.0f * dp;
+      const float nav_h = font * 2.65f;
+      const float foot_block_h = nav_h + 36.0f * dp + sp * 2.0f + 4.0f * dp;
       const float avail_y = ImGui::GetContentRegionAvail().y;
       if (avail_y > foot_block_h + sp) {
          ImGui::Dummy(ImVec2(0.0f, avail_y - foot_block_h - sp));
@@ -5319,13 +5557,27 @@ void draw_two_pane(effect_runtime *runtime, const FrameData &frame, bool *reques
 
    ImGui::SameLine(0.0f, 0.0f);
 
-   // 2. Right workspace pane with top-right close button & drag strip.
+   // 2. Floating BLOWOUT 22px rounded main stage (`surface.pane` + clean 1px border).
+   const ShellSurface surface = shell_current_surface();
+   const float margin = 10.0f * dp;
+   const ImVec2 stage_pos(ImGui::GetCursorScreenPos().x, ImGui::GetWindowPos().y + margin);
+   const float stage_w = std::max(120.0f * dp, ImGui::GetWindowPos().x + ImGui::GetWindowWidth() - margin - stage_pos.x);
+   const float stage_h = std::max(120.0f * dp, ImGui::GetWindowHeight() - margin * 2.0f);
+   const float stage_r = std::clamp(22.0f * dp * surface.rounding, 0.0f, 24.0f * dp);
+   ImDrawList *wdraw = ImGui::GetWindowDrawList();
+   wdraw->AddRectFilled(stage_pos, ImVec2(stage_pos.x + stage_w, stage_pos.y + stage_h),
+                        ImGui::GetColorU32(surface.pane), stage_r);
+   wdraw->AddRect(stage_pos, ImVec2(stage_pos.x + stage_w, stage_pos.y + stage_h),
+                  ImGui::GetColorU32(surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.075f) : with_alpha(surface.outline, 0.24f)),
+                  stage_r, 0, 1.0f);
+
+   ImGui::SetCursorScreenPos(stage_pos);
    bool page_scrolls_itself = menu.page == Page::home;
    ImGuiWindowFlags page_flags = page_scrolls_itself ? ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
                                                      : ImGuiWindowFlags_None;
 
-   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(22.0f * dp, 18.0f * dp));
-   bool open = ImGui::BeginChild("##content", ImVec2(0.0f, 0.0f), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
+   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(20.0f * dp, 16.0f * dp));
+   bool open = ImGui::BeginChild("##content", ImVec2(stage_w, stage_h), ImGuiChildFlags_AlwaysUseWindowPadding, page_flags);
    ImGui::PopStyleVar();
 
    if (open) {
@@ -5447,23 +5699,26 @@ FrameData read_frame(effect_runtime *runtime)
 
 // The floating window keeps its own geometry, independent of PrismShade docking.
 namespace {
-// The launcher's snow switch, from Session.ini beside this module. Cached for a
-// second so a file read never lands in a draw.
-bool session_snow()
+// Launcher session settings (`snow=0|1` and `theme=0..3`) read once per second
+// from Session.ini beside this module so live Launcher changes sync cleanly.
+struct SessionSync {
+   bool snow = false;
+   int theme = -1;
+};
+
+SessionSync read_session_sync()
 {
-   static bool cached = false;
+   static SessionSync cached{};
    static ULONGLONG read_at = 0;
    const ULONGLONG now = GetTickCount64();
    if (now - read_at < 1000) return cached;
    read_at = now;
 
-   // Keep the last answer if the launcher is mid-write: a failed read must not
-   // blink snow off for a second.
    wchar_t path[MAX_PATH]{};
    HMODULE self = nullptr;
    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
           | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-          reinterpret_cast<LPCWSTR>(&session_snow), &self) == FALSE) return cached;
+          reinterpret_cast<LPCWSTR>(&read_session_sync), &self) == FALSE) return cached;
    if (GetModuleFileNameW(self, path, MAX_PATH) == 0) return cached;
    if (wchar_t *slash = wcsrchr(path, L'\\')) *slash = 0;
    wcscat_s(path, _TRUNCATE, L"\\Session.ini");
@@ -5476,50 +5731,33 @@ bool session_snow()
    const BOOL read = ReadFile(file, text, sizeof(text) - 1, &got, nullptr);
    CloseHandle(file);
    if (read == FALSE) return cached;
-   cached = strstr(text, "snow=1") != nullptr;
+
+   cached.snow = strstr(text, "snow=1") != nullptr;
+   const char *tkey = strstr(text, "theme=");
+   if (tkey != nullptr && tkey[6] >= '0' && tkey[6] <= '3') {
+      cached.theme = tkey[6] - '0';
+   }
    return cached;
 }
 
-// In-game snow, active only while the menu window is open. Falling flakes settle
-// as a thin dusting along the top edges of the window and its cards, and the
-// cursor wipes snow off as it passes. Everything resets when Home closes the menu.
-constexpr ImGuiID kSnowOuterSurface = static_cast<ImGuiID>(0x50534E57u);
+bool session_snow()
+{
+   return read_session_sync().snow;
+}
 
-struct SnowFrameSurface {
-   ImGuiID id = 0;
-   ImVec2 min{};
-   ImVec2 max{};
-   float rounding = 0.0f;
-};
-
-struct SnowSurfaceState {
-   ImGuiID id = 0;
-   ImVec2 min{};
-   ImVec2 max{};
-   float rounding = 0.0f;
-   float left = 0.0f;
-   float right = 0.0f;
-   float corner = 0.0f;
-   std::vector<float> bins;
-   std::vector<float> caps;
-   bool has_snow = false;
-};
-
+// Gentle atmospheric in-game snow drawn directly behind cards and controls on
+// the translucent backdrop — never accumulating bright crusts over card borders
+// or sitting boldly on top of dense text/sliders.
 struct SnowFlake {
    float x = 0.0f;
    float y = 0.0f;
-   float speed = 30.0f;
-   float drift = 8.0f;
-   float radius = 1.2f;
+   float vx = 0.0f;
+   float vy = 0.0f;
+   float speed = 26.0f;
+   float drift = 6.0f;
+   float radius = 1.1f;
    float phase = 0.0f;
-   float land_roll = 0.7f;
-};
-
-struct SnowPowder {
-   ImVec2 pos{};
-   ImVec2 vel{};
-   float radius = 1.0f;
-   float life = 1.0f;
+   float depth = 0.5f;
 };
 
 struct SnowState {
@@ -5527,10 +5765,7 @@ struct SnowState {
    float last_time = 0.0f;
    ImVec2 last_mouse{-9999.0f, -9999.0f};
    unsigned spawn_counter = 1;
-   std::vector<SnowFrameSurface> frame_surfaces;
-   std::unordered_map<ImGuiID, SnowSurfaceState> stored;
    std::vector<SnowFlake> flakes;
-   std::vector<SnowPowder> powder;
 };
 
 SnowState &snow_state()
@@ -5548,142 +5783,30 @@ float snow_rand(unsigned seed)
 void snow_reset()
 {
    SnowState &s = snow_state();
-   if (!s.running && s.stored.empty() && s.flakes.empty() && s.powder.empty() && s.frame_surfaces.empty()) {
+   if (!s.running && s.flakes.empty()) {
       return;
    }
    s.running = false;
    s.last_time = 0.0f;
    s.last_mouse = ImVec2(-9999.0f, -9999.0f);
-   s.frame_surfaces.clear();
-   s.stored.clear();
    s.flakes.clear();
-   s.powder.clear();
-}
-
-void snow_begin_frame()
-{
-   snow_state().frame_surfaces.clear();
-}
-
-float snow_corner_y(const SnowSurfaceState &surf, float x)
-{
-   const float r = surf.corner;
-   if (r <= 1.0f) return surf.min.y;
-   const float dl = x - surf.min.x;
-   if (dl < r) {
-      const float dx = r - std::max(0.0f, dl);
-      return surf.min.y + (r - std::sqrt(std::max(0.0f, r * r - dx * dx)));
-   }
-   const float dr = surf.max.x - x;
-   if (dr < r) {
-      const float dx = r - std::max(0.0f, dr);
-      return surf.min.y + (r - std::sqrt(std::max(0.0f, r * r - dx * dx)));
-   }
-   return surf.min.y;
-}
-
-void snow_update_surface_shape(SnowSurfaceState &surf, float max_depth)
-{
-   const float width = surf.max.x - surf.min.x;
-   const float height = surf.max.y - surf.min.y;
-   surf.corner = std::min(surf.rounding, std::min(width * 0.4f, height * 0.5f));
-   const float inset = std::min(surf.corner * 0.32f, width * 0.12f);
-   surf.left = surf.min.x + inset;
-   surf.right = surf.max.x - inset;
-   const float span = std::max(1.0f, surf.right - surf.left);
-   const int count = std::clamp(static_cast<int>(std::ceil(span / 3.0f)), 4, 96);
-   const std::size_t wanted = static_cast<std::size_t>(count);
-
-   if (surf.bins.size() != wanted) {
-      std::vector<float> old = surf.bins;
-      surf.bins.assign(wanted, 0.0f);
-      if (!old.empty()) {
-         for (int i = 0; i < count; ++i) {
-            const std::size_t index = std::min(old.size() - 1, static_cast<std::size_t>(i) * old.size() / wanted);
-            surf.bins[static_cast<std::size_t>(i)] = old[index];
-         }
-      }
-   }
-   if (surf.caps.size() == wanted) {
-      return;
-   }
-
-   surf.caps.assign(wanted, 0.0f);
-   const float seed = snow_rand(static_cast<unsigned>(surf.id % 10007u));
-   for (int i = 0; i < count; ++i) {
-      const float u = count > 1 ? static_cast<float>(i) / static_cast<float>(count - 1) : 0.5f;
-      const float wave = std::sin(u * 3.14159265f * (2.2f + seed * 1.8f) + seed * 6.283f) * 0.28f
-         + std::sin(u * 3.14159265f * 5.7f + seed * 17.13f) * 0.17f
-         + std::cos(u * 3.14159265f * 11.3f + seed * 31.7f) * 0.09f;
-      const float edge = std::min(1.0f, std::min((static_cast<float>(i) + 0.35f) / 4.8f, (static_cast<float>(count) - 0.65f - static_cast<float>(i)) / 4.8f));
-      const float factor = std::clamp(0.95f + wave, 0.55f, 1.3f);
-      surf.caps[static_cast<std::size_t>(i)] = std::max(0.14f, max_depth * factor * edge);
-   }
-
-   if (!surf.has_snow) {
-      for (std::size_t i = 0; i < wanted; ++i) {
-         surf.bins[i] = surf.caps[i] * (0.42f + snow_rand(static_cast<unsigned>(surf.id + i * 37u)) * 0.2f);
-      }
-      surf.has_snow = true;
-   }
-}
-
-void snow_deposit(SnowSurfaceState &surf, float x, float amount)
-{
-   const std::size_t n = surf.bins.size();
-   if (n == 0) return;
-   const float span = std::max(1.0f, surf.right - surf.left);
-   const float unit = span / static_cast<float>(n);
-   const int count = static_cast<int>(n);
-   const int idx = static_cast<int>((x - surf.left) / unit);
-   if (idx < 0 || idx >= count) return;
-
-   const float soft = amount * 0.55f;
-   surf.bins[static_cast<std::size_t>(idx)] += soft;
-   if (idx > 0) surf.bins[static_cast<std::size_t>(idx - 1)] += soft * 0.55f;
-   if (idx + 1 < count) surf.bins[static_cast<std::size_t>(idx + 1)] += soft * 0.55f;
-   if (idx > 1) surf.bins[static_cast<std::size_t>(idx - 2)] += soft * 0.2f;
-   if (idx + 2 < count) surf.bins[static_cast<std::size_t>(idx + 2)] += soft * 0.2f;
-
-   const int lo = std::max(0, idx - 6);
-   const int hi = std::min(count - 1, idx + 6);
-   for (int pass = 0; pass < 2; ++pass) {
-      for (int j = lo; j <= hi; ++j) {
-         const std::size_t b = static_cast<std::size_t>(j);
-         if (surf.bins[b] > surf.caps[b]) surf.bins[b] = surf.caps[b];
-         if (j > 0) {
-            const float diff = surf.bins[b] - surf.bins[b - 1];
-            if (diff > 0.7f) {
-               const float move = (diff - 0.7f) * 0.4f;
-               surf.bins[b] -= move;
-               surf.bins[b - 1] += move;
-            }
-         }
-         if (j + 1 < count) {
-            const float diff = surf.bins[b] - surf.bins[b + 1];
-            if (diff > 0.7f) {
-               const float move = (diff - 0.7f) * 0.4f;
-               surf.bins[b] -= move;
-               surf.bins[b + 1] += move;
-            }
-         }
-      }
-   }
 }
 
 void snow_spawn_flake(SnowState &s, SnowFlake &flake, float width, float height, bool spread)
 {
    const unsigned seed = s.spawn_counter++;
+   flake.depth = snow_rand(seed * 17u + 7u);
    flake.x = snow_rand(seed * 3u + 1u) * width;
    flake.y = spread ? snow_rand(seed * 3u + 2u) * height : -4.0f - snow_rand(seed * 3u + 2u) * 24.0f;
-   flake.speed = 24.0f + snow_rand(seed * 5u + 3u) * 34.0f;
-   flake.drift = 5.0f + snow_rand(seed * 7u + 4u) * 11.0f;
-   flake.radius = 1.15f + snow_rand(seed * 11u + 5u) * 1.35f;
+   flake.vx = 0.0f;
+   flake.vy = 0.0f;
+   flake.speed = 18.0f + flake.depth * 26.0f;
+   flake.drift = 4.0f + snow_rand(seed * 7u + 4u) * 8.0f;
+   flake.radius = 0.85f + flake.depth * 0.90f;
    flake.phase = snow_rand(seed * 13u + 6u) * 6.2831853f;
-   flake.land_roll = snow_rand(seed * 17u + 7u);
 }
 
-void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animations_enabled)
+void snow_frame_draw(ImVec2 at, ImVec2 size, float, bool animations_enabled)
 {
    SnowState &s = snow_state();
    if (!session_snow() || !animations_enabled || size.x < 40.0f || size.y < 40.0f) {
@@ -5692,14 +5815,12 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
    }
 
    const float now = static_cast<float>(ImGui::GetTime());
-   if (!s.running) {
+   const std::size_t target_count = static_cast<std::size_t>(std::clamp(static_cast<int>(size.x * size.y / 11000.0f), 26, 48));
+   if (!s.running || s.flakes.size() != target_count) {
       s.running = true;
       s.last_time = now;
       s.spawn_counter = 1;
-      s.flakes.clear();
-      s.powder.clear();
-      s.stored.clear();
-      s.flakes.resize(74);
+      s.flakes.resize(target_count);
       for (std::size_t i = 0; i < s.flakes.size(); ++i) {
          snow_spawn_flake(s, s.flakes[i], size.x, size.y, true);
       }
@@ -5708,86 +5829,8 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
    if (dt <= 0.0f) dt = 0.0001f;
    s.last_time = now;
 
-   // The menu window itself is a snow surface too.
-   s.frame_surfaces.push_back(SnowFrameSurface{kSnowOuterSurface, at, ImVec2(at.x + size.x, at.y + size.y), window_rounding});
-
-   std::unordered_set<ImGuiID> seen;
-   seen.reserve(s.frame_surfaces.size());
-   for (const SnowFrameSurface &request : s.frame_surfaces) seen.insert(request.id);
-   for (auto it = s.stored.begin(); it != s.stored.end();) {
-      if (seen.find(it->first) == seen.end()) it = s.stored.erase(it);
-      else ++it;
-   }
-
-   std::vector<SnowSurfaceState *> surfaces;
-   surfaces.reserve(s.frame_surfaces.size());
-   for (const SnowFrameSurface &request : s.frame_surfaces) {
-      auto found = s.stored.find(request.id);
-      if (found == s.stored.end()) {
-         SnowSurfaceState fresh;
-         fresh.id = request.id;
-         found = s.stored.emplace(request.id, std::move(fresh)).first;
-      }
-      SnowSurfaceState &surf = found->second;
-      surf.min = request.min;
-      surf.max = request.max;
-      surf.rounding = request.rounding;
-      const float width = surf.max.x - surf.min.x;
-      const float max_depth = width >= 260.0f ? 2.6f : width >= 120.0f ? 2.1f : 1.5f;
-      snow_update_surface_shape(surf, max_depth);
-      surfaces.push_back(&surf);
-   }
-   std::sort(surfaces.begin(), surfaces.end(), [](const SnowSurfaceState *a, const SnowSurfaceState *b) {
-      return a->min.y < b->min.y;
-   });
-
-   const float settle = std::pow(0.9975f, dt * 60.0f);
-   for (SnowSurfaceState *surf : surfaces) {
-      if (!surf->has_snow || surf->bins.empty()) continue;
-      float previous = surf->bins[0];
-      for (std::size_t i = 0; i < surf->bins.size(); ++i) {
-         const float next = i + 1 < surf->bins.size() ? surf->bins[i + 1] : previous;
-         const float blended = (previous * 0.22f + surf->bins[i] * 0.56f + next * 0.22f) * settle;
-         previous = surf->bins[i];
-         surf->bins[i] = std::min(surf->caps[i], blended < 0.02f ? 0.0f : blended);
-      }
-   }
-
-   // Update falling flakes; they dust the surfaces they cross and keep falling,
-   // so the field stays full instead of popping out mid-screen.
-   for (SnowFlake &flake : s.flakes) {
-      const float previous_y = flake.y;
-      flake.y += flake.speed * dt;
-      flake.x += (flake.drift + std::sin(now * 0.7f + flake.phase) * 9.0f) * dt;
-      if (flake.x < -6.0f) flake.x += size.x + 12.0f;
-      else if (flake.x > size.x + 6.0f) flake.x -= size.x + 12.0f;
-
-      if (flake.y > previous_y) {
-         const float screen_x = at.x + flake.x;
-         const float old_y = at.y + previous_y;
-         const float new_y = at.y + flake.y;
-         for (const SnowSurfaceState *surf : surfaces) {
-            if (surf->id == kSnowOuterSurface) continue;
-            if (screen_x < surf->left || screen_x > surf->right) continue;
-            const float rim = snow_corner_y(*surf, screen_x);
-            if (old_y <= rim + 1.5f && new_y >= rim - 1.0f) {
-               if (flake.land_roll < 0.55f) {
-                  snow_deposit(*const_cast<SnowSurfaceState *>(surf), screen_x, 0.36f + flake.radius * 0.18f);
-               }
-               flake.land_roll = snow_rand(s.spawn_counter++);
-               break;
-            }
-         }
-      }
-
-      if (flake.y > size.y + 6.0f) {
-         snow_spawn_flake(s, flake, size.x, size.y, false);
-      }
-   }
-
-   // Cursor wipes dusting off nearby rims and kicks up small powder puffs.
-   ImGuiIO &io = ImGui::GetIO();
-   const ImVec2 mouse = io.MousePos;
+   // Gentle cursor air-wake parting (matching the Launcher's snow feel).
+   const ImVec2 mouse = ImGui::GetIO().MousePos;
    const bool mouse_inside = mouse.x >= at.x && mouse.x <= at.x + size.x && mouse.y >= at.y && mouse.y <= at.y + size.y;
    float mouse_vx = 0.0f;
    float mouse_vy = 0.0f;
@@ -5797,49 +5840,30 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
    }
    const float mouse_speed = std::sqrt(mouse_vx * mouse_vx + mouse_vy * mouse_vy);
    s.last_mouse = mouse_inside ? mouse : ImVec2(-9999.0f, -9999.0f);
-   if (mouse_inside && mouse_speed > 70.0f) {
-      const float brush = 26.0f;
-      for (SnowSurfaceState *surf : surfaces) {
-         if (!surf->has_snow || surf->bins.empty()) continue;
-         if (mouse.y < surf->min.y - 8.0f || mouse.y > surf->min.y + 30.0f) continue;
-         if (mouse.x < surf->left - brush || mouse.x > surf->right + brush) continue;
-         const float span = std::max(1.0f, surf->right - surf->left);
-         const float unit = span / static_cast<float>(surf->bins.size());
-         const int lo = std::max(0, static_cast<int>((mouse.x - brush - surf->left) / unit));
-         const int hi = std::min(static_cast<int>(surf->bins.size()) - 1, static_cast<int>((mouse.x + brush - surf->left) / unit));
-         for (int i = lo; i <= hi && i >= 0; ++i) {
-            const std::size_t b = static_cast<std::size_t>(i);
-            if (surf->bins[b] <= 0.03f) continue;
-            const float bx = surf->left + (static_cast<float>(i) + 0.5f) * unit;
-            const float dx = bx - mouse.x;
-            if (std::fabs(dx) > brush) continue;
-            const float take = surf->bins[b] * std::min(1.0f, (1.0f - std::fabs(dx) / brush) * 1.3f);
-            surf->bins[b] = surf->bins[b] - take < 0.04f ? 0.0f : surf->bins[b] - take;
-            if (take > 0.05f && s.powder.size() < 90 && snow_rand(s.spawn_counter++) < 0.5f) {
-               SnowPowder puff;
-               puff.pos = ImVec2(bx, snow_corner_y(*surf, bx) + 0.5f);
-               puff.vel = ImVec2(mouse_vx * 0.12f + (snow_rand(s.spawn_counter++) - 0.5f) * 18.0f,
-                  mouse_vy * 0.08f - 8.0f - snow_rand(s.spawn_counter++) * 12.0f);
-               puff.radius = 0.8f + snow_rand(s.spawn_counter++) * 0.9f;
-               puff.life = 0.8f + snow_rand(s.spawn_counter++) * 0.25f;
-               s.powder.push_back(puff);
-            }
+
+   const float decay = std::pow(0.92f, dt * 60.0f);
+   for (SnowFlake &flake : s.flakes) {
+      if (mouse_inside && mouse_speed > 50.0f) {
+         const float dx = (at.x + flake.x) - mouse.x;
+         const float dy = (at.y + flake.y) - mouse.y;
+         const float dist2 = dx * dx + dy * dy;
+         constexpr float kWakeRadius = 56.0f;
+         if (dist2 > 1.0f && dist2 < kWakeRadius * kWakeRadius) {
+            const float dist = std::sqrt(dist2);
+            const float falloff = 1.0f - dist / kWakeRadius;
+            const float push = falloff * falloff * std::min(140.0f, mouse_speed * 0.22f);
+            flake.vx += (dx / dist) * push * dt * 10.0f;
+            flake.vy += (dy / dist) * push * dt * 8.0f;
          }
       }
-   }
-
-   // Powder puffs tumble down with gravity.
-   for (std::size_t i = 0; i < s.powder.size();) {
-      SnowPowder &puff = s.powder[i];
-      puff.vel.y += 320.0f * dt;
-      puff.pos.x += puff.vel.x * dt;
-      puff.pos.y += puff.vel.y * dt;
-      puff.life -= dt * 1.3f;
-      if (puff.life <= 0.0f || puff.pos.y > at.y + size.y + 6.0f) {
-         s.powder[i] = s.powder.back();
-         s.powder.pop_back();
-      } else {
-         ++i;
+      flake.vx *= decay;
+      flake.vy *= decay;
+      flake.y += (flake.speed + flake.vy) * dt;
+      flake.x += (flake.drift + std::sin(now * 0.65f + flake.phase) * 7.5f + flake.vx) * dt;
+      if (flake.x < -6.0f) flake.x += size.x + 12.0f;
+      else if (flake.x > size.x + 6.0f) flake.x -= size.x + 12.0f;
+      if (flake.y > size.y + 6.0f) {
+         snow_spawn_flake(s, flake, size.x, size.y, false);
       }
    }
 
@@ -5848,53 +5872,12 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
    const ImDrawListFlags saved_flags = draw->Flags;
    draw->Flags |= ImDrawListFlags_AntiAliasedFill;
    const bool dark = shell_current_surface().dark;
-   const ImU32 fill_col = dark ? IM_COL32(232, 240, 250, 200) : IM_COL32(184, 198, 222, 190);
-   const ImU32 crest_col = dark ? IM_COL32(255, 255, 255, 230) : IM_COL32(230, 236, 246, 230);
 
-   // Snow dusting along registered top rims.
-   for (const SnowSurfaceState *surf : surfaces) {
-      if (!surf->has_snow || surf->bins.size() < 2) continue;
-      bool any = false;
-      for (float value : surf->bins) {
-         if (value > 0.04f) {
-            any = true;
-            break;
-         }
-      }
-      if (!any) continue;
-      const std::size_t n = surf->bins.size();
-      const float unit = std::max(1.0f, surf->right - surf->left) / static_cast<float>(n);
-      for (std::size_t i = 0; i + 1 < n; ++i) {
-         const float x0 = surf->left + static_cast<float>(i) * unit;
-         const float x1 = x0 + unit;
-         const float base0 = snow_corner_y(*surf, x0) + 0.7f;
-         const float base1 = snow_corner_y(*surf, x1) + 0.7f;
-         const float top0 = base0 - surf->bins[i];
-         const float top1 = base1 - surf->bins[i + 1];
-         const float crest_height = std::min(base0, std::min(base1, std::min(top0, top1)));
-         const float base_width = std::max(base0, base1);
-         draw->AddQuadFilled(ImVec2(x0, crest_height), ImVec2(x1, std::min(base1, top1)), ImVec2(x1, base_width), ImVec2(x0, base_width), fill_col);
-      }
-      for (std::size_t i = 0; i + 1 < n; ++i) {
-         if (surf->bins[i] <= 0.12f && surf->bins[i + 1] <= 0.12f) continue;
-         const float x0 = surf->left + static_cast<float>(i) * unit;
-         const float x1 = x0 + unit;
-         draw->AddLine(ImVec2(x0, snow_corner_y(*surf, x0) + 0.7f - surf->bins[i]),
-            ImVec2(x1, snow_corner_y(*surf, x1) + 0.7f - surf->bins[i + 1]), crest_col, 1.0f);
-      }
-   }
-
-   // Falling flakes.
    for (const SnowFlake &flake : s.flakes) {
-      const float phase = std::clamp((flake.land_roll - 0.2f) / 0.8f, 0.0f, 1.0f);
-      const int alpha = 105 + static_cast<int>(phase * 115.0f);
-      draw->AddCircleFilled(ImVec2(at.x + flake.x, at.y + flake.y), flake.radius, IM_COL32(245, 247, 252, alpha));
-   }
-
-   // Brushed-off powder.
-   for (const SnowPowder &puff : s.powder) {
-      const int alpha = static_cast<int>(std::clamp(puff.life, 0.0f, 1.0f) * 210.0f);
-      draw->AddCircleFilled(puff.pos, puff.radius, IM_COL32(246, 249, 255, alpha));
+      const int alpha = dark ? (34 + static_cast<int>(flake.depth * 56.0f))
+                             : (28 + static_cast<int>(flake.depth * 44.0f));
+      const ImU32 col = dark ? IM_COL32(236, 242, 255, alpha) : IM_COL32(115, 134, 168, alpha);
+      draw->AddCircleFilled(ImVec2(at.x + flake.x, at.y + flake.y), flake.radius, col, 10);
    }
 
    draw->Flags = saved_flags;
@@ -5902,16 +5885,21 @@ void snow_frame_draw(ImVec2 at, ImVec2 size, float window_rounding, bool animati
 }
 }
 
-void snow_register_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding)
-{
-   snow_state().frame_surfaces.push_back(SnowFrameSurface{id, min, max, rounding});
-}
-
 void draw_simple_window(effect_runtime *runtime)
 {
-   snow_begin_frame();
    MenuState &menu = state();
    Prefs &prefs = menu.prefs;
+   {
+      // Live-sync theme changes initiated in Launcher Settings via Session.ini.
+      static int last_launcher_theme = -1;
+      const int launcher_theme = read_session_sync().theme;
+      if (launcher_theme >= 0 && launcher_theme < kToneCount) {
+         if (last_launcher_theme >= 0 && launcher_theme != last_launcher_theme) {
+            prefs.tone = static_cast<Tone>(launcher_theme);
+         }
+         last_launcher_theme = launcher_theme;
+      }
+   }
    ImVec2 display = ImGui::GetIO().DisplaySize;
    // Escape that ends a capture this frame must not also close the window.
    bool was_capturing = menu.keybinds.capturing >= 0;
@@ -5942,9 +5930,10 @@ void draw_simple_window(effect_runtime *runtime)
       const ImVec2 window_at = ImGui::GetWindowPos();
       const ImVec2 window_size(ImGui::GetWindowWidth(), ImGui::GetWindowHeight());
       float drawn_width = window_size.x;
-      // The shell paints its own rounded tonal wash and accent flare over the
-      // clear window background; snow is drawn above the content in one pass.
+      // Paint backdrop first, then gentle snow BEHIND all cards and controls so
+      // flakes enhance atmosphere without sitting boldly on top of dense text.
       shell_backdrop(window_at, window_size, ImGui::GetStyle().WindowRounding);
+      snow_frame_draw(window_at, window_size, ImGui::GetStyle().WindowRounding, menu.prefs.animations_enabled);
       menu.window_width = drawn_width;
       prefs.width = drawn_width;
       prefs.height = ImGui::GetWindowHeight();
@@ -6012,8 +6001,6 @@ void draw_simple_window(effect_runtime *runtime)
          prefs.window_x = moved.x;
          prefs.window_y = moved.y;
       }
-
-      snow_frame_draw(window_at, window_size, ImGui::GetStyle().WindowRounding, menu.prefs.animations_enabled);
    }
 
    ImGui::End();
@@ -6038,9 +6025,9 @@ void save_prefs_if_changed()
 
 }
 
-void shell_snow_surface(ImGuiID id, ImVec2 min, ImVec2 max, float rounding)
+void shell_snow_surface(ImGuiID, ImVec2, ImVec2, float)
 {
-   snow_register_surface(id, min, max, rounding);
+   // Snow renders softly behind cards without per-card rim accumulation.
 }
 
 void initialize_runtime(effect_runtime *runtime)
@@ -6089,22 +6076,31 @@ void initialize(const fs::path &addon_directory)
    menu.depth = depth_source(depth.empty() ? nullptr : depth.c_str());
    menu.addon_directory = addon_directory;
    fs::path profile_root;
+   bool loaded_existing = false;
    if (managed_profile_root(addon_directory, profile_root)) {
       // Packaged kits extract to %LOCALAPPDATA%\PrismShade\kit and discard that
       // folder on exit and rebuild. Keep PrismShade.ini at the profile root so
       // DLSS/FSR, FrameGen, Ray Tracing, and UI preferences always survive.
       menu.prefs_file = profile_root / kPrefsFileName;
       menu.kit_prefs_mirror = addon_directory / kPrefsFileName;
-      if (!load_prefs(menu.prefs_file, menu.prefs)) {
+      loaded_existing = load_prefs(menu.prefs_file, menu.prefs);
+      if (!loaded_existing) {
          const fs::path legacy = profile_root / L"presets" / kPrefsFileName;
          if (load_prefs(menu.kit_prefs_mirror, menu.prefs) || load_prefs(legacy, menu.prefs)) {
+            loaded_existing = true;
             (void)persist_prefs(menu);
          }
       }
    } else {
       menu.prefs_file = addon_directory / kPrefsFileName;
       menu.kit_prefs_mirror.clear();
-      load_prefs(menu.prefs_file, menu.prefs);
+      loaded_existing = load_prefs(menu.prefs_file, menu.prefs);
+   }
+   if (!loaded_existing) {
+      const int launcher_theme = read_session_sync().theme;
+      if (launcher_theme >= 0 && launcher_theme < kToneCount) {
+         menu.prefs.tone = static_cast<Tone>(launcher_theme);
+      }
    }
    // Every launch starts with PrismShade; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;

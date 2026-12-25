@@ -252,7 +252,7 @@ function EffectsStep({ onBack, onNext }: { onBack: () => void; onNext: () => voi
                      </p>
                      <div className="pack-card__meta">
                         <span>{pack.compileHint}</span>
-                        {stats.total > 0 ? <span>{stats.total} files</span> : null}
+                        {stats.total > 0 ? <span>{stats.total} {stats.total === 1 ? "file" : "files"}</span> : null}
                      </div>
                   </button>
                );

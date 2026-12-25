@@ -113,14 +113,17 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
    }
 
    const ready = status.feederDownloaded;
+   const runtimesReady = status.neuralDownloaded && status.runtimes.every((file) => file.present);
    const compatibility =
       status.supportLevel === "dlss5"
-         ? "RTX 50 — Full DLSS 5 + DLAA"
+         ? "RTX 50 — Full DLSS 5 neural rendering & DLAA"
          : status.supportLevel === "dlss"
             ? "NVIDIA RTX — DLSS & DLAA supported"
             : status.supportLevel === "amd"
                ? "AMD Radeon — OptiScaler FSR / XeSS"
                : "Not supported";
+   const statusLabel = status.installed ? (status.enabled ? "Installed & enabled" : "Installed (off)") : "Not installed";
+   const dotTone = status.warning ? " device-card__dot--bad" : status.supportLevel === "unsupported" ? " device-card__dot--warn" : "";
 
    return (
       <div className="page-frame upscale">
@@ -128,12 +131,9 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
             <div className="page-header__text">
                <h1 className="page-title">AI Upscaling</h1>
                <p className="page-subtitle">
-                  Sharper image and smoother anti-aliasing using your graphics card. The pieces are fetched on demand and
-                  installed into the kit.
+                  Sharper image and cleaner anti-aliasing powered by your graphics card. Components are downloaded on
+                  demand and installed into your kit.
                </p>
-            </div>
-            <div className="page-header__actions">
-               <span className={status.installed ? "pill pill--good" : "pill"}>{status.installed ? "Installed" : "Not installed"}</span>
             </div>
          </header>
 
@@ -142,190 +142,204 @@ export function Dlss({ kitDir, onOpenFrameGen }: { kitDir: string | null; onOpen
                <RiAlertLine size={15} aria-hidden="true" />
                <span>{status.warning}</span>
             </div>
-         ) : status.supportLevel === "dlss5" ? (
-            <div className="banner banner--good upscale__banner">
-               <RiCheckLine size={15} aria-hidden="true" />
-               <span>{status.gpuName || "RTX 50 series"} — full DLSS 5 neural rendering &amp; DLAA supported.</span>
-            </div>
-         ) : status.supportLevel === "amd" ? (
-            <div className="banner banner--good upscale__banner">
-               <RiCheckLine size={15} aria-hidden="true" />
-               <span>{status.gpuName} — supported via OptiScaler (FSR / XeSS upscaling).</span>
-            </div>
-         ) : (
-            <div className="banner banner--good upscale__banner">
-               <RiCheckLine size={15} aria-hidden="true" />
-               <span>{status.gpuName} — NVIDIA DLSS &amp; DLAA supported (RTX 50 unlocks the newest neural pass).</span>
-            </div>
-         )}
+         ) : null}
 
          <section className="device-card" aria-label="Your graphics card">
             <div className="device-card__head">
-               <h2 className="device-card__name">Your graphics card</h2>
-               <span className="pill pill--accent">{status.gpuVendor}</span>
+               <div className="device-card__title-group">
+                  <span className={`device-card__dot${dotTone}`} aria-hidden="true" />
+                  <h2 className="device-card__name">{status.gpuName || "Graphics card not detected"}</h2>
+               </div>
+               <div className="device-card__tags">
+                  {status.gpuVendor ? <span className="pill">{status.gpuVendor}</span> : null}
+                  <span className={status.installed ? "pill pill--good" : "pill"}>{statusLabel}</span>
+               </div>
             </div>
             <dl className="device-grid">
                <div>
-                  <dt>GPU</dt>
-                  <dd>{status.gpuName || "Not detected"}</dd>
-               </div>
-               <div>
-                  <dt>Compatibility</dt>
+                  <dt>Support level</dt>
                   <dd>{compatibility}</dd>
                </div>
                <div>
-                  <dt>Status</dt>
-                  <dd>{status.installed ? (status.enabled ? "Installed and enabled" : "Installed, turned off") : "Not installed yet"}</dd>
+                  <dt>DLSS 5 pipeline</dt>
+                  <dd>{statusLabel}</dd>
+               </div>
+               <div>
+                  <dt>Runtime DLLs</dt>
+                  <dd>
+                     {status.runtimes.filter((file) => file.present).length} of {status.runtimes.length} present
+                  </dd>
                </div>
             </dl>
          </section>
 
-         <div className="upscale__grid">
-            {onOpenFrameGen !== undefined ? (
-               <section className="upscale-card upscale-card--wide" aria-label="DLSS Framegen">
+         <section className="upscale__section" aria-label="DLSS 5 installation">
+            <div className="section-head">
+               <div className="section-head__text">
+                  <h2 className="section-title">DLSS 5 setup</h2>
+                  <span className="section-meta">2-step install into your PrismShade kit</span>
+               </div>
+            </div>
+
+            <div className="upscale__grid">
+               <section className="upscale-card" aria-label="Step 1: DLSS 5 feeder">
                   <div className="upscale-card__head">
-                     <h2 className="upscale-card__title">DLSS Framegen</h2>
-                     <span className="pill pill--accent">DLSS-G &amp; FSR 3.1</span>
+                     <div className="upscale-card__heading">
+                        <span className={`upscale-card__step${ready ? " upscale-card__step--done" : " upscale-card__step--active"}`} aria-hidden="true">
+                           {ready ? <RiCheckLine size={13} /> : "1"}
+                        </span>
+                        <h3 className="upscale-card__title">DLSS 5 feeder</h3>
+                     </div>
+                     {ready ? (
+                        <span className="dlss-state">
+                           <RiCheckLine size={14} aria-hidden="true" />
+                           v{status.feederVersion} ready
+                        </span>
+                     ) : null}
                   </div>
                   <p className="upscale-card__text">
-                     Generate extra frames between real renders with <strong>NVIDIA DLSS Frame Generation</strong> on
-                     RTX 40/50 cards or <strong>AMD FSR 3.1</strong> on any GPU. Toggle it on or switch between Auto,
-                     DLSS, and FSR 3.1 in Settings.
+                     DLSS5-Feeder by jlrouzies-fr (MIT). Downloaded from its GitHub release and verified against a pinned
+                     SHA-256. Nothing is bundled with PrismShade.
                   </p>
-                  <div className="dlss-actions">
-                     <button className="button button--primary" type="button" onClick={onOpenFrameGen}>
+                  {!kitDir ? <p className="upscale-card__text">Start PrismShade once so the kit folder exists, then install.</p> : null}
+                  <div className="upscale-card__footer">
+                     {!ready ? (
+                        <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Downloading DLSS 5", () => dlss5Download(kitDir), "Downloaded.")}>
+                           <RiDownloadLine size={15} aria-hidden="true" />
+                           {busy === "Downloading DLSS 5" ? "Downloading…" : "Download feeder"}
+                        </button>
+                     ) : null}
+
+                     {ready && kitDir && !status.installed ? (
+                        <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Installing", () => dlss5Install(kitDir), "Installed into the kit. Restart the overlay.")}>
+                           {busy === "Installing" ? <span className="spinner" aria-hidden="true" /> : null}
+                           {busy === "Installing" ? "Installing…" : "Install to PrismShade"}
+                        </button>
+                     ) : null}
+
+                     {status.installed && kitDir ? (
+                        <>
+                           <button className="button" type="button" disabled={busy !== ""} onClick={() => void run("Changing", () => dlss5SetEnabled(kitDir, !status.enabled), status.enabled ? "DLSS 5 off." : "DLSS 5 on.")}>
+                              {status.enabled ? "Turn DLSS 5 off" : "Turn DLSS 5 on"}
+                           </button>
+                           <button className="button button--danger" type="button" disabled={busy !== ""} onClick={() => void run("Removing", () => dlss5Remove(kitDir), "Removed. The kit is back to its previous files.")}>
+                              Remove
+                           </button>
+                        </>
+                     ) : null}
+
+                     <button className="button button--ghost" type="button" onClick={() => void openFolder()}>
+                        <RiFolderOpenLine size={15} aria-hidden="true" />
+                        Open downloads
+                     </button>
+                  </div>
+               </section>
+
+               <section className="upscale-card" aria-label="Step 2: Neural runtime">
+                  <div className="upscale-card__head">
+                     <div className="upscale-card__heading">
+                        <span className={`upscale-card__step${runtimesReady ? " upscale-card__step--done" : ready ? " upscale-card__step--active" : ""}`} aria-hidden="true">
+                           {runtimesReady ? <RiCheckLine size={13} /> : "2"}
+                        </span>
+                        <h3 className="upscale-card__title">Neural runtime &amp; DLLs</h3>
+                     </div>
+                     {status.neuralDownloaded ? (
+                        <span className="dlss-state">
+                           <RiCheckLine size={14} aria-hidden="true" />
+                           Runtime downloaded
+                        </span>
+                     ) : null}
+                  </div>
+                  <p className="upscale-card__text">
+                     OptiScaler DLSS-NR (GPL-3.0) plus the two NVIDIA DLLs, verified by SHA-256. The default neural build
+                     targets RTX 50 (<code>310.8.Lecram</code>); on RTX 40 or older, pick your own DLLs below.
+                  </p>
+
+                  <div className="dlss-files">
+                     {status.runtimes.map((file) => (
+                        <span key={file.name} className="dlss-file" data-present={file.present}>
+                           {file.present ? <RiCheckLine size={13} aria-hidden="true" /> : <RiAlertLine size={13} aria-hidden="true" />}
+                           <code>{file.name}</code>
+                           <em>{file.detail}</em>
+                        </span>
+                     ))}
+                  </div>
+
+                  {status.missing.length > 0 && ready ? (
+                     <p className="upscale-card__text">Still missing: {status.missing.join(", ")}.</p>
+                  ) : null}
+
+                  <div className="upscale-card__footer">
+                     {!status.neuralDownloaded ? (
+                        <button className="button" type="button" disabled={busy !== ""} onClick={() => void run("Downloading the neural runtime", () => dlss5DownloadNeural(kitDir), "Neural runtime downloaded.")}>
+                           <RiDownloadLine size={15} aria-hidden="true" />
+                           {busy === "Downloading the neural runtime" ? "Downloading 130 MB…" : "Download runtime"}
+                        </button>
+                     ) : null}
+
+                     {status.runtimes.some((file) => !file.present) ? (
+                        <button
+                           className="button"
+                           type="button"
+                           disabled={busy !== ""}
+                           onClick={() => void run("Downloading the NVIDIA runtimes", () => dlss5DownloadRuntimes(kitDir), "NVIDIA runtimes downloaded.")}
+                        >
+                           <RiDownloadLine size={15} aria-hidden="true" />
+                           {busy === "Downloading the NVIDIA runtimes" ? "Downloading 139 MB…" : "Download NVIDIA DLLs"}
+                        </button>
+                     ) : null}
+
+                     <button className="button button--ghost" type="button" disabled={busy !== ""} onClick={() => void addFiles()}>
+                        Use DLLs I already have
+                     </button>
+                  </div>
+               </section>
+
+               <section className="upscale-card upscale-card--wide" aria-label="In game">
+                  <div className="upscale-card__head">
+                     <div className="upscale-card__heading">
+                        <span className={`upscale-card__step${status.installed ? " upscale-card__step--done" : ""}`} aria-hidden="true">
+                           {status.installed ? <RiCheckLine size={13} /> : "3"}
+                        </span>
+                        <h3 className="upscale-card__title">In-game controls</h3>
+                     </div>
+                     <span className="pill">Alt + C</span>
+                  </div>
+                  <p className="upscale-card__text">
+                     Once installed, the overlay adds a <strong>DLSS 5</strong> tab and loads{" "}
+                     <code>DLSS5_Feed@DLSS5_Feed.fx</code> with built-in motion vectors (<code>DLSS5_MV_PROVIDER=5</code>).
+                     Press <kbd>Alt</kbd> + <kbd>C</kbd> in-game for the feeder’s neural preset and intensity panel.
+                  </p>
+               </section>
+            </div>
+         </section>
+
+         {onOpenFrameGen !== undefined ? (
+            <section className="upscale__section" aria-label="Frame generation">
+               <div className="section-head">
+                  <div className="section-head__text">
+                     <h2 className="section-title">Frame generation</h2>
+                     <span className="section-meta">Separate D3D12 bridge feature</span>
+                  </div>
+               </div>
+               <div className="upscale-card">
+                  <div className="upscale-card__head">
+                     <h3 className="upscale-card__title">DLSS Frame Generation &amp; FSR 3.1</h3>
+                     <span className="pill">DLSS-G &amp; FSR 3.1</span>
+                  </div>
+                  <p className="upscale-card__text">
+                     Generate extra frames between real renders with <strong>NVIDIA DLSS-G</strong> on RTX 40/50 cards or{" "}
+                     <strong>AMD FSR 3.1</strong> on any GPU. Toggle it on or choose Auto, DLSS, or FSR 3.1 in Settings.
+                  </p>
+                  <div className="upscale-card__footer">
+                     <button className="button" type="button" onClick={onOpenFrameGen}>
                         Open Frame generation settings
                         <RiArrowRightLine size={15} aria-hidden="true" />
                      </button>
                   </div>
-               </section>
-            ) : null}
-
-            <section className="upscale-card" aria-label="DLSS 5 feeder">
-               <div className="upscale-card__head">
-                  <h2 className="upscale-card__title">DLSS 5 feeder</h2>
-                  <span className="upscale-card__step" aria-hidden="true">1</span>
                </div>
-               <p className="upscale-card__text">
-                  DLSS5-Feeder by jlrouzies-fr, MIT. Downloaded from its GitHub release and checked against a pinned
-                  SHA-256. Nothing is bundled with PrismShade.
-               </p>
-               <div className="dlss-actions">
-                  {!ready ? (
-                     <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Downloading DLSS 5", () => dlss5Download(kitDir), "Downloaded.")}>
-                        <RiDownloadLine size={15} aria-hidden="true" />
-                        {busy === "Downloading DLSS 5" ? "Downloading…" : "Download DLSS 5"}
-                     </button>
-                  ) : (
-                     <span className="dlss-state">
-                        <RiCheckLine size={14} aria-hidden="true" />
-                        Feeder {status.feederVersion} downloaded
-                     </span>
-                  )}
-
-                  {ready && kitDir && !status.installed ? (
-                     <button className="button button--primary" type="button" disabled={busy !== ""} onClick={() => void run("Installing", () => dlss5Install(kitDir), "Installed into the kit. Restart the overlay.")}>
-                        {busy === "Installing" ? <span className="spinner" aria-hidden="true" /> : null}
-                        {busy === "Installing" ? "Installing…" : "Install to PrismShade"}
-                     </button>
-                  ) : null}
-
-                  {status.installed && kitDir ? (
-                     <>
-                        <button className="button" type="button" disabled={busy !== ""} onClick={() => void run("Changing", () => dlss5SetEnabled(kitDir, !status.enabled), status.enabled ? "DLSS 5 off." : "DLSS 5 on.")}>
-                           {status.enabled ? "Turn DLSS 5 off" : "Turn DLSS 5 on"}
-                        </button>
-                        <button className="button button--danger" type="button" disabled={busy !== ""} onClick={() => void run("Removing", () => dlss5Remove(kitDir), "Removed. The kit is back to its previous files.")}>
-                           Remove
-                        </button>
-                     </>
-                  ) : null}
-
-                  <button className="button button--ghost" type="button" onClick={() => void openFolder()}>
-                     <RiFolderOpenLine size={15} aria-hidden="true" />
-                     Open downloads
-                  </button>
-               </div>
-               {!kitDir ? <p className="upscale-card__text">Start PrismShade once so the kit exists, then install.</p> : null}
             </section>
-
-            <section className="upscale-card" aria-label="Neural runtime">
-               <div className="upscale-card__head">
-                  <h2 className="upscale-card__title">Neural runtime</h2>
-                  <span className="upscale-card__step" aria-hidden="true">2</span>
-               </div>
-               <p className="upscale-card__text">
-                  OptiScaler DLSS-NR (GPL-3.0), the neural pass the feeder drives. Downloaded from its release and
-                  verified against the published digest.
-               </p>
-               <div className="dlss-actions">
-                  {!status.neuralDownloaded ? (
-                     <button className="button" type="button" disabled={busy !== ""} onClick={() => void run("Downloading the neural runtime", () => dlss5DownloadNeural(kitDir), "Neural runtime downloaded.")}>
-                        <RiDownloadLine size={15} aria-hidden="true" />
-                        {busy === "Downloading the neural runtime" ? "Downloading 130 MB…" : "Download neural runtime"}
-                     </button>
-                  ) : (
-                     <span className="dlss-state">
-                        <RiCheckLine size={14} aria-hidden="true" />
-                        Neural runtime downloaded
-                     </span>
-                  )}
-
-                  {status.runtimes.some((file) => !file.present) ? (
-                     <button
-                        className="button"
-                        type="button"
-                        disabled={busy !== ""}
-                        onClick={() => void run("Downloading the NVIDIA runtimes", () => dlss5DownloadRuntimes(kitDir), "NVIDIA runtimes downloaded.")}
-                     >
-                        <RiDownloadLine size={15} aria-hidden="true" />
-                        {busy === "Downloading the NVIDIA runtimes" ? "Downloading 139 MB…" : "Download NVIDIA DLLs"}
-                     </button>
-                  ) : null}
-
-                  <button className="button button--ghost" type="button" disabled={busy !== ""} onClick={() => void addFiles()}>
-                     Use DLLs I already have
-                  </button>
-               </div>
-
-               <div className="dlss-files">
-                  {status.runtimes.map((file) => (
-                     <span key={file.name} className="dlss-file" data-present={file.present}>
-                        {file.present ? <RiCheckLine size={13} aria-hidden="true" /> : <RiAlertLine size={13} aria-hidden="true" />}
-                        <code>{file.name}</code>
-                        <em>{file.detail}</em>
-                     </span>
-                  ))}
-               </div>
-
-               <p className="upscale-card__text">
-                  The two NVIDIA DLLs are not redistributable with PrismShade, so they are fetched at install time from
-                  the same RHI release archives the feeder’s installer uses, each checked against a pinned SHA-256. The
-                  neural build is the RTX 50 one (<code>310.8.Lecram</code>); on a 40-series or older card use{" "}
-                  <strong>Use DLLs I already have</strong> with the build from the RenoDX Discord.
-               </p>
-               {status.missing.length > 0 && ready ? (
-                  <p className="upscale-card__text">Still missing: {status.missing.join(", ")}.</p>
-               ) : null}
-            </section>
-
-            <section className="upscale-card upscale-card--wide" aria-label="In game">
-               <div className="upscale-card__head">
-                  <h2 className="upscale-card__title">In game</h2>
-                  <span className="upscale-card__step" aria-hidden="true">3</span>
-               </div>
-               <p className="upscale-card__text">
-                  Once installed, the overlay’s Home menu grows a <strong>DLSS 5</strong> page. It is hidden while the
-                  feeder is not on disk, so a session without it never shows a dead page. The feeder’s own panel is{" "}
-                  <kbd>Alt</kbd> + <kbd>C</kbd>: neural on/off, preset, style, intensity and the rest.
-               </p>
-               <p className="upscale-card__text">
-                  Motion vectors come from the effect’s own estimator (<code>DLSS5_MV_PROVIDER=5</code>), which is written
-                  into the kit’s settings file on install. The technique is added to the preset as{" "}
-                  <code>DLSS5_Feed@DLSS5_Feed.fx</code>.
-               </p>
-            </section>
-         </div>
+         ) : null}
 
          {message ? (
             <p className="dlss-notice" role="status">

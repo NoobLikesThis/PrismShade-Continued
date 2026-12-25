@@ -57,12 +57,12 @@ export function Segmented<T extends string>({ value, label, options, onChange }:
 }
 
 export const ACCENTS: readonly { value: Accent; label: string }[] = [
-   { value: "blue", label: "Blue" },
-   { value: "teal", label: "Teal" },
+   { value: "christmas", label: "Coral" },
    { value: "rose", label: "Rose" },
    { value: "amber", label: "Amber" },
+   { value: "teal", label: "Teal" },
+   { value: "blue", label: "Blue" },
    { value: "violet", label: "Violet" },
-   { value: "christmas", label: "Christmas" },
 ];
 
 interface AccentPickerProps {
@@ -78,7 +78,7 @@ export function AccentPicker({ value, onChange }: AccentPickerProps) {
          className="swatches"
          type="single"
          value={value}
-         aria-label="Accent colour"
+         aria-label="Accent color"
          onValueChange={(next) => next !== "" && onChange(next as Accent)}
       >
          {ACCENTS.map((accent) => (

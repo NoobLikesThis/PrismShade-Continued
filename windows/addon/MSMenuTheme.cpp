@@ -8,9 +8,9 @@ namespace prismshade::menu {
 namespace {
 const Palette *g_active_palette = nullptr;
 
-// The colour the launcher was set to, read from Session.ini beside this module.
-// The menu and the launcher must agree; the menu's own accent switch still wins
-// when it is on. Cached for a second so a file read never lands in a draw.
+// The color the launcher was set to, read from Session.ini beside this module.
+// The menu and the launcher must agree; the menu's own accent override still wins
+// when enabled. Cached for a second so a file read never lands in a draw.
 std::uint32_t launcher_accent()
 {
    static std::uint32_t cached = 0;
@@ -71,29 +71,65 @@ ImVec4 material_color(std::uint32_t argb)
       static_cast<float>((argb >> 8) & 255) / 255.0f, static_cast<float>(argb & 255) / 255.0f, 1.0f);
 }
 
-// The three dark themes preserve genuine Material 3 HCT surface chroma:
-// charcoal stays rich & warm/tinted like the Expressive reference, midnight
-// sinks deeper, and black approaches OLED obsidian. Light stays untouched.
-float tone_depth(Tone tone)
+// Crisp BLOWOUT Material 3 obsidian neutral steps blended with a subtle whisper of the
+// HCT seed hue so dark surfaces stay clean deep slate/obsidian (never muddy brown) and
+// light surfaces stay crisp alabaster/white matching the Launcher.
+void apply_tonal_surfaces(MSMaterialScheme &scheme, Tone tone, std::uint32_t seed)
 {
-   switch (tone) {
-      case Tone::charcoal: return 0.14f;
-      case Tone::midnight: return 0.42f;
-      case Tone::black: return 0.76f;
-      default: return 0.0f;
-   }
-}
+   auto tint = [seed](std::uint32_t base, float amount) {
+      return ms_material_blend(base, seed, amount);
+   };
 
-void deepen_surfaces(MSMaterialScheme &scheme, float amount)
-{
-   if (amount <= 0.0f) return;
-   const std::uint32_t black = 0xFF000000u;
-   std::uint32_t *surfaces[] = {&scheme.background, &scheme.surface, &scheme.surface_dim,
-      &scheme.surface_container_lowest, &scheme.surface_container_low, &scheme.surface_container,
-      &scheme.surface_container_high, &scheme.surface_container_highest};
-   for (std::uint32_t *surface : surfaces) {
-      *surface = ms_material_blend(*surface, black, amount);
+   if (tone == Tone::light) {
+      scheme.background                = tint(0xFFF3F5FAu, 0.02f);
+      scheme.surface                   = tint(0xFFF3F5FAu, 0.02f);
+      scheme.surface_dim               = tint(0xFFEAEFF7u, 0.03f);
+      scheme.surface_container_lowest  = tint(0xFFF3F5FAu, 0.02f);
+      scheme.surface_container_low     = tint(0xFFFFFFFFu, 0.01f);
+      scheme.surface_container         = tint(0xFFEEF1F7u, 0.025f);
+      scheme.surface_container_high    = tint(0xFFE3E7F1u, 0.03f);
+      scheme.surface_container_highest = tint(0xFFD6DCE9u, 0.035f);
+      scheme.on_surface                = 0xFF12151Eu;
+      scheme.on_surface_variant        = 0xFF4C5569u;
+      scheme.outline                   = 0xFF8C95AAu;
+      scheme.outline_variant           = 0xFFC8CFDEu;
+      return;
    }
+
+   if (tone == Tone::black) {
+      scheme.background                = 0xFF000000u;
+      scheme.surface                   = tint(0xFF050608u, 0.02f);
+      scheme.surface_dim               = 0xFF000000u;
+      scheme.surface_container_lowest  = 0xFF000000u;
+      scheme.surface_container_low     = tint(0xFF0B0C10u, 0.03f);
+      scheme.surface_container         = tint(0xFF12141Au, 0.035f);
+      scheme.surface_container_high    = tint(0xFF191C24u, 0.04f);
+      scheme.surface_container_highest = tint(0xFF222631u, 0.045f);
+   } else if (tone == Tone::midnight) {
+      scheme.background                = tint(0xFF04060Du, 0.03f);
+      scheme.surface                   = tint(0xFF060913u, 0.03f);
+      scheme.surface_dim               = tint(0xFF04060Du, 0.03f);
+      scheme.surface_container_lowest  = tint(0xFF04060Du, 0.03f);
+      scheme.surface_container_low     = tint(0xFF0B0F1Bu, 0.04f);
+      scheme.surface_container         = tint(0xFF121829u, 0.045f);
+      scheme.surface_container_high    = tint(0xFF192138u, 0.05f);
+      scheme.surface_container_highest = tint(0xFF222C49u, 0.055f);
+   } else {
+      // Default Charcoal — exact BLOWOUT obsidian surface stepping.
+      scheme.background                = tint(0xFF080A0Fu, 0.03f);
+      scheme.surface                   = tint(0xFF0A0C12u, 0.035f);
+      scheme.surface_dim               = tint(0xFF080A0Fu, 0.03f);
+      scheme.surface_container_lowest  = tint(0xFF080A0Fu, 0.03f);
+      scheme.surface_container_low     = tint(0xFF11141Cu, 0.045f);
+      scheme.surface_container         = tint(0xFF171B26u, 0.05f);
+      scheme.surface_container_high    = tint(0xFF1F2433u, 0.055f);
+      scheme.surface_container_highest = tint(0xFF282E40u, 0.06f);
+   }
+
+   scheme.on_surface         = 0xFFF4F6FCu;
+   scheme.on_surface_variant = 0xFF9DA6BCu;
+   scheme.outline            = 0xFF555E74u;
+   scheme.outline_variant    = 0xFF2D3446u;
 }
 
 const MSMaterialScheme &material_scheme(const Prefs &prefs)
@@ -101,7 +137,7 @@ const MSMaterialScheme &material_scheme(const Prefs &prefs)
    auto channel = [](float value) { return static_cast<std::uint32_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f); };
    const std::uint32_t seed = prefs.accent_enabled ? 0xFF000000u | (channel(prefs.accent[0]) << 16)
       | (channel(prefs.accent[1]) << 8) | channel(prefs.accent[2])
-      : (launcher_accent() != 0 ? launcher_accent() : 0xFFE9A0A0u);
+      : (launcher_accent() != 0 ? launcher_accent() : 0xFFE86878u);
    const bool dark = prefs.tone != Tone::light;
    static std::uint32_t previous_seed = 0;
    static bool previous_dark = false;
@@ -109,7 +145,7 @@ const MSMaterialScheme &material_scheme(const Prefs &prefs)
    static MSMaterialScheme scheme{};
    if (seed != previous_seed || dark != previous_dark || prefs.tone != previous_tone) {
       scheme = ms_material_scheme(seed, dark);
-      deepen_surfaces(scheme, tone_depth(prefs.tone));
+      apply_tonal_surfaces(scheme, prefs.tone, seed);
       previous_seed = seed;
       previous_dark = dark;
       previous_tone = prefs.tone;
@@ -243,10 +279,16 @@ bool material_button(const char *label, const ImVec2 &size)
    const float h = size.y > 0.0f ? size.y : ImGui::GetFrameHeight();
    const ImVec2 origin = ImGui::GetCursorScreenPos();
    const ShellSurface surface = shell_current_surface();
-   shell_gradient_fill(ImGui::GetWindowDrawList(), origin, ImVec2(origin.x + w, origin.y + h),
-                       surface.button, h * 0.5f, 0, true, 0.30f);
+   const float dp = ImGui::GetFontSize() / 16.0f;
+   const float radius = std::clamp(11.0f * dp * surface.rounding, 0.0f, h * 0.5f);
+   ImDrawList *draw = ImGui::GetWindowDrawList();
+   const ImVec2 end(origin.x + w, origin.y + h);
+   shell_gradient_fill(draw, origin, end, surface.button, radius, 0, true, 0.24f);
+   const ImVec4 border = surface.dark ? ImVec4(1.0f, 1.0f, 1.0f, 0.08f)
+                                      : ImVec4(surface.outline.x, surface.outline.y, surface.outline.z, 0.28f);
+   draw->AddRect(origin, end, ImGui::GetColorU32(border), radius, 0, 1.0f);
 
-   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, h * 0.5f);
+   ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, radius);
    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(surface.on_button.x, surface.on_button.y, surface.on_button.z, kMSStateHover));

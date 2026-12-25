@@ -1,4 +1,4 @@
-import { RiCheckLine, RiCloseLine, RiErrorWarningFill, RiSubtractLine } from "@remixicon/react";
+import { RiArrowRightCircleLine, RiCheckLine, RiCloseLine, RiErrorWarningFill, RiTimeLine } from "@remixicon/react";
 
 import type { Action, Step, StepState } from "../status";
 
@@ -16,8 +16,10 @@ function Mark({ state }: { state: StepState }) {
             <RiErrorWarningFill size={11} />
          ) : state === "bad" ? (
             <RiCloseLine size={11} />
+         ) : state === "todo" ? (
+            <RiArrowRightCircleLine size={12} />
          ) : (
-            <RiSubtractLine size={11} />
+            <RiTimeLine size={11} />
          )}
       </span>
    );

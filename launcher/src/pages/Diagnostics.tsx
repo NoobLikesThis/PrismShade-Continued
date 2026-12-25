@@ -265,7 +265,7 @@ export function Diagnostics({ kit, roblox, session, depth, offsets, statusError 
    const [problem, setProblem] = useState<string | null>(null);
    const [loadError, setLoadError] = useState<string | null>(null);
    const [copied, setCopied] = useState(false);
-   const follow = useRef(true);
+   const follow = useRef(false);
    const loadSeq = useRef(0);
    const copiedTimer = useRef(0);
 
@@ -421,7 +421,9 @@ export function Diagnostics({ kit, roblox, session, depth, offsets, statusError 
                <p className="page-subtitle">Setup checks, live controller and overlay logs, and the folders behind this session.</p>
             </div>
             <div className="page-header__actions">
-               <span className="pill" title={kit.dir ?? undefined}>{kit.dir ?? "No kit folder"}</span>
+               <span className={readyCount === steps.length ? "pill pill--good" : "pill"}>
+                  {readyCount === steps.length ? "All ready" : `${readyCount} of ${steps.length} ready`}
+               </span>
             </div>
          </header>
 
@@ -445,7 +447,7 @@ export function Diagnostics({ kit, roblox, session, depth, offsets, statusError 
                <p>{depth.what}</p>
                {depth.selfFix !== null ? (
                   <div className="depth-health__block">
-                     <span className="label">Fix it yourself</span>
+                     <span className="label">How to fix</span>
                      <p>{depth.selfFix}</p>
                   </div>
                ) : null}

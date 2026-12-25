@@ -41,9 +41,10 @@ enum class FrameLimit {
 constexpr int kFrameLimitCount = 3;
 
 struct Prefs {
-   // The shared PrismShade seed; saved custom colors retain their values.
-   float accent[3] = {100.0f / 255.0f, 150.0f / 255.0f, 240.0f / 255.0f};
-   bool accent_enabled = true;
+   // Unified PrismShade Coral seed (#E86878); accent_enabled defaults false so
+   // fresh overlays follow the launcher's Session.ini accent seamlessly.
+   float accent[3] = {232.0f / 255.0f, 104.0f / 255.0f, 120.0f / 255.0f};
+   bool accent_enabled = false;
    Tone tone = Tone::charcoal;
    float window_opacity = 1.0f;
    float scale = 1.0f;
@@ -62,7 +63,7 @@ struct Prefs {
    float height = 0.0f;
    float window_x = 24.0f;
    float window_y = 24.0f;
-   // Scales the rounded window and control corners. Zero keeps square corners.
+   // Scales the rounded window, card, and control corners (0.5 = subtle, 2.0 = plush).
    float rounding = 1.0f;
    // Shortcuts chosen in the Keybinds card, by KeyAction. A shortcut whose
    // `key_chosen` is false is left as PrismShade sets it.

@@ -16,6 +16,7 @@ import {
    type RobloxTarget,
    type Quality,
    type Settings as SettingsValues,
+   type Theme,
 } from "../api";
 import { Avatar } from "../components/Avatar";
 import { CustomAssets } from "../components/CustomAssets";
@@ -37,6 +38,13 @@ interface SettingsProps {
    onKitChanged: () => void;
    onRestartOnboarding: () => void;
 }
+
+const THEMES: readonly { value: Theme; label: string }[] = [
+   { value: "charcoal", label: "Charcoal" },
+   { value: "midnight", label: "Midnight" },
+   { value: "black", label: "Black" },
+   { value: "light", label: "Light" },
+];
 
 const ANIMATIONS: readonly { value: Animations; label: string }[] = [
    { value: "full", label: "Full" },
@@ -149,24 +157,40 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
          </header>
 
          <Section title="Appearance">
-            <Row title="Accent colour" text="Used for buttons, highlights and the in-game menu when it follows the launcher.">
+            <Row title="Theme" text="Surface tone across the launcher and synced with the in-game menu.">
+               <Segmented
+                  label="Theme"
+                  value={settings.theme}
+                  options={THEMES}
+                  onChange={(theme) => update({ theme })}
+               />
+            </Row>
+            <Row title="Accent color" text="Used for buttons, highlights, and the in-game menu when it follows the launcher.">
                <AccentPicker value={settings.accent} onChange={(accent) => update({ accent })} />
             </Row>
-            <Row title="Animated background" text="A slow shader behind the whole app. Turn it off to save power while gaming.">
+            <Row
+               title="Animated background"
+               text={
+                  settings.quality === "low" || settings.animations === "reduced"
+                     ? "Paused while Launcher visuals is Low or Animations is Reduced."
+                     : "A slow mesh shader behind the app. Turn it off to save GPU power while gaming."
+               }
+            >
                <Toggle
                   label="Animated background"
                   checked={settings.animatedBackground}
+                  disabled={settings.quality === "low" || settings.animations === "reduced"}
                   onChange={(animatedBackground) => update({ animatedBackground })}
                />
             </Row>
-            <Row title="Snow" text="Falling snow over the launcher and the in-game menu.">
+            <Row title="Snow" text="Gentle falling snow behind cards in the launcher and in-game menu. Pauses when Animations is Reduced.">
                <Toggle
                   label="Snow"
                   checked={settings.snow}
                   onChange={(snow) => update({ snow })}
                />
             </Row>
-            <Row title="Animations" text="Reduced keeps the interface still: no sliding, fading or moving shaders.">
+            <Row title="Animations" text="Reduced disables UI transitions, moving shaders, and falling snow.">
                <Segmented
                   label="Animations"
                   value={settings.animations}
@@ -174,7 +198,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
                   onChange={(animations) => update({ animations })}
                />
             </Row>
-            <Row title="Launcher visuals" text="Balanced draws smaller shaders so the game keeps the GPU. Low turns the shaders off.">
+            <Row title="Launcher visuals" text="Balanced renders smaller shaders so games keep the GPU. Low disables the background shader and halves snow density.">
                <Segmented label="Launcher visuals" value={settings.quality} options={QUALITY} onChange={(quality) => update({ quality })} />
             </Row>
          </Section>
@@ -366,7 +390,7 @@ export function Settings({ settings, kit, account, accountBusy, accountError, fo
             </div>
             <Row
                title="Capture frame rate"
-               text="The rate takes are written at. Depth is recorded at the same rate either way, and every frame carries both. 60 is twice the colour video of 30, and 120 is twice that again: a 120 fps take at 1080p can run past 1 GB a minute on a detailed scene, so pick it when you have the disk and the scene cares."
+               text="The rate takes are written at. Depth is recorded at the same rate either way, and every frame carries both. 60 is twice the color video of 30, and 120 is twice that again: a 120 fps take at 1080p can run past 1 GB a minute on a detailed scene, so pick it when you have the disk and the scene cares."
             >
                <Segmented
                   label="Capture frame rate"

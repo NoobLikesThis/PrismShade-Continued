@@ -160,7 +160,7 @@ export function CustomAssets() {
    return (
       <section className="settings__section" aria-labelledby="custom-assets-heading">
          <h2 className="settings__heading" id="custom-assets-heading">
-            In-game customisation
+            In-game customization
          </h2>
          <div className="settings__card">
             {ITEMS.map((item) => {

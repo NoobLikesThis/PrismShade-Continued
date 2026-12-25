@@ -316,7 +316,7 @@ export function stepsFor(kit: KitStatus, roblox: RobloxStatus | null, session: S
 
    steps.push({
       id: "session",
-      title: "PrismShade is running",
+      title: "PrismShade session",
       detail: offsetsOutdated
          ? "Offsets are out of date. Update them before starting a session."
          : running.injector

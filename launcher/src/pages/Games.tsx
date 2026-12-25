@@ -21,6 +21,12 @@ const SOURCE_LABEL: Record<string, string> = {
    offline: "Offline picks",
 };
 
+const SOURCE_HINT: Record<string, string> = {
+   live: "Fetched live from Roblox’s discovery feed",
+   cache: "Loaded from PrismShade’s 30-minute local cache",
+   offline: "Roblox discovery is unreachable; showing offline picks",
+};
+
 const BANNER_DISMISSED = "prismshade.dismissAccountBanner";
 
 export function Games({ account, accountBusy, accountError, played, onSignIn, onPlayed, onRefreshPlayed }: GamesProps) {
@@ -96,19 +102,23 @@ export function Games({ account, accountBusy, accountError, played, onSignIn, on
    return (
       <div className="page-frame games-page">
          <header className="page-header games-head">
-            <div className="games-head__row">
+            <div className="page-header__text">
                <h1 className="page-title">Games</h1>
-               <div className="page-header__actions">
-                  <span className={`pill${source === "live" ? " pill--good" : source === "offline" ? " pill--warn" : ""}`}>
-                     {SOURCE_LABEL[source] ?? "Roblox feed"}
-                  </span>
-                  <button type="button" className="button" disabled={loading} onClick={refreshAll}>
-                     {loading ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={14} aria-hidden="true" />}
-                     {loading ? "Refreshing…" : "Refresh"}
-                  </button>
-               </div>
+               <p className="page-subtitle">Your recent Roblox activity and live picks.</p>
             </div>
-            <p className="page-subtitle">Your recent Roblox activity and live picks.</p>
+            <div className="page-header__actions">
+               <span
+                  className={`feed-status feed-status--${source}`}
+                  title={SOURCE_HINT[source] ?? "Roblox discovery feed"}
+               >
+                  <span className="feed-status__dot" aria-hidden="true" />
+                  {SOURCE_LABEL[source] ?? "Roblox feed"}
+               </span>
+               <button type="button" className="button" disabled={loading} onClick={refreshAll}>
+                  {loading ? <span className="spinner" aria-hidden="true" /> : <RiRefreshLine size={14} aria-hidden="true" />}
+                  {loading ? "Refreshing…" : "Refresh"}
+               </button>
+            </div>
          </header>
 
          {showAccountBanner ? (
