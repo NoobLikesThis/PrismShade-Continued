@@ -7,7 +7,7 @@ if(WIN32)
 endif()
 
 set(PRISMSHADE_ADDON_VERSION_MAJOR 0)
-set(PRISMSHADE_ADDON_VERSION_MINOR 2)
+set(PRISMSHADE_ADDON_VERSION_MINOR 3)
 set(PRISMSHADE_ADDON_VERSION_PATCH 0)
 # Dynamic CRT for every target in this project.  Two reasons, both load-bearing:
 #  - PrismShadeRuntime is manual-mapped, so there is no CRT initialisation; the

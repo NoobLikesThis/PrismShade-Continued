@@ -40,7 +40,7 @@ Unicode true
 ; The version comes from the launcher's tauri.conf.json through build-spoofed.ps1.
 ; One source; this file only defaults when makensis is run by hand.
 !ifndef APP_VERSION
-   !define APP_VERSION "0.1.0"
+   !define APP_VERSION "0.3.0"
 !endif
 !define VERSION "${APP_VERSION}"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APPNAME}"

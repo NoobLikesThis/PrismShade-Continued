@@ -1,6 +1,6 @@
 [package]
 name = "prismshade-windows-launcher"
-version = "0.1.0"
+version = "0.3.0"
 description = "PrismShade launcher for Windows"
 edition = "2021"
 rust-version = "1.88"

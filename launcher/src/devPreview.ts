@@ -367,7 +367,7 @@ export function installPreview(scene: string): void {
                return { installed, failed };
             }
             case "app_info":
-               return { version: "0.1.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
+               return { version: "0.3.0", windows: true, kitBeside: "C:\\Users\\player\\PrismShade", bundledKit: scene === "singleexe" };
             case "account_name":
                return "Kai";
             case "roblox_targets":
