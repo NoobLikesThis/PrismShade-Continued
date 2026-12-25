@@ -337,11 +337,12 @@ if(WIN32)
       target_compile_options(PrismShadeDepthStub PRIVATE /Os /GF)
 
 # Hyperion's YARA pass only inspects executable allocations of 0xA000 bytes or
-# more (learned from the reversals.space post).  This image was 0xD000 purely
-# from per-section page rounding - the sections themselves total 0x7EE4 - so the
-# read-only ones are merged into .text and the image drops under the floor.
+# more (learned from the reversals.space post).  The disguised section view
+# makes each code section's pages private, so every code section must stay
+# under 0xA000 bytes: keep read-only data out of .text and split the code
+# between .text and .text2 (code_seg in MSDepthStub.cpp).
 if (MSVC)
-   target_link_options(PrismShadeDepthStub PRIVATE /MERGE:.rdata=.text /MERGE:.pdata=.text /OPT:REF /OPT:ICF)
+   target_link_options(PrismShadeDepthStub PRIVATE /OPT:REF /OPT:ICF)
 endif()
 
    endif()

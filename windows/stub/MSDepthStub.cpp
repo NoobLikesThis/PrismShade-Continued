@@ -2469,6 +2469,7 @@ static void restore_page(PageAccess &access)
    gNtProtect(reinterpret_cast<HANDLE>(-1), &base, &size, access.oldProtect, &restored);
 }
 
+#pragma code_seg(push, ".text2")
 // Copies Present's prologue into the trampoline, fixes up RIP-relative
 // operands for the new address, then patches the target.
 static bool install_present_detour(unsigned char *present, void *detour, bool writePatch,
@@ -5654,6 +5655,7 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
    }
    gUnderUiCompositePending = false;
 }
+#pragma code_seg(pop)
 // ---- measured camera -------------------------------------------------------
 // The game's own camera, published into the bridge page for the overlay's
 // camera-following effects.  Read-only: this is the same VisualEngine pointer and
