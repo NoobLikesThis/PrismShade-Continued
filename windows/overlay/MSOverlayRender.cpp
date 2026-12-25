@@ -2206,7 +2206,13 @@ const char *OverlayRender::raytracing_status() const
    return presenter_ != nullptr ? presenter_->raytracing_status() : "unavailable";
 }
 
-bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame)
+UINT OverlayRender::raytracing_keyframes() const
+{
+   return presenter_ != nullptr ? presenter_->raytracing_keyframes() : 0u;
+}
+
+bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
+   const float *settings9)
 {
    if (!raytracing_available() || sceneColour == nullptr || outputDepthSrv_ == nullptr
        || mvPixel_ == nullptr || mvBuffer_ == nullptr || vertex_ == nullptr
@@ -2247,6 +2253,18 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
    params.currentCamera = &underUiCameraHistory_.current();
    params.previousCamera = &underUiCameraHistory_.previous();
    params.hasPreviousCamera = underUiMvFrame_.previous_valid;
+   if (settings9 != nullptr) {
+      params.hasRayTracingSettings = true;
+      params.rtReflectionStrength = settings9[0];
+      params.rtRoughness = settings9[1];
+      params.rtAoRadius = settings9[2];
+      params.rtAoStrength = settings9[3];
+      params.rtGiStrength = settings9[4];
+      params.rtTemporalBlend = settings9[5];
+      params.rtRayLength = settings9[6];
+      params.rtAoSamples = static_cast<int>(settings9[7] + 0.5f);
+      params.rtWorldCacheEnabled = settings9[8] > 0.5f;
+   }
    const bool ran = presenter_->finish_standalone_raytracing(params);
    if (ran) {
       if (sceneDesc.Format == InteropPresenter::kFormat) {

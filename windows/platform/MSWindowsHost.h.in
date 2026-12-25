@@ -45,7 +45,10 @@ inline constexpr unsigned OverlayDriverDepth = 8;
 // LPARAM 0 stops it.
 inline constexpr unsigned OverlayRecord = 7;
 // LPARAM bit-packed: bit 0 = live FG enabled, bit 1 = allow during Under-UI,
-// bit 2 = upscale/AA enabled (legacy), bits 8..15 = numFramesToGenerate (1 = 2x .. 5 = 6x),
+// bit 2 = upscale/AA enabled (legacy), bit 3 = live Hardware DXR Ray Tracing
+// enabled from the Performance tab, bit 4 = World-Space off-screen RT cache
+// enabled, bit 5 = RT config bits present (backward-compat sentinel),
+// bits 8..15 = numFramesToGenerate (1 = 2x .. 5 = 6x),
 // bits 16..19 = UpscaleMode (0=Off, 1=NativeAA/DLAA, 2=Quality, 3=Balanced, 4=Performance,
 // 5=UltraPerformance, 6=Supersampling 1.5x).
 inline constexpr unsigned OverlayFrameGenConfig = 9;
@@ -76,6 +79,10 @@ struct OverlayFrameCounters {
    // 1 when the launcher/session asked for Frame Generation even if the
    // requested backend failed to start and the bridge fell back to passthrough.
    std::uint32_t framegen_requested = 0;
+   // Live Hardware DXR World-Space Ray Tracing state reported to Performance.
+   std::uint32_t raytracing_supported = 0;
+   std::uint32_t raytracing_active = 0;
+   std::uint32_t raytracing_keyframes = 0;
 };
 
 }

@@ -97,6 +97,9 @@ struct Prefs {
    bool framegen_under_ui = true;
    // 0=Off, 1=DLAA/NativeAA, 2=Quality, 3=Balanced, 4=Performance, 5=UltraPerf, 6=Supersampling 1.5x
    int upscale_mode = 0;
+   // Live Hardware DXR World-Space Ray Tracing controls in the Performance tab.
+   bool raytracing_enabled = false;
+   bool raytracing_world_cache = true;
 };
 
 // The three effect toggles a recording pauses so the take stays raw. They

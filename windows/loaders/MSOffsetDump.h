@@ -19,19 +19,26 @@
 namespace prismshade::windows {
 
 struct OffsetDump {
-   // Format 4: the swapchain/wrapper discovery is back beside the bridge record.
-   // Format 3 dropped it with the external route that read it, which left a dump
-   // taken without an armed stub with nothing to say.  A format-1, -2 or -3 file
-   // still loads; keys it does not carry are left at zero.
-   std::uint32_t format = 4;
+   // Format 5: complete build identity plus the measured camera offsets.
+   // Format 4 dropped the client DLL identity, the d3d11/dxgi timestamps and
+   // the view-matrix offset, so a file could match the exe yet carry RVAs from
+   // another DLL.  Older files still load; offsets_complete() refuses them.
+   std::uint32_t format = 5;
    std::uint64_t clientBase = 0;   // launch-specific
    std::uint64_t clientSize = 0;   // PE SizeOfImage, the build identity
    std::uint32_t clientTimestamp = 0; // PE TimeDateStamp, also build identity
    wchar_t clientName[64]{};
+   // RobloxPlayerBeta.dll is the image most of the route lives in; a partial
+   // update that leaves the exe stamp intact but replaces the DLL must not reuse
+   // the old dump.
+   std::uint64_t clientDllSize = 0;
+   std::uint32_t clientDllTimestamp = 0;
    std::uint64_t dxgiBase = 0;
    std::uint64_t dxgiSize = 0;
+   std::uint32_t dxgiTimestamp = 0;
    std::uint64_t d3d11Base = 0;
    std::uint64_t d3d11Size = 0;
+   std::uint32_t d3d11Timestamp = 0;
 
    // The route the kit actually runs, read from the live client through the
    // bridge rather than guessed from the module image: the stub publishes the
@@ -70,8 +77,14 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
 
 bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstring *error);
 
-// True when the dump records this exact client build (PE identity), which is
-// what makes the RVAs in it usable.
+// True when the dump carries every offset the runtime needs: the format-5
+// identity of the client exe/DLL, the d3d11/dxgi module identities, the OM route
+// and the measured-camera pointer RVA and view-matrix offset.  A dump missing
+// any of these is refused before anything is mapped or armed.
+bool offsets_complete(const OffsetDump &dump);
+
+// True when the dump records this exact client build (PE identity) and the
+// live client's client DLL, dxgi.dll and d3d11.dll match the recorded identities.
 bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid);
 
 // PE identity of the client image running in `pid`, which is what a dump is

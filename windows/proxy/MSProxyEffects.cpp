@@ -818,6 +818,15 @@ extern "C" __declspec(dllexport) void PrismShadeSetHardwareRayTracing(int active
    host().runtime->set_hardware_raytracing(active != 0);
 }
 
+// Reads the live PrismShadeRayTracing.fx slider values into a 9-float POD array
+// so Hardware DXR obeys every in-game menu slider in real time.
+extern "C" __declspec(dllexport) int PrismShadeGetRayTracingParams(float *out9) {
+   if (!host().initialized || host().runtime == nullptr || out9 == nullptr) {
+      return 0;
+   }
+   return host().runtime->read_raytracing_params(out9) ? 1 : 0;
+}
+
 // The overlay's measured camera, handed to the runtime. valid=0 clears it and
 // the float block may be null.
 extern "C" __declspec(dllexport) void PrismShadeSetFrameCamera(const float *world_to_view12,

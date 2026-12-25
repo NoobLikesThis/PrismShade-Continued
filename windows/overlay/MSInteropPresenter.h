@@ -86,6 +86,17 @@ public:
       const CameraState *currentCamera = nullptr;
       const CameraState *previousCamera = nullptr;
       bool hasPreviousCamera = false;
+      // Optional live slider settings from PrismShadeRayTracing.fx (9 floats).
+      bool hasRayTracingSettings = false;
+      float rtReflectionStrength = 1.0f;
+      float rtRoughness = 0.10f;
+      float rtAoRadius = 12.0f;
+      float rtAoStrength = 0.55f;
+      float rtGiStrength = 0.30f;
+      float rtTemporalBlend = 0.85f;
+      float rtRayLength = 800.0f;
+      int rtAoSamples = 2;
+      bool rtWorldCacheEnabled = true;
    };
    // Signals D3D11 finished the slot, records the composite, feeds the active
    // frame-generation backend (if any), presents, and releases the slot back
@@ -119,6 +130,7 @@ public:
    // own D3D12 pipeline; independent of the frame-generation backend.
    bool raytracing_supported() const;
    const char *raytracing_status() const;
+   UINT raytracing_keyframes() const;
    bool begin_standalone_raytracing(StandaloneDlaaView &view);
    bool finish_standalone_raytracing(const PresentParams &params);
    // Releases a begun-but-unfinished standalone slot without touching the GPU.

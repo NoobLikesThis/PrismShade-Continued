@@ -573,7 +573,7 @@ async fn begin_session(app: &AppHandle, join_place: Option<u64>) -> Result<bool,
    let roblox_running = !running.roblox.is_empty();
    match launch_plan(join_place, settings.auto_launch_roblox, roblox_running) {
       RobloxLaunch::Place(link) => {
-         shell_open(&link).map_err(|_| {
+         roblox::launch_place(&local, &link).map_err(|_| {
             "Roblox did not accept the launch link. Open Roblox and start the game from its own page.".to_string()
          })?;
          booting = !roblox_running;

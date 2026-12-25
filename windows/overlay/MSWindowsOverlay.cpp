@@ -60,6 +60,9 @@ static bool liveFrameGenEnabled = true;
 static std::uint32_t liveFrameGenNumToGenerate = 1;
 static bool liveFrameGenAllowUnderUi = true;
 static UpscaleMode liveUpscaleMode = UpscaleMode::Off;
+static bool liveRayTracingEnabled = false;
+static bool liveRayTracingWorldCache = true;
+static bool lastHardwareRayTracingRan = false;
 static HWND targetWindow = nullptr;
 // The input switch's chord: Ctrl+Home until the PrismShade add-on sends the
 // one chosen in its Keybinds card, or none for its on-screen button.
@@ -748,6 +751,10 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
          }
          const std::uint32_t numGen = (packed >> 8) & 0xFFu;
          liveFrameGenNumToGenerate = std::clamp(numGen > 0 ? numGen : 1u, 1u, 5u);
+         if ((packed & 32u) != 0) {
+            liveRayTracingEnabled = (packed & 8u) != 0;
+            liveRayTracingWorldCache = (packed & 16u) != 0;
+         }
       }
       return 0;
    }
@@ -1035,6 +1042,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    UsesMotionFn usesMotionFn = nullptr;
    using SetHardwareRayTracingFn = void (*)(int);
    SetHardwareRayTracingFn setHardwareRayTracingFn = nullptr;
+   using GetRayTracingParamsFn = int (*)(float *);
+   GetRayTracingParamsFn getRayTracingParamsFn = nullptr;
    bool cameraInvalidSent = false;
    const auto shutdown_engine = [&engineModule]() {
       if (engineModule == nullptr) return;
@@ -1302,6 +1311,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          setFrameCameraFn = nullptr;
          usesMotionFn = nullptr;
          setHardwareRayTracingFn = nullptr;
+         getRayTracingParamsFn = nullptr;
          cameraInvalidSent = false;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
@@ -1467,6 +1477,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (set_hardware_rt != nullptr) {
                   setHardwareRayTracingFn = set_hardware_rt;
                }
+               const auto get_rt_params = reinterpret_cast<GetRayTracingParamsFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeGetRayTracingParams")));
+               if (get_rt_params != nullptr) {
+                  getRayTracingParamsFn = get_rt_params;
+               }
                std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d camera-bound=%d hwrt-bound=%d\n", ready,
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
                   release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0,
@@ -1568,7 +1583,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             // Frame generation / MV debug need the measured camera every frame
             // regardless of the menu's follow-camera and steady-effect prefs.
             const bool cameraWanted = (cameraWantedFn != nullptr && cameraWantedFn() != 0)
-               || (renderer->interop_active() && (frameGenRequested || mvDebug));
+               || (renderer->interop_active() && (frameGenRequested || mvDebug || liveRayTracingEnabled));
             feed.set_camera_wanted(cameraWanted);
             float worldToView[12]{};
             float projectionX = 0.0f;
@@ -1827,25 +1842,48 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                      if (liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr) {
                         (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
                      }
-                     // Hardware ray tracing (DXR) on the pre-UI scene when the ray
-                     // tracing technique is enabled and the D3D12 bridge has a DXR
-                     // adapter. Engine skips the screen-space fallback for this frame.
+                     // Hardware ray tracing (DXR) on the pre-UI scene when toggled on
+                     // from the Performance tab or when PrismShade_RayTracing is enabled
+                     // and the D3D12 bridge has a DXR adapter. Engine skips the
+                     // screen-space fallback for this frame when DXR runs.
                      bool hardwareRayTracingRan = false;
-                     const bool hardwareRayTracingWanted =
+                     const bool techRayTracingWanted =
                         usesMotionFn != nullptr && usesMotionFn() != 0;
-                     if (hardwareRayTracingWanted && setHardwareRayTracingFn != nullptr
-                         && renderer->raytracing_available()) {
+                     const bool hardwareRayTracingWanted =
+                        liveRayTracingEnabled || techRayTracingWanted;
+                     if (hardwareRayTracingWanted && renderer->raytracing_available()) {
+                        float rtSettings[9]{};
+                        const bool haveSettings = getRayTracingParamsFn != nullptr
+                           && getRayTracingParamsFn(rtSettings) != 0;
+                        if (haveSettings) {
+                           if (liveRayTracingEnabled && !liveRayTracingWorldCache) {
+                              rtSettings[8] = 0.0f;
+                           }
+                        } else {
+                           rtSettings[0] = 1.0f;    // reflectionStrength
+                           rtSettings[1] = 0.10f;   // roughness
+                           rtSettings[2] = 12.0f;   // aoRadius
+                           rtSettings[3] = 0.55f;   // aoStrength
+                           rtSettings[4] = 0.30f;   // giStrength
+                           rtSettings[5] = 0.85f;   // temporalBlend
+                           rtSettings[6] = 1000.0f; // rayLength
+                           rtSettings[7] = 2.0f;    // aoSamples
+                           rtSettings[8] = liveRayTracingWorldCache ? 1.0f : 0.0f;
+                        }
                         hardwareRayTracingRan = renderer->run_under_ui_raytracing(
-                           sceneColourTexture.Get(), request.frame);
+                           sceneColourTexture.Get(), request.frame, rtSettings);
                      }
+                     lastHardwareRayTracingRan = hardwareRayTracingRan;
                      if (setHardwareRayTracingFn != nullptr) {
                         setHardwareRayTracingFn(hardwareRayTracingRan ? 1 : 0);
                      }
                      {
                         static bool loggedHardwareRayTracing = false;
-                        if (!loggedHardwareRayTracing && hardwareRayTracingWanted && log != nullptr) {
-                           loggedHardwareRayTracing = true;
-                           std::fprintf(log, "UNDERUI raytracing available=%d status=%s ran=%d\n",
+                        if (loggedHardwareRayTracing != hardwareRayTracingWanted && log != nullptr) {
+                           loggedHardwareRayTracing = hardwareRayTracingWanted;
+                           std::fprintf(log, "UNDERUI raytracing wanted=%d perf=%d tech=%d cache=%d available=%d status=%s ran=%d\n",
+                              hardwareRayTracingWanted ? 1 : 0, liveRayTracingEnabled ? 1 : 0,
+                              techRayTracingWanted ? 1 : 0, liveRayTracingWorldCache ? 1 : 0,
                               renderer->raytracing_available() ? 1 : 0, renderer->raytracing_status(),
                               hardwareRayTracingRan ? 1 : 0);
                            std::fflush(log);
@@ -2593,6 +2631,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.framegen_generating = fgt.generatingThisFrame ? 1u : 0u;
             counters.framegen_dlaa_supported = fgt.dlaaSupported ? 1u : 0u;
             counters.framegen_dlaa_active = fgt.dlaaActiveThisFrame ? 1u : 0u;
+            counters.raytracing_supported = renderer->raytracing_available() ? 1u : 0u;
+            counters.raytracing_active = (renderer->raytracing_available() && renderer->under_ui_active()
+               && lastHardwareRayTracingRan) ? 1u : 0u;
+            counters.raytracing_keyframes = renderer->raytracing_keyframes();
          } else {
             counters.framegen_backend = 0;
             counters.framegen_max_gen = 0;
@@ -2600,6 +2642,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
             counters.framegen_generating = 0;
             counters.framegen_dlaa_supported = 0;
             counters.framegen_dlaa_active = 0;
+            counters.raytracing_supported = 0;
+            counters.raytracing_active = 0;
+            counters.raytracing_keyframes = 0;
+            lastHardwareRayTracingRan = false;
          }
          counters.framegen_requested = frameGenRequested ? 1u : 0u;
          counters.presented_frames = presentedFrames;

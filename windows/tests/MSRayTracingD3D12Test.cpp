@@ -352,7 +352,7 @@ int main()
       toInputs[0].Transition.pResource = colourTex.Get();
       toInputs[1].Transition.pResource = depthTex.Get();
       toInputs[2].Transition.pResource = motionTex.Get();
-      list->ResourceBarrier(3, toInputs);
+      if (frame > 0) list->ResourceBarrier(3, toInputs);
       D3D12_RESOURCE_BARRIER outputToUav{};
       outputToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
       outputToUav.Transition.pResource = outputTex.Get();
@@ -464,6 +464,163 @@ int main()
       > floorRedBase / std::max<size_t>(1, floorRedCount) + 1.0,
       "floor picks up reflected wall radiance through the DXR BLAS");
    check(std::isfinite(floorRedOut), "output values finite");
+
+   // --- Off-screen world-space reflection test (the SSR killer) ---
+   // Pitch the camera DOWN by 52 degrees so the orange wall at z = -2.5 is
+   // completely ABOVE the top edge of the screen (ZERO orange pixels in the
+   // current frame).  With the persistent 8-keyframe world-space BLAS active,
+   // DXR reflection rays bouncing up off the floor must STILL hit the cached
+   // off-screen orange wall and tint the floor orange!
+   {
+      CameraState downCam;
+      CameraInput downInput{};
+      const double fov = 70.0 * 3.14159265358979323846 / 180.0;
+      const double aspect = static_cast<double>(kWidth) / kHeight;
+      const double pitch = -52.0 * 3.14159265358979323846 / 180.0;  // look down
+      const float cp = static_cast<float>(std::cos(pitch));
+      const float sp = static_cast<float>(std::sin(pitch));
+      // Camera basis for looking down (rotating forward -Z toward -Y):
+      // right = (1, 0, 0), up = (0, cp, sp), back = (0, -sp, cp)
+      downInput.valid = true;
+      downInput.world_to_view[0] = 1.0f; downInput.world_to_view[1] = 0.0f; downInput.world_to_view[2] = 0.0f;
+      downInput.world_to_view[4] = 0.0f; downInput.world_to_view[5] = cp;   downInput.world_to_view[6] = sp;
+      downInput.world_to_view[8] = 0.0f; downInput.world_to_view[9] = -sp;  downInput.world_to_view[10] = cp;
+      downInput.projection_x = static_cast<float>(1.0 / (aspect * std::tan(fov * 0.5)));
+      downInput.projection_y = static_cast<float>(1.0 / std::tan(fov * 0.5));
+      downInput.near_plane = 0.1f;
+      downInput.vertical_fov_radians = static_cast<float>(fov);
+      downInput.aspect = static_cast<float>(aspect);
+      check(build_camera_state(downInput, 4, 64, downCam), "pitched-down camera matrices built");
+
+      std::vector<unsigned char> downColour(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> downDepth(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      size_t downFloorPixels = 0;
+      for (UINT y = 0; y < kHeight; ++y) {
+         for (UINT x = 0; x < kWidth; ++x) {
+            const double u = (x + 0.5) / kWidth;
+            const double v = (y + 0.5) / kHeight;
+            const double vx = (u * 2.0 - 1.0) * tanX;
+            const double vy = (1.0 - v * 2.0) * tanY;
+            const double vz = -1.0;
+            // Transform view ray to world space using camera basis rows:
+            // worldDir = vx*right + vy*up + (-vz)*forward = vx*right + vy*up + vz*back
+            const double wx = vx;
+            const double wy = vy * cp + vz * (-sp);
+            const double wz = vy * sp + vz * cp;
+            const double sFloor = wy < -1e-6 ? -1.0 / wy : 1e9;
+            // Strictly floor-only view: zero wall pixels in this frame!
+            const double s = std::min(sFloor, 20.0);
+            // View-space z distance along camera forward (-back):
+            const double viewZ = s;  // since vz = -1
+            const float depth = sFloor < 20.0 ? static_cast<float>(0.1 / viewZ) : 0.0f;
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 4;
+            if (depth > 0.0f) {
+               ++downFloorPixels;
+               const double px = wx * s;
+               const double pz = wz * s;
+               const bool checker = (static_cast<int>(std::floor(px * 1.5)) + static_cast<int>(std::floor(pz * 1.5))) & 1;
+               downColour[idx + 0] = static_cast<unsigned char>(std::lround((checker ? 0.08f : 0.06f) * 255.0f));
+               downColour[idx + 1] = static_cast<unsigned char>(std::lround((checker ? 0.14f : 0.11f) * 255.0f));
+               downColour[idx + 2] = static_cast<unsigned char>(std::lround((checker ? 0.42f : 0.36f) * 255.0f));
+               downColour[idx + 3] = 255;
+            } else {
+               downColour[idx + 0] = 20;
+               downColour[idx + 1] = 30;
+               downColour[idx + 2] = 50;
+               downColour[idx + 3] = 255;
+            }
+            std::memcpy(&downDepth[idx], &depth, sizeof(depth));
+         }
+      }
+
+      ComPtr<ID3D12Resource> downColourTex, downDepthTex;
+      check(buffer_to_texture(downColour, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+               D3D12_RESOURCE_FLAG_NONE, downColourTex)
+            && buffer_to_texture(downDepth, kWidth * 4, DXGI_FORMAT_R32_FLOAT,
+               D3D12_RESOURCE_FLAG_NONE, downDepthTex),
+         "off-screen test textures uploaded");
+
+      allocator->Reset();
+      list->Reset(allocator.Get(), nullptr);
+      D3D12_RESOURCE_BARRIER toUav{};
+      toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      toUav.Transition.pResource = outputTex.Get();
+      toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+      toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      D3D12_RESOURCE_BARRIER mToSrv = toUav;
+      mToSrv.Transition.pResource = motionTex.Get();
+      mToSrv.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+      D3D12_RESOURCE_BARRIER prep[2] = {toUav, mToSrv};
+      list->ResourceBarrier(2, prep);
+
+      float downForward[3] = {-downCam.back[0], -downCam.back[1], -downCam.back[2]};
+      RayTracingFrameParams downParams{};
+      downParams.width = kWidth;
+      downParams.height = kHeight;
+      downParams.camera.invViewProj = downCam.inv_view_proj;
+      downParams.camera.viewProj = downCam.view_proj;
+      downParams.camera.cameraPosition = downCam.position;
+      downParams.camera.cameraForward = downForward;
+      downParams.reset = false;
+      downParams.frameIndex = 4;
+      downParams.reflectionStrength = 1.5f;
+      downParams.roughness = 0.02f;
+      downParams.temporalBlend = 0.0f;  // test pure single-frame off-screen DXR hit!
+      downParams.worldCacheEnabled = true;
+      check(renderer.render(list.Get(), downColourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+         downDepthTex.Get(), motionTex.Get(), outputTex.Get(), downParams),
+         "off-screen world-space DXR frame dispatched");
+
+      D3D12_RESOURCE_BARRIER toCopy = toUav;
+      toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      list->ResourceBarrier(1, &toCopy);
+      D3D12_TEXTURE_COPY_LOCATION src{};
+      src.pResource = outputTex.Get();
+      src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      D3D12_TEXTURE_COPY_LOCATION dst{};
+      dst.pResource = readback.Get();
+      dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+      dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      dst.PlacedFootprint.Footprint.Width = kWidth;
+      dst.PlacedFootprint.Footprint.Height = kHeight;
+      dst.PlacedFootprint.Footprint.Depth = 1;
+      dst.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+      list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+      list->Close();
+      ID3D12CommandList *lists[] = {list.Get()};
+      queue->ExecuteCommandLists(1, lists);
+      wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+
+      void *mapped = nullptr;
+      if (SUCCEEDED(readback->Map(0, nullptr, &mapped))) {
+         std::memcpy(outputBytes.data(), mapped, outputBytes.size());
+         readback->Unmap(0, nullptr);
+      }
+      double offRedBase = 0.0, offRedOut = 0.0;
+      size_t offCount = 0;
+      for (UINT y = 0; y < kHeight; ++y) {
+         for (UINT x = 0; x < kWidth; ++x) {
+            const size_t i = (static_cast<size_t>(y) * kWidth + x) * 4;
+            const size_t o = static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+            if (downColour[i + 2] > downColour[i] + 40) {
+               offRedBase += downColour[i];
+               offRedOut += outputBytes[o];
+               ++offCount;
+            }
+         }
+      }
+      const double avgBase = offRedBase / std::max<size_t>(1, offCount);
+      const double avgOut = offRedOut / std::max<size_t>(1, offCount);
+      std::printf("info offscreen floorPixels=%zu keyframes=%u redBase=%.2f redOut=%.2f\n",
+         downFloorPixels, renderer.active_keyframe_count(), avgBase, avgOut);
+      check(renderer.active_keyframe_count() >= 2, "persistent world-space keyframes active");
+      check(offCount > 0 && avgOut > avgBase + 2.0,
+         "floor reflects OFF-SCREEN orange wall from persistent world-space BLAS (zero orange pixels on screen!)");
+   }
+
+   dump_debug_messages(device.Get());
    check(failures == 0, "hardware ray tracing control passed");
    return failures == 0 ? 0 : 1;
 }

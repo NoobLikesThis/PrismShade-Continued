@@ -3565,7 +3565,10 @@ bool camera_dump_extract(const float m[16], float *fov_out)
 }
 
 // Scans the client's writable image sections for a pointer whose object starts
-// with an in-image vtable and whose +0x1b0 matrix passes the camera check.
+// with an in-image vtable and whose camera matrix passes the camera check.  The
+// known 0x1b0 offset is tried first; when it no longer validates, a bounded
+// scan of the object body finds the moved offset so a client update cannot
+// leave the dump carrying the old layout.
 bool discover_visual_engine_rva(HANDLE process, const ModuleRange &client,
    std::uint64_t *rva_out, std::uint64_t *view_matrix_out)
 {
@@ -3590,40 +3593,103 @@ bool discover_visual_engine_rva(HANDLE process, const ModuleRange &client,
       return false;
    constexpr std::size_t kChunkBytes = 1u << 20;
    std::vector<std::uint8_t> chunk(kChunkBytes);
-   for (const IMAGE_SECTION_HEADER &section : sections) {
-      if ((section.Characteristics & IMAGE_SCN_MEM_WRITE) == 0
-          || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
-      const std::uint64_t size = section.Misc.VirtualSize;
-      if (size < 8 || size > 64ull * 1024ull * 1024ull) continue;
-      const std::uint64_t start = client.base + section.VirtualAddress;
-      const std::uint64_t end = start + size;
-      for (std::uint64_t chunkStart = start; chunkStart < end; chunkStart += kChunkBytes) {
-         const std::size_t want = static_cast<std::size_t>(
-            std::min<std::uint64_t>(kChunkBytes, end - chunkStart));
-         if (!read_remote(process, reinterpret_cast<const void *>(chunkStart),
-                chunk.data(), want)) continue;
-         for (std::size_t offset = 0; offset + 8 <= want; offset += 8) {
-            std::uint64_t candidate = 0;
-            std::memcpy(&candidate, chunk.data() + offset, sizeof(candidate));
-            if (candidate < 0x10000 || candidate >= 0x00007FFFFFFFFFFFULL
-                || (candidate & 7) != 0) continue;
-            std::uint64_t vtable = 0;
-            if (!read_remote(process, reinterpret_cast<const void *>(candidate),
-                   &vtable, sizeof(vtable))) continue;
-            if (vtable < client.base || vtable >= imageEnd) continue;
-            float matrix[16]{};
-            if (!read_remote(process, reinterpret_cast<const void *>(candidate + 0x1b0),
-                   matrix, sizeof(matrix))) continue;
-            float fov = 0.0f;
-            if (!camera_dump_extract(matrix, &fov)) continue;
-            *rva_out = chunkStart + offset - client.base;
-            if (view_matrix_out != nullptr) *view_matrix_out = 0x1b0;
-            log("MANUALMAP dump visual-engine rva=0x%llx ptr=0x%llx fov=%.2f\n",
-               static_cast<unsigned long long>(*rva_out),
-               static_cast<unsigned long long>(candidate), fov);
+   auto scan_candidates = [&](auto &&visit) -> bool {
+      for (const IMAGE_SECTION_HEADER &section : sections) {
+         if ((section.Characteristics & IMAGE_SCN_MEM_WRITE) == 0
+             || (section.Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+         const std::uint64_t size = section.Misc.VirtualSize;
+         if (size < 8 || size > 64ull * 1024ull * 1024ull) continue;
+         const std::uint64_t start = client.base + section.VirtualAddress;
+         const std::uint64_t end = start + size;
+         for (std::uint64_t chunkStart = start; chunkStart < end; chunkStart += kChunkBytes) {
+            const std::size_t want = static_cast<std::size_t>(
+               std::min<std::uint64_t>(kChunkBytes, end - chunkStart));
+            if (!read_remote(process, reinterpret_cast<const void *>(chunkStart),
+                   chunk.data(), want)) continue;
+            for (std::size_t offset = 0; offset + 8 <= want; offset += 8) {
+               std::uint64_t candidate = 0;
+               std::memcpy(&candidate, chunk.data() + offset, sizeof(candidate));
+               if (candidate < 0x10000 || candidate >= 0x00007FFFFFFFFFFFULL
+                   || (candidate & 7) != 0) continue;
+               std::uint64_t vtable = 0;
+               if (!read_remote(process, reinterpret_cast<const void *>(candidate),
+                      &vtable, sizeof(vtable))) continue;
+               if (vtable < client.base || vtable >= imageEnd) continue;
+               if (visit(candidate, chunkStart + offset - client.base)) return true;
+            }
+         }
+      }
+      return false;
+   };
+
+   std::uint64_t hitRva = 0, hitPtr = 0;
+   float hitFov = 0.0f;
+   if (scan_candidates([&](std::uint64_t candidate, std::uint64_t slotRva) {
+          float matrix[16]{};
+          if (!read_remote(process,
+                 reinterpret_cast<const void *>(candidate + 0x1b0), matrix, sizeof(matrix)))
+             return false;
+          if (!camera_dump_extract(matrix, &hitFov)) return false;
+          hitRva = slotRva;
+          hitPtr = candidate;
+          return true;
+       })) {
+      *rva_out = hitRva;
+      if (view_matrix_out != nullptr) *view_matrix_out = 0x1b0;
+      log("MANUALMAP dump visual-engine rva=0x%llx ptr=0x%llx fov=%.2f view-matrix=0x1b0\n",
+         static_cast<unsigned long long>(*rva_out),
+         static_cast<unsigned long long>(hitPtr), hitFov);
+      return true;
+   }
+
+   struct WideHit {
+      std::uint64_t slotRva;
+      std::uint64_t ptr;
+      std::uint64_t offset;
+      float fov;
+   };
+   WideHit hits[4]{};
+   int hitCount = 0;
+   bool overflow = false;
+   scan_candidates([&](std::uint64_t candidate, std::uint64_t slotRva) {
+      std::uint8_t object[0x400]{};
+      if (!read_remote(process, reinterpret_cast<const void *>(candidate),
+             object, sizeof(object)))
+         return false;
+      for (std::uint64_t at = 0x10; at + sizeof(float) * 16 <= sizeof(object); at += 8) {
+         float matrix[16]{};
+         std::memcpy(matrix, object + at, sizeof(matrix));
+         float fov = 0.0f;
+         if (!camera_dump_extract(matrix, &fov)) continue;
+         bool duplicate = false;
+         for (int i = 0; i < hitCount && i < 4; ++i) {
+            if (hits[i].offset == at && hits[i].slotRva == slotRva) {
+               duplicate = true;
+               break;
+            }
+         }
+         if (duplicate) continue;
+         if (hitCount < 4) {
+            hits[hitCount++] = WideHit{slotRva, candidate, at, fov};
+         } else {
+            overflow = true;
             return true;
          }
       }
+      return false;
+   });
+   if (hitCount == 1 && !overflow) {
+      *rva_out = hits[0].slotRva;
+      if (view_matrix_out != nullptr) *view_matrix_out = hits[0].offset;
+      log("MANUALMAP dump visual-engine rva=0x%llx ptr=0x%llx fov=%.2f view-matrix=0x%llx\n",
+         static_cast<unsigned long long>(*rva_out),
+         static_cast<unsigned long long>(hits[0].ptr), hits[0].fov,
+         static_cast<unsigned long long>(hits[0].offset));
+      return true;
+   }
+   if (hitCount != 0 || overflow) {
+      log("MANUALMAP dump visual-engine ambiguous hits=%d overflow=%u\n",
+         hitCount, overflow ? 1U : 0U);
    }
    return false;
 }
@@ -3654,6 +3720,8 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    if (moduleCount == 0) return fail(L"module snapshot returned no modules");
    const ModuleRange *client = client_range(ranges, moduleCount);
    if (client == nullptr) return fail(L"the client image is not loaded in that process");
+   const ModuleRange *clientDll = named_range(ranges, moduleCount, L"RobloxPlayerBeta.dll");
+   if (clientDll == nullptr) return fail(L"the client DLL is not loaded in that process");
    const ModuleRange *dxgi = named_range(ranges, moduleCount, L"dxgi.dll");
    const ModuleRange *d3d11 = named_range(ranges, moduleCount, L"d3d11.dll");
 
@@ -3665,18 +3733,31 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    if (image_identity(process.get(), client->base, &dump.clientTimestamp, &imageSize)
        && imageSize != 0)
       dump.clientSize = imageSize;
+   std::uint32_t clientDllSize = 0;
+   if (!image_identity(process.get(), clientDll->base, &dump.clientDllTimestamp,
+          &clientDllSize)
+       || clientDllSize == 0)
+      return fail(L"the client DLL PE identity could not be read");
+   dump.clientDllSize = clientDllSize;
    if (dxgi != nullptr) {
       dump.dxgiBase = dxgi->base;
       dump.dxgiSize = dxgi->size;
+      std::uint32_t stamp = 0, size = 0;
+      if (image_identity(process.get(), dxgi->base, &stamp, &size)) {
+         dump.dxgiTimestamp = stamp;
+         if (size != 0) dump.dxgiSize = size;
+      }
    }
    if (d3d11 != nullptr) {
       dump.d3d11Base = d3d11->base;
       dump.d3d11Size = d3d11->size;
+      std::uint32_t stamp = 0, size = 0;
+      if (image_identity(process.get(), d3d11->base, &stamp, &size)) {
+         dump.d3d11Timestamp = stamp;
+         if (size != 0) dump.d3d11Size = size;
+      }
    }
-   if (!discover_visual_engine_rva(process.get(), *client, &dump.visualEngineRva,
-          &dump.visualEngineViewMatrix)) {
-      log("MANUALMAP dump visual-engine=absent\n");
-   }
+
    // The live route, from the client's own bridge page: the slot-33 body publishes
    // the table it is called through, that table's clear entry and the entry the
    // host replaced.  Nothing here has to guess which d3d11 table the client uses -
@@ -3686,22 +3767,40 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       DWORD bridgeBytes = 0;
       std::uint64_t record[3]{};
       SIZE_T got = 0;
-      if (manual_map_bridge_address(pid, &bridge, &bridgeBytes) && bridge != 0
-          && bridgeBytes > ::psbridge::kOmClear + 8
-          && ReadProcessMemory(process.get(),
-                reinterpret_cast<LPCVOID>(bridge + ::psbridge::kOmOriginal), record,
-                sizeof(record), &got) && got == sizeof(record)) {
-         dump.omTableObject = record[1];
-         if (d3d11 != nullptr && record[2] >= d3d11->base
-             && record[2] < d3d11->base + d3d11->size)
-            dump.omClearRva = record[2] - d3d11->base;
-         if (d3d11 != nullptr && record[0] >= d3d11->base
-             && record[0] < d3d11->base + d3d11->size)
-            dump.omForwardRva = record[0] - d3d11->base;
-         log("MANUALMAP dump om live table=0x%llx clear-rva=0x%llx forward-rva=0x%llx\n",
-            static_cast<unsigned long long>(dump.omTableObject),
-            static_cast<unsigned long long>(dump.omClearRva),
-            static_cast<unsigned long long>(dump.omForwardRva));
+      const bool haveBridge = manual_map_bridge_address(pid, &bridge, &bridgeBytes)
+         && bridge != 0 && bridgeBytes > ::psbridge::kOmClear + 8;
+      if (haveBridge) {
+         // patchom returns as soon as the slot is written; the stub publishes the
+         // live record on the first OM bind after that, which can lag a frame or
+         // two while the client is still loading.  Wait briefly for the record
+         // instead of turning a healthy client into a missing OM route.
+         bool haveRecord = false;
+         for (int attempt = 0; attempt < 20; ++attempt) {
+            got = 0;
+            if (ReadProcessMemory(process.get(),
+                   reinterpret_cast<LPCVOID>(bridge + ::psbridge::kOmOriginal), record,
+                   sizeof(record), &got) && got == sizeof(record)
+                && record[0] != 0 && record[2] != 0) {
+               haveRecord = true;
+               break;
+            }
+            Sleep(250);
+         }
+         if (haveRecord) {
+            dump.omTableObject = record[1];
+            if (d3d11 != nullptr && record[2] >= d3d11->base
+                && record[2] < d3d11->base + d3d11->size)
+               dump.omClearRva = record[2] - d3d11->base;
+            if (d3d11 != nullptr && record[0] >= d3d11->base
+                && record[0] < d3d11->base + d3d11->size)
+               dump.omForwardRva = record[0] - d3d11->base;
+            log("MANUALMAP dump om live table=0x%llx clear-rva=0x%llx forward-rva=0x%llx\n",
+               static_cast<unsigned long long>(dump.omTableObject),
+               static_cast<unsigned long long>(dump.omClearRva),
+               static_cast<unsigned long long>(dump.omForwardRva));
+         } else {
+            log("MANUALMAP dump om live=absent (bridge record never filled)\n");
+         }
       } else {
          log("MANUALMAP dump om live=absent (stub not mapped, or no bridge page)\n");
       }
@@ -3748,9 +3847,31 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
          static_cast<unsigned long long>(dump.wrapperObject),
          static_cast<unsigned long long>(dump.wrapperTableRva));
    }
-   log("MANUALMAP dump client=%ls base=0x%llx size=0x%llx stamp=%08lx\n", dump.clientName,
+   // The camera global only carries a valid matrix once the client has built its
+   // scene.  Retry briefly; a freshly booted client can still be on its loading
+   // screen when the route is already armed.
+   for (int attempt = 0; attempt < 8; ++attempt) {
+      if (discover_visual_engine_rva(process.get(), *client, &dump.visualEngineRva,
+             &dump.visualEngineViewMatrix))
+         break;
+      if (attempt == 0) log("MANUALMAP dump visual-engine=waiting\n");
+      Sleep(500);
+   }
+   if (dump.visualEngineRva == 0) log("MANUALMAP dump visual-engine=absent\n");
+   log("MANUALMAP dump client=%ls base=0x%llx size=0x%llx stamp=%08lx dll-size=0x%llx dll-stamp=%08lx\n",
+      dump.clientName,
       static_cast<unsigned long long>(dump.clientBase),
-      static_cast<unsigned long long>(dump.clientSize), dump.clientTimestamp);
+      static_cast<unsigned long long>(dump.clientSize), dump.clientTimestamp,
+      static_cast<unsigned long long>(dump.clientDllSize), dump.clientDllTimestamp);
+   if (!offsets_complete(dump)) {
+      log("MANUALMAP dump incomplete om=%llu/%llu camera=%llu/%llu dll=%llu\n",
+         static_cast<unsigned long long>(dump.omClearRva),
+         static_cast<unsigned long long>(dump.omForwardRva),
+         static_cast<unsigned long long>(dump.visualEngineRva),
+         static_cast<unsigned long long>(dump.visualEngineViewMatrix),
+         static_cast<unsigned long long>(dump.clientDllSize));
+      return fail(L"the dump is missing required route or camera offsets");
+   }
 
    std::error_code ignored{};
    std::filesystem::create_directories(outDirectory, ignored);
@@ -3762,10 +3883,14 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    json += "  \"client_size\": \"" + hex_value(dump.clientSize) + "\",\n";
    json += "  \"client_stamp\": \"" + hex_value(dump.clientTimestamp) + "\",\n";
    json += "  \"client_base\": \"" + hex_value(dump.clientBase) + "\",\n";
+   json += "  \"client_dll_size\": \"" + hex_value(dump.clientDllSize) + "\",\n";
+   json += "  \"client_dll_stamp\": \"" + hex_value(dump.clientDllTimestamp) + "\",\n";
    json += "  \"dxgi_base\": \"" + hex_value(dump.dxgiBase) + "\",\n";
    json += "  \"dxgi_size\": \"" + hex_value(dump.dxgiSize) + "\",\n";
+   json += "  \"dxgi_stamp\": \"" + hex_value(dump.dxgiTimestamp) + "\",\n";
    json += "  \"d3d11_base\": \"" + hex_value(dump.d3d11Base) + "\",\n";
    json += "  \"d3d11_size\": \"" + hex_value(dump.d3d11Size) + "\",\n";
+   json += "  \"d3d11_stamp\": \"" + hex_value(dump.d3d11Timestamp) + "\",\n";
 
    json += "  \"om_anchor_slot\": " + std::to_string(dump.omAnchorSlot) + ",\n";
    json += "  \"om_forward_slot\": " + std::to_string(dump.omForwardSlot) + ",\n";
@@ -3787,8 +3912,12 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
    header += "namespace prismshade::offsets {\n";
    header += "inline constexpr std::uint64_t ClientSize = " + hex_value(dump.clientSize) + ";\n";
    header += "inline constexpr std::uint32_t ClientStamp = " + hex_value(dump.clientTimestamp) + ";\n";
+   header += "inline constexpr std::uint64_t ClientDllSize = " + hex_value(dump.clientDllSize) + ";\n";
+   header += "inline constexpr std::uint32_t ClientDllStamp = " + hex_value(dump.clientDllTimestamp) + ";\n";
+   header += "inline constexpr std::uint32_t D3d11Stamp = " + hex_value(dump.d3d11Timestamp) + ";\n";
+   header += "inline constexpr std::uint32_t DxgiStamp = " + hex_value(dump.dxgiTimestamp) + ";\n";
 
-   header += "// The OM route: anchor the context table on slot 53, write slot 33.\n";
+   header += "// The OM route: anchor the context table on slot 53, write slots 33/34.\n";
    header += "inline constexpr std::uint32_t OmAnchorSlot = " + std::to_string(dump.omAnchorSlot) + ";\n";
    header += "inline constexpr std::uint32_t OmForwardSlot = " + std::to_string(dump.omForwardSlot) + ";\n";
    header += "inline constexpr std::uint64_t OmClearRva = " + hex_value(dump.omClearRva) + ";\n";
@@ -3825,9 +3954,7 @@ bool dump_offsets(std::uint32_t pid, const std::filesystem::path &outDirectory,
       log("MANUALMAP dump copied=%zu into=%ls\n", copied, target.c_str());
    }
    log("MANUALMAP dump wrote %ls\n", outDirectory.c_str());
-   // Success means the route was recorded; a dump with no armed client writes
-   // zeros and reports failure so the caller drops the entry and retries later.
-   return dump.omForwardRva != 0;
+   return true;
 }
 
 bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstring *error)
@@ -3860,6 +3987,16 @@ bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstri
    std::uint64_t clientStamp = 0;
    json_hex(text, "\"client_stamp\"", &clientStamp);
    std::uint64_t value = 0;
+   if (json_dec(text, "\"format\"", &value)) dump.format = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"client_dll_size\"", &value)) dump.clientDllSize = value;
+   if (json_hex(text, "\"client_dll_stamp\"", &value))
+      dump.clientDllTimestamp = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"dxgi_stamp\"", &value))
+      dump.dxgiTimestamp = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"d3d11_stamp\"", &value))
+      dump.d3d11Timestamp = static_cast<std::uint32_t>(value);
+   if (json_hex(text, "\"dxgi_size\"", &value)) dump.dxgiSize = value;
+   if (json_hex(text, "\"d3d11_size\"", &value)) dump.d3d11Size = value;
    if (json_dec(text, "\"om_anchor_slot\"", &value)) dump.omAnchorSlot = static_cast<std::uint32_t>(value);
    if (json_dec(text, "\"om_forward_slot\"", &value)) dump.omForwardSlot = static_cast<std::uint32_t>(value);
    if (json_hex(text, "\"om_table_object\"", &value)) dump.omTableObject = value;
@@ -3877,6 +4014,22 @@ bool load_offsets(const std::filesystem::path &path, OffsetDump *out, std::wstri
    return true;
 }
 
+bool offsets_complete(const OffsetDump &dump)
+{
+   if (dump.format < 5) return false;
+   if (dump.clientSize == 0 || dump.clientTimestamp == 0) return false;
+   if (dump.clientDllSize == 0 || dump.clientDllTimestamp == 0) return false;
+   if (dump.dxgiSize == 0 || dump.d3d11Size == 0 || dump.d3d11Timestamp == 0) return false;
+   if (dump.omAnchorSlot != 53 || dump.omForwardSlot != 33) return false;
+   if (dump.omClearRva == 0 || dump.omForwardRva == 0) return false;
+   if (dump.omClearRva >= dump.d3d11Size || dump.omForwardRva >= dump.d3d11Size) return false;
+   if (dump.visualEngineRva == 0 || dump.visualEngineRva >= dump.clientSize) return false;
+   if (dump.visualEngineViewMatrix == 0 || dump.visualEngineViewMatrix >= 0x4000
+       || (dump.visualEngineViewMatrix & 7) != 0)
+      return false;
+   return true;
+}
+
 bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid)
 {
    if (dump.clientSize == 0) return false;
@@ -3891,6 +4044,34 @@ bool offsets_match_build(const OffsetDump &dump, std::uint32_t pid)
    if (!image_identity(process.get(), client->base, &stamp, &imageSize)) return false;
    if (imageSize != 0 && dump.clientSize != static_cast<std::uint64_t>(imageSize)) return false;
    if (dump.clientTimestamp != 0 && dump.clientTimestamp != stamp) return false;
+
+   const ModuleRange *clientDll = named_range(ranges, count, L"RobloxPlayerBeta.dll");
+   if (clientDll == nullptr) return false;
+   std::uint32_t dllStamp = 0, dllSize = 0;
+   if (!image_identity(process.get(), clientDll->base, &dllStamp, &dllSize)) return false;
+   if (dump.clientDllSize != 0 && dump.clientDllSize != static_cast<std::uint64_t>(dllSize))
+      return false;
+   if (dump.clientDllTimestamp != 0 && dump.clientDllTimestamp != dllStamp) return false;
+   if (dump.format >= 5 && (dump.clientDllSize == 0 || dump.clientDllTimestamp == 0))
+      return false;
+
+   const auto matches_module = [&](const wchar_t *name, std::uint64_t expectedSize,
+                                  std::uint32_t expectedStamp) -> bool {
+      if (expectedSize == 0 && expectedStamp == 0) return true;
+      const ModuleRange *module = named_range(ranges, count, name);
+      if (module == nullptr) return false;
+      std::uint32_t liveStamp = 0, liveSize = 0;
+      if (!image_identity(process.get(), module->base, &liveStamp, &liveSize)) return false;
+      if (expectedSize != 0 && expectedSize != static_cast<std::uint64_t>(liveSize)) return false;
+      if (expectedStamp != 0 && expectedStamp != liveStamp) return false;
+      return true;
+   };
+   if (!matches_module(L"dxgi.dll", dump.format >= 5 ? dump.dxgiSize : 0,
+          dump.dxgiTimestamp))
+      return false;
+   if (!matches_module(L"d3d11.dll", dump.format >= 5 ? dump.d3d11Size : 0,
+          dump.d3d11Timestamp))
+      return false;
    return true;
 }
 
@@ -4620,24 +4801,36 @@ bool map_internal(HANDLE process, DWORD targetPid, const std::filesystem::path &
       if (offsetsLength > 0 && offsetsLength < MAX_PATH * 2) {
          std::wstring offsetsError;
          if (load_offsets(std::filesystem::path(offsetsPath), &loadedOffsets, &offsetsError)) {
-            offsetsActive = offsets_match_build(loadedOffsets, targetPid);
-            log("MANUALMAP offsets loaded=1 build-match=%u om-forward-rva=0x%llx\n",
+            if (!offsets_complete(loadedOffsets)) {
+               log("MANUALMAP offsets rejected incomplete\n");
+            } else if (!offsets_match_build(loadedOffsets, targetPid)) {
+               log("MANUALMAP offsets rejected build-mismatch\n");
+            } else {
+               offsetsActive = true;
+            }
+            log("MANUALMAP offsets loaded=1 build-match=%u om-forward-rva=0x%llx visual-engine-rva=0x%llx\n",
                offsetsActive ? 1U : 0U,
-               static_cast<unsigned long long>(loadedOffsets.omForwardRva));
-            if (!offsetsActive) log("MANUALMAP offsets rejected build-mismatch\n");
+               static_cast<unsigned long long>(loadedOffsets.omForwardRva),
+               static_cast<unsigned long long>(loadedOffsets.visualEngineRva));
          } else {
             log("MANUALMAP offsets loaded=0 error=%ls\n", offsetsError.c_str());
          }
       }
    }
-   if (offsetsActive && loadedOffsets.visualEngineRva != 0 && argument.bridgeBase != 0) {
+   if (offsetsActive && argument.bridgeBase != 0) {
       const std::uint64_t visualEngineRva = loadedOffsets.visualEngineRva;
+      const std::uint64_t visualEngineViewMatrix = loadedOffsets.visualEngineViewMatrix;
       if (write_remote(process,
              reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase)
                 + ::psbridge::kVisualEngineRva),
-             &visualEngineRva, sizeof(visualEngineRva))) {
-         log("MANUALMAP visual-engine-rva delivered=0x%llx\n",
-            static_cast<unsigned long long>(visualEngineRva));
+             &visualEngineRva, sizeof(visualEngineRva))
+          && write_remote(process,
+             reinterpret_cast<void *>(static_cast<std::uintptr_t>(argument.bridgeBase)
+                + ::psbridge::kVisualEngineViewMatrix),
+             &visualEngineViewMatrix, sizeof(visualEngineViewMatrix))) {
+         log("MANUALMAP visual-engine-rva delivered=0x%llx view-matrix=0x%llx\n",
+            static_cast<unsigned long long>(visualEngineRva),
+            static_cast<unsigned long long>(visualEngineViewMatrix));
       }
    }
    // ── trampoline page ──────────────────────────────────────────────────────
@@ -7129,11 +7322,15 @@ static void deliver_visual_engine_rva(HANDLE process, std::uint8_t *bridge, DWOR
    OffsetDump loaded{};
    std::wstring error;
    if (!load_offsets(std::filesystem::path(offsetsPath), &loaded, &error)) return;
-   if (!offsets_match_build(loaded, pid) || loaded.visualEngineRva == 0) return;
+   if (!offsets_complete(loaded) || !offsets_match_build(loaded, pid)) return;
    const std::uint64_t rva = loaded.visualEngineRva;
-   if (write_remote(process, bridge + ::psbridge::kVisualEngineRva, &rva, sizeof(rva))) {
-      log("MANUALMAP visual-engine-rva delivered=0x%llx\n",
-         static_cast<unsigned long long>(rva));
+   const std::uint64_t viewMatrix = loaded.visualEngineViewMatrix;
+   if (write_remote(process, bridge + ::psbridge::kVisualEngineRva, &rva, sizeof(rva))
+       && write_remote(process, bridge + ::psbridge::kVisualEngineViewMatrix,
+             &viewMatrix, sizeof(viewMatrix))) {
+      log("MANUALMAP visual-engine-rva delivered=0x%llx view-matrix=0x%llx\n",
+         static_cast<unsigned long long>(rva),
+         static_cast<unsigned long long>(viewMatrix));
    }
 }
 
@@ -8087,15 +8284,19 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    if (!headers_in_file(image, headers)) { log("PATCHOM headers-invalid\n"); return false; }
    const auto &nt = *headers;
    auto laidOut = lay_out_image(image, nt);
-   DWORD hookRva = 0;
+   DWORD hookSetRva = 0;
+   DWORD hookUavRva = 0;
    DWORD seedRva = 0;
-   // Slot 33 is the only OM slot this client calls; a body on slot 32 recorded
-   // zero entries in 30 s, so the four-argument route is gone.
-   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookRva)
+   // OMSetRenderTargets (slot 33) and OMSetRenderTargetsAndUnorderedAccessViews
+   // (slot 34) have different arities; each slot gets the matching export so the
+   // forward call never reads past OMSetRenderTargets' four real arguments.
+   if (!find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecordSet", hookSetRva)
+       || !find_export_rva(laidOut.data(), laidOut.size(), nt, "DxCacheOmRecord", hookUavRva)
        || !find_export_rva(laidOut.data(), laidOut.size(), nt, "gHostSeed", seedRva)) {
-      log("PATCHOM exports-missing hook=%u seed=%u\n", hookRva, seedRva);
+      log("PATCHOM exports-missing set=%u uav=%u seed=%u\n", hookSetRva, hookUavRva, seedRva);
       return false;
    }
+   DWORD hookRva = slotIndex == 33 ? hookSetRva : hookUavRva;
    // Both addresses are written into the client: the hook has to be executable
    // code of this image and the seed writable data of it.
    if (hookRva >= nt.OptionalHeader.SizeOfImage || !rva_in_executable_section(nt, hookRva)
@@ -8105,7 +8306,8 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
       return false;
    }
 
-   log("PATCHOM stub exports hook=%u seed=%u\n", hookRva, seedRva);
+   log("PATCHOM stub exports hook=%u set=%u uav=%u seed=%u\n", hookRva, hookSetRva,
+      hookUavRva, seedRva);
    // The launcher arms the depth host the moment the client process appears,
    // usually before it has created a device.  A client with no d3d11 loaded has
    // no slot 33 to patch, so wait for the module instead of failing the session:

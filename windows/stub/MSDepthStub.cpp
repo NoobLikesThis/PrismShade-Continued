@@ -3129,6 +3129,7 @@ static void *volatile gOmForward = nullptr;
 // kOmClearSlot (53, ClearDepthStencilView) is declared with the other context
 // slots at the top of the file and asserted against them there.
 static OMSetRenderTargetsAndUAVsFn gOriginalOmRecord = nullptr;
+static OMSetRenderTargetsFn gOriginalOmRecordSet = nullptr;
 
 // Host-installed route: the body is reached by a slot the host wrote, so nothing
 // in this image has run run_init and gBridge is still zero.  The host seeds these
@@ -3138,7 +3139,7 @@ static OMSetRenderTargetsAndUAVsFn gOriginalOmRecord = nullptr;
 struct HostSeed {
    std::uint64_t bridgeBase;
    std::uint64_t bridgeSize;
-   std::uint64_t originalOm;     // slot 34, OMSetRenderTargetsAndUnorderedAccessViews
+   std::uint64_t originalOm;     // the slot the host replaced (33 or 34)
    std::uint64_t swapchain;      // the client's live IDXGISwapChain object
    std::uint64_t originalPresent;// its real Present, for the colour detour to forward to
    std::uint64_t originalRsSetViewports; // slot 44, RSSetViewports
@@ -5668,10 +5669,13 @@ static void underui_om(ID3D11DeviceContext *context, UINT count,
 // rather than carrying a plausible wrong camera.
 constexpr std::uintptr_t kVisualEnginePointer = 0x8e87878;  // exe RVA -> VisualEngine* (0.751.0.7511602)
 constexpr std::uintptr_t kVisualEngineViewMatrix = 0x1b0;   // 16 x f32 world-to-clip
-// The pointer RVA moves with the client build.  The constant above is the
-// current build; when it stops validating, scan the image's writable data once
-// for a pointer whose view matrix passes the same camera_extract check.
+// The pointer RVA and view-matrix offset move with the client build.  The
+// injector delivers both from the offsets dump before the stub runs; the
+// constants above are only the fallback for a build whose cache was not
+// delivered.  When the delivered or fallback RVA stops validating, scan the
+// image's writable data once for a pointer whose matrix passes camera_extract.
 static std::uintptr_t gVisualEnginePointerRva = kVisualEnginePointer;
+static std::uintptr_t gVisualEngineViewMatrix = kVisualEngineViewMatrix;
 static bool gVisualEngineScanned = false;
 constexpr std::uintptr_t kMinUserAddress = 0x10000;
 constexpr std::uintptr_t kMaxUserAddress = 0x00007FFFFFFFFFFFULL;
@@ -5826,7 +5830,8 @@ static bool camera_readable(const void *address)
 // One-time scan of the image's writable data for the VisualEngine global.  The
 // object's first word is a vtable inside the image and its +0x1b0 matrix must
 // pass camera_extract, which is strict enough to make the hit unique.
-static bool camera_discover_visual_engine_rva(std::uintptr_t moduleBase)
+static bool camera_discover_visual_engine_rva(std::uintptr_t moduleBase,
+   std::uintptr_t viewMatrixOffset)
 {
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(moduleBase);
    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0
@@ -5855,10 +5860,10 @@ static bool camera_discover_visual_engine_rva(std::uintptr_t moduleBase)
             *reinterpret_cast<const volatile std::uintptr_t *>(candidate);
          if (vtable < moduleBase || vtable >= imageEnd) continue;
          if (!camera_readable(reinterpret_cast<const void *>(
-                candidate + kVisualEngineViewMatrix))) continue;
+                candidate + viewMatrixOffset))) continue;
          float vp[16];
          const volatile float *source = reinterpret_cast<const volatile float *>(
-            candidate + kVisualEngineViewMatrix);
+            candidate + viewMatrixOffset);
          for (int i = 0; i < 16; ++i) vp[i] = source[i];
          float out[17];
          if (camera_extract(vp, out)) {
@@ -5879,6 +5884,7 @@ static bool camera_capture(float out[17])
       reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
    if (moduleBase == 0) return false;
    std::uintptr_t pointerRva = gVisualEnginePointerRva;
+   std::uintptr_t viewMatrixOffset = gVisualEngineViewMatrix;
    {
       std::uint64_t bridgeBase = 0;
       std::uint64_t bridgeSize = 0;
@@ -5888,6 +5894,17 @@ static bool camera_capture(float out[17])
             static_cast<std::uintptr_t>(bridgeBase) + ::psbridge::kVisualEngineRva);
          if (delivered >= 0x1000 && delivered < 0x10000000) {
             pointerRva = static_cast<std::uintptr_t>(delivered);
+            if (bridgeSize >= ::psbridge::kVisualEngineViewMatrix + sizeof(std::uint64_t)) {
+               const std::uint64_t deliveredMatrix =
+                  *reinterpret_cast<volatile const std::uint64_t *>(
+                     static_cast<std::uintptr_t>(bridgeBase)
+                     + ::psbridge::kVisualEngineViewMatrix);
+               if (deliveredMatrix >= 0x40 && deliveredMatrix < 0x4000
+                   && (deliveredMatrix & 7) == 0) {
+                  viewMatrixOffset = static_cast<std::uintptr_t>(deliveredMatrix);
+                  gVisualEngineViewMatrix = viewMatrixOffset;
+               }
+            }
          }
       }
    }
@@ -5905,7 +5922,7 @@ static bool camera_capture(float out[17])
          bool read = false;
          __try {
             const volatile float *source = reinterpret_cast<const volatile float *>(
-               visualEngine + kVisualEngineViewMatrix);
+               visualEngine + viewMatrixOffset);
             for (int i = 0; i < 16; ++i) vp[i] = source[i];
             read = true;
          } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -5922,7 +5939,7 @@ static bool camera_capture(float out[17])
       }
       if (attempt == 0 && !gVisualEngineScanned) {
          gVisualEngineScanned = true;
-         if (camera_discover_visual_engine_rva(moduleBase)) {
+         if (camera_discover_visual_engine_rva(moduleBase, viewMatrixOffset)) {
             pointerRva = gVisualEnginePointerRva;
             continue;
          }
@@ -6011,17 +6028,30 @@ static void ensure_function_table();
 // immediate context.  AddRef once, released at stop.
 static ID3D11DeviceContext *gPresentContext = nullptr;
 
-extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
-   ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
-   ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
-   ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+// One body for both OM slots, with the forwarding call kept to the arity of the
+// slot that was hooked.  Calling the eight-argument UAV original from the
+// four-argument OMSetRenderTargets slot reads whatever sits past the four real
+// arguments as the UAV list - a garbage uavCount and pointer pair on every
+// client bind.
+template <bool IsUav>
+static void om_record_body(ID3D11DeviceContext *context, UINT count,
+   ID3D11RenderTargetView *const *targets, ID3D11DepthStencilView *depth,
+   UINT firstUav, UINT uavCount, ID3D11UnorderedAccessView *const *uavs,
+   const UINT *counts)
 {
    if (gShuttingDown != 0) {
-      auto forward = gOriginalOmRecord;
-      if (forward == nullptr && gHostSeed.originalOm != 0)
-         forward = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
-      if (forward != nullptr)
-         forward(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+      if constexpr (IsUav) {
+         auto forward = gOriginalOmRecord;
+         if (forward == nullptr && gHostSeed.originalOm != 0)
+            forward = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
+         if (forward != nullptr)
+            forward(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+      } else {
+         auto forward = gOriginalOmRecordSet;
+         if (forward == nullptr && gHostSeed.originalOm != 0)
+            forward = reinterpret_cast<OMSetRenderTargetsFn>(gHostSeed.originalOm);
+         if (forward != nullptr) forward(context, count, targets, depth);
+      }
       return;
    }
    ensure_function_table();
@@ -6062,11 +6092,21 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          }
       }
    }
-   auto original = gOriginalOmRecord;
-   if (original == nullptr && gHostSeed.originalOm != 0)
-      original = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
-   if (original != nullptr && gOmForward != reinterpret_cast<void *>(original))
-      gOmForward = reinterpret_cast<void *>(original);
+   OMSetRenderTargetsAndUAVsFn original8 = nullptr;
+   OMSetRenderTargetsFn original4 = nullptr;
+   if constexpr (IsUav) {
+      original8 = gOriginalOmRecord;
+      if (original8 == nullptr && gHostSeed.originalOm != 0)
+         original8 = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
+      if (original8 != nullptr && gOmForward != reinterpret_cast<void *>(original8))
+         gOmForward = reinterpret_cast<void *>(original8);
+   } else {
+      original4 = gOriginalOmRecordSet;
+      if (original4 == nullptr && gHostSeed.originalOm != 0)
+         original4 = reinterpret_cast<OMSetRenderTargetsFn>(gHostSeed.originalOm);
+      if (original4 != nullptr && gOmForward != reinterpret_cast<void *>(original4))
+         gOmForward = reinterpret_cast<void *>(original4);
+   }
    publish_om_record();
    record_dsv(context, depth, count, targets);
    // Measured camera, while the overlay asks for it: one scene-bind publish per
@@ -6238,19 +6278,59 @@ extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
          underSize, underRequested);
    } __except (EXCEPTION_EXECUTE_HANDLER) {
    }
-   if (original != nullptr)
-      original(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   if constexpr (IsUav) {
+      if (original8 != nullptr)
+         original8(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+   } else {
+      if (original4 != nullptr) original4(context, count, targets, depth);
+   }
 }
 
-// One slot, nothing else: the immediate context's live table, slot 34.
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecord(
+   ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
+   ID3D11DepthStencilView *depth, UINT firstUav, UINT uavCount,
+   ID3D11UnorderedAccessView *const *uavs, const UINT *counts)
+{
+   om_record_body<true>(context, count, targets, depth, firstUav, uavCount, uavs, counts);
+}
+
+extern "C" __declspec(dllexport) void STDMETHODCALLTYPE DxCacheOmRecordSet(
+   ID3D11DeviceContext *context, UINT count, ID3D11RenderTargetView *const *targets,
+   ID3D11DepthStencilView *depth)
+{
+   om_record_body<false>(context, count, targets, depth, 0, 0, nullptr, nullptr);
+}
+
+// Both OM slots on the immediate context's live table, each with the body that
+// matches its signature, so whichever slot the client calls is captured and
+// forwarded with real arguments.
 static bool install_om_record(ID3D11DeviceContext *context)
 {
    if (context == nullptr) return false;
    void **object = *reinterpret_cast<void ***>(context);
    if (object == nullptr) return false;
-   return patch_live_slot(object, kOMSetUAVSlot,
-      reinterpret_cast<void *>(&DxCacheOmRecord),
-      reinterpret_cast<void **>(&gOriginalOmRecord));
+   bool set = true;
+   if (object[kOMSetSlot] == reinterpret_cast<void *>(&DxCacheOmRecordSet)) {
+      // patchom already placed the slot hook and seeded the real module entry;
+      // never read our own address back as the forward target.
+      if (gOriginalOmRecordSet == nullptr && gHostSeed.originalOm != 0)
+         gOriginalOmRecordSet = reinterpret_cast<OMSetRenderTargetsFn>(gHostSeed.originalOm);
+   } else {
+      set = patch_live_slot(object, kOMSetSlot,
+         reinterpret_cast<void *>(&DxCacheOmRecordSet),
+         reinterpret_cast<void **>(&gOriginalOmRecordSet));
+   }
+   bool uav = true;
+   if (object[kOMSetUAVSlot] == reinterpret_cast<void *>(&DxCacheOmRecord)) {
+      if (gOriginalOmRecord == nullptr && gHostSeed.originalOm != 0
+          && gHostSeed.originalOm != reinterpret_cast<std::uint64_t>(&DxCacheOmRecord))
+         gOriginalOmRecord = reinterpret_cast<OMSetRenderTargetsAndUAVsFn>(gHostSeed.originalOm);
+   } else {
+      uav = patch_live_slot(object, kOMSetUAVSlot,
+         reinterpret_cast<void *>(&DxCacheOmRecord),
+         reinterpret_cast<void **>(&gOriginalOmRecord));
+   }
+   return set || uav;
 }
 
 // ---- colour at Present -----------------------------------------------------
@@ -7069,8 +7149,8 @@ static DWORD run_init(pw::ManualMapArg *a)
          a->stage = 92;   // 92: the chain refused its device
          return ERROR_INVALID_ADDRESS;
       }
-      if (gOriginalOmRecord == nullptr) {
-         a->stage = 93;   // 93: the slot was refused, nothing installed
+      if (gOriginalOmRecord == nullptr && gOriginalOmRecordSet == nullptr) {
+         a->stage = 93;   // 93: both slots were refused, nothing installed
          return ERROR_NOT_SUPPORTED;
       }
       a->stage = 91;      // 91: slot 34 installed, body minimal

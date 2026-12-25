@@ -5650,6 +5650,49 @@ void MSEffectRuntime::set_hardware_raytracing(bool active) {
    impl_->hardware_raytracing.store(active, std::memory_order_relaxed);
 }
 
+bool MSEffectRuntime::read_raytracing_params(float out9[9]) const {
+   if (out9 == nullptr) return false;
+   // Defaults matching PrismShadeRayTracing.fx.
+   out9[0] = 1.0f;    // RT_ReflectionStrength
+   out9[1] = 0.10f;   // RT_Roughness
+   out9[2] = 12.0f;   // RT_AORadius
+   out9[3] = 0.55f;   // RT_AOStrength
+   out9[4] = 0.30f;   // RT_GIStrength
+   out9[5] = 0.85f;   // RT_TemporalBlend
+   out9[6] = 800.0f;  // RT_RayLength
+   out9[7] = 2.0f;    // RT_AOSamples
+   out9[8] = 1.0f;    // RT_WorldCache
+   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+   for (const auto &effect : impl_->effects) {
+      if (lower(effect.file) != "prismshaderaytracing.fx") continue;
+      for (const auto &uniform : effect.uniforms) {
+         if (uniform.info.offset + 4 > effect.uniform_data.size()) continue;
+         const auto read_f = [&]() {
+            float v = 0.0f;
+            std::memcpy(&v, effect.uniform_data.data() + uniform.info.offset, sizeof(v));
+            return v;
+         };
+         const auto read_i = [&]() {
+            int32_t v = 0;
+            std::memcpy(&v, effect.uniform_data.data() + uniform.info.offset, sizeof(v));
+            return v;
+         };
+         const std::string &name = uniform.info.name;
+         if (name == "RT_ReflectionStrength") out9[0] = read_f();
+         else if (name == "RT_Roughness") out9[1] = read_f();
+         else if (name == "RT_AORadius") out9[2] = read_f();
+         else if (name == "RT_AOStrength") out9[3] = read_f();
+         else if (name == "RT_GIStrength") out9[4] = read_f();
+         else if (name == "RT_TemporalBlend") out9[5] = read_f();
+         else if (name == "RT_RayLength") out9[6] = read_f();
+         else if (name == "RT_AOSamples") out9[7] = static_cast<float>(read_i());
+         else if (name == "RT_WorldCache") out9[8] = (read_i() != 0) ? 1.0f : 0.0f;
+      }
+      return true;
+   }
+   return false;
+}
+
 bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const {
    return impl_->uniform_handle(index, handle);
 }

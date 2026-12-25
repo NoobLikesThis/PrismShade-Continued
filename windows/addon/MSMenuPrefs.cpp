@@ -208,6 +208,10 @@ void apply_key(std::string_view key, std::string_view value, Prefs &prefs)
       if (parse_int(value, integer)) {
          prefs.upscale_mode = std::clamp(integer, 0, 6);
       }
+   } else if (key == "raytracing_enabled") {
+      parse_flag(value, prefs.raytracing_enabled);
+   } else if (key == "raytracing_world_cache") {
+      parse_flag(value, prefs.raytracing_world_cache);
    } else if (key == "dlaa_enabled") {
       bool legacy_dlaa = false;
       if (parse_flag(value, legacy_dlaa) && legacy_dlaa && prefs.upscale_mode == 0) {
@@ -346,6 +350,10 @@ std::string serialize_prefs(const Prefs &prefs)
    text += prefs.framegen_under_ui ? "1" : "0";
    text += "\nupscale_mode=";
    text += std::to_string(std::clamp(prefs.upscale_mode, 0, 6));
+   text += "\nraytracing_enabled=";
+   text += prefs.raytracing_enabled ? "1" : "0";
+   text += "\nraytracing_world_cache=";
+   text += prefs.raytracing_world_cache ? "1" : "0";
    text += "\n";
 
    bool any_shortcut = std::any_of(std::begin(prefs.key_chosen), std::end(prefs.key_chosen), [](bool chosen) {
@@ -501,7 +509,9 @@ bool same_prefs(const Prefs &left, const Prefs &right)
       && left.framegen_enabled == right.framegen_enabled
       && left.framegen_multiplier == right.framegen_multiplier
       && left.framegen_under_ui == right.framegen_under_ui
-      && left.upscale_mode == right.upscale_mode;
+      && left.upscale_mode == right.upscale_mode
+      && left.raytracing_enabled == right.raytracing_enabled
+      && left.raytracing_world_cache == right.raytracing_world_cache;
    bool same_shortcuts = true;
 
    for (std::size_t index = 0; index < kKeyActionCount; index++) {

@@ -4244,6 +4244,9 @@ void update_framegen_config()
    const std::uint32_t packed = (menu.prefs.framegen_enabled ? 1u : 0u)
       | (menu.prefs.framegen_under_ui ? 2u : 0u)
       | (up_mode != 0u ? 4u : 0u)
+      | (menu.prefs.raytracing_enabled ? 8u : 0u)
+      | (menu.prefs.raytracing_world_cache ? 16u : 0u)
+      | 32u
       | (num_gen << 8)
       | (up_mode << 16);
 
@@ -4583,6 +4586,64 @@ void frame_gen_card()
    shell_card_end();
 }
 
+void ray_tracing_card()
+{
+   MenuState &menu = state();
+   Prefs &prefs = menu.prefs;
+   const auto *counters = menu.frame_stats.counters;
+   const bool supported = counters != nullptr && counters->raytracing_supported != 0u;
+   const bool active = supported && counters->raytracing_active != 0u;
+   const std::uint32_t keyframes = counters != nullptr ? counters->raytracing_keyframes : 0u;
+
+   char status[160]{};
+   if (active) {
+      if (prefs.raytracing_world_cache) {
+         _snprintf_s(status, sizeof(status), _TRUNCATE,
+            "DXR 1.1 World-Space Ray Tracing · Active (%u/8 world keyframes)", keyframes);
+      } else {
+         _snprintf_s(status, sizeof(status), _TRUNCATE,
+            "DXR 1.1 Hardware Ray Tracing · Active (live view only)");
+      }
+   } else if (supported && prefs.over_ui) {
+      _snprintf_s(status, sizeof(status), _TRUNCATE,
+         "DXR 1.1 ready — turn off Over UI to run hardware ray tracing");
+   } else if (supported) {
+      _snprintf_s(status, sizeof(status), _TRUNCATE, "DXR 1.1 World-Space Ray Tracing · Ready");
+   } else {
+      _snprintf_s(status, sizeof(status), _TRUNCATE,
+         "Unavailable (requires the D3D12 bridge and a DXR 1.1 GPU)");
+   }
+
+   shell_card_begin("##raytracing_card");
+   shell_section("Ray tracing");
+   ImGui::TextDisabled("%s", status);
+
+   ImGui::BeginDisabled(!supported);
+   shell_toggle_row("##rt_enabled", "Enable ray tracing",
+                    "Hardware DXR reflections, ambient occlusion, and global illumination under Roblox UI",
+                    &prefs.raytracing_enabled);
+
+   ImGui::BeginDisabled(!prefs.raytracing_enabled);
+   shell_toggle_row("##rt_world_cache", "World-space off-screen cache",
+                    "Caches up to 8 world-space meshes, 3D radiance voxels, and a 360-degree sky probe for off-screen reflections",
+                    &prefs.raytracing_world_cache);
+   ImGui::EndDisabled();
+   ImGui::EndDisabled();
+
+   if (supported && prefs.raytracing_enabled) {
+      if (prefs.over_ui) {
+         draw_notice_text(
+            "Over UI is on — turn off Over UI on Home so hardware ray tracing can run on the 3D scene.",
+            false);
+      } else {
+         draw_notice_text(
+            "Runs Under-UI before Roblox draws its HUD. Tune reflection strength, roughness, AO, and GI anytime via PrismShade_RayTracing in your effect list.",
+            false);
+      }
+   }
+   shell_card_end();
+}
+
 void draw_performance()
 {
    MenuState &menu = state();
@@ -4604,6 +4665,7 @@ void draw_performance()
 
    frame_rate_card();
    frame_gen_card();
+   ray_tracing_card();
    effects_card();
    overlay_limit_card();
    system_card(system_stats(), over_game);

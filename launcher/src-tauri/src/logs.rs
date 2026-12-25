@@ -63,12 +63,18 @@ pub fn reading_from(text: &str) -> Reading {
    Reading { stage, message: Some(message.to_string()) }
 }
 
-// The newest log file in a folder whose name starts with the prefix, such as "injector-".
+// The newest plaintext .log file in a folder whose name starts with the prefix,
+// such as "injector-".  Sealed .plog / .plog.1 companions share the prefix and
+// are written right after the .log, so ignoring non-.log extensions keeps the
+// launcher from reading encrypted bytes as plaintext.
 pub fn newest(folder: &Path, prefix: &str) -> Option<PathBuf> {
    fs::read_dir(folder)
       .ok()?
       .filter_map(Result::ok)
-      .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
+      .filter(|entry| {
+         let name = entry.file_name().to_string_lossy().to_string();
+         name.starts_with(prefix) && name.to_ascii_lowercase().ends_with(".log")
+      })
       .filter_map(|entry| {
          let modified = entry.metadata().ok()?.modified().ok()?;
 
@@ -167,6 +173,24 @@ mod tests {
       assert_eq!(tail_text(&file), "STATUS Rendering target=1\n");
       assert_eq!(newest(&folder, "injector-"), Some(file));
       assert_eq!(newest(&folder, "overlay-"), None);
+   }
+
+   #[test]
+   fn newest_ignores_sealed_plog_companions() {
+      let folder = std::env::temp_dir().join(format!("prismshade-plog-test-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&folder);
+      fs::create_dir_all(&folder).unwrap();
+
+      let plain = folder.join("depth-supervisor.log");
+      fs::write(&plain, "supervisor: started\n").unwrap();
+      // Sealed companion written after the plaintext log (same prefix, newer mtime).
+      let sealed = folder.join("depth-supervisor.plog");
+      fs::write(&sealed, b"PSL2\x00\x01\x02encrypted-bytes").unwrap();
+      let rotated = folder.join("depth-supervisor.plog.1");
+      fs::write(&rotated, b"PSL2\x00\x01\x02rotated-bytes").unwrap();
+
+      assert_eq!(newest(&folder, "depth-supervisor"), Some(plain));
+      let _ = fs::remove_dir_all(&folder);
    }
 
    #[test]

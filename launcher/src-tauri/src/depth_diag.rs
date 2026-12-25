@@ -2521,6 +2521,18 @@ mod tests {
    }
 
    #[test]
+   fn sealed_plog_beside_supervisor_log_does_not_mask_started_supervisor() {
+      let scratch = Scratch::new("supervisor-with-plog");
+      scratch.armed_logs();
+      scratch.overlay_log("DEPTHSTATUS value=4 validated=1 shared=1\n");
+      scratch.write_log("depth-supervisor.plog", "PSL2\x00\x01encrypted-supervisor");
+      scratch.write_log("overlay-9999.plog", "PSL2\x00\x01encrypted-overlay");
+      let d = diagnose_with(&scratch, |_| {});
+      assert_ne!(d.code, "supervisor_not_started");
+      assert_eq!(d.state, "ok");
+   }
+
+   #[test]
    fn arm_failed_os_error_740_is_elevation_failure() {
       let scratch = Scratch::new("arm-740");
       scratch.arm_failed_log(

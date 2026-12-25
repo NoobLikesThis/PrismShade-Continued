@@ -233,7 +233,7 @@ int prismshade::windows::runtime_command(int count, wchar_t **arguments, std::ui
          "  start|stop <PID> <dll>     controller for the hook path\n"
          "  manual|loader <PID> <dll>  delivery experiments\n"
          "  watch <PID> [seconds]      stage + published depth of a mapped stub\n"
-         "  dump <pid> [outdir]        offsets dump\n", stderr);
+         "  dump <pid> [outdir] [--cache]  offsets dump\n", stderr);
       return 2;
    }
    if (count != 4 || (wcscmp(arguments[1], L"start") != 0 && wcscmp(arguments[1], L"stop") != 0)) {
@@ -712,8 +712,12 @@ int wmain(int count, wchar_t **arguments)
          out = std::filesystem::path(module).parent_path()
             / (std::wstring(L"offsets-") + std::to_wstring(parsed));
       }
+      // The launcher's per-build cache only reads offsets.json back; copying the
+      // whole kit beside it on every refresh was wasted disk and time.  `--cache`
+      // keeps the dump to the two offset files.
+      const bool shipKit = !(count >= 5 && wcscmp(arguments[4], L"--cache") == 0);
       std::wstring error;
-      if (!dump_offsets(static_cast<std::uint32_t>(parsed), out, &error)) {
+      if (!dump_offsets(static_cast<std::uint32_t>(parsed), out, &error, shipKit)) {
          std::fwprintf(stderr, L"dump failed: %ls\n", error.c_str());
          return 1;
       }

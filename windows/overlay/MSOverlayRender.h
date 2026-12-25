@@ -173,7 +173,9 @@ public:
    // prepare_under_ui_motion; returns true when the scene texture was graded.
    bool raytracing_available() const;
    const char *raytracing_status() const;
-   bool run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame);
+   UINT raytracing_keyframes() const;
+   bool run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
+      const float *settings9 = nullptr);
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale

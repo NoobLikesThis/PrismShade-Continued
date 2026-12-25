@@ -79,6 +79,14 @@ pub(crate) fn bridge_is_live(pid: u32) -> bool {
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static SUPERVISOR: AtomicBool = AtomicBool::new(false);
+// Set while the offsets updater is harvesting a route.  Only that flow may map
+// the stub with a missing or stale cache; a normal session is refused before
+// the host runs.
+static OFFSETS_COLLECTING: AtomicBool = AtomicBool::new(false);
+
+pub fn set_offsets_collecting(collecting: bool) {
+   OFFSETS_COLLECTING.store(collecting, Ordering::SeqCst);
+}
 // A Start asks the supervisor to switch from the idle beat to the short one.
 static START_REQUESTED: AtomicBool = AtomicBool::new(false);
 // The client this supervisor has already armed.  The route is two one-shot
@@ -254,10 +262,29 @@ fn open_log(kit_dir: &Path, name: &str, append: bool) -> Option<std::fs::File> {
 
 // One line per change: what the supervisor saw and what it did with it.  A depth
 // route that does nothing must leave a trace, or the next report is another guess.
+// When an earlier controller exit sealed and removed the plaintext log, recreating
+// the file starts with `supervisor: started` so diagnostics always see a live
+// supervisor across restarts in the same launcher process.
 fn note(kit_dir: &Path, line: &str) {
    use std::io::Write;
    if let Some(mut file) = open_log(kit_dir, "depth-supervisor.log", true) {
+      let empty = file.metadata().map(|meta| meta.len() == 0).unwrap_or(false);
+      if empty && line != "supervisor: started" {
+         let _ = writeln!(file, "supervisor: started");
+      }
       let _ = writeln!(file, "{line}");
+   }
+}
+
+fn ensure_started_logged(kit_dir: &Path) {
+   let has_log = log_dirs(kit_dir).iter().any(|dir| {
+      dir.join("depth-supervisor.log")
+         .metadata()
+         .map(|meta| meta.len() > 0)
+         .unwrap_or(false)
+   });
+   if !has_log {
+      note(kit_dir, "supervisor: started");
    }
 }
 
@@ -290,6 +317,7 @@ fn supervise(kit_dir: &Path) {
          retry_pid = None;
          retry_at = None;
          retry_delay = ARM_RETRY_MIN;
+         ensure_started_logged(kit_dir);
       }
       if live.is_some() || requested {
          hold_until = Some(now + ACTIVE_HOLD);
@@ -364,6 +392,7 @@ fn run_host(
    kit_dir: &Path,
    arguments: &[&str],
    log: Option<&std::fs::File>,
+   offsets: Option<&Path>,
 ) -> Result<std::process::ExitStatus, String> {
    let executable = kit_dir.join(HOST);
    let mut command = Command::new(&executable);
@@ -375,6 +404,12 @@ fn run_host(
       .env("PRISMSHADE_BRINGUP", "1")
       .args(arguments)
       .stdin(Stdio::null());
+   // The loader delivers the measured-camera offsets from the cache only when
+   // the cache matches the running build; without the env var it falls back to
+   // the stub's baked constants, which go stale after a Roblox update.
+   if let Some(entry) = offsets {
+      command.env("PRISMSHADE_OFFSETS", entry.join("offsets.json"));
+   }
    crate::control::hide_console(&mut command);
    let redirected = |log: Option<&std::fs::File>| {
       log.and_then(|file| file.try_clone().ok())
@@ -452,6 +487,37 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    if stopped() {
       return Err("stopped".to_string());
    }
+   // The offsets updater maps the stub to harvest a fresh route; every normal
+   // session needs the complete per-build dump before any host process runs.
+   let offsets_entry = if OFFSETS_COLLECTING.load(Ordering::SeqCst) {
+      None
+   } else {
+      let entry = crate::offsets::current_entry(Some(kit_dir))?;
+      // A leftover Roblox process from before an update would receive offsets
+      // for the newer build; the loader rejects those, so refuse it here too.
+      let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+      if let Some(expected) = crate::roblox::detect(&local).client {
+         let target = sysinfo::Pid::from_u32(pid);
+         let mut system = sysinfo::System::new_with_specifics(sysinfo::RefreshKind::nothing());
+         system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[target]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::OnlyIfNotSet),
+         );
+         let running = system
+            .process(target)
+            .and_then(|process| process.exe())
+            .map(Path::to_path_buf);
+         if let (Some(running), Some(expected_id)) = (running, crate::offsets::pe_identity(&expected)) {
+            if let Some(running_id) = crate::offsets::pe_identity(&running) {
+               if expected_id != running_id {
+                  return Err("Roblox is running an older client build. Close Roblox, then start the session again.".to_string());
+               }
+            }
+         }
+      }
+      Some(entry)
+   };
    let executable = kit_dir.join(HOST);
    if !executable.is_file() {
       return Err(format!("{HOST} is missing from the kit folder"));
@@ -476,7 +542,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    if bridge_is_live(pid) {
       record(kit_dir, &format!("pid {pid} already carries a stub; only the slot write is left"));
    } else {
-      let status = run_host(kit_dir, &["mapdisguised", &pid_text, &stub_text, &disguise], log.as_ref())?;
+      let status = run_host(kit_dir, &["mapdisguised", &pid_text, &stub_text, &disguise], log.as_ref(), offsets_entry.as_deref())?;
       if !status.success() {
          let message = format!("mapdisguised failed ({status}) for pid {pid}");
          record(kit_dir, &message);
@@ -492,7 +558,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       }
    }
 
-   let mut status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
+   let mut status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref(), offsets_entry.as_deref())?;
    if !status.success() {
       // refs\run-final.cmd, the route measured working at 14:32: the mapper's scan
       // can still be running when the patch starts, and one such overlap faulted
@@ -506,7 +572,7 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       if stopped() {
          return Err("stopped".to_string());
       }
-      status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref())?;
+      status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref(), offsets_entry.as_deref())?;
    }
    if !status.success() {
       let message = format!("patchom 33 failed ({status}) for pid {pid}");

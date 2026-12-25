@@ -3,9 +3,10 @@
 //
 // The cache lives where the injector writes it: %LOCALAPPDATA%\PrismShade\offsets
 // \<stamp>-<size>\offsets.json.  A dump is current when it was written in the
-// route format (3) and recorded the live OM entry; anything older describes a
-// layout that no longer matches, and Roblox replacing its client does the same
-// by changing the build key.
+// route format (5), carries the build identity of the client exe and DLL, the
+// OM route, and the measured-camera pointer RVA and view-matrix offset.
+// Anything older describes a layout that no longer matches, and Roblox
+// replacing its client does the same by changing the build key.
 
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,8 +18,9 @@ use serde::Serialize;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-// The dump that records the route; a file from before it has no OM entry.
-const ROUTE_FORMAT: u64 = 3;
+// The dump format that records the whole route and the camera offsets; older
+// files are refused before the depth route is armed.
+const ROUTE_FORMAT: u64 = 5;
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -40,7 +42,7 @@ fn build_key(size: u64, stamp: u32) -> String {
 
 // SizeOfImage and TimeDateStamp from the PE headers, read without loading the
 // image: the client executable is tens of megabytes and only 84 bytes matter.
-fn pe_identity(path: &Path) -> Option<(u64, u32)> {
+pub(crate) fn pe_identity(path: &Path) -> Option<(u64, u32)> {
    let mut file = fs::File::open(path).ok()?;
    let mut dos = [0u8; 0x40];
    file.read_exact(&mut dos).ok()?;
@@ -75,13 +77,58 @@ fn installed_key(local: &Path) -> Option<String> {
    install.client.as_deref().and_then(pe_identity).map(|(size, stamp)| build_key(size, stamp))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedRoute {
+   format: u64,
+   client: String,
+   forward: u64,
+   clear: u64,
+   visual_rva: u64,
+   view_matrix: u64,
+   dll_size: u64,
+}
+
+fn hex_field(value: &serde_json::Value, key: &str) -> u64 {
+   value
+      .get(key)
+      .and_then(|field| field.as_str())
+      .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x").trim_start_matches("0X"), 16).ok())
+      .unwrap_or(0)
+}
+
 // Format and recorded route of the cached dump for one build, when it reads.
-fn cached_route(entry: &Path) -> Option<(u64, String)> {
+fn cached_route(entry: &Path) -> Option<CachedRoute> {
    let text = fs::read_to_string(entry.join("offsets.json")).ok()?;
    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-   let format = value.get("format").and_then(|value| value.as_u64()).unwrap_or(0);
-   let forward = value.get("om_forward_rva").and_then(|value| value.as_str()).unwrap_or("0x0").to_string();
-   Some((format, forward))
+   let format = value.get("format").and_then(|field| field.as_u64()).unwrap_or(0);
+   let stamp = hex_field(&value, "client_stamp");
+   let size = hex_field(&value, "client_size");
+   let client = if stamp != 0 && size != 0 {
+      build_key(size, stamp as u32)
+   } else {
+      String::new()
+   };
+   Some(CachedRoute {
+      format,
+      client,
+      forward: hex_field(&value, "om_forward_rva"),
+      clear: hex_field(&value, "om_clear_rva"),
+      visual_rva: hex_field(&value, "visual_engine_rva"),
+      view_matrix: hex_field(&value, "visual_engine_view_matrix"),
+      dll_size: hex_field(&value, "client_dll_size"),
+   })
+}
+
+fn route_current(route: Option<&CachedRoute>, installed: &str) -> bool {
+   route.is_some_and(|route| {
+      route.format >= ROUTE_FORMAT
+         && route.client == installed
+         && route.forward != 0
+         && route.clear != 0
+         && route.visual_rva != 0
+         && route.view_matrix != 0
+         && route.dll_size != 0
+   })
 }
 
 fn describe(local: &Path, client: Option<u32>) -> OffsetsStatus {
@@ -91,7 +138,9 @@ fn describe(local: &Path, client: Option<u32>) -> OffsetsStatus {
       .and_then(|key| cache_root().map(|root| root.join(key)))
       .as_deref()
       .and_then(cached_route);
-   let current = route.as_ref().is_some_and(|(format, forward)| *format >= ROUTE_FORMAT && forward != "0x0");
+   let current = installed
+      .as_deref()
+      .is_some_and(|key| route_current(route.as_ref(), key));
    let cached = route.map(|_| installed.clone().unwrap_or_default());
 
    OffsetsStatus {
@@ -100,6 +149,27 @@ fn describe(local: &Path, client: Option<u32>) -> OffsetsStatus {
       installed,
       can_update: client.is_some(),
    }
+}
+
+fn current_entry_in(local: &Path) -> Result<PathBuf, String> {
+   let installed = installed_key(local)
+      .ok_or("The Roblox client could not be found, so the offsets have no build to check.")?;
+   let entry = cache_root()
+      .ok_or("There is no per-user folder to keep offsets in.")?
+      .join(&installed);
+   if route_current(cached_route(&entry).as_ref(), &installed) {
+      Ok(entry)
+   } else {
+      Err("Offsets are out of date. Close Roblox, press Update offsets, then try again.".to_string())
+   }
+}
+
+// The cache folder for the installed client when its dump carries the complete
+// route and camera offsets; the depth supervisor uses this to refuse arming on a
+// stale build and to hand the offsets file to the injector.
+pub fn current_entry(_kit_dir: Option<&Path>) -> Result<PathBuf, String> {
+   let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
+   current_entry_in(&local)
 }
 
 pub fn status(kit_dir: Option<&Path>) -> OffsetsStatus {
@@ -112,7 +182,12 @@ pub fn status(kit_dir: Option<&Path>) -> OffsetsStatus {
 
 fn dump_route(host: &Path, kit_dir: &Path, pid: u32, entry: &Path) -> Result<bool, String> {
    let mut command = Command::new(host);
-   command.current_dir(kit_dir).arg("dump").arg(pid.to_string()).arg(entry);
+   command
+      .current_dir(kit_dir)
+      .arg("dump")
+      .arg(pid.to_string())
+      .arg(entry)
+      .arg("--cache");
 
    #[cfg(windows)]
    {
@@ -169,7 +244,7 @@ fn collect(
       }
    }
 
-   Err("prismshade-injector.exe could not dump the route; try Update offsets again.".to_string())
+   Err("prismshade-injector.exe could not dump the complete route and camera offsets; keep the client open on a place and try Update offsets again.".to_string())
 }
 
 // Starts the client the way the Start menu does: visible, in the user's session.
@@ -195,6 +270,15 @@ fn boot_client(exe: &Path, overlay: &str) -> Result<u32, String> {
 // writes it into the cache entry for the installed build.  The client is left
 // running: it is the user's game, not a disposable harvest.
 pub fn update(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus, String> {
+   // The supervisor must map the stub and patch the route even though the cache
+   // this refresh is replacing is missing or stale; normal sessions stay gated.
+   crate::depth::set_offsets_collecting(true);
+   let result = update_inner(kit_dir, progress);
+   crate::depth::set_offsets_collecting(false);
+   result
+}
+
+fn update_inner(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus, String> {
    let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_default();
    let installed = installed_key(&local)
       .ok_or("The Roblox client could not be found, so the dump has no build to record.")?;
@@ -217,23 +301,26 @@ pub fn update(kit_dir: &Path, progress: &dyn Fn(&str)) -> Result<OffsetsStatus, 
 
    #[cfg(windows)]
    {
-      if let Some(pid) = existing {
-         progress("collecting offsets from Roblox");
-         collect(&host, kit_dir, pid, &entry, progress)?;
-         progress("collected offsets");
-         return Ok(describe(&local, Some(pid)));
-      }
-
-      let exe = crate::roblox::detect(&local)
-         .client
-         .ok_or("Roblox is not installed for this account, so there is nothing to boot.")?;
-
-      progress("starting Roblox");
-      let pid = boot_client(&exe, overlay)?;
-      progress("Roblox started, collecting offsets");
+      let pid = if let Some(pid) = existing {
+         pid
+      } else {
+         let exe = crate::roblox::detect(&local)
+            .client
+            .ok_or("Roblox is not installed for this account, so there is nothing to boot.")?;
+         progress("starting Roblox");
+         boot_client(&exe, overlay)?
+      };
+      progress("collecting offsets from Roblox");
       collect(&host, kit_dir, pid, &entry, progress)?;
       progress("collected offsets");
-      return Ok(describe(&local, Some(pid)));
+      let status = describe(&local, Some(pid));
+      if status.outdated {
+         return Err(
+            "The running Roblox client is not the installed build, or its offsets are incomplete. Close Roblox, then press Update offsets again."
+               .to_string(),
+         );
+      }
+      return Ok(status);
    }
 
    #[cfg(not(windows))]
@@ -259,29 +346,56 @@ mod tests {
       assert_eq!(build_key(0x9368000, 0x4f25c703), "4f25c703-9368000");
    }
 
-   #[test]
-   fn a_format_one_dump_is_outdated() {
-      let folder = scratch("old");
-      fs::write(folder.join("offsets.json"), r#"{"format":1,"client_size":"0x9368000"}"#).unwrap();
-      assert_eq!(cached_route(&folder), Some((1, "0x0".to_string())));
-      assert!(!(cached_route(&folder).is_some_and(|(format, forward)| format >= ROUTE_FORMAT && forward != "0x0")));
+   const KEY: &str = "12345678-1000";
+
+   fn write_dump(folder: &Path, body: &str) {
+      fs::write(folder.join("offsets.json"), body).unwrap();
+   }
+
+   fn complete_dump(format: u64) -> String {
+      format!(
+         r#"{{"format":{format},"client_stamp":"0x12345678","client_size":"0x1000","om_forward_rva":"0x158950","om_clear_rva":"0x19bcd0","visual_engine_rva":"0x8e87878","visual_engine_view_matrix":"0x1b0","client_dll_size":"0x11c0000"}}"#
+      )
    }
 
    #[test]
-   fn a_route_dump_is_current() {
-      let folder = scratch("route");
-      fs::write(
-         folder.join("offsets.json"),
-         r#"{"format":3,"om_forward_rva":"0x158950"}"#,
-      )
-      .unwrap();
-      assert!(cached_route(&folder).is_some_and(|(format, forward)| format >= ROUTE_FORMAT && forward != "0x0"));
+   fn a_format_one_dump_is_outdated() {
+      let folder = scratch("old");
+      write_dump(&folder, r#"{"format":1,"client_size":"0x9368000"}"#);
+      assert_eq!(cached_route(&folder).map(|route| route.format), Some(1));
+      assert!(!route_current(cached_route(&folder).as_ref(), KEY));
+   }
+
+   #[test]
+   fn a_format_four_route_dump_is_outdated() {
+      let folder = scratch("route4");
+      write_dump(&folder, &complete_dump(4));
+      assert!(!route_current(cached_route(&folder).as_ref(), KEY));
+   }
+
+   #[test]
+   fn a_complete_format_five_dump_is_current_only_for_its_build() {
+      let folder = scratch("route5");
+      write_dump(&folder, &complete_dump(5));
+      assert!(route_current(cached_route(&folder).as_ref(), KEY));
+      assert!(!route_current(cached_route(&folder).as_ref(), "deadbeef-1000"));
+   }
+
+   #[test]
+   fn a_dump_without_the_camera_offsets_is_outdated() {
+      let folder = scratch("camera");
+      write_dump(
+         &folder,
+         r#"{"format":5,"client_stamp":"0x12345678","client_size":"0x1000","om_forward_rva":"0x158950","om_clear_rva":"0x19bcd0","visual_engine_rva":"0x0","visual_engine_view_matrix":"0x0","client_dll_size":"0x11c0000"}"#,
+      );
+      assert!(!route_current(cached_route(&folder).as_ref(), KEY));
    }
 
    #[test]
    fn a_missing_entry_is_not_current() {
       let folder = scratch("missing");
       assert_eq!(cached_route(&folder), None);
+      assert!(!route_current(None, KEY));
    }
 
    fn write_pe(path: &Path, magic: u16, size: u32) {

@@ -60,9 +60,15 @@ uniform float RT_Thickness <
 uniform float RT_RayLength <
    ui_type = "slider"; ui_label = "Ray length";
    ui_min = 20.0; ui_max = 4000.0; ui_step = 10.0;
-   ui_tooltip = "Maximum screen-space reflection distance in near-plane units.";
+   ui_tooltip = "Maximum reflection distance in near-plane units.";
    ui_category = "Reflections";
 > = 800.0;
+
+uniform bool RT_WorldCache <
+   ui_label = "World-space off-screen cache (DXR)";
+   ui_tooltip = "Keep persistent 360-degree world-space keyframes, 3D voxels and sky probe in Hardware DXR so reflections work off-screen, behind the camera, and behind objects.";
+   ui_category = "Reflections";
+> = true;
 
 uniform int RT_Steps <
    ui_type = "slider"; ui_label = "Reflection steps";

@@ -1414,6 +1414,11 @@ const char *InteropPresenter::raytracing_status() const
    return raytracingStatus_.c_str();
 }
 
+UINT InteropPresenter::raytracing_keyframes() const
+{
+   return (active_ && raytracing_ && raytracing_->available()) ? raytracing_->active_keyframe_count() : 0u;
+}
+
 bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view)
 {
    if (!active_ || !raytracing_supported() || standalone_.inFlight) return false;
@@ -1467,14 +1472,30 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
    };
    list->ResourceBarrier(4, toInputs);
 
+   float camForward[3] = {
+      -params.currentCamera->back[0],
+      -params.currentCamera->back[1],
+      -params.currentCamera->back[2]};
    RayTracingFrameParams rt{};
    rt.width = width_;
    rt.height = height_;
    rt.camera.invViewProj = params.currentCamera->inv_view_proj;
    rt.camera.viewProj = params.currentCamera->view_proj;
    rt.camera.cameraPosition = params.currentCamera->position;
+   rt.camera.cameraForward = camForward;
    rt.reset = params.reset || !params.mvFrame->previous_valid;
    rt.frameIndex = static_cast<UINT>(standalone_.counter & 0xFFFFFFFFu);
+   if (params.hasRayTracingSettings) {
+      rt.reflectionStrength = params.rtReflectionStrength;
+      rt.roughness = params.rtRoughness;
+      rt.aoRadius = params.rtAoRadius;
+      rt.aoStrength = params.rtAoStrength;
+      rt.giStrength = params.rtGiStrength;
+      rt.temporalBlend = params.rtTemporalBlend;
+      rt.rayLength = params.rtRayLength;
+      rt.aoSamples = params.rtAoSamples;
+      rt.worldCacheEnabled = params.rtWorldCacheEnabled;
+   }
    const bool ran = raytracing_->render(list, standalone_.colour.Get(), kFormat,
       standalone_.depth.Get(), standalone_.mv.Get(), rtOutput_.Get(), rt);
 

@@ -230,6 +230,10 @@ public:
    // Marks the next render as already hardware ray traced so the screen-space
    // fallback effect (PrismShadeRayTracing.fx) is skipped for that frame.
    void set_hardware_raytracing(bool active);
+   // Reads the live PrismShadeRayTracing.fx slider values into a 9-float array:
+   // [reflectionStrength, roughness, aoRadius, aoStrength, giStrength,
+   //  temporalBlend, rayLength, aoSamples, worldCacheEnabled].
+   bool read_raytracing_params(float out9[9]) const;
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    bool uniform_annotations(uint64_t handle, std::vector<MSEffectAnnotationView> *annotations) const;
    bool get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const;

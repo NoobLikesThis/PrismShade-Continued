@@ -138,14 +138,18 @@ void offsets_round_trip(const std::filesystem::path &directory)
    const std::filesystem::path path = directory / L"offsets.json";
    const std::string text =
       "{\n"
-      "  \"format\": 4,\n"
-      "  \"client_size\": \"0x01230000\",\n"
+      "  \"format\": 5,\n"
+      "  \"client_size\": \"0x0a000000\",\n"
       "  \"client_stamp\": \"0x5f000000\",\n"
       "  \"client_base\": \"0x7ff600000000\",\n"
+      "  \"client_dll_size\": \"0x01100000\",\n"
+      "  \"client_dll_stamp\": \"0x5e000000\",\n"
       "  \"dxgi_base\": \"0x7ffa00000000\",\n"
       "  \"dxgi_size\": \"0x00100000\",\n"
+      "  \"dxgi_stamp\": \"0x11111111\",\n"
       "  \"d3d11_base\": \"0x7ff900000000\",\n"
       "  \"d3d11_size\": \"0x00400000\",\n"
+      "  \"d3d11_stamp\": \"0x22222222\",\n"
       "  \"om_anchor_slot\": 53,\n"
       "  \"om_forward_slot\": 33,\n"
       "  \"om_table_object\": \"0x123456789abc\",\n"
@@ -154,7 +158,9 @@ void offsets_round_trip(const std::filesystem::path &directory)
       "  \"present_rva\": \"0x00002030\",\n"
       "  \"swapchain_object\": \"0x11112222\",\n"
       "  \"wrapper_object\": \"0x33334444\",\n"
-      "  \"wrapper_table_rva\": \"0x00055600\"\n"
+      "  \"wrapper_table_rva\": \"0x00055600\",\n"
+      "  \"visual_engine_rva\": \"0x008e87878\",\n"
+      "  \"visual_engine_view_matrix\": \"0x1b0\"\n"
       "}\n";
    {
       std::ofstream stream(path, std::ios::binary | std::ios::trunc);
@@ -168,8 +174,32 @@ void offsets_round_trip(const std::filesystem::path &directory)
    require(dump.omClearRva == 0x000a1b2c, "the clear RVA loads as hex");
    require(dump.omForwardRva == 0x000a1a40, "the forward RVA loads as hex");
    require(dump.omTableObject == 0x123456789abcull, "the table object loads as hex");
-   require(dump.clientSize == 0x01230000ull, "the client size loads as hex");
+   require(dump.clientSize == 0x0a000000ull, "the client size loads as hex");
    require(dump.clientTimestamp == 0x5f000000u, "the client stamp loads as hex");
+   require(dump.format == 5, "the dump format loads");
+   require(dump.clientDllSize == 0x01100000ull, "the client DLL size loads as hex");
+   require(dump.clientDllTimestamp == 0x5e000000u, "the client DLL stamp loads as hex");
+   require(dump.d3d11Timestamp == 0x22222222u, "the d3d11 stamp loads as hex");
+   require(dump.dxgiTimestamp == 0x11111111u, "the dxgi stamp loads as hex");
+   require(dump.visualEngineRva == 0x008e87878ull, "the VisualEngine RVA loads as hex");
+   require(dump.visualEngineViewMatrix == 0x1b0, "the view-matrix offset loads as hex");
+   require(pw::offsets_complete(dump), "a complete format-5 dump is accepted");
+
+   // A dump missing the camera offsets is refused even though it loads.
+   const std::filesystem::path noCamera = directory / L"no-camera.json";
+   {
+      std::ofstream stream(noCamera, std::ios::binary | std::ios::trunc);
+      const char body[] =
+         "{\n  \"format\": 5,\n  \"client_size\": \"0x01230000\",\n"
+         "  \"client_stamp\": \"0x5f000000\",\n  \"client_dll_size\": \"0x01100000\",\n"
+         "  \"client_dll_stamp\": \"0x5e000000\",\n  \"dxgi_size\": \"0x100000\",\n"
+         "  \"d3d11_size\": \"0x400000\",\n  \"d3d11_stamp\": \"0x22222222\",\n"
+         "  \"om_clear_rva\": \"0xa1b2c\",\n  \"om_forward_rva\": \"0xa1a40\"\n}\n";
+      stream.write(body, sizeof(body) - 1);
+   }
+   pw::OffsetDump partial{};
+   require(pw::load_offsets(noCamera, &partial, &error), "a partial dump still loads");
+   require(!pw::offsets_complete(partial), "a dump without camera offsets is refused");
 
    // A file with no OM route recorded still loads, and the slot defaults are the
    // SDK's numbers, not zero.

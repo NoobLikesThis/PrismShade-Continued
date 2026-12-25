@@ -19,28 +19,80 @@ pub struct Install {
 
 const BOOTSTRAPPERS: [&str; 4] = ["Bloxstrap", "Fishstrap", "Froststrap", "Voidstrap"];
 
-fn client_in(folder: &Path) -> Option<PathBuf> {
+fn clients_in(folder: &Path) -> Vec<PathBuf> {
    let versions = folder.join("Versions");
 
-   fs::read_dir(versions)
-      .ok()?
-      .filter_map(Result::ok)
-      .map(|entry| entry.path().join("RobloxPlayerBeta.exe"))
-      .filter(|client| client.is_file())
-      .max_by_key(|client| client.metadata().and_then(|meta| meta.modified()).ok())
+   let mut found: Vec<PathBuf> = fs::read_dir(versions)
+      .map(|entries| {
+         entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path().join("RobloxPlayerBeta.exe"))
+            .filter(|client| client.is_file())
+            .collect()
+      })
+      .unwrap_or_default();
+   found.sort_by_key(|client| {
+      std::cmp::Reverse(client.metadata().and_then(|meta| meta.modified()).ok())
+   });
+   found
 }
 
-// Where Roblox lives under %LOCALAPPDATA%: the official install, or a bootstrapper's own copy.
-pub fn detect(local_app_data: &Path) -> Install {
+fn client_in(folder: &Path) -> Option<PathBuf> {
+   clients_in(folder).into_iter().next()
+}
+
+fn client_modified(client: &Path) -> Option<std::time::SystemTime> {
+   client.metadata().and_then(|meta| meta.modified()).ok()
+}
+
+// Official Roblox changed its install root to Program Files while older copies
+// under %LOCALAPPDATA%\Roblox\Versions were left behind.  Both are scanned so a
+// stale leftover cannot keep the launcher on the previous build after an update.
+fn program_files_roots() -> Vec<PathBuf> {
+   let mut roots = Vec::new();
+   for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+      let Some(base) = std::env::var_os(key) else {
+         continue;
+      };
+      let root = PathBuf::from(base).join("Roblox");
+      if root.is_dir() && !roots.contains(&root) {
+         roots.push(root);
+      }
+   }
+   roots
+}
+
+fn detect_in(local_app_data: &Path, program_roots: &[PathBuf]) -> Install {
    let launchers = BOOTSTRAPPERS
       .iter()
       .map(|name| Launcher { name: (*name).to_string(), found: local_app_data.join(name).is_dir() })
       .collect();
 
-   let client = client_in(&local_app_data.join("Roblox"))
-      .or_else(|| BOOTSTRAPPERS.iter().find_map(|name| client_in(&local_app_data.join(name))));
+   let mut candidates = Vec::new();
+   if let Some(client) = client_in(&local_app_data.join("Roblox")) {
+      candidates.push(client);
+   }
+   for name in BOOTSTRAPPERS {
+      if let Some(client) = client_in(&local_app_data.join(name)) {
+         candidates.push(client);
+      }
+   }
+   for root in program_roots {
+      if let Some(client) = client_in(root) {
+         candidates.push(client);
+      }
+   }
+   let client = candidates
+      .into_iter()
+      .max_by_key(|client| client_modified(client));
 
    Install { client, launchers }
+}
+
+// Where Roblox lives for this account: the newest official install (LocalAppData
+// or Program Files) or a bootstrapper's own copy.
+pub fn detect(local_app_data: &Path) -> Install {
+   detect_in(local_app_data, &program_files_roots())
 }
 
 // The bootstrapper's own executable, which does not always carry the folder's
@@ -87,20 +139,7 @@ pub struct Target {
 }
 
 fn client_versions(folder: &Path) -> Vec<PathBuf> {
-   let versions = folder.join("Versions");
-
-   let mut found: Vec<PathBuf> = fs::read_dir(versions)
-      .map(|entries| {
-         entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path().join("RobloxPlayerBeta.exe"))
-            .filter(|client| client.is_file())
-            .collect()
-      })
-      .unwrap_or_default();
-
-   found.sort_by_key(|client| std::cmp::Reverse(client.metadata().and_then(|meta| meta.modified()).ok()));
-   found
+   clients_in(folder)
 }
 
 fn version_label(client: &Path) -> String {
@@ -111,59 +150,78 @@ fn version_label(client: &Path) -> String {
       .unwrap_or_else(|| "Roblox".to_string())
 }
 
-// Anything under %LOCALAPPDATA% that is either a RobloxPlayerBeta.exe inside a
-// Versions folder, or a `*strap*.exe` inside one of the bootstrapper folders we
-// know by name. The check runs on where the file actually is, not on what a stored
-// setting claims about it, so neither a hand-edited settings file nor a rename can
-// make the launcher start something that is not Roblox.
-pub fn allowed(path: &Path, local_app_data: &Path) -> bool {
+// Anything under %LOCALAPPDATA% or the official Program Files install that is
+// either a RobloxPlayerBeta.exe inside a Versions folder, or a `*strap*.exe`
+// inside one of the bootstrapper folders we know by name. The check runs on
+// where the file actually is, not on what a stored setting claims about it, so
+// neither a hand-edited settings file nor a rename can make the launcher start
+// something that is not Roblox.
+fn allowed_roots(local_app_data: &Path) -> Vec<PathBuf> {
+   let mut roots = vec![local_app_data.join("Roblox")];
+   for name in BOOTSTRAPPERS {
+      roots.push(local_app_data.join(name));
+   }
+   roots.extend(program_files_roots());
+   roots
+}
+
+fn allowed_in(path: &Path, local_app_data: &Path, roots: &[PathBuf]) -> bool {
    let Ok(canonical) = fs::canonicalize(path) else {
       return false;
    };
-   let Ok(root) = fs::canonicalize(local_app_data) else {
-      return false;
-   };
-   if !canonical.starts_with(&root) || !canonical.is_file() {
+   if !canonical.is_file() {
       return false;
    }
-
    let name = canonical
       .file_name()
       .map(|file| file.to_string_lossy().to_ascii_lowercase())
       .unwrap_or_default();
 
-   // Roblox's own layout: <install>/Versions/<version>/RobloxPlayerBeta.exe
+   // Roblox's own layout: <root>/Versions/<version>/RobloxPlayerBeta.exe
    if name == "robloxplayerbeta.exe" {
-      let version_folder = canonical.parent().and_then(Path::parent).and_then(Path::file_name);
-      let versions = version_folder
-         .map(|folder| folder.to_string_lossy().eq_ignore_ascii_case("Versions"))
-         .unwrap_or(false);
-      let install = canonical
-         .parent()
-         .and_then(Path::parent)
-         .and_then(Path::parent)
-         .and_then(Path::file_name)
-         .map(|folder| folder.to_string_lossy().to_ascii_lowercase());
-
-      return versions
-         && install.is_some_and(|folder| folder == "roblox" || BOOTSTRAPPERS.iter().any(|known| known.to_ascii_lowercase() == folder));
+      return roots.iter().any(|root| {
+         let Ok(root) = fs::canonicalize(root) else {
+            return false;
+         };
+         let Ok(relative) = canonical.strip_prefix(&root) else {
+            return false;
+         };
+         let parts: Vec<String> = relative
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+         parts.len() == 3
+            && parts[0] == "versions"
+            && parts[2] == "robloxplayerbeta.exe"
+      });
    }
 
-   // A bootstrapper's own executable, inside its own folder.
+   // A bootstrapper's own executable, directly inside its own folder.
    if !name.ends_with(".exe") || !name.contains("strap") {
       return false;
    }
-
-   canonical.ancestors().skip(1).any(|folder| {
-      folder
-         .file_name()
-         .map(|name| BOOTSTRAPPERS.iter().any(|known| name.to_string_lossy().eq_ignore_ascii_case(known)))
+   let Ok(local) = fs::canonicalize(local_app_data) else {
+      return false;
+   };
+   canonical.starts_with(&local)
+      && canonical
+         .parent()
+         .and_then(Path::file_name)
+         .map(|folder| {
+            BOOTSTRAPPERS
+               .iter()
+               .any(|known| folder.to_string_lossy().eq_ignore_ascii_case(known))
+         })
          .unwrap_or(false)
-   })
+}
+
+pub fn allowed(path: &Path, local_app_data: &Path) -> bool {
+   allowed_in(path, local_app_data, &allowed_roots(local_app_data))
 }
 
 // Every version a person could mean, newest first, bootstrappers before clients.
 pub fn targets(local_app_data: &Path) -> Vec<Target> {
+   let program_roots = program_files_roots();
    let mut out = Vec::new();
 
    for name in BOOTSTRAPPERS {
@@ -195,8 +253,9 @@ pub fn targets(local_app_data: &Path) -> Vec<Target> {
       }
    }
 
+   let roots = allowed_roots(local_app_data);
    for client in client_versions(&local_app_data.join("Roblox")) {
-      if !allowed(&client, local_app_data) {
+      if !allowed_in(&client, local_app_data, &roots) {
          continue;
       }
       out.push(Target {
@@ -205,6 +264,19 @@ pub fn targets(local_app_data: &Path) -> Vec<Target> {
          kind: "client".to_string(),
          detail: "Official install".to_string(),
       });
+   }
+   for root in program_roots {
+      for client in client_versions(&root) {
+         if !allowed_in(&client, local_app_data, &roots) {
+            continue;
+         }
+         out.push(Target {
+            id: client.to_string_lossy().to_string(),
+            label: format!("Roblox {}", version_label(&client)),
+            kind: "client".to_string(),
+            detail: "Official install".to_string(),
+         });
+      }
    }
 
    out
@@ -215,20 +287,34 @@ pub fn targets(local_app_data: &Path) -> Vec<Target> {
 // around it would boot a different Roblox than the one they use.
 //
 // `wanted` is the id from Target, re-checked here: a path that is not a Roblox
-// image under this account's LocalAppData is ignored and the default is used.
+// image under one of the allowed roots is ignored and the default is used.  A
+// stored client target older than the newest detected build is also ignored so
+// a leftover %LOCALAPPDATA% copy cannot keep launching the previous version.
 pub fn launch(local_app_data: &Path, wanted: Option<&str>) -> Result<String, String> {
+   let roots = allowed_roots(local_app_data);
    if let Some(id) = wanted {
       let path = PathBuf::from(id);
-      if allowed(&path, local_app_data) {
-         let label = path
+      if allowed_in(&path, local_app_data, &roots) {
+         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Roblox".to_string());
-         return std::process::Command::new(&path)
-            .current_dir(path.parent().unwrap_or(local_app_data))
-            .spawn()
-            .map(|_| label.trim_end_matches(".exe").to_string())
-            .map_err(|error| format!("could not start {label}: {error}"));
+            .unwrap_or_default();
+         let is_client = name.eq_ignore_ascii_case("RobloxPlayerBeta.exe");
+         let newest = detect(local_app_data).client;
+         let stale = is_client
+            && newest.as_ref().is_some_and(|newest| {
+               newest != &path
+                  && client_modified(&path)
+                     .zip(client_modified(newest))
+                     .is_some_and(|(wanted_time, newest_time)| newest_time > wanted_time)
+            });
+         if !stale {
+            return std::process::Command::new(&path)
+               .current_dir(path.parent().unwrap_or(local_app_data))
+               .spawn()
+               .map(|_| name.trim_end_matches(".exe").to_string())
+               .map_err(|error| format!("could not start {name}: {error}"));
+         }
       }
    }
 
@@ -250,6 +336,21 @@ pub fn launch(local_app_data: &Path, wanted: Option<&str>) -> Result<String, Str
    let install = detect(local_app_data);
    let client = install.client.ok_or("Roblox is not installed where this account keeps it")?;
    std::process::Command::new(&client)
+      .current_dir(client.parent().unwrap_or(local_app_data))
+      .spawn()
+      .map(|_| "Roblox".to_string())
+      .map_err(|error| format!("could not start Roblox: {error}"))
+}
+
+// Opens a place link on the newest installed client directly instead of through
+// the roblox:// protocol handler, whose HKCU command can still point at an older
+// leftover copy after Roblox moves to Program Files.
+pub fn launch_place(local_app_data: &Path, link: &str) -> Result<String, String> {
+   let install = detect(local_app_data);
+   let client = install.client.ok_or("Roblox is not installed where this account keeps it")?;
+   std::process::Command::new(&client)
+      .arg(link)
+      .current_dir(client.parent().unwrap_or(local_app_data))
       .spawn()
       .map(|_| "Roblox".to_string())
       .map_err(|error| format!("could not start Roblox: {error}"))
@@ -270,7 +371,7 @@ mod tests {
 
    #[test]
    fn nothing_installed_finds_nothing() {
-      let install = detect(&scratch("none"));
+      let install = detect_in(&scratch("none"), &[]);
 
       assert!(install.client.is_none());
       assert!(install.launchers.iter().all(|launcher| !launcher.found));
@@ -284,7 +385,7 @@ mod tests {
       fs::create_dir_all(&version).unwrap();
       fs::write(version.join("RobloxPlayerBeta.exe"), b"x").unwrap();
 
-      assert_eq!(detect(&folder).client, Some(version.join("RobloxPlayerBeta.exe")));
+      assert_eq!(detect_in(&folder, &[]).client, Some(version.join("RobloxPlayerBeta.exe")));
    }
 
    #[test]
@@ -294,11 +395,29 @@ mod tests {
       fs::create_dir_all(&version).unwrap();
       fs::write(version.join("RobloxPlayerBeta.exe"), b"x").unwrap();
 
-      let install = detect(&folder);
+      let install = detect_in(&folder, &[]);
 
       assert!(install.client.is_some());
       assert!(install.launchers.iter().any(|launcher| launcher.name == "Fishstrap" && launcher.found));
       assert!(install.launchers.iter().any(|launcher| launcher.name == "Voidstrap" && !launcher.found));
+   }
+
+   #[test]
+   fn a_newer_program_files_install_wins_over_a_local_leftover() {
+      let local = scratch("local-leftover");
+      let program = scratch("program-files");
+      let old = local.join("Roblox").join("Versions").join("version-old");
+      let new = program.join("Versions").join("version-new");
+      fs::create_dir_all(&old).unwrap();
+      fs::create_dir_all(&new).unwrap();
+      fs::write(old.join("RobloxPlayerBeta.exe"), b"old").unwrap();
+      std::thread::sleep(std::time::Duration::from_millis(20));
+      fs::write(new.join("RobloxPlayerBeta.exe"), b"new").unwrap();
+
+      let install = detect_in(&local, std::slice::from_ref(&program));
+      assert_eq!(install.client, Some(new.join("RobloxPlayerBeta.exe")));
+      let roots = vec![local.join("Roblox"), program.clone()];
+      assert!(allowed_in(&new.join("RobloxPlayerBeta.exe"), &local, &roots));
    }
 
    #[test]
