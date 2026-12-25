@@ -8,6 +8,16 @@
 #include <iterator>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace prismshade::menu {
 
 namespace {
@@ -454,13 +464,41 @@ bool load_prefs(const std::filesystem::path &path, Prefs &prefs)
 
 bool save_prefs(const std::filesystem::path &path, const Prefs &prefs)
 {
+   std::error_code dir_error;
+   if (path.has_parent_path()) {
+      std::filesystem::create_directories(path.parent_path(), dir_error);
+   }
+
+   const std::string data = serialize_prefs(prefs);
+
+#ifdef _WIN32
+   std::filesystem::path temp = path;
+   temp += L".tmp";
+   {
+      std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+      if (file) {
+         file.write(data.data(), static_cast<std::streamsize>(data.size()));
+         file.flush();
+         if (file) {
+            file.close();
+            if (MoveFileExW(temp.c_str(), path.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+               return true;
+            }
+         }
+      }
+      std::error_code remove_error;
+      std::filesystem::remove(temp, remove_error);
+   }
+#endif
+
    std::ofstream file(path, std::ios::binary | std::ios::trunc);
 
    if (!file) {
       return false;
    }
 
-   file << serialize_prefs(prefs);
+   file.write(data.data(), static_cast<std::streamsize>(data.size()));
 
    return static_cast<bool>(file);
 }

@@ -3,14 +3,17 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
 #include "MSEffectCompiler.h"
+#include "MSEffectPatch.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
 #include <memory>
 #include <new>
 #include <process.h>
@@ -207,7 +210,36 @@ void compile_into(const MSEffectCompileRequest &request, MSEffectCompileResult &
       "#define tex2Dgather2 tex2DgatherB\n"
       "#define tex2Dgather3 tex2DgatherA\n");
 
-   bool preprocessed = preprocessor.append_file(request.source_file);
+   // Apply verified engine patches in memory when the file matches an upstream
+   // community effect (leaving the .fx file on disk completely untouched).
+   bool preprocessed = false;
+   {
+      std::ifstream stream(request.source_file, std::ios::binary);
+      if (stream.good()) {
+         std::string raw((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+         unsigned char *patched = nullptr;
+         std::size_t patched_length = 0;
+         const MSEffectPatchResult patch_result = ms_effect_patch(
+            reinterpret_cast<const unsigned char *>(raw.data()), raw.size(),
+            &patched, &patched_length);
+         if (patch_result == MS_EFFECT_PATCH_APPLIED && patched != nullptr) {
+            std::string changed(reinterpret_cast<const char *>(patched), patched_length);
+            std::free(patched);
+            changed.push_back('\n');
+            if (changed.compare(0, 3, "\xEF\xBB\xBF") == 0) {
+               changed.erase(0, 3);
+            }
+            preprocessed = preprocessor.append_string(std::move(changed), request.source_file);
+         } else {
+            if (patched != nullptr) {
+               std::free(patched);
+            }
+            preprocessed = preprocessor.append_file(request.source_file);
+         }
+      } else {
+         preprocessed = preprocessor.append_file(request.source_file);
+      }
+   }
 
    append_error(result.errors, preprocessor.errors());
    if (!preprocessed && result.errors.empty()) {

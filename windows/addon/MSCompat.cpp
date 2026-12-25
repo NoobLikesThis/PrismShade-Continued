@@ -841,6 +841,126 @@ bool effect_runtime::get_texture_binding(effect_texture_variable, resource_view 
    return false;
 }
 
+bool is_non_preset_ini_name(const std::wstring &name) {
+   return _wcsicmp(name.c_str(), L"PrismShade.ini") == 0
+       || _wcsicmp(name.c_str(), L"PrismShadeEngine.ini") == 0
+       || _wcsicmp(name.c_str(), L"PrismShadeEngine2.ini") == 0
+       || _wcsicmp(name.c_str(), L"Session.ini") == 0;
+}
+
+std::wstring normalized_path_string(const std::filesystem::path &path) {
+   std::wstring text = path.lexically_normal().wstring();
+   for (wchar_t &ch : text) {
+      if (ch == L'/') ch = L'\\';
+   }
+   while (text.size() > 3 && text.back() == L'\\') {
+      text.pop_back();
+   }
+   return text;
+}
+
+bool same_path_ci(const std::filesystem::path &left, const std::filesystem::path &right) {
+   const std::wstring a = normalized_path_string(left);
+   const std::wstring b = normalized_path_string(right);
+   return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+bool managed_kit_profile_root(const std::filesystem::path &kit_dir, std::filesystem::path &profile_root) {
+   wchar_t local_appdata[32768]{};
+   const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata,
+      static_cast<DWORD>(std::size(local_appdata)));
+   if (length == 0 || length >= std::size(local_appdata)) {
+      return false;
+   }
+   const std::filesystem::path root = std::filesystem::path(local_appdata) / L"PrismShade";
+   if (!same_path_ci(kit_dir, root / L"kit")) {
+      return false;
+   }
+   profile_root = root;
+   return true;
+}
+
+std::string format_engine_preset_path(const std::filesystem::path &kit_dir, const std::filesystem::path &preset_path) {
+   const std::wstring kit_norm = normalized_path_string(kit_dir);
+   const std::wstring preset_norm = normalized_path_string(preset_path);
+   if (!kit_norm.empty() && preset_norm.size() > kit_norm.size() + 1
+       && _wcsnicmp(preset_norm.c_str(), kit_norm.c_str(), kit_norm.size()) == 0
+       && preset_norm[kit_norm.size()] == L'\\') {
+      const std::filesystem::path relative(preset_norm.substr(kit_norm.size() + 1));
+      std::string rel = relative.u8string();
+      std::replace(rel.begin(), rel.end(), '/', '\\');
+      return ".\\" + rel;
+   }
+   return preset_path.u8string();
+}
+
+void write_text_atomic(const std::filesystem::path &dst, const std::string &content) {
+   std::filesystem::path temp = dst;
+   temp += L".tmp";
+   {
+      std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+      if (!out) return;
+      out.write(content.data(), static_cast<std::streamsize>(content.size()));
+      out.flush();
+      if (!out) return;
+   }
+   if (MoveFileExW(temp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+      std::error_code ec;
+      std::filesystem::remove(temp, ec);
+      std::ofstream fallback(dst, std::ios::binary | std::ios::trunc);
+      if (fallback) fallback.write(content.data(), static_cast<std::streamsize>(content.size()));
+   }
+}
+
+void copy_file_atomic(const std::filesystem::path &src, const std::filesystem::path &dst) {
+   if (same_path_ci(src, dst)) return;
+   std::filesystem::path temp = dst;
+   temp += L".tmp";
+   std::error_code ec;
+   if (std::filesystem::copy_file(src, temp, std::filesystem::copy_options::overwrite_existing, ec) && !ec) {
+      if (MoveFileExW(temp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+         return;
+      }
+      std::filesystem::remove(temp, ec);
+   }
+   std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing, ec);
+}
+
+void persist_active_preset(const std::filesystem::path &preset_path, bool update_selection) {
+   if (preset_path.empty()) return;
+   const std::filesystem::path &config_path = host().config_path;
+   if (config_path.empty()) return;
+
+   const std::filesystem::path kit_dir = config_path.parent_path();
+   if (update_selection) {
+      const std::string formatted = format_engine_preset_path(kit_dir, preset_path);
+      prism::set_config_value(nullptr, "GENERAL", "PresetPath", formatted.c_str());
+   }
+
+   // Mirror preset selection and saved preset edits straight into the persistent
+   // profile store when running from the managed kit, so crashes, force-closes,
+   // and rebuilds never lose the chosen preset or its tweaked values.
+   std::filesystem::path profile_root;
+   if (!managed_kit_profile_root(kit_dir, profile_root)) {
+      return;
+   }
+   const std::wstring filename = preset_path.filename().wstring();
+   const std::wstring ext = preset_path.extension().wstring();
+   if (filename.empty() || _wcsicmp(ext.c_str(), L".ini") != 0 || is_non_preset_ini_name(filename)) {
+      return;
+   }
+
+   const std::filesystem::path store = profile_root / L"presets";
+   std::error_code ec;
+   std::filesystem::create_directories(store, ec);
+   if (std::filesystem::is_regular_file(preset_path, ec) && !ec) {
+      copy_file_atomic(preset_path, store / filename);
+   }
+   if (update_selection) {
+      write_text_atomic(store / L"preset-path.txt", preset_path.filename().u8string() + "\n");
+   }
+}
+
 bool effect_runtime::get_current_preset_path(char *path, std::size_t *size) {
    if (host().runtime == nullptr) {
       return false;
@@ -857,7 +977,10 @@ void effect_runtime::set_current_preset_path(const char *path) {
    }
 
    std::string errors;
-   host().runtime->load_preset(std::filesystem::u8path(path), &errors);
+   const std::filesystem::path target = std::filesystem::u8path(path);
+   if (host().runtime->load_preset(target, &errors)) {
+      persist_active_preset(target, true);
+   }
    // Fast startup only compiles the active preset's effects; switching preset
    // has to ask the loader to compile the newly named ones.
    if (host().runtime->settings().skip_loading_disabled_effects) {
@@ -871,7 +994,10 @@ void effect_runtime::save_current_preset() {
    }
 
    std::string errors;
-   host().runtime->save_preset(host().runtime->preset_path(), &errors);
+   const std::filesystem::path active = host().runtime->preset_path();
+   if (host().runtime->save_preset(active, &errors)) {
+      persist_active_preset(active, false);
+   }
 }
 
 void effect_runtime::reload_effect_next_frame(const effect_technique *) {

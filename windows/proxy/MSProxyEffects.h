@@ -49,6 +49,10 @@ int proxy_effects_render_scene(void *colour, void *depth, void *motion, std::uin
 bool proxy_effects_uses_depth();
 // True while an enabled effect samples the MOTION semantic.
 bool proxy_effects_uses_motion();
+// Bitmask of Hardware DXR layers consumed by enabled effects (1=RAYTRACE, 2=RAYTRACE_GI).
+std::uint32_t proxy_effects_uses_raytrace_mask();
+// True while an enabled effect samples RAYTRACE or RAYTRACE_GI.
+bool proxy_effects_uses_raytrace();
 
 // The add-on's under-UI preference, forwarded from PrismShadeMenuUnderUiEnabled
 // when the add-on is loaded and it exports the getter; false otherwise.

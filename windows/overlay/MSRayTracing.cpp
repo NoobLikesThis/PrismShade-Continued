@@ -13,14 +13,17 @@ namespace prismshade::windows {
 
 namespace {
 
-// Shader-visible CBV_SRV_UAV descriptor heap layout (36 slots):
-//   0..13  DXR SRV table (t0..t13): Colour, Depth, Motion, TLAS, SkyProbe, VoxelGrid, KeyframeColours[0..7]
+// Shader-visible CBV_SRV_UAV descriptor heap layout (52 slots per frame):
+//   0..13  DXR SRV table (t0..t13): Colour, Depth, Motion, TLAS, SkyProbeResolved, VoxelGrid, KeyframeColours[0..7]
 //   14..15 DXR UAV table (u0..u1):  RawRefl, RawGiAo
-//   16..23 Compute SRV table (t0..t7): Colour, Depth, Motion, RawRefl, RawGiAo, HistReflR, HistGiAoR, PrevDepthR
-//   24..27 Compute UAV table A (u0..u3): LiveVertex, LiveIndex, SkyProbeUav, VoxelGridUav
-//   28..31 Compute UAV table B (u0..u3): OutputUav, HistReflW, HistGiAoW, PrevDepthW
-//   32..35 Compute UAV table C (u0..u3): KeyframeCopyDestUav, (pad x3)
-constexpr UINT kDescriptorCount = 36;
+//   16..23 Compute SRV table A (t0..t7): Colour, Depth, Motion, RawRefl, RawGiAo, HistReflR, HistGiAoR, PrevDepthR
+//   24..28 Compute UAV table A (u0..u4): LiveVertex, LiveIndex, SkyProbeUav, VoxelGridUav, (pad)
+//   29..33 Compute UAV table B (u0..u4): OutputUav, HistReflW, HistGiAoW, PrevDepthW, GiAoLayerOut
+//   34..38 Compute UAV table C (u0..u4): KeyframeCopyDestUav, (pad x4)
+//   39..43 Compute UAV table D (u0..u4): SkyProbeResolvedUav, (pad x4)
+//   44..51 Compute SRV table B (t0..t7): Colour, Depth, Motion, SkyProbeRaw, (pad x4)
+constexpr UINT kDescriptorsPerFrame = 52;
+constexpr UINT kDescriptorCount = kDescriptorsPerFrame * RayTracingRenderer::kUploadFrames;
 constexpr UINT kSlotRtSrvBase = 0;
 constexpr UINT kSlotRtColour = 0;
 constexpr UINT kSlotRtDepth = 1;
@@ -49,18 +52,23 @@ constexpr UINT kSlotCsIndexUav = 25;
 constexpr UINT kSlotCsSkyProbeUav = 26;
 constexpr UINT kSlotCsVoxelGridUav = 27;
 
-constexpr UINT kSlotCsUavDenoiseBase = 28;
-constexpr UINT kSlotCsOutputUav = 28;
-constexpr UINT kSlotCsHistReflW = 29;
-constexpr UINT kSlotCsHistGiAoW = 30;
-constexpr UINT kSlotCsPrevDepthW = 31;
+constexpr UINT kSlotCsUavDenoiseBase = 29;
+constexpr UINT kSlotCsOutputUav = 29;
+constexpr UINT kSlotCsHistReflW = 30;
+constexpr UINT kSlotCsHistGiAoW = 31;
+constexpr UINT kSlotCsPrevDepthW = 32;
+constexpr UINT kSlotCsGiOutUav = 33;
 
-constexpr UINT kSlotCsUavCopyBase = 32;
-constexpr UINT kSlotCsKeyframeCopyUav = 32;
+constexpr UINT kSlotCsUavCopyBase = 34;
+constexpr UINT kSlotCsKeyframeCopyUav = 34;
 
-constexpr UINT kShaderTableRecordSize = 64;
-constexpr UINT kMaxGridWidth = 480;
-constexpr UINT kMaxGridHeight = 270;
+constexpr UINT kSlotCsUavSkyResolveBase = 39;
+constexpr UINT kSlotCsSrvSkyResolveBase = 44;
+
+// 320x180 world-space depth mesh: 2.25x faster BLAS builds and smaller L2 BVH
+// footprint while shading still samples full-res ColourTex / half-res keyframes.
+constexpr UINT kMaxGridWidth = 320;
+constexpr UINT kMaxGridHeight = 180;
 constexpr UINT kSkyProbeSize = 256;
 constexpr UINT kVoxelX = 64;
 constexpr UINT kVoxelY = 32;
@@ -210,9 +218,9 @@ void BuildIndices(uint3 id : SV_DispatchThreadID)
         float w11 = 1.0 / d11;
         float minView = min(min(w00, w10), min(w01, w11));
         float maxView = max(max(w00, w10), max(w01, w11));
-        // Tight discontinuity cutoff prevents stretched rubber-sheet triangles
-        // between avatars/pillars and background walls.
-        valid = maxView <= minView * 1.18 + 0.80;
+        // Tight discontinuity cutoff eliminates rubber-sheet vertical ribbons
+        // connecting foreground avatars/hair/limbs to background walls and floor.
+        valid = maxView <= minView * 1.05 + 0.08;
     }
     if (valid)
     {
@@ -254,13 +262,14 @@ void ClearWorldCache(uint3 id : SV_DispatchThreadID)
 [numthreads(8, 8, 1)]
 void UpdateSkyProbe(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= 64 || id.y >= 36) return;
+    if (id.x >= 96 || id.y >= 54) return;
     float2 jitter = frac(float2(rtParams2.w * 0.754877, rtParams2.w * 0.569840));
-    float2 uv = (float2(id.xy) + jitter) / float2(64.0, 36.0);
+    float2 uv = (float2(id.xy) + jitter) / float2(96.0, 54.0);
     int2 dims = int2(screenParams.x, screenParams.y);
     int2 pix = clamp(int2(uv * screenParams.xy), int2(0, 0), dims - 1);
     float d = raw_depth_at(pix, dims);
-    if (d > 1e-6) return;
+    // Capture infinite reverse-Z sky (d == 0) and far skybox/atmosphere domes (>5000 studs).
+    if (d > 2e-5) return;
 
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float4 farH = mul_rows(invVP0, invVP1, invVP2, invVP3, float4(ndc, 0.0, 1.0));
@@ -281,11 +290,21 @@ void UpdateSkyProbe(uint3 id : SV_DispatchThreadID)
         {
             int2 tp = clamp(center + int2(ox, oy), int2(0, 0), int2((int)skySize - 1, (int)skySize - 1));
             float4 prev = SkyProbeUav[tp];
-            float weight = (ox == 0 && oy == 0) ? 0.30 : (prev.a < 0.25 ? 0.20 : 0.04);
-            float3 prevCol = prev.a > 0.001 ? (prev.rgb / prev.a) : col;
-            float nextA = saturate(prev.a + weight * (1.0 - prev.a) + 0.15);
-            float3 nextCol = lerp(prevCol, col, weight);
-            SkyProbeUav[tp] = float4(nextCol * nextA, nextA);
+            bool isCenter = (ox == 0 && oy == 0);
+            if (prev.a < 0.05)
+            {
+                // Seed immediately on frame 0 so sky reflections never fade up from black.
+                float seedA = isCenter ? 1.0 : 0.70;
+                SkyProbeUav[tp] = float4(col * seedA, seedA);
+            }
+            else
+            {
+                float weight = isCenter ? 0.25 : (prev.a < 0.50 ? 0.18 : 0.05);
+                float3 prevCol = prev.rgb / max(prev.a, 0.001);
+                float nextA = saturate(prev.a + weight * (1.0 - prev.a) + (isCenter ? 0.20 : 0.08));
+                float3 nextCol = lerp(prevCol, col, weight);
+                SkyProbeUav[tp] = float4(nextCol * nextA, nextA);
+            }
         }
     }
 }
@@ -346,24 +365,15 @@ void ScrollClearVoxels(uint3 id : SV_DispatchThreadID)
 }
 )";
 
-// Separate source for CopyKeyframeColour & DenoiseAndComposite so u0..u3 can
-// hold RWTexture2D<float4> / RWTexture2D<float> cleanly without UAV register
-// type conflicts with RWStructuredBuffer.
-const char *kDenoiseAndCopySource = R"(
+// Separate lightweight shaders using u0 = RWTexture2D<float4>:
+//   1. CopyKeyframeColour: captures half-res colour for persistent keyframes.
+//   2. CompleteSkyProbe: fills unobserved upper-sky / behind-camera directions in
+//      the 256x256 360-degree octahedral sky probe seamlessly from observed sky
+//      (with zero top-of-frustum cutoff and zero fake sky in closed indoor rooms).
+const char *kCopyKeyframeSource = R"(
 Texture2D<float4> ColourTex : register(t0);
-Texture2D<float> DepthTex : register(t1);
-Texture2D<float2> MotionTex : register(t2);
-Texture2D<float4> RawReflTex : register(t3);
-Texture2D<float4> RawGiAoTex : register(t4);
-Texture2D<float4> HistReflRead : register(t5);
-Texture2D<float4> HistGiAoRead : register(t6);
-Texture2D<float> PrevDepthRead : register(t7);
-
+Texture2D<float4> SkyProbeRaw : register(t3);
 RWTexture2D<float4> OutputUav : register(u0);
-RWTexture2D<float4> HistReflWrite : register(u1);
-RWTexture2D<float4> HistGiAoWrite : register(u2);
-RWTexture2D<float> PrevDepthWrite : register(u3);
-
 SamplerState LinearSampler : register(s0);
 
 cbuffer FrameParams : register(b0)
@@ -386,50 +396,46 @@ cbuffer FrameParams : register(b0)
     float4 cacheParams;
 };
 
-float4 mul_rows(float4 r0, float4 r1, float4 r2, float4 r3, float4 v)
+float2 oct_encode_sky(float3 dir)
 {
-    return float4(dot(r0, v), dot(r1, v), dot(r2, v), dot(r3, v));
+    float3 n = normalize(dir);
+    n /= (abs(n.x) + abs(n.y) + abs(n.z) + 1e-6);
+    float2 p = n.xz;
+    if (n.y < 0.0)
+    {
+        float2 s = float2(p.x >= 0.0 ? 1.0 : -1.0, p.y >= 0.0 ? 1.0 : -1.0);
+        p = (1.0 - abs(p.yx)) * s;
+    }
+    return p * 0.5 + 0.5;
 }
 
-float raw_depth_at(int2 pixel, int2 limit)
+float3 oct_decode_sky(float2 uv)
 {
-    int2 p = clamp(pixel, int2(0, 0), limit - 1);
-    float d = DepthTex.Load(int3(p, 0));
-    if (!(d == d) || abs(d) > 1000.0) return 0.0;
-    return d;
+    float2 p = uv * 2.0 - 1.0;
+    float3 n = float3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y);
+    if (n.y < 0.0)
+    {
+        float2 s = float2(n.x >= 0.0 ? 1.0 : -1.0, n.z >= 0.0 ? 1.0 : -1.0);
+        n.xz = (1.0 - abs(n.zx)) * s;
+    }
+    return normalize(n);
 }
 
-float3 unproject(float2 uv, float depth)
+float4 sample_arc(float2 az, float2 azPerp, float elev, float spread)
 {
-    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    float4 h = mul_rows(invVP0, invVP1, invVP2, invVP3, float4(ndc, depth, 1.0));
-    if (!(h.w > 1e-6) || !(h.w < 1e6)) return float3(0.0, 0.0, 0.0);
-    return h.xyz / h.w;
-}
-
-float3 fast_normal(int2 pixel, float2 uv, float depth, float3 world, float3 viewDir, int2 limit)
-{
-    float2 texel = screenParams.zw;
-    float dL = raw_depth_at(pixel + int2(-1, 0), limit);
-    float dR = raw_depth_at(pixel + int2(1, 0), limit);
-    float dU = raw_depth_at(pixel + int2(0, -1), limit);
-    float dD = raw_depth_at(pixel + int2(0, 1), limit);
-    float3 pL = dL > 1e-6 ? unproject(uv - float2(texel.x, 0.0), dL) : world;
-    float3 pR = dR > 1e-6 ? unproject(uv + float2(texel.x, 0.0), dR) : world;
-    float3 pU = dU > 1e-6 ? unproject(uv - float2(0.0, texel.y), dU) : world;
-    float3 pD = dD > 1e-6 ? unproject(uv + float2(0.0, texel.y), dD) : world;
-    float3 dxL = world - pL;
-    float3 dxR = pR - world;
-    float3 dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
-    float3 dyU = world - pU;
-    float3 dyD = pD - world;
-    float3 dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
-    float3 n = cross(dy, dx);
-    float len = length(n);
-    if (len < 1e-6) return viewDir;
-    n /= len;
-    if (dot(n, viewDir) < 0.0) n = -n;
-    return n;
+    float e = clamp(elev, -0.05, 0.995);
+    float r = sqrt(max(0.0, 1.0 - e * e));
+    float2 aL = normalize(az - azPerp * spread);
+    float2 aR = normalize(az + azPerp * spread);
+    float4 sC = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(az.x * r, e, az.y * r)), 0);
+    float4 sL = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(aL.x * r, e, aL.y * r)), 0);
+    float4 sR = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(aR.x * r, e, aR.y * r)), 0);
+    float3 col = float3(0.0, 0.0, 0.0);
+    float w = 0.0;
+    if (sC.a > 0.04) { col += (sC.rgb / max(sC.a, 1e-4)) * (sC.a * 0.50); w += sC.a * 0.50; }
+    if (sL.a > 0.04) { col += (sL.rgb / max(sL.a, 1e-4)) * (sL.a * 0.25); w += sL.a * 0.25; }
+    if (sR.a > 0.04) { col += (sR.rgb / max(sR.a, 1e-4)) * (sR.a * 0.25); w += sR.a * 0.25; }
+    return (w > 1e-4) ? float4(col / w, w) : float4(0.0, 0.0, 0.0, 0.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -443,129 +449,184 @@ void CopyKeyframeColour(uint3 id : SV_DispatchThreadID)
 }
 
 [numthreads(8, 8, 1)]
-void DenoiseAndComposite(uint3 id : SV_DispatchThreadID)
+void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
 {
-    int2 dims = int2(screenParams.x, screenParams.y);
-    if ((int)id.x >= dims.x || (int)id.y >= dims.y) return;
-    int2 pixel = int2(id.xy);
-    float2 uv = (float2(pixel) + 0.5) * screenParams.zw;
+    uint skySize = (uint)cacheParams.z;
+    if (id.x >= skySize || id.y >= skySize) return;
 
-    float3 base = ColourTex.Load(int3(pixel, 0)).rgb;
-    float depth = raw_depth_at(pixel, dims);
-    PrevDepthWrite[pixel] = depth;
-
-    if (depth <= 1e-6)
+    float2 uv = (float2(id.xy) + 0.5) / (float)skySize;
+    float4 direct = SkyProbeRaw.Load(int3(id.xy, 0));
+    if (direct.a >= 0.85)
     {
-        OutputUav[pixel] = float4(base, 1.0);
-        HistReflWrite[pixel] = float4(0.0, 0.0, 0.0, 0.0);
-        HistGiAoWrite[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+        OutputUav[id.xy] = float4(direct.rgb / direct.a, 1.0);
         return;
     }
 
-    float3 world = unproject(uv, depth);
-    float3 viewDir = cameraPos.xyz - world;
-    float viewLen = length(viewDir);
-    if (viewLen > 1e-5) viewDir /= viewLen;
-    else viewDir = float3(0.0, 0.0, 1.0);
-    float3 n0 = fast_normal(pixel, uv, depth, world, viewDir, dims);
-
-    // 1. 3x3 edge-aware bilateral spatial filter on demodulated RT buffers +
-    //    local min/max bounds for temporal variance clamping (zero base blur!).
-    float4 centerRefl = RawReflTex.Load(int3(pixel, 0));
-    float4 centerGiAo = RawGiAoTex.Load(int3(pixel, 0));
-    float4 sumRefl = centerRefl;
-    float4 sumGiAo = centerGiAo;
-    float wSum = 1.0;
-
-    float3 minRefl = centerRefl.rgb;
-    float3 maxRefl = centerRefl.rgb;
-    float4 minGiAo = centerGiAo;
-    float4 maxGiAo = centerGiAo;
-
-    float roughness = saturate(rtParams.y);
-    float spatialScale = lerp(0.35, 1.0, saturate(roughness * 2.5));
-
-    [unroll]
-    for (int oy = -1; oy <= 1; ++oy)
+    // Close tiny 1-texel sampling pinholes inside observed sky without blurring stars.
+    if (direct.a < 0.20)
     {
-        [unroll]
-        for (int ox = -1; ox <= 1; ++ox)
+        float4 filtered = SkyProbeRaw.SampleLevel(LinearSampler, uv, 0);
+        if (filtered.a > direct.a) direct = filtered;
+        if (direct.a >= 0.85)
         {
-            if (ox == 0 && oy == 0) continue;
-            int2 np = clamp(pixel + int2(ox, oy), int2(0, 0), dims - 1);
-            float nd = raw_depth_at(np, dims);
-            if (nd <= 1e-6) continue;
-            float relDepthDiff = abs(nd - depth) / max(depth, 1e-5);
-            if (relDepthDiff > 0.06) continue;
-
-            float4 r = RawReflTex.Load(int3(np, 0));
-            float4 g = RawGiAoTex.Load(int3(np, 0));
-            minRefl = min(minRefl, r.rgb);
-            maxRefl = max(maxRefl, r.rgb);
-            minGiAo = min(minGiAo, g);
-            maxGiAo = max(maxGiAo, g);
-
-            float w = exp(-relDepthDiff * 35.0) * ((ox == 0 || oy == 0) ? 0.65 : 0.40) * spatialScale;
-            sumRefl += r * w;
-            sumGiAo += g * w;
-            wSum += w;
+            OutputUav[id.xy] = float4(direct.rgb / direct.a, 1.0);
+            return;
         }
     }
 
-    float4 filtRefl = sumRefl / wSum;
-    float4 filtGiAo = sumGiAo / wSum;
+    float3 dir = oct_decode_sky(uv);
+    float2 horiz = dir.xz;
+    float azLen = length(horiz);
+    float2 az = (azLen > 1e-4) ? (horiz / azLen) : float2(0.0, -1.0);
+    float2 azPerp = float2(-az.y, az.x);
+    float targetE = max(dir.y, 0.02);
 
-    // 2. Motion-vector temporal accumulation on RT buffers only (with
-    //    disocclusion test + neighborhood clamping so moving avatars don't ghost).
-    float4 finalRefl = filtRefl;
-    float4 finalGiAo = filtGiAo;
-    if (rtParams2.z < 0.5 && rtParams2.y > 0.001)
+    // Step A: Walk downward along the exact same azimuth from targetE to find the
+    // highest observed sky band right below this direction (eliminates top-of-frustum
+    // cutoff with exact value continuity and zero vertical star streaking).
+    bool foundAz = false;
+    float3 azCol = float3(0.0, 0.0, 0.0);
+    float azE = targetE;
+    if (azLen > 0.04)
     {
-        float2 motion = MotionTex.Load(int3(pixel, 0)).xy;
-        if (!(motion.x == motion.x) || !(motion.y == motion.y)) motion = float2(0.0, 0.0);
-        float2 prevUV = uv + motion;
-        if (prevUV.x >= 0.0 && prevUV.x <= 1.0 && prevUV.y >= 0.0 && prevUV.y <= 1.0)
+        static const float kDownSteps[10] = {
+            0.025, 0.055, 0.095, 0.145, 0.21, 0.29, 0.38, 0.50, 0.65, 0.82
+        };
+        [loop]
+        for (int s = 0; s < 10; ++s)
         {
-            float prevD = PrevDepthRead.SampleLevel(LinearSampler, prevUV, 0);
-            float depthMatch = abs(prevD - depth) / max(depth, 1e-5);
-            if (prevD > 1e-6 && depthMatch < 0.12)
+            float e = targetE - kDownSteps[s];
+            if (e < 0.015) break;
+            float spread = lerp(0.08, 0.24, saturate((targetE - e) * 2.2));
+            float4 tap = sample_arc(az, azPerp, e, spread);
+            if (tap.a > 0.10)
             {
-                float4 hRefl = HistReflRead.SampleLevel(LinearSampler, prevUV, 0);
-                float4 hGiAo = HistGiAoRead.SampleLevel(LinearSampler, prevUV, 0);
-                if (hRefl.r == hRefl.r && hGiAo.r == hGiAo.r)
+                azCol = tap.rgb;
+                azE = e;
+                // Gently blend one band slightly lower if observed for C1 smoothness.
+                float e2 = max(0.015, e - 0.045);
+                float4 tap2 = sample_arc(az, azPerp, e2, spread + 0.05);
+                if (tap2.a > 0.10)
                 {
-                    float3 padR = max((maxRefl - minRefl) * 0.25, float3(0.03, 0.03, 0.03));
-                    float4 padG = max((maxGiAo - minGiAo) * 0.25, float4(0.03, 0.03, 0.03, 0.05));
-                    float3 clampedRefl = clamp(hRefl.rgb, minRefl - padR, maxRefl + padR);
-                    float4 clampedGiAo = clamp(hGiAo, minGiAo - padG, maxGiAo + padG);
-                    float motionAtten = saturate(1.0 - length(motion) * 3.5);
-                    float blend = saturate(rtParams2.y) * motionAtten * saturate(1.0 - depthMatch * 6.0);
-                    finalRefl.rgb = lerp(filtRefl.rgb, clampedRefl, blend);
-                    finalRefl.a = lerp(filtRefl.a, hRefl.a, blend);
-                    finalGiAo = lerp(filtGiAo, clampedGiAo, blend);
+                    azCol = lerp(azCol, tap2.rgb, 0.22);
+                }
+                foundAz = true;
+                break;
+            }
+        }
+        // If blocked below (e.g. horizon ray behind a building), look slightly upward.
+        if (!foundAz && targetE < 0.55)
+        {
+            static const float kUpSteps[5] = { 0.05, 0.12, 0.22, 0.34, 0.48 };
+            [loop]
+            for (int u = 0; u < 5; ++u)
+            {
+                float e = targetE + kUpSteps[u];
+                if (e > 0.85) break;
+                float4 tap = sample_arc(az, azPerp, e, 0.14);
+                if (tap.a > 0.10)
+                {
+                    azCol = tap.rgb;
+                    azE = e;
+                    foundAz = true;
+                    break;
                 }
             }
         }
     }
 
-    HistReflWrite[pixel] = max(finalRefl, float4(0.0, 0.0, 0.0, 0.0));
-    HistGiAoWrite[pixel] = max(finalGiAo, float4(0.0, 0.0, 0.0, 0.0));
+    // Step B: 12-azimuth hemisphere ring fallback (used for behind-camera directions,
+    // building-occluded azimuths, and smoothly blended near the zenith pole so there
+    // is zero radial pinch at dir.y -> 1.0).
+    float poleBlend = smoothstep(0.70, 0.96, dir.y);
+    bool needRing = (!foundAz) || (poleBlend > 0.001);
+    bool foundRing = false;
+    float3 ringCol = float3(0.0, 0.0, 0.0);
+    float ringE = 0.25;
+    if (needRing)
+    {
+        static const float2 kRingAz[12] = {
+            float2( 1.000000,  0.000000), float2( 0.866025,  0.500000), float2( 0.500000,  0.866025),
+            float2( 0.000000,  1.000000), float2(-0.500000,  0.866025), float2(-0.866025,  0.500000),
+            float2(-1.000000,  0.000000), float2(-0.866025, -0.500000), float2(-0.500000, -0.866025),
+            float2( 0.000000, -1.000000), float2( 0.500000, -0.866025), float2( 0.866025, -0.500000)
+        };
+        static const float kRingElev[4] = { 0.45, 0.28, 0.15, 0.05 };
+        float3 colSum = float3(0.0, 0.0, 0.0);
+        float eSum = 0.0;
+        float wSum = 0.0;
+        float desiredE = min(targetE, 0.50);
+        [loop]
+        for (int ei = 0; ei < 4; ++ei)
+        {
+            float e = kRingElev[ei];
+            float r = sqrt(max(0.0, 1.0 - e * e));
+            float elevW = exp(-abs(e - desiredE) * 3.2);
+            [unroll]
+            for (int ai = 0; ai < 12; ++ai)
+            {
+                float2 ra = kRingAz[ai];
+                float4 s = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(ra.x * r, e, ra.y * r)), 0);
+                if (s.a > 0.04)
+                {
+                    float azMatch = saturate(dot(ra, az) * 0.5 + 0.5);
+                    float azW = lerp(0.18 + 0.82 * (azMatch * azMatch), 1.0, poleBlend);
+                    float w = s.a * elevW * azW;
+                    colSum += (s.rgb / max(s.a, 1e-4)) * w;
+                    eSum += e * w;
+                    wSum += w;
+                }
+            }
+        }
+        if (wSum > 1e-4)
+        {
+            ringCol = colSum / wSum;
+            ringE = eSum / wSum;
+            foundRing = true;
+        }
+    }
 
-    // 3. Physical energy-conserving composite onto razor-sharp live base colour.
-    float ndv = saturate(dot(n0, viewDir));
-    float F0 = lerp(0.04, 0.20, saturate(1.0 - roughness));
-    float fresnel = F0 + (1.0 - F0) * pow(1.0 - ndv, 5.0);
-    float roughFade = saturate(1.0 - roughness * 0.65);
-    float reflStrength = max(0.0, rtParams.x);
-    float reflWeight = saturate(fresnel * reflStrength * roughFade * saturate(finalRefl.a));
-    // Allow strong mirror reflections when reflectionStrength > 1 without clipping to white.
-    reflWeight = min(reflWeight, 0.94);
+    if (!foundAz && !foundRing)
+    {
+        // Zero outdoor sky observed anywhere (closed indoor room): leave alpha 0.
+        OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
 
-    float ao = saturate(finalGiAo.a);
-    float3 gi = finalGiAo.rgb * max(0.0, rtParams2.x);
-    float3 lit = base * ao + base * gi;
-    float3 outColour = lerp(lit, finalRefl.rgb, reflWeight);
-    OutputUav[pixel] = float4(saturate(outColour), 1.0);
+    float3 extrapCol;
+    float refE;
+    if (foundAz && foundRing)
+    {
+        extrapCol = lerp(azCol, ringCol, poleBlend);
+        refE = lerp(azE, ringE, poleBlend);
+    }
+    else if (foundAz)
+    {
+        extrapCol = azCol;
+        refE = azE;
+    }
+    else
+    {
+        extrapCol = ringCol;
+        refE = ringE;
+    }
+
+    // Gentle atmospheric zenith deepening above the highest observed elevation
+    // (equals 1.0 right at refE -> zero discontinuity at the frustum top edge!).
+    if (dir.y > refE)
+    {
+        float above = saturate((dir.y - refE) / max(1.0 - refE, 0.25));
+        extrapCol *= lerp(float3(1.0, 1.0, 1.0), float3(0.76, 0.78, 0.88), above * 0.60);
+    }
+    else if (dir.y < 0.0)
+    {
+        extrapCol *= lerp(1.0, 0.42, saturate(-dir.y * 2.5));
+    }
+
+    float directBlend = smoothstep(0.05, 0.85, direct.a);
+    float3 directCol = (direct.a > 1e-4) ? (direct.rgb / direct.a) : extrapCol;
+    float3 finalCol = lerp(extrapCol, directCol, directBlend);
+    OutputUav[id.xy] = float4(max(finalCol, float3(0.0, 0.0, 0.0)), 1.0);
 }
 )";
 
@@ -788,10 +849,12 @@ void RayTracingRenderer::invalidate_world_cache()
 
 void RayTracingRenderer::release_pipeline()
 {
-   rtState_.Reset();
+   traceGiAoPso_.Reset();
+   traceReflPso_.Reset();
    denoiseCompositePso_.Reset();
    scrollClearVoxelsPso_.Reset();
    injectVoxelsPso_.Reset();
+   completeSkyProbePso_.Reset();
    updateSkyProbePso_.Reset();
    clearWorldCachePso_.Reset();
    copyKeyframePso_.Reset();
@@ -814,7 +877,9 @@ void RayTracingRenderer::release_size_resources()
       kf.capturedFrame = 0;
    }
    blasScratch_.Reset();
-   instanceBuffer_.Reset();
+   for (UINT f = 0; f < kUploadFrames; ++f) {
+      instanceBuffer_[f].Reset();
+   }
    tlasResult_.Reset();
    tlasScratch_.Reset();
    rawRefl_.Reset();
@@ -833,6 +898,10 @@ void RayTracingRenderer::release_size_resources()
    lastCaptureFrame_ = 0;
    width_ = 0;
    height_ = 0;
+   reflWidth_ = 0;
+   reflHeight_ = 0;
+   giWidth_ = 0;
+   giHeight_ = 0;
    keyframeWidth_ = 0;
    keyframeHeight_ = 0;
    gridWidth_ = 0;
@@ -847,17 +916,20 @@ void RayTracingRenderer::release_size_resources()
 void RayTracingRenderer::shutdown()
 {
    release_size_resources();
+   skyProbeResolved_.Reset();
    skyProbe_.Reset();
    voxelGrid_.Reset();
+   skyProbeResolvedState_ = D3D12_RESOURCE_STATE_COMMON;
    skyProbeState_ = D3D12_RESOURCE_STATE_COMMON;
    voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
    worldCachesReady_ = false;
    worldCachesNeedClear_ = true;
    voxelOriginValid_ = false;
-   scrollConstants_.Reset();
-   keyframeConstants_.Reset();
-   constants_.Reset();
-   sbt_.Reset();
+   for (UINT f = 0; f < kUploadFrames; ++f) {
+      scrollConstants_[f].Reset();
+      keyframeConstants_[f].Reset();
+      constants_[f].Reset();
+   }
    heap_.Reset();
    descriptorSize_ = 0;
    release_pipeline();
@@ -879,8 +951,8 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
    }
    D3D12_FEATURE_DATA_D3D12_OPTIONS5 options5{};
    if (FAILED(device_->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &options5, sizeof(options5)))
-       || options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_0) {
-      return fail("DXR raytracing tier 1.0 unsupported on this D3D12 adapter");
+       || options5.RaytracingTier < D3D12_RAYTRACING_TIER_1_1) {
+      return fail("DXR raytracing tier 1.1 (RT Core inline RayQuery) unsupported on this adapter");
    }
 
    // --- 1. DXR Global Root Signature (t0..t13, u0..u1, b0, b1, s0 clamp, s1 wrap) ---
@@ -942,7 +1014,7 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
       }
    }
 
-   // --- 2. Shared Compute Root Signature (t0..t7, u0..u3, b0, b1, s0 clamp) ---
+   // --- 2. Shared Compute Root Signature (t0..t7, u0..u4, b0, b1, s0 clamp) ---
    {
       D3D12_DESCRIPTOR_RANGE srvRange{};
       srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
@@ -950,7 +1022,7 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
       srvRange.BaseShaderRegister = 0;
       D3D12_DESCRIPTOR_RANGE uavRange{};
       uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
-      uavRange.NumDescriptors = 4;
+      uavRange.NumDescriptors = 5;
       uavRange.BaseShaderRegister = 0;
       D3D12_ROOT_PARAMETER parameters[4]{};
       parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -1017,56 +1089,35 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
        || !make_cs(kComputePassesSource, "UpdateSkyProbe", updateSkyProbePso_)
        || !make_cs(kComputePassesSource, "InjectVoxels", injectVoxelsPso_)
        || !make_cs(kComputePassesSource, "ScrollClearVoxels", scrollClearVoxelsPso_)
-       || !make_cs(kDenoiseAndCopySource, "CopyKeyframeColour", copyKeyframePso_)
-       || !make_cs(kDenoiseAndCopySource, "DenoiseAndComposite", denoiseCompositePso_)) {
+       || !make_cs(kCopyKeyframeSource, "CopyKeyframeColour", copyKeyframePso_)
+       || !make_cs(kCopyKeyframeSource, "CompleteSkyProbe", completeSkyProbePso_)) {
       if (reason != nullptr) *reason = status_;
       return false;
    }
 
-   // --- 4. DXR State Object (RayGen + AnyHit + ClosestHit + Miss) ---
-   {
-      D3D12_EXPORT_DESC exports[4]{};
-      exports[0].Name = L"RayGen";
-      exports[1].Name = L"AnyHit";
-      exports[2].Name = L"ClosestHit";
-      exports[3].Name = L"Miss";
-      D3D12_DXIL_LIBRARY_DESC library{};
-      library.DXILLibrary = {kRayTracingDxil, kRayTracingDxilSize};
-      library.NumExports = 4;
-      library.pExports = exports;
-      D3D12_HIT_GROUP_DESC hitGroup{};
-      hitGroup.HitGroupExport = L"HitGroup";
-      hitGroup.Type = D3D12_HIT_GROUP_TYPE_TRIANGLES;
-      hitGroup.AnyHitShaderImport = L"AnyHit";
-      hitGroup.ClosestHitShaderImport = L"ClosestHit";
-      D3D12_RAYTRACING_SHADER_CONFIG shaderConfig{};
-      shaderConfig.MaxPayloadSizeInBytes = 32;
-      shaderConfig.MaxAttributeSizeInBytes = 8;
-      D3D12_GLOBAL_ROOT_SIGNATURE globalRoot{};
-      globalRoot.pGlobalRootSignature = rtRoot_.Get();
-      D3D12_RAYTRACING_PIPELINE_CONFIG pipelineConfig{};
-      pipelineConfig.MaxTraceRecursionDepth = 1;
-      D3D12_STATE_SUBOBJECT subobjects[5]{};
-      subobjects[0].Type = D3D12_STATE_SUBOBJECT_TYPE_DXIL_LIBRARY;
-      subobjects[0].pDesc = &library;
-      subobjects[1].Type = D3D12_STATE_SUBOBJECT_TYPE_HIT_GROUP;
-      subobjects[1].pDesc = &hitGroup;
-      subobjects[2].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_SHADER_CONFIG;
-      subobjects[2].pDesc = &shaderConfig;
-      subobjects[3].Type = D3D12_STATE_SUBOBJECT_TYPE_GLOBAL_ROOT_SIGNATURE;
-      subobjects[3].pDesc = &globalRoot;
-      subobjects[4].Type = D3D12_STATE_SUBOBJECT_TYPE_RAYTRACING_PIPELINE_CONFIG;
-      subobjects[4].pDesc = &pipelineConfig;
-      D3D12_STATE_OBJECT_DESC desc{};
-      desc.Type = D3D12_STATE_OBJECT_TYPE_RAYTRACING_PIPELINE;
-      desc.NumSubobjects = 5;
-      desc.pSubobjects = subobjects;
-      if (FAILED(device_->CreateStateObject(&desc, IID_PPV_ARGS(rtState_.GetAddressOf())))) {
-         return fail("DXR world-space pipeline state creation failed");
+   // --- 4. DXR 1.1 Inline RayQuery & LDS Denoise Compute PSOs (SM 6.5 DXIL) ---
+   auto make_dxil_cs = [&](ID3D12RootSignature *rootSig, const unsigned char *dxil, std::size_t bytes,
+                           const char *label, Microsoft::WRL::ComPtr<ID3D12PipelineState> &pso) -> bool {
+      D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+      desc.pRootSignature = rootSig;
+      desc.CS = {dxil, bytes};
+      if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.ReleaseAndGetAddressOf())))) {
+         status_ = std::string("DXR 1.1 compute PSO creation failed (") + label + ")";
+         return false;
       }
+      return true;
+   };
+   if (!make_dxil_cs(rtRoot_.Get(), kTraceReflectionsDxil, kTraceReflectionsDxilSize,
+          "TraceReflections", traceReflPso_)
+       || !make_dxil_cs(rtRoot_.Get(), kTraceGiAoDxil, kTraceGiAoDxilSize,
+          "TraceGiAo", traceGiAoPso_)
+       || !make_dxil_cs(computeRoot_.Get(), kDenoiseCompositeDxil, kDenoiseCompositeDxilSize,
+          "DenoiseAndComposite", denoiseCompositePso_)) {
+      if (reason != nullptr) *reason = status_;
+      return false;
    }
 
-   // --- 5. Descriptor heap, SBT, and constant buffers ---
+   // --- 5. Double-buffered descriptor heap & constant buffers ---
    {
       D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
       heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -1077,51 +1128,22 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
       }
       descriptorSize_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
    }
-   {
-      if (!create_buffer(device_.Get(), kShaderTableRecordSize * 3, D3D12_RESOURCE_FLAG_NONE,
-             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, sbt_)) {
-         return fail("ray tracing shader binding table creation failed");
+   for (UINT f = 0; f < kUploadFrames; ++f) {
+      if (!create_buffer(device_.Get(), 256, D3D12_RESOURCE_FLAG_NONE,
+             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, constants_[f])
+          || !create_buffer(device_.Get(), 1024, D3D12_RESOURCE_FLAG_NONE,
+             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, keyframeConstants_[f])
+          || !create_buffer(device_.Get(), 256, D3D12_RESOURCE_FLAG_NONE,
+             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, scrollConstants_[f])) {
+         return fail("ray tracing constant buffer creation failed");
       }
-      Microsoft::WRL::ComPtr<ID3D12StateObjectProperties> properties;
-      if (FAILED(rtState_.As(&properties))) {
-         return fail("ray tracing state object properties unavailable");
-      }
-      const void *rayGenId = properties->GetShaderIdentifier(L"RayGen");
-      const void *missId = properties->GetShaderIdentifier(L"Miss");
-      const void *hitId = properties->GetShaderIdentifier(L"HitGroup");
-      if (rayGenId == nullptr || missId == nullptr || hitId == nullptr) {
-         return fail("ray tracing shader identifiers unavailable");
-      }
-      void *mapped = nullptr;
-      if (FAILED(sbt_->Map(0, nullptr, &mapped))) {
-         return fail("ray tracing shader binding table map failed");
-      }
-      std::memset(mapped, 0, kShaderTableRecordSize * 3);
-      std::memcpy(mapped, rayGenId, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
-      std::memcpy(static_cast<unsigned char *>(mapped) + kShaderTableRecordSize,
-         missId, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
-      std::memcpy(static_cast<unsigned char *>(mapped) + kShaderTableRecordSize * 2,
-         hitId, D3D12_SHADER_IDENTIFIER_SIZE_IN_BYTES);
-      sbt_->Unmap(0, nullptr);
-      sbtRayGen_ = sbt_->GetGPUVirtualAddress();
-      sbtMiss_ = sbtRayGen_ + kShaderTableRecordSize;
-      sbtHitGroup_ = sbtRayGen_ + kShaderTableRecordSize * 2;
-   }
-   if (!create_buffer(device_.Get(), 256, D3D12_RESOURCE_FLAG_NONE,
-          D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, constants_)
-       || !create_buffer(device_.Get(), 1024, D3D12_RESOURCE_FLAG_NONE,
-          D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, keyframeConstants_)
-       || !create_buffer(device_.Get(), 256, D3D12_RESOURCE_FLAG_NONE,
-          D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, scrollConstants_)) {
-      return fail("ray tracing constant buffer creation failed");
    }
    if (!ensure_world_caches(reason)) {
       return false;
    }
 
    available_ = true;
-   status_ = options5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1
-      ? "dxr-1.1-world" : "dxr-1.0-world";
+   status_ = "dxr-1.1-world";
    return true;
 }
 
@@ -1130,12 +1152,15 @@ bool RayTracingRenderer::ensure_world_caches(std::string *reason)
    if (worldCachesReady_) return true;
    if (!create_texture2d(device_.Get(), kSkyProbeSize, kSkyProbeSize, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, skyProbe_)
+       || !create_texture2d(device_.Get(), kSkyProbeSize, kSkyProbeSize, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, skyProbeResolved_)
        || !create_texture3d(device_.Get(), kVoxelX, kVoxelY, kVoxelZ, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, voxelGrid_)) {
       if (reason != nullptr) *reason = "world-space sky/voxel cache creation failed";
       return false;
    }
    skyProbeState_ = D3D12_RESOURCE_STATE_COMMON;
+   skyProbeResolvedState_ = D3D12_RESOURCE_STATE_COMMON;
    voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
    worldCachesReady_ = true;
    worldCachesNeedClear_ = true;
@@ -1152,6 +1177,10 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    release_size_resources();
    width_ = width;
    height_ = height;
+   reflWidth_ = std::max(1u, (width + 1u) / 2u);
+   reflHeight_ = height;
+   giWidth_ = std::max(1u, (width + 1u) / 2u);
+   giHeight_ = std::max(1u, (height + 1u) / 2u);
    keyframeWidth_ = std::max(64u, (width + 1u) / 2u);
    keyframeHeight_ = std::max(64u, (height + 1u) / 2u);
    UINT scale = 1;
@@ -1162,9 +1191,9 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    vertexCount_ = gridWidth_ * gridHeight_;
    indexCount_ = 2 * (gridWidth_ - 1) * (gridHeight_ - 1) * 3;
 
-   if (!create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+   if (!create_texture2d(device_.Get(), reflWidth_, reflHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawRefl_)
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+       || !create_texture2d(device_.Get(), giWidth_, giHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawGiAo_)
        || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyRefl_[0])
@@ -1186,7 +1215,8 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    const UINT64 vertexBytes = static_cast<UINT64>(vertexCount_) * sizeof(float) * 4;
    const UINT64 indexBytes = static_cast<UINT64>(indexCount_) * sizeof(std::uint32_t);
 
-   // Query BLAS prebuild sizes once (all 8 keyframe slots share the exact same mesh dimensions).
+   // Query BLAS prebuild sizes for BOTH PREFER_FAST_BUILD (live frames) and
+   // PREFER_FAST_TRACE (frozen world-space keyframes) and allocate the max.
    D3D12_RAYTRACING_GEOMETRY_DESC probeGeom{};
    probeGeom.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
    probeGeom.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
@@ -1197,19 +1227,24 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    probeGeom.Triangles.VertexBuffer.StrideInBytes = sizeof(float) * 4;
    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blasInputs{};
    blasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-   blasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
    blasInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
    blasInputs.NumDescs = 1;
    blasInputs.pGeometryDescs = &probeGeom;
-   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blasInfo{};
-   device_->GetRaytracingAccelerationStructurePrebuildInfo(&blasInputs, &blasInfo);
-   if (blasInfo.ResultDataMaxSizeInBytes == 0 || blasInfo.ScratchDataSizeInBytes == 0) {
+   blasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blasTraceInfo{};
+   device_->GetRaytracingAccelerationStructurePrebuildInfo(&blasInputs, &blasTraceInfo);
+   blasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
+   D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO blasFastInfo{};
+   device_->GetRaytracingAccelerationStructurePrebuildInfo(&blasInputs, &blasFastInfo);
+   const UINT64 blasResultBytes = std::max(blasTraceInfo.ResultDataMaxSizeInBytes, blasFastInfo.ResultDataMaxSizeInBytes);
+   const UINT64 blasScratchBytes = std::max(blasTraceInfo.ScratchDataSizeInBytes, blasFastInfo.ScratchDataSizeInBytes);
+   if (blasResultBytes == 0 || blasScratchBytes == 0) {
       release_size_resources();
       if (reason != nullptr) *reason = "ray tracing BLAS prebuild info unavailable";
       return false;
    }
 
-   if (!create_buffer(device_.Get(), blasInfo.ScratchDataSizeInBytes,
+   if (!create_buffer(device_.Get(), blasScratchBytes,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
           D3D12_HEAP_TYPE_DEFAULT, blasScratch_)) {
       release_size_resources();
@@ -1223,7 +1258,7 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
              D3D12_RESOURCE_STATE_COMMON, D3D12_HEAP_TYPE_DEFAULT, kf.vertexBuffer)
           || !create_buffer(device_.Get(), indexBytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
              D3D12_RESOURCE_STATE_COMMON, D3D12_HEAP_TYPE_DEFAULT, kf.indexBuffer)
-          || !create_buffer(device_.Get(), blasInfo.ResultDataMaxSizeInBytes,
+          || !create_buffer(device_.Get(), blasResultBytes,
              D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
              D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
              D3D12_HEAP_TYPE_DEFAULT, kf.blasResult)
@@ -1238,20 +1273,22 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
       kf.valid = false;
    }
 
-   if (!create_buffer(device_.Get(), sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kKeyframeSlots,
-          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
-          D3D12_HEAP_TYPE_UPLOAD, instanceBuffer_)) {
-      release_size_resources();
-      if (reason != nullptr) *reason = "ray tracing instance buffer creation failed";
-      return false;
+   for (UINT f = 0; f < kUploadFrames; ++f) {
+      if (!create_buffer(device_.Get(), sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kKeyframeSlots,
+             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
+             D3D12_HEAP_TYPE_UPLOAD, instanceBuffer_[f])) {
+         release_size_resources();
+         if (reason != nullptr) *reason = "ray tracing instance buffer creation failed";
+         return false;
+      }
    }
 
    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasInputs{};
    tlasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-   tlasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+   tlasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
    tlasInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
    tlasInputs.NumDescs = kKeyframeSlots;
-   tlasInputs.InstanceDescs = instanceBuffer_->GetGPUVirtualAddress();
+   tlasInputs.InstanceDescs = instanceBuffer_[0]->GetGPUVirtualAddress();
    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO tlasInfo{};
    device_->GetRaytracingAccelerationStructurePrebuildInfo(&tlasInputs, &tlasInfo);
    if (tlasInfo.ResultDataMaxSizeInBytes == 0 || tlasInfo.ScratchDataSizeInBytes == 0) {
@@ -1348,7 +1385,7 @@ UINT RayTracingRenderer::pick_next_live_slot(const float camPos[3], const float 
 
 bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource *colour,
    DXGI_FORMAT colourFormat, ID3D12Resource *depth, ID3D12Resource *motion,
-   ID3D12Resource *output, const RayTracingFrameParams &params)
+   ID3D12Resource *output, const RayTracingFrameParams &params, ID3D12Resource *giOutput)
 {
    if (!available_ || list == nullptr || colour == nullptr || depth == nullptr || motion == nullptr
        || output == nullptr || params.camera.invViewProj == nullptr || params.camera.viewProj == nullptr
@@ -1442,16 +1479,18 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
 
    const int readIndex = static_cast<int>(historyIndex_);
    const int writeIndex = 1 - readIndex;
+   const UINT ringIdx = static_cast<UINT>(frameCounter_ % kUploadFrames);
+   const UINT heapBase = ringIdx * kDescriptorsPerFrame;
    const D3D12_CPU_DESCRIPTOR_HANDLE cpuStart = heap_->GetCPUDescriptorHandleForHeapStart();
    const D3D12_GPU_DESCRIPTOR_HANDLE gpuStart = heap_->GetGPUDescriptorHandleForHeapStart();
    auto cpuAt = [&](UINT slot) {
       D3D12_CPU_DESCRIPTOR_HANDLE handle = cpuStart;
-      handle.ptr += static_cast<SIZE_T>(slot) * descriptorSize_;
+      handle.ptr += static_cast<SIZE_T>(heapBase + slot) * descriptorSize_;
       return handle;
    };
    auto gpuAt = [&](UINT slot) {
       D3D12_GPU_DESCRIPTOR_HANDLE handle = gpuStart;
-      handle.ptr += static_cast<UINT64>(slot) * descriptorSize_;
+      handle.ptr += static_cast<UINT64>(heapBase + slot) * descriptorSize_;
       return handle;
    };
    auto write_tex2d_srv = [&](UINT slot, ID3D12Resource *resource, DXGI_FORMAT format) {
@@ -1482,7 +1521,7 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       tlasSrv.RaytracingAccelerationStructure.Location = tlasResult_->GetGPUVirtualAddress();
       device_->CreateShaderResourceView(nullptr, &tlasSrv, cpuAt(kSlotRtTlas));
    }
-   write_tex2d_srv(kSlotRtSkyProbe, skyProbe_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotRtSkyProbe, skyProbeResolved_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    {
       D3D12_SHADER_RESOURCE_VIEW_DESC voxSrv{};
       voxSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -1532,19 +1571,44 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       voxUav.Texture3D.FirstWSlice = 0;
       voxUav.Texture3D.WSize = kVoxelZ;
       device_->CreateUnorderedAccessView(voxelGrid_.Get(), nullptr, &voxUav, cpuAt(kSlotCsVoxelGridUav));
+      write_tex2d_uav(kSlotCsUavGeomBase + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    }
 
-   // Compute Denoise/Composite UAVs (28..31)
+   // Compute Denoise/Composite UAVs (29..33)
+   const std::uint32_t effectiveLayerMask = params.raytraceLayerMask != 0u
+      ? params.raytraceLayerMask
+      : (params.raytraceLayerOnly ? 1u : 0u);
+   const bool wantRefl = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 1u) != 0u);
+   const bool wantGiAo = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 2u) != 0u);
+   ID3D12Resource *giDest = (giOutput != nullptr) ? giOutput : output;
    write_tex2d_uav(kSlotCsOutputUav, output, DXGI_FORMAT_R8G8B8A8_UNORM);
    write_tex2d_uav(kSlotCsHistReflW, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsHistGiAoW, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsPrevDepthW, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
+   write_tex2d_uav(kSlotCsGiOutUav, giDest, DXGI_FORMAT_R8G8B8A8_UNORM);
 
-   // Compute Keyframe Copy UAV (32..35; fill 33..35 with valid dummy UAVs for Debug Layer)
+   // Compute Keyframe Copy UAV (34..38; fill 35..38 with valid dummy UAVs for Debug Layer)
    write_tex2d_uav(kSlotCsKeyframeCopyUav, liveKf.colourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
    write_tex2d_uav(kSlotCsKeyframeCopyUav + 1, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsKeyframeCopyUav + 2, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsKeyframeCopyUav + 3, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
+   write_tex2d_uav(kSlotCsKeyframeCopyUav + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+   // Compute Sky Probe Resolve UAV (39..43) & SRV (44..51) tables
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 0, skyProbeResolved_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 1, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 2, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 3, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 0, colour, colourFormat);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 1, depth, DXGI_FORMAT_R32_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 2, motion, DXGI_FORMAT_R16G16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 3, skyProbe_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 4, historyRefl_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 5, historyRefl_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 6, historyGiAo_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 7, prevDepth_[readIndex].Get(), DXGI_FORMAT_R32_FLOAT);
 
    // --- Upload constant buffers ---
    UINT activeInstances = 0;
@@ -1572,9 +1636,10 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
          std::memcpy(inst.Transform, identity, sizeof(identity));
          inst.InstanceID = i;
          inst.InstanceContributionToHitGroupIndex = 0;
-         inst.InstanceMask = 0xFF;
-         // Live slot is FORCE_OPAQUE (skips AnyHit in hardware!); cached
-         // keyframes are FORCE_NON_OPAQUE (run AnyHit for live-depth carving!).
+         // Separate masks enable pure hardware FORCE_OPAQUE queries against the
+         // live BLAS (0x01) while cached world-space keyframes (0x02) run inline
+         // free-space carving clamped to liveT.
+         inst.InstanceMask = (i == liveSlot_) ? 0x01u : 0x02u;
          inst.Flags = (i == liveSlot_)
             ? (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_OPAQUE | D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE)
             : (D3D12_RAYTRACING_INSTANCE_FLAG_FORCE_NON_OPAQUE | D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE);
@@ -1582,14 +1647,14 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       }
 
       void *mapped = nullptr;
-      if (FAILED(instanceBuffer_->Map(0, nullptr, &mapped))) return false;
+      if (FAILED(instanceBuffer_[ringIdx]->Map(0, nullptr, &mapped))) return false;
       std::memcpy(mapped, instances, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * activeInstances);
-      instanceBuffer_->Unmap(0, nullptr);
+      instanceBuffer_[ringIdx]->Unmap(0, nullptr);
 
-      if (FAILED(keyframeConstants_->Map(0, nullptr, &mapped))) return false;
+      if (FAILED(keyframeConstants_[ringIdx]->Map(0, nullptr, &mapped))) return false;
       std::memset(mapped, 0, 1024);
       std::memcpy(mapped, &kfConst, sizeof(kfConst));
-      keyframeConstants_->Unmap(0, nullptr);
+      keyframeConstants_[ringIdx]->Unmap(0, nullptr);
    }
    {
       TraceConstants tc{};
@@ -1610,9 +1675,13 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       tc.rtParams2[0] = params.giStrength;
       tc.rtParams2[1] = params.temporalBlend;
       tc.rtParams2[2] = effectiveReset ? 1.0f : 0.0f;
-      tc.rtParams2[3] = static_cast<float>(params.frameIndex % 100000u) * 0.61803398875f;
+      tc.rtParams2[3] = static_cast<float>(frameCounter_ & 0xFFFFu);
       tc.rtParams3[0] = params.rayLength;
-      tc.rtParams3[1] = static_cast<float>(std::clamp(params.aoSamples, 1, 4));
+      // Negative values encode the FX layer-export bitmask (-1=RAYTRACE,
+      // -2=RAYTRACE_GI, -3=both); positive values select standalone composite AO samples.
+      tc.rtParams3[1] = effectiveLayerMask != 0u
+         ? -static_cast<float>(effectiveLayerMask)
+         : static_cast<float>(std::clamp(params.aoSamples, 1, 4));
       tc.rtParams3[2] = params.worldCacheEnabled ? 1.0f : 0.0f;
       tc.rtParams3[3] = static_cast<float>(activeInstances);
       tc.screen[0] = static_cast<float>(width_);
@@ -1626,11 +1695,11 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       tc.cacheParams[0] = static_cast<float>(keyframeWidth_);
       tc.cacheParams[1] = static_cast<float>(keyframeHeight_);
       tc.cacheParams[2] = static_cast<float>(kSkyProbeSize);
-      tc.cacheParams[3] = 0.0f;
+      tc.cacheParams[3] = static_cast<float>(frameCounter_ & 3u);
       void *mapped = nullptr;
-      if (FAILED(constants_->Map(0, nullptr, &mapped))) return false;
+      if (FAILED(constants_[ringIdx]->Map(0, nullptr, &mapped))) return false;
       std::memcpy(mapped, &tc, sizeof(tc));
-      constants_->Unmap(0, nullptr);
+      constants_[ringIdx]->Unmap(0, nullptr);
    }
    if (needVoxelScrollClear) {
       ScrollConstants sc{};
@@ -1641,10 +1710,10 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       sc.newCellOrigin[1] = voxelCellOrigin_[1];
       sc.newCellOrigin[2] = voxelCellOrigin_[2];
       void *mapped = nullptr;
-      if (SUCCEEDED(scrollConstants_->Map(0, nullptr, &mapped))) {
+      if (SUCCEEDED(scrollConstants_[ringIdx]->Map(0, nullptr, &mapped))) {
          std::memset(mapped, 0, 256);
          std::memcpy(mapped, &sc, sizeof(sc));
-         scrollConstants_->Unmap(0, nullptr);
+         scrollConstants_[ringIdx]->Unmap(0, nullptr);
       }
    }
 
@@ -1660,6 +1729,7 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       liveKf.geometryState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
    }
    emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+   emit_transition(list, skyProbeResolved_.Get(), skyProbeResolvedState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
    emit_transition(list, voxelGrid_.Get(), voxelGridState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
    // Ensure all keyframe colour textures are in ALL_SHADER_RESOURCE before DXR
    // (liveKf.colourTex transitions to UAV briefly below if captured).
@@ -1689,8 +1759,8 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    list->SetComputeRootSignature(computeRoot_.Get());
    list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
    list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavGeomBase));
-   list->SetComputeRootConstantBufferView(2, constants_->GetGPUVirtualAddress());
-   list->SetComputeRootConstantBufferView(3, scrollConstants_->GetGPUVirtualAddress());
+   list->SetComputeRootConstantBufferView(2, constants_[ringIdx]->GetGPUVirtualAddress());
+   list->SetComputeRootConstantBufferView(3, scrollConstants_[ringIdx]->GetGPUVirtualAddress());
 
    list->SetPipelineState(buildVerticesPso_.Get());
    list->Dispatch((gridWidth_ + 7) / 8, (gridHeight_ + 7) / 8, 1);
@@ -1713,9 +1783,20 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
 
    if (params.worldCacheEnabled) {
       list->SetPipelineState(updateSkyProbePso_.Get());
-      list->Dispatch(64 / 8, (36 + 7) / 8, 1);
+      list->Dispatch((96 + 7) / 8, (54 + 7) / 8, 1);
       list->SetPipelineState(injectVoxelsPso_.Get());
       list->Dispatch(64 / 8, (36 + 7) / 8, 1);
+
+      D3D12_RESOURCE_BARRIER skyRawDone = uav_barrier(skyProbe_.Get());
+      list->ResourceBarrier(1, &skyRawDone);
+      emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvSkyResolveBase));
+      list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavSkyResolveBase));
+      list->SetPipelineState(completeSkyProbePso_.Get());
+      list->Dispatch((kSkyProbeSize + 7) / 8, (kSkyProbeSize + 7) / 8, 1);
+      D3D12_RESOURCE_BARRIER skyResDone = uav_barrier(skyProbeResolved_.Get());
+      list->ResourceBarrier(1, &skyResDone);
+      list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
    }
 
    // Snapshot live colour into liveKf.colourTex if we are keeping this frame as a keyframe.
@@ -1747,9 +1828,10 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    liveKf.geometryState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 
    emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+   emit_transition(list, skyProbeResolved_.Get(), skyProbeResolvedState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
    emit_transition(list, voxelGrid_.Get(), voxelGridState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
 
-   // --- 2. Build live BLAS + 1..8-instance World-Space TLAS ---
+   // --- 2. Build live BLAS (FAST_BUILD on transient frames, FAST_TRACE when freezing a keyframe) + TLAS ---
    D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
    geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
    geometry.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_NONE;
@@ -1762,7 +1844,9 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    geometry.Triangles.VertexBuffer.StrideInBytes = sizeof(float) * 4;
    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS blasInputs{};
    blasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
-   blasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+   blasInputs.Flags = captureKeyframe
+      ? D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE
+      : D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
    blasInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
    blasInputs.NumDescs = 1;
    blasInputs.pGeometryDescs = &geometry;
@@ -1776,10 +1860,10 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
 
    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlasInputs{};
    tlasInputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-   tlasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_TRACE;
+   tlasInputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PREFER_FAST_BUILD;
    tlasInputs.DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
    tlasInputs.NumDescs = activeInstances;
-   tlasInputs.InstanceDescs = instanceBuffer_->GetGPUVirtualAddress();
+   tlasInputs.InstanceDescs = instanceBuffer_[ringIdx]->GetGPUVirtualAddress();
    D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasBuild{};
    tlasBuild.Inputs = tlasInputs;
    tlasBuild.ScratchAccelerationStructureData = tlasScratch_->GetGPUVirtualAddress();
@@ -1788,28 +1872,24 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    D3D12_RESOURCE_BARRIER tlasBarrier = uav_barrier(tlasResult_.Get());
    list4->ResourceBarrier(1, &tlasBarrier);
 
-   // --- 3. Hardware DXR World-Space Trace ---
+   // --- 3. Hardware DXR 1.1 Inline RayQuery Passes (RT Cores, zero SBT overhead) ---
+   // TraceReflections writes u0 (rawRefl_) and TraceGiAo writes u1 (rawGiAo_),
+   // so both dispatches overlap on the GPU with zero barrier between them!
    list->SetComputeRootSignature(rtRoot_.Get());
    list->SetComputeRootDescriptorTable(0, gpuAt(kSlotRtSrvBase));
    list->SetComputeRootDescriptorTable(1, gpuAt(kSlotRtUavBase));
-   list->SetComputeRootConstantBufferView(2, constants_->GetGPUVirtualAddress());
-   list->SetComputeRootConstantBufferView(3, keyframeConstants_->GetGPUVirtualAddress());
-   list4->SetPipelineState1(rtState_.Get());
-   D3D12_DISPATCH_RAYS_DESC rays{};
-   rays.RayGenerationShaderRecord.StartAddress = sbtRayGen_;
-   rays.RayGenerationShaderRecord.SizeInBytes = kShaderTableRecordSize;
-   rays.MissShaderTable.StartAddress = sbtMiss_;
-   rays.MissShaderTable.SizeInBytes = kShaderTableRecordSize;
-   rays.MissShaderTable.StrideInBytes = kShaderTableRecordSize;
-   rays.HitGroupTable.StartAddress = sbtHitGroup_;
-   rays.HitGroupTable.SizeInBytes = kShaderTableRecordSize;
-   rays.HitGroupTable.StrideInBytes = kShaderTableRecordSize;
-   rays.Width = width_;
-   rays.Height = height_;
-   rays.Depth = 1;
-   list4->DispatchRays(&rays);
+   list->SetComputeRootConstantBufferView(2, constants_[ringIdx]->GetGPUVirtualAddress());
+   list->SetComputeRootConstantBufferView(3, keyframeConstants_[ringIdx]->GetGPUVirtualAddress());
+   if (wantRefl) {
+      list->SetPipelineState(traceReflPso_.Get());
+      list->Dispatch((reflWidth_ + 7) / 8, (reflHeight_ + 7) / 8, 1);
+   }
+   if (wantGiAo) {
+      list->SetPipelineState(traceGiAoPso_.Get());
+      list->Dispatch((giWidth_ + 7) / 8, (giHeight_ + 7) / 8, 1);
+   }
 
-   // --- 4. Edge-Aware Spatial-Temporal Denoise & Physical Composite ---
+   // --- 4. LDS-Cached Edge-Aware Checkerboard + Bilateral Denoise & Physical Composite ---
    D3D12_RESOURCE_BARRIER rawDone[2] = {
       uav_barrier(rawRefl_.Get()), uav_barrier(rawGiAo_.Get())};
    list->ResourceBarrier(2, rawDone);
@@ -1819,8 +1899,8 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    list->SetComputeRootSignature(computeRoot_.Get());
    list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
    list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavDenoiseBase));
-   list->SetComputeRootConstantBufferView(2, constants_->GetGPUVirtualAddress());
-   list->SetComputeRootConstantBufferView(3, keyframeConstants_->GetGPUVirtualAddress());
+   list->SetComputeRootConstantBufferView(2, constants_[ringIdx]->GetGPUVirtualAddress());
+   list->SetComputeRootConstantBufferView(3, scrollConstants_[ringIdx]->GetGPUVirtualAddress());
    list->SetPipelineState(denoiseCompositePso_.Get());
    list->Dispatch((width_ + 7) / 8, (height_ + 7) / 8, 1);
 

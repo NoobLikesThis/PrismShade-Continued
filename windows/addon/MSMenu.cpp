@@ -315,6 +315,7 @@ struct MenuState {
    Prefs written_prefs;
    fs::path addon_directory;
    fs::path prefs_file;
+   fs::path kit_prefs_mirror;
    EffectList list;
    std::vector<fs::path> preset_files;
    // Effect list filter: 0 = Active (enabled only), 1 = Preset, 2 = All loaded.
@@ -2824,6 +2825,46 @@ void post_record_message(bool recording)
    }
 }
 
+bool same_normalized_path(const fs::path &left, const fs::path &right)
+{
+   auto normalize = [](const fs::path &value) {
+      std::wstring text = value.lexically_normal().wstring();
+      while (text.size() > 3 && (text.back() == L'\\' || text.back() == L'/')) {
+         text.pop_back();
+      }
+      return text;
+   };
+   const std::wstring a = normalize(left);
+   const std::wstring b = normalize(right);
+   return !a.empty() && _wcsicmp(a.c_str(), b.c_str()) == 0;
+}
+
+bool managed_profile_root(const fs::path &addon_directory, fs::path &profile_root)
+{
+   wchar_t local_appdata[32768]{};
+   const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", local_appdata,
+      static_cast<DWORD>(std::size(local_appdata)));
+   if (length == 0 || length >= std::size(local_appdata)) {
+      return false;
+   }
+   const fs::path root = fs::path(local_appdata) / L"PrismShade";
+   if (!same_normalized_path(addon_directory, root / L"kit")) {
+      return false;
+   }
+   profile_root = root;
+   return true;
+}
+
+bool persist_prefs(MenuState &menu)
+{
+   const bool saved = save_prefs(menu.prefs_file, menu.prefs);
+   if (saved && !menu.kit_prefs_mirror.empty()
+       && !same_normalized_path(menu.kit_prefs_mirror, menu.prefs_file)) {
+      (void)save_prefs(menu.kit_prefs_mirror, menu.prefs);
+   }
+   return saved;
+}
+
 void begin_recording(effect_runtime *runtime)
 {
    MenuState &menu = state();
@@ -2834,7 +2875,7 @@ void begin_recording(effect_runtime *runtime)
 
    // Persist the user's real preferences before anything is paused; a crash
    // mid-take must leave the original toggles on disk, not the paused values.
-   if (save_prefs(menu.prefs_file, menu.prefs)) {
+   if (persist_prefs(menu)) {
       menu.written_prefs = menu.prefs;
    }
 
@@ -2873,7 +2914,7 @@ void end_recording(effect_runtime *runtime)
 
    set_effect_prefs(menu.prefs, menu.recording_effect_prefs);
 
-   if (!same_prefs(menu.prefs, menu.written_prefs) && save_prefs(menu.prefs_file, menu.prefs)) {
+   if (!same_prefs(menu.prefs, menu.written_prefs) && persist_prefs(menu)) {
       menu.written_prefs = menu.prefs;
    }
 
@@ -2961,7 +3002,7 @@ void master_rows(effect_runtime *runtime)
       const float w = place_pill(2);
       if (shell_tonal_pill_button("##pill_over_ui", labels[2], menu.prefs.over_ui, w)) {
          menu.prefs.over_ui = !menu.prefs.over_ui;
-         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
+         if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
       ImGui::SetItemTooltip("Apply shaders over Roblox's HUD (off keeps menus crisp).");
    }
@@ -2970,7 +3011,7 @@ void master_rows(effect_runtime *runtime)
       const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
       if (shell_tonal_pill_button("##pill_steady", labels[3], active.steady_effects, w) && !menu.recording) {
          menu.prefs.steady_effects = !menu.prefs.steady_effects;
-         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
+         if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
       ImGui::SetItemTooltip(menu.recording
          ? "Steady effects is paused while recording; your saved setting returns when you stop."
@@ -2981,7 +3022,7 @@ void master_rows(effect_runtime *runtime)
       const EffectPrefs active = effective_effect_prefs(menu.prefs, menu.recording);
       if (shell_tonal_pill_button("##pill_real_dist", labels[4], active.real_depth, w) && !menu.recording) {
          menu.prefs.real_depth = !menu.prefs.real_depth;
-         if (save_prefs(menu.prefs_file, menu.prefs)) menu.written_prefs = menu.prefs;
+         if (persist_prefs(menu)) menu.written_prefs = menu.prefs;
       }
       ImGui::SetItemTooltip(menu.recording
          ? "Real distances is paused while recording; your saved setting returns when you stop."
@@ -4514,8 +4555,11 @@ void frame_gen_card()
    const bool available = backend != 0u;
    ImGui::BeginDisabled(!available);
 
-   shell_toggle_row("##fg_enabled", "Enable frame generation",
-                    "Pause or resume generated frames live without restarting", &prefs.framegen_enabled);
+   bool fg_changed = false;
+   if (shell_toggle_row("##fg_enabled", "Enable frame generation",
+                        "Pause or resume generated frames live without restarting", &prefs.framegen_enabled)) {
+      fg_changed = true;
+   }
 
    static const char *const kMultipliers[] = {
       "2x (1 generated)",
@@ -4529,11 +4573,14 @@ void frame_gen_card()
    ImGui::BeginDisabled(!prefs.framegen_enabled || max_choices <= 1);
    if (shell_combo_row("##fg_mult", "Multiplier", kMultipliers, max_choices, &choice)) {
       prefs.framegen_multiplier = choice + 2;
+      fg_changed = true;
    }
    ImGui::EndDisabled();
 
-   shell_toggle_row("##fg_under_ui", "Use with Under-UI",
-                    "Keep frame generation active while Under-UI effects are enabled", &prefs.framegen_under_ui);
+   if (shell_toggle_row("##fg_under_ui", "Use with Under-UI",
+                        "Keep frame generation active while Under-UI effects are enabled", &prefs.framegen_under_ui)) {
+      fg_changed = true;
+   }
 
    ImGui::EndDisabled();
 
@@ -4564,8 +4611,12 @@ void frame_gen_card()
    ImGui::BeginDisabled(!dlaa_supported);
    if (shell_combo_row("##fg_upscale_mode", upscale_label, mode_list, 7, &up_choice)) {
       prefs.upscale_mode = up_choice;
+      fg_changed = true;
    }
    ImGui::EndDisabled();
+   if (fg_changed && persist_prefs(menu)) {
+      menu.written_prefs = menu.prefs;
+   }
    if (dlaa_supported && prefs.upscale_mode > 0) {
       draw_notice_text(
          backend == 2u
@@ -4599,14 +4650,17 @@ void ray_tracing_card()
    if (active) {
       if (prefs.raytracing_world_cache) {
          _snprintf_s(status, sizeof(status), _TRUNCATE,
-            "DXR 1.1 World-Space Ray Tracing · Active (%u/8 world keyframes)", keyframes);
+            "DXR 1.1 World-Space Ray Tracing · Active (%u/8 world keyframes · feeding installed FX)", keyframes);
       } else {
          _snprintf_s(status, sizeof(status), _TRUNCATE,
-            "DXR 1.1 Hardware Ray Tracing · Active (live view only)");
+            "DXR 1.1 Hardware Ray Tracing · Active (live view · feeding installed FX)");
       }
    } else if (supported && prefs.over_ui) {
       _snprintf_s(status, sizeof(status), _TRUNCATE,
          "DXR 1.1 ready — turn off Over UI to run hardware ray tracing");
+   } else if (supported && prefs.raytracing_enabled) {
+      _snprintf_s(status, sizeof(status), _TRUNCATE,
+         "DXR 1.1 World-Space Ray Tracing · Armed (enable an SSR or RT/GI effect to activate)");
    } else if (supported) {
       _snprintf_s(status, sizeof(status), _TRUNCATE, "DXR 1.1 World-Space Ray Tracing · Ready");
    } else {
@@ -4619,16 +4673,24 @@ void ray_tracing_card()
    ImGui::TextDisabled("%s", status);
 
    ImGui::BeginDisabled(!supported);
-   shell_toggle_row("##rt_enabled", "Enable ray tracing",
-                    "Hardware DXR reflections, ambient occlusion, and global illumination under Roblox UI",
-                    &prefs.raytracing_enabled);
+   bool rt_changed = false;
+   if (shell_toggle_row("##rt_enabled", "Enable ray tracing",
+                        "Hardware DXR reflections, ambient occlusion, and global illumination under Roblox UI",
+                        &prefs.raytracing_enabled)) {
+      rt_changed = true;
+   }
 
    ImGui::BeginDisabled(!prefs.raytracing_enabled);
-   shell_toggle_row("##rt_world_cache", "World-space off-screen cache",
-                    "Caches up to 8 world-space meshes, 3D radiance voxels, and a 360-degree sky probe for off-screen reflections",
-                    &prefs.raytracing_world_cache);
+   if (shell_toggle_row("##rt_world_cache", "World-space off-screen cache",
+                        "Caches up to 8 world-space meshes, 3D radiance voxels, and a 360-degree sky probe for off-screen reflections",
+                        &prefs.raytracing_world_cache)) {
+      rt_changed = true;
+   }
    ImGui::EndDisabled();
    ImGui::EndDisabled();
+   if (rt_changed && persist_prefs(menu)) {
+      menu.written_prefs = menu.prefs;
+   }
 
    if (supported && prefs.raytracing_enabled) {
       if (prefs.over_ui) {
@@ -4637,7 +4699,7 @@ void ray_tracing_card()
             false);
       } else {
          draw_notice_text(
-            "Runs Under-UI before Roblox draws its HUD. Tune reflection strength, roughness, AO, and GI anytime via PrismShade_RayTracing in your effect list.",
+            "Runs Under-UI and accelerates installed reflection/SSR/RT/GI shaders (qUINT_ssr, BaBa_SSR, iMMERSE RTGI, DH_UBER_RT, RadiantGI, Quark GI, etc.) with DXR 1.1 hardware ray tracing.",
             false);
       }
    }
@@ -5969,7 +6031,7 @@ void save_prefs_if_changed()
    bool changed = !same_prefs(menu.prefs, menu.written_prefs);
    bool editing = ImGui::IsAnyItemActive() || ImGui::IsMouseDown(ImGuiMouseButton_Left);
 
-   if (changed && !editing && save_prefs(menu.prefs_file, menu.prefs)) {
+   if (changed && !editing && persist_prefs(menu)) {
       menu.written_prefs = menu.prefs;
    }
 }
@@ -6026,8 +6088,24 @@ void initialize(const fs::path &addon_directory)
    std::string depth = environment_value(kDepthVariable);
    menu.depth = depth_source(depth.empty() ? nullptr : depth.c_str());
    menu.addon_directory = addon_directory;
-   menu.prefs_file = addon_directory / kPrefsFileName;
-   load_prefs(menu.prefs_file, menu.prefs);
+   fs::path profile_root;
+   if (managed_profile_root(addon_directory, profile_root)) {
+      // Packaged kits extract to %LOCALAPPDATA%\PrismShade\kit and discard that
+      // folder on exit and rebuild. Keep PrismShade.ini at the profile root so
+      // DLSS/FSR, FrameGen, Ray Tracing, and UI preferences always survive.
+      menu.prefs_file = profile_root / kPrefsFileName;
+      menu.kit_prefs_mirror = addon_directory / kPrefsFileName;
+      if (!load_prefs(menu.prefs_file, menu.prefs)) {
+         const fs::path legacy = profile_root / L"presets" / kPrefsFileName;
+         if (load_prefs(menu.kit_prefs_mirror, menu.prefs) || load_prefs(legacy, menu.prefs)) {
+            (void)persist_prefs(menu);
+         }
+      }
+   } else {
+      menu.prefs_file = addon_directory / kPrefsFileName;
+      menu.kit_prefs_mirror.clear();
+      load_prefs(menu.prefs_file, menu.prefs);
+   }
    // Every launch starts with PrismShade; the legacy editor remains an explicit action.
    menu.prefs.simple_view = true;
    menu.written_prefs = menu.prefs;
@@ -6053,7 +6131,7 @@ void shutdown()
    MenuState &menu = state();
 
    if (!same_prefs(menu.prefs, menu.written_prefs)) {
-      save_prefs(menu.prefs_file, menu.prefs);
+      persist_prefs(menu);
    }
 
    // A picker still open is cancelled; its thread then finishes on its own.

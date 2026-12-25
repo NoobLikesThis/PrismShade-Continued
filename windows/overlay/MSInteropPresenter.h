@@ -97,6 +97,9 @@ public:
       float rtRayLength = 800.0f;
       int rtAoSamples = 2;
       bool rtWorldCacheEnabled = true;
+      bool rtLayerOnly = false;
+      // Bitmask for installed FX layers: 0=standalone, 1=RAYTRACE, 2=RAYTRACE_GI, 3=both.
+      std::uint32_t rtLayerMask = 0;
    };
    // Signals D3D11 finished the slot, records the composite, feeds the active
    // frame-generation backend (if any), presents, and releases the slot back
@@ -123,6 +126,8 @@ public:
       ID3D11RenderTargetView *depthRtv = nullptr;
       ID3D11Texture2D *out = nullptr;
       ID3D11ShaderResourceView *outSrv = nullptr;
+      ID3D11Texture2D *rtLayer = nullptr;
+      ID3D11Texture2D *rtGiLayer = nullptr;
    };
    bool begin_standalone_dlaa(StandaloneDlaaView &view);
    bool finish_standalone_dlaa(const PresentParams &params);
@@ -133,6 +138,11 @@ public:
    UINT raytracing_keyframes() const;
    bool begin_standalone_raytracing(StandaloneDlaaView &view);
    bool finish_standalone_raytracing(const PresentParams &params);
+   // Fused single-submission D3D12 pass: evaluates NativeAA DLAA/FSR into dlaaOutput_
+   // and immediately runs Hardware DXR writing straight into standalone_.out with zero
+   // mid-frame CPU wait, zero duplicate MV pass, and zero intermediate D3D11 copies.
+   bool finish_standalone_dlaa_and_raytracing(const PresentParams &params,
+      bool *dlaaRanOut = nullptr, bool *rtRanOut = nullptr);
    // Releases a begun-but-unfinished standalone slot without touching the GPU.
    void cancel_standalone_dlaa() { standalone_.inFlight = false; }
    const std::string &frame_gen_fallback_reason() const { return fallbackReason_; }
@@ -188,10 +198,14 @@ private:
       Microsoft::WRL::ComPtr<ID3D12Resource> mv;
       Microsoft::WRL::ComPtr<ID3D12Resource> depth;
       Microsoft::WRL::ComPtr<ID3D12Resource> out;
+      Microsoft::WRL::ComPtr<ID3D12Resource> rtLayer;
+      Microsoft::WRL::ComPtr<ID3D12Resource> rtGiLayer;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> colour11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> mv11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> depth11;
       Microsoft::WRL::ComPtr<ID3D11Texture2D> out11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> rtLayer11;
+      Microsoft::WRL::ComPtr<ID3D11Texture2D> rtGiLayer11;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> colourRtv;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> mvRtv;
       Microsoft::WRL::ComPtr<ID3D11RenderTargetView> depthRtv;
@@ -200,10 +214,11 @@ private:
       Microsoft::WRL::ComPtr<ID3D11Fence> d11Done11;
       Microsoft::WRL::ComPtr<ID3D12Fence> d12Done;
       Microsoft::WRL::ComPtr<ID3D11Fence> d12Done11;
-      Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+      static constexpr std::size_t kAllocators = 2;
+      std::array<Microsoft::WRL::ComPtr<ID3D12CommandAllocator>, kAllocators> allocators;
       Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
       std::uint64_t counter = 0;
-      std::uint64_t submitted = 0;
+      std::array<std::uint64_t, kAllocators> submitted{};
       std::uint64_t d12DoneValue = 0;
       bool ready = false;
       bool inFlight = false;
@@ -226,7 +241,6 @@ private:
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> srvHeap_;
    UINT srvSize_ = 0;
    Microsoft::WRL::ComPtr<ID3D12Resource> dlaaOutput_;
-   Microsoft::WRL::ComPtr<ID3D12Resource> rtOutput_;
    Microsoft::WRL::ComPtr<ID3D12Resource> ssOutput_;
    UINT ssWidth_ = 0;
    UINT ssHeight_ = 0;

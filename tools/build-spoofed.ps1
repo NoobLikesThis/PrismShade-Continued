@@ -508,8 +508,7 @@ Step "Verifying the assembled kit"
 $kitRequired = @($wanted) + @(
     "eurotrucks2.exe", "injector.exe",
     "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
-    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx",
-    "prismshade-shaders/Shaders/PrismShadeRayTracing.fx")
+    "fonts/Jua-Latin.ttf", "prismshade-shaders/Shaders/PrismShadeColor.fx")
 & $python @pythonArgs (Join-Path $root "tools/verify_distribution.py") $staging `
     --require ($kitRequired -join ",") `
     --forbid "*.pdb,*.lib,*.obj,*.exp,*.ilk,*.map,*.key,*.pem,*.pfx,*.log,*.zip,*.psa" `

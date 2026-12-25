@@ -156,10 +156,14 @@ static void dump_debug_messages(ID3D12Device *device)
    }
 }
 
-int main()
+int main(int argc, char **argv)
 {
+   bool benchMode = false;
+   for (int a = 1; a < argc; ++a) {
+      if (std::strcmp(argv[a], "--bench") == 0) benchMode = true;
+   }
    ComPtr<ID3D12Debug> debug;
-   if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
+   if (!benchMode && SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(debug.GetAddressOf())))) {
       debug->EnableDebugLayer();
    }
    ComPtr<IDXGIFactory4> factory;
@@ -215,6 +219,196 @@ int main()
       return 1;
    }
    list->Close();
+
+   if (benchMode) {
+      constexpr UINT kBenchW = 1920;
+      constexpr UINT kBenchH = 1080;
+      auto make_tex = [&](DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES st,
+                          ComPtr<ID3D12Resource> &tex) {
+         D3D12_HEAP_PROPERTIES heap{};
+         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+         heap.CreationNodeMask = 1;
+         heap.VisibleNodeMask = 1;
+         D3D12_RESOURCE_DESC d{};
+         d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+         d.Width = kBenchW;
+         d.Height = kBenchH;
+         d.DepthOrArraySize = 1;
+         d.MipLevels = 1;
+         d.Format = fmt;
+         d.SampleDesc.Count = 1;
+         d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+         d.Flags = flags;
+         return SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+            st, nullptr, IID_PPV_ARGS(tex.GetAddressOf())));
+      };
+      ComPtr<ID3D12Resource> bCol, bDep, bMot, bOut;
+      if (!make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, bCol)
+          || !make_tex(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, bDep)
+          || !make_tex(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, bMot)
+          || !make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, bOut)) {
+         std::printf("FAIL bench textures\n");
+         return 1;
+      }
+      // Fill realistic 1080p scene (floor + walls + sky) via upload buffer.
+      const UINT64 pitch = (kBenchW * 4 + 255) & ~255u;
+      ComPtr<ID3D12Resource> upCol, upDep, upMot;
+      create_upload_buffer(device.Get(), pitch * kBenchH, upCol);
+      create_upload_buffer(device.Get(), pitch * kBenchH, upDep);
+      create_upload_buffer(device.Get(), pitch * kBenchH, upMot);
+      {
+         void *mc = nullptr, *md = nullptr, *mm = nullptr;
+         upCol->Map(0, nullptr, &mc);
+         upDep->Map(0, nullptr, &md);
+         upMot->Map(0, nullptr, &mm);
+         std::memset(mm, 0, static_cast<size_t>(pitch * kBenchH));
+         const double bTanY = std::tan(70.0 * 3.14159265358979323846 / 360.0);
+         const double bTanX = bTanY * (static_cast<double>(kBenchW) / kBenchH);
+         for (UINT y = 0; y < kBenchH; ++y) {
+            auto *rc = static_cast<unsigned char *>(mc) + y * pitch;
+            auto *rd = reinterpret_cast<float *>(static_cast<unsigned char *>(md) + y * pitch);
+            for (UINT x = 0; x < kBenchW; ++x) {
+               const double u = (x + 0.5) / kBenchW;
+               const double v = (y + 0.5) / kBenchH;
+               const double dy = (1.0 - v * 2.0) * bTanY;
+               const double dx = (u * 2.0 - 1.0) * bTanX;
+               const double sFloor = dy < -1e-6 ? -2.0 / dy : 1e9;
+               const double sWall = (std::fabs(dx) < 0.7 && dy < 0.35) ? 6.0 : 1e9;
+               const double s = std::min(sFloor, sWall);
+               const float d = s < 500.0 ? static_cast<float>(0.1 / s) : 0.0f;
+               rd[x] = d;
+               rc[x * 4 + 0] = d == 0.0f ? 110 : (s == sWall ? 220 : 40);
+               rc[x * 4 + 1] = d == 0.0f ? 160 : (s == sWall ? 80 : 65);
+               rc[x * 4 + 2] = d == 0.0f ? 235 : (s == sWall ? 35 : 130);
+               rc[x * 4 + 3] = 255;
+            }
+         }
+         upCol->Unmap(0, nullptr);
+         upDep->Unmap(0, nullptr);
+         upMot->Unmap(0, nullptr);
+      }
+      auto copy_up = [&](ID3D12Resource *dst, ID3D12Resource *up, DXGI_FORMAT fmt) {
+         D3D12_RESOURCE_BARRIER b{};
+         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         b.Transition.pResource = dst;
+         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+         list->ResourceBarrier(1, &b);
+         D3D12_TEXTURE_COPY_LOCATION sLoc{}, dLoc{};
+         sLoc.pResource = up;
+         sLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+         sLoc.PlacedFootprint.Footprint = {fmt, kBenchW, kBenchH, 1, static_cast<UINT>(pitch)};
+         dLoc.pResource = dst;
+         dLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         list->CopyTextureRegion(&dLoc, 0, 0, 0, &sLoc, nullptr);
+         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+         b.Transition.StateAfter = D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE;
+         list->ResourceBarrier(1, &b);
+      };
+      allocator->Reset();
+      list->Reset(allocator.Get(), nullptr);
+      copy_up(bCol.Get(), upCol.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+      copy_up(bDep.Get(), upDep.Get(), DXGI_FORMAT_R32_FLOAT);
+      copy_up(bMot.Get(), upMot.Get(), DXGI_FORMAT_R16G16_FLOAT);
+      list->Close();
+      ID3D12CommandList *initLists[] = {list.Get()};
+      queue->ExecuteCommandLists(1, initLists);
+      wait_for_fence(device.Get(), queue.Get(), 1);
+
+      // GPU timestamp query heap
+      D3D12_QUERY_HEAP_DESC qhd{};
+      qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+      qhd.Count = 2;
+      ComPtr<ID3D12QueryHeap> qHeap;
+      device->CreateQueryHeap(&qhd, IID_PPV_ARGS(qHeap.GetAddressOf()));
+      D3D12_HEAP_PROPERTIES rbHeap{};
+      rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+      rbHeap.CreationNodeMask = 1;
+      rbHeap.VisibleNodeMask = 1;
+      D3D12_RESOURCE_DESC rbDesc{};
+      rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+      rbDesc.Width = 64;
+      rbDesc.Height = 1;
+      rbDesc.DepthOrArraySize = 1;
+      rbDesc.MipLevels = 1;
+      rbDesc.SampleDesc.Count = 1;
+      rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+      ComPtr<ID3D12Resource> qReadback;
+      device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+         D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(qReadback.GetAddressOf()));
+      UINT64 gpuFreq = 1;
+      queue->GetTimestampFrequency(&gpuFreq);
+
+      // Populate all 8 world-space keyframes by rotating camera every 4 frames, then measure 30 frames!
+      RayTracingRenderer benchRt;
+      std::string bReason;
+      if (!benchRt.initialize(device.Get(), &bReason)) {
+         std::printf("FAIL bench init: %s\n", bReason.c_str());
+         return 1;
+      }
+      UINT64 benchFence = 10;
+      double totalMs = 0.0, minMs = 1e9, maxMs = 0.0;
+      constexpr int kWarmup = 36;
+      constexpr int kMeasure = 30;
+      for (int f = 0; f < kWarmup + kMeasure; ++f) {
+         // Rotate 25 deg every 4 frames during warmup to fill all 8 world-space keyframes!
+         const double yaw = (f < kWarmup) ? ((f / 4) * 25.0 * 3.14159265358979323846 / 180.0) : 0.0;
+         const float cy = static_cast<float>(std::cos(yaw));
+         const float sy = static_cast<float>(std::sin(yaw));
+         CameraInput ci{};
+         const double fov = 70.0 * 3.14159265358979323846 / 180.0;
+         const double asp = static_cast<double>(kBenchW) / kBenchH;
+         ci.valid = true;
+         ci.world_to_view[0] = cy;  ci.world_to_view[2] = sy;
+         ci.world_to_view[5] = 1.0f;
+         ci.world_to_view[8] = -sy; ci.world_to_view[10] = cy;
+         ci.projection_x = static_cast<float>(1.0 / (asp * std::tan(fov * 0.5)));
+         ci.projection_y = static_cast<float>(1.0 / std::tan(fov * 0.5));
+         ci.near_plane = 0.1f;
+         ci.vertical_fov_radians = static_cast<float>(fov);
+         ci.aspect = static_cast<float>(asp);
+         CameraState cs{};
+         build_camera_state(ci, static_cast<uint64_t>(f + 1), static_cast<uint64_t>(f * 16), cs);
+         float fwd[3] = {-cs.back[0], -cs.back[1], -cs.back[2]};
+
+         RayTracingFrameParams p{};
+         p.width = kBenchW;
+         p.height = kBenchH;
+         p.camera.invViewProj = cs.inv_view_proj;
+         p.camera.viewProj = cs.view_proj;
+         p.camera.cameraPosition = cs.position;
+         p.camera.cameraForward = fwd;
+         p.reset = (f == 0);
+         p.frameIndex = static_cast<UINT>(f);
+         p.worldCacheEnabled = true;
+
+         allocator->Reset();
+         list->Reset(allocator.Get(), nullptr);
+         list->EndQuery(qHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
+         benchRt.render(list.Get(), bCol.Get(), DXGI_FORMAT_R8G8B8A8_UNORM, bDep.Get(), bMot.Get(), bOut.Get(), p);
+         list->EndQuery(qHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+         list->ResolveQueryData(qHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, qReadback.Get(), 0);
+         list->Close();
+         ID3D12CommandList *ls[] = {list.Get()};
+         queue->ExecuteCommandLists(1, ls);
+         wait_for_fence(device.Get(), queue.Get(), benchFence++);
+
+         if (f >= kWarmup) {
+            UINT64 *ts = nullptr;
+            qReadback->Map(0, nullptr, reinterpret_cast<void **>(&ts));
+            const double ms = 1000.0 * static_cast<double>(ts[1] - ts[0]) / static_cast<double>(gpuFreq);
+            qReadback->Unmap(0, nullptr);
+            totalMs += ms;
+            minMs = std::min(minMs, ms);
+            maxMs = std::max(maxMs, ms);
+         }
+      }
+      std::printf("BENCH 1920x1080 keyframes=%u/8 avg=%.3f ms min=%.3f ms max=%.3f ms (%.1f FPS ceiling)\n",
+         benchRt.active_keyframe_count(), totalMs / kMeasure, minMs, maxMs,
+         1000.0 / std::max(0.001, totalMs / kMeasure));
+      return 0;
+   }
 
    // Camera: at the origin looking down -Z, 70 degree vertical FOV, 16:9.
    CameraState camera;
@@ -618,6 +812,330 @@ int main()
       check(renderer.active_keyframe_count() >= 2, "persistent world-space keyframes active");
       check(offCount > 0 && avgOut > avgBase + 2.0,
          "floor reflects OFF-SCREEN orange wall from persistent world-space BLAS (zero orange pixels on screen!)");
+   }
+
+   // --- Sky-reflection continuity test (above top-of-frustum extrapolation + voxel self-floor guard) ---
+   // Camera pitched down -18 deg (70 deg vFOV -> top edge sees sky ONLY up to +17 deg).
+   // Foreground floor reflects +32..+46 deg (completely above the camera frustum!).
+   // Floor is bright lavender-white (210, 198, 232); sky is dark night purple (14, 12, 42).
+   // Must reflect dark night sky seamlessly across the entire floor with ZERO bright cutoff
+   // and ZERO self-hit against the floor's own bright 3-stud voxel slab.
+   {
+      CameraState skyCam;
+      CameraInput skyInput{};
+      const double fov = 70.0 * 3.14159265358979323846 / 180.0;
+      const double aspect = static_cast<double>(kWidth) / kHeight;
+      const double pitch = -18.0 * 3.14159265358979323846 / 180.0;
+      const float cp = static_cast<float>(std::cos(pitch));
+      const float sp = static_cast<float>(std::sin(pitch));
+      skyInput.valid = true;
+      skyInput.world_to_view[0] = 1.0f; skyInput.world_to_view[1] = 0.0f; skyInput.world_to_view[2] = 0.0f;
+      skyInput.world_to_view[4] = 0.0f; skyInput.world_to_view[5] = cp;   skyInput.world_to_view[6] = sp;
+      skyInput.world_to_view[8] = 0.0f; skyInput.world_to_view[9] = -sp;  skyInput.world_to_view[10] = cp;
+      skyInput.projection_x = static_cast<float>(1.0 / (aspect * std::tan(fov * 0.5)));
+      skyInput.projection_y = static_cast<float>(1.0 / std::tan(fov * 0.5));
+      skyInput.near_plane = 0.1f;
+      skyInput.vertical_fov_radians = static_cast<float>(fov);
+      skyInput.aspect = static_cast<float>(aspect);
+      check(build_camera_state(skyInput, 10, 160, skyCam), "sky-continuity camera matrices built");
+
+      std::vector<unsigned char> skyColour(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> skyDepth(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      for (UINT y = 0; y < kHeight; ++y) {
+         for (UINT x = 0; x < kWidth; ++x) {
+            const double v = (y + 0.5) / kHeight;
+            const double vy = (1.0 - v * 2.0) * tanY;
+            const double vz = -1.0;
+            const double wy = vy * cp + vz * (-sp);
+            const double sFloor = wy < -1e-4 ? -1.0 / wy : 1e9;
+            const bool isFloor = sFloor > 0.0 && sFloor < 250.0;
+            const float depth = isFloor ? static_cast<float>(0.1 / sFloor) : 0.0f;
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 4;
+            if (isFloor) {
+               skyColour[idx + 0] = 210;
+               skyColour[idx + 1] = 198;
+               skyColour[idx + 2] = 232;
+               skyColour[idx + 3] = 255;
+            } else {
+               skyColour[idx + 0] = 14;
+               skyColour[idx + 1] = 12;
+               skyColour[idx + 2] = 42;
+               skyColour[idx + 3] = 255;
+            }
+            std::memcpy(&skyDepth[idx], &depth, sizeof(depth));
+         }
+      }
+
+      ComPtr<ID3D12Resource> skyColourTex, skyDepthTex;
+      check(buffer_to_texture(skyColour, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+               D3D12_RESOURCE_FLAG_NONE, skyColourTex)
+            && buffer_to_texture(skyDepth, kWidth * 4, DXGI_FORMAT_R32_FLOAT,
+               D3D12_RESOURCE_FLAG_NONE, skyDepthTex),
+         "sky-continuity test textures uploaded");
+
+      // Restore outputTex from COPY_SOURCE -> COMMON after previous test.
+      allocator->Reset();
+      list->Reset(allocator.Get(), nullptr);
+      D3D12_RESOURCE_BARRIER outRestore{};
+      outRestore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+      outRestore.Transition.pResource = outputTex.Get();
+      outRestore.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+      outRestore.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      outRestore.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+      list->ResourceBarrier(1, &outRestore);
+      list->Close();
+      ID3D12CommandList *rlists[] = {list.Get()};
+      queue->ExecuteCommandLists(1, rlists);
+      wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+
+      float skyForward[3] = {-skyCam.back[0], -skyCam.back[1], -skyCam.back[2]};
+      for (UINT f = 0; f < 3; ++f) {
+         allocator->Reset();
+         list->Reset(allocator.Get(), nullptr);
+         D3D12_RESOURCE_BARRIER toUav{};
+         toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         toUav.Transition.pResource = outputTex.Get();
+         toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+         toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         list->ResourceBarrier(1, &toUav);
+
+         RayTracingFrameParams skyParams{};
+         skyParams.width = kWidth;
+         skyParams.height = kHeight;
+         skyParams.camera.invViewProj = skyCam.inv_view_proj;
+         skyParams.camera.viewProj = skyCam.view_proj;
+         skyParams.camera.cameraPosition = skyCam.position;
+         skyParams.camera.cameraForward = skyForward;
+         skyParams.reset = (f == 0);
+         skyParams.frameIndex = 10 + f;
+         skyParams.reflectionStrength = 1.0f;
+         skyParams.roughness = 0.08f;
+         skyParams.aoStrength = 0.0f;
+         skyParams.giStrength = 0.0f;
+         skyParams.temporalBlend = 0.80f;
+         skyParams.worldCacheEnabled = true;
+         const bool ran = renderer.render(list.Get(), skyColourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+            skyDepthTex.Get(), motionTex.Get(), outputTex.Get(), skyParams);
+         if (f == 0) check(ran, "sky-continuity DXR frame dispatched");
+
+         D3D12_RESOURCE_BARRIER toCopy = toUav;
+         toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         list->ResourceBarrier(1, &toCopy);
+         D3D12_TEXTURE_COPY_LOCATION src{};
+         src.pResource = outputTex.Get();
+         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_TEXTURE_COPY_LOCATION dst{};
+         dst.pResource = readback.Get();
+         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+         dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         dst.PlacedFootprint.Footprint.Width = kWidth;
+         dst.PlacedFootprint.Footprint.Height = kHeight;
+         dst.PlacedFootprint.Footprint.Depth = 1;
+         dst.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+         D3D12_RESOURCE_BARRIER backCommon = toUav;
+         backCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         backCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+         list->ResourceBarrier(1, &backCommon);
+         list->Close();
+         ID3D12CommandList *lists[] = {list.Get()};
+         queue->ExecuteCommandLists(1, lists);
+         wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+      }
+
+      void *mapped = nullptr;
+      if (SUCCEEDED(readback->Map(0, nullptr, &mapped))) {
+         std::memcpy(outputBytes.data(), mapped, outputBytes.size());
+         readback->Unmap(0, nullptr);
+      }
+      auto sample_band_luma = [&](UINT yStart, UINT yEnd) {
+         double sum = 0.0;
+         size_t count = 0;
+         for (UINT y = yStart; y < yEnd; ++y) {
+            for (UINT x = kWidth / 4; x < (kWidth * 3) / 4; ++x) {
+               const size_t o = static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+               sum += 0.299 * outputBytes[o + 0] + 0.587 * outputBytes[o + 1] + 0.114 * outputBytes[o + 2];
+               ++count;
+            }
+         }
+         return sum / std::max<size_t>(1, count);
+      };
+      const double baseFloorLuma = 0.299 * 210.0 + 0.587 * 198.0 + 0.114 * 232.0;  // ~205.5
+      // Horizon is at ~y=27%; mid-floor (y=55..65%) reflects directly visible sky (+5..+14 deg);
+      // foreground floor (y=82..94%) reflects unseen zenith sky (+32..+46 deg above top of screen!).
+      const double upperFloorLuma = sample_band_luma(kHeight * 55 / 100, kHeight * 65 / 100);
+      const double lowerFloorLuma = sample_band_luma(kHeight * 82 / 100, kHeight * 94 / 100);
+      std::printf("info sky-continuity baseFloor=%.1f upperFloor=%.1f lowerFloor=%.1f delta=%.1f\n",
+         baseFloorLuma, upperFloorLuma, lowerFloorLuma, std::fabs(lowerFloorLuma - upperFloorLuma));
+      check(upperFloorLuma < baseFloorLuma - 60.0,
+         "observed-sky floor reflects dark night sky cleanly");
+      check(lowerFloorLuma < baseFloorLuma - 45.0,
+         "above-frustum foreground floor reflects extrapolated dark night sky (no bright cutoff or floor voxel self-hit)");
+      check(std::fabs(lowerFloorLuma - upperFloorLuma) < 48.0,
+         "sky reflection stays continuous across the top-of-frustum boundary");
+   }
+
+   // --- Steep look-down unobserved-sky test + dual-layer (RAYTRACE + RAYTRACE_GI) export test ---
+   // Regression test for vertical rainbow column streaks: when looking steeply down at a floor
+   // with colourful foreground objects across the top rows (depth > 0 everywhere, ZERO sky seen),
+   // the exported RAYTRACE layer must NOT smear top-row colours down every column.
+   // Also verifies raytraceLayerMask = 3 exports both RAYTRACE (u0) and RAYTRACE_GI (u4) cleanly
+   // with zero D3D12 Debug Layer warnings.
+   {
+      CameraState steepCam;
+      CameraInput steepInput{};
+      const double fov = 70.0 * 3.14159265358979323846 / 180.0;
+      const double aspect = static_cast<double>(kWidth) / kHeight;
+      const double pitch = -62.0 * 3.14159265358979323846 / 180.0;
+      const float cp = static_cast<float>(std::cos(pitch));
+      const float sp = static_cast<float>(std::sin(pitch));
+      steepInput.valid = true;
+      steepInput.world_to_view[0] = 1.0f; steepInput.world_to_view[1] = 0.0f; steepInput.world_to_view[2] = 0.0f;
+      steepInput.world_to_view[4] = 0.0f; steepInput.world_to_view[5] = cp;   steepInput.world_to_view[6] = sp;
+      steepInput.world_to_view[8] = 0.0f; steepInput.world_to_view[9] = -sp;  steepInput.world_to_view[10] = cp;
+      steepInput.projection_x = static_cast<float>(1.0 / (aspect * std::tan(fov * 0.5)));
+      steepInput.projection_y = static_cast<float>(1.0 / std::tan(fov * 0.5));
+      steepInput.near_plane = 0.1f;
+      steepInput.vertical_fov_radians = static_cast<float>(fov);
+      steepInput.aspect = static_cast<float>(aspect);
+      check(build_camera_state(steepInput, 20, 320, steepCam), "steep-down camera matrices built");
+
+      std::vector<unsigned char> steepColour(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> steepDepth(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      for (UINT y = 0; y < kHeight; ++y) {
+         for (UINT x = 0; x < kWidth; ++x) {
+            const double v = (y + 0.5) / kHeight;
+            const double vy = (1.0 - v * 2.0) * tanY;
+            const double vz = -1.0;
+            const double wy = vy * cp + vz * (-sp);
+            const double sFloor = wy < -1e-4 ? -2.0 / wy : 100.0;
+            const float depth = static_cast<float>(0.1 / std::clamp(sFloor, 0.2, 200.0));
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 4;
+            // Bright rainbow strip along the top 15% of the screen (simulating top-row toys/avatars),
+            // neutral grey stone floor everywhere below.
+            if (y < kHeight * 15 / 100) {
+               const int band = static_cast<int>((x * 4) / kWidth);
+               steepColour[idx + 0] = (band == 0 || band == 2) ? 255 : 20;
+               steepColour[idx + 1] = (band == 1 || band == 2) ? 255 : 20;
+               steepColour[idx + 2] = (band == 3) ? 255 : 20;
+            } else {
+               steepColour[idx + 0] = 120;
+               steepColour[idx + 1] = 120;
+               steepColour[idx + 2] = 120;
+            }
+            steepColour[idx + 3] = 255;
+            std::memcpy(&steepDepth[idx], &depth, sizeof(depth));
+         }
+      }
+
+      ComPtr<ID3D12Resource> steepColourTex, steepDepthTex, giOutputTex;
+      check(buffer_to_texture(steepColour, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM,
+               D3D12_RESOURCE_FLAG_NONE, steepColourTex)
+            && buffer_to_texture(steepDepth, kWidth * 4, DXGI_FORMAT_R32_FLOAT,
+               D3D12_RESOURCE_FLAG_NONE, steepDepthTex),
+         "steep-down test textures uploaded");
+
+      D3D12_HEAP_PROPERTIES defaultHeap{};
+      defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC giDesc{};
+      giDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+      giDesc.Width = kWidth;
+      giDesc.Height = kHeight;
+      giDesc.DepthOrArraySize = 1;
+      giDesc.MipLevels = 1;
+      giDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      giDesc.SampleDesc.Count = 1;
+      giDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      check(SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &giDesc,
+         D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(giOutputTex.GetAddressOf()))),
+         "steep-down RAYTRACE_GI texture created");
+
+      float steepForward[3] = {-steepCam.back[0], -steepCam.back[1], -steepCam.back[2]};
+      for (UINT f = 0; f < 2; ++f) {
+         allocator->Reset();
+         list->Reset(allocator.Get(), nullptr);
+         D3D12_RESOURCE_BARRIER toUav[2]{};
+         toUav[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         toUav[0].Transition.pResource = outputTex.Get();
+         toUav[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         toUav[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+         toUav[0].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toUav[1] = toUav[0];
+         toUav[1].Transition.pResource = giOutputTex.Get();
+         list->ResourceBarrier(2, toUav);
+
+         RayTracingFrameParams steepParams{};
+         steepParams.width = kWidth;
+         steepParams.height = kHeight;
+         steepParams.camera.invViewProj = steepCam.inv_view_proj;
+         steepParams.camera.viewProj = steepCam.view_proj;
+         steepParams.camera.cameraPosition = steepCam.position;
+         steepParams.camera.cameraForward = steepForward;
+         steepParams.reset = (f == 0);
+         steepParams.frameIndex = 20 + f;
+         steepParams.reflectionStrength = 1.0f;
+         steepParams.roughness = 0.08f;
+         steepParams.aoStrength = 0.5f;
+         steepParams.giStrength = 0.35f;
+         steepParams.temporalBlend = 0.80f;
+         steepParams.worldCacheEnabled = true;
+         steepParams.raytraceLayerMask = 3u;
+         const bool ran = renderer.render(list.Get(), steepColourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM,
+            steepDepthTex.Get(), motionTex.Get(), outputTex.Get(), steepParams, giOutputTex.Get());
+         if (f == 0) check(ran, "steep-down dual-layer DXR frame dispatched");
+
+         D3D12_RESOURCE_BARRIER toCopy[2] = {toUav[0], toUav[1]};
+         toCopy[0].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toCopy[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         toCopy[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         toCopy[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+         list->ResourceBarrier(2, toCopy);
+
+         D3D12_TEXTURE_COPY_LOCATION src{};
+         src.pResource = outputTex.Get();
+         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_TEXTURE_COPY_LOCATION dst{};
+         dst.pResource = readback.Get();
+         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+         dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         dst.PlacedFootprint.Footprint.Width = kWidth;
+         dst.PlacedFootprint.Footprint.Height = kHeight;
+         dst.PlacedFootprint.Footprint.Depth = 1;
+         dst.PlacedFootprint.Footprint.RowPitch = kRowPitch;
+         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+
+         D3D12_RESOURCE_BARRIER backCommon = toUav[0];
+         backCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         backCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+         list->ResourceBarrier(1, &backCommon);
+         list->Close();
+         ID3D12CommandList *lists[] = {list.Get()};
+         queue->ExecuteCommandLists(1, lists);
+         wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+      }
+
+      void *mapped = nullptr;
+      if (SUCCEEDED(readback->Map(0, nullptr, &mapped))) {
+         std::memcpy(outputBytes.data(), mapped, outputBytes.size());
+         readback->Unmap(0, nullptr);
+      }
+      double floorAlphaSum = 0.0;
+      double floorMaxRgb = 0.0;
+      size_t floorSamples = 0;
+      for (UINT y = kHeight * 45 / 100; y < kHeight * 85 / 100; ++y) {
+         for (UINT x = kWidth / 8; x < (kWidth * 7) / 8; ++x) {
+            const size_t o = static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+            floorAlphaSum += outputBytes[o + 3];
+            floorMaxRgb = std::max(floorMaxRgb, static_cast<double>(std::max({outputBytes[o + 0], outputBytes[o + 1], outputBytes[o + 2]})));
+            ++floorSamples;
+         }
+      }
+      const double avgFloorAlpha = floorAlphaSum / std::max<size_t>(1, floorSamples);
+      std::printf("info steep-down-unobserved-sky avgRayAlpha=%.2f maxRgb=%.1f\n", avgFloorAlpha, floorMaxRgb);
+      check(avgFloorAlpha < 5.0 && floorMaxRgb < 10.0,
+         "steep look-down without observed sky does not smear top-row rainbow streaks onto floor");
    }
 
    dump_debug_messages(device.Get());

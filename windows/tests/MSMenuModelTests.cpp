@@ -316,9 +316,18 @@ static void test_prefs()
    require(garbage.scale == 1.0f && garbage.drag_as_slider, "unparsable values keep the defaults");
 
    std::filesystem::path file = std::filesystem::temp_directory_path() / "prismshade-menu-prefs-test.ini";
+   edited.framegen_enabled = false;
+   edited.framegen_multiplier = 4;
+   edited.framegen_under_ui = false;
+   edited.upscale_mode = 2;
+   edited.raytracing_enabled = true;
+   edited.raytracing_world_cache = false;
    require(save_prefs(file, edited), "preferences save to a file");
    Prefs loaded;
-   require(load_prefs(file, loaded) && loaded.scale == 1.25f, "preferences load from the file");
+   require(load_prefs(file, loaded) && loaded.scale == 1.25f
+              && !loaded.framegen_enabled && loaded.framegen_multiplier == 4 && !loaded.framegen_under_ui
+              && loaded.upscale_mode == 2 && loaded.raytracing_enabled && !loaded.raytracing_world_cache,
+           "preferences (including DLSS, FrameGen, and Ray Tracing) load from the file");
    std::filesystem::remove(file);
    require(!load_prefs(file, loaded), "a missing file reports failure");
 }

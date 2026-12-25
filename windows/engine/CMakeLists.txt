@@ -19,6 +19,7 @@ set(PRISMFX_THIRD_PARTY "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/reshadefx
 add_library(prismfx STATIC
    MSEffectCompiler.cpp
    MSEffectIni.cpp
+   MSEffectPatch.cpp
    MSEffectRuntime.cpp
    MSImage.cpp
    MSSteady.cpp
@@ -55,6 +56,7 @@ if(MSVC)
    set_source_files_properties(
       "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectCompiler.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectIni.cpp"
+      "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectPatch.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSEffectRuntime.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSImage.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/MSSteady.cpp"

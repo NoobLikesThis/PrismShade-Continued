@@ -1,0 +1,663 @@
+@@ -66,0 +67,24 @@
++uniform float SSR_RAY_STEPS <
++	ui_type = "drag";
++	ui_min = 8.0; ui_max = 128.0;
++	ui_label = "Ray Steps";
++	ui_tooltip = "How many steps the march takes before it gives up.\nA gentler Ray Increment with more steps reaches as far as a large increment, without the coarse steps that make reflections wobble.\nOriginal value: 20.";
++	ui_category = "Ray Tracing";
++> = 20.0;
++
++uniform float SSR_RAY_LAYER <
++	ui_type = "drag";
++	ui_min = 0.0; ui_max = 1.0;
++	ui_label = "Ray Traced Layer";
++	ui_tooltip = "How much of the runtime's ray traced reflection is used where the march found nothing.\nZero leaves the screen-space march alone.";
++	ui_category = "Ray Tracing";
++> = 1.0;
++
++uniform float SSR_RAY_PRIORITY <
++	ui_type = "drag";
++	ui_min = 0.0; ui_max = 1.0;
++	ui_label = "Ray Traced Priority";
++	ui_tooltip = "Zero uses the ray traced layer only where the march found nothing.\nOne lets it replace what the march found wherever it has a hit of its own, which restores detail the march steps over.";
++	ui_category = "Ray Tracing";
++> = 0.0;
++
+@@ -106,0 +131,39 @@
++uniform float SSR_FRESNEL_FLOOR <
++	ui_type = "drag";
++	ui_min = 0.00; ui_max = 1.00;
++	ui_label = "Fresnel Floor";
++	ui_tooltip = "How strong a reflection stays at a straight-on viewing angle.\nPhysically correct glossy surfaces go nearly dark here, which reads as the\nreflection vanishing while tilting the camera to look closer to straight\ndown at it. Raising this keeps it visible at every angle instead.\nDefault 0.04 matches most surfaces and does not change the look.";
++	ui_category = "Global";
++> = 0.04;
++
++uniform float SSR_SKY_PROBE <
++	ui_type = "drag";
++	ui_min = 0.0; ui_max = 1.0;
++	ui_label = "Sky Reflection";
++	ui_tooltip = "Reflects the sky in floor whose ray goes up and finds nothing on screen.\nThe sky colour is remembered from when it was last visible, kept by the elevation of the reflected ray, so the floor keeps reflecting it when the camera looks down and the sky is off screen.\nA map with no sky remembers what is above the horizon instead, such as the ceiling and walls of a room.\n0 disables it.";
++	ui_category = "Global";
++> = 0.0;
++
++uniform float SSR_STEEP_REFLECT <
++	ui_type = "drag";
++	ui_min = 0.0; ui_max = 1.0;
++	ui_label = "Floor Reflection Strength";
++	ui_tooltip = "The angle fade weakens a reflection the more steeply the surface is seen, so a floor loses its reflection as the camera tilts down, even where what it would reflect is on screen.\nAbove 0, a floor whose reflected ray travels away from the camera keeps at least this strength at every viewing angle.\n0 keeps the angle fade as it was.";
++	ui_category = "Global";
++> = 0.0;
++
++// Not exposed in the UI: the camera probe writes world-up-in-view-space into this every frame
++// by name. It only decides the world up estimate when the screen has nothing to read.
++uniform float3 SSR_WORLD_UP = float3(0, 1, 0);
++
++// Milliseconds since the last frame, driven by the runtime. Not exposed in the UI.
++uniform float SSR_FRAME_MS < source = "frametime"; >;
++
++// One while the runtime has traced this frame's reflections against the game's own scene
++// geometry, zero when ray traced reflections are off or the device cannot run them.
++uniform float SSR_RAYTRACED < source = "raytrace"; >;
++
++// Width and height in texels of the ray traced target, driven by the runtime, zero without one.
++uniform float2 SSR_RAY_SIZE < source = "raytracesize"; >;
++
++
+@@ -113,0 +177,33 @@
++
++#ifndef SSR_DEPTH_NEAR_PLANE
++	#define SSR_DEPTH_NEAR_PLANE 0.1
++#endif
++
++//qUINT's stock decode bakes in a near plane of 1.0. Roblox's is 0.1, which warps every reconstructed position by distance.
++float ssr_linear_depth(float2 uv)
++{
++	float depth = qUINT::get_depth(uv) * RESHADE_DEPTH_MULTIPLIER;
++
++#if MS_REAL_DISTANCES
++	// The depth copy hands back the raw reversed-Z sample unconverted (see
++	// MSReshadeStage.mm's kDepthCopySource comment), so an effect that wants
++	// real distances still recovers them itself: with an infinite far plane,
++	// reversed-Z distance is exactly near / depth, no far-plane term needed at
++	// all. Zeal_RimLight.fx inverts this same formula to recover the old
++	// hyperbolic curve, which confirms the direction. Dividing by the far
++	// plane here keeps this function's contract identical to the branch
++	// below - a 0-1 fraction that get_position_from_uv multiplies back out -
++	// so nothing downstream needs to change, only how the fraction is
++	// anchored: to Roblox's real near plane and an unbounded true distance
++	// instead of to an assumed, possibly wrong, finite far plane.
++	float real_distance = MS_REAL_DISTANCES_NEAR_PLANE / max(depth, 1e-5);
++	return saturate(real_distance / RESHADE_DEPTH_LINEARIZATION_FAR_PLANE);
++#else
++	#if RESHADE_DEPTH_INPUT_IS_REVERSED
++		depth = 1.0 - depth;
++	#endif
++	float far_plane = RESHADE_DEPTH_LINEARIZATION_FAR_PLANE;
++
++	return saturate(SSR_DEPTH_NEAR_PLANE / (far_plane - depth * (far_plane - SSR_DEPTH_NEAR_PLANE)));
++#endif
++}
+@@ -122,0 +219,95 @@
++
++// The runtime's ray traced reflection of every pixel, at a reduced size: the colour the
++// reflected ray found premultiplied by whether it found anything in alpha, so a bilinear
++// read gives the colour of the hits around the pixel and zero alpha where nothing was hit.
++texture2D SSR_RayTex : RAYTRACE;
++sampler2D sSSR_RayTex	{ Texture = SSR_RayTex; MagFilter = LINEAR; MinFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };
++
++
++// World up as the floor mask uses it. The camera probe occasionally hands over
++// another rotation for a few frames while the camera is not moving, and a floor
++// mask built from that flips off for as long as it lasts. So the mask reads a
++// vote instead: two candidate directions, each with the recent time it has been
++// seen for, and the one seen for longer wins. The first pixel is the winner and
++// the second the challenger, xyz is the direction and w the weight in ms.
++// UpPrev is last frame's copy, since a pass cannot read the texture it writes.
++texture2D SSR_UpStateTex	{ Width = 2; Height = 1; Format = RGBA32F; };
++sampler2D sSSR_UpState		{ Texture = SSR_UpStateTex; };
++texture2D SSR_UpPrevTex	{ Width = 2; Height = 1; Format = RGBA32F; };
++sampler2D sSSR_UpPrev		{ Texture = SSR_UpPrevTex; };
++
++// What the vote is fed: the pitch each spot of the screen implies for world up,
++// read off the depth buffer, and a histogram of those pitches whose peak is the
++// floor. The camera probe only decides the vote when the screen has nothing
++// usable to read, since it has been seen holding one rotation while the camera
++// orbited.
++texture2D SSR_UpSamplesTex	{ Width = 48; Height = 27; Format = RGBA16F; };
++sampler2D sSSR_UpSamples	{ Texture = SSR_UpSamplesTex; };
++texture2D SSR_UpHistTex	{ Width = 90; Height = 1; Format = RGBA16F; };
++sampler2D sSSR_UpHist		{ Texture = SSR_UpHistTex; };
++
++// The sky as it was last seen, by how high above the horizon a ray points: one
++// texel per slice of elevation, colour in rgb and how far to trust it in a.
++// SkyPrev is last frame's copy, since a pass cannot read what it writes.
++// Full precision, because the trust fades by a few millionths per frame and a
++// 16 bit float cannot hold that: it dropped a whole step every frame instead,
++// which turned the 300 second hold into about 7 seconds and made the neighbour
++// refresh below snap the reflection every time it ran out.
++texture2D SSR_SkyStateTex	{ Width = 24; Height = 1; Format = RGBA32F; };
++sampler2D sSSR_SkyState		{ Texture = SSR_SkyStateTex; };
++texture2D SSR_SkyPrevTex	{ Width = 24; Height = 1; Format = RGBA32F; };
++sampler2D sSSR_SkyPrev		{ Texture = SSR_SkyPrevTex; };
++
++// Elevation, the sine of the angle above the horizon, is spread over the slices
++// from SKY_ELEV_MIN to 1.
++#define SSR_SKY_BINS		24
++#ifndef SSR_SKY_GRID_X
++	#define SSR_SKY_GRID_X	24
++	#define SSR_SKY_GRID_Y	14
++#endif
++#define SSR_SKY_ELEV_MIN	-0.1
++
++// How long the sky is kept once it is off screen, and how quickly a slice
++// follows a change in what is seen. The hold is long because a remembered sky
++// is a better reflection than none, and looking straight down at the floor
++// keeps every slice off screen for as long as the camera stays there.
++#define SSR_SKY_HOLD_MS		300000.0
++#define SSR_SKY_FOLLOW_MS	300.0
++// A slice that is this much staler than a neighbour takes the neighbour's
++// colour and freshness, so slices that are never on screen, such as the ones
++// overhead, stay as fresh as the nearest sky that is. The gap is also the size
++// of the step the reflection takes each time that happens, so it is kept below
++// what can be seen.
++#define SSR_SKY_STALE_GAP	0.005
++
++// A reading within this angle of a candidate is the same direction, so a camera
++// that is moving is followed at once. The weights fade over the memory time, so
++// a real turn takes over after about two thirds of it while a burst of stray
++// frames never outweighs a direction that has been steady.
++#define SSR_UP_AGREE_COS	0.94
++#define SSR_UP_MEMORY_MS	400.0
++
++// Reading up off the screen. A camera that does not roll keeps world up in the
++// plane of the view's vertical axis, so one angle, the pitch, says all of it, and
++// every flat spot whose normal points upward votes for the pitch that makes
++// that normal world up. A wall facing the camera votes too, for a pitch exactly
++// a quarter turn below the floor's, so each candidate pitch also counts the
++// votes a quarter turn below it, which keeps a large wall from outvoting the
++// floor it stands on. The wall's share counts for less than the floor's own, so
++// a floor seen alone is not taken for a wall. Where only a wall is seen the two
++// readings are the same picture turned over, and the previous answer decides.
++#define SSR_UP_GRID_X			48
++#define SSR_UP_GRID_Y			27
++#define SSR_UP_BINS			90
++#define SSR_UP_BIN_DEG			2.0
++#define SSR_UP_QUARTER_TURN_BINS	45
++#define SSR_UP_WALL_SUPPORT		0.8
++#define SSR_UP_KERNEL_DEG		6.0
++#define SSR_UP_BASELINE		0.004
++#define SSR_UP_FLAT_COS		0.97
++#define SSR_UP_ROLL_LIMIT		0.25
++#define SSR_UP_MIN_SAMPLES		40.0
++#define SSR_UP_MIN_SHARE		0.06
++#define SSR_UP_PRIOR_DEG		25.0
++#define SSR_UP_PRIOR_FLOOR		0.65
++#define SSR_UP_SUPPORT_REACH_BINS	4
+@@ -270,0 +462,372 @@
++
++// Positions and normals from the depth decode that uses Roblox's own near plane, which is what the
++// world up estimate and the floor mask need. The march keeps the stock decode.
++float3 ssr_position_from_uv(in float2 uv, in SSR_VSOUT i)
++{
++	return (uv.xyx * i.uvtoviewMUL + i.uvtoviewADD) * ssr_linear_depth(uv) * RESHADE_DEPTH_LINEARIZATION_FAR_PLANE;
++}
++
++float3 ssr_true_normal(in SSR_VSOUT i)
++{
++	float3 offset = float3(qUINT::PIXEL_SIZE, 0);
++	float3 centre = ssr_position_from_uv(i.uv, i);
++	float3 x_ahead = ssr_position_from_uv(i.uv + offset.xz, i) - centre;
++	float3 x_behind = centre - ssr_position_from_uv(i.uv - offset.xz, i);
++	float3 y_ahead = ssr_position_from_uv(i.uv + offset.zy, i) - centre;
++	float3 y_behind = centre - ssr_position_from_uv(i.uv - offset.zy, i);
++
++	x_ahead = abs(x_ahead.z) > abs(x_behind.z) ? x_behind : x_ahead;
++	y_ahead = abs(y_ahead.z) > abs(y_behind.z) ? y_behind : y_ahead;
++
++	return normalize(cross(y_ahead, x_ahead));
++}
++
++// One spot of the screen, answering: if this is flat and faces up, what pitch
++// would make it world up. The output is the pitch in degrees and a 0 or 1 for
++// whether the spot could be read at all, written as exact zeros when it could
++// not so that nothing downstream ever meets a non-finite number.
++void PS_UpSamples(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	float2 reach = qUINT::PIXEL_SIZE * (SSR_UP_BASELINE * BUFFER_WIDTH);
++	float3 centre = ssr_position_from_uv(i.uv, i);
++	float3 x_ahead = ssr_position_from_uv(i.uv + float2(reach.x, 0), i) - centre;
++	float3 x_behind = centre - ssr_position_from_uv(i.uv - float2(reach.x, 0), i);
++	float3 y_ahead = ssr_position_from_uv(i.uv + float2(0, reach.y), i) - centre;
++	float3 y_behind = centre - ssr_position_from_uv(i.uv - float2(0, reach.y), i);
++
++	float3 normal_ahead = normalize(cross(y_ahead, x_ahead));
++	float3 normal_behind = normalize(cross(y_behind, x_behind));
++	float3 normal = normalize(normal_ahead + normal_behind);
++	normal = dot(normal, centre) > 0.0 ? -normal : normal;
++
++	// Both sides of the spot have to agree, which drops edges and curved things.
++	bool is_geometry = ssr_linear_depth(i.uv) < 0.95;
++	bool is_flat = dot(normal_ahead, normal_behind) > SSR_UP_FLAT_COS;
++	bool in_view_plane = abs(normal.x) < SSR_UP_ROLL_LIMIT;
++	float facing_up = -normal.y;
++	bool faces_up = facing_up > 0.1;
++
++	float pitch = degrees(atan2(normal.z, facing_up));
++	bool readable = is_geometry && is_flat && in_view_plane && faces_up;
++
++	o = readable ? float4(pitch, 1.0, 0.0, 0.0) : 0.0;
++}
++
++// Each texel is one pitch: how many spots on screen agree with it, each counting
++// less the further it is from that pitch, and how many spots could be read at all.
++void PS_UpHistogram(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	float bin_pitch = (int(i.vpos.x) + 0.5) * SSR_UP_BIN_DEG - 90.0;
++	float agreeing = 0;
++	float readable = 0;
++
++	[loop]
++	for(int gy = 0; gy < SSR_UP_GRID_Y; gy++)
++	{
++		[loop]
++		for(int gx = 0; gx < SSR_UP_GRID_X; gx++)
++		{
++			float2 sample_data = tex2Dfetch(sSSR_UpSamples, int2(gx, gy)).xy;
++			float closeness = saturate(1.0 - abs(sample_data.x - bin_pitch) / SSR_UP_KERNEL_DEG);
++
++			agreeing += closeness * sample_data.y;
++			readable += sample_data.y;
++		}
++	}
++
++	o = float4(agreeing, readable, 0.0, 0.0);
++}
++
++// The votes at one pitch plus those a quarter turn below it, which is where
++// walls facing the camera put theirs when that pitch is the floor's.
++float up_bin_support(int bin)
++{
++	float floor_votes = tex2Dfetch(sSSR_UpHist, int2(bin, 0)).x;
++	float wall_votes = tex2Dfetch(sSSR_UpHist, int2(max(bin - SSR_UP_QUARTER_TURN_BINS, 0), 0)).x;
++	float has_wall_bin = bin >= SSR_UP_QUARTER_TURN_BINS ? 1.0 : 0.0;
++
++	return floor_votes + SSR_UP_WALL_SUPPORT * wall_votes * has_wall_bin;
++}
++
++void PS_UpdateUp(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	float4 winner = tex2Dfetch(sSSR_UpPrev, int2(0, 0));
++	float4 challenger = tex2Dfetch(sSSR_UpPrev, int2(1, 0));
++	float3 probe_reading = SSR_WORLD_UP * rsqrt(max(dot(SSR_WORLD_UP, SSR_WORLD_UP), 1e-8));
++	float step_ms = min(SSR_FRAME_MS, 100.0);
++	float fade = exp(-step_ms / SSR_UP_MEMORY_MS);
++
++	// Every test is written so that an uninitialised or non-finite state fails it
++	// and is replaced by the reading, instead of being carried forward.
++	bool winner_valid = dot(winner.xyz, winner.xyz) >= 0.5 && winner.w >= 0.0 && winner.w < 1e5;
++	bool challenger_valid = dot(challenger.xyz, challenger.xyz) >= 0.5 && challenger.w >= 0.0 && challenger.w < 1e5;
++
++	// The pitch most of the readable screen agrees on. While the previous answer
++	// still has support on screen the choice leans toward it, so a wall facing the
++	// camera cannot outvote a floor that is leaving the screen. A previous answer
++	// nothing supports any more means the camera was cut to somewhere else, and
++	// the old answer says nothing about the new place, so nothing leans on it.
++	float previous_pitch = degrees(atan2(winner.z, winner.y));
++	int previous_bin = clamp(int((previous_pitch + 90.0) / SSR_UP_BIN_DEG), 0, SSR_UP_BINS - 1);
++	float previous_support = 0;
++
++	[unroll]
++	for(int near_previous = -SSR_UP_SUPPORT_REACH_BINS; near_previous <= SSR_UP_SUPPORT_REACH_BINS; near_previous++)
++	{
++		int b = clamp(previous_bin + near_previous, 0, SSR_UP_BINS - 1);
++
++		previous_support = max(previous_support, up_bin_support(b));
++	}
++
++	float readable = tex2Dfetch(sSSR_UpHist, int2(0, 0)).y;
++	bool previous_supported = previous_support >= SSR_UP_MIN_SHARE * readable;
++	bool leans_on_previous = winner_valid && previous_supported;
++	float best_score = 0;
++	int best_bin = 0;
++
++	[loop]
++	for(int b = 0; b < SSR_UP_BINS; b++)
++	{
++		float bin_pitch = (b + 0.5) * SSR_UP_BIN_DEG - 90.0;
++		float offset = (bin_pitch - previous_pitch) / SSR_UP_PRIOR_DEG;
++		float nearness = leans_on_previous ? exp(-0.5 * offset * offset) : 1.0;
++		float score = up_bin_support(b) * lerp(SSR_UP_PRIOR_FLOOR, 1.0, nearness);
++		bool better = score > best_score;
++
++		best_score = better ? score : best_score;
++		best_bin = better ? b : best_bin;
++	}
++
++	float centroid_sum = 0;
++	float centroid_weight = 0;
++	float peak_weight = up_bin_support(best_bin);
++
++	[unroll]
++	for(int near_bin = -3; near_bin <= 3; near_bin++)
++	{
++		int b = clamp(best_bin + near_bin, 0, SSR_UP_BINS - 1);
++		float w = up_bin_support(b);
++
++		centroid_sum += w * ((b + 0.5) * SSR_UP_BIN_DEG - 90.0);
++		centroid_weight += w;
++	}
++
++	float screen_pitch = centroid_weight > 0.0 ? centroid_sum / centroid_weight : 0.0;
++	float3 screen_reading = float3(0.0, cos(radians(screen_pitch)), sin(radians(screen_pitch)));
++	bool screen_readable = readable >= SSR_UP_MIN_SAMPLES && peak_weight >= SSR_UP_MIN_SHARE * readable;
++
++	// Nothing to read on screen, such as when the camera looks at the sky, holds
++	// what the vote already has, and only a vote that never had anything asks the
++	// probe.
++	float3 held_reading = winner_valid ? winner.xyz : probe_reading;
++	float3 reading = screen_readable ? screen_reading : held_reading;
++
++	winner.w = winner_valid ? winner.w * fade : 0.0;
++	challenger.w = challenger_valid ? challenger.w * fade : 0.0;
++
++	bool joins_winner = winner_valid && dot(reading, winner.xyz) > SSR_UP_AGREE_COS;
++	bool joins_challenger = !joins_winner && challenger_valid && dot(reading, challenger.xyz) > SSR_UP_AGREE_COS;
++
++	if(!winner_valid)
++	{
++		winner = float4(reading, step_ms);
++		challenger = 0;
++	}
++	else if(joins_winner)
++	{
++		winner = float4(reading, winner.w + step_ms);
++	}
++	else if(joins_challenger)
++	{
++		challenger = float4(reading, challenger.w + step_ms);
++	}
++	else
++	{
++		challenger = float4(reading, step_ms);
++	}
++
++	if(challenger.w > winner.w)
++	{
++		float4 swapped = winner;
++		winner = challenger;
++		challenger = swapped;
++	}
++
++	o = i.vpos.x < 1.0 ? winner : challenger;
++}
++
++float sky_bin_position(float elevation)
++{
++	return saturate((elevation - SSR_SKY_ELEV_MIN) / (1.0 - SSR_SKY_ELEV_MIN));
++}
++
++// Linear between the two slices around a position, written out because filtering
++// a 32 bit float texture is not available on every GPU.
++float4 sky_state_at(float position)
++{
++	float texel = position * SSR_SKY_BINS - 0.5;
++	int lower = int(floor(texel));
++	float4 below = tex2Dfetch(sSSR_SkyState, int2(clamp(lower, 0, SSR_SKY_BINS - 1), 0));
++	float4 above = tex2Dfetch(sSSR_SkyState, int2(clamp(lower + 1, 0, SSR_SKY_BINS - 1), 0));
++
++	return lerp(below, above, texel - lower);
++}
++
++// The sky memory read across a few neighbouring slices, each weighed by how much sky it holds,
++// so one slice that differs from the slices around it, such as a band of cloud or a horizon
++// glow, does not show on the floor as a thin ring of constant elevation.
++float4 sky_state_soft(float position)
++{
++	float4 sum = 0.0;
++
++	[unroll]
++	for(int tap = -2; tap <= 2; tap++)
++	{
++		float4 seen = sky_state_at(saturate(position + tap / float(SSR_SKY_BINS)));
++
++		sum += float4(seen.rgb * seen.w, seen.w);
++	}
++
++	return float4(sum.rgb / max(sum.w, 1e-4), sum.w * 0.2);
++}
++
++// Each output texel gathers the sky pixels on screen whose direction falls in
++// its slice of elevation, or the pixels above the horizon where no sky shows. Nothing gathered keeps what was there, fading it out
++// over the hold time, and a slice never seen at all is filled from its
++// neighbours, so a camera that has only ever seen the horizon still has
++// something to reflect overhead.
++void PS_UpdateSky(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	int bin = int(i.vpos.x);
++
++	if(SSR_SKY_PROBE <= 0.0)
++	{
++		o = tex2Dfetch(sSSR_SkyPrev, int2(bin, 0));
++
++		return;
++	}
++
++	float3 up_view = tex2Dfetch(sSSR_UpState, int2(0, 0)).xyz;
++	up_view = dot(up_view, up_view) >= 0.5 ? up_view : SSR_WORLD_UP;
++	float3 up_ssr = float3(up_view.x, -up_view.y, up_view.z);
++
++	float3 sky_sum = 0;
++	float sky_count = 0;
++	float3 room_sum = 0;
++	float room_count = 0;
++
++	[loop]
++	for(int gy = 0; gy < SSR_SKY_GRID_Y; gy++)
++	{
++		[loop]
++		for(int gx = 0; gx < SSR_SKY_GRID_X; gx++)
++		{
++			float2 uv = (float2(gx, gy) + 0.5) / float2(SSR_SKY_GRID_X, SSR_SKY_GRID_Y);
++			float3 ray = normalize(float3(uv.x * i.uvtoviewMUL.x + i.uvtoviewADD.x, uv.y * i.uvtoviewMUL.y + i.uvtoviewADD.y, 1.0));
++			float elevation = dot(ray, up_ssr);
++			int ray_bin = int(min(sky_bin_position(elevation) * SSR_SKY_BINS, SSR_SKY_BINS - 1));
++
++			if(ray_bin == bin)
++			{
++				bool is_sky = ssr_linear_depth(uv) > 0.9999;
++				bool above_horizon = elevation > 0.0;
++				float3 pixel = tex2Dlod(sSSR_ColorTex, float4(uv, 0, 0)).rgb;
++
++				sky_sum += pixel * is_sky;
++				sky_count += is_sky;
++				room_sum += pixel * (above_horizon && !is_sky);
++				room_count += above_horizon && !is_sky;
++			}
++		}
++	}
++
++	// A map with no sky, such as a room, has its ceiling and walls overhead instead,
++	// and those are what the floor reflects when the camera looks down. Sky wins
++	// wherever it is on screen, so a map with sky is unchanged.
++	bool sky_seen_here = sky_count >= 2.0;
++	float3 colour_sum = sky_seen_here ? sky_sum : room_sum;
++	float count = sky_seen_here ? sky_count : room_count;
++
++	float step_ms = min(SSR_FRAME_MS, 100.0);
++	float4 previous = tex2Dfetch(sSSR_SkyPrev, int2(bin, 0));
++	bool previous_valid = previous.w > 0.02 && all(previous.rgb >= 0.0) && all(previous.rgb <= 1.0) && previous.w <= 1.0;
++
++	if(count >= 2.0)
++	{
++		float follow = 1.0 - exp(-step_ms / SSR_SKY_FOLLOW_MS);
++		float3 seen = colour_sum / count;
++
++		o = float4(previous_valid ? lerp(previous.rgb, seen, follow) : seen, 1.0);
++	}
++	else
++	{
++		float4 below = tex2Dfetch(sSSR_SkyPrev, int2(max(bin - 1, 0), 0));
++		float4 above = tex2Dfetch(sSSR_SkyPrev, int2(min(bin + 1, SSR_SKY_BINS - 1), 0));
++		bool below_valid = below.w > 0.02 && all(below.rgb >= 0.0) && all(below.rgb <= 1.0) && below.w <= 1.0;
++		bool above_valid = above.w > 0.02 && all(above.rgb >= 0.0) && all(above.rgb <= 1.0) && above.w <= 1.0;
++
++		if(previous_valid)
++		{
++			float hold = exp(-step_ms / SSR_SKY_HOLD_MS);
++			bool below_fresher = below_valid && (!above_valid || below.w >= above.w);
++			float4 fresher = below_fresher ? below : above;
++			bool neighbour_much_fresher = (below_valid || above_valid) && fresher.w > previous.w + SSR_SKY_STALE_GAP;
++			float follow = 1.0 - exp(-step_ms / SSR_SKY_FOLLOW_MS);
++
++			o = neighbour_much_fresher ? float4(lerp(previous.rgb, fresher.rgb, follow), fresher.w * hold) : float4(previous.rgb, previous.w * hold);
++
++			return;
++		}
++
++		float3 filled = (below_valid ? below.rgb : 0.0) + (above_valid ? above.rgb : 0.0);
++		float filled_weight = (below_valid ? 1.0 : 0.0) + (above_valid ? 1.0 : 0.0);
++
++		o = filled_weight > 0.0 ? float4(filled / filled_weight, min(below_valid ? below.w : 1.0, above_valid ? above.w : 1.0)) : float4(0, 0, 0, 0);
++	}
++}
++
++void PS_CopySky(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	o = tex2Dfetch(sSSR_SkyState, int2(int(i.vpos.x), 0));
++}
++
++void PS_CopyUp(in SSR_VSOUT i, out float4 o : SV_Target0)
++{
++	o = tex2Dfetch(sSSR_UpState, int2(int(i.vpos.x), 0));
++}
++
++// The traced target holds one hit or miss per texel, and a bilinear read of it follows the texel
++// grid, so the edge of a reflected shape climbs in steps as wide as a texel. A cubic B-spline
++// read, made from four bilinear fetches, is smooth across texels and cannot ring at an edge
++// the way a sharper cubic would, so the alpha stays between zero and one.
++float4 sample_ray_traced(float2 uv)
++{
++	if(SSR_RAY_SIZE.x < 1.0 || SSR_RAY_SIZE.y < 1.0) return tex2Dlod(sSSR_RayTex, float4(uv, 0, 0));
++
++	float2 texel_position = uv * SSR_RAY_SIZE - 0.5;
++	float2 texel_base = floor(texel_position);
++	float2 f = texel_position - texel_base;
++	float2 f2 = f * f;
++	float2 f3 = f2 * f;
++
++	float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
++	float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
++	float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
++	float2 w3 = f3 / 6.0;
++
++	float2 near_weight = w0 + w1;
++	float2 far_weight = w2 + w3;
++	float2 near_uv = (texel_base - 0.5 + w1 / near_weight) / SSR_RAY_SIZE;
++	float2 far_uv = (texel_base + 1.5 + w3 / far_weight) / SSR_RAY_SIZE;
++
++	float4 near_near = tex2Dlod(sSSR_RayTex, float4(near_uv.x, near_uv.y, 0, 0));
++	float4 far_near = tex2Dlod(sSSR_RayTex, float4(far_uv.x, near_uv.y, 0, 0));
++	float4 near_far = tex2Dlod(sSSR_RayTex, float4(near_uv.x, far_uv.y, 0, 0));
++	float4 far_far = tex2Dlod(sSSR_RayTex, float4(far_uv.x, far_uv.y, 0, 0));
++
++	float4 near_row = near_weight.x * near_near + far_weight.x * far_near;
++	float4 far_row = near_weight.x * near_far + far_weight.x * far_far;
++
++	return near_weight.y * near_row + far_weight.y * far_row;
++}
++
+@@ -295 +858 @@
+-	trace.num_steps = 20;
++	trace.num_steps = (int)SSR_RAY_STEPS;
+@@ -336 +899 @@
+-	float SSR_FRESNEL_K = 0.04; //matches most surfaces
++	float SSR_FRESNEL_K = SSR_FRESNEL_FLOOR;
+@@ -341,2 +904,44 @@
+-	reflection.a   = trace.hit * schlick * fade;
+-	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * reflection.a;
++	// Both factors of the angle fade reach zero as a floor is seen from nearer to straight on, so a
++	// floor loses its reflection as the camera tilts down. A floor ray still travels away from the
++	// camera there and finds what is on screen, so floor keeps the strength setting for as long as
++	// its ray travels away. Floor is what faces the world up the screen shows, read off the depth.
++	float3 floor_up = tex2Dfetch(sSSR_UpState, int2(0, 0)).xyz;
++	floor_up = dot(floor_up, floor_up) >= 0.5 ? floor_up : SSR_WORLD_UP;
++	float3 floor_up_ssr = float3(floor_up.x, -floor_up.y, floor_up.z);
++	float3 true_normal = ssr_true_normal(i);
++	float3 true_ray = reflect(scene.eyedir, true_normal);
++	float faces_up = dot(true_normal, floor_up_ssr);
++	float floor_weight = smoothstep(0.7, 0.92, faces_up) * (scene.depth < 0.95);
++	float ray_moves_away = saturate(true_ray.z * 4.0);
++
++	fade = max(fade, SSR_STEEP_REFLECT * floor_weight * ray_moves_away);
++
++	// A ray that goes up and finds nothing on screen is reflecting the sky, which is wherever the
++	// camera is not looking. It is read from the remembered sky by the ray's own elevation in the
++	// world, so the floor keeps it when the camera looks down and the sky leaves the screen.
++	float ray_elevation = dot(true_ray, floor_up_ssr);
++	float4 sky_seen = sky_state_at(sky_bin_position(ray_elevation));
++	float march_confidence = trace.hit * smoothstep(0.0, 0.25, fade);
++	float sky_probe = SSR_SKY_PROBE * (1.0 - march_confidence) * saturate(ray_elevation * 5.0) * schlick * saturate(sky_seen.w) * floor_weight;
++	float traced = trace.hit * schlick * fade;
++
++	reflection.a   = saturate(traced + sky_probe);
++	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * traced + sky_seen.rgb * sky_probe;
++
++	// Where the march found nothing, the ray traced reflection of this pixel is added. Its ray went
++	// through the game's real geometry, so it finds what the march steps over or cannot see, such as
++	// what is above and behind the camera, and it is only reported where the screen shows the hit, so
++	// its colour is a real lit pixel. A hit the march did find is kept. A floor takes the strength
++	// setting, since the ray has no retracing problem at a steep view for the angle fade to guard.
++	float4 ray_traced = sample_ray_traced(i.uv);
++	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER : 0.0;
++
++	if(ray_weight > 0.001)
++	{
++		float ray_strength = schlick * (SSR_STEEP_REFLECT > 0.0 ? lerp(1.0, SSR_STEEP_REFLECT, floor_weight) : 1.0);
++		float3 ray_colour = ray_traced.rgb / max(ray_traced.a, 1e-3);
++		// Over what the sky memory already holds, so a weak traced reflection does not show the game's floor through it.
++		float4 over_fill = float4(ray_colour * ray_strength + reflection.rgb * (1.0 - ray_strength), ray_strength + reflection.w * (1.0 - ray_strength));
++
++		reflection = lerp(reflection, over_fill, ray_weight);
++	}
+@@ -425,0 +1031,26 @@
++		PixelShader  = PS_UpSamples;
++		RenderTarget = SSR_UpSamplesTex;
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
++		PixelShader  = PS_UpHistogram;
++		RenderTarget = SSR_UpHistTex;
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
++		PixelShader  = PS_UpdateUp;
++		RenderTarget = SSR_UpStateTex;
++		ClearRenderTargets = false;
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
++		PixelShader  = PS_CopyUp;
++		RenderTarget = SSR_UpPrevTex;
++		ClearRenderTargets = false;
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
+@@ -427,0 +1059,14 @@
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
++		PixelShader  = PS_UpdateSky;
++		RenderTarget = SSR_SkyStateTex;
++		ClearRenderTargets = false;
++	}
++	pass
++	{
++		VertexShader = VS_SSR;
++		PixelShader  = PS_CopySky;
++		RenderTarget = SSR_SkyPrevTex;
++		ClearRenderTargets = false;

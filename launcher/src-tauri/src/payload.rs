@@ -159,6 +159,24 @@ fn preset_store() -> Option<PathBuf> {
    Some(base.join("PrismShade").join("presets"))
 }
 
+// In-game menu preferences (DLSS/FSR upscale mode, FrameGen multiplier/under-UI,
+// Ray Tracing toggles, Over-UI, theme, keybinds) live at the PrismShade profile
+// root, outside the ephemeral kit and outside the shader presets folder so they
+// are never lost on exit or rebuild and never shadowed by a stale presets copy.
+fn menu_prefs_store() -> Option<PathBuf> {
+   let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+   Some(base.join("PrismShade").join("PrismShade.ini"))
+}
+
+fn user_effects_store() -> Option<PathBuf> {
+   let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+   Some(base.join("PrismShade").join("user-effects"))
+}
+
+fn is_menu_prefs(name: &str) -> bool {
+   name.eq_ignore_ascii_case("prismshade.ini")
+}
+
 // These are written by the payload and the launcher for each build and session.
 // Keeping or restoring an old copy would override the new build's settings (for
 // example, an old SkipLoadingDisabledEffects=0 coming back).
@@ -219,7 +237,7 @@ fn preset_effect_files(path: &Path) -> Vec<String> {
    Vec::new()
 }
 
-fn kit_effect_files(folder: &Path) -> std::collections::HashSet<String> {
+fn kit_effect_files_with_user(folder: &Path, user_effects: Option<&Path>) -> std::collections::HashSet<String> {
    fn walk(dir: &Path, out: &mut std::collections::HashSet<String>) {
       let Ok(entries) = fs::read_dir(dir) else { return; };
       for entry in entries.flatten() {
@@ -235,6 +253,13 @@ fn kit_effect_files(folder: &Path) -> std::collections::HashSet<String> {
    }
    let mut out = std::collections::HashSet::new();
    walk(&folder.join("prismshade-shaders").join("Shaders"), &mut out);
+   // Community and imported shaders live under %LOCALAPPDATA%\PrismShade\user-effects
+   // and are mirrored into kit\prismshade-shaders\Shaders\User by the controller
+   // after extraction; include them here so presets using community shaders are
+   // recognized as usable right after a fresh extract or rebuild.
+   if let Some(user_dir) = user_effects {
+      walk(user_dir, &mut out);
+   }
    out
 }
 
@@ -258,7 +283,10 @@ fn preset_usable(folder: &Path, available: &std::collections::HashSet<String>, n
       return false;
    };
    let required = preset_effect_files(&path);
-   required.is_empty() || required.iter().all(|file| {
+   // Keep the user's chosen preset whenever it has no required effects or at least
+   // one of its enabled effects is installed; only fall back to the bundled
+   // default when none of its effects exist at all.
+   required.is_empty() || required.iter().any(|file| {
       let normalized = file.replace('\\', "/");
       let base = normalized.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
       available.contains(&base)
@@ -280,10 +308,61 @@ fn keep_presets_in(folder: &Path, store: &Path) {
             }
          }
       }
-      if is_generated_config(name) {
+      if is_generated_config(name) || is_menu_prefs(name) {
          continue;
       }
       let _ = fs::copy(&path, store.join(name));
+   }
+}
+
+fn keep_menu_prefs_in(folder: &Path, menu_prefs: &Path) {
+   let source = folder.join("PrismShade.ini");
+   let Ok(source_meta) = fs::symlink_metadata(&source) else { return };
+   if !source_meta.is_file() {
+      return;
+   }
+   // If the in-game menu already wrote a newer copy directly to the persistent
+   // profile path, do not overwrite it with an older kit copy.
+   if let Ok(dest_meta) = fs::symlink_metadata(menu_prefs) {
+      if dest_meta.is_file() {
+         if let (Ok(src_time), Ok(dst_time)) = (source_meta.modified(), dest_meta.modified()) {
+            if src_time <= dst_time {
+               return;
+            }
+         }
+      }
+   }
+   if let Some(parent) = menu_prefs.parent() {
+      let _ = fs::create_dir_all(parent);
+   }
+   let _ = fs::copy(&source, menu_prefs);
+}
+
+fn restore_menu_prefs_in(menu_prefs: &Path, legacy_store: &Path, folder: &Path, fallback_bytes: Option<&[u8]>) {
+   let dest = folder.join("PrismShade.ini");
+   if let Ok(meta) = fs::symlink_metadata(menu_prefs) {
+      if meta.is_file() {
+         let _ = fs::copy(menu_prefs, &dest);
+         return;
+      }
+   }
+   if let Some(bytes) = fallback_bytes {
+      if let Some(parent) = menu_prefs.parent() {
+         let _ = fs::create_dir_all(parent);
+      }
+      let _ = fs::write(menu_prefs, bytes);
+      let _ = fs::write(&dest, bytes);
+      return;
+   }
+   let legacy = legacy_store.join("PrismShade.ini");
+   if let Ok(meta) = fs::symlink_metadata(&legacy) {
+      if meta.is_file() {
+         if let Some(parent) = menu_prefs.parent() {
+            let _ = fs::create_dir_all(parent);
+         }
+         let _ = fs::copy(&legacy, menu_prefs);
+         let _ = fs::copy(&legacy, &dest);
+      }
    }
 }
 
@@ -295,7 +374,7 @@ fn restore_presets_in(store: &Path, folder: &Path) {
    for entry in entries.flatten() {
       let path = entry.path();
       let Some(name) = path.file_name().and_then(|value| value.to_str()) else { continue };
-      if !name.to_ascii_lowercase().ends_with(".ini") || is_generated_config(name) {
+      if !name.to_ascii_lowercase().ends_with(".ini") || is_generated_config(name) || is_menu_prefs(name) {
          continue;
       }
       // symlink_metadata, not is_file(): a link in the store would be followed
@@ -313,6 +392,9 @@ fn restore_presets_in(store: &Path, folder: &Path) {
 }
 
 fn keep_presets(folder: &Path) {
+   if let Some(menu_prefs) = menu_prefs_store() {
+      keep_menu_prefs_in(folder, &menu_prefs);
+   }
    let Some(store) = preset_store() else { return };
    let _ = fs::create_dir_all(&store);
    keep_presets_in(folder, &store);
@@ -324,6 +406,9 @@ fn keep_presets(folder: &Path) {
 fn restore_presets(folder: &Path) {
    let Some(store) = preset_store() else { return };
    restore_presets_in(&store, folder);
+   if let Some(menu_prefs) = menu_prefs_store() {
+      restore_menu_prefs_in(&menu_prefs, &store, folder, None);
+   }
 }
 
 // The kit only exists while the app runs. Called on the way out, after the
@@ -413,6 +498,11 @@ pub fn kit() -> Option<PathBuf> {
       && fs::read_to_string(&stamp).map(|mark| mark.trim() == wanted).unwrap_or(false)
       && kit_matches_payload(&bytes, &folder)
    {
+      if !folder.join("PrismShade.ini").is_file() {
+         if let (Some(store), Some(menu_prefs)) = (preset_store(), menu_prefs_store()) {
+            restore_menu_prefs_in(&menu_prefs, &store, &folder, None);
+         }
+      }
       protect_kit_folder(&folder);
       // Idempotent, and it rewrites the search paths and preset path even when
       // the folder was kept: the engine ini is the one payload file skipped by
@@ -422,9 +512,12 @@ pub fn kit() -> Option<PathBuf> {
       return Some(folder);
    }
 
-   // Preserve the user's saved in-game menu preferences (DLSS/FSR mode,
-   // frame-gen multiplier, theme, keybinds) across kit updates/re-extractions.
+   // Preserve any preset edits, PresetPath, and menu preferences from a
+   // previously un-discarded kit (e.g. rebuild or crash recovery) before wiping.
    let saved_menu_ini = fs::read(folder.join("PrismShade.ini")).ok();
+   if folder.is_dir() {
+      keep_presets(&folder);
+   }
 
    let mut last_error = String::new();
    for attempt in 0..4u8 {
@@ -446,7 +539,9 @@ pub fn kit() -> Option<PathBuf> {
                last_error = "extraction wrote files that do not match the payload".to_string();
                continue;
             }
-            if let Some(ref ini) = saved_menu_ini {
+            if let (Some(store), Some(menu_prefs)) = (preset_store(), menu_prefs_store()) {
+               restore_menu_prefs_in(&menu_prefs, &store, &folder, saved_menu_ini.as_deref());
+            } else if let Some(ref ini) = saved_menu_ini {
                let _ = fs::write(folder.join("PrismShade.ini"), ini);
             }
             protect_kit_folder(&folder);
@@ -510,10 +605,10 @@ fn configure_engine_ini(text: &str, cache: &Path) -> String {
    lines.join("\r\n")
 }
 
-fn configure_preset_path(text: &str, folder: &Path, store: &Path) -> String {
+fn configure_preset_path(text: &str, folder: &Path, store: &Path, user_effects: Option<&Path>) -> String {
    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
    let current = preset_path_value(text);
-   let available = kit_effect_files(folder);
+   let available = kit_effect_files_with_user(folder, user_effects);
    // An upgraded install can still point at a preset from the old shader set;
    // its enabled effects are not in this kit, so loading it shows no effects.
    // Keep such presets on disk, but start on the bundled working preset instead.
@@ -557,7 +652,13 @@ fn configure_engine_config(folder: &Path) {
    let ini = folder.join("PrismShadeEngine.ini");
    let Ok(text) = fs::read_to_string(&ini) else { return };
    let store = base.join("PrismShade").join("presets");
-   let updated = configure_preset_path(&configure_engine_ini(&text, &cache), folder, &store);
+   let user_effects = user_effects_store();
+   let updated = configure_preset_path(
+      &configure_engine_ini(&text, &cache),
+      folder,
+      &store,
+      user_effects.as_deref(),
+   );
    if updated != text {
       let _ = fs::write(&ini, updated);
    }
@@ -1130,16 +1231,18 @@ mod tests {
       assert!(!store.join("PrismShadeEngine.ini").exists());
       assert!(!store.join("PrismShadeEngine2.ini").exists());
       assert!(!store.join("Session.ini").exists());
+      assert!(!store.join("PrismShade.ini").exists());
       assert!(!store.join("Shaders.fx").exists());
-      for name in ["PrismShadePreset.ini", "PrismShade.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
+      for name in ["PrismShadePreset.ini", "reference-1.ini", "mine.ini", "UPPER.INI"] {
          assert!(store.join(name).is_file(), "{name}");
       }
 
-      // A store left by an older build can still hold the generated configs;
-      // restore ignores them and leaves the fresh payload files alone.
+      // A store left by an older build can still hold the generated configs or
+      // menu preferences; restore ignores them and leaves the fresh kit clean.
       fs::write(store.join("PrismShadeEngine.ini"), "old config").unwrap();
       fs::write(store.join("session.ini"), "old session").unwrap();
       fs::write(store.join("PRISMSHADEENGINE2.INI"), "old config 2").unwrap();
+      fs::write(store.join("PrismShade.ini"), "legacy menu prefs").unwrap();
       // Not a preset: a store is user-writable, so anything can be in it.
       fs::write(store.join("dxgi.dll"), "not a preset").unwrap();
       fs::write(store.join("injector.exe"), "not a preset").unwrap();
@@ -1158,6 +1261,7 @@ mod tests {
       assert_eq!(fs::read_to_string(fresh.join("dxgi.dll")).unwrap(), "shipped binary");
       assert!(!fresh.join("injector.exe").exists());
       assert_eq!(fs::read_to_string(fresh.join("presets/PrismShadePreset.ini")).unwrap(), "kit PrismShadePreset.ini");
+      assert!(!fresh.join("presets/PrismShade.ini").exists());
       assert!(!fresh.join("presets/dxgi.dll").exists());
       assert!(!fresh.join("presets/injector.exe").exists());
       assert!(!fresh.join("PrismShadePreset.ini").exists());
@@ -1203,15 +1307,96 @@ mod tests {
       fs::write(store.join("preset-path.txt"), "PrismShadePreset.ini\n").unwrap();
 
       let text = "[GENERAL]\nPresetPath=.\\PrismShadePreset.ini\n";
-      let updated = configure_preset_path(text, &folder, &store);
+      let updated = configure_preset_path(text, &folder, &store, None);
       let lines: Vec<&str> = updated.lines().collect();
       assert!(lines.contains(&r"PresetPath=.\presets\PrismShadePreset.ini"), "{updated}");
-      assert_eq!(configure_preset_path(&updated, &folder, &store), updated);
+      assert_eq!(configure_preset_path(&updated, &folder, &store, None), updated);
 
       // A fresh install with no restored copy keeps pointing at the bundled preset.
       fs::remove_file(folder.join("presets").join("PrismShadePreset.ini")).unwrap();
-      let fresh = configure_preset_path(text, &folder, &store);
+      let fresh = configure_preset_path(text, &folder, &store, None);
       assert!(fresh.lines().any(|line| line == r"PresetPath=.\PrismShadePreset.ini"), "{fresh}");
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn chosen_preset_using_community_shaders_in_user_effects_survives_rebuild() {
+      let base = std::env::temp_dir().join(format!("prismshade-preset-userfx-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let folder = base.join("kit");
+      let store = base.join("store");
+      let user_effects = base.join("user-effects");
+      fs::create_dir_all(folder.join("presets")).unwrap();
+      fs::create_dir_all(folder.join("prismshade-shaders").join("Shaders")).unwrap();
+      fs::create_dir_all(user_effects.join("Shaders").join("Community").join("qUINT")).unwrap();
+      fs::create_dir_all(&store).unwrap();
+
+      // Fresh extracted kit has only shipped shaders; community/imported shaders
+      // live in user-effects until the controller mirrors them.
+      fs::write(folder.join("prismshade-shaders").join("Shaders").join("PrismShadeColor.fx"), "fx").unwrap();
+      fs::write(user_effects.join("Shaders").join("Community").join("qUINT").join("qUINT_ssr.fx"), "fx").unwrap();
+      fs::write(user_effects.join("Zeal_RimLight.fx"), "fx").unwrap();
+      fs::write(folder.join("PrismShadePreset.ini"), "Techniques=\n").unwrap();
+      fs::write(
+         folder.join("presets").join("MyLook.ini"),
+         "Techniques=SSR@qUINT_ssr.fx,RimLight@Zeal_RimLight.fx,OptionalMissing@Missing.fx\n",
+      )
+      .unwrap();
+      fs::write(store.join("preset-path.txt"), "MyLook.ini\n").unwrap();
+
+      let text = "[GENERAL]\nPresetPath=.\\PrismShadePreset.ini\n";
+      let updated = configure_preset_path(text, &folder, &store, Some(&user_effects));
+      assert!(
+         updated.lines().any(|line| line == r"PresetPath=.\presets\MyLook.ini"),
+         "expected chosen community preset to survive rebuild, got:\n{updated}"
+      );
+
+      // A preset whose effects are completely absent still falls back cleanly.
+      fs::write(folder.join("presets").join("Orphan.ini"), "Techniques=Gone@Deleted.fx\n").unwrap();
+      fs::write(store.join("preset-path.txt"), "Orphan.ini\n").unwrap();
+      let fallback = configure_preset_path(text, &folder, &store, Some(&user_effects));
+      assert!(
+         fallback.lines().any(|line| line == r"PresetPath=.\PrismShadePreset.ini"),
+         "expected completely missing preset to fall back, got:\n{fallback}"
+      );
+      let _ = fs::remove_dir_all(&base);
+   }
+
+   #[test]
+   fn menu_prefs_survive_kit_discard_and_reextract_without_landing_in_presets() {
+      let base = std::env::temp_dir().join(format!("prismshade-menu-prefs-{}", std::process::id()));
+      let _ = fs::remove_dir_all(&base);
+      let kit = base.join("kit");
+      let store = base.join("presets");
+      let menu_prefs = base.join("PrismShade.ini");
+      fs::create_dir_all(kit.join("presets")).unwrap();
+      fs::create_dir_all(&store).unwrap();
+
+      let latest = "[Interface]\nupscale_mode=2\nframegen_enabled=1\nframegen_multiplier=3\nraytracing_enabled=1\nraytracing_world_cache=1\n";
+      fs::write(kit.join("PrismShade.ini"), latest).unwrap();
+      // A stale copy sitting in kit\presets or store must never overwrite the live prefs.
+      fs::write(kit.join("presets").join("PrismShade.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
+      fs::write(store.join("PrismShade.ini"), "[Interface]\nraytracing_enabled=0\n").unwrap();
+
+      keep_menu_prefs_in(&kit, &menu_prefs);
+      keep_presets_in(&kit, &store);
+      keep_presets_in(&kit.join("presets"), &store);
+      fs::remove_dir_all(&kit).unwrap();
+
+      let fresh = base.join("fresh");
+      fs::create_dir_all(&fresh).unwrap();
+      restore_presets_in(&store, &fresh);
+      restore_menu_prefs_in(&menu_prefs, &store, &fresh, None);
+
+      assert_eq!(fs::read_to_string(fresh.join("PrismShade.ini")).unwrap(), latest);
+      assert!(!fresh.join("presets").join("PrismShade.ini").exists());
+
+      // Legacy migration: when profile root PrismShade.ini is missing, migrate from presets\PrismShade.ini.
+      fs::remove_file(&menu_prefs).unwrap();
+      fs::remove_file(fresh.join("PrismShade.ini")).unwrap();
+      restore_menu_prefs_in(&menu_prefs, &store, &fresh, None);
+      assert_eq!(fs::read_to_string(&menu_prefs).unwrap(), "[Interface]\nraytracing_enabled=0\n");
+      assert_eq!(fs::read_to_string(fresh.join("PrismShade.ini")).unwrap(), "[Interface]\nraytracing_enabled=0\n");
       let _ = fs::remove_dir_all(&base);
    }
 

@@ -1038,12 +1038,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    CameraWantedFn cameraWantedFn = nullptr;
    using SetFrameCameraFn = void (*)(const float *, float, float, float, float, float, int);
    SetFrameCameraFn setFrameCameraFn = nullptr;
-   using UsesMotionFn = int (*)();
-   UsesMotionFn usesMotionFn = nullptr;
-   using SetHardwareRayTracingFn = void (*)(int);
-   SetHardwareRayTracingFn setHardwareRayTracingFn = nullptr;
-   using GetRayTracingParamsFn = int (*)(float *);
-   GetRayTracingParamsFn getRayTracingParamsFn = nullptr;
+   using UsesRayTraceFn = int (*)();
+   UsesRayTraceFn usesRayTraceMaskFn = nullptr;
+   using SetRayTraceTextureFn = void (*)(void *);
+   SetRayTraceTextureFn setRayTraceTextureFn = nullptr;
+   SetRayTraceTextureFn setRayTraceGiTextureFn = nullptr;
    bool cameraInvalidSent = false;
    const auto shutdown_engine = [&engineModule]() {
       if (engineModule == nullptr) return;
@@ -1309,9 +1308,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          sceneReadyFn = nullptr;
          cameraWantedFn = nullptr;
          setFrameCameraFn = nullptr;
-         usesMotionFn = nullptr;
-         setHardwareRayTracingFn = nullptr;
-         getRayTracingParamsFn = nullptr;
+         usesRayTraceMaskFn = nullptr;
+         setRayTraceTextureFn = nullptr;
+         setRayTraceGiTextureFn = nullptr;
          cameraInvalidSent = false;
          const std::uint64_t adapter = preview || windowCapture ? 0 : color.frame.adapter;
          // Own engine in the overlay process: the add-on binds the depth the
@@ -1467,26 +1466,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (set_frame_camera != nullptr) {
                   setFrameCameraFn = set_frame_camera;
                }
-               const auto uses_motion = reinterpret_cast<UsesMotionFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeUsesMotion")));
-               if (uses_motion != nullptr) {
-                  usesMotionFn = uses_motion;
+               const auto uses_raytrace_mask = reinterpret_cast<UsesRayTraceFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeUsesRayTraceMask")));
+               if (uses_raytrace_mask != nullptr) {
+                  usesRayTraceMaskFn = uses_raytrace_mask;
+               } else {
+                  const auto uses_raytrace = reinterpret_cast<UsesRayTraceFn>(reinterpret_cast<void *>(
+                     GetProcAddress(engineModule, "PrismShadeUsesRayTrace")));
+                  if (uses_raytrace != nullptr) usesRayTraceMaskFn = uses_raytrace;
                }
-               const auto set_hardware_rt = reinterpret_cast<SetHardwareRayTracingFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeSetHardwareRayTracing")));
-               if (set_hardware_rt != nullptr) {
-                  setHardwareRayTracingFn = set_hardware_rt;
+               const auto set_rt_tex = reinterpret_cast<SetRayTraceTextureFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSetRayTraceTexture")));
+               if (set_rt_tex != nullptr) {
+                  setRayTraceTextureFn = set_rt_tex;
                }
-               const auto get_rt_params = reinterpret_cast<GetRayTracingParamsFn>(reinterpret_cast<void *>(
-                  GetProcAddress(engineModule, "PrismShadeGetRayTracingParams")));
-               if (get_rt_params != nullptr) {
-                  getRayTracingParamsFn = get_rt_params;
+               const auto set_rt_gi_tex = reinterpret_cast<SetRayTraceTextureFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeSetRayTraceGiTexture")));
+               if (set_rt_gi_tex != nullptr) {
+                  setRayTraceGiTextureFn = set_rt_gi_tex;
                }
                std::fprintf(log, "ENGINE init=%d draw-bound=%d menu-bound=%d release-bound=%d underui-bound=%d camera-bound=%d hwrt-bound=%d\n", ready,
                   draw_frame != nullptr ? 1 : 0, draw_menu != nullptr ? 1 : 0,
                   release_targets != nullptr ? 1 : 0, under_ui != nullptr ? 1 : 0,
                   camera_wanted != nullptr && set_frame_camera != nullptr ? 1 : 0,
-                  uses_motion != nullptr && set_hardware_rt != nullptr ? 1 : 0);
+                  usesRayTraceMaskFn != nullptr && setRayTraceTextureFn != nullptr ? 1 : 0);
             } else if (renderer->interop_active()) {
                std::fputs("ENGINE init: PrismShadeInitEngineEx missing for the bridge\n", log);
             } else {
@@ -1836,54 +1839,60 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            }
                         }
                      }
-                     // Run NVIDIA DLSS (DLAA / Super Resolution / 1.5x Supersampling) or
-                     // AMD FSR 3.1 on the pre-UI 3D scene BEFORE renderSceneFn and BEFORE
-                     // Roblox draws its HUD so UI text stays razor-sharp.
-                     if (liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr) {
-                        (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
-                     }
-                     // Hardware ray tracing (DXR) on the pre-UI scene when toggled on
-                     // from the Performance tab or when PrismShade_RayTracing is enabled
-                     // and the D3D12 bridge has a DXR adapter. Engine skips the
-                     // screen-space fallback for this frame when DXR runs.
+                     // Run NVIDIA DLSS/DLAA/FSR and/or Hardware DXR Ray Tracing on the
+                     // pre-UI 3D scene BEFORE renderSceneFn and BEFORE Roblox draws its
+                     // HUD so UI text stays razor-sharp. Hardware DXR never paints a
+                     // standalone built-in RT shader onto the scene; it ONLY runs when
+                     // Ray Tracing is enabled in Performance AND an installed FX shader
+                     // consumes RAYTRACE (reflections) and/or RAYTRACE_GI (diffuse GI/AO).
                      bool hardwareRayTracingRan = false;
-                     const bool techRayTracingWanted =
-                        usesMotionFn != nullptr && usesMotionFn() != 0;
+                     const std::uint32_t raytraceMask = usesRayTraceMaskFn != nullptr
+                        ? static_cast<std::uint32_t>(usesRayTraceMaskFn()) & 3u : 0u;
                      const bool hardwareRayTracingWanted =
-                        liveRayTracingEnabled || techRayTracingWanted;
+                        liveRayTracingEnabled && raytraceMask != 0u;
+                     const bool upscaleWanted = liveUpscaleMode != UpscaleMode::Off && engineDepth != nullptr;
                      if (hardwareRayTracingWanted && renderer->raytracing_available()) {
                         float rtSettings[9]{};
-                        const bool haveSettings = getRayTracingParamsFn != nullptr
-                           && getRayTracingParamsFn(rtSettings) != 0;
-                        if (haveSettings) {
-                           if (liveRayTracingEnabled && !liveRayTracingWorldCache) {
-                              rtSettings[8] = 0.0f;
-                           }
+                        rtSettings[0] = 1.0f;    // reflectionStrength
+                        rtSettings[1] = 0.10f;   // roughness
+                        rtSettings[2] = 12.0f;   // aoRadius
+                        rtSettings[3] = 0.55f;   // aoStrength
+                        rtSettings[4] = 0.30f;   // giStrength
+                        rtSettings[5] = 0.85f;   // temporalBlend
+                        rtSettings[6] = 1000.0f; // rayLength
+                        rtSettings[7] = 2.0f;    // aoSamples
+                        rtSettings[8] = liveRayTracingWorldCache ? 1.0f : 0.0f;
+                        if (upscaleWanted) {
+                           hardwareRayTracingRan = renderer->run_under_ui_dlaa_and_raytracing(
+                              sceneColourTexture.Get(), request.frame, rtSettings,
+                              nullptr, nullptr, raytraceMask);
                         } else {
-                           rtSettings[0] = 1.0f;    // reflectionStrength
-                           rtSettings[1] = 0.10f;   // roughness
-                           rtSettings[2] = 12.0f;   // aoRadius
-                           rtSettings[3] = 0.55f;   // aoStrength
-                           rtSettings[4] = 0.30f;   // giStrength
-                           rtSettings[5] = 0.85f;   // temporalBlend
-                           rtSettings[6] = 1000.0f; // rayLength
-                           rtSettings[7] = 2.0f;    // aoSamples
-                           rtSettings[8] = liveRayTracingWorldCache ? 1.0f : 0.0f;
+                           hardwareRayTracingRan = renderer->run_under_ui_raytracing(
+                              sceneColourTexture.Get(), request.frame, rtSettings, raytraceMask);
                         }
-                        hardwareRayTracingRan = renderer->run_under_ui_raytracing(
-                           sceneColourTexture.Get(), request.frame, rtSettings);
+                     } else if (upscaleWanted) {
+                        (void)renderer->run_under_ui_dlaa(sceneColourTexture.Get(), request.frame);
                      }
                      lastHardwareRayTracingRan = hardwareRayTracingRan;
-                     if (setHardwareRayTracingFn != nullptr) {
-                        setHardwareRayTracingFn(hardwareRayTracingRan ? 1 : 0);
+                     if (setRayTraceTextureFn != nullptr) {
+                        setRayTraceTextureFn((hardwareRayTracingRan && (raytraceMask & 1u) != 0u)
+                           ? renderer->under_ui_raytrace_texture() : nullptr);
+                     }
+                     if (setRayTraceGiTextureFn != nullptr) {
+                        setRayTraceGiTextureFn((hardwareRayTracingRan && (raytraceMask & 2u) != 0u)
+                           ? renderer->under_ui_raytrace_gi_texture() : nullptr);
                      }
                      {
-                        static bool loggedHardwareRayTracing = false;
-                        if (loggedHardwareRayTracing != hardwareRayTracingWanted && log != nullptr) {
-                           loggedHardwareRayTracing = hardwareRayTracingWanted;
-                           std::fprintf(log, "UNDERUI raytracing wanted=%d perf=%d tech=%d cache=%d available=%d status=%s ran=%d\n",
+                        static bool loggedInit = false;
+                        static bool loggedWanted = false;
+                        static std::uint32_t loggedMask = 0u;
+                        if ((!loggedInit || loggedWanted != hardwareRayTracingWanted || loggedMask != raytraceMask) && log != nullptr) {
+                           loggedInit = true;
+                           loggedWanted = hardwareRayTracingWanted;
+                           loggedMask = raytraceMask;
+                           std::fprintf(log, "UNDERUI raytracing wanted=%d perf=%d mask=0x%x cache=%d available=%d status=%s ran=%d\n",
                               hardwareRayTracingWanted ? 1 : 0, liveRayTracingEnabled ? 1 : 0,
-                              techRayTracingWanted ? 1 : 0, liveRayTracingWorldCache ? 1 : 0,
+                              raytraceMask, liveRayTracingWorldCache ? 1 : 0,
                               renderer->raytracing_available() ? 1 : 0, renderer->raytracing_status(),
                               hardwareRayTracingRan ? 1 : 0);
                            std::fflush(log);

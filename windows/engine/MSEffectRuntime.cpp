@@ -624,7 +624,7 @@ struct MSEffectRuntime::Impl {
       std::string semantic;
       // Resolved once at load: resolve_texture runs per binding per frame and
       // used to lowercase the semantic string every time.
-      enum class SemanticKind : uint8_t { none, color, depth, motion, other };
+      enum class SemanticKind : uint8_t { none, color, depth, motion, raytrace, raytrace_gi, other };
       SemanticKind semantic_kind = SemanticKind::none;
       std::string source;
       DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
@@ -658,6 +658,9 @@ struct MSEffectRuntime::Impl {
       overlay_hovered,
       screenshot,
       buffer_ready_depth,
+      raytrace,
+      raytrace_gi,
+      raytrace_size,
       unknown,
    };
 
@@ -665,6 +668,7 @@ struct MSEffectRuntime::Impl {
       reshadefx::uniform info;
       Special special = Special::none;
       bool field_of_view = false;
+      bool world_up = false;
       float ping_pong[2] = {0.0f, 0.0f};
       bool ping_pong_started = false;
    };
@@ -777,6 +781,7 @@ struct MSEffectRuntime::Impl {
       DepthDecoding depth_decoding;
       std::string depth_problem;
       bool has_field_of_view = false;
+      bool has_world_up = false;
       // True when the effect consults RESHADE_DEPTH_LINEARIZATION_FAR_PLANE,
       // i.e. its decode chain turns the depth value into distance. Effects
       // that sample raw depth without linearizing (e.g. Zeal_RimLight) keep
@@ -868,6 +873,20 @@ struct MSEffectRuntime::Impl {
    // path). Cached by texture pointer; the host owns the texture.
    ComPtr<ID3D11Texture2D> motion_source;
    ComPtr<ID3D11ShaderResourceView> motion_srv;
+   // Host hardware DXR reflection layer for the RAYTRACE semantic (premultiplied
+   // colour in RGB, hit confidence in A). Null falls back to a 1x1 zero-alpha SRV.
+   ComPtr<ID3D11Texture2D> raytrace_source;
+   ComPtr<ID3D11ShaderResourceView> raytrace_srv;
+   uint32_t raytrace_width = 0;
+   uint32_t raytrace_height = 0;
+   ComPtr<ID3D11Texture2D> empty_raytrace_tex;
+   ComPtr<ID3D11ShaderResourceView> empty_raytrace_srv;
+   // Host hardware DXR diffuse GI (RGB) + contact AO (A) layer for RAYTRACE_GI.
+   // Null falls back to a 1x1 neutral SRV (0, 0, 0, 1).
+   ComPtr<ID3D11Texture2D> raytrace_gi_source;
+   ComPtr<ID3D11ShaderResourceView> raytrace_gi_srv;
+   ComPtr<ID3D11Texture2D> empty_raytrace_gi_tex;
+   ComPtr<ID3D11ShaderResourceView> empty_raytrace_gi_srv;
    ComPtr<ID3D11Texture2D> depth_source;
    ComPtr<ID3D11Texture2D> depth_copy;
    ComPtr<ID3D11ShaderResourceView> depth_srv;
@@ -911,7 +930,6 @@ struct MSEffectRuntime::Impl {
    std::atomic<bool> scene_colour_linear{false};
    // Set by the overlay when the D3D12 DXR pass already ran on this under-UI
    // frame; consumed by the next render() to skip the screen-space fallback FX.
-   std::atomic<bool> hardware_raytracing{false};
    ComPtr<ID3D11VertexShader> scene_colour_vertex_shader;
    ComPtr<ID3D11PixelShader> scene_encode_pixel_shader;
    ComPtr<ID3D11PixelShader> scene_decode_pixel_shader;
@@ -1030,6 +1048,11 @@ struct MSEffectRuntime::Impl {
    bool technique_by_handle(uint64_t handle, MSEffectTechniqueView *view) const;
    bool uses_depth() const;
    bool uses_motion() const;
+   uint32_t uses_raytrace_mask() const;
+   void set_raytrace_texture(ID3D11Texture2D *texture);
+   void set_raytrace_gi_texture(ID3D11Texture2D *texture);
+   ID3D11ShaderResourceView *ensure_empty_raytrace_srv();
+   ID3D11ShaderResourceView *ensure_empty_raytrace_gi_srv();
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    std::size_t technique_count() const;
    bool technique_at(std::size_t index, MSEffectTechniqueView *view,
@@ -1149,6 +1172,16 @@ void MSEffectRuntime::Impl::shutdown() {
    color_copy_format = DXGI_FORMAT_UNKNOWN;
    motion_source.Reset();
    motion_srv.Reset();
+   raytrace_source.Reset();
+   raytrace_srv.Reset();
+   raytrace_width = 0;
+   raytrace_height = 0;
+   empty_raytrace_tex.Reset();
+   empty_raytrace_srv.Reset();
+   raytrace_gi_source.Reset();
+   raytrace_gi_srv.Reset();
+   empty_raytrace_gi_tex.Reset();
+   empty_raytrace_gi_srv.Reset();
    depth_source.Reset();
    depth_copy.Reset();
    depth_srv.Reset();
@@ -1954,8 +1987,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       return;
    }
 
-   const bool hardware_raytracing_active =
-      hardware_raytracing.exchange(false, std::memory_order_relaxed);
    active_effects.assign(effects.size(), 0);
    bool any_enabled = false;
 
@@ -1965,9 +1996,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       }
 
       Effect &effect = effects[entry.first];
-      if (hardware_raytracing_active && lower(effect.file) == "prismshaderaytracing.fx") {
-         continue;
-      }
 
       if (entry.second >= effect.techniques.size() || !effect.techniques[entry.second].enabled) {
          continue;
@@ -2338,7 +2366,70 @@ MSEffectRuntime::Impl::Texture::SemanticKind MSEffectRuntime::Impl::classify_sem
       return Texture::SemanticKind::motion;
    }
 
+   if (kind == "raytrace") {
+      return Texture::SemanticKind::raytrace;
+   }
+
+   if (kind == "raytrace_gi" || kind == "raytracegi") {
+      return Texture::SemanticKind::raytrace_gi;
+   }
+
    return Texture::SemanticKind::other;
+}
+
+ID3D11ShaderResourceView *MSEffectRuntime::Impl::ensure_empty_raytrace_srv() {
+   if (empty_raytrace_srv != nullptr) {
+      return empty_raytrace_srv.Get();
+   }
+   if (device == nullptr) {
+      return nullptr;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   desc.Width = 1;
+   desc.Height = 1;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_IMMUTABLE;
+   desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   const uint32_t zero = 0u;
+   D3D11_SUBRESOURCE_DATA init{};
+   init.pSysMem = &zero;
+   init.SysMemPitch = sizeof(zero);
+   if (SUCCEEDED(device->CreateTexture2D(&desc, &init, empty_raytrace_tex.ReleaseAndGetAddressOf()))) {
+      (void)device->CreateShaderResourceView(empty_raytrace_tex.Get(), nullptr,
+                                             empty_raytrace_srv.ReleaseAndGetAddressOf());
+   }
+   return empty_raytrace_srv.Get();
+}
+
+ID3D11ShaderResourceView *MSEffectRuntime::Impl::ensure_empty_raytrace_gi_srv() {
+   if (empty_raytrace_gi_srv != nullptr) {
+      return empty_raytrace_gi_srv.Get();
+   }
+   if (device == nullptr) {
+      return nullptr;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   desc.Width = 1;
+   desc.Height = 1;
+   desc.MipLevels = 1;
+   desc.ArraySize = 1;
+   desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+   desc.SampleDesc.Count = 1;
+   desc.Usage = D3D11_USAGE_IMMUTABLE;
+   desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+   // Neutral fallback: zero GI bounce (RGB=0), unoccluded AO (A=255 -> 1.0).
+   const uint32_t neutral = 0xFF000000u;
+   D3D11_SUBRESOURCE_DATA init{};
+   init.pSysMem = &neutral;
+   init.SysMemPitch = sizeof(neutral);
+   if (SUCCEEDED(device->CreateTexture2D(&desc, &init, empty_raytrace_gi_tex.ReleaseAndGetAddressOf()))) {
+      (void)device->CreateShaderResourceView(empty_raytrace_gi_tex.Get(), nullptr,
+                                             empty_raytrace_gi_srv.ReleaseAndGetAddressOf());
+   }
+   return empty_raytrace_gi_srv.Get();
 }
 
 ID3D11ShaderResourceView *MSEffectRuntime::Impl::resolve_texture(Effect &effect,
@@ -2361,6 +2452,10 @@ ID3D11ShaderResourceView *MSEffectRuntime::Impl::resolve_texture(Effect &effect,
          return effect.frame_depth;
       case Texture::SemanticKind::motion:
          return motion_srv.Get();
+      case Texture::SemanticKind::raytrace:
+         return raytrace_srv != nullptr ? raytrace_srv.Get() : ensure_empty_raytrace_srv();
+      case Texture::SemanticKind::raytrace_gi:
+         return raytrace_gi_srv != nullptr ? raytrace_gi_srv.Get() : ensure_empty_raytrace_gi_srv();
       case Texture::SemanticKind::other:
          return nullptr;
       case Texture::SemanticKind::none:
@@ -2790,6 +2885,11 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
           && (info.name == "SSR_FIELD_OF_VIEW" || info.name == "VERTICAL_FOV")) {
          uniform.field_of_view = true;
          effect.has_field_of_view = true;
+      }
+      if (info.type.is_floating_point() && info.type.rows >= 3 && info.type.cols == 1
+          && info.type.array_length == 0 && info.name == "SSR_WORLD_UP") {
+         uniform.world_up = true;
+         effect.has_world_up = true;
       }
       effect.uniforms.push_back(std::move(uniform));
    }
@@ -4223,32 +4323,55 @@ void MSEffectRuntime::Impl::upload_constants(Effect &effect) {
    // The measured angle is written into this copy only: the uniform store, the
    // preset and save_preset keep the author's number.
    const uint8_t *source = effect.uniform_data.data();
+   const bool patch_fov = effect.frame_takes_camera && effect.frame_field_of_view > 0.0f;
+   const bool patch_world_up = effect.has_world_up;
 
-   if (effect.frame_takes_camera && effect.frame_field_of_view > 0.0f) {
+   if (patch_fov || patch_world_up) {
       patched_uniforms = effect.uniform_data;
       const float lowest = -std::numeric_limits<float>::max();
       const float highest = std::numeric_limits<float>::max();
 
-      for (const Uniform &uniform : effect.uniforms) {
-         if (!uniform.field_of_view || uniform.info.offset + sizeof(float) > patched_uniforms.size()) {
-            continue;
-         }
-
-         float minimum = lowest;
-         float maximum = highest;
-
-         for (const reshadefx::annotation &annotation : uniform.info.annotations) {
-            if (annotation.name == "ui_min") {
-               minimum = annotation.type.is_floating_point()
-                  ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
-            } else if (annotation.name == "ui_max") {
-               maximum = annotation.type.is_floating_point()
-                  ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
+      float world_up_vec[3] = {0.0f, 1.0f, 0.0f};
+      if (patch_world_up) {
+         const MSEffectCamera cam = current_camera();
+         if (cam.valid) {
+            // Column 1 of world_to_view is world +Y expressed in camera view space
+            // (x = right, y = up, z = +forward = -back).
+            const float ux = cam.world_to_view[1];
+            const float uy = cam.world_to_view[5];
+            const float uz = -cam.world_to_view[9];
+            const float len = std::sqrt(ux * ux + uy * uy + uz * uz);
+            if (std::isfinite(len) && len > 1e-4f) {
+               world_up_vec[0] = ux / len;
+               world_up_vec[1] = uy / len;
+               world_up_vec[2] = uz / len;
             }
          }
+      }
 
-         const float value = std::min(std::max(effect.frame_field_of_view, minimum), maximum);
-         std::memcpy(patched_uniforms.data() + uniform.info.offset, &value, sizeof(value));
+      for (const Uniform &uniform : effect.uniforms) {
+         if (patch_fov && uniform.field_of_view
+             && uniform.info.offset + sizeof(float) <= patched_uniforms.size()) {
+            float minimum = lowest;
+            float maximum = highest;
+
+            for (const reshadefx::annotation &annotation : uniform.info.annotations) {
+               if (annotation.name == "ui_min") {
+                  minimum = annotation.type.is_floating_point()
+                     ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
+               } else if (annotation.name == "ui_max") {
+                  maximum = annotation.type.is_floating_point()
+                     ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
+               }
+            }
+
+            const float value = std::min(std::max(effect.frame_field_of_view, minimum), maximum);
+            std::memcpy(patched_uniforms.data() + uniform.info.offset, &value, sizeof(value));
+         }
+         if (patch_world_up && uniform.world_up
+             && uniform.info.offset + sizeof(world_up_vec) <= patched_uniforms.size()) {
+            std::memcpy(patched_uniforms.data() + uniform.info.offset, world_up_vec, sizeof(world_up_vec));
+         }
       }
 
       source = patched_uniforms.data();
@@ -4407,6 +4530,15 @@ MSEffectRuntime::Impl::Special MSEffectRuntime::Impl::special_from_annotations(
    if (special == "bufready_depth") {
       return Special::buffer_ready_depth;
    }
+   if (special == "raytrace") {
+      return Special::raytrace;
+   }
+   if (special == "raytrace_gi" || special == "raytracegi") {
+      return Special::raytrace_gi;
+   }
+   if (special == "raytracesize") {
+      return Special::raytrace_size;
+   }
 
    return Special::unknown;
 }
@@ -4503,6 +4635,25 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
             // bound: the encoded texture is the only depth it may sample.
             write_scalar(effect, uniform, effect.frame_depth != nullptr ? 1.0 : 0.0);
             break;
+         case Special::raytrace:
+            write_scalar(effect, uniform, raytrace_srv != nullptr ? 1.0 : 0.0);
+            break;
+         case Special::raytrace_gi:
+            write_scalar(effect, uniform, raytrace_gi_srv != nullptr ? 1.0 : 0.0);
+            break;
+         case Special::raytrace_size: {
+            // Full-resolution target reports (0, 0) so sample_ray_traced uses a
+            // direct bilinear fetch (matching macOS MSReshadeStage); reduced
+            // targets report their exact dimensions for B-spline upsampling.
+            float sz[2] = {0.0f, 0.0f};
+            if (raytrace_srv != nullptr
+                && (raytrace_width != loaded_width || raytrace_height != loaded_height)) {
+               sz[0] = static_cast<float>(raytrace_width);
+               sz[1] = static_cast<float>(raytrace_height);
+            }
+            write_bytes(effect, uniform.info.offset, sz, sizeof(sz));
+            break;
+         }
          case Special::key:
          case Special::mouse_point:
          case Special::mouse_delta:
@@ -4736,7 +4887,8 @@ void MSEffectRuntime::Impl::apply_preset() {
          }
 
          for (Uniform &uniform : effect.uniforms) {
-            if (uniform.special != Special::none && uniform.special != Special::unknown) {
+            if (uniform.world_up
+                || (uniform.special != Special::none && uniform.special != Special::unknown)) {
                continue;
             }
 
@@ -5193,6 +5345,99 @@ bool MSEffectRuntime::Impl::uses_motion() const {
    return false;
 }
 
+uint32_t MSEffectRuntime::Impl::uses_raytrace_mask() const {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   uint32_t mask = 0u;
+
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+
+      const Effect &effect = effects[entry.first];
+
+      if (entry.second >= effect.techniques.size()) {
+         continue;
+      }
+
+      const Technique &technique = effect.techniques[entry.second];
+
+      if (!technique.enabled) {
+         continue;
+      }
+
+      for (const Pass &pass : technique.passes) {
+         for (const TextureBinding &binding : pass.textures) {
+            if (binding.index >= effect.compiled.module.samplers.size()) {
+               continue;
+            }
+
+            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
+            auto found = effect.textures.find(sampler.texture_name);
+
+            if (found != effect.textures.end() && found->second != nullptr) {
+               if (found->second->semantic_kind == Texture::SemanticKind::raytrace) {
+                  mask |= 1u;
+               } else if (found->second->semantic_kind == Texture::SemanticKind::raytrace_gi) {
+                  mask |= 2u;
+               }
+               if (mask == 3u) {
+                  return mask;
+               }
+            }
+         }
+      }
+   }
+
+   return mask;
+}
+
+void MSEffectRuntime::Impl::set_raytrace_texture(ID3D11Texture2D *texture) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   if (texture == raytrace_source.Get()) {
+      return;
+   }
+   raytrace_source.Reset();
+   raytrace_srv.Reset();
+   raytrace_width = 0;
+   raytrace_height = 0;
+   if (texture == nullptr || device == nullptr) {
+      return;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   ComPtr<ID3D11ShaderResourceView> view;
+   if (desc.Width > 0 && desc.Height > 0
+       && SUCCEEDED(device->CreateShaderResourceView(texture, nullptr, view.GetAddressOf()))
+       && view != nullptr) {
+      raytrace_source = texture;
+      raytrace_srv = view;
+      raytrace_width = desc.Width;
+      raytrace_height = desc.Height;
+   }
+}
+
+void MSEffectRuntime::Impl::set_raytrace_gi_texture(ID3D11Texture2D *texture) {
+   std::lock_guard<std::recursive_mutex> lock(mutex);
+   if (texture == raytrace_gi_source.Get()) {
+      return;
+   }
+   raytrace_gi_source.Reset();
+   raytrace_gi_srv.Reset();
+   if (texture == nullptr || device == nullptr) {
+      return;
+   }
+   D3D11_TEXTURE2D_DESC desc{};
+   texture->GetDesc(&desc);
+   ComPtr<ID3D11ShaderResourceView> view;
+   if (desc.Width > 0 && desc.Height > 0
+       && SUCCEEDED(device->CreateShaderResourceView(texture, nullptr, view.GetAddressOf()))
+       && view != nullptr) {
+      raytrace_gi_source = texture;
+      raytrace_gi_srv = view;
+   }
+}
+
 std::size_t MSEffectRuntime::Impl::technique_count() const {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    return technique_order.size();
@@ -5397,6 +5642,12 @@ void MSEffectRuntime::release_frame_targets() {
    impl_->color_srv_srgb.Reset();
    impl_->motion_source.Reset();
    impl_->motion_srv.Reset();
+   impl_->raytrace_source.Reset();
+   impl_->raytrace_srv.Reset();
+   impl_->raytrace_width = 0;
+   impl_->raytrace_height = 0;
+   impl_->raytrace_gi_source.Reset();
+   impl_->raytrace_gi_srv.Reset();
    impl_->depth_source.Reset();
    impl_->depth_copy.Reset();
    impl_->depth_srv.Reset();
@@ -5646,51 +5897,20 @@ bool MSEffectRuntime::uses_motion() const {
    return impl_->uses_motion();
 }
 
-void MSEffectRuntime::set_hardware_raytracing(bool active) {
-   impl_->hardware_raytracing.store(active, std::memory_order_relaxed);
+uint32_t MSEffectRuntime::uses_raytrace_mask() const {
+   return impl_->uses_raytrace_mask();
 }
 
-bool MSEffectRuntime::read_raytracing_params(float out9[9]) const {
-   if (out9 == nullptr) return false;
-   // Defaults matching PrismShadeRayTracing.fx.
-   out9[0] = 1.0f;    // RT_ReflectionStrength
-   out9[1] = 0.10f;   // RT_Roughness
-   out9[2] = 12.0f;   // RT_AORadius
-   out9[3] = 0.55f;   // RT_AOStrength
-   out9[4] = 0.30f;   // RT_GIStrength
-   out9[5] = 0.85f;   // RT_TemporalBlend
-   out9[6] = 800.0f;  // RT_RayLength
-   out9[7] = 2.0f;    // RT_AOSamples
-   out9[8] = 1.0f;    // RT_WorldCache
-   std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
-   for (const auto &effect : impl_->effects) {
-      if (lower(effect.file) != "prismshaderaytracing.fx") continue;
-      for (const auto &uniform : effect.uniforms) {
-         if (uniform.info.offset + 4 > effect.uniform_data.size()) continue;
-         const auto read_f = [&]() {
-            float v = 0.0f;
-            std::memcpy(&v, effect.uniform_data.data() + uniform.info.offset, sizeof(v));
-            return v;
-         };
-         const auto read_i = [&]() {
-            int32_t v = 0;
-            std::memcpy(&v, effect.uniform_data.data() + uniform.info.offset, sizeof(v));
-            return v;
-         };
-         const std::string &name = uniform.info.name;
-         if (name == "RT_ReflectionStrength") out9[0] = read_f();
-         else if (name == "RT_Roughness") out9[1] = read_f();
-         else if (name == "RT_AORadius") out9[2] = read_f();
-         else if (name == "RT_AOStrength") out9[3] = read_f();
-         else if (name == "RT_GIStrength") out9[4] = read_f();
-         else if (name == "RT_TemporalBlend") out9[5] = read_f();
-         else if (name == "RT_RayLength") out9[6] = read_f();
-         else if (name == "RT_AOSamples") out9[7] = static_cast<float>(read_i());
-         else if (name == "RT_WorldCache") out9[8] = (read_i() != 0) ? 1.0f : 0.0f;
-      }
-      return true;
-   }
-   return false;
+bool MSEffectRuntime::uses_raytrace() const {
+   return impl_->uses_raytrace_mask() != 0u;
+}
+
+void MSEffectRuntime::set_raytrace_texture(ID3D11Texture2D *texture) {
+   impl_->set_raytrace_texture(texture);
+}
+
+void MSEffectRuntime::set_raytrace_gi_texture(ID3D11Texture2D *texture) {
+   impl_->set_raytrace_gi_texture(texture);
 }
 
 bool MSEffectRuntime::uniform_handle(std::size_t index, uint64_t *handle) const {

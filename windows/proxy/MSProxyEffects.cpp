@@ -608,6 +608,20 @@ bool proxy_effects_uses_motion() {
    return host().runtime->uses_motion();
 }
 
+std::uint32_t proxy_effects_uses_raytrace_mask() {
+   if (!host().initialized || host().runtime == nullptr) {
+      return 0u;
+   }
+   if (!host().effects_ready.load(std::memory_order_acquire)) {
+      return 0u;
+   }
+   return host().runtime->uses_raytrace_mask();
+}
+
+bool proxy_effects_uses_raytrace() {
+   return proxy_effects_uses_raytrace_mask() != 0u;
+}
+
 bool proxy_effects_under_ui() {
    Host &state = host();
    if (!state.addon_ready || state.menu_under_ui == nullptr) {
@@ -799,7 +813,7 @@ extern "C" __declspec(dllexport) void PrismShadeSetUnderUiActive(int active) {
 // consumer such as hardware ray tracing.
 extern "C" __declspec(dllexport) int PrismShadeCameraWanted() {
    return proxy_effects_follow_game_camera() || proxy_effects_steady_effects()
-      || proxy_effects_uses_motion() ? 1 : 0;
+      || proxy_effects_uses_motion() || proxy_effects_uses_raytrace() ? 1 : 0;
 }
 
 // Whether an enabled technique samples the MOTION semantic.  The overlay reads
@@ -808,23 +822,34 @@ extern "C" __declspec(dllexport) int PrismShadeUsesMotion() {
    return proxy_effects_uses_motion() ? 1 : 0;
 }
 
-// The overlay sets this to 1 when the hardware DXR pass already graded the
-// current under-UI scene; the engine skips the screen-space ray tracing effect
-// for that one render call.
-extern "C" __declspec(dllexport) void PrismShadeSetHardwareRayTracing(int active) {
+// Bitmask of Hardware DXR layers consumed by currently enabled installed FX:
+//   bit 0 (1): RAYTRACE (specular reflections: qUINT_ssr, BaBa_SSR, iMMERSE RTGI Specular, DH_UBER_RT, etc.)
+//   bit 1 (2): RAYTRACE_GI (diffuse GI + AO: iMMERSE RTGI Diffuse, BaBa_GI, RadiantGI, Quark GI, etc.)
+extern "C" __declspec(dllexport) int PrismShadeUsesRayTraceMask() {
+   return static_cast<int>(proxy_effects_uses_raytrace_mask());
+}
+
+// Legacy boolean alias for PrismShadeUsesRayTraceMask() != 0.
+extern "C" __declspec(dllexport) int PrismShadeUsesRayTrace() {
+   return proxy_effects_uses_raytrace() ? 1 : 0;
+}
+
+// Binds the overlay's Hardware DXR premultiplied reflection layer to the
+// RAYTRACE semantic for the upcoming effect chain render (or null when off).
+extern "C" __declspec(dllexport) void PrismShadeSetRayTraceTexture(void *texture) {
    if (!host().initialized || host().runtime == nullptr) {
       return;
    }
-   host().runtime->set_hardware_raytracing(active != 0);
+   host().runtime->set_raytrace_texture(static_cast<ID3D11Texture2D *>(texture));
 }
 
-// Reads the live PrismShadeRayTracing.fx slider values into a 9-float POD array
-// so Hardware DXR obeys every in-game menu slider in real time.
-extern "C" __declspec(dllexport) int PrismShadeGetRayTracingParams(float *out9) {
-   if (!host().initialized || host().runtime == nullptr || out9 == nullptr) {
-      return 0;
+// Binds the overlay's Hardware DXR diffuse GI (RGB) + contact AO (A) layer to
+// the RAYTRACE_GI semantic for the upcoming effect chain render (or null when off).
+extern "C" __declspec(dllexport) void PrismShadeSetRayTraceGiTexture(void *texture) {
+   if (!host().initialized || host().runtime == nullptr) {
+      return;
    }
-   return host().runtime->read_raytracing_params(out9) ? 1 : 0;
+   host().runtime->set_raytrace_gi_texture(static_cast<ID3D11Texture2D *>(texture));
 }
 
 // The overlay's measured camera, handed to the runtime. valid=0 clears it and

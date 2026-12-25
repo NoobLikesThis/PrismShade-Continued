@@ -1,7 +1,6 @@
-// Offscreen control for the built-in ray tracing effect and the MOTION
-// semantic: verifies the host camera motion texture reaches a shader as
-// UV-space deltas, and that PrismShadeRayTracing.fx builds and runs its
-// Trace -> CommitHistory -> Composite passes without errors.
+// Offscreen control for the MOTION, RAYTRACE, and RAYTRACE_GI engine semantics:
+// verifies the host camera motion texture and DXR reflection/GI layers reach
+// installed community FX shaders cleanly, and that SSR_WORLD_UP tracks the camera.
 
 #include "MSEffectRuntime.h"
 
@@ -73,6 +72,40 @@ const char *kMotionProbe =
    "   return float4(mv.x * 0.5 + 0.5, mv.y * 0.5 + 0.5, 0.25, 1.0);\n"
    "}\n"
    "technique MotionProbe { pass P { VertexShader = VS; PixelShader = PS; } }\n";
+
+const char *kRaytraceProbe =
+   "uniform float SSR_RAYTRACED < source = \"raytrace\"; >;\n"
+   "uniform float2 SSR_RAY_SIZE < source = \"raytracesize\"; >;\n"
+   "uniform float3 SSR_WORLD_UP = float3(0.0, 1.0, 0.0);\n"
+   "texture2D SSR_RayTex : RAYTRACE;\n"
+   "sampler2D sSSR_RayTex { Texture = SSR_RayTex; MinFilter = LINEAR; MagFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };\n"
+   "void VS(in uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)\n"
+   "{\n"
+   "   uv = float2((id << 1) & 2, id & 2);\n"
+   "   position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+   "}\n"
+   "float4 PS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
+   "{\n"
+   "   float4 rt = tex2D(sSSR_RayTex, uv);\n"
+   "   return float4(rt.r, SSR_RAYTRACED, saturate(SSR_WORLD_UP.y), 1.0);\n"
+   "}\n"
+   "technique RaytraceProbe { pass P { VertexShader = VS; PixelShader = PS; } }\n";
+
+const char *kRaytraceGiProbe =
+   "uniform float PRISM_RAYTRACED_GI < source = \"raytrace_gi\"; >;\n"
+   "texture2D PRISM_RayGiTex : RAYTRACE_GI;\n"
+   "sampler2D sPRISM_RayGiTex { Texture = PRISM_RayGiTex; MinFilter = LINEAR; MagFilter = LINEAR; AddressU = CLAMP; AddressV = CLAMP; };\n"
+   "void VS(in uint id : SV_VertexID, out float4 position : SV_Position, out float2 uv : TEXCOORD0)\n"
+   "{\n"
+   "   uv = float2((id << 1) & 2, id & 2);\n"
+   "   position = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);\n"
+   "}\n"
+   "float4 PS(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target\n"
+   "{\n"
+   "   float4 gi = tex2D(sPRISM_RayGiTex, uv);\n"
+   "   return float4(gi.r, PRISM_RAYTRACED_GI, gi.a, 1.0);\n"
+   "}\n"
+   "technique RaytraceGiProbe { pass P { VertexShader = VS; PixelShader = PS; } }\n";
 
 }  // namespace
 
@@ -147,10 +180,21 @@ int main(int argc, char **argv)
       "Techniques=MotionProbe@motion_probe.fx\n"
       "TechniqueSorting=MotionProbe@motion_probe.fx\n"
       "[motion_probe.fx]\n"), "motion probe preset written");
-   check(write_text("raytracing.ini",
-      "Techniques=PrismShade_RayTracing@PrismShadeRayTracing.fx\n"
-      "TechniqueSorting=PrismShade_RayTracing@PrismShadeRayTracing.fx\n"
-      "[PrismShadeRayTracing.fx]\n"), "ray tracing preset written");
+   check(write_text("raytrace_probe.fx", kRaytraceProbe), "raytrace probe written");
+   check(write_text("raytrace_probe.ini",
+      "Techniques=RaytraceProbe@raytrace_probe.fx\n"
+      "TechniqueSorting=RaytraceProbe@raytrace_probe.fx\n"
+      "[raytrace_probe.fx]\n"
+      "SSR_WORLD_UP=0.0,0.0,0.0\n"), "raytrace probe preset written");
+   check(write_text("raytrace_gi_probe.fx", kRaytraceGiProbe), "raytrace GI probe written");
+   check(write_text("raytrace_gi_probe.ini",
+      "Techniques=RaytraceGiProbe@raytrace_gi_probe.fx\n"
+      "TechniqueSorting=RaytraceGiProbe@raytrace_gi_probe.fx\n"
+      "[raytrace_gi_probe.fx]\n"), "raytrace GI probe preset written");
+   check(write_text("raytrace_both.ini",
+      "Techniques=RaytraceProbe@raytrace_probe.fx,RaytraceGiProbe@raytrace_gi_probe.fx\n"
+      "TechniqueSorting=RaytraceProbe@raytrace_probe.fx,RaytraceGiProbe@raytrace_gi_probe.fx\n"),
+      "combined raytrace preset written");
 
    MSEffectRuntime runtime;
    std::string errors;
@@ -165,37 +209,79 @@ int main(int argc, char **argv)
    check(errors.empty(), "no effect errors");
 
    check(runtime.load_preset("motion_probe.ini", &errors), "motion probe preset loaded");
+   check(runtime.uses_motion(), "uses_motion reports the enabled MOTION technique");
+   check(runtime.uses_raytrace_mask() == 0u, "uses_raytrace_mask is 0 when no RAYTRACE consumer is active");
    runtime.render(colour.Get(), depth.Get(), 0.016, 0.016, 1, motion.Get());
    float pixel[4] = {};
    check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "motion probe read back");
    check(std::fabs(pixel[0] - 0.625f) < 0.03f && std::fabs(pixel[1] - 0.75f) < 0.03f,
       "MOTION semantic carries UV-space vectors to the shader");
 
-   // Restore the scene colour for the ray tracing pass.
-   context->ClearRenderTargetView(colour_rtv.Get(), clear_colour);
-   check(runtime.load_preset("raytracing.ini", &errors), "ray tracing preset loaded");
-   check(runtime.uses_motion(), "uses_motion reports the enabled ray tracing technique");
-   runtime.render(colour.Get(), depth.Get(), 0.032, 0.016, 2, motion.Get());
-   check(runtime.techniques_rendered_last_frame() == 1, "ray tracing technique ran");
-   runtime.render(colour.Get(), depth.Get(), 0.048, 0.016, 3, motion.Get());
-   bool readOk = read_center(device.Get(), context.Get(), colour.Get(), pixel);
-   check(readOk, "ray tracing frame read back");
-   bool finite = true;
-   for (int i = 0; i < 4; ++i) {
-      finite = finite && std::isfinite(pixel[i]);
-   }
-   check(finite, "ray tracing output is finite");
-   check(pixel[0] + pixel[1] + pixel[2] > 0.05f, "ray tracing frame is not black");
+   // RAYTRACE semantic + source="raytrace" + live SSR_WORLD_UP probe:
+   // verifies a patched SSR shader receives the DXR reflection texture,
+   // SSR_RAYTRACED toggles cleanly, and SSR_WORLD_UP ignores stale preset zeros.
+   ComPtr<ID3D11Texture2D> raytraceTex;
+   check(SUCCEEDED(device->CreateTexture2D(&colour_desc, nullptr, raytraceTex.GetAddressOf())),
+      "raytrace layer texture created");
+   ComPtr<ID3D11RenderTargetView> raytraceRtv;
+   device->CreateRenderTargetView(raytraceTex.Get(), nullptr, raytraceRtv.GetAddressOf());
+   const float clear_rt[4] = {0.80f, 0.20f, 0.40f, 0.90f};
+   context->ClearRenderTargetView(raytraceRtv.Get(), clear_rt);
 
-   // Hardware DXR ran this frame: the screen-space fallback effect is skipped
-   // exactly once, then the fallback comes back on the next ordinary frame.
-   runtime.set_hardware_raytracing(true);
-   runtime.render(colour.Get(), depth.Get(), 0.064, 0.016, 4, motion.Get());
-   check(runtime.techniques_rendered_last_frame() == 0,
-      "hardware ray tracing flag skips the screen-space fallback");
-   runtime.render(colour.Get(), depth.Get(), 0.080, 0.016, 5, motion.Get());
-   check(runtime.techniques_rendered_last_frame() == 1,
-      "fallback returns after the hardware frame");
+   check(runtime.load_preset("raytrace_probe.ini", &errors), "raytrace probe preset loaded");
+   check(runtime.uses_raytrace() && runtime.uses_raytrace_mask() == 1u,
+      "uses_raytrace_mask detects RAYTRACE (bit 0) consumer");
+   MSEffectCamera cam{};
+   cam.valid = true;
+   cam.world_to_view[0] = 1.0f;
+   cam.world_to_view[5] = 0.8660254f;
+   cam.world_to_view[6] = -0.5f;
+   cam.world_to_view[9] = 0.5f;
+   cam.world_to_view[10] = 0.8660254f;
+   cam.projection_x = 1.0f;
+   cam.projection_y = 1.0f;
+   cam.near_plane = 0.1f;
+   cam.vertical_fov_radians = 1.22173f;
+   cam.aspect = 1.0f;
+   runtime.set_frame_camera(cam);
+   runtime.set_raytrace_texture(raytraceTex.Get());
+   runtime.render(colour.Get(), depth.Get(), 0.096, 0.016, 6, motion.Get());
+   check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace probe read back (active)");
+   check(std::fabs(pixel[0] - 0.80f) < 0.03f && pixel[1] > 0.95f && std::fabs(pixel[2] - 0.866f) < 0.03f,
+      "RAYTRACE texture, SSR_RAYTRACED=1, and camera SSR_WORLD_UP reach shader");
+
+   runtime.set_raytrace_texture(nullptr);
+   runtime.render(colour.Get(), depth.Get(), 0.112, 0.016, 7, motion.Get());
+   check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace probe read back (off)");
+   check(pixel[0] < 0.02f && pixel[1] < 0.02f && std::fabs(pixel[2] - 0.866f) < 0.03f,
+      "RAYTRACE falls back cleanly to zero alpha and SSR_RAYTRACED=0 when off");
+
+   // RAYTRACE_GI semantic + source="raytrace_gi" probe:
+   ComPtr<ID3D11Texture2D> raytraceGiTex;
+   check(SUCCEEDED(device->CreateTexture2D(&colour_desc, nullptr, raytraceGiTex.GetAddressOf())),
+      "raytrace GI layer texture created");
+   ComPtr<ID3D11RenderTargetView> raytraceGiRtv;
+   device->CreateRenderTargetView(raytraceGiTex.Get(), nullptr, raytraceGiRtv.GetAddressOf());
+   const float clear_gi[4] = {0.65f, 0.30f, 0.15f, 0.50f};
+   context->ClearRenderTargetView(raytraceGiRtv.Get(), clear_gi);
+
+   check(runtime.load_preset("raytrace_gi_probe.ini", &errors), "raytrace GI probe preset loaded");
+   check(runtime.uses_raytrace() && runtime.uses_raytrace_mask() == 2u,
+      "uses_raytrace_mask detects RAYTRACE_GI (bit 1) consumer");
+   runtime.set_raytrace_gi_texture(raytraceGiTex.Get());
+   runtime.render(colour.Get(), depth.Get(), 0.128, 0.016, 8, motion.Get());
+   check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace GI probe read back (active)");
+   check(std::fabs(pixel[0] - 0.65f) < 0.03f && pixel[1] > 0.95f && std::fabs(pixel[2] - 0.50f) < 0.03f,
+      "RAYTRACE_GI texture and PRISM_RAYTRACED_GI=1 reach shader");
+
+   runtime.set_raytrace_gi_texture(nullptr);
+   runtime.render(colour.Get(), depth.Get(), 0.144, 0.016, 9, motion.Get());
+   check(read_center(device.Get(), context.Get(), colour.Get(), pixel), "raytrace GI probe read back (off)");
+   check(pixel[0] < 0.02f && pixel[1] < 0.02f && pixel[2] > 0.95f,
+      "RAYTRACE_GI falls back cleanly to (0,0,0,1) and PRISM_RAYTRACED_GI=0 when off");
+
+   check(runtime.load_preset("raytrace_both.ini", &errors), "combined raytrace preset loaded");
+   check(runtime.uses_raytrace_mask() == 3u, "uses_raytrace_mask returns 3 when both RAYTRACE and RAYTRACE_GI are active");
 
    if (failures != 0) {
       std::printf("%d failure(s)\n", failures);

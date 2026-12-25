@@ -729,6 +729,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    underUiCameraHistory_.note_resize();
    mvFrame_ = MotionVectorFrame{};
    release_under_ui_mv_targets();
+   underUiRayTraceTexture_ = nullptr;
    // The host colour ring is independent of the swapchain; do not keep a slot
    // keyed across the presenter drain and ResizeBuffers.
    release_ring_color();
@@ -2212,8 +2213,10 @@ UINT OverlayRender::raytracing_keyframes() const
 }
 
 bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
-   const float *settings9)
+   const float *settings9, std::uint32_t rtLayerMask)
 {
+   underUiRayTraceTexture_ = nullptr;
+   underUiRayTraceGiTexture_ = nullptr;
    if (!raytracing_available() || sceneColour == nullptr || outputDepthSrv_ == nullptr
        || mvPixel_ == nullptr || mvBuffer_ == nullptr || vertex_ == nullptr
        || depthOffState_ == nullptr || pixelFinal_ == nullptr || screenBuffer_ == nullptr) {
@@ -2253,6 +2256,8 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
    params.currentCamera = &underUiCameraHistory_.current();
    params.previousCamera = &underUiCameraHistory_.previous();
    params.hasPreviousCamera = underUiMvFrame_.previous_valid;
+   params.rtLayerMask = rtLayerMask;
+   params.rtLayerOnly = rtLayerMask != 0u;
    if (settings9 != nullptr) {
       params.hasRayTracingSettings = true;
       params.rtReflectionStrength = settings9[0];
@@ -2267,7 +2272,10 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
    }
    const bool ran = presenter_->finish_standalone_raytracing(params);
    if (ran) {
-      if (sceneDesc.Format == InteropPresenter::kFormat) {
+      if (rtLayerMask != 0u) {
+         if ((rtLayerMask & 1u) != 0u) underUiRayTraceTexture_ = view.rtLayer;
+         if ((rtLayerMask & 2u) != 0u) underUiRayTraceGiTexture_ = view.rtGiLayer;
+      } else if (sceneDesc.Format == InteropPresenter::kFormat) {
          context_->CopyResource(sceneColour, view.out);
       } else {
          Pointer<ID3D11RenderTargetView> dstRtv;
@@ -2277,6 +2285,114 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
       }
    }
    return ran;
+}
+
+bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
+   const float *settings9, bool *dlaaRanOut, bool *rtRanOut, std::uint32_t rtLayerMask)
+{
+   if (dlaaRanOut != nullptr) *dlaaRanOut = false;
+   if (rtRanOut != nullptr) *rtRanOut = false;
+   underUiRayTraceTexture_ = nullptr;
+   underUiRayTraceGiTexture_ = nullptr;
+   // NativeAA (100%) shares the exact same full-resolution MV/Depth buffers as
+   // Hardware DXR, so fuse both into ONE D3D11->D3D12 submission (zero mid-frame
+   // CPU wait, zero duplicate MV pass, zero intermediate scene copies!).
+   const bool canFuse = (upscaleMode_ == UpscaleMode::NativeAA)
+      && raytracing_available() && presenter_ != nullptr && presenter_->dlaa_supported()
+      && sceneColour != nullptr && outputDepthSrv_ != nullptr
+      && mvPixel_ != nullptr && mvBuffer_ != nullptr && vertex_ != nullptr
+      && depthOffState_ != nullptr && pixelFinal_ != nullptr && screenBuffer_ != nullptr
+      && underUiMvFrameReady_ && underUiMvSequence_ == frame && underUiMvFrame_.has_depth
+      && underUiMvFrame_.current_valid && underUiCameraHistory_.current().valid;
+   if (!canFuse) {
+      const bool dlaaRan = run_under_ui_dlaa(sceneColour, frame);
+      const bool rtRan = run_under_ui_raytracing(sceneColour, frame, settings9, rtLayerMask);
+      if (dlaaRanOut != nullptr) *dlaaRanOut = dlaaRan;
+      if (rtRanOut != nullptr) *rtRanOut = rtRan;
+      return rtRan;
+   }
+
+   D3D11_TEXTURE2D_DESC sceneDesc{};
+   sceneColour->GetDesc(&sceneDesc);
+   if (sceneDesc.Width != width_ || sceneDesc.Height != height_) {
+      const bool dlaaRan = run_under_ui_dlaa(sceneColour, frame);
+      const bool rtRan = run_under_ui_raytracing(sceneColour, frame, settings9, rtLayerMask);
+      if (dlaaRanOut != nullptr) *dlaaRanOut = dlaaRan;
+      if (rtRanOut != nullptr) *rtRanOut = rtRan;
+      return rtRan;
+   }
+
+   InteropPresenter::StandaloneDlaaView view{};
+   if (!presenter_->begin_standalone_raytracing(view)) {
+      underUiDlaaActive_ = false;
+      return false;
+   }
+   bool copiedIn = false;
+   if (sceneDesc.Format == InteropPresenter::kFormat) {
+      context_->CopyResource(view.colour, sceneColour);
+      copiedIn = true;
+   } else {
+      Pointer<ID3D11ShaderResourceView> srcSrv;
+      if (SUCCEEDED(device_->CreateShaderResourceView(sceneColour, nullptr, srcSrv.GetAddressOf()))) {
+         copiedIn = blit_srv_to_rtv(srcSrv.Get(), view.colourRtv, width_, height_, false);
+      }
+   }
+   if (!copiedIn
+       || !draw_standalone_motion(view.mvRtv, view.depthRtv, underUiMvFrame_, width_, height_)) {
+      presenter_->cancel_standalone_dlaa();
+      underUiDlaaActive_ = false;
+      return false;
+   }
+
+   InteropPresenter::PresentParams params{};
+   params.newColour = true;
+   params.reset = underUiMvFrame_.reset;
+   params.hasDepth = underUiMvFrame_.has_depth;
+   params.dlaaEnabled = true;
+   params.upscaleMode = UpscaleMode::NativeAA;
+   params.renderWidth = width_;
+   params.renderHeight = height_;
+   params.mvFrame = &underUiMvFrame_;
+   params.currentCamera = &underUiCameraHistory_.current();
+   params.previousCamera = &underUiCameraHistory_.previous();
+   params.hasPreviousCamera = underUiMvFrame_.previous_valid;
+   params.rtLayerMask = rtLayerMask;
+   params.rtLayerOnly = rtLayerMask != 0u;
+   if (settings9 != nullptr) {
+      params.hasRayTracingSettings = true;
+      params.rtReflectionStrength = settings9[0];
+      params.rtRoughness = settings9[1];
+      params.rtAoRadius = settings9[2];
+      params.rtAoStrength = settings9[3];
+      params.rtGiStrength = settings9[4];
+      params.rtTemporalBlend = settings9[5];
+      params.rtRayLength = settings9[6];
+      params.rtAoSamples = static_cast<int>(settings9[7] + 0.5f);
+      params.rtWorldCacheEnabled = settings9[8] > 0.5f;
+   }
+
+   bool dlaaRan = false;
+   bool rtRan = false;
+   const bool anyRan = presenter_->finish_standalone_dlaa_and_raytracing(params, &dlaaRan, &rtRan);
+   const bool copySceneOut = rtLayerMask != 0u ? dlaaRan : anyRan;
+   if (copySceneOut) {
+      if (sceneDesc.Format == InteropPresenter::kFormat) {
+         context_->CopyResource(sceneColour, view.out);
+      } else {
+         Pointer<ID3D11RenderTargetView> dstRtv;
+         if (SUCCEEDED(device_->CreateRenderTargetView(sceneColour, nullptr, dstRtv.GetAddressOf()))) {
+            (void)blit_srv_to_rtv(view.outSrv, dstRtv.Get(), width_, height_, false);
+         }
+      }
+   }
+   if (rtLayerMask != 0u && rtRan) {
+      if ((rtLayerMask & 1u) != 0u) underUiRayTraceTexture_ = view.rtLayer;
+      if ((rtLayerMask & 2u) != 0u) underUiRayTraceGiTexture_ = view.rtGiLayer;
+   }
+   underUiDlaaActive_ = dlaaRan;
+   if (dlaaRanOut != nullptr) *dlaaRanOut = dlaaRan;
+   if (rtRanOut != nullptr) *rtRanOut = rtRan;
+   return rtRan;
 }
 
 bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriverDepth)

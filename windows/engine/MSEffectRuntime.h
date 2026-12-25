@@ -227,13 +227,19 @@ public:
    // True when an enabled technique samples the MOTION semantic.  The overlay
    // uses this to drive the hardware DXR pass for the ray tracing technique.
    bool uses_motion() const;
-   // Marks the next render as already hardware ray traced so the screen-space
-   // fallback effect (PrismShadeRayTracing.fx) is skipped for that frame.
-   void set_hardware_raytracing(bool active);
-   // Reads the live PrismShadeRayTracing.fx slider values into a 9-float array:
-   // [reflectionStrength, roughness, aoRadius, aoStrength, giStrength,
-   //  temporalBlend, rayLength, aoSamples, worldCacheEnabled].
-   bool read_raytracing_params(float out9[9]) const;
+   // Bitmask of Hardware DXR layers consumed by currently enabled techniques:
+   //   bit 0 (1): RAYTRACE (specular reflections)
+   //   bit 1 (2): RAYTRACE_GI (diffuse GI + contact AO)
+   uint32_t uses_raytrace_mask() const;
+   // True when an enabled technique samples RAYTRACE or RAYTRACE_GI.
+   bool uses_raytrace() const;
+   // Binds the host's hardware ray traced reflection texture (premultiplied
+   // colour in RGB, hit confidence in A) to the RAYTRACE semantic and drives
+   // source="raytrace" / source="raytracesize" uniforms. Pass null when off.
+   void set_raytrace_texture(ID3D11Texture2D *texture);
+   // Binds the host's hardware ray traced diffuse GI (RGB) + contact AO (A)
+   // texture to the RAYTRACE_GI semantic and drives source="raytrace_gi".
+   void set_raytrace_gi_texture(ID3D11Texture2D *texture);
    bool uniform_handle(std::size_t index, uint64_t *handle) const;
    bool uniform_annotations(uint64_t handle, std::vector<MSEffectAnnotationView> *annotations) const;
    bool get_uniform_bytes(uint64_t handle, void *data, std::size_t bytes) const;

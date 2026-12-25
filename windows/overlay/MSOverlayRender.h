@@ -175,7 +175,24 @@ public:
    const char *raytracing_status() const;
    UINT raytracing_keyframes() const;
    bool run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
-      const float *settings9 = nullptr);
+      const float *settings9 = nullptr, std::uint32_t rtLayerMask = 0);
+   // Fused Under-UI DLAA + Hardware DXR in a single D3D11->D3D12 submission when
+   // NativeAA is active; falls back cleanly to sequential passes for scaled modes.
+   bool run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColour, std::uint64_t frame,
+      const float *settings9, bool *dlaaRanOut = nullptr, bool *rtRanOut = nullptr,
+      std::uint32_t rtLayerMask = 0);
+   // Premultiplied Hardware DXR reflection texture produced when (rtLayerMask & 1) != 0,
+   // bound to the engine's RAYTRACE semantic.
+   ID3D11Texture2D *under_ui_raytrace_texture() const
+   {
+      return underUiRayTraceTexture_;
+   }
+   // Hardware DXR diffuse GI (RGB) + contact AO (A) texture produced when (rtLayerMask & 2) != 0,
+   // bound to the engine's RAYTRACE_GI semantic.
+   ID3D11Texture2D *under_ui_raytrace_gi_texture() const
+   {
+      return underUiRayTraceGiTexture_;
+   }
    bool frame_generation() const { return frameGeneration_; }
    // Whether the last draw sampled a paired client depth (and therefore wrote
    // it into the depth attachment). A false here means the engine got a stale
@@ -382,6 +399,8 @@ private:
    std::uint64_t underUiMvSequence_ = 0;
    bool underUiMvFrameReady_ = false;
    bool underUiMvTextureReady_ = false;
+   ID3D11Texture2D *underUiRayTraceTexture_ = nullptr;
+   ID3D11Texture2D *underUiRayTraceGiTexture_ = nullptr;
    bool motionVectorsEnabled_ = false;
    bool mvDebug_ = false;
    bool menuOpen_ = false;
