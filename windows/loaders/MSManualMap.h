@@ -139,4 +139,12 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::filesystem::path &stubPath, std::size_t slotIndex = 33,
    bool restore = false);
 
+// Set when the disguised-image guard refuses an image because an executable
+// section reaches Hyperion's 0xA000 scan floor.  The host exits with
+// manual_map_detection_exit_code() and prints manual_map_detection_message().
+bool manual_map_detection_triggered();
+std::uint32_t manual_map_detection_exit_code();
+const wchar_t *manual_map_detection_message();
+void manual_map_clear_detection();
+
 } // namespace prismshade::windows

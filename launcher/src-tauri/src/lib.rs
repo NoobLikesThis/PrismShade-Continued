@@ -59,6 +59,23 @@ fn show_offsets_popup() {
 #[cfg(not(windows))]
 fn show_offsets_popup() {}
 
+#[cfg(windows)]
+pub(crate) fn show_detection_popup() {
+   use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+   let text: Vec<u16> = "error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )"
+      .encode_utf16()
+      .chain(std::iter::once(0))
+      .collect();
+   let title: Vec<u16> = "PrismShade".encode_utf16().chain(std::iter::once(0)).collect();
+   unsafe {
+      MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+   }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn show_detection_popup() {}
+
 fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
    app.path()
       .app_config_dir()

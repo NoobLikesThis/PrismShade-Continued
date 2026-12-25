@@ -37,6 +37,12 @@ const HOST_TIMEOUT: Duration = Duration::from_secs(120);
 // While paused by Stop the supervisor only checks the flag, so a quick Start
 // resumes the same thread instead of racing a second one in.
 const PAUSE_POLL: Duration = Duration::from_millis(200);
+// The loader's detection guard exits with this code when an executable section
+// reaches Hyperion's 0xA000 scan floor.  The supervisor shuts off instead of
+// retrying the same image, and the person sees the exact message.
+pub(crate) const DETECTION_EXIT_CODE: i32 = 69;
+pub(crate) const DETECTION_MESSAGE: &str =
+   "error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )";
 
 fn disguise_path() -> PathBuf {
    choose_disguise(&crate::control::system_directory())
@@ -544,6 +550,9 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    } else {
       let status = run_host(kit_dir, &["mapdisguised", &pid_text, &stub_text, &disguise], log.as_ref(), offsets_entry.as_deref())?;
       if !status.success() {
+         if status.code() == Some(DETECTION_EXIT_CODE) {
+            return Err(detection_stop(kit_dir, pid));
+         }
          let message = format!("mapdisguised failed ({status}) for pid {pid}");
          record(kit_dir, &message);
          return Err(message);
@@ -575,6 +584,9 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
       status = run_host(kit_dir, &["patchom", &pid_text, &stub_text, "33"], log.as_ref(), offsets_entry.as_deref())?;
    }
    if !status.success() {
+      if status.code() == Some(DETECTION_EXIT_CODE) {
+         return Err(detection_stop(kit_dir, pid));
+      }
       let message = format!("patchom 33 failed ({status}) for pid {pid}");
       record(kit_dir, &message);
       return Err(message);
@@ -585,6 +597,17 @@ fn spawn(kit_dir: &Path, pid: u32) -> Result<(), String> {
    // this file only when a session says it has no depth.
    clear_record(kit_dir);
    Ok(())
+}
+
+// The loader refused the image because an executable section reached the
+// Hyperion scan floor.  Stop the supervisor so it cannot retry the same image,
+// record the exact message for diagnostics, and show it once.
+fn detection_stop(kit_dir: &Path, pid: u32) -> String {
+   record(kit_dir, DETECTION_MESSAGE);
+   note(kit_dir, &format!("supervisor: detection guard tripped for pid {pid}; shutting off"));
+   STOPPING.store(true, Ordering::SeqCst);
+   crate::show_detection_popup();
+   DETECTION_MESSAGE.to_string()
 }
 
 // The UI reads this file when a session says it has no depth.
@@ -629,6 +652,15 @@ mod tests {
       let capped = next_retry_delay(ARM_RETRY_MAX, true);
       assert_eq!(capped, ARM_RETRY_MAX);
       assert_eq!(next_retry_delay(ARM_RETRY_MAX, false), ARM_RETRY_MIN);
+   }
+
+   #[test]
+   fn detection_guard_reports_the_exact_code_and_message() {
+      assert_eq!(DETECTION_EXIT_CODE, 69);
+      assert_eq!(
+         DETECTION_MESSAGE,
+         "error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )"
+      );
    }
 
    #[test]

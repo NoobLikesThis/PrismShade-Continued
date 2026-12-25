@@ -102,6 +102,13 @@ static int failure(const char *operation)
    return 1;
 }
 
+static int detection_failure()
+{
+   std::fwprintf(stderr, L"%ls\n", prismshade::windows::manual_map_detection_message());
+   std::fflush(stderr);
+   return static_cast<int>(prismshade::windows::manual_map_detection_exit_code());
+}
+
 int prismshade::windows::manual_command(int count, wchar_t **arguments)
 {
    if (count != 4) {
@@ -875,6 +882,8 @@ int wmain(int count, wchar_t **arguments)
          static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
       std::printf("bringup=%u base=0x%llx\n", brought ? 1U : 0U,
          static_cast<unsigned long long>(base));
+      if (!brought && prismshade::windows::manual_map_detection_triggered())
+         return detection_failure();
       return brought ? 0 : 1;
    }
    if (count >= 4 && wcscmp(arguments[1], L"setmode") == 0) {
@@ -937,6 +946,8 @@ int wmain(int count, wchar_t **arguments)
          slotIndex, wcscmp(arguments[1], L"restoreom") == 0);
       std::printf("patchom=%u slot=%llu\n", patched ? 1U : 0U,
          static_cast<unsigned long long>(slotIndex));
+      if (!patched && prismshade::windows::manual_map_detection_triggered())
+         return detection_failure();
       return patched ? 0 : 1;
    }
    if (count >= 5 && wcscmp(arguments[1], L"mapdisguised") == 0) {
@@ -987,6 +998,8 @@ int wmain(int count, wchar_t **arguments)
       if (!prismshade::windows::manual_map_disguised(static_cast<DWORD>(parsed),
             std::filesystem::path(arguments[3]), std::filesystem::path(arguments[4]),
             &base)) {
+         if (prismshade::windows::manual_map_detection_triggered())
+            return detection_failure();
          std::fputs("mapdisguised failed", stderr);
          return 1;
       }
@@ -999,6 +1012,8 @@ int wmain(int count, wchar_t **arguments)
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapdisguised bringup=%u\n", brought ? 1U : 0U);
          if (!brought) {
+            if (prismshade::windows::manual_map_detection_triggered())
+               return detection_failure();
             std::fputs("mapdisguised bringup failed\n", stderr);
             return 1;
          }
@@ -1024,6 +1039,8 @@ int wmain(int count, wchar_t **arguments)
             static_cast<DWORD>(parsed), base, std::filesystem::path(arguments[3]));
          std::printf("\nmapsection bringup=%u\n", brought ? 1U : 0U);
          if (!brought) {
+            if (prismshade::windows::manual_map_detection_triggered())
+               return detection_failure();
             std::fputs("mapsection bringup failed\n", stderr);
             return 1;
          }

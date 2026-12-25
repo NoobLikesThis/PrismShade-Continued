@@ -15,6 +15,7 @@
 // hang is a failure; the process-survival check is what tells them apart.
 
 #include "../loaders/MSManualMap.h"
+#include "../loaders/MSDetectionGuard.h"
 #include "../loaders/MSOffsetDump.h"
 
 #include <windows.h>
@@ -25,7 +26,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pw = prismshade::windows;
@@ -115,6 +118,81 @@ IMAGE_NT_HEADERS64 *nt_of(std::vector<std::uint8_t> &image)
 {
    const auto *dos = reinterpret_cast<const IMAGE_DOS_HEADER *>(image.data());
    return reinterpret_cast<IMAGE_NT_HEADERS64 *>(image.data() + dos->e_lfanew);
+}
+
+// One section per (virtual size, characteristics) pair.  Used by the detection
+// guard controls: the guard reads only the PE headers and section table.
+std::vector<std::uint8_t> make_section_image(std::uint32_t size_of_image,
+   std::initializer_list<std::pair<std::uint32_t, std::uint32_t>> sections)
+{
+   constexpr std::size_t kDosAt = 0x80;
+   const std::size_t table_at = kDosAt + sizeof(IMAGE_NT_HEADERS64);
+   std::vector<std::uint8_t> image(table_at + sections.size() * sizeof(IMAGE_SECTION_HEADER)
+      + 0x200, 0);
+   auto *dos = reinterpret_cast<IMAGE_DOS_HEADER *>(image.data());
+   dos->e_magic = IMAGE_DOS_SIGNATURE;
+   dos->e_lfanew = static_cast<LONG>(kDosAt);
+   auto *nt = reinterpret_cast<IMAGE_NT_HEADERS64 *>(image.data() + kDosAt);
+   nt->Signature = IMAGE_NT_SIGNATURE;
+   nt->FileHeader.Machine = IMAGE_FILE_MACHINE_AMD64;
+   nt->FileHeader.NumberOfSections = static_cast<WORD>(sections.size());
+   nt->FileHeader.SizeOfOptionalHeader = sizeof(IMAGE_OPTIONAL_HEADER64);
+   nt->OptionalHeader.Magic = IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+   nt->OptionalHeader.ImageBase = 0x180000000;
+   nt->OptionalHeader.SectionAlignment = 0x1000;
+   nt->OptionalHeader.FileAlignment = 0x200;
+   nt->OptionalHeader.AddressOfEntryPoint = 0x1000;
+   nt->OptionalHeader.SizeOfImage = size_of_image;
+   nt->OptionalHeader.SizeOfHeaders = 0x1000;
+   auto *section = IMAGE_FIRST_SECTION(nt);
+   std::uint32_t rva = 0x1000;
+   for (const auto &entry : sections) {
+      section->VirtualAddress = rva;
+      section->Misc.VirtualSize = entry.first;
+      section->Characteristics = entry.second;
+      rva += (entry.first + 0xFFFu) & ~0xFFFu;
+      ++section;
+   }
+   return image;
+}
+
+void detection_guard_controls()
+{
+   using namespace prismshade::windows::detection;
+   require(kExitCode == 69, "the detection guard exit code is 69");
+   require(std::wstring(kMessage)
+         == L"error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )",
+      "the detection guard message is exact");
+
+   constexpr std::uint32_t kExec = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
+   constexpr std::uint32_t kData = IMAGE_SCN_CNT_INITIALIZED_DATA;
+   std::uint32_t widest = 0;
+   std::uint32_t offender = 0;
+
+   // The split stub shape: two executable sections under the floor, even though
+   // their pages are adjacent.  The guard measures each section, not the merged
+   // VirtualQueryEx region.
+   auto split = make_section_image(0x20000, {{0x8AE8, kExec}, {0x58B4, kExec}});
+   require(!image_executable_over_floor(split.data(), split.size(), &widest, &offender),
+      "two executable sections under 0xA000 are accepted");
+   require(widest == 0x9000, "the widest split section is page-rounded to 0x9000");
+
+   // One section at the floor is the shape Hyperion scans.
+   auto over = make_section_image(0x20000, {{0xA000, kExec}});
+   require(image_executable_over_floor(over.data(), over.size(), &widest, &offender),
+      "an executable section at 0xA000 is refused");
+   require(widest == 0xA000 && offender == 0x1000,
+      "the over-floor section reports its span and RVA");
+
+   // 0x9F00 rounds up to 0xA000: the page-rounded span is what the guard sees.
+   auto edge = make_section_image(0x20000, {{0x9F00, kExec}});
+   require(image_executable_over_floor(edge.data(), edge.size(), &widest, &offender),
+      "a 0x9F00 executable section rounds to the 0xA000 floor");
+
+   // A large data section is not executable and must not trip the guard.
+   auto data = make_section_image(0x40000, {{0x20000, kData}});
+   require(!image_executable_over_floor(data.data(), data.size(), &widest, &offender),
+      "a large non-executable section is ignored");
 }
 
 void write_file(const std::filesystem::path &path, const std::vector<std::uint8_t> &bytes)
@@ -288,6 +366,54 @@ void malformed_images(const std::filesystem::path &directory, DWORD pid, HANDLE 
       refuses("cyclic imports are refused at the image bound", image);
    }
 
+   // Detection guard: an executable section at Hyperion's 0xA000 floor is
+   // refused before the image can be scanned, the target stays alive, and the
+   // host gets exit code 69 with the exact message.
+   {
+      constexpr std::uint32_t kExec = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
+      const std::filesystem::path path = directory / L"over-floor.dll";
+      write_file(path, make_section_image(0x20000, {{0xA000, kExec}}));
+      pw::manual_map_clear_detection();
+      base = 0;
+      const bool mapped = pw::manual_map_disguised(pid, path, host, &base);
+      require(!mapped, "an executable section at 0xA000 is refused by the disguised map");
+      require(pw::manual_map_detection_triggered(),
+         "the disguised map records the detection guard");
+      require(pw::manual_map_detection_exit_code() == 69,
+         "the detection guard reports exit code 69");
+      require(std::wstring(pw::manual_map_detection_message())
+            == L"error code 69 - they detected us again <3 please tell the devs to fix it ( sorry blame roblox )",
+         "the detection guard reports the exact message");
+      require(alive(process), "the target survives a refused over-floor map");
+
+      pw::manual_map_clear_detection();
+      require(!pw::manual_map_patch_om(pid, 0x1000, path, 33, false),
+         "patchom refuses an over-floor image");
+      require(pw::manual_map_detection_triggered(),
+         "patchom records the detection guard");
+
+      pw::manual_map_clear_detection();
+      require(!pw::manual_map_bringup_section(pid, 0x1000, path),
+         "section bring-up refuses an over-floor image");
+      require(pw::manual_map_detection_triggered(),
+         "section bring-up records the detection guard");
+   }
+
+   // Positive control for the guard: the same route accepts an under-floor
+   // image, so the refusal above is not a harness that always says no.
+   {
+      constexpr std::uint32_t kExec = IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_CNT_CODE;
+      const std::filesystem::path path = directory / L"under-floor.dll";
+      write_file(path, make_section_image(0x20000, {{0x9000, kExec}}));
+      pw::manual_map_clear_detection();
+      base = 0;
+      const bool mapped = pw::manual_map_disguised(pid, path, host, &base);
+      require(mapped && base != 0, "an executable section under 0xA000 maps");
+      require(!pw::manual_map_detection_triggered(),
+         "the under-floor map does not trip the detection guard");
+      require(alive(process), "the target survives an under-floor map");
+   }
+
    // Positive control: the same child accepts a real image through the kernel
    // section route, so the refusals above are not a harness that always says no.
    wchar_t self[MAX_PATH]{};
@@ -353,6 +479,7 @@ int main(int argc, char **argv)
    }
 
    const std::filesystem::path directory = scratch_directory();
+   detection_guard_controls();
    offsets_round_trip(directory);
    handoff_round_trip(directory);
 

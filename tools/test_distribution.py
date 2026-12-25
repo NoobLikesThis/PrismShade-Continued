@@ -76,6 +76,30 @@ class DistributionTests(unittest.TestCase):
       with self.assertRaisesRegex(ValueError, "Archive differs"):
          verify_distribution(self.folder, archive=archive)
 
+   def graphics_cache_with_section(self, size):
+      image = bytearray(0x200)
+      image[:2] = b"MZ"
+      struct.pack_into("<I", image, 60, 0x40)
+      image[0x40:0x44] = b"PE\0\0"
+      struct.pack_into("<H", image, 0x44, 0x8664)
+      struct.pack_into("<H", image, 0x46, 1)
+      struct.pack_into("<H", image, 0x54, 0xF0)
+      struct.pack_into("<H", image, 0x58, 0x20B)
+      section = 0x40 + 24 + 0xF0
+      struct.pack_into("<I", image, section + 8, size)
+      struct.pack_into("<I", image, section + 12, 0x1000)
+      struct.pack_into("<I", image, section + 36, 0x60000020)
+      return image
+
+   def test_over_floor_graphics_cache_is_rejected(self):
+      (self.folder / "graphics_cache.dll").write_bytes(self.graphics_cache_with_section(0xA000))
+      with self.assertRaisesRegex(ValueError, "scan floor"):
+         verify_distribution(self.folder, "test")
+
+   def test_under_floor_graphics_cache_is_accepted(self):
+      (self.folder / "graphics_cache.dll").write_bytes(self.graphics_cache_with_section(0x9000))
+      verify_distribution(self.folder, "test")
+
 
 if __name__ == "__main__":
    unittest.main()

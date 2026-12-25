@@ -1,4 +1,5 @@
 #include "MSManualMap.h"
+#include "MSDetectionGuard.h"
 #include "../bridge/MSBridgeLayout.h"
 #include "MSSeal.h"
 #include "MSOffsetDump.h"
@@ -114,6 +115,7 @@ std::map<DWORD, BridgePage> bridgePages;
 // Only the live depth bring-up sets this.  Publisher threads created from
 // injected code reach ntdll and take a guarded client down.
 static bool g_bringUp = false;
+static bool g_detectionTriggered = false;
 
 
 void log(const char *format, ...)
@@ -123,6 +125,15 @@ void log(const char *format, ...)
    std::vprintf(format, args);
    va_end(args);
    std::fflush(stdout);
+}
+
+void note_detection(const char *where, std::uint32_t widest, std::uint32_t offenderRva)
+{
+   g_detectionTriggered = true;
+   log("DETECTED %s widest=0x%x floor=0x%llx rva=0x%x\n", where,
+      static_cast<unsigned>(widest),
+      static_cast<unsigned long long>(detection::kExecutableFloor),
+      static_cast<unsigned>(offenderRva));
 }
 
 std::vector<std::uint8_t> read_file(const std::filesystem::path &path)
@@ -7484,6 +7495,7 @@ bool manual_map_section(DWORD pid, const std::filesystem::path &dllPath,
 bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    const std::filesystem::path &dllPath)
 {
+   g_detectionTriggered = false;
    if (pid == 0 || imageBase == 0) return false;
    std::ifstream file(dllPath, std::ios::binary);
    if (!file) { log("MANUALMAP section bring-up no-file\n"); return false; }
@@ -7494,6 +7506,14 @@ bool manual_map_bringup_section(DWORD pid, std::uintptr_t imageBase,
    if (!headers_in_file(image, headers)) {
       log("MANUALMAP section bring-up headers-invalid\n");
       return false;
+   }
+   {
+      std::uint32_t widest = 0;
+      std::uint32_t offender = 0;
+      if (detection::image_executable_over_floor(image.data(), image.size(), &widest, &offender)) {
+         note_detection("bringup", widest, offender);
+         return false;
+      }
    }
    const auto &nt = *headers;
    // find_export_rva reads an RVA-addressed image; the file on disk is section-
@@ -7774,6 +7794,7 @@ bool resolve_imports(std::vector<std::uint8_t> &image, const IMAGE_NT_HEADERS64 
 bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    const std::filesystem::path &hostPath, std::uintptr_t *outBase)
 {
+   g_detectionTriggered = false;
    if (pid == 0 || outBase == nullptr) return false;
    const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
    auto createSection = reinterpret_cast<NtCreateSectionFn>(
@@ -7826,6 +7847,14 @@ bool manual_map_disguised(DWORD pid, const std::filesystem::path &stubPath,
    if (image.size() < 0x200) return false;
    const IMAGE_NT_HEADERS64 *headers = nullptr;
    if (!headers_in_file(image, headers)) { log("DISGUISE headers-invalid\n"); return false; }
+   {
+      std::uint32_t widest = 0;
+      std::uint32_t offender = 0;
+      if (detection::image_executable_over_floor(image.data(), image.size(), &widest, &offender)) {
+         note_detection("disguised", widest, offender);
+         return false;
+      }
+   }
    const auto &nt = *headers;
    // The view belongs to the host module and is sized by its image: ours has to
    // fit inside it, or every write below runs into unrelated client memory.
@@ -8266,6 +8295,7 @@ static bool validate_handoff_swapchain(HANDLE process, DWORD pid, std::uint64_t 
 bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    const std::filesystem::path &stubPath, std::size_t slotIndex, bool restore)
 {
+   g_detectionTriggered = false;
    if (pid == 0 || imageBase == 0) return false;
    log("PATCHOM begin pid=%lu base=0x%llx slot=%zu\n", pid,
       static_cast<unsigned long long>(imageBase), slotIndex);
@@ -8282,6 +8312,14 @@ bool manual_map_patch_om(DWORD pid, std::uintptr_t imageBase,
    if (image.size() < 0x200) return false;
    const IMAGE_NT_HEADERS64 *headers = nullptr;
    if (!headers_in_file(image, headers)) { log("PATCHOM headers-invalid\n"); return false; }
+   if (!restore) {
+      std::uint32_t widest = 0;
+      std::uint32_t offender = 0;
+      if (detection::image_executable_over_floor(image.data(), image.size(), &widest, &offender)) {
+         note_detection("patchom", widest, offender);
+         return false;
+      }
+   }
    const auto &nt = *headers;
    auto laidOut = lay_out_image(image, nt);
    DWORD hookSetRva = 0;
@@ -8978,6 +9016,26 @@ bool manual_map_find_swapchain(DWORD pid, std::uint64_t *swapchain)
    if (present == 0 || object == 0) return false;
    if (swapchain != nullptr) *swapchain = object;
    return true;
+}
+
+bool manual_map_detection_triggered()
+{
+   return g_detectionTriggered;
+}
+
+std::uint32_t manual_map_detection_exit_code()
+{
+   return detection::kExitCode;
+}
+
+const wchar_t *manual_map_detection_message()
+{
+   return detection::kMessage;
+}
+
+void manual_map_clear_detection()
+{
+   g_detectionTriggered = false;
 }
 
 }   // namespace prismshade::windows

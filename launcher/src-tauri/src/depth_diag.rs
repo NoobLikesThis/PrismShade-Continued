@@ -1742,6 +1742,29 @@ fn arm_failure(
       );
    }
 
+   if lower.contains("error code 69") || lower.contains("they detected us again") {
+      let mut evidence = Evidence::new();
+      evidence.add(&failure.line);
+      if let Some(record) = first_nonempty_line(&logs.depth_record_text) {
+         evidence.add(record);
+      }
+      let report = format!(
+         "Depth host detection guard tripped for {pid_text}: {error}\n\
+          Supervisor: {}\nSupervisor log: {sup_path}\nDepth host log: {host_path}\n\
+          The stub image had an executable section at or above Hyperion's 0xA000 scan floor, so the loader shut off before the client could be scanned. Send this report to the devs.",
+         failure.line
+      );
+      return make_diag(
+         "error",
+         "detection_guard",
+         "They detected us again",
+         crate::depth::DETECTION_MESSAGE,
+         None,
+         Some(report),
+         evidence.finish(),
+      );
+   }
+
    let map_failure = lower.contains("mapdisguised failed")
       || (lower.contains("mapdisguised") && lower.contains("failed"));
    if map_failure {
@@ -2571,6 +2594,21 @@ mod tests {
       assert!(report.contains("TARGET query-denied error=5"), "{report}");
       assert!(d.self_fix.as_deref().unwrap_or("").to_lowercase().contains("antivirus"));
       assert!(d.evidence.iter().any(|line| line.contains("query-denied error=5")));
+   }
+
+   #[test]
+   fn detection_guard_reports_the_exact_message() {
+      let scratch = Scratch::new("detection-guard");
+      scratch.arm_failed_log(crate::depth::DETECTION_MESSAGE);
+      scratch.write_log(
+         "depth-4321.log",
+         "DETECTED disguised widest=0xa000 floor=0xa000 rva=0x1000\n",
+      );
+      let d = diagnose_with(&scratch, |_| {});
+      assert_eq!(d.code, "detection_guard");
+      assert_eq!(d.state, "error");
+      assert_eq!(d.what, crate::depth::DETECTION_MESSAGE);
+      assert!(d.report.as_deref().unwrap_or("").contains("0xA000"));
    }
 
    #[test]

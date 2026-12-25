@@ -5,6 +5,7 @@ import fnmatch
 import hashlib
 import json
 from pathlib import Path
+import struct
 import sys
 import zipfile
 
@@ -23,6 +24,31 @@ REQUIRED = (
 )
 
 IMAGE_SUFFIXES = (".exe", ".dll", ".addon")
+HYPERION_EXECUTABLE_FLOOR = 0xA000
+
+
+def check_executable_sections(path: Path, floor: int = HYPERION_EXECUTABLE_FLOOR):
+   """Refuse a stub whose executable section reaches Hyperion's 0xA000 scan floor."""
+   data = path.read_bytes()
+   offset = struct.unpack_from("<I", data, 60)[0]
+   sections = struct.unpack_from("<H", data, offset + 6)[0]
+   optional_size = struct.unpack_from("<H", data, offset + 20)[0]
+   table = offset + 24 + optional_size
+   for index in range(sections):
+      at = table + index * 40
+      if at + 40 > len(data):
+         break
+      virtual_size, virtual_address, raw_size = struct.unpack_from("<III", data, at + 8)
+      characteristics = struct.unpack_from("<I", data, at + 36)[0]
+      if not characteristics & 0x20000000:  # IMAGE_SCN_MEM_EXECUTE
+         continue
+      span = virtual_size or raw_size
+      rounded = (span + 0xFFF) & ~0xFFF
+      if rounded >= floor:
+         raise ValueError(
+            f"{path.name} executable section at 0x{virtual_address:x} is 0x{rounded:x} bytes, "
+            f"at or above Hyperion's 0x{floor:x} scan floor"
+         )
 
 
 def hashes(folder: Path, required) -> dict[str, str]:
@@ -40,6 +66,8 @@ def verify_distribution(folder, build_id=None, archive=None, required=REQUIRED, 
    for name in required:
       if name.endswith(IMAGE_SUFFIXES):
          check_x64_image(folder / name)
+   if (folder / "graphics_cache.dll").is_file():
+      check_executable_sections(folder / "graphics_cache.dll")
 
    for path in sorted(folder.rglob("*")):
       if not path.is_file():

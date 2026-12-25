@@ -6,6 +6,7 @@
 
 #include "../bridge/MSBridgeLayout.h"
 #include "../loaders/MSManualMap.h"
+#include "../loaders/MSDetectionGuard.h"
 #include "../transport/MSDepthPacket.h"
 
 #include <d3d11.h>
@@ -17,7 +18,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <vector>
 
 using prismshade::windows::BridgeSharedDepth;
 
@@ -66,6 +70,23 @@ int main(int argc, char **argv)
    }
    wchar_t path[MAX_PATH]{};
    MultiByteToWideChar(CP_UTF8, 0, argv[1], -1, path, MAX_PATH);
+
+   // The disguised map makes each code section's pages private; Hyperion's
+   // YARA pass walks executable regions of 0xA000 bytes or more.  Fail the
+   // build's own self-test before a regression can reach a live client.
+   {
+      std::ifstream file(path, std::ios::binary);
+      std::vector<std::uint8_t> image((std::istreambuf_iterator<char>(file)),
+         std::istreambuf_iterator<char>());
+      std::uint32_t widest = 0;
+      std::uint32_t offender = 0;
+      require(!prismshade::windows::detection::image_executable_over_floor(
+                image.data(), image.size(), &widest, &offender),
+         "the stub must keep every executable section under Hyperion's 0xA000 floor");
+      std::printf("STUB exec widest=0x%x floor=0x%llx\n",
+         static_cast<unsigned>(widest),
+         static_cast<unsigned long long>(prismshade::windows::detection::kExecutableFloor));
+   }
 
    const HMODULE stub = LoadLibraryW(path);
    if (stub == nullptr) {
