@@ -35,15 +35,19 @@ OverlayRender *gLive = nullptr;
 const char *kMotionVectorSource = R"(
 Texture2D<float> depthTexture : register(t0);
 cbuffer MotionVectors : register(b0) {
-   // Rows of current invViewProj, then previous viewProj (row-major).
-   float4 currentInv0;
-   float4 currentInv1;
-   float4 currentInv2;
+   // Pre-multiplied row-major matrices computed once on CPU per frame:
+   //   reproj = previousVP * currentInvVP (geometry reprojection)
+   //   sky    = previousVP_noTrans * currentInvVP (infinite-far sky ray)
+   //   currentInv3 = row 3 of currentInvVP (homogeneous w range check)
+   float4 reproj0;
+   float4 reproj1;
+   float4 reproj2;
+   float4 reproj3;
+   float4 sky0;
+   float4 sky1;
+   float4 sky2;
+   float4 sky3;
    float4 currentInv3;
-   float4 previousVP0;
-   float4 previousVP1;
-   float4 previousVP2;
-   float4 previousVP3;
    // x = width, y = height, z = has paired depth, w = camera reset.
    float4 params;
 };
@@ -74,19 +78,17 @@ P ps(V input) {
    output.motion = float2(0, 0);
    if (params.w > 0.5 || params.z < 0.5) return output;
    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-   float4 world;
+   float4 prevClip;
    if (depth <= 1e-6) {
-      float4 direction = mul_rows(currentInv0, currentInv1, currentInv2, currentInv3,
-         float4(ndc, 0.0, 1.0));
-      world = float4(direction.xyz, 0.0);
+      prevClip = mul_rows(sky0, sky1, sky2, sky3, float4(ndc, 0.0, 1.0));
+      if (!(prevClip.w > 1e-6)) return output;
    } else {
-      float4 homogeneous = mul_rows(currentInv0, currentInv1, currentInv2, currentInv3,
-         float4(ndc, depth, 1.0));
-      if (!(homogeneous.w > 1e-6) || !(homogeneous.w < 1e6)) return output;
-      world = float4(homogeneous.xyz / homogeneous.w, 1.0);
+      float4 clipIn = float4(ndc, depth, 1.0);
+      float hw = dot(currentInv3, clipIn);
+      if (!(hw > 1e-6) || !(hw < 1e6)) return output;
+      prevClip = mul_rows(reproj0, reproj1, reproj2, reproj3, clipIn);
+      if (!(prevClip.w > 1e-6 * hw)) return output;
    }
-   float4 prevClip = mul_rows(previousVP0, previousVP1, previousVP2, previousVP3, world);
-   if (!(prevClip.w > 1e-6)) return output;
    float2 prevNdc = prevClip.xy / prevClip.w;
    float2 prevUv = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
    float2 motion = prevUv - uv;
@@ -98,6 +100,35 @@ P ps(V input) {
    return output;
 }
 )";
+
+void fill_mv_constants(float out[40], const MotionVectorFrame &frame, UINT width, UINT height)
+{
+   const float *c = frame.current_inv_view_proj;
+   const float *p = frame.previous_view_proj;
+   // reproj = previousVP * currentInvVP
+   for (int r = 0; r < 4; ++r) {
+      for (int col = 0; col < 4; ++col) {
+         out[r * 4 + col] =
+            p[r * 4 + 0] * c[0 * 4 + col] +
+            p[r * 4 + 1] * c[1 * 4 + col] +
+            p[r * 4 + 2] * c[2 * 4 + col] +
+            p[r * 4 + 3] * c[3 * 4 + col];
+         // sky = previousVP(col3=0) * currentInvVP
+         out[16 + r * 4 + col] =
+            p[r * 4 + 0] * c[0 * 4 + col] +
+            p[r * 4 + 1] * c[1 * 4 + col] +
+            p[r * 4 + 2] * c[2 * 4 + col];
+      }
+   }
+   out[32] = c[12];
+   out[33] = c[13];
+   out[34] = c[14];
+   out[35] = c[15];
+   out[36] = static_cast<float>(width);
+   out[37] = static_cast<float>(height);
+   out[38] = frame.has_depth ? 1.0f : 0.0f;
+   out[39] = frame.reset ? 1.0f : 0.0f;
+}
 
 double qpc_frequency()
 {
@@ -145,6 +176,7 @@ OverlayRender::~OverlayRender()
 {
    if (gLive == this) gLive = nullptr;
    output_.Reset();
+   interopColourTex_.Reset();
    uiTargetView_.Reset();
    uiTarget_.Reset();
    mvTargetView_.Reset();
@@ -160,6 +192,7 @@ OverlayRender::~OverlayRender()
    usesDepth_ = nullptr;
    underUi_ = false;
    drawMenu_ = nullptr;
+   menuHasContent_ = nullptr;
    releaseTargets_ = nullptr;
    release_held_colour();
    // A held ring slot would stay locked for the client after this renderer is
@@ -309,6 +342,16 @@ V vs(uint index : SV_VertexID) {
    output.position = float4(output.uv * float2(2, -2) + float2(-1, 1), 0, 1);
    return output;
 }
+#ifdef DEPTH_ONLY
+struct P { float depth : SV_Depth; };
+P ps(V input) {
+   P output;
+   float2 uv = input.position.xy / screenSize;
+   float2 depthUv = float2(depthRect.x + uv.x * depthRect.z, depthRect.y + uv.y * depthRect.w);
+   output.depth = rawDepth.Sample(linearSampler, depthUv);
+   return output;
+}
+#else
 #ifdef FINAL_PASS
 struct P { float4 color : SV_Target; };
 #else
@@ -378,12 +421,14 @@ P ps(V input) {
       output.color.rgb = lerp(base, earlier, blend.x);
    }
    return output;
-})";
+}
+#endif)";
    Pointer<ID3DBlob> vertexCode;
    Pointer<ID3DBlob> pixelCode;
    Pointer<ID3DBlob> pixelPointCode;
    Pointer<ID3DBlob> pixelPointDepthCode;
    Pointer<ID3DBlob> pixelFinalCode;
+   Pointer<ID3DBlob> pixelDepthOnlyCode;
    Pointer<ID3DBlob> mvPixelCode;
    Pointer<ID3DBlob> errors;
    const D3D_SHADER_MACRO pointMacros[] = {{"SCENE_POINT", "1"}, {nullptr, nullptr}};
@@ -391,24 +436,30 @@ P ps(V input) {
       {"SCENE_POINT", "1"}, {"DEPTH_POINT", "1"}, {nullptr, nullptr}};
    const D3D_SHADER_MACRO finalMacros[] = {
       {"SCENE_POINT", "1"}, {"FINAL_PASS", "1"}, {nullptr, nullptr}};
+   const D3D_SHADER_MACRO depthOnlyMacros[] = {
+      {"DEPTH_ONLY", "1"}, {nullptr, nullptr}};
+   constexpr UINT kCompileFlags = D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3;
    if (!succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "vs", "vs_5_0",
-      D3DCOMPILE_ENABLE_STRICTNESS, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
+      kCompileFlags, 0, vertexCode.GetAddressOf(), errors.GetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", nullptr, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+         kCompileFlags, 0, pixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointMacros, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+         kCompileFlags, 0, pixelPointCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", pointDepthMacros, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+         kCompileFlags, 0, pixelPointDepthCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", finalMacros, nullptr, "ps", "ps_5_0",
-         D3DCOMPILE_ENABLE_STRICTNESS, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+         kCompileFlags, 0, pixelFinalCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
+      || !succeeded(D3DCompile(source, std::strlen(source), "PrismShade overlay", depthOnlyMacros, nullptr, "ps", "ps_5_0",
+         kCompileFlags, 0, pixelDepthOnlyCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))
       || !succeeded(D3DCompile(kMotionVectorSource, std::strlen(kMotionVectorSource), "PrismShade motion vectors",
-         nullptr, nullptr, "ps", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+         nullptr, nullptr, "ps", "ps_5_0", kCompileFlags, 0,
          mvPixelCode.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) return false;
    if (!succeeded(device_->CreateVertexShader(vertexCode->GetBufferPointer(), vertexCode->GetBufferSize(), nullptr, vertex_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelCode->GetBufferPointer(), pixelCode->GetBufferSize(), nullptr, pixel_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelPointCode->GetBufferPointer(), pixelPointCode->GetBufferSize(), nullptr, pixelPoint_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelPointDepthCode->GetBufferPointer(), pixelPointDepthCode->GetBufferSize(), nullptr, pixelPointDepth_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(pixelFinalCode->GetBufferPointer(), pixelFinalCode->GetBufferSize(), nullptr, pixelFinal_.GetAddressOf()))
+      || !succeeded(device_->CreatePixelShader(pixelDepthOnlyCode->GetBufferPointer(), pixelDepthOnlyCode->GetBufferSize(), nullptr, pixelDepthOnly_.GetAddressOf()))
       || !succeeded(device_->CreatePixelShader(mvPixelCode->GetBufferPointer(), mvPixelCode->GetBufferSize(), nullptr, mvPixel_.GetAddressOf()))) return false;
    D3D11_SAMPLER_DESC sampler{};
    sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
@@ -424,7 +475,7 @@ P ps(V input) {
    screen.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
    if (!succeeded(device_->CreateBuffer(&screen, nullptr, screenBuffer_.GetAddressOf()))) return false;
    D3D11_BUFFER_DESC motion{};
-   motion.ByteWidth = sizeof(float) * 36;  // 4+4 matrix rows + params
+   motion.ByteWidth = sizeof(float) * 40;  // reproj(16) + sky(16) + currentInv3(4) + params(4)
    motion.Usage = D3D11_USAGE_DYNAMIC;
    motion.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
    motion.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
@@ -498,6 +549,7 @@ void OverlayRender::begin_interop_frame()
       lastResult_ = E_FAIL;
       return;
    }
+   interopColourTex_ = view.colour;
    output_ = view.colourRtv;
    uiTarget_ = view.ui;
    uiTargetView_ = view.uiRtv;
@@ -518,13 +570,8 @@ void OverlayRender::render_motion_vectors()
    }
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return;
-   float values[36]{};
-   std::memcpy(values, mvFrame_.current_inv_view_proj, sizeof(mvFrame_.current_inv_view_proj));
-   std::memcpy(values + 16, mvFrame_.previous_view_proj, sizeof(mvFrame_.previous_view_proj));
-   values[32] = static_cast<float>(width_);
-   values[33] = static_cast<float>(height_);
-   values[34] = mvFrame_.has_depth ? 1.0f : 0.0f;
-   values[35] = mvFrame_.reset ? 1.0f : 0.0f;
+   float values[40]{};
+   fill_mv_constants(values, mvFrame_, width_, height_);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
 
@@ -556,15 +603,26 @@ void OverlayRender::render_motion_vectors()
 
 void OverlayRender::draw_menu_to_ui()
 {
+   lastUiHasContent_ = false;
    if (!interop_active() || !uiTargetView_ || !uiTarget_) return;
-   // The UI target is cleared transparent every frame so the D3D12 composite
-   // adds only the menu pixels over the scene; ImGui blends its own alpha.
-   const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-   context_->ClearRenderTargetView(uiTargetView_.Get(), clear);
    if (drawMenu_ == nullptr) return;
+   // Track per-slot cleanliness across the 3 interop ring slots: once a slot
+   // has been cleared and no ImGui vertices are drawn, skip both the 8.3 MB
+   // clear here and the 8.3 MB UI read in D3D12 composite (16.6 MB/frame saved).
+   const int slot = presenter_ ? presenter_->current_slot() : -1;
+   const bool alreadyClean = (slot >= 0 && slot < 3) && uiSlotClean_[slot];
+   if (!alreadyClean) {
+      const float clear[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      context_->ClearRenderTargetView(uiTargetView_.Get(), clear);
+   }
    try {
       drawMenu_(uiTarget_.Get());
    } catch (...) {
+   }
+   const bool hasContent = (menuHasContent_ == nullptr) || (menuHasContent_() != 0);
+   lastUiHasContent_ = hasContent;
+   if (slot >= 0 && slot < 3) {
+      uiSlotClean_[slot] = !hasContent;
    }
 }
 
@@ -593,7 +651,12 @@ void OverlayRender::present()
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
       QueryPerformanceCounter(&presentStart);
-      lastResult_ = presenter_->present(false, mvFrame_.reset, mvFrame_.has_depth);
+      InteropPresenter::PresentParams params{};
+      params.waitForRefresh = false;
+      params.reset = mvFrame_.reset;
+      params.hasDepth = mvFrame_.has_depth;
+      params.uiHasContent = lastUiHasContent_;
+      lastResult_ = presenter_->present(params);
       QueryPerformanceCounter(&presentEnd);
       presentCallMs_ = static_cast<double>(presentEnd.QuadPart - presentStart.QuadPart) * 1000.0
          / qpc_frequency();
@@ -627,7 +690,10 @@ void OverlayRender::reset_postfx_targets()
 
 bool OverlayRender::ensure_postfx_targets()
 {
-   if (postFxReady_ && postFxTexture_[0] && postFxTexture_[1]) return true;
+   // Interop mode never uses the legacy 2-frame bitblt cross-fade, so 1 target
+   // suffices for Over-UI (saving 8.3 MB VRAM at 1080p); legacy frame-gen needs 2.
+   const int needed = interop_active() ? 1 : 2;
+   if (postFxReady_ && postFxTexture_[0] && (needed == 1 || postFxTexture_[1])) return true;
    UINT targetWidth = 0;
    UINT targetHeight = 0;
    DXGI_FORMAT unorm = DXGI_FORMAT_UNKNOWN;
@@ -677,7 +743,7 @@ bool OverlayRender::ensure_postfx_targets()
    D3D11_RENDER_TARGET_VIEW_DESC targetFormat{};
    targetFormat.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
    targetFormat.Texture2D.MipSlice = 0;
-   for (int index = 0; index < 2; ++index) {
+   for (int index = 0; index < needed; ++index) {
       targetFormat.Format = unorm;
       if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, postFxTexture_[index].GetAddressOf()))
           || !succeeded(device_->CreateShaderResourceView(postFxTexture_[index].Get(), &view,
@@ -712,7 +778,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    const bool sharpenRequested = renderHeight != 0 && renderHeight <= 16384;
    UINT widthUsed = width;
    UINT heightUsed = height;
-   if ((output_ || interop_active()) && outputDepth_ != nullptr && sceneScratchRtv_ != nullptr
+   if ((output_ || interop_active()) && outputDepth_ != nullptr
        && widthUsed == width_ && heightUsed == height_) {
       // Documented as the window's client height, so it moves even when the
       // swap chain does not.
@@ -730,6 +796,9 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    mvFrame_ = MotionVectorFrame{};
    release_under_ui_mv_targets();
    underUiRayTraceTexture_ = nullptr;
+   underUiRayTraceGiTexture_ = nullptr;
+   uiSlotClean_[0] = uiSlotClean_[1] = uiSlotClean_[2] = false;
+   lastUiHasContent_ = false;
    // The host colour ring is independent of the swapchain; do not keep a slot
    // keyed across the presenter drain and ResizeBuffers.
    release_ring_color();
@@ -739,6 +808,7 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    reset_postfx_targets();
    context_->OMSetRenderTargets(0, nullptr, nullptr);
    output_.Reset();
+   interopColourTex_.Reset();
    uiTargetView_.Reset();
    uiTarget_.Reset();
    mvTargetView_.Reset();
@@ -746,8 +816,6 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    outputDepthSrv_.Reset();
    outputDepthView_.Reset();
    outputDepth_.Reset();
-   sceneScratchRtv_.Reset();
-   sceneScratch_.Reset();
    previousDepth_.Reset();
    previousDepthSrv_.Reset();
    previousDepthValid_ = false;
@@ -812,22 +880,6 @@ bool OverlayRender::resize(UINT width, UINT height, UINT renderHeight)
    depthSrv.Texture2D.MipLevels = 1;
    if (!succeeded(device_->CreateDepthStencilView(outputDepth_.Get(), &depthView, outputDepthView_.GetAddressOf()))
       || !succeeded(device_->CreateShaderResourceView(outputDepth_.Get(), &depthSrv, outputDepthSrv_.GetAddressOf()))) return false;
-   // resample_scene_depth writes colour + SV_Depth; give it a private colour
-   // target so it never touches a presented/interop slot.
-   {
-      D3D11_TEXTURE2D_DESC scratch{};
-      scratch.Width = widthUsed;
-      scratch.Height = heightUsed;
-      scratch.MipLevels = 1;
-      scratch.ArraySize = 1;
-      scratch.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-      scratch.SampleDesc.Count = 1;
-      scratch.Usage = D3D11_USAGE_DEFAULT;
-      scratch.BindFlags = D3D11_BIND_RENDER_TARGET;
-      if (!succeeded(device_->CreateTexture2D(&scratch, nullptr, sceneScratch_.GetAddressOf()))
-         || !succeeded(device_->CreateRenderTargetView(sceneScratch_.Get(), nullptr,
-            sceneScratchRtv_.GetAddressOf()))) return false;
-   }
    // The frame-back depth lives beside the attachment, same shape so a copy is a
    // copy: the client's surface is D32 or typeless.
    if (!succeeded(device_->CreateTexture2D(&descriptor, nullptr, previousDepth_.GetAddressOf()))
@@ -1343,11 +1395,11 @@ bool OverlayRender::read_frame_from(ID3D11Texture2D *colourTex, ID3D11Texture2D 
       if (!swapRB) {
          std::memcpy(dstRow, srcRow, static_cast<std::size_t>(width) * 4);
       } else {
+         const auto *src32 = reinterpret_cast<const std::uint32_t *>(srcRow);
+         auto *dst32 = reinterpret_cast<std::uint32_t *>(dstRow);
          for (UINT x = 0; x < width; ++x) {
-            dstRow[x * 4 + 0] = srcRow[x * 4 + 2];
-            dstRow[x * 4 + 1] = srcRow[x * 4 + 1];
-            dstRow[x * 4 + 2] = srcRow[x * 4 + 0];
-            dstRow[x * 4 + 3] = srcRow[x * 4 + 3];
+            const std::uint32_t p = src32[x];
+            dst32[x] = (p & 0xFF00FF00u) | ((p & 0x00FF0000u) >> 16) | ((p & 0x000000FFu) << 16);
          }
       }
    }
@@ -1364,19 +1416,26 @@ bool OverlayRender::read_frame_from(ID3D11Texture2D *colourTex, ID3D11Texture2D 
       context_->Unmap(recordDepth_.Get(), 0);
       return false;
    }
+   std::vector<UINT> srcXTable;
+   if (depthWidth != width) {
+      srcXTable.resize(width);
+      for (UINT x = 0; x < width; ++x) {
+         srcXTable[x] = std::min(depthWidth - 1,
+            static_cast<UINT>(static_cast<std::uint64_t>(x) * depthWidth / width));
+      }
+   }
    for (UINT y = 0; y < height; ++y) {
       const UINT sourceY = std::min(depthHeight - 1,
          static_cast<UINT>(static_cast<std::uint64_t>(y) * depthHeight / height));
-      const auto *row = static_cast<const std::uint8_t *>(mappedDepth.pData)
-         + static_cast<std::size_t>(sourceY) * mappedDepth.RowPitch;
+      const auto *row = reinterpret_cast<const float *>(
+         static_cast<const std::uint8_t *>(mappedDepth.pData)
+         + static_cast<std::size_t>(sourceY) * mappedDepth.RowPitch);
       float *target = depth.data() + static_cast<std::size_t>(y) * width;
       if (depthWidth == width) {
          std::memcpy(target, row, static_cast<std::size_t>(width) * sizeof(float));
       } else {
          for (UINT x = 0; x < width; ++x) {
-            const UINT sourceX = std::min(depthWidth - 1,
-               static_cast<UINT>(static_cast<std::uint64_t>(x) * depthWidth / width));
-            std::memcpy(target + x, row + static_cast<std::size_t>(sourceX) * sizeof(float), sizeof(float));
+            target[x] = row[srcXTable[x]];
          }
       }
    }
@@ -1471,18 +1530,38 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    // than refuse the frame.
    const std::uint32_t outWidth = colorDesc.Width;
    const std::uint32_t outHeight = colorDesc.Height;
+   if (depth_ && header.frame != 0 && header.frame == lastUploadedDepthFrame_
+       && outWidth == lastUploadedDepthW_ && outHeight == lastUploadedDepthH_) {
+      return true;
+   }
    const bool sameSize = header.width == outWidth && header.height == outHeight;
    const float *source = pixels.data();
    if (!sameSize) {
       depthResample_.resize(static_cast<std::size_t>(outWidth) * outHeight);
+      if (depthResampleSrcW_ != header.width || depthResampleDstW_ != outWidth
+          || depthResampleX_.size() != outWidth) {
+         depthResampleX_.resize(outWidth);
+         for (std::uint32_t x = 0; x < outWidth; ++x) {
+            depthResampleX_[x] = std::min(header.width - 1,
+               static_cast<std::uint32_t>(static_cast<std::uint64_t>(x) * header.width / outWidth));
+         }
+         depthResampleSrcW_ = header.width;
+         depthResampleDstW_ = outWidth;
+      }
+      const std::uint32_t *const xMap = depthResampleX_.data();
+      std::uint32_t prevSrcY = UINT32_MAX;
       for (std::uint32_t y = 0; y < outHeight; ++y) {
          const std::uint32_t sourceY = std::min(header.height - 1,
             static_cast<std::uint32_t>(static_cast<std::uint64_t>(y) * header.height / outHeight));
+         float *dstRow = depthResample_.data() + static_cast<std::size_t>(y) * outWidth;
+         if (sourceY == prevSrcY) {
+            std::memcpy(dstRow, dstRow - outWidth, static_cast<std::size_t>(outWidth) * sizeof(float));
+            continue;
+         }
+         prevSrcY = sourceY;
+         const float *srcRow = pixels.data() + static_cast<std::size_t>(sourceY) * header.width;
          for (std::uint32_t x = 0; x < outWidth; ++x) {
-            const std::uint32_t sourceX = std::min(header.width - 1,
-               static_cast<std::uint32_t>(static_cast<std::uint64_t>(x) * header.width / outWidth));
-            depthResample_[static_cast<std::size_t>(y) * outWidth + x]
-               = pixels[static_cast<std::size_t>(sourceY) * header.width + sourceX];
+            dstRow[x] = srcRow[xMap[x]];
          }
       }
       source = depthResample_.data();
@@ -1505,6 +1584,9 @@ bool OverlayRender::upload_depth(const DepthHeader &header, const std::vector<fl
    ID3D11ShaderResourceView *empty = nullptr;
    context_->PSSetShaderResources(1, 1, &empty);
    context_->UpdateSubresource(depth_.Get(), 0, nullptr, source, outWidth * sizeof(float), 0);
+   lastUploadedDepthFrame_ = header.frame;
+   lastUploadedDepthW_ = outWidth;
+   lastUploadedDepthH_ = outHeight;
    return true;
 }
 
@@ -1862,8 +1944,9 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    ID3D11ShaderResourceView *depthSrv, UINT sourceWidth, UINT sourceHeight,
    const int rect[4])
 {
-   if (sceneScratchRtv_ == nullptr || outputDepthView_ == nullptr || vertex_ == nullptr
-       || pixel_ == nullptr || screenBuffer_ == nullptr || colourSrv == nullptr
+   (void)colourSrv;
+   if (outputDepth_ == nullptr || outputDepthView_ == nullptr || vertex_ == nullptr
+       || pixelDepthOnly_ == nullptr || screenBuffer_ == nullptr
        || depthSrv == nullptr || sourceWidth == 0 || sourceHeight == 0) return nullptr;
    int left = rect != nullptr ? rect[0] : 0;
    int top = rect != nullptr ? rect[1] : 0;
@@ -1880,9 +1963,34 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    if (right > static_cast<int>(sourceWidth)) right = static_cast<int>(sourceWidth);
    if (bottom > static_cast<int>(sourceHeight)) bottom = static_cast<int>(sourceHeight);
    if (right <= left || bottom <= top) return nullptr;
+   const bool fullRect = (right - left == static_cast<int>(sourceWidth)
+       && bottom - top == static_cast<int>(sourceHeight));
+   // 1:1 full-rect fast path: direct GPU DMA copy with zero shader work, zero
+   // colour traffic, and zero scratch render target (saves 8.3 MB VRAM and 4x BW).
+   if (fullRect && sourceWidth == width_ && sourceHeight == height_) {
+      Pointer<ID3D11Resource> depthRes;
+      depthSrv->GetResource(depthRes.GetAddressOf());
+      Pointer<ID3D11Texture2D> depthTex;
+      if (depthRes && SUCCEEDED(depthRes.As(&depthTex)) && depthTex) {
+         D3D11_TEXTURE2D_DESC ddesc{};
+         depthTex->GetDesc(&ddesc);
+         const bool formatCompat = ddesc.Format == DXGI_FORMAT_R32_TYPELESS
+            || ddesc.Format == DXGI_FORMAT_R32_FLOAT
+            || ddesc.Format == DXGI_FORMAT_D32_FLOAT;
+         if (formatCompat && ddesc.Width == width_ && ddesc.Height == height_
+             && ddesc.SampleDesc.Count == 1) {
+            if (ddesc.MipLevels == 1 && ddesc.ArraySize == 1) {
+               context_->CopyResource(outputDepth_.Get(), depthTex.Get());
+            } else {
+               context_->CopySubresourceRegion(outputDepth_.Get(), 0, 0, 0, 0,
+                  depthTex.Get(), 0, nullptr);
+            }
+            return outputDepth_.Get();
+         }
+      }
+   }
    float rectUV[4];
-   if (right - left == static_cast<int>(sourceWidth)
-       && bottom - top == static_cast<int>(sourceHeight)) {
+   if (fullRect) {
       rectUV[0] = 0.0f;
       rectUV[1] = 0.0f;
       rectUV[2] = 1.0f;
@@ -1902,8 +2010,9 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
       rectUV[0], rectUV[1], rectUV[2], rectUV[3]};
    std::memcpy(mapped.pData, sizes, sizeof(sizes));
    context_->Unmap(screenBuffer_.Get(), 0);
-   ID3D11RenderTargetView *rt = sceneScratchRtv_.Get();
-   context_->OMSetRenderTargets(1, &rt, outputDepthView_.Get());
+   // Depth-only pass: binds zero colour RTVs (never touches presented slots and
+   // requires no 8.3 MB scratch colour target).
+   context_->OMSetRenderTargets(0, nullptr, outputDepthView_.Get());
    context_->OMSetDepthStencilState(depthState_.Get(), 0);
    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
    context_->RSSetState(nullptr);
@@ -1914,8 +2023,8 @@ ID3D11Texture2D *OverlayRender::resample_scene_depth(ID3D11ShaderResourceView *c
    context_->DSSetShader(nullptr, nullptr, 0);
    context_->CSSetShader(nullptr, nullptr, 0);
    context_->VSSetShader(vertex_.Get(), nullptr, 0);
-   context_->PSSetShader(pixel_.Get(), nullptr, 0);
-   ID3D11ShaderResourceView *resources[] = {colourSrv, depthSrv, nullptr};
+   context_->PSSetShader(pixelDepthOnly_.Get(), nullptr, 0);
+   ID3D11ShaderResourceView *resources[] = {nullptr, depthSrv, nullptr};
    context_->PSSetShaderResources(0, 3, resources);
    ID3D11SamplerState *samplers[] = {sampler_.Get(), pointSampler_.Get()};
    context_->PSSetSamplers(0, 2, samplers);
@@ -1967,14 +2076,14 @@ bool OverlayRender::ensure_under_ui_mv_targets()
    return true;
 }
 
-bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady)
+bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady, bool renderTexture)
 {
    underUiMvTextureReady_ = false;
    underUiMvSequence_ = frame;
    underUiMvFrameReady_ = true;
    underUiMvFrame_ = underUiCameraHistory_.update(cameraInput_, true, frame,
       static_cast<std::uint64_t>(GetTickCount64()), depthReady);
-   if (!depthReady || outputDepthSrv_ == nullptr || mvPixel_ == nullptr
+   if (!renderTexture || !depthReady || outputDepthSrv_ == nullptr || mvPixel_ == nullptr
        || mvBuffer_ == nullptr || vertex_ == nullptr || depthOffState_ == nullptr
        || !ensure_under_ui_mv_targets()) {
       return false;
@@ -1983,13 +2092,8 @@ bool OverlayRender::prepare_under_ui_motion(std::uint64_t frame, bool depthReady
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       return false;
    }
-   float values[36]{};
-   std::memcpy(values, underUiMvFrame_.current_inv_view_proj, sizeof(underUiMvFrame_.current_inv_view_proj));
-   std::memcpy(values + 16, underUiMvFrame_.previous_view_proj, sizeof(underUiMvFrame_.previous_view_proj));
-   values[32] = static_cast<float>(width_);
-   values[33] = static_cast<float>(height_);
-   values[34] = underUiMvFrame_.has_depth ? 1.0f : 0.0f;
-   values[35] = underUiMvFrame_.reset ? 1.0f : 0.0f;
+   float values[40]{};
+   fill_mv_constants(values, underUiMvFrame_, width_, height_);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
 
@@ -2072,13 +2176,8 @@ bool OverlayRender::draw_standalone_motion(ID3D11RenderTargetView *mvRtv,
    }
    D3D11_MAPPED_SUBRESOURCE mapped{};
    if (FAILED(context_->Map(mvBuffer_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) return false;
-   float values[36]{};
-   std::memcpy(values, uMv.current_inv_view_proj, sizeof(uMv.current_inv_view_proj));
-   std::memcpy(values + 16, uMv.previous_view_proj, sizeof(uMv.previous_view_proj));
-   values[32] = static_cast<float>(renderW);
-   values[33] = static_cast<float>(renderH);
-   values[34] = uMv.has_depth ? 1.0f : 0.0f;
-   values[35] = uMv.reset ? 1.0f : 0.0f;
+   float values[40]{};
+   fill_mv_constants(values, uMv, renderW, renderH);
    std::memcpy(mapped.pData, values, sizeof(values));
    context_->Unmap(mvBuffer_.Get(), 0);
    ID3D11RenderTargetView *targets[2] = {mvRtv, depthRtv};
@@ -2230,8 +2329,11 @@ bool OverlayRender::run_under_ui_raytracing(ID3D11Texture2D *sceneColour, std::u
       return false;
    }
 
+   const bool needOut = (rtLayerMask == 0u);
+   const bool needRtLayer = (rtLayerMask != 0u) && ((rtLayerMask & 1u) != 0u);
+   const bool needRtGiLayer = (rtLayerMask & 2u) != 0u;
    InteropPresenter::StandaloneDlaaView view{};
-   if (!presenter_->begin_standalone_raytracing(view)) return false;
+   if (!presenter_->begin_standalone_raytracing(view, needOut, needRtLayer, needRtGiLayer)) return false;
    bool copiedIn = false;
    if (sceneDesc.Format == InteropPresenter::kFormat) {
       context_->CopyResource(view.colour, sceneColour);
@@ -2322,8 +2424,10 @@ bool OverlayRender::run_under_ui_dlaa_and_raytracing(ID3D11Texture2D *sceneColou
       return rtRan;
    }
 
+   const bool needRtLayer = (rtLayerMask != 0u) && ((rtLayerMask & 1u) != 0u);
+   const bool needRtGiLayer = (rtLayerMask & 2u) != 0u;
    InteropPresenter::StandaloneDlaaView view{};
-   if (!presenter_->begin_standalone_raytracing(view)) {
+   if (!presenter_->begin_standalone_raytracing(view, /*needOut=*/true, needRtLayer, needRtGiLayer)) {
       underUiDlaaActive_ = false;
       return false;
    }
@@ -2428,6 +2532,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
          static_cast<std::uint64_t>(GetTickCount64()),
          clientColour_ && pairedDepthSrv_ != nullptr);
    }
+   const bool postUiUpscale = dlaaLiveEnabled_ && !(underUi && underUiDlaaActive_);
+   const bool fgPausedByState = menuOpen_ || (underUi && !frameGenAllowUnderUi_);
+   const bool needPresentMv = interop && motionVectorsEnabled_
+      && (mvDebug_ || postUiUpscale
+          || (frameGenLiveEnabled_ && !fgPausedByState && presenter_->frame_gen_backend_active()));
    auto present_interop = [&]() {
       LARGE_INTEGER presentStart{};
       LARGE_INTEGER presentEnd{};
@@ -2439,11 +2548,11 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       params.hasDepth = mvFrame_.has_depth;
       // Pause FG while the interactive Home menu is open; allow during Under-UI
       // when configured by the user.
-      params.menuOpen = menuOpen_ || (underUi && !frameGenAllowUnderUi_);
+      params.menuOpen = fgPausedByState;
+      params.uiHasContent = lastUiHasContent_;
       params.frameGenEnabled = frameGenLiveEnabled_;
       // When Under-UI DLSS/FSR is already running on the pre-UI 3D scene before
       // Roblox draws its UI, skip post-UI upscaling so Roblox's HUD stays crisp.
-      const bool postUiUpscale = dlaaLiveEnabled_ && !(underUi && underUiDlaaActive_);
       params.dlaaEnabled = postUiUpscale;
       params.upscaleMode = postUiUpscale ? upscaleMode_ : UpscaleMode::Off;
       params.numFramesToGenerate = frameGenNumToGenerate_;
@@ -2746,12 +2855,15 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // less full-frame pass.
    const bool engineDepthReady = sampleDepth || depthCopied;
    // The bridge has no D3D11 swapchain for PrismShadeDrawFrame to draw into, so
-   // the engine chain always runs through the private post-FX target path and
-   // the final pass composites into the shared ring colour target.
-   const bool manualMode = (frameGeneration_ || interop) && drawFrameTo_ != nullptr && ensure_postfx_targets();
+   // Over-UI bridge runs the engine chain in postFxTexture_[0] (preserving idle
+   // menu reuse). Under-UI bridge skips postFxTexture_ completely and draws the
+   // already-graded composite straight into the interop ring slot (1 pass instead
+   // of 2, saving 16.6 MB VRAM and 16.6 MB/frame).
+   const bool manualMode = (frameGeneration_ || (interop && !underUi))
+      && drawFrameTo_ != nullptr && ensure_postfx_targets();
    if (manualMode) {
-      const int current = postFxCurrent_;
-      const int previous = 1 - current;
+      const int current = interop ? 0 : postFxCurrent_;
+      const int previous = interop ? 0 : (1 - current);
       const bool reuseLatest = !newColour && postFxPreviousValid_;
       // The engine treats the passed render target as its input back buffer (it
       // copies that resource into its effect colour target first), so the raw
@@ -2860,7 +2972,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
       if (interop) {
          draw_menu_to_ui();
          if (!exposeDriverDepth) context_->OMSetRenderTargets(1, &output, nullptr);
-         render_motion_vectors();
+         if (needPresentMv) render_motion_vectors();
          present_interop();
          if (!reuseLatest) {
             postFxCurrent_ = previous;
@@ -2992,9 +3104,19 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The client stub graded the scene under Roblox's UI before publishing this
    // colour; running the engine chain here would grade the composite a second
    // time.  The engine call is still made so its effect loader and menu pump
-   // stay alive; proxy_effects_present skips only runtime->render when under-UI
-   // is active.  Without an engine, draw the menu directly.
+   // stay alive; proxy_effects_present/render_to skip only runtime->render when
+   // under-UI is active.  Without an engine, draw the menu directly.
    if (interop) {
+      release_ring_color();
+      if (underUi && drawFrameTo_ != nullptr && interopColourTex_ != nullptr) {
+         context_->OMSetRenderTargets(0, nullptr, nullptr);
+         try {
+            drawFrameTo_(interopColourTex_.Get(),
+               engineDepthReady ? outputDepth_.Get() : nullptr,
+               static_cast<unsigned long long>(colorSequence_));
+         } catch (...) {
+         }
+      }
       // No D3D11 swapchain in bridge mode: PrismShadeDrawFrame cannot draw into
       // its backbuffer, so the raw pass already in the ring target is presented
       // with the menu on the separate UI target.
@@ -3015,7 +3137,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // blocking Present, exactly as the colour slot is handed back above.
    release_ring_color();
    if (interop) {
-      render_motion_vectors();
+      if (needPresentMv) render_motion_vectors();
       present_interop();
    } else {
       // Timing only: how long Present itself blocks, split from the shader.

@@ -9,6 +9,7 @@
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 
+#include <atomic>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -42,8 +43,60 @@ UINT g_hotkey_modifiers = 0;
 bool g_hotkey_registered = false;
 ULONGLONG g_hotkey_retry_at = 0;
 
-ComPtr<ID3D11Texture2D> g_backbuffer_source;
-ComPtr<ID3D11RenderTargetView> g_backbuffer_view;
+// 4-slot RTV cache avoids recreating an RTV every frame across InteropPresenter's
+// 3 rotating ui11 ring textures (previously 120-240 CreateRenderTargetView/sec).
+struct CachedMenuRtv {
+   ComPtr<ID3D11Texture2D> source;
+   ComPtr<ID3D11RenderTargetView> view;
+   UINT width = 0;
+   UINT height = 0;
+};
+constexpr std::size_t kMenuRtvCacheSize = 4;
+CachedMenuRtv g_rtv_cache[kMenuRtvCacheSize];
+std::size_t g_rtv_next_evict = 0;
+std::atomic<bool> g_last_draw_has_content{true};
+
+void clear_rtv_cache() {
+   for (auto &entry : g_rtv_cache) {
+      entry.view.Reset();
+      entry.source.Reset();
+      entry.width = 0;
+      entry.height = 0;
+   }
+   g_rtv_next_evict = 0;
+}
+
+CachedMenuRtv *find_or_create_rtv(ID3D11Texture2D *backbuffer) {
+   for (auto &entry : g_rtv_cache) {
+      if (entry.source.Get() == backbuffer && entry.view != nullptr) {
+         return &entry;
+      }
+   }
+   std::size_t slot = g_rtv_next_evict;
+   for (std::size_t i = 0; i < kMenuRtvCacheSize; ++i) {
+      if (g_rtv_cache[i].source == nullptr) {
+         slot = i;
+         break;
+      }
+   }
+   CachedMenuRtv &entry = g_rtv_cache[slot];
+   entry.view.Reset();
+   entry.source.Reset();
+   entry.width = 0;
+   entry.height = 0;
+   if (FAILED(g_host.device->CreateRenderTargetView(backbuffer, nullptr,
+                                                    entry.view.ReleaseAndGetAddressOf()))) {
+      entry.view.Reset();
+      return nullptr;
+   }
+   D3D11_TEXTURE2D_DESC desc = {};
+   backbuffer->GetDesc(&desc);
+   entry.source = backbuffer;
+   entry.width = desc.Width;
+   entry.height = desc.Height;
+   g_rtv_next_evict = (slot + 1) % kMenuRtvCacheSize;
+   return &entry;
+}
 
 prismshade::menu::KeyChord overlay_chord() {
    char buffer[64] = {};
@@ -349,8 +402,8 @@ extern "C" __declspec(dllexport) void PrismShadeMenuShutdown() {
    }
 
    g_original_window_proc = nullptr;
-   g_backbuffer_view.Reset();
-   g_backbuffer_source.Reset();
+   clear_rtv_cache();
+   g_last_draw_has_content.store(false, std::memory_order_release);
 
    if (g_imgui_ready) {
       ImGui_ImplDX11_Shutdown();
@@ -379,17 +432,6 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
 
    prismshade::menu::retry_hotkey_registration();
 
-   if (backbuffer != g_backbuffer_source.Get() || g_backbuffer_view == nullptr) {
-      g_backbuffer_source = backbuffer;
-      g_backbuffer_view.Reset();
-
-      if (FAILED(g_host.device->CreateRenderTargetView(backbuffer, nullptr,
-                                                       g_backbuffer_view.ReleaseAndGetAddressOf()))) {
-         g_backbuffer_view.Reset();
-         return;
-      }
-   }
-
    ImGui_ImplDX11_NewFrame();
    ImGui_ImplWin32_NewFrame();
    ImGui::GetIO().MouseDrawCursor = menu_open();
@@ -399,8 +441,17 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
 
    ImGui::Render();
 
-   D3D11_TEXTURE2D_DESC description = {};
-   backbuffer->GetDesc(&description);
+   ImDrawData *draw_data = ImGui::GetDrawData();
+   const bool has_content = draw_data != nullptr && draw_data->TotalVtxCount > 0;
+   g_last_draw_has_content.store(has_content, std::memory_order_release);
+   if (!has_content) {
+      return;
+   }
+
+   CachedMenuRtv *cached = find_or_create_rtv(backbuffer);
+   if (cached == nullptr) {
+      return;
+   }
 
    ID3D11RenderTargetView *previous_view = nullptr;
    ID3D11DepthStencilView *previous_depth = nullptr;
@@ -410,16 +461,16 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
    D3D11_VIEWPORT previous_viewports[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE] = {};
    g_host.context->RSGetViewports(&viewport_count, previous_viewports);
 
-   ID3D11RenderTargetView *target = g_backbuffer_view.Get();
+   ID3D11RenderTargetView *target = cached->view.Get();
    g_host.context->OMSetRenderTargets(1, &target, nullptr);
 
    D3D11_VIEWPORT viewport = {};
-   viewport.Width = static_cast<float>(description.Width);
-   viewport.Height = static_cast<float>(description.Height);
+   viewport.Width = static_cast<float>(cached->width);
+   viewport.Height = static_cast<float>(cached->height);
    viewport.MaxDepth = 1.0f;
    g_host.context->RSSetViewports(1, &viewport);
 
-   ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+   ImGui_ImplDX11_RenderDrawData(draw_data);
 
    g_host.context->OMSetRenderTargets(1, &previous_view, previous_depth);
 
@@ -438,8 +489,11 @@ extern "C" __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *back
 
 extern "C" __declspec(dllexport) void PrismShadeMenuReleaseTargets() {
    std::lock_guard<std::recursive_mutex> lock(g_imgui_mutex);
-   g_backbuffer_view.Reset();
-   g_backbuffer_source.Reset();
+   clear_rtv_cache();
+}
+
+extern "C" __declspec(dllexport) bool PrismShadeMenuHasContent() {
+   return g_last_draw_has_content.load(std::memory_order_acquire);
 }
 
 extern "C" __declspec(dllexport) bool PrismShadeMenuOpen() {

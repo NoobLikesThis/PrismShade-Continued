@@ -783,16 +783,38 @@ static LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM key, LPARA
 // or malformed values keep the built-in defaults.
 static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_path)
 {
-   OverlayFeed::UnderUiParams look;
    std::filesystem::path path;
    if (preset_path != nullptr && preset_path[0] != L'\0') {
       path = preset_path;
    } else {
       wchar_t exePath[MAX_PATH]{};
-      if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return look;
+      if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0) return OverlayFeed::UnderUiParams{};
       path = exePath;
       path.replace_filename(L"PrismShadePreset.ini");
    }
+   // Cache parsed params keyed on (path, file size, last write time) so the
+   // 500 ms poll only does a single Win32 GetFileAttributesExW stat when unchanged.
+   static std::wstring cachedPath;
+   static ULONGLONG cachedSize = 0;
+   static FILETIME cachedWriteTime{};
+   static bool cacheValid = false;
+   static OverlayFeed::UnderUiParams cachedLook{};
+   WIN32_FILE_ATTRIBUTE_DATA attr{};
+   if (GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &attr)) {
+      const ULONGLONG fileSize = (static_cast<ULONGLONG>(attr.nFileSizeHigh) << 32) | attr.nFileSizeLow;
+      if (cacheValid && cachedPath == path.native() && cachedSize == fileSize
+          && CompareFileTime(&cachedWriteTime, &attr.ftLastWriteTime) == 0) {
+         return cachedLook;
+      }
+      cachedPath = path.native();
+      cachedSize = fileSize;
+      cachedWriteTime = attr.ftLastWriteTime;
+   } else {
+      cacheValid = false;
+      return OverlayFeed::UnderUiParams{};
+   }
+
+   OverlayFeed::UnderUiParams look;
    FILE *file = nullptr;
    if (_wfopen_s(&file, path.c_str(), L"rb") != 0 || file == nullptr) return look;
    char line[256];
@@ -822,6 +844,8 @@ static OverlayFeed::UnderUiParams read_under_ui_params(const wchar_t *preset_pat
       else if (std::strcmp(key, "PS_Vignette") == 0) look.vignette = value;
    }
    std::fclose(file);
+   cachedLook = look;
+   cacheValid = true;
    return look;
 }
 
@@ -1040,6 +1064,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
    SetFrameCameraFn setFrameCameraFn = nullptr;
    using UsesRayTraceFn = int (*)();
    UsesRayTraceFn usesRayTraceMaskFn = nullptr;
+   using UsesMotionFn = int (*)();
+   UsesMotionFn usesMotionFn = nullptr;
    using SetRayTraceTextureFn = void (*)(void *);
    SetRayTraceTextureFn setRayTraceTextureFn = nullptr;
    SetRayTraceTextureFn setRayTraceGiTextureFn = nullptr;
@@ -1309,6 +1335,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
          cameraWantedFn = nullptr;
          setFrameCameraFn = nullptr;
          usesRayTraceMaskFn = nullptr;
+         usesMotionFn = nullptr;
          setRayTraceTextureFn = nullptr;
          setRayTraceGiTextureFn = nullptr;
          cameraInvalidSent = false;
@@ -1418,6 +1445,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                if (draw_menu != nullptr) {
                   renderer->set_draw_menu(draw_menu);
                }
+               using MenuHasContentFn = int (*)();
+               const auto menu_has_content = reinterpret_cast<MenuHasContentFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeHasMenuContent")));
+               if (menu_has_content != nullptr) {
+                  renderer->set_menu_has_content(menu_has_content);
+               }
                using ReleaseFn = void (*)();
                const auto release_targets = reinterpret_cast<ReleaseFn>(reinterpret_cast<void *>(
                   GetProcAddress(engineModule, "PrismShadeReleaseTargets")));
@@ -1465,6 +1498,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                   GetProcAddress(engineModule, "PrismShadeSetFrameCamera")));
                if (set_frame_camera != nullptr) {
                   setFrameCameraFn = set_frame_camera;
+               }
+               const auto uses_motion = reinterpret_cast<UsesMotionFn>(reinterpret_cast<void *>(
+                  GetProcAddress(engineModule, "PrismShadeUsesMotion")));
+               if (uses_motion != nullptr) {
+                  usesMotionFn = uses_motion;
                }
                const auto uses_raytrace_mask = reinterpret_cast<UsesRayTraceFn>(reinterpret_cast<void *>(
                   GetProcAddress(engineModule, "PrismShadeUsesRayTraceMask")));
@@ -1815,10 +1853,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, wchar_t *, int)
                            depthResampled = true;
                         }
                      }
-                     // Camera motion vectors for this scene frame, built once
-                     // from outputDepth_ so DLAA and the engine's MOTION
-                     // semantic share the same 0-lag reprojection.
-                     (void)renderer->prepare_under_ui_motion(request.frame, depthResampled);
+                     // Camera motion vectors for this scene frame: always advance
+                     // underUiCameraHistory_ on CPU so DLAA and DXR share the exact
+                     // 0-lag matrices, and render underUiMvTexture_ on GPU ONLY when
+                     // an enabled FX shader actually samples the MOTION semantic.
+                     const bool motionTextureWanted = usesMotionFn != nullptr && usesMotionFn() != 0;
+                     (void)renderer->prepare_under_ui_motion(request.frame, depthResampled, motionTextureWanted);
                      // Under-UI recording: capture the raw pre-UI composite and its
                      // exact 0-lag resampled depth BEFORE renderSceneFn grades it,
                      // then submit to the encoder after releasing the keyed mutex.

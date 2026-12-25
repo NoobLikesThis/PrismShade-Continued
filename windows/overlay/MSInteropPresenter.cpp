@@ -17,7 +17,8 @@ Texture2D<float2> motion : register(t2);
 Texture2D<float> depthTex : register(t3);
 SamplerState linearSampler : register(s0);
 cbuffer Flags : register(b0) {
-   // x = mode (>0.5 MV debug, <-0.5 scene-only downsample), y = camera reset / outW, z = valid depth / outH, w = flow amplify.
+   // x = mode (>0.5 MV debug, <-0.5 scene-only downsample), y = camera reset / outW,
+   // z = valid depth / outH, w = +flow amplify when UI has content, -flow amplify when UI is empty.
    float4 flags;
 };
 struct VOut {
@@ -33,21 +34,17 @@ VOut vs(uint id : SV_VertexID) {
 }
 float4 ps(VOut input) : SV_Target {
    int2 pixel = int2(input.pos.xy);
-   uint sw = 0, sh = 0;
-   scene.GetDimensions(sw, sh);
-   float3 colour;
    if (flags.x < -0.5f) {
       // Pure linear downsample (used for 1.5x Supersampling -> native output).
       return float4(scene.SampleLevel(linearSampler, input.uv, 0).rgb, 1.0f);
    }
+   uint sw = 0, sh = 0;
+   scene.GetDimensions(sw, sh);
    uint uw = 0, uh = 0;
    ui.GetDimensions(uw, uh);
-   if (sw != uw || sh != uh) {
-      colour = scene.SampleLevel(linearSampler, input.uv, 0).rgb;
-   } else {
-      colour = scene.Load(int3(pixel, 0)).rgb;
-   }
-   float4 overlay = ui.Load(int3(pixel, 0));
+   float3 colour = (sw != uw || sh != uh)
+      ? scene.SampleLevel(linearSampler, input.uv, 0).rgb
+      : scene.Load(int3(pixel, 0)).rgb;
    float3 finalColour = colour;
    if (flags.x > 0.5f) {
       // PRISMSHADE_MV_DEBUG visualization:
@@ -60,7 +57,7 @@ float4 ps(VOut input) : SV_Target {
       }
       float depth = depthTex.Load(int3(pixel, 0));
       if (!(depth == depth) || abs(depth) > 1000.0f) depth = 0.0f;
-      float2 scaled = clamp(mv * flags.w, -1.0f, 1.0f);
+      float2 scaled = clamp(mv * abs(flags.w), -1.0f, 1.0f);
       float3 flowColor = float3(0.0f, 0.0f, 0.0f);
       flowColor += max(scaled.x, 0.0f) * float3(1.0f, 0.15f, 0.15f);
       flowColor += max(-scaled.x, 0.0f) * float3(0.1f, 0.85f, 1.0f);
@@ -71,9 +68,14 @@ float4 ps(VOut input) : SV_Target {
       if (flags.y > 0.5f) vis = float3(1.0f, 0.0f, 1.0f);
       finalColour = lerp(colour * 0.25f, vis, 0.82f);
    }
+   // Skip reading the 8.3 MB UI surface completely when no menu/HUD vertices were drawn.
+   if (flags.w < 0.0f) {
+      return float4(finalColour, 1.0f);
+   }
    // The UI target is premultiplied by ImGui's source-alpha blend into a
    // transparent cleared texture, so the standard over operator applies. The
    // menu stays visible in MV debug mode too.
+   float4 overlay = ui.Load(int3(pixel, 0));
    return float4(overlay.rgb + finalColour * (1.0f - saturate(overlay.a)), 1.0f);
 }
 )";
@@ -346,10 +348,12 @@ bool InteropPresenter::create_pipeline()
    Microsoft::WRL::ComPtr<ID3DBlob> pixelBlob;
    Microsoft::WRL::ComPtr<ID3DBlob> errors;
    if (FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
-          nullptr, nullptr, "vs", "vs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+          nullptr, nullptr, "vs", "vs_5_0",
+          D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
           vertexBlob.GetAddressOf(), errors.GetAddressOf()))
        || FAILED(D3DCompile(kCompositeSource, std::strlen(kCompositeSource), "PrismShade interop presenter",
-          nullptr, nullptr, "ps", "ps_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+          nullptr, nullptr, "ps", "ps_5_0",
+          D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
           pixelBlob.GetAddressOf(), errors.ReleaseAndGetAddressOf()))) {
       return fail("D3D11 shader compilation for the D3D12 composite failed");
    }
@@ -507,26 +511,9 @@ bool InteropPresenter::create_ring()
    heapProps.CreationNodeMask = 1;
    heapProps.VisibleNodeMask = 1;
 
-   // Private D3D12 UAV target for NVIDIA DLAA output (same format/dimensions as slot.colour).
-   {
-      D3D12_RESOURCE_DESC dlaaDesc{};
-      dlaaDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-      dlaaDesc.Alignment = 0;
-      dlaaDesc.Width = width_;
-      dlaaDesc.Height = height_;
-      dlaaDesc.DepthOrArraySize = 1;
-      dlaaDesc.MipLevels = 1;
-      dlaaDesc.Format = kFormat;
-      dlaaDesc.SampleDesc.Count = 1;
-      dlaaDesc.SampleDesc.Quality = 0;
-      dlaaDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-      dlaaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-      if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
-             &dlaaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
-             IID_PPV_ARGS(dlaaOutput_.ReleaseAndGetAddressOf())))) {
-         dlaaOutput_.Reset();
-      }
-   }
+   // dlaaOutput_ is allocated lazily on demand in ensure_dlaa_output() so sessions
+   // with DLAA/upscaling off save 8.3 MB (1080p) to 33.2 MB (4K) of VRAM.
+   dlaaOutput_.Reset();
 
    for (std::size_t index = 0; index < kSlots; ++index) {
       Slot &slot = slots_[index];
@@ -899,7 +886,8 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    bool ssRan = false;
    if (backend_ && effectiveUpscale != UpscaleMode::Off && backend_->dlaa_supported()) {
       const bool useSs = (effectiveUpscale == UpscaleMode::Supersample) && ensure_ss_output(upOutW, upOutH);
-      ID3D12Resource *targetOut = useSs ? ssOutput_.Get() : dlaaOutput_.Get();
+      ID3D12Resource *targetOut = useSs ? ssOutput_.Get()
+         : (ensure_dlaa_output() ? dlaaOutput_.Get() : nullptr);
       if (targetOut != nullptr) {
          D3D12_RESOURCE_BARRIER toDlaa[4] = {
             transition_barrier(slot.colour.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
@@ -939,7 +927,7 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    table.ptr += static_cast<UINT64>(tableSlot * 4) * srvSize_;
    list->SetGraphicsRootDescriptorTable(0, table);
    const float flags[4] = {mvDebug_ ? 1.0f : 0.0f, params.reset ? 1.0f : 0.0f,
-      params.hasDepth ? 1.0f : 0.0f, 10.0f};
+      params.hasDepth ? 1.0f : 0.0f, params.uiHasContent ? 10.0f : -10.0f};
    list->SetGraphicsRoot32BitConstants(1, 4, flags, 0);
 
    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtvHeap_->GetCPUDescriptorHandleForHeapStart();
@@ -1039,13 +1027,53 @@ HRESULT InteropPresenter::present_slot(Slot &slot, std::size_t slotIndex, const 
    return presented;
 }
 
-bool InteropPresenter::ensure_standalone_dlaa_slot()
+bool InteropPresenter::ensure_dlaa_output()
 {
-   if (standalone_.ready) return true;
+   if (dlaaOutput_ != nullptr) return true;
+   if (!device12_ || !srvHeap_ || width_ == 0 || height_ == 0) return false;
+   D3D12_HEAP_PROPERTIES heapProps{};
+   heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+   heapProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+   heapProps.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+   heapProps.CreationNodeMask = 1;
+   heapProps.VisibleNodeMask = 1;
+
+   D3D12_RESOURCE_DESC dlaaDesc{};
+   dlaaDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+   dlaaDesc.Width = width_;
+   dlaaDesc.Height = height_;
+   dlaaDesc.DepthOrArraySize = 1;
+   dlaaDesc.MipLevels = 1;
+   dlaaDesc.Format = kFormat;
+   dlaaDesc.SampleDesc.Count = 1;
+   dlaaDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+   dlaaDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+   if (FAILED(device12_->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE,
+          &dlaaDesc, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr,
+          IID_PPV_ARGS(dlaaOutput_.ReleaseAndGetAddressOf())))) {
+      dlaaOutput_.Reset();
+      return false;
+   }
+   D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+   srv.Format = kFormat;
+   srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+   srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+   srv.Texture2D.MostDetailedMip = 0;
+   srv.Texture2D.MipLevels = 1;
+   for (std::size_t index = 0; index < kSlots; ++index) {
+      const UINT dlaaBase = static_cast<UINT>((kSlots + index) * 4);
+      D3D12_CPU_DESCRIPTOR_HANDLE h = srvHeap_->GetCPUDescriptorHandleForHeapStart();
+      h.ptr += static_cast<SIZE_T>(dlaaBase) * srvSize_;
+      device12_->CreateShaderResourceView(dlaaOutput_.Get(), &srv, h);
+   }
+   return true;
+}
+
+bool InteropPresenter::ensure_standalone_dlaa_slot(bool needOut, bool needRtLayer, bool needRtGiLayer)
+{
    if (!active_ || !device12_ || !device1_ || !device5_ || !device_ || width_ == 0 || height_ == 0) {
       return false;
    }
-   release_standalone_dlaa_slot();
 
    D3D12_HEAP_PROPERTIES heapProps{};
    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -1081,69 +1109,97 @@ bool InteropPresenter::ensure_standalone_dlaa_slot()
       return SUCCEEDED(opened);
    };
 
-   if (!make_shared_tex(standalone_.colour, standalone_.colour11, kFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-       || !make_shared_tex(standalone_.mv, standalone_.mv11, kMotionFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-       || !make_shared_tex(standalone_.depth, standalone_.depth11, kDepthFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
-       || !make_shared_tex(standalone_.out, standalone_.out11, kFormat,
-             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-       || !make_shared_tex(standalone_.rtLayer, standalone_.rtLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
-             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-       || !make_shared_tex(standalone_.rtGiLayer, standalone_.rtGiLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
-             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+   if (!standalone_.ready) {
       release_standalone_dlaa_slot();
-      return false;
-   }
-   if (FAILED(device_->CreateRenderTargetView(standalone_.colour11.Get(), nullptr, standalone_.colourRtv.ReleaseAndGetAddressOf()))
-       || FAILED(device_->CreateRenderTargetView(standalone_.mv11.Get(), nullptr, standalone_.mvRtv.ReleaseAndGetAddressOf()))
-       || FAILED(device_->CreateRenderTargetView(standalone_.depth11.Get(), nullptr, standalone_.depthRtv.ReleaseAndGetAddressOf()))
-       || FAILED(device_->CreateShaderResourceView(standalone_.out11.Get(), nullptr, standalone_.outSrv.ReleaseAndGetAddressOf()))) {
-      release_standalone_dlaa_slot();
-      return false;
-   }
 
-   auto make_fence = [&](Microsoft::WRL::ComPtr<ID3D12Fence> &f12, Microsoft::WRL::ComPtr<ID3D11Fence> &f11) -> bool {
-      if (FAILED(device12_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(f12.ReleaseAndGetAddressOf())))) {
-         return false;
-      }
-      HANDLE handle = nullptr;
-      if (FAILED(device12_->CreateSharedHandle(f12.Get(), nullptr, GENERIC_ALL, nullptr, &handle))) return false;
-      const HRESULT opened = device5_->OpenSharedFence(handle, IID_PPV_ARGS(f11.ReleaseAndGetAddressOf()));
-      (void)CloseHandle(handle);
-      return SUCCEEDED(opened);
-   };
-   if (!make_fence(standalone_.d11Done, standalone_.d11Done11)
-       || !make_fence(standalone_.d12Done, standalone_.d12Done11)) {
-      release_standalone_dlaa_slot();
-      return false;
-   }
-   for (auto &alloc : standalone_.allocators) {
-      if (FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
-             IID_PPV_ARGS(alloc.ReleaseAndGetAddressOf())))) {
+      if (!make_shared_tex(standalone_.colour, standalone_.colour11, kFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+          || !make_shared_tex(standalone_.mv, standalone_.mv11, kMotionFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)
+          || !make_shared_tex(standalone_.depth, standalone_.depth11, kDepthFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) {
          release_standalone_dlaa_slot();
          return false;
       }
+      if (FAILED(device_->CreateRenderTargetView(standalone_.colour11.Get(), nullptr, standalone_.colourRtv.ReleaseAndGetAddressOf()))
+          || FAILED(device_->CreateRenderTargetView(standalone_.mv11.Get(), nullptr, standalone_.mvRtv.ReleaseAndGetAddressOf()))
+          || FAILED(device_->CreateRenderTargetView(standalone_.depth11.Get(), nullptr, standalone_.depthRtv.ReleaseAndGetAddressOf()))) {
+         release_standalone_dlaa_slot();
+         return false;
+      }
+
+      auto make_fence = [&](Microsoft::WRL::ComPtr<ID3D12Fence> &f12, Microsoft::WRL::ComPtr<ID3D11Fence> &f11) -> bool {
+         if (FAILED(device12_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(f12.ReleaseAndGetAddressOf())))) {
+            return false;
+         }
+         HANDLE handle = nullptr;
+         if (FAILED(device12_->CreateSharedHandle(f12.Get(), nullptr, GENERIC_ALL, nullptr, &handle))) return false;
+         const HRESULT opened = device5_->OpenSharedFence(handle, IID_PPV_ARGS(f11.ReleaseAndGetAddressOf()));
+         (void)CloseHandle(handle);
+         return SUCCEEDED(opened);
+      };
+      if (!make_fence(standalone_.d11Done, standalone_.d11Done11)
+          || !make_fence(standalone_.d12Done, standalone_.d12Done11)) {
+         release_standalone_dlaa_slot();
+         return false;
+      }
+      for (auto &alloc : standalone_.allocators) {
+         if (FAILED(device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(alloc.ReleaseAndGetAddressOf())))) {
+            release_standalone_dlaa_slot();
+            return false;
+         }
+      }
+      if (FAILED(device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+             standalone_.allocators[0].Get(), nullptr, IID_PPV_ARGS(standalone_.list.ReleaseAndGetAddressOf())))
+          || FAILED(standalone_.list->Close())) {
+         release_standalone_dlaa_slot();
+         return false;
+      }
+      standalone_.counter = 0;
+      standalone_.submitted.fill(0);
+      standalone_.d12DoneValue = 0;
+      standalone_.inFlight = false;
+      standalone_.ready = true;
    }
-   if (FAILED(device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
-          standalone_.allocators[0].Get(), nullptr, IID_PPV_ARGS(standalone_.list.ReleaseAndGetAddressOf())))
-       || FAILED(standalone_.list->Close())) {
-      release_standalone_dlaa_slot();
-      return false;
+
+   // Lazily allocate only the output targets needed by the active feature
+   // (saves 33.2 MB VRAM for DLAA-only, and 24.9 MB for DXR reflection-only).
+   if (needOut && !standalone_.out) {
+      if (!make_shared_tex(standalone_.out, standalone_.out11, kFormat,
+             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+          || FAILED(device_->CreateShaderResourceView(standalone_.out11.Get(), nullptr, standalone_.outSrv.ReleaseAndGetAddressOf()))) {
+         standalone_.outSrv.Reset();
+         standalone_.out11.Reset();
+         standalone_.out.Reset();
+         return false;
+      }
+      D3D12_DESCRIPTOR_HEAP_DESC sRtvDesc{};
+      sRtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+      sRtvDesc.NumDescriptors = 1;
+      sRtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+      if (FAILED(device12_->CreateDescriptorHeap(&sRtvDesc, IID_PPV_ARGS(standaloneRtvHeap_.ReleaseAndGetAddressOf())))) {
+         standalone_.outSrv.Reset();
+         standalone_.out11.Reset();
+         standalone_.out.Reset();
+         return false;
+      }
+      device12_->CreateRenderTargetView(standalone_.out.Get(), nullptr,
+         standaloneRtvHeap_->GetCPUDescriptorHandleForHeapStart());
    }
-   D3D12_DESCRIPTOR_HEAP_DESC sRtvDesc{};
-   sRtvDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-   sRtvDesc.NumDescriptors = 1;
-   sRtvDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-   if (FAILED(device12_->CreateDescriptorHeap(&sRtvDesc, IID_PPV_ARGS(standaloneRtvHeap_.ReleaseAndGetAddressOf())))) {
-      release_standalone_dlaa_slot();
-      return false;
+   if (needRtLayer && !standalone_.rtLayer) {
+      if (!make_shared_tex(standalone_.rtLayer, standalone_.rtLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
+             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+         standalone_.rtLayer11.Reset();
+         standalone_.rtLayer.Reset();
+         return false;
+      }
    }
-   device12_->CreateRenderTargetView(standalone_.out.Get(), nullptr,
-      standaloneRtvHeap_->GetCPUDescriptorHandleForHeapStart());
-   standalone_.counter = 0;
-   standalone_.submitted.fill(0);
-   standalone_.d12DoneValue = 0;
-   standalone_.inFlight = false;
-   standalone_.ready = true;
+   if (needRtGiLayer && !standalone_.rtGiLayer) {
+      if (!make_shared_tex(standalone_.rtGiLayer, standalone_.rtGiLayer11, DXGI_FORMAT_R16G16B16A16_FLOAT,
+             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+         standalone_.rtGiLayer11.Reset();
+         standalone_.rtGiLayer.Reset();
+         return false;
+      }
+   }
    return true;
 }
 
@@ -1237,7 +1293,8 @@ void InteropPresenter::release_standalone_dlaa_slot()
 bool InteropPresenter::begin_standalone_dlaa(StandaloneDlaaView &view)
 {
    if (!active_ || !backend_ || !backend_->dlaa_supported() || standalone_.inFlight) return false;
-   if (!ensure_standalone_dlaa_slot()) return false;
+   if (!ensure_standalone_dlaa_slot(/*needOut=*/true, /*needRtLayer=*/false, /*needRtGiLayer=*/false)) return false;
+   if (!ensure_dlaa_output()) return false;
    if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
       if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
          return false;
@@ -1259,7 +1316,7 @@ bool InteropPresenter::finish_standalone_dlaa(const PresentParams &params)
 {
    const bool wasInFlight = standalone_.inFlight;
    standalone_.inFlight = false;
-   if (!active_ || !standalone_.ready || !wasInFlight || !dlaaOutput_) return false;
+   if (!active_ || !standalone_.ready || !wasInFlight || !ensure_dlaa_output()) return false;
 
    const std::uint64_t value = standalone_.counter + 1;
    if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
@@ -1432,10 +1489,11 @@ UINT InteropPresenter::raytracing_keyframes() const
    return (active_ && raytracing_ && raytracing_->available()) ? raytracing_->active_keyframe_count() : 0u;
 }
 
-bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view)
+bool InteropPresenter::begin_standalone_raytracing(StandaloneDlaaView &view,
+   bool needOut, bool needRtLayer, bool needRtGiLayer)
 {
    if (!active_ || !raytracing_supported() || standalone_.inFlight) return false;
-   if (!ensure_standalone_dlaa_slot()) return false;
+   if (!ensure_standalone_dlaa_slot(needOut, needRtLayer, needRtGiLayer)) return false;
    if (standalone_.d12DoneValue != 0 && standalone_.d12Done11) {
       if (FAILED(context4_->Wait(standalone_.d12Done11.Get(), standalone_.d12DoneValue))) {
          return false;
@@ -1463,6 +1521,15 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
       if (context_ != nullptr) context_->Flush();
       return false;
    }
+   const std::uint32_t layerMask = params.rtLayerMask != 0u
+      ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
+   const bool layerOnly = layerMask != 0u;
+   const bool wantRefl = !layerOnly || ((layerMask & 1u) != 0u);
+   const bool wantGi = (layerMask & 2u) != 0u;
+   if (!ensure_standalone_dlaa_slot(!layerOnly, layerOnly && wantRefl, wantGi)) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
    const UINT64 value = standalone_.counter + 1;
    if (FAILED(context4_->Signal(standalone_.d11Done11.Get(), value))) return false;
    standalone_.counter = value;
@@ -1478,12 +1545,13 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
       return false;
    }
    ID3D12GraphicsCommandList *list = standalone_.list.Get();
-   const std::uint32_t layerMask = params.rtLayerMask != 0u
-      ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
-   const bool layerOnly = layerMask != 0u;
-   const bool wantGi = (layerMask & 2u) != 0u;
-   ID3D12Resource *rtDest = layerOnly ? standalone_.rtLayer.Get() : standalone_.out.Get();
-   ID3D12Resource *rtGiDest = wantGi ? standalone_.rtGiLayer.Get() : nullptr;
+   // When GI-only (layerMask == 2), output UAV is rtGiLayer directly (no rtLayer needed).
+   ID3D12Resource *rtDest = layerOnly
+      ? (wantRefl ? standalone_.rtLayer.Get() : standalone_.rtGiLayer.Get())
+      : standalone_.out.Get();
+   ID3D12Resource *rtGiDest = (wantGi && rtDest != standalone_.rtGiLayer.Get())
+      ? standalone_.rtGiLayer.Get() : nullptr;
+   const bool separateGi = rtGiDest != nullptr;
    D3D12_RESOURCE_BARRIER toInputs[5] = {
       transition_barrier(standalone_.colour.Get(), D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
@@ -1493,10 +1561,10 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
       transition_barrier(rtDest, D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-      wantGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON,
+      separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : D3D12_RESOURCE_BARRIER{},
    };
-   list->ResourceBarrier(wantGi ? 5u : 4u, toInputs);
+   list->ResourceBarrier(separateGi ? 5u : 4u, toInputs);
 
    float camForward[3] = {
       -params.currentCamera->back[0],
@@ -1525,7 +1593,8 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
       rt.worldCacheEnabled = params.rtWorldCacheEnabled;
    }
    const bool ran = raytracing_->render(list, standalone_.colour.Get(), kFormat,
-      standalone_.depth.Get(), standalone_.mv.Get(), rtDest, rt, rtGiDest);
+      standalone_.depth.Get(), standalone_.mv.Get(), rtDest, rt,
+      wantGi ? standalone_.rtGiLayer.Get() : nullptr);
 
    D3D12_RESOURCE_BARRIER revert[5] = {
       transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1536,10 +1605,10 @@ bool InteropPresenter::finish_standalone_raytracing(const PresentParams &params)
          D3D12_RESOURCE_STATE_COMMON),
       transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
          D3D12_RESOURCE_STATE_COMMON),
-      wantGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+      separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
          D3D12_RESOURCE_STATE_COMMON) : D3D12_RESOURCE_BARRIER{},
    };
-   list->ResourceBarrier(wantGi ? 5u : 4u, revert);
+   list->ResourceBarrier(separateGi ? 5u : 4u, revert);
    if (FAILED(list->Close())) return false;
 
    queue_->Wait(standalone_.d11Done.Get(), value);
@@ -1562,10 +1631,18 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    if (rtRanOut != nullptr) *rtRanOut = false;
    const bool wasInFlight = standalone_.inFlight;
    standalone_.inFlight = false;
-   if (!active_ || !standalone_.ready || !wasInFlight || !dlaaOutput_
+   if (!active_ || !standalone_.ready || !wasInFlight || !ensure_dlaa_output()
        || !raytracing_ || !raytracing_->available()
        || params.mvFrame == nullptr || params.currentCamera == nullptr
        || !params.currentCamera->valid || !params.hasDepth) {
+      if (context_ != nullptr) context_->Flush();
+      return false;
+   }
+   const std::uint32_t reqLayerMask = params.rtLayerMask != 0u
+      ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
+   const bool reqLayerOnly = reqLayerMask != 0u;
+   if (!ensure_standalone_dlaa_slot(/*needOut=*/true, reqLayerOnly && ((reqLayerMask & 1u) != 0u),
+          (reqLayerMask & 2u) != 0u)) {
       if (context_ != nullptr) context_->Flush();
       return false;
    }
@@ -1630,18 +1707,23 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    const std::uint32_t layerMask = params.rtLayerMask != 0u
       ? params.rtLayerMask : (params.rtLayerOnly ? 1u : 0u);
    const bool layerOnly = layerMask != 0u;
+   const bool wantRefl = !layerOnly || ((layerMask & 1u) != 0u);
    const bool wantGi = (layerMask & 2u) != 0u;
-   ID3D12Resource *rtDest = layerOnly ? standalone_.rtLayer.Get() : standalone_.out.Get();
-   ID3D12Resource *rtGiDest = wantGi ? standalone_.rtGiLayer.Get() : nullptr;
+   ID3D12Resource *rtDest = layerOnly
+      ? (wantRefl ? standalone_.rtLayer.Get() : standalone_.rtGiLayer.Get())
+      : standalone_.out.Get();
+   ID3D12Resource *rtGiDest = (wantGi && rtDest != standalone_.rtGiLayer.Get())
+      ? standalone_.rtGiLayer.Get() : nullptr;
+   const bool separateGi = rtGiDest != nullptr;
    D3D12_RESOURCE_BARRIER toRt[3] = {
       transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE),
       transition_barrier(rtDest, D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-      wantGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON,
+      separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_COMMON,
          D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : D3D12_RESOURCE_BARRIER{},
    };
-   list->ResourceBarrier(wantGi ? 3u : 2u, toRt);
+   list->ResourceBarrier(separateGi ? 3u : 2u, toRt);
 
    float camForward[3] = {
       -params.currentCamera->back[0],
@@ -1671,21 +1753,22 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
    }
    ID3D12Resource *rtColourIn = dlaaRan ? dlaaOutput_.Get() : standalone_.colour.Get();
    const bool rtRan = raytracing_->render(list, rtColourIn, kFormat,
-      standalone_.depth.Get(), standalone_.mv.Get(), rtDest, rt, rtGiDest);
+      standalone_.depth.Get(), standalone_.mv.Get(), rtDest, rt,
+      wantGi ? standalone_.rtGiLayer.Get() : nullptr);
 
    if (layerOnly) {
       if (dlaaRan) {
          D3D12_RESOURCE_BARRIER copyPrep[4] = {
-            transition_barrier(standalone_.rtLayer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COMMON),
             transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COMMON,
                D3D12_RESOURCE_STATE_COPY_DEST),
-            wantGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COMMON) : D3D12_RESOURCE_BARRIER{},
          };
-         list->ResourceBarrier(wantGi ? 4u : 3u, copyPrep);
+         list->ResourceBarrier(separateGi ? 4u : 3u, copyPrep);
          list->CopyResource(standalone_.out.Get(), dlaaOutput_.Get());
          D3D12_RESOURCE_BARRIER copyDone[5] = {
             transition_barrier(standalone_.out.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1702,7 +1785,7 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
          list->ResourceBarrier(5, copyDone);
       } else {
          D3D12_RESOURCE_BARRIER finishLayer[6] = {
-            transition_barrier(standalone_.rtLayer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            transition_barrier(rtDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COMMON),
             transition_barrier(dlaaOutput_.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -1712,10 +1795,10 @@ bool InteropPresenter::finish_standalone_dlaa_and_raytracing(const PresentParams
                D3D12_RESOURCE_STATE_COMMON),
             transition_barrier(standalone_.depth.Get(), D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
                D3D12_RESOURCE_STATE_COMMON),
-            wantGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            separateGi ? transition_barrier(rtGiDest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                D3D12_RESOURCE_STATE_COMMON) : D3D12_RESOURCE_BARRIER{},
          };
-         list->ResourceBarrier(wantGi ? 6u : 5u, finishLayer);
+         list->ResourceBarrier(separateGi ? 6u : 5u, finishLayer);
       }
    } else if (!rtRan && dlaaRan) {
       // RT failed unexpectedly, but DLAA succeeded: preserve DLAA output into standalone_.out.

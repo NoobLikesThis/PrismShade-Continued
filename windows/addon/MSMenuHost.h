@@ -42,6 +42,7 @@ __declspec(dllexport) bool PrismShadeMenuInit(const PrismShadeMenuHost *host);
 __declspec(dllexport) void PrismShadeMenuShutdown();
 __declspec(dllexport) void PrismShadeMenuRender(ID3D11Texture2D *backbuffer);
 __declspec(dllexport) void PrismShadeMenuReleaseTargets();
+__declspec(dllexport) bool PrismShadeMenuHasContent();
 __declspec(dllexport) bool PrismShadeMenuOpen();
 __declspec(dllexport) void PrismShadeMenuToggle();
 

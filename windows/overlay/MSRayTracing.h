@@ -105,6 +105,8 @@ private:
    };
 
    bool ensure_size(UINT width, UINT height, std::string *reason);
+   bool ensure_refl_resources(std::string *reason);
+   bool ensure_gi_resources(std::string *reason);
    bool ensure_world_caches(std::string *reason);
    void invalidate_world_cache();
    void release_pipeline();
@@ -128,21 +130,28 @@ private:
    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
    UINT descriptorSize_ = 0;
 
-   // Double-buffered upload resources so pipelined GPU frames never race on CPU writes.
+   // Double-buffered upload resources (persistently mapped) so pipelined GPU frames never race on CPU writes.
    Microsoft::WRL::ComPtr<ID3D12Resource> constants_[kUploadFrames];
    Microsoft::WRL::ComPtr<ID3D12Resource> keyframeConstants_[kUploadFrames];
    Microsoft::WRL::ComPtr<ID3D12Resource> scrollConstants_[kUploadFrames];
    Microsoft::WRL::ComPtr<ID3D12Resource> instanceBuffer_[kUploadFrames];
+   void *constantsMapped_[kUploadFrames] = {nullptr, nullptr};
+   void *keyframeConstantsMapped_[kUploadFrames] = {nullptr, nullptr};
+   void *scrollConstantsMapped_[kUploadFrames] = {nullptr, nullptr};
+   void *instanceBufferMapped_[kUploadFrames] = {nullptr, nullptr};
 
-   // Persistent world-space caches (size-independent).
+   // Persistent world-space caches (size-independent) + 1x1 dummy textures for inactive lazy layers.
    Microsoft::WRL::ComPtr<ID3D12Resource> skyProbe_;
    Microsoft::WRL::ComPtr<ID3D12Resource> skyProbeResolved_;
    Microsoft::WRL::ComPtr<ID3D12Resource> voxelGrid_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> dummySrvTex_;
+   Microsoft::WRL::ComPtr<ID3D12Resource> dummyUavTex_;
    D3D12_RESOURCE_STATES skyProbeState_ = D3D12_RESOURCE_STATE_COMMON;
    D3D12_RESOURCE_STATES skyProbeResolvedState_ = D3D12_RESOURCE_STATE_COMMON;
    D3D12_RESOURCE_STATES voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
    bool worldCachesReady_ = false;
    bool worldCachesNeedClear_ = true;
+   bool skyProbeResolvedValid_ = false;
    int voxelCellOrigin_[3] = {0, 0, 0};
    bool voxelOriginValid_ = false;
 
@@ -185,6 +194,8 @@ private:
    UINT historyIndex_ = 0;
    bool firstFrame_ = true;
    bool sized_ = false;
+   bool reflSized_ = false;
+   bool giSized_ = false;
    bool available_ = false;
    std::string status_ = "unavailable";
 };

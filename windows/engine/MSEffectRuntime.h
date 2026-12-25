@@ -94,6 +94,7 @@ struct MSEffectRuntimeSettings {
    std::vector<std::filesystem::path> effect_search_paths;
    std::vector<std::filesystem::path> texture_search_paths;
    std::filesystem::path preset_path;
+   std::filesystem::path intermediate_cache_path;
    std::vector<std::pair<std::string, std::string>> definitions;
    // Frame colour format handed to effects as BUFFER_COLOR_FORMAT/SPACE/BIT_DEPTH.
    // Defaults match the overlay's B8G8R8A8_UNORM target using ReShade's

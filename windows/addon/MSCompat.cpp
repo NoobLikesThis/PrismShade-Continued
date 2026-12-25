@@ -34,6 +34,7 @@ struct CompatHost {
    std::filesystem::path config_path;
    MSEffectIni config;
    std::filesystem::file_time_type config_modified{};
+   ULONGLONG config_checked_at = 0;
    bool config_loaded = false;
    bool initialized = false;
 };
@@ -47,12 +48,19 @@ CompatHost &host() {
 // load), so the in-memory copy is only trusted while the file has not moved.
 // Reading it again before a read or a whole-file save keeps this add-on from
 // answering from a stale snapshot or reverting the other writer.
-bool reload_config_if_changed() {
+bool reload_config_if_changed(bool force = false) {
    CompatHost &state = host();
 
    if (state.config_path.empty()) {
       return false;
    }
+
+   const ULONGLONG now = GetTickCount64();
+   if (!force && state.config_loaded && state.config_checked_at != 0
+       && (now - state.config_checked_at) < 250) {
+      return true;
+   }
+   state.config_checked_at = now;
 
    std::error_code error;
    std::filesystem::file_time_type modified = std::filesystem::last_write_time(state.config_path, error);
@@ -275,7 +283,7 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
 
    // Start from what is on disk now, so a whole-file save keeps PrismShade's
    // own edits rather than writing them back to an older snapshot.
-   reload_config_if_changed();
+   reload_config_if_changed(true);
    host().config.set(section, key, value);
    std::string errors;
 
@@ -292,6 +300,7 @@ bool set_config_value(api::effect_runtime *, const char *section, const char *ke
    if (saved) {
       std::error_code error;
       host().config_modified = std::filesystem::last_write_time(host().config_path, error);
+      host().config_checked_at = GetTickCount64();
    }
 
    return saved;

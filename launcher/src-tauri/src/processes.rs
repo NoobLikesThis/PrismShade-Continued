@@ -80,19 +80,25 @@ fn idle_for_long() -> bool {
 }
 
 fn refresher() {
-   std::thread::spawn(move || loop {
-      let name = current_overlay_name();
-      let fresh = snapshot_fresh(&name);
-      if let Ok(mut latest) = LATEST.lock() {
-         if current_overlay_name() == name {
-            *latest = Some((name, fresh));
+   std::thread::spawn(move || {
+      // Reuse one sysinfo::System across ticks so the process map is not
+      // reallocated every 900 ms and UpdateKind::OnlyIfNotSet actually caches
+      // exe paths for already-known PIDs without re-opening processes.
+      let mut system = System::new_with_specifics(RefreshKind::nothing());
+      loop {
+         let name = current_overlay_name();
+         let fresh = snapshot_with_system(&mut system, &name);
+         if let Ok(mut latest) = LATEST.lock() {
+            if current_overlay_name() == name {
+               *latest = Some((name, fresh));
+            }
          }
+         std::thread::sleep(if idle_for_long() {
+            std::time::Duration::from_secs(4)
+         } else {
+            REFRESH_EVERY
+         });
       }
-      std::thread::sleep(if idle_for_long() {
-         std::time::Duration::from_secs(4)
-      } else {
-         REFRESH_EVERY
-      });
    });
 }
 
@@ -133,7 +139,10 @@ pub fn fresh(overlay_name: &str) -> Running {
 
 fn snapshot_fresh(overlay_name: &str) -> Running {
    let mut system = System::new_with_specifics(RefreshKind::nothing());
+   snapshot_with_system(&mut system, overlay_name)
+}
 
+fn snapshot_with_system(system: &mut System, overlay_name: &str) -> Running {
    // Names first. Resolving every process's image path is the expensive half of a
    // snapshot - it opens each process - and it is only needed to tell our overlay
    // apart from a game that happens to share its name. So: one pass over names,

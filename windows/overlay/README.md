@@ -193,9 +193,43 @@ presentation, input, scene ownership and Windows execution still require
 Depth under dynamic resolution: the stub hooks the live `ID3D11DeviceContext`
 `RSSetViewports` slot (44) from the host, records the viewport against the depth view bound
 at the time, and publishes it beside each colour/depth pair in `kSceneViewport`. The
-overlay resamples the shared depth through that sub-rect (`depthRect` in the final-pass
-shader), so a temporarily reduced scene viewport after a graphics-quality change does not
-leave depth in the top-left corner of a full-size target.
+overlay resamples the shared depth through that sub-rect (`depthRect` in `pixelDepthOnly_`),
+so a temporarily reduced scene viewport after a graphics-quality change does not leave depth
+in the top-left corner of a full-size target.
+
+## Current D3D12 Interop, DXR 1.1 & 2026-12-25 Performance Overhaul
+
+- **D3D12 Interop Presenter (`MSInteropPresenter`):** Bridges the D3D11 overlay to a D3D12
+  swapchain via a 3-slot shared ring (`colour`, `ui`, `mv`, `depth`) to drive NVIDIA
+  DLSS-G / DLAA / DLSS, AMD FidelityFX FSR 3.1 frame generation & upscaling, and DXR 1.1
+  hardware ray tracing (`MSRayTracing`). `dlaaOutput_` and standalone RT/DLAA targets
+  (`standalone_.out`, `rtLayer`, `rtGiLayer`) are allocated lazily only for active features.
+- **Under-UI Fast Paths (`MSOverlayRender`):**
+  - `resample_scene_depth()` takes a direct GPU DMA `CopyResource`/`CopySubresourceRegion`
+    when depth is 1:1 full-rect (0 shader passes, 0 colour traffic) and falls back to a
+    depth-only pixel shader (`OMSetRenderTargets(0, nullptr, outputDepthView_)`) under DRS,
+    completely removing `sceneScratch_` (-8.3 MB VRAM, -16.6 MB/frame colour traffic).
+  - Under-UI + Interop draws directly into the interop ring slot in one pass (no
+    `postFxTexture_` hop, -16.6 MB VRAM and -16.6 MB/frame).
+  - Motion-vector generation (`render_motion_vectors()` and `prepare_under_ui_motion()`) is
+    gated on actual active consumers (`mvDebug`, DLAA/upscale, active FG, or FX `MOTION`),
+    and projection-reprojection matrices are pre-multiplied on the CPU.
+- **Zero-Cost Idle UI (`MSMenuHost` + `MSOverlayRender` + `MSInteropPresenter`):**
+  `MSMenuHost` caches up to 4 backbuffer RTVs (eliminating 120–240 `CreateRenderTargetView`
+  calls/sec across the 3 rotating `ui11` slots) and exits early when `TotalVtxCount == 0`.
+  `OverlayRender::draw_menu_to_ui()` tracks per-slot cleanliness (`uiSlotClean_[3]`) and
+  queries `PrismShadeHasMenuContent()` so closed-menu frames skip both `ClearRenderTargetView`
+  and D3D12 `ui.Load` (-16.6 MB/frame).
+- **Coalesced Bridge Feed (`MSOverlayFeed`):** `receive_bridge()` reads `kGpuHandle` through
+  `kUnderUiScene` in a single 2,328-byte `ReadProcessMemory` snapshot (1 syscall idle, 2
+  tear-checked syscalls on frame change instead of 4–17), `camera()` uses 2 coalesced reads
+  instead of 5, and legacy pipe workers back off to 2 s while client colour is live.
+- **DXR 1.1 Optimizations (`MSRayTracing`):** Lazily allocates reflection vs GI/AO history
+  buffers (-38.3 MB VRAM in reflection-only `qUINT_ssr` mode), skips `ColourTex`/`sWorld`
+  LDS unprojection and unused GI/AO history R/W in `layerOnly` mode, reuses cardinal depths
+  and cooperative `sRawRefl[10][10]` LDS caching, runs `CompleteSkyProbe` on the upper
+  hemisphere at 1/4 cadence after seeding, and uses persistently mapped upload buffers +
+  batched barriers. See [docs/PERFORMANCE_AUDIT.md](../../docs/PERFORMANCE_AUDIT.md).
 
 `prismshade-depth.exe` remains the independent GDI raw-depth viewer. It cannot host PrismShade
 and is not launched by the manual workflow.

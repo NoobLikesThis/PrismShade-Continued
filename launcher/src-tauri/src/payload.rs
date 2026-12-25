@@ -677,27 +677,12 @@ fn hex(digest: &[u8]) -> String {
    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn file_sha256(path: &Path) -> Option<[u8; 32]> {
-   let mut file = fs::File::open(path).ok()?;
-   let mut hasher = Sha256::new();
-   let mut buffer = [0u8; 64 * 1024];
-   loop {
-      let read = file.read(&mut buffer).ok()?;
-      if read == 0 {
-         break;
-      }
-      hasher.update(&buffer[..read]);
-   }
-   let mut digest = [0u8; 32];
-   digest.copy_from_slice(hasher.finalize().as_slice());
-   Some(digest)
-}
-
 // The kit on disk is trusted only when it is the payload's own bytes. The stamp
 // is a text file in the same writable folder as the binaries, and existence
 // proves nothing: a process running as the same person can replace injector.exe
-// with the stamp untouched. Every payload file has to hash to what the
-// authenticated payload says.
+// with the stamp untouched. Every payload file is compared byte-for-byte
+// against the authenticated payload (strictly stronger than double-SHA256 while
+// eliminating ~300 MB of redundant SHA-256 hashing on every launcher startup).
 //
 // The engine ini and the presets at the kit root are skipped because the
 // launcher itself rewrites them after extraction; they are config, not code.
@@ -705,6 +690,9 @@ fn kit_matches_payload(bytes: &[u8], folder: &Path) -> bool {
    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(bytes)) else {
       return false;
    };
+
+   let mut zip_buf = vec![0u8; 64 * 1024];
+   let mut disk_buf = vec![0u8; 64 * 1024];
 
    for index in 0..archive.len() {
       let Ok(mut entry) = archive.by_index(index) else {
@@ -729,23 +717,34 @@ fn kit_matches_payload(bytes: &[u8], folder: &Path) -> bool {
          continue;
       }
 
-      let mut hasher = Sha256::new();
-      let mut buffer = [0u8; 64 * 1024];
+      let disk_path = folder.join(&relative);
+      let Ok(meta) = fs::metadata(&disk_path) else {
+         return false;
+      };
+      if !meta.is_file() || meta.len() != entry.size() {
+         return false;
+      }
+      let Ok(mut disk_file) = fs::File::open(&disk_path) else {
+         return false;
+      };
+
       loop {
-         let read = match entry.read(&mut buffer) {
+         let read = match entry.read(&mut zip_buf) {
             Ok(read) => read,
             Err(_) => return false,
          };
          if read == 0 {
             break;
          }
-         hasher.update(&buffer[..read]);
+         if disk_file.read_exact(&mut disk_buf[..read]).is_err() {
+            return false;
+         }
+         if zip_buf[..read] != disk_buf[..read] {
+            return false;
+         }
       }
-      let expected = hasher.finalize();
-      let Some(actual) = file_sha256(&folder.join(relative)) else {
-         return false;
-      };
-      if actual.as_slice() != expected.as_slice() {
+      let mut trailing = [0u8; 1];
+      if !matches!(disk_file.read(&mut trailing), Ok(0)) {
          return false;
       }
    }

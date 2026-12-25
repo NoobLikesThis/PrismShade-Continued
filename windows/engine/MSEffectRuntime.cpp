@@ -8,6 +8,7 @@
 #include <wrl/client.h>
 
 #include <d3dcompiler.h>
+#include <d3d11shader.h>
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -669,6 +671,15 @@ struct MSEffectRuntime::Impl {
       Special special = Special::none;
       bool field_of_view = false;
       bool world_up = false;
+      // Pre-parsed annotation parameters for special & camera uniforms (zero per-frame string scans).
+      std::int64_t random_low = 0;
+      std::int64_t random_span = static_cast<std::int64_t>(RAND_MAX) + 1;
+      float pp_min = 0.0f;
+      float pp_max = 1.0f;
+      float pp_step = 1.0f;
+      float pp_smoothing = 0.0f;
+      float fov_min = -std::numeric_limits<float>::max();
+      float fov_max = std::numeric_limits<float>::max();
       float ping_pong[2] = {0.0f, 0.0f};
       bool ping_pong_started = false;
    };
@@ -694,6 +705,13 @@ struct MSEffectRuntime::Impl {
       bool srgb = false;
    };
 
+   struct ResolvedTextureBinding {
+      uint32_t slot = 0;
+      Texture::SemanticKind semantic = Texture::SemanticKind::none;
+      ID3D11ShaderResourceView *static_srv = nullptr;
+      bool srgb = false;
+   };
+
    struct Pass {
       bool compute = false;
       ComPtr<ID3D11VertexShader> vertex_shader;
@@ -705,6 +723,27 @@ struct MSEffectRuntime::Impl {
       std::vector<TextureBinding> textures;
       std::vector<std::pair<uint32_t, size_t>> sampler_bindings;
       std::vector<std::pair<uint32_t, size_t>> storages;
+      // Pre-resolved at build_effect() so render_pass() does zero map lookups or refcount churn.
+      std::vector<Texture *> resolved_targets;
+      std::vector<ID3D11RenderTargetView *> resolved_rtvs;
+      std::vector<ResolvedTextureBinding> resolved_textures;
+      std::vector<ID3D11SamplerState *> resolved_samplers;
+      std::vector<ID3D11UnorderedAccessView *> resolved_uavs;
+      uint32_t srv_count = 0;
+      uint32_t first_target_width = 0;
+      uint32_t first_target_height = 0;
+      bool targets_valid = true;
+      bool reads_backbuffer = false;
+      bool needs_mip_autogen = false;
+      bool vs_uses_srvs = false;
+      bool vs_uses_samplers = false;
+      bool vs_uses_cb = false;
+      bool ps_uses_srvs = true;
+      bool ps_uses_samplers = true;
+      bool ps_uses_cb = true;
+      bool cs_uses_srvs = true;
+      bool cs_uses_samplers = true;
+      bool cs_uses_cb = true;
       bool generate_mipmaps = true;
       bool clear_targets = false;
       bool srgb_write_enable = false;
@@ -720,13 +759,29 @@ struct MSEffectRuntime::Impl {
    struct Technique {
       std::string name;
       bool enabled = false;
+      bool uses_stencil = false;
+      // Precomputed at build_effect(): bit0=depth, bit1=motion, bit2=raytrace, bit3=raytrace_gi.
+      uint32_t semantic_mask = 0;
+      bool steady_eligible = false;
+      uint32_t steady_pattern = 8;
       std::vector<Pass> passes;
    };
 
    // Everything the engine changes on the context, captured before the first
-   // technique and put back after the last. The game's own state survives a
-   // frame that ran effects.
+   // technique and put back after the last. Slot ranges are bounded to what
+   // loaded effects actually touch so we don't save/restore 384 unused SRVs.
    struct SavedState {
+      UINT saved_vs_cbs = 0;
+      UINT saved_ps_cbs = 0;
+      UINT saved_cs_cbs = 0;
+      UINT saved_vs_srvs = 0;
+      UINT saved_ps_srvs = 0;
+      UINT saved_cs_srvs = 0;
+      UINT saved_vs_samplers = 0;
+      UINT saved_ps_samplers = 0;
+      UINT saved_cs_samplers = 0;
+      UINT saved_cs_uavs = 0;
+      bool saved_compute = false;
       ComPtr<ID3D11RenderTargetView> render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT];
       UINT render_target_count = 0;
       ComPtr<ID3D11DepthStencilView> depth_stencil;
@@ -770,7 +825,12 @@ struct MSEffectRuntime::Impl {
       std::vector<ComPtr<ID3D11UnorderedAccessView>> storage_views;
       ComPtr<ID3D11Buffer> constants;
       std::vector<Uniform> uniforms;
+      std::vector<size_t> special_uniform_indices;
+      std::vector<size_t> fov_uniform_indices;
+      std::vector<size_t> world_up_uniform_indices;
       std::vector<uint8_t> uniform_data;
+      bool constants_dirty = true;
+      bool last_patched_camera = false;
       std::vector<Technique> techniques;
       std::map<std::string, ComPtr<ID3D11VertexShader>> vertex_shaders;
       std::map<std::string, ComPtr<ID3D11PixelShader>> pixel_shaders;
@@ -801,11 +861,19 @@ struct MSEffectRuntime::Impl {
       ID3D11ShaderResourceView *frame_depth = nullptr;
    };
 
+   static constexpr uint32_t kSemanticBitDepth = 1u << 0;
+   static constexpr uint32_t kSemanticBitMotion = 1u << 1;
+   static constexpr uint32_t kSemanticBitRayTrace = 1u << 2;
+   static constexpr uint32_t kSemanticBitRayTraceGi = 1u << 3;
+
    std::vector<Effect> effects;
    std::vector<std::pair<size_t, size_t>> technique_order;
    mutable std::recursive_mutex mutex;
    bool effects_loaded = false;
    std::atomic<bool> effects_enabled{true};
+   // Lock-free summary of enabled techniques' semantics: bit0=depth, bit1=motion,
+   // bit2=raytrace, bit3=raytrace_gi. Updated on load/preset/toggle.
+   std::atomic<uint32_t> active_semantic_mask{0};
    // Bumped by shutdown(); a load that started under an older generation does
    // not commit its effects into a runtime that is being torn down.
    uint64_t generation = 0;
@@ -813,14 +881,42 @@ struct MSEffectRuntime::Impl {
    uint64_t device_check_frame = ~uint64_t{0};
    // Recomputed only when a new effect set commits, not scanned every frame.
    bool any_stencil_pass = false;
+   // Exact pipeline watermarks across loaded effects, for trimmed state save/restore.
+   UINT used_vs_cbs = 0;
+   UINT used_ps_cbs = 1;
+   UINT used_cs_cbs = 0;
+   UINT used_vs_srvs = 0;
+   UINT used_ps_srvs = 4;
+   UINT used_cs_srvs = 0;
+   UINT used_vs_samplers = 0;
+   UINT used_ps_samplers = 2;
+   UINT used_cs_samplers = 0;
+   UINT used_cs_uavs = 0;
+   bool has_compute_pass = false;
+   // Per-frame cached date for Special::date uniforms (at most one localtime_s per frame).
+   bool frame_date_valid = false;
+   int frame_date_values[4] = {};
+   // Per-frame cached camera snapshot for world_up + steady.
+   bool frame_camera_fetched = false;
+   MSEffectCamera frame_camera_cached{};
    // Render-thread scratch, reused across frames and passes so a pass does not
    // allocate its binding arrays on every draw.
    std::vector<uint8_t> active_effects;
-   std::vector<ID3D11RenderTargetView *> pass_views;
-   std::vector<TexturePtr> pass_targets;
    std::vector<ID3D11ShaderResourceView *> pass_srvs;
-   std::vector<ID3D11SamplerState *> pass_samplers;
-   std::vector<ID3D11UnorderedAccessView *> pass_uavs;
+   // Per-frame pipeline state shadow to skip redundant binds across passes.
+   bool frame_common_state_set = false;
+   ID3D11VertexShader *cur_vs = nullptr;
+   ID3D11PixelShader *cur_ps = nullptr;
+   ID3D11BlendState *cur_blend = nullptr;
+   ID3D11DepthStencilState *cur_dss = nullptr;
+   UINT cur_stencil_ref = 0;
+   D3D11_PRIMITIVE_TOPOLOGY cur_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+   ID3D11Buffer *cur_vs_cb = nullptr;
+   ID3D11Buffer *cur_ps_cb = nullptr;
+   bool cur_blend_known = false;
+   bool cur_dss_known = false;
+   bool cur_cs_bound = false;
+   uint32_t color_source_samples = 1;
    std::atomic<bool> compile_active{false};
    std::atomic<bool> reload_requested{false};
    std::atomic<uint32_t> compile_total{0};
@@ -1006,7 +1102,11 @@ struct MSEffectRuntime::Impl {
    void shutdown();
    void capture_state(SavedState &state);
    void restore_state(const SavedState &state);
+   void unbind_pipeline_used();
+   void invalidate_frame_state_shadow();
+   void refresh_active_semantics();
    void release_pass_bindings();
+   void ensure_backbuffer_copy();
    bool load_settings_ini(const fs::path &path, std::string *out_errors);
    bool load_effects(uint32_t new_width, uint32_t new_height, std::string *out_errors);
    void reload();
@@ -1071,9 +1171,11 @@ struct MSEffectRuntime::Impl {
                                              bool srgb = false);
    ComPtr<ID3D11SamplerState> create_sampler(const reshadefx::sampler &info, std::string &out_errors);
    TexturePtr create_texture(const reshadefx::texture &info, std::string &out_errors,
-                             const std::vector<fs::path> &texture_search_paths);
+                             const std::vector<fs::path> &texture_search_paths,
+                             const std::unordered_map<std::string, fs::path> &texture_file_index);
    fs::path find_texture_file(const std::string &name,
-                              const std::vector<fs::path> &texture_search_paths) const;
+                              const std::vector<fs::path> &texture_search_paths,
+                              const std::unordered_map<std::string, fs::path> &texture_file_index) const;
 
    void write_scalar(Effect &effect, Uniform &uniform, double value);
    void write_bytes(Effect &effect, size_t offset, const void *bytes, size_t size);
@@ -1091,19 +1193,51 @@ std::string format_float(float value) {
    return text;
 }
 
-void unbind_pipeline(ID3D11DeviceContext *context) {
-   ID3D11ShaderResourceView *null_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-   ID3D11SamplerState *null_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-   ID3D11UnorderedAccessView *null_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+struct ShaderStageUsage {
+   bool uses_cb = true;
+   bool uses_srvs = true;
+   bool uses_samplers = true;
+   UINT max_srv = 0;
+   UINT max_sampler = 0;
+};
 
-   context->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
-   context->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
-   context->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, null_srvs);
-   context->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
-   context->VSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
-   context->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, null_samplers);
-   context->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, null_uavs, nullptr);
-   context->OMSetRenderTargets(0, nullptr, nullptr);
+ShaderStageUsage reflect_shader_usage(const std::string &bytecode) {
+   ShaderStageUsage usage{};
+   if (bytecode.empty()) {
+      usage.uses_cb = false;
+      usage.uses_srvs = false;
+      usage.uses_samplers = false;
+      return usage;
+   }
+   ComPtr<ID3D11ShaderReflection> reflection;
+   if (FAILED(D3DReflect(bytecode.data(), bytecode.size(), __uuidof(ID3D11ShaderReflection),
+                         reinterpret_cast<void **>(reflection.GetAddressOf())))
+       || reflection == nullptr) {
+      // Fail safe: assume all resource stages may be used.
+      return usage;
+   }
+   D3D11_SHADER_DESC desc{};
+   if (FAILED(reflection->GetDesc(&desc))) {
+      return usage;
+   }
+   usage.uses_cb = desc.ConstantBuffers > 0;
+   usage.uses_srvs = false;
+   usage.uses_samplers = false;
+   for (UINT i = 0; i < desc.BoundResources; ++i) {
+      D3D11_SHADER_INPUT_BIND_DESC bind{};
+      if (FAILED(reflection->GetResourceBindingDesc(i, &bind))) {
+         continue;
+      }
+      if (bind.Type == D3D_SIT_TEXTURE || bind.Type == D3D_SIT_TBUFFER
+          || bind.Type == D3D_SIT_STRUCTURED || bind.Type == D3D_SIT_BYTEADDRESS) {
+         usage.uses_srvs = true;
+         usage.max_srv = std::max(usage.max_srv, bind.BindPoint + bind.BindCount);
+      } else if (bind.Type == D3D_SIT_SAMPLER) {
+         usage.uses_samplers = true;
+         usage.max_sampler = std::max(usage.max_sampler, bind.BindPoint + bind.BindCount);
+      }
+   }
+   return usage;
 }
 
 }  // namespace
@@ -1147,16 +1281,26 @@ bool MSEffectRuntime::Impl::initialize(ID3D11Device *new_device, ID3D11DeviceCon
 void MSEffectRuntime::Impl::shutdown() {
    std::lock_guard<std::recursive_mutex> lock(mutex);
    generation++;
-   effects.clear();   technique_order.clear();
+   effects.clear();
+   technique_order.clear();
    effects_loaded = false;
+   active_semantic_mask.store(0u, std::memory_order_release);
    any_stencil_pass = false;
+   used_vs_cbs = 0;
+   used_ps_cbs = 1;
+   used_cs_cbs = 0;
+   used_vs_srvs = 0;
+   used_ps_srvs = 4;
+   used_cs_srvs = 0;
+   used_vs_samplers = 0;
+   used_ps_samplers = 2;
+   used_cs_samplers = 0;
+   used_cs_uavs = 0;
+   has_compute_pass = false;
    active_effects.clear();
-   pass_views.clear();
-   pass_targets.clear();
    pass_srvs.clear();
-   pass_samplers.clear();
-   pass_uavs.clear();
    backbuffer_dirty = false;
+   color_source_samples = 1;
    color_source.Reset();
    backbuffer_rtv.Reset();
    backbuffer_rtv_srgb.Reset();
@@ -1222,7 +1366,93 @@ void MSEffectRuntime::Impl::shutdown() {
    height.store(0, std::memory_order_relaxed);
 }
 
+void MSEffectRuntime::Impl::invalidate_frame_state_shadow() {
+   frame_common_state_set = false;
+   cur_vs = nullptr;
+   cur_ps = nullptr;
+   cur_blend = nullptr;
+   cur_dss = nullptr;
+   cur_stencil_ref = 0;
+   cur_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+   cur_vs_cb = nullptr;
+   cur_ps_cb = nullptr;
+   cur_blend_known = false;
+   cur_dss_known = false;
+   cur_cs_bound = false;
+}
+
+void MSEffectRuntime::Impl::refresh_active_semantics() {
+   uint32_t mask = 0u;
+   for (const std::pair<size_t, size_t> &entry : technique_order) {
+      if (entry.first >= effects.size()) {
+         continue;
+      }
+      const Effect &effect = effects[entry.first];
+      if (entry.second >= effect.techniques.size()) {
+         continue;
+      }
+      const Technique &technique = effect.techniques[entry.second];
+      if (technique.enabled) {
+         mask |= technique.semantic_mask;
+      }
+   }
+   active_semantic_mask.store(mask, std::memory_order_release);
+}
+
+void MSEffectRuntime::Impl::unbind_pipeline_used() {
+   ID3D11ShaderResourceView *null_srvs[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
+   ID3D11SamplerState *null_samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
+   ID3D11UnorderedAccessView *null_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+
+   if (used_ps_srvs != 0) {
+      context->PSSetShaderResources(0, used_ps_srvs, null_srvs);
+   }
+   if (used_vs_srvs != 0) {
+      context->VSSetShaderResources(0, used_vs_srvs, null_srvs);
+   }
+   if (used_cs_srvs != 0) {
+      context->CSSetShaderResources(0, used_cs_srvs, null_srvs);
+   }
+   if (used_ps_samplers != 0) {
+      context->PSSetSamplers(0, used_ps_samplers, null_samplers);
+   }
+   if (used_vs_samplers != 0) {
+      context->VSSetSamplers(0, used_vs_samplers, null_samplers);
+   }
+   if (used_cs_samplers != 0) {
+      context->CSSetSamplers(0, used_cs_samplers, null_samplers);
+   }
+   if (used_cs_uavs != 0) {
+      context->CSSetUnorderedAccessViews(0, used_cs_uavs, null_uavs, nullptr);
+   }
+   context->OMSetRenderTargets(0, nullptr, nullptr);
+}
+
+void MSEffectRuntime::Impl::ensure_backbuffer_copy() {
+   if (!backbuffer_dirty || color_copy == nullptr || color_source == nullptr) {
+      return;
+   }
+   if (color_source_samples > 1) {
+      context->ResolveSubresource(color_copy.Get(), 0, color_source.Get(), 0, color_copy_format);
+   } else {
+      context->CopyResource(color_copy.Get(), color_source.Get());
+   }
+   backbuffer_dirty = false;
+}
+
 void MSEffectRuntime::Impl::capture_state(SavedState &state) {
+   state.saved_vs_cbs = used_vs_cbs;
+   state.saved_ps_cbs = used_ps_cbs;
+   state.saved_cs_cbs = used_cs_cbs;
+   state.saved_vs_srvs = used_vs_srvs;
+   state.saved_ps_srvs = used_ps_srvs;
+   state.saved_cs_srvs = used_cs_srvs;
+   state.saved_vs_samplers = used_vs_samplers;
+   state.saved_ps_samplers = used_ps_samplers;
+   state.saved_cs_samplers = used_cs_samplers;
+   state.saved_cs_uavs = used_cs_uavs;
+   state.saved_compute = has_compute_pass;
+
    ID3D11RenderTargetView *render_targets[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT] = {};
    context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, render_targets,
                                state.depth_stencil.ReleaseAndGetAddressOf());
@@ -1231,8 +1461,6 @@ void MSEffectRuntime::Impl::capture_state(SavedState &state) {
       state.render_targets[index].Attach(render_targets[index]);
    }
 
-   // Direct3D does not report how many slots were filled; restoring all eight,
-   // with nulls where the game had none, is the same state.
    state.render_target_count = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
 
    state.viewport_count = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
@@ -1246,67 +1474,90 @@ void MSEffectRuntime::Impl::capture_state(SavedState &state) {
    context->IAGetPrimitiveTopology(&state.topology);
    context->VSGetShader(state.vertex_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
    context->PSGetShader(state.pixel_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
-   context->CSGetShader(state.compute_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   if (state.saved_compute) {
+      context->CSGetShader(state.compute_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
+   }
    context->GSGetShader(state.geometry_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
    context->HSGetShader(state.hull_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
    context->DSGetShader(state.domain_shader.ReleaseAndGetAddressOf(), nullptr, nullptr);
 
    ID3D11Buffer *constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
-   context->VSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
-   for (size_t index = 0; index < std::size(constants); index++) {
-      state.vertex_constants[index].Attach(constants[index]);
+   if (state.saved_vs_cbs != 0) {
+      context->VSGetConstantBuffers(0, state.saved_vs_cbs, constants);
+      for (UINT index = 0; index < state.saved_vs_cbs; index++) {
+         state.vertex_constants[index].Attach(constants[index]);
+         constants[index] = nullptr;
+      }
    }
-   std::fill(std::begin(constants), std::end(constants), nullptr);
-   context->PSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
-   for (size_t index = 0; index < std::size(constants); index++) {
-      state.pixel_constants[index].Attach(constants[index]);
+   if (state.saved_ps_cbs != 0) {
+      context->PSGetConstantBuffers(0, state.saved_ps_cbs, constants);
+      for (UINT index = 0; index < state.saved_ps_cbs; index++) {
+         state.pixel_constants[index].Attach(constants[index]);
+         constants[index] = nullptr;
+      }
    }
-   std::fill(std::begin(constants), std::end(constants), nullptr);
-   context->CSGetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
-   for (size_t index = 0; index < std::size(constants); index++) {
-      state.compute_constants[index].Attach(constants[index]);
+   if (state.saved_cs_cbs != 0) {
+      context->CSGetConstantBuffers(0, state.saved_cs_cbs, constants);
+      for (UINT index = 0; index < state.saved_cs_cbs; index++) {
+         state.compute_constants[index].Attach(constants[index]);
+         constants[index] = nullptr;
+      }
    }
 
    ID3D11ShaderResourceView *resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-   context->VSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
-   for (size_t index = 0; index < std::size(resources); index++) {
-      state.vertex_resources[index].Attach(resources[index]);
+   if (state.saved_vs_srvs != 0) {
+      context->VSGetShaderResources(0, state.saved_vs_srvs, resources);
+      for (UINT index = 0; index < state.saved_vs_srvs; index++) {
+         state.vertex_resources[index].Attach(resources[index]);
+         resources[index] = nullptr;
+      }
    }
-   std::fill(std::begin(resources), std::end(resources), nullptr);
-   context->PSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
-   for (size_t index = 0; index < std::size(resources); index++) {
-      state.pixel_resources[index].Attach(resources[index]);
+   if (state.saved_ps_srvs != 0) {
+      context->PSGetShaderResources(0, state.saved_ps_srvs, resources);
+      for (UINT index = 0; index < state.saved_ps_srvs; index++) {
+         state.pixel_resources[index].Attach(resources[index]);
+         resources[index] = nullptr;
+      }
    }
-   std::fill(std::begin(resources), std::end(resources), nullptr);
-   context->CSGetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
-   for (size_t index = 0; index < std::size(resources); index++) {
-      state.compute_resources[index].Attach(resources[index]);
+   if (state.saved_cs_srvs != 0) {
+      context->CSGetShaderResources(0, state.saved_cs_srvs, resources);
+      for (UINT index = 0; index < state.saved_cs_srvs; index++) {
+         state.compute_resources[index].Attach(resources[index]);
+         resources[index] = nullptr;
+      }
    }
 
    ID3D11SamplerState *samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-   context->VSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      state.vertex_samplers[index].Attach(samplers[index]);
+   if (state.saved_vs_samplers != 0) {
+      context->VSGetSamplers(0, state.saved_vs_samplers, samplers);
+      for (UINT index = 0; index < state.saved_vs_samplers; index++) {
+         state.vertex_samplers[index].Attach(samplers[index]);
+         samplers[index] = nullptr;
+      }
    }
-   std::fill(std::begin(samplers), std::end(samplers), nullptr);
-   context->PSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      state.pixel_samplers[index].Attach(samplers[index]);
+   if (state.saved_ps_samplers != 0) {
+      context->PSGetSamplers(0, state.saved_ps_samplers, samplers);
+      for (UINT index = 0; index < state.saved_ps_samplers; index++) {
+         state.pixel_samplers[index].Attach(samplers[index]);
+         samplers[index] = nullptr;
+      }
    }
-   std::fill(std::begin(samplers), std::end(samplers), nullptr);
-   context->CSGetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      state.compute_samplers[index].Attach(samplers[index]);
+   if (state.saved_cs_samplers != 0) {
+      context->CSGetSamplers(0, state.saved_cs_samplers, samplers);
+      for (UINT index = 0; index < state.saved_cs_samplers; index++) {
+         state.compute_samplers[index].Attach(samplers[index]);
+         samplers[index] = nullptr;
+      }
    }
 
-   ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-   context->CSGetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, access);
-   for (size_t index = 0; index < std::size(access); index++) {
-      state.compute_access[index].Attach(access[index]);
+   if (state.saved_cs_uavs != 0) {
+      ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+      context->CSGetUnorderedAccessViews(0, state.saved_cs_uavs, access);
+      for (UINT index = 0; index < state.saved_cs_uavs; index++) {
+         state.compute_access[index].Attach(access[index]);
+      }
+      std::fill(state.compute_access_counts, state.compute_access_counts + state.saved_cs_uavs, 0xFFFFFFFFu);
    }
-
-   // -1 leaves each UAV's hidden counter as it was when it is bound again.
-   std::fill(std::begin(state.compute_access_counts), std::end(state.compute_access_counts), 0xFFFFFFFFu);
 }
 
 void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
@@ -1326,79 +1577,81 @@ void MSEffectRuntime::Impl::restore_state(const SavedState &state) {
    context->IASetPrimitiveTopology(state.topology);
    context->VSSetShader(state.vertex_shader.Get(), nullptr, 0);
    context->PSSetShader(state.pixel_shader.Get(), nullptr, 0);
-   context->CSSetShader(state.compute_shader.Get(), nullptr, 0);
+   if (state.saved_compute) {
+      context->CSSetShader(state.compute_shader.Get(), nullptr, 0);
+   }
    context->GSSetShader(state.geometry_shader.Get(), nullptr, 0);
    context->HSSetShader(state.hull_shader.Get(), nullptr, 0);
    context->DSSetShader(state.domain_shader.Get(), nullptr, 0);
 
    ID3D11Buffer *constants[D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT] = {};
-
-   for (size_t index = 0; index < std::size(constants); index++) {
-      constants[index] = state.vertex_constants[index].Get();
+   if (state.saved_vs_cbs != 0) {
+      for (UINT index = 0; index < state.saved_vs_cbs; index++) {
+         constants[index] = state.vertex_constants[index].Get();
+      }
+      context->VSSetConstantBuffers(0, state.saved_vs_cbs, constants);
    }
-
-   context->VSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
-
-   for (size_t index = 0; index < std::size(constants); index++) {
-      constants[index] = state.pixel_constants[index].Get();
+   if (state.saved_ps_cbs != 0) {
+      for (UINT index = 0; index < state.saved_ps_cbs; index++) {
+         constants[index] = state.pixel_constants[index].Get();
+      }
+      context->PSSetConstantBuffers(0, state.saved_ps_cbs, constants);
    }
-
-   context->PSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
-
-   for (size_t index = 0; index < std::size(constants); index++) {
-      constants[index] = state.compute_constants[index].Get();
+   if (state.saved_cs_cbs != 0) {
+      for (UINT index = 0; index < state.saved_cs_cbs; index++) {
+         constants[index] = state.compute_constants[index].Get();
+      }
+      context->CSSetConstantBuffers(0, state.saved_cs_cbs, constants);
    }
-
-   context->CSSetConstantBuffers(0, D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT, constants);
 
    ID3D11ShaderResourceView *resources[D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT] = {};
-
-   for (size_t index = 0; index < std::size(resources); index++) {
-      resources[index] = state.vertex_resources[index].Get();
+   if (state.saved_vs_srvs != 0) {
+      for (UINT index = 0; index < state.saved_vs_srvs; index++) {
+         resources[index] = state.vertex_resources[index].Get();
+      }
+      context->VSSetShaderResources(0, state.saved_vs_srvs, resources);
    }
-
-   context->VSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
-
-   for (size_t index = 0; index < std::size(resources); index++) {
-      resources[index] = state.pixel_resources[index].Get();
+   if (state.saved_ps_srvs != 0) {
+      for (UINT index = 0; index < state.saved_ps_srvs; index++) {
+         resources[index] = state.pixel_resources[index].Get();
+      }
+      context->PSSetShaderResources(0, state.saved_ps_srvs, resources);
    }
-
-   context->PSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
-
-   for (size_t index = 0; index < std::size(resources); index++) {
-      resources[index] = state.compute_resources[index].Get();
+   if (state.saved_cs_srvs != 0) {
+      for (UINT index = 0; index < state.saved_cs_srvs; index++) {
+         resources[index] = state.compute_resources[index].Get();
+      }
+      context->CSSetShaderResources(0, state.saved_cs_srvs, resources);
    }
-
-   context->CSSetShaderResources(0, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT, resources);
 
    ID3D11SamplerState *samplers[D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT] = {};
-
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      samplers[index] = state.vertex_samplers[index].Get();
+   if (state.saved_vs_samplers != 0) {
+      for (UINT index = 0; index < state.saved_vs_samplers; index++) {
+         samplers[index] = state.vertex_samplers[index].Get();
+      }
+      context->VSSetSamplers(0, state.saved_vs_samplers, samplers);
+   }
+   if (state.saved_ps_samplers != 0) {
+      for (UINT index = 0; index < state.saved_ps_samplers; index++) {
+         samplers[index] = state.pixel_samplers[index].Get();
+      }
+      context->PSSetSamplers(0, state.saved_ps_samplers, samplers);
+   }
+   if (state.saved_cs_samplers != 0) {
+      for (UINT index = 0; index < state.saved_cs_samplers; index++) {
+         samplers[index] = state.compute_samplers[index].Get();
+      }
+      context->CSSetSamplers(0, state.saved_cs_samplers, samplers);
    }
 
-   context->VSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      samplers[index] = state.pixel_samplers[index].Get();
+   if (state.saved_cs_uavs != 0) {
+      ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+      for (UINT index = 0; index < state.saved_cs_uavs; index++) {
+         access[index] = state.compute_access[index].Get();
+      }
+      context->CSSetUnorderedAccessViews(0, state.saved_cs_uavs, access,
+                                         state.compute_access_counts);
    }
-
-   context->PSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-
-   for (size_t index = 0; index < std::size(samplers); index++) {
-      samplers[index] = state.compute_samplers[index].Get();
-   }
-
-   context->CSSetSamplers(0, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT, samplers);
-
-   ID3D11UnorderedAccessView *access[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-
-   for (size_t index = 0; index < std::size(access); index++) {
-      access[index] = state.compute_access[index].Get();
-   }
-
-   context->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, access,
-                                      state.compute_access_counts);
 }
 
 void MSEffectRuntime::Impl::release_pass_bindings() {
@@ -1496,6 +1749,12 @@ bool MSEffectRuntime::Impl::load_settings_ini(const fs::path &path, std::string 
 
    if (!preset_value.empty()) {
       loaded.preset_path = resolve(preset_value);
+   }
+
+   std::string cache_value = trim(ini.get("GENERAL", "IntermediateCachePath"));
+
+   if (!cache_value.empty()) {
+      loaded.intermediate_cache_path = resolve(cache_value);
    }
 
    loaded.performance_mode = trim(ini.get("GENERAL", "PerformanceMode")) == "1";
@@ -1656,10 +1915,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       uniqueNames.swap(filteredNames);
    }
 
-   // Every directory under the search roots is an include path, the way a `**`
-   // search path behaves: effects in Imported/ include the shared headers from
-   // User/ and the pack folders. Shallow directories come first so the kit's
-   // own ReShade.fxh wins over the copies inside community packs.
+   // Include search roots plus only subdirectories that actually contain header
+   // files (.fxh/.h), avoiding O(all_dirs) stat storms per #include. Shallow
+   // directories come first so the kit's own ReShade.fxh wins over pack copies.
    std::vector<fs::path> include_roots;
    for (const fs::path &root : compile_settings.effect_search_paths) {
       std::error_code code;
@@ -1669,8 +1927,12 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
       for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
            it != end && !code; it.increment(code)) {
-         if (it->is_directory(code)) {
-            include_roots.push_back(it->path());
+         if (!it->is_regular_file(code)) {
+            continue;
+         }
+         const std::string ext = lower(it->path().extension().string());
+         if (ext == ".fxh" || ext == ".h") {
+            include_roots.push_back(it->path().parent_path());
          }
       }
    }
@@ -1720,9 +1982,11 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
                request.color_bit_depth = compile_settings.color_bit_depth;
                request.definitions = compile_settings.definitions;
                request.performance_mode = compile_settings.performance_mode;
-               // Level 1 keeps the common simplifications without the slow
-               // whole-library level-3 cold compile on startup.
-               request.optimization_level = 1;
+               request.want_assembly = false;
+               request.cache_directory = compile_settings.intermediate_cache_path;
+               // With persistent binary caching active, compile shaders at full
+               // Level 3 for faster GPU execution; without a cache, stay at Level 1.
+               request.optimization_level = compile_settings.intermediate_cache_path.empty() ? 1 : 3;
                request.include_paths.push_back(file.parent_path());
 
                for (const fs::path &root : include_roots) {
@@ -1755,6 +2019,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
    // effect samples.
    std::vector<std::pair<std::string, reshadefx::texture>> texture_specs;
    std::map<std::string, size_t> texture_spec_index;
+   bool any_source_texture = false;
 
    for (const MSEffectCompileResult &result : compiled) {
       if (!result.success) {
@@ -1762,6 +2027,9 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
 
       for (const reshadefx::texture &info : result.module.textures) {
+         if (info.semantic.empty() && !annotation_string(info.annotations, "source").empty()) {
+            any_source_texture = true;
+         }
          auto found = texture_spec_index.find(info.unique_name);
 
          if (found == texture_spec_index.end()) {
@@ -1775,12 +2043,32 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       }
    }
 
+   // Build a single lowercase filename -> path index across TextureSearchPaths
+   // when any source texture is needed, replacing O(textures * files) recursive walks.
+   std::unordered_map<std::string, fs::path> texture_file_index;
+   if (any_source_texture) {
+      for (const fs::path &root : compile_settings.texture_search_paths) {
+         std::error_code code;
+         if (!fs::exists(root, code)) {
+            continue;
+         }
+         for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
+              it != end && !code; it.increment(code)) {
+            if (!it->is_regular_file(code)) {
+               continue;
+            }
+            texture_file_index.emplace(lower(it->path().filename().string()), it->path());
+         }
+      }
+   }
+
    std::map<std::string, TexturePtr> texture_pool;
    std::string texture_pool_errors;
 
    for (const std::pair<std::string, reshadefx::texture> &entry : texture_specs) {
       TexturePtr texture = create_texture(entry.second, texture_pool_errors,
-                                          compile_settings.texture_search_paths);
+                                          compile_settings.texture_search_paths,
+                                          texture_file_index);
 
       if (texture != nullptr) {
          texture_pool.emplace(entry.first, texture);
@@ -1840,15 +2128,56 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       loaded_width = compile_width;
       loaded_height = compile_height;
       any_stencil_pass = false;
+      used_vs_cbs = 0;
+      used_ps_cbs = 1;
+      used_cs_cbs = 0;
+      used_vs_srvs = 0;
+      used_ps_srvs = 4;
+      used_cs_srvs = 0;
+      used_vs_samplers = 0;
+      used_ps_samplers = 2;
+      used_cs_samplers = 0;
+      used_cs_uavs = 0;
+      has_compute_pass = false;
+
       for (const Effect &effect : effects) {
+         const bool has_cb = effect.constants != nullptr;
          for (const Technique &technique : effect.techniques) {
             for (const Pass &pass : technique.passes) {
                if (pass.uses_stencil) {
                   any_stencil_pass = true;
                }
+               if (pass.compute) {
+                  has_compute_pass = true;
+                  if (has_cb && pass.cs_uses_cb) used_cs_cbs = std::max<UINT>(used_cs_cbs, 1u);
+                  if (pass.cs_uses_srvs) used_cs_srvs = std::max<UINT>(used_cs_srvs, pass.srv_count);
+                  if (pass.cs_uses_samplers) {
+                     used_cs_samplers = std::max<UINT>(used_cs_samplers, static_cast<UINT>(pass.resolved_samplers.size()));
+                  }
+                  used_cs_uavs = std::max<UINT>(used_cs_uavs, static_cast<UINT>(pass.resolved_uavs.size()));
+               } else {
+                  if (has_cb && pass.vs_uses_cb) used_vs_cbs = std::max<UINT>(used_vs_cbs, 1u);
+                  if (has_cb && pass.ps_uses_cb) used_ps_cbs = std::max<UINT>(used_ps_cbs, 1u);
+                  if (pass.vs_uses_srvs) used_vs_srvs = std::max<UINT>(used_vs_srvs, pass.srv_count);
+                  if (pass.ps_uses_srvs) used_ps_srvs = std::max<UINT>(used_ps_srvs, pass.srv_count);
+                  if (pass.vs_uses_samplers) {
+                     used_vs_samplers = std::max<UINT>(used_vs_samplers, static_cast<UINT>(pass.resolved_samplers.size()));
+                  }
+                  if (pass.ps_uses_samplers) {
+                     used_ps_samplers = std::max<UINT>(used_ps_samplers, static_cast<UINT>(pass.resolved_samplers.size()));
+                  }
+               }
             }
          }
       }
+      used_vs_srvs = std::min<UINT>(used_vs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+      used_ps_srvs = std::min<UINT>(used_ps_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+      used_cs_srvs = std::min<UINT>(used_cs_srvs, D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+      used_vs_samplers = std::min<UINT>(used_vs_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT);
+      used_ps_samplers = std::min<UINT>(used_ps_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT);
+      used_cs_samplers = std::min<UINT>(used_cs_samplers, D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT);
+      used_cs_uavs = std::min<UINT>(used_cs_uavs, D3D11_PS_CS_UAV_REGISTER_COUNT);
+
       technique_order.clear();
       errors = std::move(localErrors);
       // A reload requested while the worker ran leaves the runtime unloaded
@@ -1856,6 +2185,7 @@ bool MSEffectRuntime::Impl::load_effects(uint32_t new_width, uint32_t new_height
       effects_loaded = !reload_requested.load(std::memory_order_acquire);
       apply_preset();
       rebuild_order();
+      refresh_active_semantics();
       if (out_errors != nullptr) {
          *out_errors = errors;
       }
@@ -2022,8 +2352,11 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    // The caller's raw pass may still have its render target / depth attachment
    // bound; clear the output stage before copying the colour or creating and
    // binding the depth SRV on the same surfaces.
-   unbind_pipeline(context);
+   unbind_pipeline_used();
    release_pass_bindings();
+   invalidate_frame_state_shadow();
+   frame_date_valid = false;
+   frame_camera_fetched = false;
 
    struct RestoreGuard {
       Impl *impl;
@@ -2066,9 +2399,11 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
    bool sceneConverted = false;
 
    if (sceneConvert && ensure_scene_original(color)) {
+      ensure_backbuffer_copy();
       context->CopyResource(scene_original.Get(), color);
       draw_scene_colour(scene_encode_pixel_shader.Get(), color_srv.Get(), nullptr);
-      context->CopyResource(color_copy.Get(), color);
+      backbuffer_dirty = true;
+      invalidate_frame_state_shadow();
       sceneConverted = true;
    }
 
@@ -2131,18 +2466,12 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
             continue;
          }
 
-         const std::string stem = effect_stem(effect.file);
-         const bool steadied = (named_as_noisy_depth_effect(stem)
-               || named_as_noisy_depth_effect(technique.name))
-            && !effect.depth_of_field
-            && technique_reads_depth(effect, technique);
-
-         if (!steadied) {
+         if (!technique.steady_eligible) {
             previous_run = -1;
             continue;
          }
 
-         const uint32_t pattern = steady_noise_pattern(stem, technique.name);
+         const uint32_t pattern = technique.steady_pattern;
 
          if (previous_run < 0
              || steady_runs[static_cast<size_t>(previous_run)].pattern_pixels != pattern) {
@@ -2187,6 +2516,15 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       steady_last_serial = 0;
    }
 
+   // Only fetch the camera mutex once per frame if either steady smoothing or
+   // a world_up uniform needs it.
+   MSEffectCamera cameraState{};
+   if (steadySmoothing) {
+      cameraState = current_camera();
+      frame_camera_cached = cameraState;
+      frame_camera_fetched = true;
+   }
+
    // Only effects with an enabled technique can reach the GPU this frame; their
    // constants still get the current specials. Disabled effects pay nothing.
    for (size_t index = 0; index < effects.size(); ++index) {
@@ -2199,7 +2537,6 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
       upload_constants(effect);
    }
 
-   const MSEffectCamera cameraState = current_camera();
    MSSteadyCamera steadyCamera{};
    steadyCamera.valid = cameraState.valid;
 
@@ -2273,6 +2610,7 @@ void MSEffectRuntime::Impl::render(ID3D11Texture2D *color, ID3D11Texture2D *dept
                steadyFinishFailed = true;
                steadyFailure = steady->problem();
             }
+            invalidate_frame_state_shadow();
          }
       }
    }
@@ -2470,8 +2808,10 @@ ID3D11ShaderResourceView *MSEffectRuntime::Impl::resolve_texture(Effect &effect,
    return texture->srv.Get();
 }
 
-fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name,
-                                                  const std::vector<fs::path> &texture_search_paths) const {
+fs::path MSEffectRuntime::Impl::find_texture_file(
+   const std::string &name,
+   const std::vector<fs::path> &texture_search_paths,
+   const std::unordered_map<std::string, fs::path> &texture_file_index) const {
    if (name.empty()) {
       return {};
    }
@@ -2490,19 +2830,10 @@ fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name,
       }
    }
 
-   std::string filename = relative.filename().string();
-
-   for (const fs::path &root : texture_search_paths) {
-      if (!fs::exists(root, code)) {
-         continue;
-      }
-
-      for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, code), end;
-           it != end && !code; it.increment(code)) {
-         if (it->is_regular_file(code) && lower(it->path().filename().string()) == lower(filename)) {
-            return it->path();
-         }
-      }
+   const std::string key = lower(relative.filename().string());
+   auto indexed = texture_file_index.find(key);
+   if (indexed != texture_file_index.end()) {
+      return indexed->second;
    }
 
    return {};
@@ -2510,7 +2841,8 @@ fs::path MSEffectRuntime::Impl::find_texture_file(const std::string &name,
 
 MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
    const reshadefx::texture &info, std::string &out_errors,
-   const std::vector<fs::path> &texture_search_paths) {
+   const std::vector<fs::path> &texture_search_paths,
+   const std::unordered_map<std::string, fs::path> &texture_file_index) {
    TexturePtr texture = std::make_shared<Texture>();
 
    texture->unique_name = info.unique_name;
@@ -2534,7 +2866,7 @@ MSEffectRuntime::Impl::TexturePtr MSEffectRuntime::Impl::create_texture(
    bool has_source = !texture->source.empty();
 
    if (has_source) {
-      fs::path file = find_texture_file(texture->source, texture_search_paths);
+      fs::path file = find_texture_file(texture->source, texture_search_paths, texture_file_index);
 
       if (file.empty()) {
          out_errors += "texture '" + texture->source + "' was not found; the effect samples black\n";
@@ -2833,6 +3165,10 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
       }
    }
 
+   std::unordered_map<std::string, ShaderStageUsage> vs_usage;
+   std::unordered_map<std::string, ShaderStageUsage> ps_usage;
+   std::unordered_map<std::string, ShaderStageUsage> cs_usage;
+
    for (const std::pair<std::string, MSEffectEntryPoint> &entry : effect.compiled.entry_points) {
       const MSEffectEntryPoint &shader = entry.second;
 
@@ -2847,6 +3183,7 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
 
          if (SUCCEEDED(result)) {
             effect.vertex_shaders.emplace(entry.first, object);
+            vs_usage.emplace(entry.first, reflect_shader_usage(shader.bytecode));
          } else {
             build_errors += "could not create vertex shader '" + entry.first + "'\n";
          }
@@ -2857,6 +3194,7 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
 
          if (SUCCEEDED(result)) {
             effect.pixel_shaders.emplace(entry.first, object);
+            ps_usage.emplace(entry.first, reflect_shader_usage(shader.bytecode));
          } else {
             build_errors += "could not create pixel shader '" + entry.first + "'\n";
          }
@@ -2867,29 +3205,66 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
 
          if (SUCCEEDED(result)) {
             effect.compute_shaders.emplace(entry.first, object);
+            cs_usage.emplace(entry.first, reflect_shader_usage(shader.bytecode));
          } else {
             build_errors += "could not create compute shader '" + entry.first + "'\n";
          }
       }
    }
 
+   // D3D11 shader objects now own the compiled shaders; release DXBC bytecode
+   // and assembly strings immediately to reclaim tens of MB of process RAM.
+   effect.compiled.entry_points.clear();
+   std::unordered_map<std::string, MSEffectEntryPoint>().swap(effect.compiled.entry_points);
+
    effect.uniform_data.assign((module.total_uniform_size + 15u) & ~15u, 0);
+   effect.constants_dirty = true;
+   effect.last_patched_camera = false;
+   effect.special_uniform_indices.clear();
+   effect.fov_uniform_indices.clear();
+   effect.world_up_uniform_indices.clear();
 
    for (const reshadefx::uniform &info : module.uniforms) {
       Uniform uniform;
       uniform.info = info;
       uniform.special = special_from_annotations(info.annotations);
+      const size_t uniform_index = effect.uniforms.size();
+      if (uniform.special != Special::none && uniform.special != Special::unknown) {
+         effect.special_uniform_indices.push_back(uniform_index);
+         if (uniform.special == Special::random) {
+            const std::int64_t minimum = annotation_int(info.annotations, "min", 0);
+            const std::int64_t maximum = annotation_int(info.annotations, "max", RAND_MAX);
+            uniform.random_low = std::min(minimum, maximum);
+            uniform.random_span = std::max<std::int64_t>(1, std::max(minimum, maximum) - uniform.random_low + 1);
+         } else if (uniform.special == Special::ping_pong) {
+            uniform.pp_min = annotation_float(info.annotations, "min", 0.0f);
+            uniform.pp_max = annotation_float(info.annotations, "max", 1.0f);
+            uniform.pp_step = annotation_float(info.annotations, "step", 1.0f);
+            uniform.pp_smoothing = annotation_float(info.annotations, "smoothing", 0.0f);
+         }
+      }
       // Only a float scalar with the exact name is a vertical FOV in degrees:
       // names like fov or GI_FOV are fractions or horizontal angles.
       if (info.type.is_scalar() && info.type.is_floating_point() && info.type.array_length == 0
           && (info.name == "SSR_FIELD_OF_VIEW" || info.name == "VERTICAL_FOV")) {
          uniform.field_of_view = true;
          effect.has_field_of_view = true;
+         for (const reshadefx::annotation &annotation : info.annotations) {
+            if (annotation.name == "ui_min") {
+               uniform.fov_min = annotation.type.is_floating_point()
+                  ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
+            } else if (annotation.name == "ui_max") {
+               uniform.fov_max = annotation.type.is_floating_point()
+                  ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
+            }
+         }
+         effect.fov_uniform_indices.push_back(uniform_index);
       }
       if (info.type.is_floating_point() && info.type.rows >= 3 && info.type.cols == 1
           && info.type.array_length == 0 && info.name == "SSR_WORLD_UP") {
          uniform.world_up = true;
          effect.has_world_up = true;
+         effect.world_up_uniform_indices.push_back(uniform_index);
       }
       effect.uniforms.push_back(std::move(uniform));
    }
@@ -2953,6 +3328,12 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
             }
 
             pass.compute_shader = found->second;
+            auto cu = cs_usage.find(pass_info.cs_entry_point);
+            if (cu != cs_usage.end()) {
+               pass.cs_uses_cb = cu->second.uses_cb;
+               pass.cs_uses_srvs = cu->second.uses_srvs;
+               pass.cs_uses_samplers = cu->second.uses_samplers;
+            }
             pass.viewport_width = pass_info.viewport_width;
             pass.viewport_height = pass_info.viewport_height;
             pass.dispatch_z = pass_info.viewport_dispatch_z == 0 ? 1 : pass_info.viewport_dispatch_z;
@@ -2967,6 +3348,18 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
 
             pass.vertex_shader = vertex->second;
             pass.pixel_shader = pixel->second;
+            auto vu = vs_usage.find(pass_info.vs_entry_point);
+            if (vu != vs_usage.end()) {
+               pass.vs_uses_cb = vu->second.uses_cb;
+               pass.vs_uses_srvs = vu->second.uses_srvs;
+               pass.vs_uses_samplers = vu->second.uses_samplers;
+            }
+            auto pu = ps_usage.find(pass_info.ps_entry_point);
+            if (pu != ps_usage.end()) {
+               pass.ps_uses_cb = pu->second.uses_cb;
+               pass.ps_uses_srvs = pu->second.uses_srvs;
+               pass.ps_uses_samplers = pu->second.uses_samplers;
+            }
             pass.topology = dxgi_topology(pass_info.topology);
             pass.vertices = pass_info.num_vertices == 0 ? 3 : pass_info.num_vertices;
             // ReShade forces a back-buffer pass to the full frame and uses the
@@ -3048,10 +3441,109 @@ bool MSEffectRuntime::Impl::build_effect(Effect &effect,
          pass.generate_mipmaps = pass_info.generate_mipmaps;
          pass.clear_targets = pass_info.clear_render_targets;
          pass.srgb_write_enable = pass_info.srgb_write_enable;
+
+         // Pre-resolve render targets, SRVs, samplers, UAVs, and mip autogen once at build_effect().
+         pass.targets_valid = true;
+         pass.needs_mip_autogen = false;
+         if (!pass.targets.empty()) {
+            pass.resolved_targets.reserve(pass.targets.size());
+            pass.resolved_rtvs.reserve(pass.targets.size());
+            for (const std::string &target_name : pass.targets) {
+               TexturePtr texture = find_texture(effect, target_name);
+               if (texture == nullptr || texture->rtv == nullptr) {
+                  pass.targets_valid = false;
+                  break;
+               }
+               if (pass.resolved_targets.empty()) {
+                  pass.first_target_width = texture->width;
+                  pass.first_target_height = texture->height;
+               }
+               if (pass.generate_mipmaps && texture->mip_autogen && texture->srv != nullptr) {
+                  pass.needs_mip_autogen = true;
+               }
+               pass.resolved_targets.push_back(texture.get());
+               pass.resolved_rtvs.push_back(pass.srgb_write_enable && texture->rtv_srgb != nullptr
+                  ? texture->rtv_srgb.Get() : texture->rtv.Get());
+            }
+         }
+
+         pass.srv_count = 0;
+         pass.reads_backbuffer = false;
+         pass.resolved_textures.reserve(pass.textures.size());
+         for (const TextureBinding &binding : pass.textures) {
+            if (binding.index >= module.samplers.size()) {
+               continue;
+            }
+            const reshadefx::sampler &samp_info = module.samplers[binding.index];
+            TexturePtr tex = find_texture(effect, samp_info.texture_name);
+            ResolvedTextureBinding rtb{};
+            rtb.slot = binding.slot;
+            rtb.srgb = binding.srgb;
+            if (tex != nullptr) {
+               rtb.semantic = tex->semantic_kind;
+               if (rtb.semantic == Texture::SemanticKind::color) {
+                  pass.reads_backbuffer = true;
+               } else if (rtb.semantic == Texture::SemanticKind::depth) {
+                  technique.semantic_mask |= kSemanticBitDepth;
+               } else if (rtb.semantic == Texture::SemanticKind::motion) {
+                  technique.semantic_mask |= kSemanticBitMotion;
+               } else if (rtb.semantic == Texture::SemanticKind::raytrace) {
+                  technique.semantic_mask |= kSemanticBitRayTrace;
+               } else if (rtb.semantic == Texture::SemanticKind::raytrace_gi) {
+                  technique.semantic_mask |= kSemanticBitRayTraceGi;
+               } else if (rtb.semantic == Texture::SemanticKind::none) {
+                  rtb.static_srv = (binding.srgb && tex->srv_srgb != nullptr)
+                     ? tex->srv_srgb.Get() : tex->srv.Get();
+               }
+            }
+            pass.srv_count = std::max(pass.srv_count, binding.slot + 1u);
+            pass.resolved_textures.push_back(rtb);
+         }
+
+         for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
+            if (binding.second >= module.samplers.size()) {
+               continue;
+            }
+            const reshadefx::sampler &samp_info = module.samplers[binding.second];
+            auto state = effect.samplers.find(samp_info.unique_name);
+            if (state == effect.samplers.end()) {
+               continue;
+            }
+            if (binding.first >= pass.resolved_samplers.size()) {
+               pass.resolved_samplers.resize(binding.first + 1u, nullptr);
+            }
+            pass.resolved_samplers[binding.first] = state->second.Get();
+         }
+
+         for (const std::pair<uint32_t, size_t> &binding : pass.storages) {
+            if (binding.second < module.storages.size()) {
+               TexturePtr tex = find_texture(effect, module.storages[binding.second].texture_name);
+               if (tex != nullptr && tex->semantic_kind == Texture::SemanticKind::depth) {
+                  technique.semantic_mask |= kSemanticBitDepth;
+               }
+            }
+            if (binding.second >= effect.storage_views.size()) {
+               continue;
+            }
+            if (binding.first >= pass.resolved_uavs.size()) {
+               pass.resolved_uavs.resize(binding.first + 1u, nullptr);
+            }
+            pass.resolved_uavs[binding.first] = effect.storage_views[binding.second].Get();
+         }
+
+         if (pass.uses_stencil) {
+            technique.uses_stencil = true;
+         }
          technique.passes.push_back(std::move(pass));
       }
 
       if (!technique.passes.empty()) {
+         const std::string stem = effect_stem(effect.file);
+         technique.steady_eligible = (named_as_noisy_depth_effect(stem)
+               || named_as_noisy_depth_effect(technique.name))
+            && !effect.depth_of_field
+            && ((technique.semantic_mask & kSemanticBitDepth) != 0u);
+         technique.steady_pattern = steady_noise_pattern(stem, technique.name);
          effect.techniques.push_back(std::move(technique));
       }
    }
@@ -3183,12 +3675,10 @@ bool MSEffectRuntime::Impl::ensure_frame_targets(ID3D11Texture2D *color, ID3D11T
       color_copy_format = color_view_format;
    }
 
-   if (color_desc.SampleDesc.Count > 1) {
-      context->ResolveSubresource(color_copy.Get(), 0, color, 0, typed_format(color_desc.Format));
-   } else {
-      context->CopyResource(color_copy.Get(), color);
-   }
-   backbuffer_dirty = false;
+   // Defer the CopyResource/ResolveSubresource until a pass actually reads COLOR/BACKBUFFER
+   // (or sceneConvert needs it), avoiding unnecessary 8+ MB GPU blits per frame.
+   color_source_samples = color_desc.SampleDesc.Count;
+   backbuffer_dirty = true;
 
    if (depth != depth_source.Get()) {
       depth_source = depth;
@@ -3426,7 +3916,7 @@ void MSEffectRuntime::Impl::resolve_depth_decoding(Effect &effect,
       debug_log(effect.file + (effect.keeps_raw_depth
          ? " keeps raw depth (declared)" : " reads distance (declared)"));
    } else {
-      effect.linearizes_depth = source_linearizes_depth(effect.path);
+      effect.linearizes_depth = effect.compiled.source_linearizes_depth;
       effect.keeps_raw_depth = keeps_raw_depth_effect(effect.file);
 
       if (effect.keeps_raw_depth) {
@@ -4026,6 +4516,7 @@ void MSEffectRuntime::Impl::prepare_depth_frame() {
       context->PSSetShaderResources(0, 1, &no_srv);
       context->PSSetSamplers(0, 1, &no_sampler);
       context->OMSetRenderTargets(0, nullptr, nullptr);
+      invalidate_frame_state_shadow();
    }
 }
 
@@ -4033,16 +4524,7 @@ void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &techniqu
    // ReShade clears the effect stencil on the first stencil pass of each
    // technique, not once per frame: a technique that relies on discard keeping
    // the previous stencil must not inherit values from an earlier technique.
-   bool uses_stencil = false;
-
-   for (const Pass &pass : technique.passes) {
-      if (pass.uses_stencil) {
-         uses_stencil = true;
-         break;
-      }
-   }
-
-   if (uses_stencil && stencil_view != nullptr) {
+   if (technique.uses_stencil && stencil_view != nullptr) {
       context->ClearDepthStencilView(stencil_view.Get(), D3D11_CLEAR_STENCIL, 0.0f, 0);
    }
 
@@ -4054,144 +4536,111 @@ void MSEffectRuntime::Impl::render_technique(Effect &effect, Technique &techniqu
 void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    release_pass_bindings();
 
-   // Each pass sees the back buffer as left by the previous pass. The frame
-   // start copy is refreshed only after a pass actually wrote the back buffer.
-   if (backbuffer_dirty && color_copy != nullptr && color_source != nullptr) {
-      D3D11_TEXTURE2D_DESC source_desc = {};
-      color_source->GetDesc(&source_desc);
-      if (source_desc.SampleDesc.Count > 1) {
-         context->ResolveSubresource(color_copy.Get(), 0, color_source.Get(), 0, color_copy_format);
-      } else {
-         context->CopyResource(color_copy.Get(), color_source.Get());
-      }
-      backbuffer_dirty = false;
+   // Refresh the back-buffer copy only when a pass actually reads COLOR/BACKBUFFER.
+   if (backbuffer_dirty && pass.reads_backbuffer) {
+      ensure_backbuffer_copy();
    }
 
-   const reshadefx::effect_module &module = effect.compiled.module;
+   auto resolve_bound_srvs = [&]() -> UINT {
+      if (pass.srv_count == 0) {
+         return 0;
+      }
+      pass_srvs.assign(pass.srv_count, nullptr);
+      for (const ResolvedTextureBinding &rtb : pass.resolved_textures) {
+         ID3D11ShaderResourceView *view = rtb.static_srv;
+         switch (rtb.semantic) {
+            case Texture::SemanticKind::none:
+               break;
+            case Texture::SemanticKind::color:
+               view = (rtb.srgb && color_srv_srgb != nullptr) ? color_srv_srgb.Get() : color_srv.Get();
+               break;
+            case Texture::SemanticKind::depth:
+               view = effect.frame_depth;
+               break;
+            case Texture::SemanticKind::motion:
+               view = motion_srv.Get();
+               break;
+            case Texture::SemanticKind::raytrace:
+               view = raytrace_srv != nullptr ? raytrace_srv.Get() : ensure_empty_raytrace_srv();
+               break;
+            case Texture::SemanticKind::raytrace_gi:
+               view = raytrace_gi_srv != nullptr ? raytrace_gi_srv.Get() : ensure_empty_raytrace_gi_srv();
+               break;
+            case Texture::SemanticKind::other:
+            default:
+               view = nullptr;
+               break;
+         }
+         pass_srvs[rtb.slot] = view;
+      }
+      return pass.srv_count;
+   };
 
    if (pass.compute) {
       context->CSSetShader(pass.compute_shader.Get(), nullptr, 0);
+      cur_cs_bound = true;
 
-      ID3D11Buffer *constant_buffer = effect.constants.Get();
-
-      if (constant_buffer != nullptr) {
+      if (pass.cs_uses_cb && effect.constants != nullptr) {
+         ID3D11Buffer *constant_buffer = effect.constants.Get();
          context->CSSetConstantBuffers(0, 1, &constant_buffer);
       }
 
-      pass_srvs.clear();
-      pass_samplers.clear();
-      pass_uavs.clear();
-
-      for (const TextureBinding &binding : pass.textures) {
-         if (binding.index >= module.samplers.size()) {
-            continue;
+      if (pass.cs_uses_srvs) {
+         const UINT srv_count = resolve_bound_srvs();
+         if (srv_count != 0) {
+            context->CSSetShaderResources(0, srv_count, pass_srvs.data());
+            bound_cs_srvs = srv_count;
          }
-
-         const reshadefx::sampler &info = module.samplers[binding.index];
-         ID3D11ShaderResourceView *view = resolve_texture(effect, info.texture_name, binding.srgb);
-
-         if (binding.slot >= pass_srvs.size()) {
-            pass_srvs.resize(binding.slot + 1, nullptr);
-         }
-
-         pass_srvs[binding.slot] = view;
       }
 
-      for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
-         if (binding.second >= module.samplers.size()) {
-            continue;
-         }
-
-         const reshadefx::sampler &info = module.samplers[binding.second];
-         auto state = effect.samplers.find(info.unique_name);
-
-         if (state == effect.samplers.end()) {
-            continue;
-         }
-
-         if (binding.first >= pass_samplers.size()) {
-            pass_samplers.resize(binding.first + 1, nullptr);
-         }
-
-         pass_samplers[binding.first] = state->second.Get();
+      if (pass.cs_uses_samplers && !pass.resolved_samplers.empty()) {
+         const UINT samp_count = static_cast<UINT>(pass.resolved_samplers.size());
+         context->CSSetSamplers(0, samp_count, pass.resolved_samplers.data());
+         bound_cs_samplers = samp_count;
       }
 
-      if (!pass_srvs.empty()) {
-         context->CSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
-         bound_cs_srvs = static_cast<UINT>(pass_srvs.size());
-      }
-
-      if (!pass_samplers.empty()) {
-         context->CSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
-         bound_cs_samplers = static_cast<UINT>(pass_samplers.size());
-      }
-
-      for (const std::pair<uint32_t, size_t> &binding : pass.storages) {
-         if (binding.second >= effect.storage_views.size()) {
-            continue;
-         }
-
-         if (binding.first >= pass_uavs.size()) {
-            pass_uavs.resize(binding.first + 1, nullptr);
-         }
-
-         pass_uavs[binding.first] = effect.storage_views[binding.second].Get();
-      }
-
-      if (!pass_uavs.empty()) {
-         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(pass_uavs.size()), pass_uavs.data(), nullptr);
-         bound_cs_uavs = static_cast<UINT>(pass_uavs.size());
+      if (!pass.resolved_uavs.empty()) {
+         const UINT uav_count = static_cast<UINT>(pass.resolved_uavs.size());
+         context->CSSetUnorderedAccessViews(0, uav_count, pass.resolved_uavs.data(), nullptr);
+         bound_cs_uavs = uav_count;
       }
 
       context->Dispatch(pass.viewport_width, pass.viewport_height, pass.dispatch_z);
 
-      if (!pass_uavs.empty()) {
-         std::fill(pass_uavs.begin(), pass_uavs.end(), nullptr);
-         context->CSSetUnorderedAccessViews(0, static_cast<UINT>(pass_uavs.size()), pass_uavs.data(), nullptr);
+      if (bound_cs_uavs != 0) {
+         ID3D11UnorderedAccessView *null_uavs[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
+         context->CSSetUnorderedAccessViews(0, bound_cs_uavs, null_uavs, nullptr);
          bound_cs_uavs = 0;
       }
 
       return;
    }
 
-   pass_views.clear();
-   pass_targets.clear();
    const uint32_t frame_width = width.load(std::memory_order_relaxed);
    const uint32_t frame_height = height.load(std::memory_order_relaxed);
    uint32_t target_width = frame_width;
    uint32_t target_height = frame_height;
 
+   ID3D11RenderTargetView *single_backbuffer = nullptr;
+   ID3D11RenderTargetView *const *views_ptr = nullptr;
+   UINT views_count = 0;
+
    if (pass.targets.empty()) {
       if (backbuffer_rtv == nullptr) {
          return;
       }
-
-      pass_views.push_back(pass.srgb_write_enable && backbuffer_rtv_srgb != nullptr
-         ? backbuffer_rtv_srgb.Get() : backbuffer_rtv.Get());
+      single_backbuffer = (pass.srgb_write_enable && backbuffer_rtv_srgb != nullptr)
+         ? backbuffer_rtv_srgb.Get() : backbuffer_rtv.Get();
+      views_ptr = &single_backbuffer;
+      views_count = 1;
    } else {
-      for (const std::string &name : pass.targets) {
-         TexturePtr texture = find_texture(effect, name);
-
-         if (texture == nullptr || texture->rtv == nullptr) {
-            return;
-         }
-
-         pass_targets.push_back(texture);
-         pass_views.push_back(pass.srgb_write_enable && texture->rtv_srgb != nullptr
-            ? texture->rtv_srgb.Get() : texture->rtv.Get());
-
-         if (pass_targets.size() == 1) {
-            target_width = texture->width;
-            target_height = texture->height;
-         }
+      if (!pass.targets_valid || pass.resolved_rtvs.empty()) {
+         return;
       }
-   }
-
-   std::vector<ID3D11RenderTargetView *> &views = pass_views;
-   std::vector<TexturePtr> &targets = pass_targets;
-
-   if (views.empty()) {
-      return;
+      views_ptr = pass.resolved_rtvs.data();
+      views_count = static_cast<UINT>(pass.resolved_rtvs.size());
+      target_width = pass.first_target_width;
+      target_height = pass.first_target_height;
    }
 
    const bool use_stencil = pass.uses_stencil && stencil_view != nullptr
@@ -4199,13 +4648,12 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       && (pass.viewport_height == 0 || pass.viewport_height == frame_height);
    ID3D11DepthStencilView *depth_view = use_stencil ? stencil_view.Get() : nullptr;
 
-   context->OMSetRenderTargets(static_cast<UINT>(views.size()), views.data(), depth_view);
+   context->OMSetRenderTargets(views_count, views_ptr, depth_view);
 
    if (pass.clear_targets) {
       const float black[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-
-      for (ID3D11RenderTargetView *view : views) {
-         context->ClearRenderTargetView(view, black);
+      for (UINT i = 0; i < views_count; ++i) {
+         context->ClearRenderTargetView(views_ptr[i], black);
       }
    }
 
@@ -4214,87 +4662,92 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
    viewport.Height = static_cast<float>(pass.viewport_height != 0 ? pass.viewport_height : target_height);
    viewport.MinDepth = 0.0f;
    viewport.MaxDepth = 1.0f;
-
    context->RSSetViewports(1, &viewport);
-   context->RSSetState(rasterizer_state.Get());
 
-   if (pass.blend_state != nullptr) {
+   // Set per-frame invariant graphics state once instead of every pass.
+   if (!frame_common_state_set) {
+      context->RSSetState(rasterizer_state.Get());
+      context->IASetInputLayout(nullptr);
+      context->GSSetShader(nullptr, nullptr, 0);
+      context->HSSetShader(nullptr, nullptr, 0);
+      context->DSSetShader(nullptr, nullptr, 0);
+      if (has_compute_pass) {
+         context->CSSetShader(nullptr, nullptr, 0);
+      }
+      frame_common_state_set = true;
+      cur_cs_bound = false;
+   } else if (cur_cs_bound) {
+      context->CSSetShader(nullptr, nullptr, 0);
+      cur_cs_bound = false;
+   }
+
+   ID3D11BlendState *wanted_blend = pass.blend_state.Get();
+   if (!cur_blend_known || cur_blend != wanted_blend) {
       const float blend_factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-      context->OMSetBlendState(pass.blend_state.Get(), blend_factor, 0xFFFFFFFF);
-   } else {
-      context->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+      context->OMSetBlendState(wanted_blend, wanted_blend != nullptr ? blend_factor : nullptr, 0xFFFFFFFF);
+      cur_blend = wanted_blend;
+      cur_blend_known = true;
    }
 
-   if (use_stencil) {
-      context->OMSetDepthStencilState(pass.depth_stencil_state.Get(), pass.stencil_reference);
-   } else {
-      context->OMSetDepthStencilState(nullptr, 0);
+   ID3D11DepthStencilState *wanted_dss = use_stencil ? pass.depth_stencil_state.Get() : nullptr;
+   const UINT wanted_ref = use_stencil ? static_cast<UINT>(pass.stencil_reference) : 0u;
+   if (!cur_dss_known || cur_dss != wanted_dss || cur_stencil_ref != wanted_ref) {
+      context->OMSetDepthStencilState(wanted_dss, wanted_ref);
+      cur_dss = wanted_dss;
+      cur_stencil_ref = wanted_ref;
+      cur_dss_known = true;
    }
 
-   context->IASetInputLayout(nullptr);
-   context->IASetPrimitiveTopology(pass.topology);
+   if (cur_topology != pass.topology) {
+      context->IASetPrimitiveTopology(pass.topology);
+      cur_topology = pass.topology;
+   }
 
-   context->VSSetShader(pass.vertex_shader.Get(), nullptr, 0);
-   context->PSSetShader(pass.pixel_shader.Get(), nullptr, 0);
-   context->CSSetShader(nullptr, nullptr, 0);
-   context->GSSetShader(nullptr, nullptr, 0);
-   context->HSSetShader(nullptr, nullptr, 0);
-   context->DSSetShader(nullptr, nullptr, 0);
+   if (cur_vs != pass.vertex_shader.Get()) {
+      context->VSSetShader(pass.vertex_shader.Get(), nullptr, 0);
+      cur_vs = pass.vertex_shader.Get();
+   }
+   if (cur_ps != pass.pixel_shader.Get()) {
+      context->PSSetShader(pass.pixel_shader.Get(), nullptr, 0);
+      cur_ps = pass.pixel_shader.Get();
+   }
 
    ID3D11Buffer *constant_buffer = effect.constants.Get();
-
    if (constant_buffer != nullptr) {
-      context->VSSetConstantBuffers(0, 1, &constant_buffer);
-      context->PSSetConstantBuffers(0, 1, &constant_buffer);
+      if (pass.vs_uses_cb && cur_vs_cb != constant_buffer) {
+         context->VSSetConstantBuffers(0, 1, &constant_buffer);
+         cur_vs_cb = constant_buffer;
+      }
+      if (pass.ps_uses_cb && cur_ps_cb != constant_buffer) {
+         context->PSSetConstantBuffers(0, 1, &constant_buffer);
+         cur_ps_cb = constant_buffer;
+      }
    }
 
-   pass_srvs.clear();
-   pass_samplers.clear();
-
-   for (const TextureBinding &binding : pass.textures) {
-      if (binding.index >= module.samplers.size()) {
-         continue;
+   if (pass.vs_uses_srvs || pass.ps_uses_srvs) {
+      const UINT srv_count = resolve_bound_srvs();
+      if (srv_count != 0) {
+         if (pass.vs_uses_srvs) {
+            context->VSSetShaderResources(0, srv_count, pass_srvs.data());
+            bound_vs_srvs = srv_count;
+         }
+         if (pass.ps_uses_srvs) {
+            context->PSSetShaderResources(0, srv_count, pass_srvs.data());
+            bound_ps_srvs = srv_count;
+         }
       }
-
-      const reshadefx::sampler &info = module.samplers[binding.index];
-      ID3D11ShaderResourceView *view = resolve_texture(effect, info.texture_name, binding.srgb);
-
-      if (binding.slot >= pass_srvs.size()) {
-         pass_srvs.resize(binding.slot + 1, nullptr);
-      }
-
-      pass_srvs[binding.slot] = view;
    }
 
-   for (const std::pair<uint32_t, size_t> &binding : pass.sampler_bindings) {
-      if (binding.second >= module.samplers.size()) {
-         continue;
+   if (!pass.resolved_samplers.empty()) {
+      const UINT samp_count = static_cast<UINT>(pass.resolved_samplers.size());
+      if (pass.vs_uses_samplers) {
+         context->VSSetSamplers(0, samp_count, pass.resolved_samplers.data());
+         bound_vs_samplers = samp_count;
       }
-
-      const reshadefx::sampler &info = module.samplers[binding.second];
-      auto state = effect.samplers.find(info.unique_name);
-
-      if (state == effect.samplers.end()) {
-         continue;
+      if (pass.ps_uses_samplers) {
+         context->PSSetSamplers(0, samp_count, pass.resolved_samplers.data());
+         bound_ps_samplers = samp_count;
       }
-
-      if (binding.first >= pass_samplers.size()) {
-         pass_samplers.resize(binding.first + 1, nullptr);
-      }
-
-      pass_samplers[binding.first] = state->second.Get();
-   }
-
-   if (!pass_srvs.empty()) {
-      context->VSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
-      context->PSSetShaderResources(0, static_cast<UINT>(pass_srvs.size()), pass_srvs.data());
-      bound_vs_srvs = bound_ps_srvs = static_cast<UINT>(pass_srvs.size());
-   }
-
-   if (!pass_samplers.empty()) {
-      context->VSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
-      context->PSSetSamplers(0, static_cast<UINT>(pass_samplers.size()), pass_samplers.data());
-      bound_vs_samplers = bound_ps_samplers = static_cast<UINT>(pass_samplers.size());
    }
 
    context->Draw(pass.vertices, 0);
@@ -4303,11 +4756,9 @@ void MSEffectRuntime::Impl::render_pass(Effect &effect, Pass &pass) {
       backbuffer_dirty = true;
    }
 
-   if (pass.generate_mipmaps) {
-      context->OMSetRenderTargets(0, nullptr, nullptr);
+   if (pass.needs_mip_autogen) {
       release_pass_bindings();
-
-      for (const TexturePtr &texture : targets) {
+      for (Texture *texture : pass.resolved_targets) {
          if (texture != nullptr && texture->mip_autogen && texture->srv != nullptr) {
             context->GenerateMips(texture->srv.Get());
          }
@@ -4322,18 +4773,29 @@ void MSEffectRuntime::Impl::upload_constants(Effect &effect) {
 
    // The measured angle is written into this copy only: the uniform store, the
    // preset and save_preset keep the author's number.
-   const uint8_t *source = effect.uniform_data.data();
-   const bool patch_fov = effect.frame_takes_camera && effect.frame_field_of_view > 0.0f;
-   const bool patch_world_up = effect.has_world_up;
+   const bool patch_fov = effect.frame_takes_camera && effect.frame_field_of_view > 0.0f
+      && !effect.fov_uniform_indices.empty();
+   const bool patch_world_up = effect.has_world_up && !effect.world_up_uniform_indices.empty();
+   const bool camera_active = patch_fov || patch_world_up;
 
-   if (patch_fov || patch_world_up) {
+   // Skip Map(WRITE_DISCARD) + memcpy + Unmap completely when neither uniform_data
+   // nor camera overrides changed since the last GPU upload.
+   if (!effect.constants_dirty && !camera_active && !effect.last_patched_camera) {
+      return;
+   }
+
+   const uint8_t *source = effect.uniform_data.data();
+
+   if (camera_active) {
       patched_uniforms = effect.uniform_data;
-      const float lowest = -std::numeric_limits<float>::max();
-      const float highest = std::numeric_limits<float>::max();
 
       float world_up_vec[3] = {0.0f, 1.0f, 0.0f};
       if (patch_world_up) {
-         const MSEffectCamera cam = current_camera();
+         if (!frame_camera_fetched) {
+            frame_camera_cached = current_camera();
+            frame_camera_fetched = true;
+         }
+         const MSEffectCamera &cam = frame_camera_cached;
          if (cam.valid) {
             // Column 1 of world_to_view is world +Y expressed in camera view space
             // (x = right, y = up, z = +forward = -back).
@@ -4349,28 +4811,21 @@ void MSEffectRuntime::Impl::upload_constants(Effect &effect) {
          }
       }
 
-      for (const Uniform &uniform : effect.uniforms) {
-         if (patch_fov && uniform.field_of_view
-             && uniform.info.offset + sizeof(float) <= patched_uniforms.size()) {
-            float minimum = lowest;
-            float maximum = highest;
-
-            for (const reshadefx::annotation &annotation : uniform.info.annotations) {
-               if (annotation.name == "ui_min") {
-                  minimum = annotation.type.is_floating_point()
-                     ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
-               } else if (annotation.name == "ui_max") {
-                  maximum = annotation.type.is_floating_point()
-                     ? annotation.value.as_float[0] : static_cast<float>(annotation.value.as_int[0]);
-               }
+      if (patch_fov) {
+         for (size_t idx : effect.fov_uniform_indices) {
+            const Uniform &uniform = effect.uniforms[idx];
+            if (uniform.info.offset + sizeof(float) <= patched_uniforms.size()) {
+               const float value = std::min(std::max(effect.frame_field_of_view, uniform.fov_min), uniform.fov_max);
+               std::memcpy(patched_uniforms.data() + uniform.info.offset, &value, sizeof(value));
             }
-
-            const float value = std::min(std::max(effect.frame_field_of_view, minimum), maximum);
-            std::memcpy(patched_uniforms.data() + uniform.info.offset, &value, sizeof(value));
          }
-         if (patch_world_up && uniform.world_up
-             && uniform.info.offset + sizeof(world_up_vec) <= patched_uniforms.size()) {
-            std::memcpy(patched_uniforms.data() + uniform.info.offset, world_up_vec, sizeof(world_up_vec));
+      }
+      if (patch_world_up) {
+         for (size_t idx : effect.world_up_uniform_indices) {
+            const Uniform &uniform = effect.uniforms[idx];
+            if (uniform.info.offset + sizeof(world_up_vec) <= patched_uniforms.size()) {
+               std::memcpy(patched_uniforms.data() + uniform.info.offset, world_up_vec, sizeof(world_up_vec));
+            }
          }
       }
 
@@ -4382,6 +4837,8 @@ void MSEffectRuntime::Impl::upload_constants(Effect &effect) {
    if (SUCCEEDED(context->Map(effect.constants.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
       std::memcpy(mapped.pData, source, effect.uniform_data.size());
       context->Unmap(effect.constants.Get(), 0);
+      effect.constants_dirty = false;
+      effect.last_patched_camera = camera_active;
    }
 }
 
@@ -4390,7 +4847,11 @@ void MSEffectRuntime::Impl::write_bytes(Effect &effect, size_t offset, const voi
       return;
    }
 
-   std::memcpy(effect.uniform_data.data() + offset, bytes, size);
+   uint8_t *dst = effect.uniform_data.data() + offset;
+   if (std::memcmp(dst, bytes, size) != 0) {
+      std::memcpy(dst, bytes, size);
+      effect.constants_dirty = true;
+   }
 }
 
 void MSEffectRuntime::Impl::write_scalar(Effect &effect, Uniform &uniform, double value) {
@@ -4544,7 +5005,8 @@ MSEffectRuntime::Impl::Special MSEffectRuntime::Impl::special_from_annotations(
 }
 
 void MSEffectRuntime::Impl::update_specials(Effect &effect) {
-   for (Uniform &uniform : effect.uniforms) {
+   for (size_t idx : effect.special_uniform_indices) {
+      Uniform &uniform = effect.uniforms[idx];
       switch (uniform.special) {
          case Special::frame_time:
             // PrismShade's frametime is milliseconds; effects divide it to get fps.
@@ -4558,20 +5020,16 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
             }
             break;
          case Special::random: {
-            const std::int64_t minimum = annotation_int(uniform.info.annotations, "min", 0);
-            const std::int64_t maximum = annotation_int(uniform.info.annotations, "max", RAND_MAX);
-            const std::int64_t low = std::min(minimum, maximum);
-            const std::int64_t high = std::max(minimum, maximum);
-            const std::int64_t span = high - low + 1;
-            const std::int64_t value = low + static_cast<std::int64_t>(std::rand()) % span;
+            const std::int64_t value = uniform.random_low
+               + static_cast<std::int64_t>(std::rand()) % uniform.random_span;
             write_scalar(effect, uniform, static_cast<double>(value));
             break;
          }
          case Special::ping_pong: {
-            float minimum = annotation_float(uniform.info.annotations, "min", 0.0f);
-            float maximum = annotation_float(uniform.info.annotations, "max", 1.0f);
-            float step = annotation_float(uniform.info.annotations, "step", 1.0f);
-            float smoothing = annotation_float(uniform.info.annotations, "smoothing", 0.0f);
+            const float minimum = uniform.pp_min;
+            const float maximum = uniform.pp_max;
+            const float step = uniform.pp_step;
+            const float smoothing = uniform.pp_smoothing;
 
             if (!uniform.ping_pong_started) {
                if (uniform.info.offset + sizeof(float) <= effect.uniform_data.size()) {
@@ -4607,12 +5065,17 @@ void MSEffectRuntime::Impl::update_specials(Effect &effect) {
             break;
          }
          case Special::date: {
-            std::time_t now = std::time(nullptr);
-            std::tm local = {};
-            localtime_s(&local, &now);
-            int value[4] = {local.tm_year + 1900, local.tm_mon + 1, local.tm_mday,
-                            local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec};
-            write_bytes(effect, uniform.info.offset, value, sizeof(value));
+            if (!frame_date_valid) {
+               std::time_t now = std::time(nullptr);
+               std::tm local = {};
+               localtime_s(&local, &now);
+               frame_date_values[0] = local.tm_year + 1900;
+               frame_date_values[1] = local.tm_mon + 1;
+               frame_date_values[2] = local.tm_mday;
+               frame_date_values[3] = local.tm_hour * 3600 + local.tm_min * 60 + local.tm_sec;
+               frame_date_valid = true;
+            }
+            write_bytes(effect, uniform.info.offset, frame_date_values, sizeof(frame_date_values));
             break;
          }
          case Special::timer:
@@ -4909,6 +5372,7 @@ void MSEffectRuntime::Impl::apply_preset() {
    }
 
    rebuild_order();
+   refresh_active_semantics();
 }
 
 bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, const std::string &effect_file,
@@ -4932,6 +5396,8 @@ bool MSEffectRuntime::Impl::set_technique_enabled(const std::string &technique, 
    if (!found) {
       return false;
    }
+
+   refresh_active_semantics();
 
    std::vector<std::string> enabled_entries;
 
@@ -5266,130 +5732,19 @@ std::vector<MSEffectUniformEntry> MSEffectRuntime::Impl::uniforms_for_effect(
 }
 
 bool MSEffectRuntime::Impl::uses_depth() const {
-   std::lock_guard<std::recursive_mutex> lock(mutex);
-
-   for (const std::pair<size_t, size_t> &entry : technique_order) {
-      if (entry.first >= effects.size()) {
-         continue;
-      }
-
-      const Effect &effect = effects[entry.first];
-
-      if (entry.second >= effect.techniques.size()) {
-         continue;
-      }
-
-      const Technique &technique = effect.techniques[entry.second];
-
-      if (!technique.enabled) {
-         continue;
-      }
-
-      for (const Pass &pass : technique.passes) {
-         for (const TextureBinding &binding : pass.textures) {
-            if (binding.index >= effect.compiled.module.samplers.size()) {
-               continue;
-            }
-
-            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
-            auto found = effect.textures.find(sampler.texture_name);
-
-            if (found != effect.textures.end() && found->second != nullptr
-                && found->second->semantic_kind == Texture::SemanticKind::depth) {
-               return true;
-            }
-         }
-      }
-   }
-
-   return false;
+   return (active_semantic_mask.load(std::memory_order_acquire) & kSemanticBitDepth) != 0u;
 }
 
 bool MSEffectRuntime::Impl::uses_motion() const {
-   std::lock_guard<std::recursive_mutex> lock(mutex);
-
-   for (const std::pair<size_t, size_t> &entry : technique_order) {
-      if (entry.first >= effects.size()) {
-         continue;
-      }
-
-      const Effect &effect = effects[entry.first];
-
-      if (entry.second >= effect.techniques.size()) {
-         continue;
-      }
-
-      const Technique &technique = effect.techniques[entry.second];
-
-      if (!technique.enabled) {
-         continue;
-      }
-
-      for (const Pass &pass : technique.passes) {
-         for (const TextureBinding &binding : pass.textures) {
-            if (binding.index >= effect.compiled.module.samplers.size()) {
-               continue;
-            }
-
-            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
-            auto found = effect.textures.find(sampler.texture_name);
-
-            if (found != effect.textures.end() && found->second != nullptr
-                && found->second->semantic_kind == Texture::SemanticKind::motion) {
-               return true;
-            }
-         }
-      }
-   }
-
-   return false;
+   return (active_semantic_mask.load(std::memory_order_acquire) & kSemanticBitMotion) != 0u;
 }
 
 uint32_t MSEffectRuntime::Impl::uses_raytrace_mask() const {
-   std::lock_guard<std::recursive_mutex> lock(mutex);
-   uint32_t mask = 0u;
-
-   for (const std::pair<size_t, size_t> &entry : technique_order) {
-      if (entry.first >= effects.size()) {
-         continue;
-      }
-
-      const Effect &effect = effects[entry.first];
-
-      if (entry.second >= effect.techniques.size()) {
-         continue;
-      }
-
-      const Technique &technique = effect.techniques[entry.second];
-
-      if (!technique.enabled) {
-         continue;
-      }
-
-      for (const Pass &pass : technique.passes) {
-         for (const TextureBinding &binding : pass.textures) {
-            if (binding.index >= effect.compiled.module.samplers.size()) {
-               continue;
-            }
-
-            const reshadefx::sampler &sampler = effect.compiled.module.samplers[binding.index];
-            auto found = effect.textures.find(sampler.texture_name);
-
-            if (found != effect.textures.end() && found->second != nullptr) {
-               if (found->second->semantic_kind == Texture::SemanticKind::raytrace) {
-                  mask |= 1u;
-               } else if (found->second->semantic_kind == Texture::SemanticKind::raytrace_gi) {
-                  mask |= 2u;
-               }
-               if (mask == 3u) {
-                  return mask;
-               }
-            }
-         }
-      }
-   }
-
-   return mask;
+   const uint32_t mask = active_semantic_mask.load(std::memory_order_acquire);
+   uint32_t out = 0u;
+   if ((mask & kSemanticBitRayTrace) != 0u) out |= 1u;
+   if ((mask & kSemanticBitRayTraceGi) != 0u) out |= 2u;
+   return out;
 }
 
 void MSEffectRuntime::Impl::set_raytrace_texture(ID3D11Texture2D *texture) {
@@ -5831,11 +6186,14 @@ MSEffectCamera MSEffectRuntime::frame_camera() const {
 }
 
 void MSEffectRuntime::set_steady_effects(bool enabled) {
-   impl_->steady_enabled.store(enabled, std::memory_order_relaxed);
+   const bool was_enabled = impl_->steady_enabled.exchange(enabled, std::memory_order_relaxed);
 
-   if (!enabled) {
+   if (!enabled && was_enabled) {
       std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
       impl_->steady_status_text.clear();
+      if (impl_->steady != nullptr) {
+         impl_->steady->trim(0);
+      }
    }
 }
 
@@ -5978,7 +6336,11 @@ bool MSEffectRuntime::set_uniform_bytes(uint64_t handle, const void *data, std::
       return false;
    }
 
-   std::memcpy(effect.uniform_data.data() + uniform.info.offset, data, bytes);
+   uint8_t *dst = effect.uniform_data.data() + uniform.info.offset;
+   if (std::memcmp(dst, data, bytes) != 0) {
+      std::memcpy(dst, data, bytes);
+      effect.constants_dirty = true;
+   }
 
    return true;
 }

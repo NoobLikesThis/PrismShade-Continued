@@ -77,6 +77,14 @@ struct MSEffectCompileRequest {
 
    // D3DCompile optimization level, -1 for none, 0 through 3.
    int optimization_level = 3;
+
+   // Disassemble each compiled DXBC blob into text. Needed by prismfx-compile
+   // (--out .asm); the runtime sets this false to avoid D3DDisassemble cost and RAM.
+   bool want_assembly = true;
+
+   // Optional persistent directory for compiled DXBC/module cache files.
+   // Empty disables disk caching.
+   std::filesystem::path cache_directory;
 };
 
 struct MSEffectCompileResult {
@@ -98,6 +106,11 @@ struct MSEffectCompileResult {
    std::vector<std::pair<std::string, float>> depth_constants;
    std::vector<std::string> unresolved_depth_definitions;
    std::vector<std::filesystem::path> included_files;
+
+   // True when the effect's raw source text mentions RESHADE_DEPTH_LINEARIZATION_FAR_PLANE
+   // (computed during compile so the runtime does not re-read the .fx file from disk).
+   bool source_linearizes_depth = false;
+   bool from_cache = false;
 
    double preprocess_ms = 0.0;
    double parse_ms = 0.0;

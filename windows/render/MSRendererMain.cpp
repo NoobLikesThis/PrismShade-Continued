@@ -602,6 +602,31 @@ void expand_depth(const float *source, std::uint32_t sourceWidth, std::uint32_t 
    const int maxX = static_cast<int>(sourceWidth) - 1;
    const int maxY = static_cast<int>(sourceHeight) - 1;
 
+   // Precompute per-column sample coordinates once (avoids 6M floor/clamp calls per frame).
+   struct XSample {
+      int x0;
+      int x1;
+      int xn;
+      float tx;
+   };
+   thread_local std::vector<XSample> xTable;
+   thread_local std::uint32_t cachedSrcW = 0;
+   thread_local std::uint32_t cachedDstW = 0;
+   if (cachedSrcW != sourceWidth || cachedDstW != width || xTable.size() != width) {
+      xTable.resize(width);
+      for (std::uint32_t x = 0; x < width; ++x) {
+         const float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+         const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, maxX);
+         const int x1 = std::clamp(x0 + 1, 0, maxX);
+         const int xn = std::clamp(static_cast<int>(std::floor(fx + 0.5f)), 0, maxX);
+         const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+         xTable[x] = {x0, x1, xn, tx};
+      }
+      cachedSrcW = sourceWidth;
+      cachedDstW = width;
+   }
+   const XSample *xs = xTable.data();
+
    for (std::uint32_t y = 0; y < height; ++y) {
       const float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
       const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, maxY);
@@ -615,25 +640,20 @@ void expand_depth(const float *source, std::uint32_t sourceWidth, std::uint32_t 
       float *dstRow = target.data() + static_cast<std::size_t>(y) * width;
 
       for (std::uint32_t x = 0; x < width; ++x) {
-         const float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
-         const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, maxX);
-         const int x1 = std::clamp(x0 + 1, 0, maxX);
-         const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
-
-         const float d00 = row0[x0];
-         const float d10 = row0[x1];
-         const float d01 = row1[x0];
-         const float d11 = row1[x1];
-         const float dMin = std::min({d00, d10, d01, d11});
-         const float dMax = std::max({d00, d10, d01, d11});
+         const XSample &s = xs[x];
+         const float d00 = row0[s.x0];
+         const float d10 = row0[s.x1];
+         const float d01 = row1[s.x0];
+         const float d11 = row1[s.x1];
+         const float dMin = std::min(std::min(d00, d10), std::min(d01, d11));
+         const float dMax = std::max(std::max(d00, d10), std::max(d01, d11));
 
          if (dMin > 0.0f && (dMax - dMin) <= 0.05f * std::max(dMax, 1e-4f)) {
-            const float top = d00 + (d10 - d00) * tx;
-            const float bot = d01 + (d11 - d01) * tx;
+            const float top = d00 + (d10 - d00) * s.tx;
+            const float bot = d01 + (d11 - d01) * s.tx;
             dstRow[x] = top + (bot - top) * ty;
          } else {
-            const int xn = std::clamp(static_cast<int>(std::floor(fx + 0.5f)), 0, maxX);
-            dstRow[x] = rowN[xn];
+            dstRow[x] = rowN[s.xn];
          }
       }
    }

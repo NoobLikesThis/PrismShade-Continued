@@ -6202,8 +6202,6 @@ bool ui_open()
 
 void draw_overlay(effect_runtime *runtime)
 {
-   auto grain = grain_textures.find(runtime);
-   shell_set_grain_texture(grain == grain_textures.end() ? 0 : grain->second.view.handle);
    MenuState &menu = state();
    Keybinds &keys = menu.keybinds;
    bool card_hidden = keys.capturing >= 0 && ImGui::GetFrameCount() - keys.drawn_frame > 1;
@@ -6265,6 +6263,8 @@ void draw_overlay(effect_runtime *runtime)
    }
 
    if (ui_visible) {
+      auto grain = grain_textures.find(runtime);
+      shell_set_grain_texture(grain == grain_textures.end() ? 0 : grain->second.view.handle);
       float uiScale = 0.0f;
       const bool supersampled = interface_scale(uiScale);
       const float scale = menu.prefs.scale * (supersampled ? uiScale : 1.0f);

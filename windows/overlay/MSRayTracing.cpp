@@ -476,6 +476,14 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
     }
 
     float3 dir = oct_decode_sky(uv);
+    // TraceReflections only samples SkyProbeTex for upward/horizon rays (dir.y > -0.05).
+    // Skipping the entire unobserved lower hemisphere cuts ~47% of sky-probe work with
+    // bit-identical results for all sampled rays.
+    if (dir.y < -0.12)
+    {
+        OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
     float2 horiz = dir.xz;
     float azLen = length(horiz);
     float2 az = (azLen > 1e-4) ? (horiz / azLen) : float2(0.0, -1.0);
@@ -653,6 +661,14 @@ D3D12_RESOURCE_BARRIER uav_barrier(ID3D12Resource *resource)
    return barrier;
 }
 
+void push_transition(D3D12_RESOURCE_BARRIER *barriers, UINT &count, ID3D12Resource *resource,
+   D3D12_RESOURCE_STATES &state, D3D12_RESOURCE_STATES after)
+{
+   if (state == after || resource == nullptr) return;
+   barriers[count++] = transition_barrier(resource, state, after);
+   state = after;
+}
+
 void emit_transition(ID3D12GraphicsCommandList *list, ID3D12Resource *resource,
    D3D12_RESOURCE_STATES &state, D3D12_RESOURCE_STATES after)
 {
@@ -733,7 +749,8 @@ bool compile_compute(const char *source, const char *entry, Microsoft::WRL::ComP
 {
    Microsoft::WRL::ComPtr<ID3DBlob> errors;
    const HRESULT hr = D3DCompile(source, std::strlen(source), "PrismShade world-space RT compute",
-      nullptr, nullptr, entry, "cs_5_0", D3DCOMPILE_ENABLE_STRICTNESS, 0,
+      nullptr, nullptr, entry, "cs_5_0",
+      D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
       blob.ReleaseAndGetAddressOf(), errors.GetAddressOf());
    if (FAILED(hr)) {
       if (errorOut != nullptr && errors != nullptr) {
@@ -844,6 +861,7 @@ void RayTracingRenderer::invalidate_world_cache()
    liveSlot_ = 0;
    lastCaptureFrame_ = 0;
    worldCachesNeedClear_ = true;
+   skyProbeResolvedValid_ = false;
    voxelOriginValid_ = false;
    firstFrame_ = true;
 }
@@ -879,6 +897,10 @@ void RayTracingRenderer::release_size_resources()
    }
    blasScratch_.Reset();
    for (UINT f = 0; f < kUploadFrames; ++f) {
+      if (instanceBuffer_[f] && instanceBufferMapped_[f] != nullptr) {
+         instanceBuffer_[f]->Unmap(0, nullptr);
+         instanceBufferMapped_[f] = nullptr;
+      }
       instanceBuffer_[f].Reset();
    }
    tlasResult_.Reset();
@@ -912,11 +934,15 @@ void RayTracingRenderer::release_size_resources()
    historyIndex_ = 0;
    firstFrame_ = true;
    sized_ = false;
+   reflSized_ = false;
+   giSized_ = false;
 }
 
 void RayTracingRenderer::shutdown()
 {
    release_size_resources();
+   dummyUavTex_.Reset();
+   dummySrvTex_.Reset();
    skyProbeResolved_.Reset();
    skyProbe_.Reset();
    voxelGrid_.Reset();
@@ -925,8 +951,21 @@ void RayTracingRenderer::shutdown()
    voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
    worldCachesReady_ = false;
    worldCachesNeedClear_ = true;
+   skyProbeResolvedValid_ = false;
    voxelOriginValid_ = false;
    for (UINT f = 0; f < kUploadFrames; ++f) {
+      if (scrollConstants_[f] && scrollConstantsMapped_[f] != nullptr) {
+         scrollConstants_[f]->Unmap(0, nullptr);
+         scrollConstantsMapped_[f] = nullptr;
+      }
+      if (keyframeConstants_[f] && keyframeConstantsMapped_[f] != nullptr) {
+         keyframeConstants_[f]->Unmap(0, nullptr);
+         keyframeConstantsMapped_[f] = nullptr;
+      }
+      if (constants_[f] && constantsMapped_[f] != nullptr) {
+         constants_[f]->Unmap(0, nullptr);
+         constantsMapped_[f] = nullptr;
+      }
       scrollConstants_[f].Reset();
       keyframeConstants_[f].Reset();
       constants_[f].Reset();
@@ -1135,9 +1174,14 @@ bool RayTracingRenderer::initialize(ID3D12Device *device, std::string *reason)
           || !create_buffer(device_.Get(), 1024, D3D12_RESOURCE_FLAG_NONE,
              D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, keyframeConstants_[f])
           || !create_buffer(device_.Get(), 256, D3D12_RESOURCE_FLAG_NONE,
-             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, scrollConstants_[f])) {
+             D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_HEAP_TYPE_UPLOAD, scrollConstants_[f])
+          || FAILED(constants_[f]->Map(0, nullptr, &constantsMapped_[f]))
+          || FAILED(keyframeConstants_[f]->Map(0, nullptr, &keyframeConstantsMapped_[f]))
+          || FAILED(scrollConstants_[f]->Map(0, nullptr, &scrollConstantsMapped_[f]))) {
          return fail("ray tracing constant buffer creation failed");
       }
+      std::memset(keyframeConstantsMapped_[f], 0, 1024);
+      std::memset(scrollConstantsMapped_[f], 0, 256);
    }
    if (!ensure_world_caches(reason)) {
       return false;
@@ -1156,7 +1200,11 @@ bool RayTracingRenderer::ensure_world_caches(std::string *reason)
        || !create_texture2d(device_.Get(), kSkyProbeSize, kSkyProbeSize, DXGI_FORMAT_R16G16B16A16_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, skyProbeResolved_)
        || !create_texture3d(device_.Get(), kVoxelX, kVoxelY, kVoxelZ, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, voxelGrid_)) {
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, voxelGrid_)
+       || !create_texture2d(device_.Get(), 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, dummySrvTex_)
+       || !create_texture2d(device_.Get(), 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, dummyUavTex_)) {
       if (reason != nullptr) *reason = "world-space sky/voxel cache creation failed";
       return false;
    }
@@ -1165,6 +1213,51 @@ bool RayTracingRenderer::ensure_world_caches(std::string *reason)
    voxelGridState_ = D3D12_RESOURCE_STATE_COMMON;
    worldCachesReady_ = true;
    worldCachesNeedClear_ = true;
+   skyProbeResolvedValid_ = false;
+   return true;
+}
+
+bool RayTracingRenderer::ensure_refl_resources(std::string *reason)
+{
+   if (reflSized_) return true;
+   if (!create_texture2d(device_.Get(), reflWidth_, reflHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawRefl_)
+       || !create_texture2d(device_.Get(), width_, height_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyRefl_[0])
+       || !create_texture2d(device_.Get(), width_, height_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyRefl_[1])) {
+      rawRefl_.Reset();
+      historyRefl_[0].Reset();
+      historyRefl_[1].Reset();
+      if (reason != nullptr) *reason = "ray tracing reflection texture creation failed";
+      return false;
+   }
+   rawReflState_ = D3D12_RESOURCE_STATE_COMMON;
+   historyReflState_[0] = D3D12_RESOURCE_STATE_COMMON;
+   historyReflState_[1] = D3D12_RESOURCE_STATE_COMMON;
+   reflSized_ = true;
+   return true;
+}
+
+bool RayTracingRenderer::ensure_gi_resources(std::string *reason)
+{
+   if (giSized_) return true;
+   if (!create_texture2d(device_.Get(), giWidth_, giHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawGiAo_)
+       || !create_texture2d(device_.Get(), width_, height_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyGiAo_[0])
+       || !create_texture2d(device_.Get(), width_, height_, DXGI_FORMAT_R16G16B16A16_FLOAT,
+          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyGiAo_[1])) {
+      rawGiAo_.Reset();
+      historyGiAo_[0].Reset();
+      historyGiAo_[1].Reset();
+      if (reason != nullptr) *reason = "ray tracing GI/AO texture creation failed";
+      return false;
+   }
+   rawGiAoState_ = D3D12_RESOURCE_STATE_COMMON;
+   historyGiAoState_[0] = D3D12_RESOURCE_STATE_COMMON;
+   historyGiAoState_[1] = D3D12_RESOURCE_STATE_COMMON;
+   giSized_ = true;
    return true;
 }
 
@@ -1192,24 +1285,14 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    vertexCount_ = gridWidth_ * gridHeight_;
    indexCount_ = 2 * (gridWidth_ - 1) * (gridHeight_ - 1) * 3;
 
-   if (!create_texture2d(device_.Get(), reflWidth_, reflHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawRefl_)
-       || !create_texture2d(device_.Get(), giWidth_, giHeight_, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, rawGiAo_)
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyRefl_[0])
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyRefl_[1])
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyGiAo_[0])
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, historyGiAo_[1])
-       || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R32_FLOAT,
+   // Reflection and GI/AO raw/history buffers are allocated lazily on demand
+   // (saves ~37.3 MB VRAM at 1080p in reflection-only qUINT_ssr mode).
+   if (!create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R32_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, prevDepth_[0])
        || !create_texture2d(device_.Get(), width, height, DXGI_FORMAT_R32_FLOAT,
           D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, prevDepth_[1])) {
       release_size_resources();
-      if (reason != nullptr) *reason = "ray tracing intermediate/history texture creation failed";
+      if (reason != nullptr) *reason = "ray tracing depth history texture creation failed";
       return false;
    }
 
@@ -1277,7 +1360,8 @@ bool RayTracingRenderer::ensure_size(UINT width, UINT height, std::string *reaso
    for (UINT f = 0; f < kUploadFrames; ++f) {
       if (!create_buffer(device_.Get(), sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * kKeyframeSlots,
              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ,
-             D3D12_HEAP_TYPE_UPLOAD, instanceBuffer_[f])) {
+             D3D12_HEAP_TYPE_UPLOAD, instanceBuffer_[f])
+          || FAILED(instanceBuffer_[f]->Map(0, nullptr, &instanceBufferMapped_[f]))) {
          release_size_resources();
          if (reason != nullptr) *reason = "ray tracing instance buffer creation failed";
          return false;
@@ -1398,6 +1482,19 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    if (!ensure_size(params.width, params.height, &sizeError)) {
       status_ = sizeError;
       available_ = false;
+      return false;
+   }
+   const std::uint32_t effectiveLayerMask = params.raytraceLayerMask != 0u
+      ? params.raytraceLayerMask
+      : (params.raytraceLayerOnly ? 1u : 0u);
+   const bool wantRefl = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 1u) != 0u);
+   const bool wantGiAo = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 2u) != 0u);
+   if (wantRefl && !ensure_refl_resources(&sizeError)) {
+      status_ = sizeError;
+      return false;
+   }
+   if (wantGiAo && !ensure_gi_resources(&sizeError)) {
+      status_ = sizeError;
       return false;
    }
    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList4> list4;
@@ -1534,18 +1631,27 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
    for (UINT i = 0; i < kKeyframeSlots; ++i) {
       write_tex2d_srv(kSlotRtKeyframeBase + i, keyframes_[i].colourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
    }
+   // Active layer resources (inactive layers bind tiny 1x1 dummy textures so D3D12
+   // descriptors stay valid with zero wasted VRAM and zero state hazards).
+   ID3D12Resource *rawReflRes = wantRefl ? rawRefl_.Get() : nullptr;
+   ID3D12Resource *rawGiAoRes = wantGiAo ? rawGiAo_.Get() : nullptr;
+   ID3D12Resource *histReflReadRes = wantRefl ? historyRefl_[readIndex].Get() : dummySrvTex_.Get();
+   ID3D12Resource *histGiAoReadRes = wantGiAo ? historyGiAo_[readIndex].Get() : dummySrvTex_.Get();
+   ID3D12Resource *histReflWriteRes = wantRefl ? historyRefl_[writeIndex].Get() : dummyUavTex_.Get();
+   ID3D12Resource *histGiAoWriteRes = wantGiAo ? historyGiAo_[writeIndex].Get() : dummyUavTex_.Get();
+
    // DXR UAVs (14..15)
-   write_tex2d_uav(kSlotRtRawReflUav, rawRefl_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_uav(kSlotRtRawGiAoUav, rawGiAo_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotRtRawReflUav, rawReflRes ? rawReflRes : dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotRtRawGiAoUav, rawGiAoRes ? rawGiAoRes : dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
 
    // Compute SRVs (16..23)
    write_tex2d_srv(kSlotCsColour, colour, colourFormat);
    write_tex2d_srv(kSlotCsDepth, depth, DXGI_FORMAT_R32_FLOAT);
    write_tex2d_srv(kSlotCsMotion, motion, DXGI_FORMAT_R16G16_FLOAT);
-   write_tex2d_srv(kSlotCsRawRefl, rawRefl_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsRawGiAo, rawGiAo_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsHistReflR, historyRefl_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsHistGiAoR, historyGiAo_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsRawRefl, rawReflRes ? rawReflRes : dummySrvTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsRawGiAo, rawGiAoRes ? rawGiAoRes : dummySrvTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsHistReflR, histReflReadRes, DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsHistGiAoR, histGiAoReadRes, DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_srv(kSlotCsPrevDepthR, prevDepth_[readIndex].Get(), DXGI_FORMAT_R32_FLOAT);
 
    // Compute Geometry/Cache UAVs (24..27)
@@ -1572,45 +1678,40 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       voxUav.Texture3D.FirstWSlice = 0;
       voxUav.Texture3D.WSize = kVoxelZ;
       device_->CreateUnorderedAccessView(voxelGrid_.Get(), nullptr, &voxUav, cpuAt(kSlotCsVoxelGridUav));
-      write_tex2d_uav(kSlotCsUavGeomBase + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+      write_tex2d_uav(kSlotCsUavGeomBase + 4, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    }
 
    // Compute Denoise/Composite UAVs (29..33)
-   const std::uint32_t effectiveLayerMask = params.raytraceLayerMask != 0u
-      ? params.raytraceLayerMask
-      : (params.raytraceLayerOnly ? 1u : 0u);
-   const bool wantRefl = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 1u) != 0u);
-   const bool wantGiAo = (effectiveLayerMask == 0u) || ((effectiveLayerMask & 2u) != 0u);
    ID3D12Resource *giDest = (giOutput != nullptr) ? giOutput : output;
    const DXGI_FORMAT outFormat = output->GetDesc().Format;
    const DXGI_FORMAT giFormat = giDest->GetDesc().Format;
    write_tex2d_uav(kSlotCsOutputUav, output, outFormat);
-   write_tex2d_uav(kSlotCsHistReflW, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_uav(kSlotCsHistGiAoW, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsHistReflW, histReflWriteRes, DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsHistGiAoW, histGiAoWriteRes, DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsPrevDepthW, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
    write_tex2d_uav(kSlotCsGiOutUav, giDest, giFormat);
 
    // Compute Keyframe Copy UAV (34..38; fill 35..38 with valid dummy UAVs for Debug Layer)
    write_tex2d_uav(kSlotCsKeyframeCopyUav, liveKf.colourTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-   write_tex2d_uav(kSlotCsKeyframeCopyUav + 1, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_uav(kSlotCsKeyframeCopyUav + 2, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsKeyframeCopyUav + 1, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsKeyframeCopyUav + 2, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsKeyframeCopyUav + 3, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
-   write_tex2d_uav(kSlotCsKeyframeCopyUav + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsKeyframeCopyUav + 4, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
 
    // Compute Sky Probe Resolve UAV (39..43) & SRV (44..51) tables
    write_tex2d_uav(kSlotCsUavSkyResolveBase + 0, skyProbeResolved_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_uav(kSlotCsUavSkyResolveBase + 1, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_uav(kSlotCsUavSkyResolveBase + 2, historyGiAo_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 1, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 2, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_uav(kSlotCsUavSkyResolveBase + 3, prevDepth_[writeIndex].Get(), DXGI_FORMAT_R32_FLOAT);
-   write_tex2d_uav(kSlotCsUavSkyResolveBase + 4, historyRefl_[writeIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_uav(kSlotCsUavSkyResolveBase + 4, dummyUavTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
 
    write_tex2d_srv(kSlotCsSrvSkyResolveBase + 0, colour, colourFormat);
    write_tex2d_srv(kSlotCsSrvSkyResolveBase + 1, depth, DXGI_FORMAT_R32_FLOAT);
    write_tex2d_srv(kSlotCsSrvSkyResolveBase + 2, motion, DXGI_FORMAT_R16G16_FLOAT);
    write_tex2d_srv(kSlotCsSrvSkyResolveBase + 3, skyProbe_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 4, historyRefl_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 5, historyRefl_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 6, historyGiAo_[readIndex].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 4, dummySrvTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 5, dummySrvTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+   write_tex2d_srv(kSlotCsSrvSkyResolveBase + 6, dummySrvTex_.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
    write_tex2d_srv(kSlotCsSrvSkyResolveBase + 7, prevDepth_[readIndex].Get(), DXGI_FORMAT_R32_FLOAT);
 
    // --- Upload constant buffers ---
@@ -1649,15 +1750,12 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
          inst.AccelerationStructure = keyframes_[i].blasResult->GetGPUVirtualAddress();
       }
 
-      void *mapped = nullptr;
-      if (FAILED(instanceBuffer_[ringIdx]->Map(0, nullptr, &mapped))) return false;
-      std::memcpy(mapped, instances, sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * activeInstances);
-      instanceBuffer_[ringIdx]->Unmap(0, nullptr);
-
-      if (FAILED(keyframeConstants_[ringIdx]->Map(0, nullptr, &mapped))) return false;
-      std::memset(mapped, 0, 1024);
-      std::memcpy(mapped, &kfConst, sizeof(kfConst));
-      keyframeConstants_[ringIdx]->Unmap(0, nullptr);
+      if (instanceBufferMapped_[ringIdx] == nullptr || keyframeConstantsMapped_[ringIdx] == nullptr) {
+         return false;
+      }
+      std::memcpy(instanceBufferMapped_[ringIdx], instances,
+         sizeof(D3D12_RAYTRACING_INSTANCE_DESC) * activeInstances);
+      std::memcpy(keyframeConstantsMapped_[ringIdx], &kfConst, sizeof(kfConst));
    }
    {
       TraceConstants tc{};
@@ -1699,12 +1797,10 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       tc.cacheParams[1] = static_cast<float>(keyframeHeight_);
       tc.cacheParams[2] = static_cast<float>(kSkyProbeSize);
       tc.cacheParams[3] = static_cast<float>(frameCounter_ & 3u);
-      void *mapped = nullptr;
-      if (FAILED(constants_[ringIdx]->Map(0, nullptr, &mapped))) return false;
-      std::memcpy(mapped, &tc, sizeof(tc));
-      constants_[ringIdx]->Unmap(0, nullptr);
+      if (constantsMapped_[ringIdx] == nullptr) return false;
+      std::memcpy(constantsMapped_[ringIdx], &tc, sizeof(tc));
    }
-   if (needVoxelScrollClear) {
+   if (needVoxelScrollClear && scrollConstantsMapped_[ringIdx] != nullptr) {
       ScrollConstants sc{};
       sc.scrollDelta[0] = scrollDelta[0];
       sc.scrollDelta[1] = scrollDelta[1];
@@ -1712,51 +1808,68 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       sc.newCellOrigin[0] = voxelCellOrigin_[0];
       sc.newCellOrigin[1] = voxelCellOrigin_[1];
       sc.newCellOrigin[2] = voxelCellOrigin_[2];
-      void *mapped = nullptr;
-      if (SUCCEEDED(scrollConstants_[ringIdx]->Map(0, nullptr, &mapped))) {
-         std::memset(mapped, 0, 256);
-         std::memcpy(mapped, &sc, sizeof(sc));
-         scrollConstants_[ringIdx]->Unmap(0, nullptr);
-      }
+      std::memcpy(scrollConstantsMapped_[ringIdx], &sc, sizeof(sc));
    }
 
-   // --- Bind descriptor heap & transition compute resources ---
+   // --- Bind descriptor heap & batch compute resource transitions ---
    ID3D12DescriptorHeap *heaps[] = {heap_.Get()};
    list->SetDescriptorHeaps(1, heaps);
 
-   if (liveKf.geometryState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-      D3D12_RESOURCE_BARRIER toUav[2] = {
-         transition_barrier(liveKf.vertexBuffer.Get(), liveKf.geometryState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-         transition_barrier(liveKf.indexBuffer.Get(), liveKf.geometryState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)};
-      list->ResourceBarrier(2, toUav);
-      liveKf.geometryState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-   }
-   emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   emit_transition(list, skyProbeResolved_.Get(), skyProbeResolvedState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   emit_transition(list, voxelGrid_.Get(), voxelGridState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   // Ensure all keyframe colour textures are in ALL_SHADER_RESOURCE before DXR
-   // (liveKf.colourTex transitions to UAV briefly below if captured).
-   for (UINT i = 0; i < kKeyframeSlots; ++i) {
-      if (i == liveSlot_ && captureKeyframe) continue;
-      emit_transition(list, keyframes_[i].colourTex.Get(), keyframes_[i].colourState,
+   const bool needSkyResolve = params.worldCacheEnabled
+      && (!skyProbeResolvedValid_ || worldCachesNeedClear_ || captureKeyframe
+          || frameCounter_ <= 4u || (frameCounter_ & 3u) == 0u);
+   {
+      D3D12_RESOURCE_BARRIER preBarriers[24]{};
+      UINT nb = 0;
+      if (liveKf.geometryState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+         preBarriers[nb++] = transition_barrier(liveKf.vertexBuffer.Get(), liveKf.geometryState,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         preBarriers[nb++] = transition_barrier(liveKf.indexBuffer.Get(), liveKf.geometryState,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         liveKf.geometryState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      }
+      if (worldCachesNeedClear_ || params.worldCacheEnabled) {
+         push_transition(preBarriers, nb, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         push_transition(preBarriers, nb, voxelGrid_.Get(), voxelGridState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      if (needSkyResolve) {
+         push_transition(preBarriers, nb, skyProbeResolved_.Get(), skyProbeResolvedState_,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      } else {
+         push_transition(preBarriers, nb, skyProbeResolved_.Get(), skyProbeResolvedState_,
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      }
+      for (UINT i = 0; i < kKeyframeSlots; ++i) {
+         if (i == liveSlot_ && captureKeyframe) {
+            push_transition(preBarriers, nb, keyframes_[i].colourTex.Get(), keyframes_[i].colourState,
+               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         } else {
+            push_transition(preBarriers, nb, keyframes_[i].colourTex.Get(), keyframes_[i].colourState,
+               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         }
+      }
+      if (wantRefl) {
+         push_transition(preBarriers, nb, historyRefl_[readIndex].Get(), historyReflState_[readIndex],
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         push_transition(preBarriers, nb, historyRefl_[writeIndex].Get(), historyReflState_[writeIndex],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         push_transition(preBarriers, nb, rawRefl_.Get(), rawReflState_,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      if (wantGiAo) {
+         push_transition(preBarriers, nb, historyGiAo_[readIndex].Get(), historyGiAoState_[readIndex],
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         push_transition(preBarriers, nb, historyGiAo_[writeIndex].Get(), historyGiAoState_[writeIndex],
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         push_transition(preBarriers, nb, rawGiAo_.Get(), rawGiAoState_,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      }
+      push_transition(preBarriers, nb, prevDepth_[readIndex].Get(), prevDepthState_[readIndex],
          D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_transition(preBarriers, nb, prevDepth_[writeIndex].Get(), prevDepthState_[writeIndex],
+         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      if (nb > 0) list->ResourceBarrier(nb, preBarriers);
    }
-   // Ensure read history/prevDepth are in ALL_SHADER_RESOURCE for DenoiseAndComposite.
-   emit_transition(list, historyRefl_[readIndex].Get(), historyReflState_[readIndex],
-      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, historyGiAo_[readIndex].Get(), historyGiAoState_[readIndex],
-      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, prevDepth_[readIndex].Get(), prevDepthState_[readIndex],
-      D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, historyRefl_[writeIndex].Get(), historyReflState_[writeIndex],
-      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   emit_transition(list, historyGiAo_[writeIndex].Get(), historyGiAoState_[writeIndex],
-      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   emit_transition(list, prevDepth_[writeIndex].Get(), prevDepthState_[writeIndex],
-      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   // Keep rawRefl_ / rawGiAo_ in UAV for DXR output.
-   emit_transition(list, rawRefl_.Get(), rawReflState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-   emit_transition(list, rawGiAo_.Get(), rawGiAoState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
    // --- 1. Compute Prepass: mesh build + sky/voxel world cache update ---
    list->SetComputeRootSignature(computeRoot_.Get());
@@ -1790,49 +1903,45 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       list->SetPipelineState(injectVoxelsPso_.Get());
       list->Dispatch(64 / 8, (36 + 7) / 8, 1);
 
-      D3D12_RESOURCE_BARRIER skyRawDone = uav_barrier(skyProbe_.Get());
-      list->ResourceBarrier(1, &skyRawDone);
-      emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-      list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvSkyResolveBase));
-      list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavSkyResolveBase));
-      list->SetPipelineState(completeSkyProbePso_.Get());
-      list->Dispatch((kSkyProbeSize + 7) / 8, (kSkyProbeSize + 7) / 8, 1);
-      D3D12_RESOURCE_BARRIER skyResDone = uav_barrier(skyProbeResolved_.Get());
-      list->ResourceBarrier(1, &skyResDone);
-      list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
+      if (needSkyResolve) {
+         D3D12_RESOURCE_BARRIER skyRawDone = uav_barrier(skyProbe_.Get());
+         list->ResourceBarrier(1, &skyRawDone);
+         emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+         list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvSkyResolveBase));
+         list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavSkyResolveBase));
+         list->SetPipelineState(completeSkyProbePso_.Get());
+         list->Dispatch((kSkyProbeSize + 7) / 8, (kSkyProbeSize + 7) / 8, 1);
+         list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));
+         skyProbeResolvedValid_ = true;
+      }
    }
 
    // Snapshot live colour into liveKf.colourTex if we are keeping this frame as a keyframe.
    if (captureKeyframe) {
-      emit_transition(list, liveKf.colourTex.Get(), liveKf.colourState,
-         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       list->SetComputeRootDescriptorTable(1, gpuAt(kSlotCsUavCopyBase));
       list->SetPipelineState(copyKeyframePso_.Get());
       list->Dispatch((keyframeWidth_ + 7) / 8, (keyframeHeight_ + 7) / 8, 1);
-      D3D12_RESOURCE_BARRIER cb = uav_barrier(liveKf.colourTex.Get());
-      list->ResourceBarrier(1, &cb);
-      emit_transition(list, liveKf.colourTex.Get(), liveKf.colourState,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   } else {
-      emit_transition(list, liveKf.colourTex.Get(), liveKf.colourState,
-         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
    }
 
-   // Transition live geometry buffers -> SRV for BLAS build; sky/voxels -> SRV for DXR.
-   D3D12_RESOURCE_BARRIER geomUavBarriers[2] = {
-      uav_barrier(liveKf.vertexBuffer.Get()), uav_barrier(liveKf.indexBuffer.Get())};
-   list->ResourceBarrier(2, geomUavBarriers);
-   D3D12_RESOURCE_BARRIER toGeomInput[2] = {
-      transition_barrier(liveKf.vertexBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-      transition_barrier(liveKf.indexBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
-   list->ResourceBarrier(2, toGeomInput);
-   liveKf.geometryState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-
-   emit_transition(list, skyProbe_.Get(), skyProbeState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, skyProbeResolved_.Get(), skyProbeResolvedState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, voxelGrid_.Get(), voxelGridState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+   // Batched transition: live geometry buffers -> SRV for BLAS build; keyframe/sky/voxels -> SRV for DXR.
+   {
+      D3D12_RESOURCE_BARRIER midBarriers[8]{};
+      UINT nb = 0;
+      midBarriers[nb++] = transition_barrier(liveKf.vertexBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      midBarriers[nb++] = transition_barrier(liveKf.indexBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      liveKf.geometryState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      push_transition(midBarriers, nb, liveKf.colourTex.Get(), liveKf.colourState,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_transition(midBarriers, nb, skyProbe_.Get(), skyProbeState_,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_transition(midBarriers, nb, skyProbeResolved_.Get(), skyProbeResolvedState_,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      push_transition(midBarriers, nb, voxelGrid_.Get(), voxelGridState_,
+         D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      list->ResourceBarrier(nb, midBarriers);
+   }
 
    // --- 2. Build live BLAS (FAST_BUILD on transient frames, FAST_TRACE when freezing a keyframe) + TLAS ---
    D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
@@ -1892,12 +2001,18 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       list->Dispatch((giWidth_ + 7) / 8, (giHeight_ + 7) / 8, 1);
    }
 
-   // --- 4. LDS-Cached Edge-Aware Checkerboard + Bilateral Denoise & Physical Composite ---
-   D3D12_RESOURCE_BARRIER rawDone[2] = {
-      uav_barrier(rawRefl_.Get()), uav_barrier(rawGiAo_.Get())};
-   list->ResourceBarrier(2, rawDone);
-   emit_transition(list, rawRefl_.Get(), rawReflState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
-   emit_transition(list, rawGiAo_.Get(), rawGiAoState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+   // --- 4. LDS-Cached Edge-Aware Bilateral Denoise & Physical Composite ---
+   {
+      D3D12_RESOURCE_BARRIER rawToSrv[2]{};
+      UINT nb = 0;
+      if (wantRefl) {
+         push_transition(rawToSrv, nb, rawRefl_.Get(), rawReflState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      }
+      if (wantGiAo) {
+         push_transition(rawToSrv, nb, rawGiAo_.Get(), rawGiAoState_, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+      }
+      if (nb > 0) list->ResourceBarrier(nb, rawToSrv);
+   }
 
    list->SetComputeRootSignature(computeRoot_.Get());
    list->SetComputeRootDescriptorTable(0, gpuAt(kSlotCsSrvBase));

@@ -202,7 +202,8 @@ float2 oct_encode(float3 dir)
     return p * 0.5 + 0.5;
 }
 
-float3 surface_normal(int2 pixel, float2 uv, float depth, float3 world, float3 viewDir, int2 limit)
+float3 surface_normal(int2 pixel, float2 uv, float depth, float3 world, float3 viewDir, int2 limit,
+                      out float4 cardinalDepths)
 {
     // Reversed-Z raw depth (near / z) is strictly linear in screen space across
     // every flat plane, so abs((dL + dR) - 2*d) == 0 on smooth surfaces and spikes
@@ -214,6 +215,7 @@ float3 surface_normal(int2 pixel, float2 uv, float depth, float3 world, float3 v
     float dR = raw_depth_at(pixel + int2(1, 0), limit);
     float dU = raw_depth_at(pixel + int2(0, -1), limit);
     float dD = raw_depth_at(pixel + int2(0, 1), limit);
+    cardinalDepths = float4(dL, dR, dU, dD);
 
     float3 dx;
     if (dL > 1e-6 && dR > 1e-6 && abs((dL + dR) - 2.0 * depth) <= 0.008 * depth)
@@ -395,7 +397,8 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     }
     viewDir /= viewLength;
 
-    float3 n = surface_normal(ipixel, uv, depth, world, viewDir, dims);
+    float4 cardinalDepths;
+    float3 n = surface_normal(ipixel, uv, depth, world, viewDir, dims, cardinalDepths);
     float originOffset = max(0.06, viewLength * 0.0075);
     float3 origin = world + n * originOffset;
 
@@ -638,10 +641,11 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
         // Suppress wild stray dots on jagged 1px hair/foliage/grass silhouettes
         // (sharply non-planar on BOTH H and V axes) while preserving smooth floors,
         // walls, glass, and straight floor-wall corners at full 1.0 confidence.
-        float dL = raw_depth_at(ipixel + int2(-1, 0), dims);
-        float dR = raw_depth_at(ipixel + int2(1, 0), dims);
-        float dU = raw_depth_at(ipixel + int2(0, -1), dims);
-        float dD = raw_depth_at(ipixel + int2(0, 1), dims);
+        // Reuses cardinal depths already fetched by surface_normal().
+        float dL = cardinalDepths.x;
+        float dR = cardinalDepths.y;
+        float dU = cardinalDepths.z;
+        float dD = cardinalDepths.w;
         float invD = 1.0 / max(depth, 1e-5);
         float curH = (dL > 1e-6 && dR > 1e-6) ? abs((dL + dR) - 2.0 * depth) * invD : 1.0;
         float curV = (dU > 1e-6 && dD > 1e-6) ? abs((dU + dD) - 2.0 * depth) * invD : 1.0;
@@ -688,7 +692,8 @@ void TraceGiAo(uint3 id : SV_DispatchThreadID)
     }
     viewDir /= viewLength;
 
-    float3 n = surface_normal(ipixel, uv, depth, world, viewDir, dims);
+    float4 unusedCardinal;
+    float3 n = surface_normal(ipixel, uv, depth, world, viewDir, dims, unusedCardinal);
     float originOffset = max(0.04, viewLength * 0.0065);
     float3 origin = world + n * originOffset;
 
@@ -754,9 +759,10 @@ void TraceGiAo(uint3 id : SV_DispatchThreadID)
 
 #else // DENOISE_PASS
 
-// --- Pass 3: LDS-Cached Edge-Aware Checkerboard + Half-Res Bilateral Denoiser & Composite ---
+// --- Pass 3: LDS-Cached Edge-Aware Bilateral Denoiser & Composite ---
 groupshared float sDepth[10][10];
 groupshared float3 sWorld[10][10];
+groupshared float4 sRawRefl[10][10];
 
 [numthreads(8, 8, 1)]
 void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID)
@@ -764,40 +770,9 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     int2 dims = int2(screenParams.x, screenParams.y);
     int2 tileOrigin = int2(gid.xy * 8u) - int2(1, 1);
 
-    // Cooperatively load the 10x10 depth + unprojected world tile into LDS.
-    // 100 entries / 64 threads = 1..2 loads per thread (vs 13 depth loads & 5 unprojects).
-    uint flat = gtid.y * 8u + gtid.x;
-    {
-        uint ly = flat / 10u;
-        uint lx = flat - ly * 10u;
-        int2 sp = clamp(tileOrigin + int2(lx, ly), int2(0, 0), dims - 1);
-        float d = raw_depth_at(sp, dims);
-        sDepth[ly][lx] = d;
-        sWorld[ly][lx] = (d > 1e-6) ? unproject_uv((float2(sp) + 0.5) * screenParams.zw, d) : float3(0.0, 0.0, 0.0);
-    }
-    uint flat2 = flat + 64u;
-    if (flat2 < 100u)
-    {
-        uint ly = flat2 / 10u;
-        uint lx = flat2 - ly * 10u;
-        int2 sp = clamp(tileOrigin + int2(lx, ly), int2(0, 0), dims - 1);
-        float d = raw_depth_at(sp, dims);
-        sDepth[ly][lx] = d;
-        sWorld[ly][lx] = (d > 1e-6) ? unproject_uv((float2(sp) + 0.5) * screenParams.zw, d) : float3(0.0, 0.0, 0.0);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if ((int)id.x >= dims.x || (int)id.y >= dims.y) return;
-
-    int2 pixel = int2(id.xy);
-    uint cx = gtid.x + 1u;
-    uint cy = gtid.y + 1u;
-    float2 uv = (float2(pixel) + 0.5) * screenParams.zw;
-
-    float3 base = ColourTex.Load(int3(pixel, 0)).rgb;
-    float depth = sDepth[cy][cx];
-    PrevDepthWrite[pixel] = depth;
-
+    // Dispatch-uniform mode flags evaluated upfront so unused LDS unprojection,
+    // ColourTex loads, normal reconstruction, and inactive history layers are
+    // skipped with zero warp divergence.
     // rtParams3.y encoding:
     //   > 0.5  -> standalone composite mode (unit tests; AO samples in 1..4)
     //   <= 0.5 -> layer-only export mode for installed FX shaders:
@@ -817,63 +792,69 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     bool wantRefl = !layerOnly || ((layerMask & 1u) != 0u);
     bool wantGiAo = !layerOnly || ((layerMask & 2u) != 0u);
 
+    // Cooperatively load the 10x10 depth tile (+ RawRefl when wantRefl, + world
+    // positions ONLY when !layerOnly) into LDS: 100 entries / 64 threads = 1..2
+    // loads per thread instead of 9+ global texture fetches per pixel.
+    uint flat = gtid.y * 8u + gtid.x;
+    {
+        uint ly = flat / 10u;
+        uint lx = flat - ly * 10u;
+        int2 sp = clamp(tileOrigin + int2(lx, ly), int2(0, 0), dims - 1);
+        float d = raw_depth_at(sp, dims);
+        sDepth[ly][lx] = d;
+        if (!layerOnly)
+        {
+            sWorld[ly][lx] = (d > 1e-6) ? unproject_uv((float2(sp) + 0.5) * screenParams.zw, d) : float3(0.0, 0.0, 0.0);
+        }
+        if (wantRefl)
+        {
+            sRawRefl[ly][lx] = RawReflTex.Load(int3(sp, 0));
+        }
+    }
+    uint flat2 = flat + 64u;
+    if (flat2 < 100u)
+    {
+        uint ly = flat2 / 10u;
+        uint lx = flat2 - ly * 10u;
+        int2 sp = clamp(tileOrigin + int2(lx, ly), int2(0, 0), dims - 1);
+        float d = raw_depth_at(sp, dims);
+        sDepth[ly][lx] = d;
+        if (!layerOnly)
+        {
+            sWorld[ly][lx] = (d > 1e-6) ? unproject_uv((float2(sp) + 0.5) * screenParams.zw, d) : float3(0.0, 0.0, 0.0);
+        }
+        if (wantRefl)
+        {
+            sRawRefl[ly][lx] = RawReflTex.Load(int3(sp, 0));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if ((int)id.x >= dims.x || (int)id.y >= dims.y) return;
+
+    int2 pixel = int2(id.xy);
+    uint cx = gtid.x + 1u;
+    uint cy = gtid.y + 1u;
+    float2 uv = (float2(pixel) + 0.5) * screenParams.zw;
+
+    float depth = sDepth[cy][cx];
+    PrevDepthWrite[pixel] = depth;
+
     if (depth <= 1e-6)
     {
-        if (!layerOnly) OutputUav[pixel] = float4(base, 1.0);
+        if (!layerOnly)
+        {
+            float3 base = ColourTex.Load(int3(pixel, 0)).rgb;
+            OutputUav[pixel] = float4(base, 1.0);
+        }
         else
         {
             if (wantRefl) OutputUav[pixel] = float4(0.0, 0.0, 0.0, 0.0);
             if (wantGiAo) GiAoLayerOut[pixel] = float4(0.0, 0.0, 0.0, 1.0);
         }
-        HistReflWrite[pixel] = float4(0.0, 0.0, 0.0, 0.0);
-        HistGiAoWrite[pixel] = float4(0.0, 0.0, 0.0, 1.0);
+        if (wantRefl) HistReflWrite[pixel] = float4(0.0, 0.0, 0.0, 0.0);
+        if (wantGiAo) HistGiAoWrite[pixel] = float4(0.0, 0.0, 0.0, 1.0);
         return;
-    }
-
-    // Reconstruct exact surface normal directly from LDS world positions (0 global loads!).
-    float3 world = sWorld[cy][cx];
-    float3 viewDir = cameraPos.xyz - world;
-    float viewLen = length(viewDir);
-    if (viewLen > 1e-5) viewDir /= viewLen;
-    else viewDir = float3(0.0, 0.0, 1.0);
-
-    float dL = sDepth[cy][cx - 1u];
-    float dR = sDepth[cy][cx + 1u];
-    float dU = sDepth[cy - 1u][cx];
-    float dD = sDepth[cy + 1u][cx];
-    float3 pL = dL > 1e-6 ? sWorld[cy][cx - 1u] : world;
-    float3 pR = dR > 1e-6 ? sWorld[cy][cx + 1u] : world;
-    float3 pU = dU > 1e-6 ? sWorld[cy - 1u][cx] : world;
-    float3 pD = dD > 1e-6 ? sWorld[cy + 1u][cx] : world;
-    float3 dx;
-    if (dL > 1e-6 && dR > 1e-6 && abs((dL + dR) - 2.0 * depth) <= 0.008 * depth)
-    {
-        dx = (pR - pL) * 0.5;
-    }
-    else
-    {
-        float3 dxL = world - pL;
-        float3 dxR = pR - world;
-        dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
-    }
-    float3 dy;
-    if (dU > 1e-6 && dD > 1e-6 && abs((dU + dD) - 2.0 * depth) <= 0.008 * depth)
-    {
-        dy = (pD - pU) * 0.5;
-    }
-    else
-    {
-        float3 dyU = world - pU;
-        float3 dyD = pD - world;
-        dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
-    }
-    float3 n0 = cross(dy, dx);
-    float nLen = length(n0);
-    if (nLen < 1e-6) n0 = viewDir;
-    else
-    {
-        n0 /= nLen;
-        if (dot(n0, viewDir) < 0.0) n0 = -n0;
     }
 
     uint frameMod4 = (uint)(cacheParams.w + 0.5) & 3u;
@@ -891,7 +872,7 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
 
     if (wantRefl)
     {
-        float4 centerRaw = RawReflTex.Load(int3(pixel, 0));
+        float4 centerRaw = sRawRefl[cy][cx];
 
         float3 nbrColorMin = float3(1e9, 1e9, 1e9);
         float3 nbrColorMax = float3(-1e9, -1e9, -1e9);
@@ -918,13 +899,14 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         [unroll]
         for (int i = 0; i < 8; ++i)
         {
-            int2 np = clamp(pixel + kNbr8[i], int2(0, 0), dims - 1);
-            float nd = sDepth[cy + kNbr8[i].y][cx + kNbr8[i].x];
+            uint ny = (uint)((int)cy + kNbr8[i].y);
+            uint nx = (uint)((int)cx + kNbr8[i].x);
+            float nd = sDepth[ny][nx];
             if (nd <= 1e-6) continue;
             float relDiff = abs(nd - depth) * invDepth;
             if (relDiff > 0.05) continue;
 
-            float4 r = RawReflTex.Load(int3(np, 0));
+            float4 r = sRawRefl[ny][nx];
             float w = exp(-relDiff * 40.0) * kSpatialW[i] * nbrBlendScale;
             nbrAlphaSum += r.a * w;
             nbrAlphaWSum += w;
@@ -1065,15 +1047,14 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
             float depthMatch = abs(prevD - depth) * invDepth;
             if (prevD > 1e-6 && depthMatch < 0.12)
             {
-                float4 hRefl = HistReflRead.SampleLevel(LinearSampler, prevUV, 0);
-                float4 hGiAo = HistGiAoRead.SampleLevel(LinearSampler, prevUV, 0);
-                if (hRefl.r == hRefl.r && hGiAo.r == hGiAo.r)
-                {
-                    float motionAtten = saturate(1.0 - length(motion) * 3.5);
-                    float depthConf = saturate(1.0 - depthMatch * 6.0);
-                    float baseBlend = saturate(rtParams2.y) * motionAtten * depthConf;
+                float motionAtten = saturate(1.0 - length(motion) * 3.5);
+                float depthConf = saturate(1.0 - depthMatch * 6.0);
+                float baseBlend = saturate(rtParams2.y) * motionAtten * depthConf;
 
-                    if (wantRefl)
+                if (wantRefl)
+                {
+                    float4 hRefl = HistReflRead.SampleLevel(LinearSampler, prevUV, 0);
+                    if (hRefl.r == hRefl.r)
                     {
                         finalRefl.a = lerp(filtRefl.a, hRefl.a, baseBlend);
                         if (filtRefl.a > 0.05 && hRefl.a > 0.05)
@@ -1088,8 +1069,12 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
                             finalRefl.rgb = hRefl.rgb;
                         }
                     }
+                }
 
-                    if (wantGiAo)
+                if (wantGiAo)
+                {
+                    float4 hGiAo = HistGiAoRead.SampleLevel(LinearSampler, prevUV, 0);
+                    if (hGiAo.r == hGiAo.r)
                     {
                         float4 giExtent = max(giStd * 1.85, float4(0.05, 0.05, 0.05, 0.14));
                         float4 clampedGiAo = clamp(hGiAo, giMean - giExtent, giMean + giExtent);
@@ -1100,8 +1085,8 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
         }
     }
 
-    HistReflWrite[pixel] = max(finalRefl, float4(0.0, 0.0, 0.0, 0.0));
-    HistGiAoWrite[pixel] = max(finalGiAo, float4(0.0, 0.0, 0.0, 0.0));
+    if (wantRefl) HistReflWrite[pixel] = max(finalRefl, float4(0.0, 0.0, 0.0, 0.0));
+    if (wantGiAo) HistGiAoWrite[pixel] = max(finalGiAo, float4(0.0, 0.0, 0.0, 0.0));
 
     if (layerOnly)
     {
@@ -1123,6 +1108,54 @@ void DenoiseAndComposite(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupTh
     }
 
     // --- 4. Physical Energy-Conserving Composite onto Unblurred Live Colour ---
+    float3 base = ColourTex.Load(int3(pixel, 0)).rgb;
+
+    // Reconstruct exact surface normal directly from LDS world positions (0 global loads!).
+    float3 world = sWorld[cy][cx];
+    float3 viewDir = cameraPos.xyz - world;
+    float viewLen = length(viewDir);
+    if (viewLen > 1e-5) viewDir /= viewLen;
+    else viewDir = float3(0.0, 0.0, 1.0);
+
+    float dL = sDepth[cy][cx - 1u];
+    float dR = sDepth[cy][cx + 1u];
+    float dU = sDepth[cy - 1u][cx];
+    float dD = sDepth[cy + 1u][cx];
+    float3 pL = dL > 1e-6 ? sWorld[cy][cx - 1u] : world;
+    float3 pR = dR > 1e-6 ? sWorld[cy][cx + 1u] : world;
+    float3 pU = dU > 1e-6 ? sWorld[cy - 1u][cx] : world;
+    float3 pD = dD > 1e-6 ? sWorld[cy + 1u][cx] : world;
+    float3 dx;
+    if (dL > 1e-6 && dR > 1e-6 && abs((dL + dR) - 2.0 * depth) <= 0.008 * depth)
+    {
+        dx = (pR - pL) * 0.5;
+    }
+    else
+    {
+        float3 dxL = world - pL;
+        float3 dxR = pR - world;
+        dx = dot(dxL, dxL) <= dot(dxR, dxR) ? dxL : dxR;
+    }
+    float3 dy;
+    if (dU > 1e-6 && dD > 1e-6 && abs((dU + dD) - 2.0 * depth) <= 0.008 * depth)
+    {
+        dy = (pD - pU) * 0.5;
+    }
+    else
+    {
+        float3 dyU = world - pU;
+        float3 dyD = pD - world;
+        dy = dot(dyU, dyU) <= dot(dyD, dyD) ? dyU : dyD;
+    }
+    float3 n0 = cross(dy, dx);
+    float nLen = length(n0);
+    if (nLen < 1e-6) n0 = viewDir;
+    else
+    {
+        n0 /= nLen;
+        if (dot(n0, viewDir) < 0.0) n0 = -n0;
+    }
+
     float ndv = saturate(dot(n0, viewDir));
     float gloss = saturate(1.0 - roughness);
     // Horizontal glossy surfaces (floors, water, smooth stone) retain rich, continuous
