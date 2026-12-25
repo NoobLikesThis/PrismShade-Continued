@@ -1241,6 +1241,195 @@ int main(int argc, char **argv)
          "FX reflection layer has zero checkerboard stipple or single-pixel dot grain");
    }
 
+   // --- Indoor-after-outdoor sky suppression regression test ---
+   // Frames 0..1: outdoors under bright cyan/blue daytime sky (depth == 0).
+   // Frames 2..7: walk indoors into a dark metallic teal room with a solid ceiling
+   //              at y = +6 (depth > 0, no sky visible).
+   // Frame 8..9:  pitch straight down -60 deg at the indoor floor.
+   // The floor MUST reflect dark indoor ceiling ambience, NEVER bright blue outdoor sky!
+   {
+      auto make_pitch_cam = [&](double pitchDeg, float posZ, uint64_t seq) {
+         CameraState cs{};
+         CameraInput ci{};
+         const double fov = 70.0 * 3.14159265358979323846 / 180.0;
+         const double aspect = static_cast<double>(kWidth) / kHeight;
+         const double pitch = pitchDeg * 3.14159265358979323846 / 180.0;
+         const float cp = static_cast<float>(std::cos(pitch));
+         const float sp = static_cast<float>(std::sin(pitch));
+         ci.valid = true;
+         ci.world_to_view[0] = 1.0f; ci.world_to_view[1] = 0.0f; ci.world_to_view[2] = 0.0f; ci.world_to_view[3] = 0.0f;
+         ci.world_to_view[4] = 0.0f; ci.world_to_view[5] = cp;   ci.world_to_view[6] = sp;   ci.world_to_view[7] = -sp * posZ;
+         ci.world_to_view[8] = 0.0f; ci.world_to_view[9] = -sp;  ci.world_to_view[10] = cp;  ci.world_to_view[11] = -cp * posZ;
+         ci.projection_x = static_cast<float>(1.0 / (aspect * std::tan(fov * 0.5)));
+         ci.projection_y = static_cast<float>(1.0 / std::tan(fov * 0.5));
+         ci.near_plane = 0.1f;
+         ci.vertical_fov_radians = static_cast<float>(fov);
+         ci.aspect = static_cast<float>(aspect);
+         build_camera_state(ci, seq, seq * 16, cs);
+         return cs;
+      };
+      CameraState outCam = make_pitch_cam(10.0, 0.0f, 40);
+      CameraState inCam = make_pitch_cam(8.0, -6.0f, 42);
+      CameraState lookDownCam = make_pitch_cam(-60.0, -6.0f, 50);
+
+      // Outdoor bright blue sky texture
+      std::vector<unsigned char> outCol(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> outDep(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      // Indoor dark teal ceiling + walls texture (y_ceil = +6, y_floor = -2, z_wall = -26)
+      std::vector<unsigned char> inCol(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> inDep(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      // Indoor look-down floor-only texture
+      std::vector<unsigned char> dnCol(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+      std::vector<unsigned char> dnDep(static_cast<size_t>(kWidth) * kHeight * 4, 0);
+
+      const double cpOut = std::cos(10.0 * 3.14159265358979323846 / 180.0);
+      const double spOut = std::sin(10.0 * 3.14159265358979323846 / 180.0);
+      const double cpIn = std::cos(8.0 * 3.14159265358979323846 / 180.0);
+      const double spIn = std::sin(8.0 * 3.14159265358979323846 / 180.0);
+      const double cpDn = std::cos(-60.0 * 3.14159265358979323846 / 180.0);
+      const double spDn = std::sin(-60.0 * 3.14159265358979323846 / 180.0);
+
+      for (UINT y = 0; y < kHeight; ++y) {
+         const double v = (y + 0.5) / kHeight;
+         const double vy = (1.0 - v * 2.0) * tanY;
+         for (UINT x = 0; x < kWidth; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * kWidth + x) * 4;
+            // Outdoor: sky above, floor below
+            {
+               const double wy = vy * cpOut + (-1.0) * (-spOut);
+               const double sF = wy < -1e-4 ? -2.0 / wy : 1e9;
+               const float d = (sF > 0.0 && sF < 200.0) ? static_cast<float>(0.1 / sF) : 0.0f;
+               outCol[idx + 0] = d == 0.0f ? 30 : 70;
+               outCol[idx + 1] = d == 0.0f ? 150 : 75;
+               outCol[idx + 2] = d == 0.0f ? 255 : 80;
+               outCol[idx + 3] = 255;
+               std::memcpy(&outDep[idx], &d, sizeof(d));
+            }
+            // Indoor: closed dark teal room (ceiling y=+6, floor y=-2, far wall dist=20)
+            {
+               const double wy = vy * cpIn + (-1.0) * (-spIn);
+               const double sF = wy < -1e-4 ? -2.0 / wy : 1e9;
+               const double sC = wy > 1e-4 ? 6.0 / wy : 1e9;
+               const double s = std::min({sF, sC, 20.0});
+               const float d = static_cast<float>(0.1 / std::max(0.2, s));
+               inCol[idx + 0] = 18;
+               inCol[idx + 1] = 44;
+               inCol[idx + 2] = 48;
+               inCol[idx + 3] = 255;
+               std::memcpy(&inDep[idx], &d, sizeof(d));
+            }
+            // Indoor look-down: dark teal floor only
+            {
+               const double wy = vy * cpDn + (-1.0) * (-spDn);
+               const double sF = wy < -1e-4 ? -2.0 / wy : 100.0;
+               const float d = static_cast<float>(0.1 / std::clamp(sF, 0.2, 200.0));
+               dnCol[idx + 0] = 22;
+               dnCol[idx + 1] = 40;
+               dnCol[idx + 2] = 45;
+               dnCol[idx + 3] = 255;
+               std::memcpy(&dnDep[idx], &d, sizeof(d));
+            }
+         }
+      }
+      ComPtr<ID3D12Resource> outColTex, outDepTex, inColTex, inDepTex, dnColTex, dnDepTex;
+      check(buffer_to_texture(outCol, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, outColTex)
+            && buffer_to_texture(outDep, kWidth * 4, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, outDepTex)
+            && buffer_to_texture(inCol, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, inColTex)
+            && buffer_to_texture(inDep, kWidth * 4, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, inDepTex)
+            && buffer_to_texture(dnCol, kWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, dnColTex)
+            && buffer_to_texture(dnDep, kWidth * 4, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_NONE, dnDepTex),
+         "indoor-after-outdoor test textures uploaded");
+
+      auto run_one = [&](ID3D12Resource *cTex, ID3D12Resource *dTex, const CameraState &cs, bool resetFlag, UINT fIdx, bool readOut) {
+         allocator->Reset();
+         list->Reset(allocator.Get(), nullptr);
+         D3D12_RESOURCE_BARRIER toUav{};
+         toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         toUav.Transition.pResource = outputTex.Get();
+         toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+         toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         list->ResourceBarrier(1, &toUav);
+
+         float fwd[3] = {-cs.back[0], -cs.back[1], -cs.back[2]};
+         RayTracingFrameParams rp{};
+         rp.width = kWidth;
+         rp.height = kHeight;
+         rp.camera.invViewProj = cs.inv_view_proj;
+         rp.camera.viewProj = cs.view_proj;
+         rp.camera.cameraPosition = cs.position;
+         rp.camera.cameraForward = fwd;
+         rp.reset = resetFlag;
+         rp.frameIndex = fIdx;
+         rp.reflectionStrength = 1.0f;
+         rp.roughness = 0.0f;
+         rp.temporalBlend = 0.0f;
+         rp.worldCacheEnabled = true;
+         rp.raytraceLayerMask = 1u;
+         renderer.render(list.Get(), cTex, DXGI_FORMAT_R8G8B8A8_UNORM, dTex, motionTex.Get(), outputTex.Get(), rp);
+
+         D3D12_RESOURCE_BARRIER back{};
+         back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         back.Transition.pResource = outputTex.Get();
+         back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         if (readOut) {
+            back.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            back.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            list->ResourceBarrier(1, &back);
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = outputTex.Get();
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = readback.Get();
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R8G8B8A8_UNORM, kWidth, kHeight, 1, kRowPitch};
+            list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            back.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            back.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            list->ResourceBarrier(1, &back);
+         } else {
+            back.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            back.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+            list->ResourceBarrier(1, &back);
+         }
+         list->Close();
+         ID3D12CommandList *ls[] = {list.Get()};
+         queue->ExecuteCommandLists(1, ls);
+         wait_for_fence(device.Get(), queue.Get(), fenceValue++);
+      };
+
+      // 2 frames outdoors (bright blue sky), 6 frames indoors (dark teal ceiling), 2 frames looking straight down indoors.
+      run_one(outColTex.Get(), outDepTex.Get(), outCam, true, 40, false);
+      run_one(outColTex.Get(), outDepTex.Get(), outCam, false, 41, false);
+      for (UINT i = 0; i < 6; ++i) {
+         run_one(inColTex.Get(), inDepTex.Get(), inCam, false, 42 + i, false);
+      }
+      run_one(dnColTex.Get(), dnDepTex.Get(), lookDownCam, false, 50, false);
+      run_one(dnColTex.Get(), dnDepTex.Get(), lookDownCam, false, 51, true);
+
+      void *mapped = nullptr;
+      if (SUCCEEDED(readback->Map(0, nullptr, &mapped))) {
+         std::memcpy(outputBytes.data(), mapped, outputBytes.size());
+         readback->Unmap(0, nullptr);
+      }
+      double sumG = 0.0, sumB = 0.0;
+      size_t cnt = 0;
+      for (UINT y = kHeight * 35 / 100; y < kHeight * 75 / 100; ++y) {
+         for (UINT x = kWidth / 4; x < (kWidth * 3) / 4; ++x) {
+            const size_t o = static_cast<size_t>(y) * kRowPitch + static_cast<size_t>(x) * 4;
+            sumG += outputBytes[o + 1];
+            sumB += outputBytes[o + 2];
+            ++cnt;
+         }
+      }
+      const double avgG = sumG / std::max<size_t>(1, cnt);
+      const double avgB = sumB / std::max<size_t>(1, cnt);
+      std::printf("info indoor-after-outdoor avgG=%.1f avgB=%.1f blueExcess=%.1f\n",
+         avgG, avgB, avgB - avgG);
+      check(avgB < 95.0 && (avgB - avgG) < 25.0,
+         "walking indoors suppresses stale bright-blue outdoor sky on look-down floor");
+   }
+
    dump_debug_messages(device.Get());
    check(failures == 0, "hardware ray tracing control passed");
    return failures == 0 ? 0 : 1;

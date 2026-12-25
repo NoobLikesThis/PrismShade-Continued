@@ -494,15 +494,19 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // Stage 2: World-space off-screen cached keyframes (mask 0x02) with inline
-    // free-space carving — searches ONLY [0.005, liveT]!
+    // Stage 2: World-space off-screen cached keyframes (mask 0x02) with strict
+    // live-depth free-space carving, front-face orientation check, live-BLAS
+    // priority, and 3rd-person moved-avatar rejection.
     bool hitCache = false;
     uint cacheSid = 0;
     float cacheT = liveT;
     if (hasCachedKeyframes && liveT > 0.08)
     {
         RayDesc cacheRay = ray;
-        cacheRay.TMax = liveT;
+        // When Stage 1 already hit a crisp live surface on screen, only allow a
+        // genuinely closer off-screen/occluded cached hit (never a coarse mesh
+        // quantization duplicate sitting right in front of the live surface).
+        cacheRay.TMax = hitLive ? (liveT * 0.85) : liveT;
         RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qCache;
         qCache.TraceRayInline(SceneBVH, RAY_FLAG_NONE, 0x02, cacheRay);
         while (qCache.Proceed())
@@ -521,9 +525,16 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
                 KeyframeData kf = Keyframes[sid];
                 if (kf.camPosValid.w < 0.5) continue;
 
-                // Strict live-depth free-space carving: rejects moved foreground
-                // avatars and open sky immediately while preserving true off-screen
-                // and behind-camera geometry.
+                // Front-face camera-side check: a cached depth sheet is only
+                // valid when approached from the same side that kf's camera
+                // observed it from; rejects wrong-room / backside wall leaks.
+                float3 toKfCam = kf.camPosValid.xyz - worldHit;
+                float toKfLen = length(toKfCam);
+                if (toKfLen > 1e-4 && dot(reflDir, toKfCam / toKfLen) > 0.05) continue;
+
+                // Strict live-depth free-space carving + live-BLAS priority:
+                // rejects moved foreground objects/open sky AND prevents stale
+                // cached meshes from hijacking surfaces already visible live.
                 float4 liveClip = mul_rows(viewProj0, viewProj1, viewProj2, viewProj3, float4(worldHit, 1.0));
                 if (liveClip.w > 1e-5)
                 {
@@ -534,7 +545,10 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
                         int2 lp = clamp(int2(liveUv * screenParams.xy), int2(0, 0), dims - 1);
                         float liveDepth = raw_depth_at(lp, dims);
                         float hitDepth = liveClip.z / liveClip.w;
-                        if (liveDepth <= 2e-5 || hitDepth > liveDepth * 1.015 + 0.0002) continue;
+                        // Carved: live buffer shows sky or geometry strictly behind worldHit.
+                        if (liveDepth <= 2e-5 || hitDepth > liveDepth * 1.012 + 0.0002) continue;
+                        // Duplicate of live on-screen surface: let crisp Stage 1 live BLAS win.
+                        if (abs(hitDepth - liveDepth) <= liveDepth * 0.14 + 0.0008) continue;
                     }
                 }
 
@@ -544,6 +558,15 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
                 float2 kfNdc = kfClip.xy / kfClip.w;
                 float2 kfUv = float2(kfNdc.x * 0.5 + 0.5, 0.5 - kfNdc.y * 0.5);
                 if (kfUv.x < 0.01 || kfUv.x > 0.99 || kfUv.y < 0.01 || kfUv.y > 0.99) continue;
+
+                // Reject the player's own frozen 3rd-person avatar left behind in
+                // old keyframes once the camera has moved away from that slot.
+                float3 camMovedVec = cameraPos.xyz - kf.camPosValid.xyz;
+                if (dot(camMovedVec, camMovedVec) > 2.25 && toKfLen < 16.0
+                    && abs(kfUv.x - 0.5) < 0.20 && kfUv.y > 0.28 && kfUv.y < 0.90)
+                {
+                    continue;
+                }
 
                 qCache.CommitNonOpaqueTriangleHit();
             }
@@ -606,33 +629,19 @@ void TraceReflections(uint3 id : SV_DispatchThreadID)
     }
     else
     {
-        // Stage 3: Voxel clipmap + 360-degree completed octahedral sky probe fallback.
-        float4 vox = useWorldCache
-            ? trace_voxel_grid(origin, reflDir, n, maxRayLen, dims)
-            : float4(0.0, 0.0, 0.0, 0.0);
-        float voxW = saturate(vox.a * 0.85);
-
-        float3 skyRgb = float3(0.0, 0.0, 0.0);
-        float skyW = 0.0;
+        // Stage 3: Indoor-aware 360-degree completed octahedral environment/sky probe.
+        // Coarse 3-stud voxels are intentionally omitted from specular reflections
+        // because they baked moved avatars/props into blurry floating floor blobs.
         if (useWorldCache && reflDir.y > -0.05)
         {
-            // Only sample the 360-degree octahedral sky probe for upward/horizon
-            // rays, and never fall back to per-column top-of-screen colour reads
-            // (which smeared foreground objects vertically across the floor when
-            // looking steeply up/down before any sky had been observed).
             float4 sky = sample_sky_probe(reflDir);
             float skyHorizMask = smoothstep(-0.05, 0.20, reflDir.y);
-            skyW = sky.a * skyHorizMask;
-            skyRgb = sky.rgb;
-        }
-
-        // Smooth over-blend between voxel fringe and sky probe eliminates binary
-        // threshold speckles at voxel boundaries.
-        float totalW = voxW + skyW * (1.0 - voxW);
-        if (totalW > 0.01)
-        {
-            reflColour = (vox.rgb * voxW + skyRgb * (skyW * (1.0 - voxW))) / totalW;
-            reflConfidence = totalW;
+            float skyW = sky.a * skyHorizMask;
+            if (skyW > 0.01)
+            {
+                reflColour = sky.rgb;
+                reflConfidence = skyW;
+            }
         }
     }
 

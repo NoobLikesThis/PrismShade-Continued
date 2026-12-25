@@ -211,7 +211,7 @@ bool read_file_fast(const std::filesystem::path &path, std::string &out) {
 constexpr uint32_t kCacheMagic = 0x43584653u;  // "SFXC"
 constexpr uint32_t kCacheFormatVersion = 1u;
 // Bump when MSEffectPatch rules or compatibility macros change.
-constexpr uint32_t kCacheEngineEpoch = 20261225u;
+constexpr uint32_t kCacheEngineEpoch = 202612251u;
 
 struct Hash128 {
    uint64_t lo = 14695981039346656037ull;

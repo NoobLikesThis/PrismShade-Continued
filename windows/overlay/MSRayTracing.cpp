@@ -269,8 +269,6 @@ void UpdateSkyProbe(uint3 id : SV_DispatchThreadID)
     int2 dims = int2(screenParams.x, screenParams.y);
     int2 pix = clamp(int2(uv * screenParams.xy), int2(0, 0), dims - 1);
     float d = raw_depth_at(pix, dims);
-    // Capture infinite reverse-Z sky (d == 0) and far skybox/atmosphere domes (>5000 studs).
-    if (d > 2e-5) return;
 
     float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     float4 farH = mul_rows(invVP0, invVP1, invVP2, invVP3, float4(ndc, 0.0, 1.0));
@@ -279,32 +277,88 @@ void UpdateSkyProbe(uint3 id : SV_DispatchThreadID)
     if (len < 1e-5) return;
     dir /= len;
 
-    float3 col = ColourTex.Load(int3(pix, 0)).rgb;
     uint skySize = (uint)cacheParams.z;
     float2 octUV = oct_encode(dir);
     int2 center = clamp(int2(octUV * (float)skySize), int2(0, 0), int2((int)skySize - 1, (int)skySize - 1));
+    float3 col = ColourTex.Load(int3(pix, 0)).rgb;
+
+    // Signed-alpha upper-hemisphere environment probe (R16G16B16A16_FLOAT):
+    //   a > 0  -> true open sky (reverse-Z depth <= 2e-5, above horizon)
+    //   a < 0  -> solid indoor ceiling / upper wall (depth > 2e-5, dir.y > 0.22, dist > 4.5 studs)
+    //   rgb    -> col * abs(a)
+    // This lets CompleteSkyProbe distinguish closed indoor rooms from open sky
+    // immediately so stale outdoor blue sky never floods indoor floors.
+    if (d <= 2e-5)
+    {
+        // Ignore below-horizon skybox leaks seen through floor cracks or under maps.
+        if (dir.y < 0.02) return;
+        [unroll]
+        for (int oy = -1; oy <= 1; ++oy)
+        {
+            [unroll]
+            for (int ox = -1; ox <= 1; ++ox)
+            {
+                int2 tp = clamp(center + int2(ox, oy), int2(0, 0), int2((int)skySize - 1, (int)skySize - 1));
+                float4 prev = SkyProbeUav[tp];
+                bool isCenter = (ox == 0 && oy == 0);
+                if (prev.a < 0.05)
+                {
+                    float seedA = isCenter ? 1.0 : 0.70;
+                    SkyProbeUav[tp] = float4(col * seedA, seedA);
+                }
+                else
+                {
+                    float weight = isCenter ? 0.25 : (prev.a < 0.50 ? 0.18 : 0.05);
+                    float3 prevCol = prev.rgb / max(prev.a, 0.001);
+                    float nextA = saturate(prev.a + weight * (1.0 - prev.a) + (isCenter ? 0.20 : 0.08));
+                    float3 nextCol = lerp(prevCol, col, weight);
+                    SkyProbeUav[tp] = float4(nextCol * nextA, nextA);
+                }
+            }
+        }
+        return;
+    }
+
+    // Solid overhead geometry (indoor ceiling / upper walls): overwrite stale
+    // sky directions with negative-alpha room ceiling radiance.
+    if (dir.y <= 0.22) return;
+    float3 world = unproject(uv, d);
+    float3 toWorld = world - cameraPos.xyz;
+    if (!(world.x == world.x) || dot(toWorld, toWorld) < 20.25) return;  // skip < 4.5 studs (player head/hat)
+
     [unroll]
     for (int oy = -1; oy <= 1; ++oy)
     {
         [unroll]
         for (int ox = -1; ox <= 1; ++ox)
         {
+            if (abs(ox) + abs(oy) > 1) continue;
             int2 tp = clamp(center + int2(ox, oy), int2(0, 0), int2((int)skySize - 1, (int)skySize - 1));
             float4 prev = SkyProbeUav[tp];
             bool isCenter = (ox == 0 && oy == 0);
-            if (prev.a < 0.05)
+            if (prev.a > 0.05)
             {
-                // Seed immediately on frame 0 so sky reflections never fade up from black.
-                float seedA = isCenter ? 1.0 : 0.70;
-                SkyProbeUav[tp] = float4(col * seedA, seedA);
+                // Quickly erode stale outdoor sky when solid overhead geometry now occupies this direction.
+                float dec = isCenter ? 0.45 : 0.22;
+                float rem = prev.a - dec;
+                if (rem <= 0.02)
+                {
+                    float seedA = isCenter ? 0.85 : 0.55;
+                    SkyProbeUav[tp] = float4(col * seedA, -seedA);
+                }
+                else
+                {
+                    float3 prevCol = prev.rgb / max(prev.a, 0.001);
+                    SkyProbeUav[tp] = float4(prevCol * rem, rem);
+                }
             }
             else
             {
-                float weight = isCenter ? 0.25 : (prev.a < 0.50 ? 0.18 : 0.05);
-                float3 prevCol = prev.rgb / max(prev.a, 0.001);
-                float nextA = saturate(prev.a + weight * (1.0 - prev.a) + (isCenter ? 0.20 : 0.08));
-                float3 nextCol = lerp(prevCol, col, weight);
-                SkyProbeUav[tp] = float4(nextCol * nextA, nextA);
+                float prevAbs = max(0.0, -prev.a);
+                float weight = isCenter ? 0.28 : 0.14;
+                float nextAbs = saturate(prevAbs + (isCenter ? 0.28 : 0.12));
+                float3 nextCol = (prevAbs > 0.05) ? lerp(prev.rgb / prevAbs, col, weight) : col;
+                SkyProbeUav[tp] = float4(nextCol * nextAbs, -nextAbs);
             }
         }
     }
@@ -397,6 +451,11 @@ cbuffer FrameParams : register(b0)
     float4 cacheParams;
 };
 
+float4 mul_rows(float4 r0, float4 r1, float4 r2, float4 r3, float4 v)
+{
+    return float4(dot(r0, v), dot(r1, v), dot(r2, v), dot(r3, v));
+}
+
 float2 oct_encode_sky(float3 dir)
 {
     float3 n = normalize(dir);
@@ -456,43 +515,135 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
     if (id.x >= skySize || id.y >= skySize) return;
 
     float2 uv = (float2(id.xy) + 0.5) / (float)skySize;
+    float3 dir = oct_decode_sky(uv);
+    // TraceReflections only samples SkyProbeTex for upward/horizon rays (dir.y > -0.05).
+    if (dir.y < -0.12)
+    {
+        OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float2 horiz = dir.xz;
+    float azLen = length(horiz);
+    float2 az = (azLen > 1e-4) ? (horiz / azLen) : float2(0.0, -1.0);
+    float2 azPerp = float2(-az.y, az.x);
+    float targetE = max(dir.y, 0.02);
+    float poleBlend = smoothstep(0.70, 0.96, dir.y);
+
+    // Inspect the 12-azimuth x 4-elevation hemisphere ring to separate open outdoor
+    // sky (positive alpha) from solid indoor ceilings/upper walls (negative alpha).
+    static const float2 kRingAz[12] = {
+        float2( 1.000000,  0.000000), float2( 0.866025,  0.500000), float2( 0.500000,  0.866025),
+        float2( 0.000000,  1.000000), float2(-0.500000,  0.866025), float2(-0.866025,  0.500000),
+        float2(-1.000000,  0.000000), float2(-0.866025, -0.500000), float2(-0.500000, -0.866025),
+        float2( 0.000000, -1.000000), float2( 0.500000, -0.866025), float2( 0.866025, -0.500000)
+    };
+    static const float kRingElev[4] = { 0.48, 0.32, 0.20, 0.08 };
+    float3 skyRingColSum = float3(0.0, 0.0, 0.0);
+    float skyRingESum = 0.0;
+    float skyRingWSum = 0.0;
+    float skyGlobalW = 0.0;
+    float skyFwdW = 0.0;
+    float3 ceilRingColSum = float3(0.0, 0.0, 0.0);
+    float ceilRingWSum = 0.0;
+    float ceilGlobalW = 0.0;
+    float ceilFwdW = 0.0;
+    float desiredE = min(targetE, 0.50);
+
+    // Derive horizontal forward azimuth of the live camera so walking from a 360-deg
+    // outdoor vista into an indoor room detects the overhead ceiling immediately
+    // without requiring the player to spin around inside the room first.
+    float4 camFwdH = mul_rows(invVP0, invVP1, invVP2, invVP3, float4(0.0, 0.0, 0.0, 1.0));
+    float2 camFwdAz = camFwdH.xz;
+    float camFwdAzLen = length(camFwdAz);
+    bool haveFwdAz = (camFwdAzLen > 1e-4);
+    if (haveFwdAz) camFwdAz /= camFwdAzLen;
+
+    [loop]
+    for (int ei = 0; ei < 4; ++ei)
+    {
+        float e = kRingElev[ei];
+        float r = sqrt(max(0.0, 1.0 - e * e));
+        float elevW = exp(-abs(e - desiredE) * 3.2);
+        [unroll]
+        for (int ai = 0; ai < 12; ++ai)
+        {
+            float2 ra = kRingAz[ai];
+            float4 s = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(ra.x * r, e, ra.y * r)), 0);
+            float azMatch = saturate(dot(ra, az) * 0.5 + 0.5);
+            float azW = lerp(0.18 + 0.82 * (azMatch * azMatch), 1.0, poleBlend);
+            bool inFwdCone = haveFwdAz && (dot(ra, camFwdAz) > 0.25);
+            if (s.a > 0.04)
+            {
+                float w = s.a * elevW * azW;
+                skyRingColSum += (s.rgb / max(s.a, 1e-4)) * w;
+                skyRingESum += e * w;
+                skyRingWSum += w;
+                if (e >= 0.18)
+                {
+                    skyGlobalW += s.a;
+                    if (inFwdCone) skyFwdW += s.a;
+                }
+            }
+            else if (s.a < -0.04)
+            {
+                float absA = -s.a;
+                float w = absA * elevW * azW;
+                ceilRingColSum += (s.rgb / max(absA, 1e-4)) * w;
+                ceilRingWSum += w;
+                if (e >= 0.18)
+                {
+                    ceilGlobalW += absA;
+                    if (inFwdCone) ceilFwdW += absA;
+                }
+            }
+        }
+    }
+
+    // Determine whether the camera is currently inside a roofed indoor room.
+    // Whenever solid overhead geometry dominates either the full upper dome or
+    // the forward upper cone, suppress stale positive outdoor sky (even zenith)
+    // and reflect the actual room ceiling ambience instead.
+    float ceilRatioGlobal = ceilGlobalW / max(ceilGlobalW + skyGlobalW, 1e-4);
+    float ceilRatioFwd = (ceilFwdW > 0.45) ? (ceilFwdW / max(ceilFwdW + skyFwdW, 1e-4)) : 0.0;
+    float ceilRatio = max(ceilRatioGlobal, ceilRatioFwd);
+    float indoorFactor = (ceilGlobalW > 0.25) ? smoothstep(0.45, 0.78, ceilRatio) : 0.0;
+
     float4 direct = SkyProbeRaw.Load(int3(id.xy, 0));
+    if (abs(direct.a) < 0.20)
+    {
+        float4 filtered = SkyProbeRaw.SampleLevel(LinearSampler, uv, 0);
+        if (abs(filtered.a) > abs(direct.a)) direct = filtered;
+    }
+
+    if (indoorFactor > 0.5)
+    {
+        if (ceilRingWSum <= 1e-4 && direct.a >= -0.04)
+        {
+            OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        float3 ceilCol = (ceilRingWSum > 1e-4) ? (ceilRingColSum / ceilRingWSum) : float3(0.0, 0.0, 0.0);
+        if (direct.a < -0.04)
+        {
+            float absA = -direct.a;
+            float3 directCeil = direct.rgb / max(absA, 1e-4);
+            ceilCol = (ceilRingWSum > 1e-4) ? lerp(ceilCol, directCeil, smoothstep(0.05, 0.85, absA) * 0.65) : directCeil;
+        }
+        // Soft indoor ceiling reflection (never bright outdoor sky; leaves real
+        // Stage 1/2 geometry sharp while keeping look-down floors clean and natural).
+        OutputUav[id.xy] = float4(max(ceilCol, float3(0.0, 0.0, 0.0)), 0.55);
+        return;
+    }
+
+    // Outdoors (or open sky dominant): preserve crisp direct sky and seamless
+    // above-frustum sky extrapolation.
     if (direct.a >= 0.85)
     {
         OutputUav[id.xy] = float4(direct.rgb / direct.a, 1.0);
         return;
     }
 
-    // Close tiny 1-texel sampling pinholes inside observed sky without blurring stars.
-    if (direct.a < 0.20)
-    {
-        float4 filtered = SkyProbeRaw.SampleLevel(LinearSampler, uv, 0);
-        if (filtered.a > direct.a) direct = filtered;
-        if (direct.a >= 0.85)
-        {
-            OutputUav[id.xy] = float4(direct.rgb / direct.a, 1.0);
-            return;
-        }
-    }
-
-    float3 dir = oct_decode_sky(uv);
-    // TraceReflections only samples SkyProbeTex for upward/horizon rays (dir.y > -0.05).
-    // Skipping the entire unobserved lower hemisphere cuts ~47% of sky-probe work with
-    // bit-identical results for all sampled rays.
-    if (dir.y < -0.12)
-    {
-        OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-    float2 horiz = dir.xz;
-    float azLen = length(horiz);
-    float2 az = (azLen > 1e-4) ? (horiz / azLen) : float2(0.0, -1.0);
-    float2 azPerp = float2(-az.y, az.x);
-    float targetE = max(dir.y, 0.02);
-
-    // Step A: Walk downward along the exact same azimuth from targetE to find the
-    // highest observed sky band right below this direction (eliminates top-of-frustum
-    // cutoff with exact value continuity and zero vertical star streaking).
     bool foundAz = false;
     float3 azCol = float3(0.0, 0.0, 0.0);
     float azE = targetE;
@@ -512,7 +663,6 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
             {
                 azCol = tap.rgb;
                 azE = e;
-                // Gently blend one band slightly lower if observed for C1 smoothness.
                 float e2 = max(0.015, e - 0.045);
                 float4 tap2 = sample_arc(az, azPerp, e2, spread + 0.05);
                 if (tap2.a > 0.10)
@@ -523,7 +673,6 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
                 break;
             }
         }
-        // If blocked below (e.g. horizon ray behind a building), look slightly upward.
         if (!foundAz && targetE < 0.55)
         {
             static const float kUpSteps[5] = { 0.05, 0.12, 0.22, 0.34, 0.48 };
@@ -544,60 +693,18 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
         }
     }
 
-    // Step B: 12-azimuth hemisphere ring fallback (used for behind-camera directions,
-    // building-occluded azimuths, and smoothly blended near the zenith pole so there
-    // is zero radial pinch at dir.y -> 1.0).
-    float poleBlend = smoothstep(0.70, 0.96, dir.y);
-    bool needRing = (!foundAz) || (poleBlend > 0.001);
-    bool foundRing = false;
-    float3 ringCol = float3(0.0, 0.0, 0.0);
-    float ringE = 0.25;
-    if (needRing)
-    {
-        static const float2 kRingAz[12] = {
-            float2( 1.000000,  0.000000), float2( 0.866025,  0.500000), float2( 0.500000,  0.866025),
-            float2( 0.000000,  1.000000), float2(-0.500000,  0.866025), float2(-0.866025,  0.500000),
-            float2(-1.000000,  0.000000), float2(-0.866025, -0.500000), float2(-0.500000, -0.866025),
-            float2( 0.000000, -1.000000), float2( 0.500000, -0.866025), float2( 0.866025, -0.500000)
-        };
-        static const float kRingElev[4] = { 0.45, 0.28, 0.15, 0.05 };
-        float3 colSum = float3(0.0, 0.0, 0.0);
-        float eSum = 0.0;
-        float wSum = 0.0;
-        float desiredE = min(targetE, 0.50);
-        [loop]
-        for (int ei = 0; ei < 4; ++ei)
-        {
-            float e = kRingElev[ei];
-            float r = sqrt(max(0.0, 1.0 - e * e));
-            float elevW = exp(-abs(e - desiredE) * 3.2);
-            [unroll]
-            for (int ai = 0; ai < 12; ++ai)
-            {
-                float2 ra = kRingAz[ai];
-                float4 s = SkyProbeRaw.SampleLevel(LinearSampler, oct_encode_sky(float3(ra.x * r, e, ra.y * r)), 0);
-                if (s.a > 0.04)
-                {
-                    float azMatch = saturate(dot(ra, az) * 0.5 + 0.5);
-                    float azW = lerp(0.18 + 0.82 * (azMatch * azMatch), 1.0, poleBlend);
-                    float w = s.a * elevW * azW;
-                    colSum += (s.rgb / max(s.a, 1e-4)) * w;
-                    eSum += e * w;
-                    wSum += w;
-                }
-            }
-        }
-        if (wSum > 1e-4)
-        {
-            ringCol = colSum / wSum;
-            ringE = eSum / wSum;
-            foundRing = true;
-        }
-    }
+    bool foundRing = skyRingWSum > 1e-4;
+    float3 ringCol = foundRing ? (skyRingColSum / skyRingWSum) : float3(0.0, 0.0, 0.0);
+    float ringE = foundRing ? (skyRingESum / skyRingWSum) : 0.25;
 
     if (!foundAz && !foundRing)
     {
-        // Zero outdoor sky observed anywhere (closed indoor room): leave alpha 0.
+        if (ceilRingWSum > 1e-4)
+        {
+            float3 ceilCol = ceilRingColSum / ceilRingWSum;
+            OutputUav[id.xy] = float4(max(ceilCol, float3(0.0, 0.0, 0.0)), 0.55);
+            return;
+        }
         OutputUav[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -620,8 +727,6 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
         refE = ringE;
     }
 
-    // Gentle atmospheric zenith deepening above the highest observed elevation
-    // (equals 1.0 right at refE -> zero discontinuity at the frustum top edge!).
     if (dir.y > refE)
     {
         float above = saturate((dir.y - refE) / max(1.0 - refE, 0.25));
@@ -632,10 +737,14 @@ void CompleteSkyProbe(uint3 id : SV_DispatchThreadID)
         extrapCol *= lerp(1.0, 0.42, saturate(-dir.y * 2.5));
     }
 
-    float directBlend = smoothstep(0.05, 0.85, direct.a);
-    float3 directCol = (direct.a > 1e-4) ? (direct.rgb / direct.a) : extrapCol;
+    float directBlend = (direct.a > 0.05) ? smoothstep(0.05, 0.85, direct.a) : 0.0;
+    float3 directCol = (direct.a > 0.05) ? (direct.rgb / direct.a) : extrapCol;
     float3 finalCol = lerp(extrapCol, directCol, directBlend);
-    OutputUav[id.xy] = float4(max(finalCol, float3(0.0, 0.0, 0.0)), 1.0);
+    if (indoorFactor > 0.01 && ceilRingWSum > 1e-4)
+    {
+        finalCol = lerp(finalCol, ceilRingColSum / ceilRingWSum, indoorFactor);
+    }
+    OutputUav[id.xy] = float4(max(finalCol, float3(0.0, 0.0, 0.0)), lerp(1.0, 0.55, indoorFactor));
 }
 )";
 
@@ -1525,13 +1634,18 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
       extract_forward_from_inv_vp(params.camera.invViewProj, camPos, camForward);
    }
 
-   // Evict any cached keyframes that are > 280 studs away (entered a new map area).
+   // Evict cached keyframes that are > 90 studs away (entered a different room/wing)
+   // or stale (> 900 frames old after moving > 8 studs) so old rooms and moved
+   // objects cannot leave permanent ghost reflections.
    for (UINT i = 0; i < kKeyframeSlots; ++i) {
       if (i == liveSlot_ || !keyframes_[i].valid) continue;
       const float dx = camPos[0] - keyframes_[i].cameraPos[0];
       const float dy = camPos[1] - keyframes_[i].cameraPos[1];
       const float dz = camPos[2] - keyframes_[i].cameraPos[2];
-      if (dx * dx + dy * dy + dz * dz > 280.0f * 280.0f) {
+      const float distSq = dx * dx + dy * dy + dz * dz;
+      const std::uint64_t age = frameCounter_ > keyframes_[i].capturedFrame
+         ? (frameCounter_ - keyframes_[i].capturedFrame) : 0u;
+      if (distSq > 90.0f * 90.0f || (age > 900u && distSq > 64.0f)) {
          keyframes_[i].valid = false;
       }
    }
@@ -1890,18 +2004,11 @@ bool RayTracingRenderer::render(ID3D12GraphicsCommandList *list, ID3D12Resource 
          uav_barrier(skyProbe_.Get()), uav_barrier(voxelGrid_.Get())};
       list->ResourceBarrier(2, clearBarriers);
       worldCachesNeedClear_ = false;
-   } else if (needVoxelScrollClear) {
-      list->SetPipelineState(scrollClearVoxelsPso_.Get());
-      list->Dispatch(kVoxelX / 4, kVoxelY / 4, kVoxelZ / 4);
-      D3D12_RESOURCE_BARRIER vb = uav_barrier(voxelGrid_.Get());
-      list->ResourceBarrier(1, &vb);
    }
 
    if (params.worldCacheEnabled) {
       list->SetPipelineState(updateSkyProbePso_.Get());
       list->Dispatch((96 + 7) / 8, (54 + 7) / 8, 1);
-      list->SetPipelineState(injectVoxelsPso_.Get());
-      list->Dispatch(64 / 8, (36 + 7) / 8, 1);
 
       if (needSkyResolve) {
          D3D12_RESOURCE_BARRIER skyRawDone = uav_barrier(skyProbe_.Get());

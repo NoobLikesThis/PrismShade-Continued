@@ -572,7 +572,7 @@
 @@ -336 +899 @@
 -	float SSR_FRESNEL_K = 0.04; //matches most surfaces
 +	float SSR_FRESNEL_K = SSR_FRESNEL_FLOOR;
-@@ -341,2 +904,44 @@
+@@ -341,2 +904,45 @@
 -	reflection.a   = trace.hit * schlick * fade;
 -	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * reflection.a;
 +	// Both factors of the angle fade reach zero as a floor is seen from nearer to straight on, so a
@@ -590,23 +590,25 @@
 +
 +	fade = max(fade, SSR_STEEP_REFLECT * floor_weight * ray_moves_away);
 +
++	// When Hardware DXR has priority, attenuate the screen-space march proportionally so qUINT's
++	// approximate-depth SSR hit cannot appear as a shifted second copy beside the DXR reflection.
++	float ssr_keep = SSR_RAYTRACED > 0.5 ? saturate(1.0 - SSR_RAY_PRIORITY * SSR_RAY_LAYER) : 1.0;
++
 +	// A ray that goes up and finds nothing on screen is reflecting the sky, which is wherever the
 +	// camera is not looking. It is read from the remembered sky by the ray's own elevation in the
 +	// world, so the floor keeps it when the camera looks down and the sky leaves the screen.
 +	float ray_elevation = dot(true_ray, floor_up_ssr);
 +	float4 sky_seen = sky_state_at(sky_bin_position(ray_elevation));
-+	float march_confidence = trace.hit * smoothstep(0.0, 0.25, fade);
++	float march_confidence = trace.hit * smoothstep(0.0, 0.25, fade) * ssr_keep;
 +	float sky_probe = SSR_SKY_PROBE * (1.0 - march_confidence) * saturate(ray_elevation * 5.0) * schlick * saturate(sky_seen.w) * floor_weight;
-+	float traced = trace.hit * schlick * fade;
++	float traced = trace.hit * schlick * fade * ssr_keep;
 +
 +	reflection.a   = saturate(traced + sky_probe);
 +	reflection.rgb = tex2D(sSSR_ColorTex, trace.uv).rgb * traced + sky_seen.rgb * sky_probe;
 +
-+	// Where the march found nothing, the ray traced reflection of this pixel is added. Its ray went
-+	// through the game's real geometry, so it finds what the march steps over or cannot see, such as
-+	// what is above and behind the camera, and it is only reported where the screen shows the hit, so
-+	// its colour is a real lit pixel. A hit the march did find is kept. A floor takes the strength
-+	// setting, since the ray has no retracing problem at a steep view for the angle fade to guard.
++	// Where the march found nothing (or everywhere when SSR_RAY_PRIORITY is raised), replace with
++	// the runtime's ray traced reflection directly — never over-compositing on top of the SSR
++	// march, which otherwise leaves a ghosted double image wherever both layers have hits.
 +	float4 ray_traced = sample_ray_traced(i.uv);
 +	float ray_weight = SSR_RAYTRACED > 0.5 ? saturate(ray_traced.a) * lerp(1.0 - march_confidence, 1.0, SSR_RAY_PRIORITY) * SSR_RAY_LAYER : 0.0;
 +
@@ -614,10 +616,9 @@
 +	{
 +		float ray_strength = schlick * (SSR_STEEP_REFLECT > 0.0 ? lerp(1.0, SSR_STEEP_REFLECT, floor_weight) : 1.0);
 +		float3 ray_colour = ray_traced.rgb / max(ray_traced.a, 1e-3);
-+		// Over what the sky memory already holds, so a weak traced reflection does not show the game's floor through it.
-+		float4 over_fill = float4(ray_colour * ray_strength + reflection.rgb * (1.0 - ray_strength), ray_strength + reflection.w * (1.0 - ray_strength));
++		float4 ray_fill = float4(ray_colour * ray_strength, ray_strength);
 +
-+		reflection = lerp(reflection, over_fill, ray_weight);
++		reflection = lerp(reflection, ray_fill, ray_weight);
 +	}
 @@ -425,0 +1031,26 @@
 +		PixelShader  = PS_UpSamples;
