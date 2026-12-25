@@ -2517,7 +2517,10 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // PrismShade draws its menu through this swapchain, so a session with no colour yet
    // still has to present. One black pixel stands in until a frame arrives.
    if (!output_) return false;
-   const bool newColour = colorSequence_ != lastDrawnSequence_;
+   const bool ringColour = acquire_ring_color();
+   directColour_ = ringColour;
+   const bool newColour = (colorSequence_ != lastDrawnSequence_)
+      || (ringColour && ringPublishSeen_ != lastRingPublishDrawn_);
    // Under-UI: the client stub already graded the scene below its UI, so the
    // colour imported here is final.  Keep the plain copy/resample pass for it,
    // draw the menu, and skip the engine chain.  In the D3D12 bridge, frame
@@ -2525,12 +2528,14 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // async-graded and the graded scene can lag a frame behind the depth/camera
    // motion vectors, so DLSS-G over it warps/flickers composite frames.
    const bool underUi = under_ui_active();
+   const bool haveDepthForMv = (clientColour_ && pairedDepthSrv_ != nullptr)
+      || (!clientColour_ && depthReady && (sharedDepthSrv_ != nullptr || depthView_ != nullptr));
    if (interop && motionVectorsEnabled_) {
       // Camera history advances only on a genuinely new client frame; duplicate
       // or paused draws reuse the previous frame's reset flag and matrices.
-      mvFrame_ = cameraHistory_.update(cameraInput_, newColour, colorSequence_,
-         static_cast<std::uint64_t>(GetTickCount64()),
-         clientColour_ && pairedDepthSrv_ != nullptr);
+      const std::uint64_t mvSeq = ringColour ? ringPublishSeen_ : colorSequence_;
+      mvFrame_ = cameraHistory_.update(cameraInput_, newColour, mvSeq,
+         static_cast<std::uint64_t>(GetTickCount64()), haveDepthForMv);
    }
    const bool postUiUpscale = dlaaLiveEnabled_ && !(underUi && underUiDlaaActive_);
    const bool fgPausedByState = menuOpen_ || (underUi && !frameGenAllowUnderUi_);
@@ -2586,8 +2591,6 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    // The client's own frame, written into a surface this process owns: one hop,
    // no capture.  A client that has not attached, or a slot whose key is held,
    // falls back to the capture that is already running.
-   const bool ringColour = acquire_ring_color();
-   directColour_ = ringColour;
    const bool haveColour = colorView_ != nullptr;
    ID3D11ShaderResourceView *colour = ringColour ? ringView_[ringSlot_].Get()
       : haveColour ? colorView_.Get() : blankView_.Get();
@@ -2979,6 +2982,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
             postFxPreviousValid_ = true;
             lastDrawnSequence_ = colorSequence_;
             lastAccountedSequence_ = colorSequence_;
+            if (ringColour) lastRingPublishDrawn_ = ringPublishSeen_;
          }
          return SUCCEEDED(lastResult_);
       }
@@ -3152,6 +3156,7 @@ bool OverlayRender::draw(bool depthReady, bool waitForRefresh, bool exposeDriver
    }
    lastDrawnSequence_ = colorSequence_;
    lastAccountedSequence_ = colorSequence_;
+   if (ringColour) lastRingPublishDrawn_ = ringPublishSeen_;
    return SUCCEEDED(lastResult_);
 }
 

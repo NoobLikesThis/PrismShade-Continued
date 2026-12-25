@@ -630,6 +630,7 @@ private:
    HANDLE ringSection_ = nullptr;
    std::uint64_t ringRequestSeen_ = 0;
    std::uint64_t ringPublishSeen_ = 0;
+   std::uint64_t lastRingPublishDrawn_ = 0;
    std::uint64_t ringPublishedLayout_ = 0;
    ULONGLONG ringPublishedMilliseconds_ = 0;
    ULONGLONG ringRetryAt_ = 0;
