@@ -102,12 +102,14 @@ static int failure(const char *operation)
    return 1;
 }
 
+#ifndef PRISMSHADE_CONTROLLER
 static int detection_failure()
 {
    std::fwprintf(stderr, L"%ls\n", prismshade::windows::manual_map_detection_message());
    std::fflush(stderr);
    return static_cast<int>(prismshade::windows::manual_map_detection_exit_code());
 }
+#endif
 
 int prismshade::windows::manual_command(int count, wchar_t **arguments)
 {
