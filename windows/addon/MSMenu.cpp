@@ -5014,7 +5014,7 @@ void apply_weather_preset_defaults(Prefs &prefs, int preset)
       prefs.skybox_mode = 3;
       prefs.weather_intensity = 0.78f;
       prefs.weather_wind = 0.24f;
-      prefs.weather_particle_size = 0.54f;
+      prefs.weather_particle_size = 0.45f;
       prefs.weather_surface_effect = 0.65f;
       prefs.weather_fog_density = 0.46f;
       prefs.weather_sun_bloom = 0.22f;

@@ -322,31 +322,31 @@ bool reconstruct_surface_normal(float2 uv, float3 worldPos, float linearDist, fl
 // bare gaps between drifts so SSR / DXR reflections shine cleanly through!
 // Returns float3(patchMask, upFacing, fineGrain).
 float3 eval_snow_drift_patch(float3 worldPos, float3 normal, float2 uv, float linearDist, float surfaceEff, float maxReach) {
-   float upFacing = smoothstep(0.66, 0.88, normal.y);
+   // Strict upward-facing threshold keeps vertical walls and avatar bodies clean without
+   // punching a screen-space oval hole into the floor around the player's feet.
+   float upFacing = smoothstep(0.76, 0.93, normal.y) + uv.x * 0.0;
    if (upFacing <= 0.001) return float3(0.0, 0.0, 0.5);
 
-   float centerDist = length((uv - float2(0.5, 0.52)) * float2(1.4, 1.0));
-   float avatarProtect = 1.0 - (1.0 - smoothstep(0.10, 0.24, centerDist)) * (1.0 - smoothstep(6.0, 14.0, linearDist));
-   float distMask = smoothstep(1.2, 4.0, linearDist) * (1.0 - smoothstep(maxReach * 0.78, maxReach * 1.15, linearDist));
+   float distMask = smoothstep(0.4, 1.8, linearDist) * (1.0 - smoothstep(maxReach * 0.78, maxReach * 1.15, linearDist));
 
+   // 3-6 stud wind-swept cloud-like drift patches with wispy feathered edges:
+   // leaves crisp glossy reflective lanes between snow drifts on both close and wide floors.
    float2 driftWarp = float2(
-      noise2(worldPos.xz * 0.055 + float2(4.3, 1.7)),
-      noise2(worldPos.xz * 0.055 + float2(9.1, 6.2))
+      noise2(worldPos.xz * 0.095 + float2(4.3, 1.7)),
+      noise2(worldPos.xz * 0.095 + float2(9.1, 6.2))
    );
-   float2 pMacro = worldPos.xz * 0.088 + (driftWarp - 0.5) * 1.40;
+   float2 pMacro = worldPos.xz * 0.155 + (driftWarp - 0.5) * 1.35;
    float macroPatch = fbm3(pMacro);
-   float midBreakup = fbm3(worldPos.xz * 0.21 - (driftWarp - 0.5) * 0.55);
-   float fineWisp   = noise2(worldPos.xz * 0.65);
+   float midBreakup = fbm3(worldPos.xz * 0.36 - (driftWarp - 0.5) * 0.50);
+   float fineWisp   = noise2(worldPos.xz * 0.95);
    float field = macroPatch * 0.66 + midBreakup * 0.26 + fineWisp * 0.08;
 
-   // Wide cloud-feathered edges: drops cleanly to 0.0 in the glossy lanes between snow patches
-   // so tank/building/sky reflections stay crisp while soft white snow drifts rest organically on top.
-   float threshLo = lerp(0.66, 0.30, surfaceEff);
-   float threshHi = threshLo + 0.28;
+   float threshLo = lerp(0.68, 0.32, surfaceEff);
+   float threshHi = threshLo + 0.26;
    float patch = smoothstep(threshLo, threshHi, field);
-   patch = pow(patch, 0.85);
-   float mask = upFacing * patch * (0.45 + 0.55 * distMask) * avatarProtect;
-   return float3(mask, upFacing * avatarProtect, fineWisp);
+   patch = pow(patch, 0.88);
+   float mask = upFacing * patch * distMask;
+   return float3(mask, upFacing, fineWisp);
 }
 )hlsl";
 
@@ -497,7 +497,7 @@ struct VSOut {
 // (horizScale = cos(pitch) on the cylinder so flakes remain mathematically round at all pitches)
 // and strict interior bounds so NO snowflake can EVER clip a cell edge!
 float eval_snow_cell_2d(float2 uv, float colsWrap, float horizScale, float seed, float occupancy,
-   float time, float radiusCells, float softness, float bokehHalo)
+   float time, float radiusCells, float bokehHalo)
 {
    float2 cell = floor(uv);
    float2 f = frac(uv);
@@ -508,7 +508,7 @@ float eval_snow_cell_2d(float2 uv, float colsWrap, float horizScale, float seed,
    float3 rnd = hash33(float3(id.x, id.y, seed));
    if (rnd.x < (1.0 - occupancy)) return 0.0;
 
-   // Center strictly inside [0.30, 0.70] including gentle flutter sway; radiusCells <= 0.21
+   // Center strictly inside [0.30, 0.70] including gentle flutter sway; radiusCells <= 0.18
    // guarantees 0% boundary clipping at every screen pixel and camera orientation.
    float2 center = float2(0.35, 0.35) + rnd.yz * 0.30;
    center.x += sin(time * (0.90 + rnd.y * 1.15) + rnd.z * 28.0) * 0.045;
@@ -516,14 +516,16 @@ float eval_snow_cell_2d(float2 uv, float colsWrap, float horizScale, float seed,
 
    float2 delta = float2((f.x - center.x) * horizScale, f.y - center.y);
    float d = length(delta);
-   float sizeVar = 0.65 + 0.55 * pow(rnd.y, 1.4);
-   float r = min(radiusCells * sizeVar, 0.20 * min(horizScale, 1.0));
-   float normR = d / max(r, 0.0015);
-   if (normR >= 1.55) return 0.0;
+   // Power-law size distribution: most flakes stay crisp and small, only ~10% are slightly larger
+   float sizeVar = 0.55 + 0.65 * pow(rnd.y, 2.2);
+   float r = min(radiusCells * sizeVar, 0.18 * min(horizScale, 1.0));
+   float normR = d / max(r, 0.0004);
+   if (normR >= 1.35) return 0.0;
 
-   float core = smoothstep(1.05, softness, normR);
-   float halo = exp(-normR * normR * 2.6) * bokehHalo;
-   return saturate(core * 0.95 + halo) * (0.72 + 0.28 * rnd.z);
+   // Crisp luminous circular snow dot with clean anti-aliased edge (no bloated fuzzy blur!)
+   float core = smoothstep(1.02, 0.48, normR);
+   float halo = (bokehHalo > 0.001) ? (exp(-normR * normR * 4.2) * bokehHalo) : 0.0;
+   return saturate(core * 0.96 + halo) * (0.72 + 0.28 * rnd.z);
 }
 
 float eval_3d_snow_shells(float3 origin, float3 rayDir, float maxDist, float maxReach,
@@ -536,53 +538,71 @@ float eval_3d_snow_shells(float3 origin, float3 rayDir, float maxDist, float max
    float pitchUnit = pitch / (2.0 * PI);                   // matches yawUnit scale 1:1!
    float horizLen = max(length(rayDir.xz), 0.20);
    float poleBlend = smoothstep(0.68, 0.90, abs(rayDir.y));
-   float invProjH = 2.0 / max(abs(camUp.w) * resolution.y, 1.0);
+   // Guard against unusual projection scales so pixel radius stays consistent across all games/menus
+   float safeProjY = clamp(abs(camUp.w), 0.85, 2.60);
+   float invProjH = 2.0 / max(safeProjY * resolution.y, 1.0);
 
    // World-origin-safe lateral walk parallax + constant angular wind drift (ZERO per-pixel shear
    // even when the player is 100,000 studs from world origin!).
    float walkProj = (origin.x * 0.7071 + origin.z * 0.7071);
    float windHoriz = length(float2(windX, windZ));
 
-   // 12 logarithmic 3D depth shells spanning 2.2 studs out to maxReach (75..2000 studs):
-   // - Layers 0..2: sparse crisp-soft foreground bokeh snowballs (~10-16 visible on screen)
-   // - Layers 3..6: lush crisp medium round snowflakes across mid-air, crates, and tanks
-   // - Layers 7..11: dense sparkling fine snowfall dots across the entire winter sky & horizon
+   // 12 shells across 3 carefully balanced depth bands:
+   // - Layers 0..3 (FIXED close distances 2.0, 3.6, 6.0, 9.5 studs): ensures even close
+   //   10-stud scenes (avatars, indoor courtyards, close crates) get lush crisp snowfall instead
+   //   of starving when maxReach is set to 2000 studs!
+   // - Layers 4..7 (midground 15, 24, 38, 60 studs): crisp medium snowfall around tanks & buildings.
+   // - Layers 8..11 (far horizon scaled dynamically up to maxReach 75..2000 studs): dense sparkling
+   //   fine snow pinpoints filling the entire winter sky & horizon.
+   static const float kFixedR[12] = {
+      2.0, 3.6, 6.0, 9.5,
+      15.0, 24.0, 38.0, 60.0,
+      90.0, 140.0, 220.0, 350.0
+   };
    static const float kCols[12] = {
-      18.0, 26.0, 38.0, 56.0,
-      78.0, 106.0, 140.0, 182.0,
-      230.0, 286.0, 348.0, 420.0
+      42.0, 62.0, 88.0, 118.0,
+      152.0, 192.0, 236.0, 284.0,
+      330.0, 380.0, 430.0, 480.0
    };
    static const float kOcc[12] = {
-      0.22, 0.28, 0.36, 0.44,
-      0.50, 0.56, 0.60, 0.64,
-      0.66, 0.64, 0.60, 0.56
+      0.24, 0.32, 0.40, 0.48,
+      0.54, 0.58, 0.62, 0.64,
+      0.64, 0.62, 0.58, 0.54
    };
+   // Exact screen-space pixel radii at sizeScale = 0.45 (sizeMul ~ 1.0):
+   // - At sizeScale = 0.0 (sizeMul = 0.32): tiny delicate 0.3 - 1.2 px radius specks!
+   // - At sizeScale = 0.45 (default): crisp 0.8 - 4.0 px radius matching the Linux screenshot!
+   // - At sizeScale = 1.0 (sizeMul = 1.95): fuller 1.5 - 7.4 px chunky winter flakes!
    static const float kRadPx[12] = {
-      6.8, 5.0, 3.7, 2.90,
-      2.30, 1.92, 1.64, 1.42,
-      1.26, 1.12, 1.02, 0.94
+      3.80, 2.80, 2.20, 1.75,
+      1.48, 1.28, 1.14, 1.02,
+      0.94, 0.88, 0.82, 0.76
    };
    static const float kBright[12] = {
-      1.00, 0.99, 0.97, 0.94,
-      0.91, 0.88, 0.84, 0.80,
-      0.75, 0.69, 0.63, 0.55
+      1.00, 0.99, 0.97, 0.95,
+      0.92, 0.89, 0.85, 0.81,
+      0.76, 0.70, 0.64, 0.56
    };
 
-   float ratio = pow(max(maxReach / 2.2, 2.0), 1.0 / 11.0);
-   float R = 2.2;
-   float sizeMul = lerp(0.65, 1.38, sizeScale);
+   float farStart = min(max(maxReach * 0.14, 68.0), maxReach * 0.70);
+   float farRatio = pow(max(maxReach / max(farStart, 10.0), 1.1), 1.0 / 3.0);
+   float farR = farStart;
+   float sizeMul = lerp(0.32, 1.95, sizeScale);
 
    [unroll]
    for (int i = 0; i < 12; ++i) {
+      float R = (i < 8) ? kFixedR[i] : farR;
+      if (i >= 8) farR *= farRatio;
+
       if (R < maxDist && R <= maxReach) {
          float cols = kCols[i];
          float cellWorld = (2.0 * PI * R) / cols;
-         float speedMul = 0.72 + float(i) * 0.24;
+         float speedMul = 0.75 + float(i) * 0.22;
          float pxWorld = R * invProjH;
          float radWorld = kRadPx[i] * sizeMul * pxWorld;
-         float radCells = clamp(radWorld / max(cellWorld, 1e-4), 0.025, 0.19);
-         float softness = (i < 2) ? 0.25 : (i < 6 ? 0.34 : 0.42);
-         float halo = (i < 2) ? 0.34 : (i < 5 ? 0.20 : 0.10);
+         // NO artificial 0.025 floor — let the Particle Size slider shrink flakes all the way down cleanly!
+         float radCells = clamp(radWorld / max(cellWorld, 1e-4), 0.0005, 0.18);
+         float halo = (i == 0) ? 0.12 : ((i == 1) ? 0.06 : 0.0);
          float layerSeed = float(i) * 19.37 + seed * 41.13;
 
          float val = 0.0;
@@ -591,23 +611,22 @@ float eval_3d_snow_shells(float3 origin, float3 rayDir, float maxDist, float max
             float lateral = fmod(walkProj - windHoriz * time * speedMul * 0.65, circum);
             float u = yawUnit * cols + (lateral / max(cellWorld, 1e-4));
             float v = pitchUnit * cols + (origin.y + fallSpeed * time * speedMul) / max(cellWorld, 1e-4);
-            val += eval_snow_cell_2d(float2(u, v), cols, horizLen, layerSeed, kOcc[i], time, radCells, softness, halo) * (1.0 - poleBlend);
+            val += eval_snow_cell_2d(float2(u, v), cols, horizLen, layerSeed, kOcc[i], time, radCells, halo) * (1.0 - poleBlend);
          }
          if (poleBlend > 0.001) {
             float planeDist = R / max(abs(rayDir.y), 0.35);
             float2 overPos = origin.xz + rayDir.xz * planeDist - float2(windX, windZ) * (time * speedMul * 0.55);
             float2 overUv = overPos / max(cellWorld * 1.10, 1e-4);
             float fallPhase = floor((origin.y + fallSpeed * time * speedMul) / max(cellWorld * 1.8, 1e-4));
-            val += eval_snow_cell_2d(overUv, 0.0, 1.0, layerSeed + fallPhase * 7.13 + 300.0, kOcc[i], time, radCells, softness, halo) * poleBlend;
+            val += eval_snow_cell_2d(overUv, 0.0, 1.0, layerSeed + fallPhase * 7.13 + 300.0, kOcc[i], time, radCells, halo) * poleBlend;
          }
 
          if (val > 0.001) {
             float farFade = 1.0 - smoothstep(maxReach * 0.78, maxReach, R);
-            float occFade = smoothstep(0.0, max(0.8, R * 0.03), maxDist - R);
+            float occFade = smoothstep(0.0, max(0.6, R * 0.025), maxDist - R);
             accum += val * farFade * occFade * kBright[i];
          }
       }
-      R *= ratio;
    }
    return accum;
 }
@@ -1254,8 +1273,10 @@ bool WeatherSystem::run_pass(ID3D11Device *device, ID3D11DeviceContext *context,
       cb->camBack[3] = camera.nearPlane > 1e-4f ? camera.nearPlane : 0.1f;
       cb->camPos[0] = camera.position[0]; cb->camPos[1] = camera.position[1]; cb->camPos[2] = camera.position[2];
    } else {
-      cb->camRight[0] = 1.0f; cb->camRight[3] = 1.0f;
-      cb->camUp[1] = 1.0f;    cb->camUp[3] = static_cast<float>(cDesc.Width) / static_cast<float>(cDesc.Height);
+      const float aspect = static_cast<float>(cDesc.Width) / std::max(static_cast<float>(cDesc.Height), 1.0f);
+      const float fallbackProjY = 1.4281f; // Roblox default 70-degree vertical FOV
+      cb->camRight[0] = 1.0f; cb->camRight[3] = fallbackProjY / std::max(aspect, 0.25f);
+      cb->camUp[1] = 1.0f;    cb->camUp[3] = fallbackProjY;
       cb->camBack[2] = 1.0f;  cb->camBack[3] = 0.1f;
    }
    cb->camPos[3] = timeSeconds;
